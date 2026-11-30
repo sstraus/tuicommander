@@ -81,7 +81,9 @@ describe("Application Settings restyle contracts", () => {
 		fireEvent.click(view.getByRole("button", { name: "Choose output device…" }));
 		await waitFor(() => expect(view.getByRole("option", { name: "USB speakers" })).toBeInTheDocument());
 		expect(invoke).toHaveBeenCalledExactlyOnceWith("list_audio_output_devices");
-		fireEvent.change(view.getByRole("combobox"), { target: { value: "USB speakers" } });
+		fireEvent.change(view.getByRole("combobox", { name: "Audio Output Device" }), {
+			target: { value: "USB speakers" },
+		});
 		expect(setAudioDevice).toHaveBeenCalledWith("USB speakers");
 	});
 
@@ -97,25 +99,21 @@ describe("Application Settings restyle contracts", () => {
 		}
 	});
 
-	// Catches: a sound-file button losing its catalogue id or picking for the wrong type.
+	// Catches: a sound picker losing its catalogue id or choosing for the wrong type.
 	it("dynamic_sound_file_ids_match_the_actual_owner_callback", async () => {
 		const view = render(() => <NotificationsTab />);
 		const prefix = "notifications.sound_files.";
 		const ids = Object.keys(settingsCatalogue.fields).filter((id) => id.startsWith(prefix));
 		expect(ids).toHaveLength(6);
 		for (const id of ids) {
-			openDialog.mockResolvedValueOnce(`/sounds/${id.slice(prefix.length)}.wav`);
-			const chooser = view.getByRole("button", {
-				name: `Choose a sound file for ${labelFor(id.slice(prefix.length))}`,
-			});
-			expect(chooser.getAttribute("data-setting-id")).toBe(id);
-			fireEvent.click(chooser);
-			await waitFor(() =>
-				expect(setSoundFile).toHaveBeenLastCalledWith(
-					id.slice(prefix.length),
-					`/sounds/${id.slice(prefix.length)}.wav`,
-				),
-			);
+			const key = id.slice(prefix.length);
+			const picker = view.getByRole("combobox", { name: `Sound for ${labelFor(key)}` }) as HTMLSelectElement;
+			expect(picker.getAttribute("data-setting-id")).toBe(id);
+			openDialog.mockResolvedValueOnce(`/sounds/${key}.wav`);
+			fireEvent.change(picker, { target: { value: "choose" } });
+			// The picker keeps showing the current sound until a file is chosen.
+			expect(picker.value).toBe(key === "question" ? "file" : "");
+			await waitFor(() => expect(setSoundFile).toHaveBeenLastCalledWith(key, `/sounds/${key}.wav`));
 		}
 		expect(openDialog).toHaveBeenCalledWith(
 			expect.objectContaining({ filters: [expect.objectContaining({ extensions: ["wav", "ogg", "oga"] })] }),
@@ -126,18 +124,24 @@ describe("Application Settings restyle contracts", () => {
 	it("keeps the current sound when the file picker is cancelled", async () => {
 		openDialog.mockResolvedValueOnce(null);
 		const view = render(() => <NotificationsTab />);
-		fireEvent.click(view.getByRole("button", { name: "Choose a sound file for Question" }));
+		const picker = view.getByRole("combobox", { name: "Sound for Question" }) as HTMLSelectElement;
+		fireEvent.change(picker, { target: { value: "choose" } });
 		await waitFor(() => expect(openDialog).toHaveBeenCalledTimes(1));
 		expect(setSoundFile).not.toHaveBeenCalled();
+		expect(picker.value).toBe("file");
 	});
 
 	// Catches: a chosen file not being visible, or no way back to the built-in tone.
 	it("shows the chosen file and switches back to the built-in tone", () => {
 		const view = render(() => <NotificationsTab />);
-		const name = view.getByTitle("/home/me/sounds/chime.ogg");
-		expect(name.textContent).toBe("chime.ogg");
-		expect(view.queryByRole("button", { name: "Use the built-in tone for Completion" })).toBeNull();
-		fireEvent.click(view.getByRole("button", { name: "Use the built-in tone for Question" }));
+		const question = view.getByRole("combobox", { name: "Sound for Question" }) as HTMLSelectElement;
+		expect(question.value).toBe("file");
+		expect(question.selectedOptions[0].textContent).toBe("chime.ogg");
+		expect(question.title).toBe("/home/me/sounds/chime.ogg");
+		const completion = view.getByRole("combobox", { name: "Sound for Completion" }) as HTMLSelectElement;
+		expect(completion.value).toBe("");
+		expect([...completion.options].map((option) => option.value)).toEqual(["", "choose"]);
+		fireEvent.change(question, { target: { value: "" } });
 		expect(setSoundFile).toHaveBeenCalledWith("question", null);
 	});
 

@@ -281,51 +281,50 @@ export const NotificationsTab: Component = () => {
 												onChange={(event) => notificationsStore.setSoundEnabled(sound.key, event.currentTarget.checked)}
 											/>
 											<Show
-												when={soundFile(sound.key)}
+												when={isTauri()}
 												fallback={
 													<span class={s.soundPattern}>
 														<SoundPatternSvg sound={sound.key} />
 													</span>
 												}
 											>
-												{(file) => (
-													<span class={s.soundFileName} title={file()}>
-														{file().split(/[\\/]/).pop()}
-													</span>
-												)}
+												<Select
+													data-setting-id={`notifications.sound_files.${sound.key}`}
+													class={s.soundSelect}
+													// Wins over the column rule that stretches every field to 100%.
+													style={{ width: "160px" }}
+													aria-label={t("notifications.aria.soundFor", "Sound for {sound}", { sound: sound.label })}
+													title={soundFile(sound.key) ?? undefined}
+													value={soundFile(sound.key) ? "file" : ""}
+													onChange={(event) => {
+														const choice = event.currentTarget.value;
+														if (choice === "choose") {
+															// Keep showing the current sound until a file is picked.
+															event.currentTarget.value = soundFile(sound.key) ? "file" : "";
+															void chooseSoundFile(sound.key);
+														} else if (choice === "") {
+															notificationsStore.setSoundFile(sound.key, null);
+														}
+													}}
+												>
+													<option value="">{t("notifications.option.builtInTone", "Built-in tone")}</option>
+													<Show when={soundFile(sound.key)}>
+														{(file) => <option value="file">{file().split(/[\\/]/).pop()}</option>}
+													</Show>
+													<option value="choose">{t("notifications.option.chooseSoundFile", "Choose file…")}</option>
+												</Select>
 											</Show>
 											<Button
 												data-non-setting="Preview the sound without changing its configuration"
-												class={s.testBtn}
+												shape="icon"
+												title={t("notifications.btn.play", "Play")}
 												aria-label={`Preview ${sound.label}`}
 												onClick={() => notificationsStore.testSound(sound.key)}
 											>
-												{t("notifications.btn.test", "Test")}
+												<svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+													<path d="M3 1.5v9l7.5-4.5z" fill="currentColor" />
+												</svg>
 											</Button>
-											<Show when={isTauri()}>
-												<Button
-													data-setting-id={`notifications.sound_files.${sound.key}`}
-													class={s.testBtn}
-													aria-label={t("notifications.aria.chooseSoundFile", "Choose a sound file for {sound}", {
-														sound: sound.label,
-													})}
-													onClick={() => chooseSoundFile(sound.key)}
-												>
-													{t("notifications.btn.chooseSoundFile", "File…")}
-												</Button>
-												<Show when={soundFile(sound.key)}>
-													<Button
-														data-setting-id={`notifications.sound_files.${sound.key}`}
-														class={s.testBtn}
-														aria-label={t("notifications.aria.useBuiltInTone", "Use the built-in tone for {sound}", {
-															sound: sound.label,
-														})}
-														onClick={() => notificationsStore.setSoundFile(sound.key, null)}
-													>
-														{t("notifications.btn.useBuiltInTone", "Tone")}
-													</Button>
-												</Show>
-											</Show>
 										</div>
 									)}
 								</SettingRow>
