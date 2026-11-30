@@ -3,11 +3,18 @@
 //! Generates tones natively to bypass WebKit AudioContext restrictions.
 //! Each note uses a custom Source with selectable waveform (sine/triangle)
 //! and an integrated ADSR amplitude envelope for smooth, click-free playback.
+//!
+//! On desktop the user may pick a WAV or Ogg Vorbis file per notification type.
+//! The file plays instead of the tone, capped at [`MAX_SOUND_FILE_DURATION`];
+//! a file that cannot be opened or decoded falls back to the built-in tone.
 
 use rodio::cpal::traits::HostTrait;
 use rodio::{DeviceTrait, Player, Source};
 use serde::Serialize;
+use std::fs::File;
+use std::io::BufReader;
 use std::num::NonZero;
+use std::path::Path;
 use std::time::Duration;
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -15,6 +22,11 @@ const SAMPLE_RATE: u32 = 48_000;
 /// CoreAudio can tear down the short-lived stream on a non-silent hardware
 /// buffer boundary and produce a click after the chime.
 const OUTPUT_SETTLE_DURATION: Duration = Duration::from_millis(100);
+/// Longest a sound file may play. A notification is a short cue, so a long
+/// file must not keep playing after the user has already looked.
+pub(crate) const MAX_SOUND_FILE_DURATION: Duration = Duration::from_secs(4);
+/// Fade before the cut, so a file longer than the cap ends without a click.
+const SOUND_FILE_CUT_FADE: Duration = Duration::from_millis(150);
 
 /// Notification sound types — mirrors the TypeScript `NotificationSound` union.
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
@@ -280,6 +292,117 @@ impl Source for EnvelopedTone {
 }
 
 // ---------------------------------------------------------------------------
+// Sound files: decode, cap, fall back
+// ---------------------------------------------------------------------------
+
+type FileSource = rodio::Decoder<BufReader<File>>;
+
+/// Open a sound file for playback. The decoder reads the header here, so a
+/// file that is not audio fails now instead of playing silence.
+fn open_sound_file(path: &Path) -> Result<FileSource, String> {
+    let file = File::open(path).map_err(|e| format!("cannot open: {e}"))?;
+    rodio::Decoder::try_from(file).map_err(|e| format!("cannot decode: {e}"))
+}
+
+/// Ends a source after `limit` and fades its last `fade`, so the cut is silent.
+struct CappedSource<S> {
+    inner: S,
+    /// Seconds played so far; one sample of one channel per step.
+    elapsed: f64,
+    limit: f64,
+    fade: f64,
+}
+
+impl<S: Source> CappedSource<S> {
+    fn new(inner: S, limit: Duration, fade: Duration) -> Self {
+        Self {
+            inner,
+            elapsed: 0.0,
+            limit: limit.as_secs_f64(),
+            fade: fade.min(limit).as_secs_f64(),
+        }
+    }
+
+    /// Length of one interleaved sample in the current span.
+    fn sample_step(&self) -> f64 {
+        1.0 / (f64::from(self.inner.sample_rate().get()) * f64::from(self.inner.channels().get()))
+    }
+}
+
+impl<S: Source> Iterator for CappedSource<S> {
+    type Item = rodio::Sample;
+
+    fn next(&mut self) -> Option<rodio::Sample> {
+        let remaining = self.limit - self.elapsed;
+        if remaining <= 0.0 {
+            return None;
+        }
+        let step = self.sample_step();
+        let sample = self.inner.next()?;
+        self.elapsed += step;
+        let gain = if remaining < self.fade {
+            (remaining / self.fade) as rodio::Sample
+        } else {
+            1.0
+        };
+        Some(sample * gain)
+    }
+}
+
+impl<S: Source> Source for CappedSource<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        let left = ((self.limit - self.elapsed).max(0.0) / self.sample_step()).ceil() as usize;
+        Some(
+            self.inner
+                .current_span_len()
+                .map_or(left, |len| len.min(left)),
+        )
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        let limit = Duration::from_secs_f64(self.limit);
+        Some(self.inner.total_duration().map_or(limit, |d| d.min(limit)))
+    }
+}
+
+/// What one notification plays.
+enum Playback {
+    File(CappedSource<FileSource>),
+    Tones(SoundSequence),
+}
+
+/// Choose the user's file when it is set and readable, else the built-in tone.
+/// A moved or broken file must never silence the notification.
+fn select_playback(sound: NotificationSound, file: Option<&Path>) -> Playback {
+    if let Some(path) = file {
+        match open_sound_file(path) {
+            Ok(source) => {
+                return Playback::File(CappedSource::new(
+                    source,
+                    MAX_SOUND_FILE_DURATION,
+                    SOUND_FILE_CUT_FADE,
+                ));
+            }
+            Err(error) => tracing::warn!(
+                source = "notification_sound",
+                path = %path.display(),
+                %error,
+                "Sound file unavailable, playing the built-in tone"
+            ),
+        }
+    }
+    Playback::Tones(sound_sequence(sound))
+}
+
+// ---------------------------------------------------------------------------
 // Output device enumeration
 // ---------------------------------------------------------------------------
 
@@ -316,12 +439,41 @@ pub(crate) fn list_output_devices() -> Result<Vec<AudioOutputDevice>, String> {
 
 pub(crate) use tuic_core::audio_output::resolve_output_stream;
 
+/// Queue a built-in tone sequence at the given volume.
+fn append_tones(player: &Player, seq: &SoundSequence, volume: f32) {
+    let volume = volume * seq.gain;
+    for (i, note) in seq.notes.iter().enumerate() {
+        player.append(EnvelopedTone::new(
+            note.frequency,
+            note.duration,
+            volume,
+            note.waveform,
+        ));
+        // Insert silence gap between notes (not after the last one)
+        if i < seq.notes.len() - 1 && !seq.gap.is_zero() {
+            player.append(
+                rodio::source::Zero::new(
+                    NonZero::new(1).expect("one channel is non-zero"),
+                    NonZero::new(SAMPLE_RATE).expect("sample rate is non-zero"),
+                )
+                .take_duration(seq.gap),
+            );
+        }
+    }
+}
+
 /// Play a notification sound on a background thread.
 ///
 /// Volume is 0.0-1.0. `device_name` selects a specific output device;
-/// `None` uses the system default. Returns immediately; audio plays
+/// `None` uses the system default. `file` is the user's sound file for this
+/// type; `None` plays the built-in tone. Returns immediately; audio plays
 /// asynchronously on a short-lived thread.
-pub(crate) fn play(sound: NotificationSound, volume: f32, device_name: Option<String>) {
+pub(crate) fn play(
+    sound: NotificationSound,
+    volume: f32,
+    device_name: Option<String>,
+    file: Option<String>,
+) {
     let volume = volume.clamp(0.0, 1.0);
     std::thread::spawn(move || {
         let Some(stream) = resolve_output_stream(device_name.as_deref()) else {
@@ -330,25 +482,9 @@ pub(crate) fn play(sound: NotificationSound, volume: f32, device_name: Option<St
         };
         let player = Player::connect_new(stream.mixer());
 
-        let seq = sound_sequence(sound);
-        let volume = volume * seq.gain;
-        for (i, note) in seq.notes.iter().enumerate() {
-            player.append(EnvelopedTone::new(
-                note.frequency,
-                note.duration,
-                volume,
-                note.waveform,
-            ));
-            // Insert silence gap between notes (not after the last one)
-            if i < seq.notes.len() - 1 && !seq.gap.is_zero() {
-                player.append(
-                    rodio::source::Zero::new(
-                        NonZero::new(1).expect("one channel is non-zero"),
-                        NonZero::new(SAMPLE_RATE).expect("sample rate is non-zero"),
-                    )
-                    .take_duration(seq.gap),
-                );
-            }
+        match select_playback(sound, file.as_deref().map(Path::new)) {
+            Playback::File(source) => player.append(source.amplify(volume)),
+            Playback::Tones(seq) => append_tones(&player, &seq, volume),
         }
 
         // The audible source ends at exactly zero, then the stream remains open
@@ -366,14 +502,16 @@ pub(crate) fn play(sound: NotificationSound, volume: f32, device_name: Option<St
     });
 }
 
-/// Tauri command: play a notification sound.
+/// Tauri command: play a notification sound. The Settings Test button and real
+/// notifications both arrive here with the same arguments.
 #[tauri::command]
 pub(crate) fn play_notification_sound(
     sound: NotificationSound,
     volume: f32,
     device: Option<String>,
+    file: Option<String>,
 ) {
-    play(sound, volume, device);
+    play(sound, volume, device, file);
 }
 
 /// Tauri command: list available audio output devices. Shared by
@@ -567,6 +705,155 @@ mod tests {
                 "{other:?} plays at the user's configured volume"
             );
         }
+    }
+
+    /// Mono 16-bit PCM WAV with `seconds` of a quiet square wave.
+    fn wav_bytes(sample_rate: u32, seconds: f32) -> Vec<u8> {
+        let frames = (sample_rate as f32 * seconds) as u32;
+        let data_len = frames * 2;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames {
+            let value: i16 = if (i / 20) % 2 == 0 { 3000 } else { -3000 };
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out
+    }
+
+    fn write_file(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/fixtures/notification_sound")
+            .join(name)
+    }
+
+    // Catches: a missing, unreadable or non-audio file silencing the
+    // notification instead of falling back to the built-in tone.
+    #[test]
+    fn unreadable_sound_files_fall_back_to_the_built_in_tone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let garbage = write_file(&dir, "garbage.wav", b"this is not audio at all");
+        let empty = write_file(&dir, "empty.ogg", b"");
+        let missing = dir.path().join("moved-away.wav");
+        for path in [
+            garbage.as_path(),
+            empty.as_path(),
+            missing.as_path(),
+            dir.path(),
+        ] {
+            match select_playback(NotificationSound::Question, Some(path)) {
+                Playback::Tones(seq) => assert_eq!(
+                    seq.notes.len(),
+                    sound_sequence(NotificationSound::Question).notes.len(),
+                    "{path:?} must play the question tone"
+                ),
+                Playback::File(_) => panic!("{path:?} must not be played as a file"),
+            }
+        }
+    }
+
+    #[test]
+    fn no_sound_file_plays_the_built_in_tone() {
+        assert!(matches!(
+            select_playback(NotificationSound::Attention, None),
+            Playback::Tones(_)
+        ));
+    }
+
+    // Catches: the wav/vorbis decoder features being dropped from Cargo.toml,
+    // which would turn every configured file into the fallback tone.
+    #[test]
+    fn wav_and_ogg_vorbis_files_play_as_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wav = write_file(&dir, "chime.wav", &wav_bytes(8_000, 0.25));
+        for path in [wav, fixture("chime.ogg")] {
+            let Playback::File(source) =
+                select_playback(NotificationSound::Completion, Some(&path))
+            else {
+                panic!("{path:?} must decode");
+            };
+            let samples = source.count();
+            assert!(samples > 0, "{path:?} produced no samples");
+        }
+    }
+
+    // Catches: a long file playing to its end instead of stopping at the cap.
+    #[test]
+    fn long_sound_files_stop_at_the_duration_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let rate = 8_000;
+        let long = write_file(&dir, "long.wav", &wav_bytes(rate, 10.0));
+        let Playback::File(source) = select_playback(NotificationSound::Info, Some(&long)) else {
+            panic!("long.wav must decode");
+        };
+        assert_eq!(source.total_duration(), Some(MAX_SOUND_FILE_DURATION));
+        let channels = usize::from(source.channels().get());
+        let played = source.count() / channels;
+        let limit = (MAX_SOUND_FILE_DURATION.as_secs_f64() * f64::from(rate)) as usize;
+        assert!(
+            played.abs_diff(limit) <= 1,
+            "played {played} frames, limit is {limit}"
+        );
+    }
+
+    // Catches: the cut at the limit ending on a full-scale sample (an audible
+    // click) or the fade reaching back into the start of the sound.
+    #[test]
+    fn capped_source_fades_out_only_before_the_cut() {
+        let limit = Duration::from_millis(500);
+        let fade = Duration::from_millis(100);
+        let samples: Vec<f32> =
+            CappedSource::new(rodio::source::SineWave::new(440.0), limit, fade).collect();
+        assert!(
+            samples.len().abs_diff(24_000) <= 1,
+            "{} samples",
+            samples.len()
+        );
+        let reference: Vec<f32> = rodio::source::SineWave::new(440.0)
+            .take(samples.len())
+            .collect();
+        // Before the fade window the sound is untouched.
+        let fade_start = 24_000 - 4_800;
+        for i in (0..fade_start - 1).step_by(997) {
+            assert!(
+                (samples[i] - reference[i]).abs() < 1e-6,
+                "sample {i} changed"
+            );
+        }
+        // The last samples are close to silence.
+        for sample in &samples[samples.len() - 10..] {
+            assert!(sample.abs() < 0.01, "tail sample {sample} not faded");
+        }
+    }
+
+    // Catches: the cap or its fade touching a file that is shorter than the limit.
+    #[test]
+    fn short_files_keep_their_own_length() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let short = write_file(&dir, "short.wav", &wav_bytes(8_000, 0.1));
+        let Playback::File(source) = select_playback(NotificationSound::Error, Some(&short)) else {
+            panic!("short.wav must decode");
+        };
+        assert_eq!(source.total_duration(), Some(Duration::from_millis(100)));
+        let original: Vec<f32> = open_sound_file(&short).unwrap().collect();
+        let played: Vec<f32> = source.collect();
+        assert_eq!(played, original, "a short file is neither cut nor faded");
     }
 
     #[test]

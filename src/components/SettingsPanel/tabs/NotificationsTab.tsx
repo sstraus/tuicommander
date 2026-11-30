@@ -6,6 +6,7 @@ import { tasksNotifications } from "../../../services/tasksNotifications";
 import { appLogger } from "../../../stores/appLogger";
 import { notificationsStore } from "../../../stores/notifications";
 import { isTauri } from "../../../transport";
+import { openDialog } from "../../../utils/nativeDialog";
 import { Button } from "../../ui/Button";
 import { Select } from "../../ui/Select";
 import { Switch } from "../../ui/Switch";
@@ -107,6 +108,24 @@ export const NotificationsTab: Component = () => {
 	// only when the user explicitly clicks "Choose output device". `null` = not loaded yet.
 	const [devices, setDevices] = createSignal<AudioOutputDevice[] | null>(null);
 	const [loadingDevices, setLoadingDevices] = createSignal(false);
+
+	/** The file this desktop plays for a sound; browser and mobile keep the tone. */
+	const soundFile = (sound: NotificationSound): string | null =>
+		isTauri() ? (notificationsStore.state.config.sound_files[sound] ?? null) : null;
+
+	async function chooseSoundFile(sound: NotificationSound): Promise<void> {
+		try {
+			const picked = await openDialog({
+				title: t("notifications.dialog.chooseSoundFile", "Choose a WAV or Ogg Vorbis file"),
+				filters: [
+					{ name: t("notifications.filter.soundFiles", "WAV or Ogg Vorbis"), extensions: ["wav", "ogg", "oga"] },
+				],
+			});
+			if (picked) notificationsStore.setSoundFile(sound, picked);
+		} catch (err) {
+			appLogger.warn("settings", "Failed to choose a notification sound file", err);
+		}
+	}
 
 	async function loadDevices(): Promise<void> {
 		if (!isTauri()) return;
@@ -240,6 +259,14 @@ export const NotificationsTab: Component = () => {
 						<h4 class={s.notificationEventsHeading}>
 							<label>{t("notifications.label.notificationEvents", "Notification Events")}</label>
 						</h4>
+						<Show when={isTauri()}>
+							<p class={s.hint}>
+								{t(
+									"notifications.hint.soundFiles",
+									"A WAV or Ogg Vorbis file can replace a tone. It stops after 4 seconds. If the file cannot be read, the tone plays.",
+								)}
+							</p>
+						</Show>
 						<For each={sounds}>
 							{(sound) => (
 								<SettingRow label={sound.label}>
@@ -253,9 +280,20 @@ export const NotificationsTab: Component = () => {
 												checked={notificationsStore.state.config.sounds[sound.key]}
 												onChange={(event) => notificationsStore.setSoundEnabled(sound.key, event.currentTarget.checked)}
 											/>
-											<span class={s.soundPattern}>
-												<SoundPatternSvg sound={sound.key} />
-											</span>
+											<Show
+												when={soundFile(sound.key)}
+												fallback={
+													<span class={s.soundPattern}>
+														<SoundPatternSvg sound={sound.key} />
+													</span>
+												}
+											>
+												{(file) => (
+													<span class={s.soundFileName} title={file()}>
+														{file().split(/[\\/]/).pop()}
+													</span>
+												)}
+											</Show>
 											<Button
 												data-non-setting="Preview the sound without changing its configuration"
 												class={s.testBtn}
@@ -264,6 +302,30 @@ export const NotificationsTab: Component = () => {
 											>
 												{t("notifications.btn.test", "Test")}
 											</Button>
+											<Show when={isTauri()}>
+												<Button
+													data-setting-id={`notifications.sound_files.${sound.key}`}
+													class={s.testBtn}
+													aria-label={t("notifications.aria.chooseSoundFile", "Choose a sound file for {sound}", {
+														sound: sound.label,
+													})}
+													onClick={() => chooseSoundFile(sound.key)}
+												>
+													{t("notifications.btn.chooseSoundFile", "File…")}
+												</Button>
+												<Show when={soundFile(sound.key)}>
+													<Button
+														data-setting-id={`notifications.sound_files.${sound.key}`}
+														class={s.testBtn}
+														aria-label={t("notifications.aria.useBuiltInTone", "Use the built-in tone for {sound}", {
+															sound: sound.label,
+														})}
+														onClick={() => notificationsStore.setSoundFile(sound.key, null)}
+													>
+														{t("notifications.btn.useBuiltInTone", "Tone")}
+													</Button>
+												</Show>
+											</Show>
 										</div>
 									)}
 								</SettingRow>

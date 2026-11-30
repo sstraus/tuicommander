@@ -1011,6 +1011,18 @@ describe("transport", () => {
 				});
 			});
 
+			// Sound files are desktop-only. Browser and mobile keep the built-in tone,
+			// and an HTTP client must never name a host path for the host to play.
+			it("keeps the sound file out of the HTTP body", () => {
+				const mapped = mapCommandToHttp("play_notification_sound", {
+					sound: "question",
+					volume: 0.5,
+					device: null,
+					file: "/home/user/question.ogg",
+				});
+				expect(mapped.body).toEqual({ sound: "question", volume: 0.5, device: null });
+			});
+
 			it("sends a null device when the user picked none", () => {
 				const dflt = mapCommandToHttp("play_notification_sound", { sound: "completion", volume: 1, device: null });
 				expect(dflt.body).toEqual({ sound: "completion", volume: 1, device: null });

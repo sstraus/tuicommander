@@ -251,7 +251,8 @@ rfd = { version = "0.16", default-features = false, features = [
     "common-controls-v6",
 ], optional = true }
 tauri-plugin-single-instance = { version = "2", optional = true }
-rodio = { version = "0.23", default-features = false, features = ["playback"], optional = true }
+# wav/vorbis: users may pick a WAV or Ogg Vorbis file per notification type.
+rodio = { version = "0.23", default-features = false, features = ["playback", "wav", "vorbis"], optional = true }
 # gzip/brotli: the daemon compresses every response above 860 bytes
 # (`CompressionLayer` in mcp_http), but only for a client that advertises the
 # encoding. A browser does it unasked; reqwest does not, so without these two

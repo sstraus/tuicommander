@@ -166,6 +166,8 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 			path: "/system/notification-sound",
 			// `device` rides along: notifications.ts always sends it, so dropping it
 			// here would play every browser-mode sound on the default output.
+			// `file` stays out on purpose: sound files are desktop-only, and an HTTP
+			// client must not name a host path to play.
 			body: { sound: args.sound, volume: args.volume, device: args.device ?? null },
 		}),
 	},

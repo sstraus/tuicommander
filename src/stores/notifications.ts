@@ -50,6 +50,7 @@ function copyDefaults(): NotificationConfig {
 	return {
 		...DEFAULT_NOTIFICATION_CONFIG,
 		sounds: { ...DEFAULT_NOTIFICATION_CONFIG.sounds },
+		sound_files: { ...DEFAULT_NOTIFICATION_CONFIG.sound_files },
 		audio_device: DEFAULT_NOTIFICATION_CONFIG.audio_device,
 	};
 }
@@ -199,6 +200,13 @@ function createNotificationsStore() {
 		setSoundEnabled(sound: NotificationSound, enabled: boolean): void {
 			setState("config", "sounds", sound, enabled);
 			notificationManager.setSoundEnabled(sound, enabled);
+			saveConfig(state.config);
+		},
+
+		/** Play a local sound file for this type instead of the built-in tone (null = tone) */
+		setSoundFile(sound: NotificationSound, file: string | null): void {
+			setState("config", "sound_files", sound, file);
+			notificationManager.updateConfig({ sound_files: { ...state.config.sound_files } });
 			saveConfig(state.config);
 		},
 

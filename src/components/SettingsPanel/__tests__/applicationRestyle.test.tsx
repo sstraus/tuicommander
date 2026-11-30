@@ -4,16 +4,20 @@ import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { invoke, testSound, setVolume, setAudioDevice, setAutoToastCards, setSoundEnabled } = vi.hoisted(() => ({
-	invoke: vi.fn(),
-	testSound: vi.fn(),
-	setVolume: vi.fn(),
-	setAudioDevice: vi.fn(),
-	setAutoToastCards: vi.fn(),
-	setSoundEnabled: vi.fn(),
-}));
+const { invoke, testSound, setVolume, setAudioDevice, setAutoToastCards, setSoundEnabled, setSoundFile, openDialog } =
+	vi.hoisted(() => ({
+		invoke: vi.fn(),
+		testSound: vi.fn(),
+		setVolume: vi.fn(),
+		setAudioDevice: vi.fn(),
+		setAutoToastCards: vi.fn(),
+		setSoundEnabled: vi.fn(),
+		setSoundFile: vi.fn(),
+		openDialog: vi.fn(),
+	}));
 vi.mock("../../../invoke", () => ({ invoke }));
 vi.mock("../../../transport", () => ({ isTauri: () => true }));
+vi.mock("../../../utils/nativeDialog", () => ({ openDialog }));
 vi.mock("../../../stores/appLogger", () => ({ appLogger: { warn: vi.fn() } }));
 vi.mock("../ExpertSetting", () => ({ ExpertSetting: (props: { children: unknown }) => props.children }));
 vi.mock("../../../services/tasksNotifications", () => ({
@@ -29,6 +33,7 @@ vi.mock("../../../stores/notifications", () => ({
 				volume: 0.5,
 				audio_device: null,
 				sounds: {},
+				sound_files: { question: "/home/me/sounds/chime.ogg" },
 				silence_remote_completions: true,
 				toasts_in_bell: true,
 				pr_native_notifications: true,
@@ -40,6 +45,7 @@ vi.mock("../../../stores/notifications", () => ({
 		setAutoToastCards,
 		setEnabled: vi.fn(),
 		setSoundEnabled,
+		setSoundFile,
 		setSilenceRemoteCompletions: vi.fn(),
 		setToastsInBell: vi.fn(),
 		setPrNativeNotifications: vi.fn(),
@@ -51,6 +57,16 @@ import { settingsCatalogue } from "../../../generated/settingsCatalogue";
 import { SettingInput, SettingSelect, SettingSlider, SettingToggle } from "../SettingFields";
 import { SettingsShell } from "../SettingsShell";
 import { NotificationsTab } from "../tabs/NotificationsTab";
+
+const SOUND_LABELS: Record<string, string> = {
+	question: "Question",
+	error: "Error",
+	completion: "Completion",
+	warning: "Warning",
+	info: "Info",
+	attention: "Attention (agent needs you)",
+};
+const labelFor = (key: string) => SOUND_LABELS[key] ?? key;
 
 describe("Application Settings restyle contracts", () => {
 	beforeEach(() => {
@@ -79,6 +95,50 @@ describe("Application Settings restyle contracts", () => {
 			fireEvent.change(control!, { target: { checked: false } });
 			expect(setSoundEnabled).toHaveBeenLastCalledWith(id.slice("notifications.sounds.".length), false);
 		}
+	});
+
+	// Catches: a sound-file button losing its catalogue id or picking for the wrong type.
+	it("dynamic_sound_file_ids_match_the_actual_owner_callback", async () => {
+		const view = render(() => <NotificationsTab />);
+		const prefix = "notifications.sound_files.";
+		const ids = Object.keys(settingsCatalogue.fields).filter((id) => id.startsWith(prefix));
+		expect(ids).toHaveLength(6);
+		for (const id of ids) {
+			openDialog.mockResolvedValueOnce(`/sounds/${id.slice(prefix.length)}.wav`);
+			const chooser = view.getByRole("button", {
+				name: `Choose a sound file for ${labelFor(id.slice(prefix.length))}`,
+			});
+			expect(chooser.getAttribute("data-setting-id")).toBe(id);
+			fireEvent.click(chooser);
+			await waitFor(() =>
+				expect(setSoundFile).toHaveBeenLastCalledWith(
+					id.slice(prefix.length),
+					`/sounds/${id.slice(prefix.length)}.wav`,
+				),
+			);
+		}
+		expect(openDialog).toHaveBeenCalledWith(
+			expect.objectContaining({ filters: [expect.objectContaining({ extensions: ["wav", "ogg", "oga"] })] }),
+		);
+	});
+
+	// Catches: cancelling the file picker clearing or overwriting the current choice.
+	it("keeps the current sound when the file picker is cancelled", async () => {
+		openDialog.mockResolvedValueOnce(null);
+		const view = render(() => <NotificationsTab />);
+		fireEvent.click(view.getByRole("button", { name: "Choose a sound file for Question" }));
+		await waitFor(() => expect(openDialog).toHaveBeenCalledTimes(1));
+		expect(setSoundFile).not.toHaveBeenCalled();
+	});
+
+	// Catches: a chosen file not being visible, or no way back to the built-in tone.
+	it("shows the chosen file and switches back to the built-in tone", () => {
+		const view = render(() => <NotificationsTab />);
+		const name = view.getByTitle("/home/me/sounds/chime.ogg");
+		expect(name.textContent).toBe("chime.ogg");
+		expect(view.queryByRole("button", { name: "Use the built-in tone for Completion" })).toBeNull();
+		fireEvent.click(view.getByRole("button", { name: "Use the built-in tone for Question" }));
+		expect(setSoundFile).toHaveBeenCalledWith("question", null);
 	});
 
 	// Catches: moving the volume control previews continuously while dragging or routes a per-client preference to audio config.
