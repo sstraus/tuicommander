@@ -314,6 +314,8 @@ struct CappedSource<S> {
     elapsed: f64,
     limit: f64,
     fade: f64,
+    /// The first sample, read by [`CappedSource::prime`] before playback.
+    first: Option<rodio::Sample>,
     /// The last `fade` before the limit, read ahead once playback reaches it.
     tail: Option<Tail>,
 }
@@ -332,8 +334,22 @@ impl<S: Source> CappedSource<S> {
             elapsed: 0.0,
             limit: limit.as_secs_f64(),
             fade: fade.min(limit).as_secs_f64(),
+            first: None,
             tail: None,
         }
+    }
+
+    /// Read the first sample now; `false` when there is none. A file with a
+    /// valid header but no audio (cut off while copying, for example) decodes
+    /// to nothing and must play the tone instead of silence. The sample is
+    /// kept, so a valid file plays unchanged.
+    fn prime(&mut self) -> bool {
+        let step = self.sample_step();
+        self.first = self.inner.next();
+        if self.first.is_some() {
+            self.elapsed += step;
+        }
+        self.first.is_some()
     }
 
     /// Length of one interleaved sample in the current span.
@@ -380,6 +396,9 @@ impl<S: Source> Iterator for CappedSource<S> {
     type Item = rodio::Sample;
 
     fn next(&mut self) -> Option<rodio::Sample> {
+        if let Some(sample) = self.first.take() {
+            return Some(sample);
+        }
         if self.tail.is_none() {
             let remaining = self.limit - self.elapsed;
             if remaining <= 0.0 {
@@ -403,10 +422,12 @@ impl<S: Source> Source for CappedSource<S> {
             return Some(tail.samples.len());
         }
         let left = ((self.limit - self.elapsed).max(0.0) / self.sample_step()).ceil() as usize;
+        let first = usize::from(self.first.is_some());
         Some(
             self.inner
                 .current_span_len()
-                .map_or(left, |len| len.min(left)),
+                .map_or(left, |len| len.min(left))
+                + first,
         )
     }
 
@@ -434,18 +455,26 @@ enum Playback {
     Tones(SoundSequence),
 }
 
-/// Choose the user's file when it is set and readable, else the built-in tone.
-/// A moved or broken file must never silence the notification.
+/// Open a file as capped playback that is known to contain audio.
+fn open_capped(path: &Path) -> Result<CappedSource<FileSource>, String> {
+    let mut source = CappedSource::new(
+        open_sound_file(path)?,
+        MAX_SOUND_FILE_DURATION,
+        SOUND_FILE_CUT_FADE,
+    );
+    if source.prime() {
+        Ok(source)
+    } else {
+        Err("no audio".to_string())
+    }
+}
+
+/// Choose the user's file when it is set and has audio, else the built-in tone.
+/// A moved, broken or empty file must never silence the notification.
 fn select_playback(sound: NotificationSound, file: Option<&Path>) -> Playback {
     if let Some(path) = file {
-        match open_sound_file(path) {
-            Ok(source) => {
-                return Playback::File(CappedSource::new(
-                    source,
-                    MAX_SOUND_FILE_DURATION,
-                    SOUND_FILE_CUT_FADE,
-                ));
-            }
+        match open_capped(path) {
+            Ok(source) => return Playback::File(source),
             Err(error) => tracing::warn!(
                 source = "notification_sound",
                 path = %path.display(),
@@ -820,6 +849,26 @@ mod tests {
                 ),
                 Playback::File(_) => panic!("{path:?} must not be played as a file"),
             }
+        }
+    }
+
+    // Catches: a WAV whose header is valid but whose audio is missing (for
+    // example cut off while copying) playing silence instead of the tone.
+    #[test]
+    fn files_without_audio_fall_back_to_the_built_in_tone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let header_only = wav_bytes(8_000, 0.0);
+        let mut cut_off = wav_bytes(8_000, 1.0);
+        cut_off.truncate(44);
+        for (name, bytes) in [("header-only.wav", header_only), ("cut-off.wav", cut_off)] {
+            let path = write_file(&dir, name, &bytes);
+            assert!(
+                matches!(
+                    select_playback(NotificationSound::Question, Some(&path)),
+                    Playback::Tones(_)
+                ),
+                "{name} has no audio and must play the tone"
+            );
         }
     }
 
