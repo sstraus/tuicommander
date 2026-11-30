@@ -11,6 +11,7 @@
 use rodio::cpal::traits::HostTrait;
 use rodio::{DeviceTrait, Player, Source};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufReader;
 use std::num::NonZero;
@@ -304,13 +305,24 @@ fn open_sound_file(path: &Path) -> Result<FileSource, String> {
     rodio::Decoder::try_from(file).map_err(|e| format!("cannot decode: {e}"))
 }
 
-/// Ends a source after `limit` and fades its last `fade`, so the cut is silent.
+/// Ends a source after `limit`. When the limit really cuts the sound, the
+/// last `fade` before it fades out, so the cut is silent. A source that ends
+/// on its own before the limit plays unchanged.
 struct CappedSource<S> {
     inner: S,
     /// Seconds played so far; one sample of one channel per step.
     elapsed: f64,
     limit: f64,
     fade: f64,
+    /// The last `fade` before the limit, read ahead once playback reaches it.
+    tail: Option<Tail>,
+}
+
+/// Samples read ahead up to the limit, already faded if the source goes on.
+struct Tail {
+    samples: VecDeque<rodio::Sample>,
+    channels: rodio::ChannelCount,
+    sample_rate: rodio::SampleRate,
 }
 
 impl<S: Source> CappedSource<S> {
@@ -320,6 +332,7 @@ impl<S: Source> CappedSource<S> {
             elapsed: 0.0,
             limit: limit.as_secs_f64(),
             fade: fade.min(limit).as_secs_f64(),
+            tail: None,
         }
     }
 
@@ -327,30 +340,68 @@ impl<S: Source> CappedSource<S> {
     fn sample_step(&self) -> f64 {
         1.0 / (f64::from(self.inner.sample_rate().get()) * f64::from(self.inner.channels().get()))
     }
+
+    /// Read the rest up to the limit. Only if the source still has sound after
+    /// the limit is this a cut, and only then does the window fade out. The
+    /// decoder's reported length is not trusted for this: not every file has one.
+    fn read_tail(&mut self) -> Tail {
+        let channels = self.inner.channels();
+        let sample_rate = self.inner.sample_rate();
+        let mut samples = VecDeque::new();
+        let mut gains = Vec::new();
+        while self.elapsed < self.limit {
+            let step = self.sample_step();
+            let Some(sample) = self.inner.next() else {
+                // Ended on its own before the limit: nothing is cut.
+                return Tail {
+                    samples,
+                    channels,
+                    sample_rate,
+                };
+            };
+            gains.push(((self.limit - self.elapsed) / self.fade) as rodio::Sample);
+            samples.push_back(sample);
+            self.elapsed += step;
+        }
+        if self.inner.next().is_some() {
+            for (sample, gain) in samples.iter_mut().zip(gains) {
+                *sample *= gain.min(1.0);
+            }
+        }
+        Tail {
+            samples,
+            channels,
+            sample_rate,
+        }
+    }
 }
 
 impl<S: Source> Iterator for CappedSource<S> {
     type Item = rodio::Sample;
 
     fn next(&mut self) -> Option<rodio::Sample> {
-        let remaining = self.limit - self.elapsed;
-        if remaining <= 0.0 {
-            return None;
+        if self.tail.is_none() {
+            let remaining = self.limit - self.elapsed;
+            if remaining <= 0.0 {
+                return None;
+            }
+            if remaining > self.fade {
+                let step = self.sample_step();
+                let sample = self.inner.next()?;
+                self.elapsed += step;
+                return Some(sample);
+            }
+            self.tail = Some(self.read_tail());
         }
-        let step = self.sample_step();
-        let sample = self.inner.next()?;
-        self.elapsed += step;
-        let gain = if remaining < self.fade {
-            (remaining / self.fade) as rodio::Sample
-        } else {
-            1.0
-        };
-        Some(sample * gain)
+        self.tail.as_mut()?.samples.pop_front()
     }
 }
 
 impl<S: Source> Source for CappedSource<S> {
     fn current_span_len(&self) -> Option<usize> {
+        if let Some(tail) = &self.tail {
+            return Some(tail.samples.len());
+        }
         let left = ((self.limit - self.elapsed).max(0.0) / self.sample_step()).ceil() as usize;
         Some(
             self.inner
@@ -360,11 +411,15 @@ impl<S: Source> Source for CappedSource<S> {
     }
 
     fn channels(&self) -> rodio::ChannelCount {
-        self.inner.channels()
+        self.tail
+            .as_ref()
+            .map_or_else(|| self.inner.channels(), |tail| tail.channels)
     }
 
     fn sample_rate(&self) -> rodio::SampleRate {
-        self.inner.sample_rate()
+        self.tail
+            .as_ref()
+            .map_or_else(|| self.inner.sample_rate(), |tail| tail.sample_rate)
     }
 
     fn total_duration(&self) -> Option<Duration> {
@@ -840,6 +895,40 @@ mod tests {
         for sample in &samples[samples.len() - 10..] {
             assert!(sample.abs() < 0.01, "tail sample {sample} not faded");
         }
+    }
+
+    // Catches: a file that ends on its own just before the limit losing level
+    // in its last moments, as if it had been cut.
+    #[test]
+    fn files_ending_just_before_the_limit_are_not_faded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = write_file(&dir, "almost.wav", &wav_bytes(8_000, 3.9));
+        let Playback::File(source) = select_playback(NotificationSound::Question, Some(&path))
+        else {
+            panic!("almost.wav must decode");
+        };
+        let original: Vec<f32> = open_sound_file(&path).unwrap().collect();
+        let played: Vec<f32> = source.collect();
+        assert_eq!(played, original, "a 3.9 s file is neither cut nor faded");
+    }
+
+    // Catches: the same, for a source that reports no length (the decision
+    // must come from the audio, not from metadata).
+    #[test]
+    fn sources_without_a_length_are_not_faded_when_they_end_first() {
+        let ends_first =
+            rodio::source::SineWave::new(440.0).take_duration(Duration::from_millis(450));
+        assert_eq!(ends_first.total_duration(), None);
+        let played: Vec<f32> = CappedSource::new(
+            ends_first,
+            Duration::from_millis(500),
+            Duration::from_millis(100),
+        )
+        .collect();
+        let reference: Vec<f32> = rodio::source::SineWave::new(440.0)
+            .take_duration(Duration::from_millis(450))
+            .collect();
+        assert_eq!(played, reference);
     }
 
     // Catches: the cap or its fade touching a file that is shorter than the limit.
