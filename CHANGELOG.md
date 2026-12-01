@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixes
+
+- On Linux, Files no longer re-lists shown folders twice a second while nothing changes. Reading a watched folder (the browser's own listing, `git status`) counted as a change, so expanded folders flickered and the hovered row jumped (#171).
+
 ## [2.1.2] - 2026-11-19
 
 ### AI Chat and agent spawning
