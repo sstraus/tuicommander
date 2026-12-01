@@ -157,6 +157,24 @@
   overflow: auto;
 }
 
+/* Document tables size like GitHub's: as wide as their content, at most the
+   pane. A table that still does not fit scrolls on its own, not the whole
+   document. AI Chat's smart tables (data-raw-table) bring their own scroll box
+   and keep the layout above. */
+#markdown-content table:not([data-raw-table]) {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+}
+
+/* The break-word on #markdown-content lets the table layout squeeze a short
+   column down to one letter per line ("N" over "r"). Cells keep whole words. */
+#markdown-content table th,
+#markdown-content table td {
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
 #markdown-content table th {
   font-weight: 600;
   padding: 6px 13px;
@@ -221,6 +239,20 @@
   width: 2px;
   background: color-mix(in srgb, var(--tweak-highlight) 75%, transparent);
   pointer-events: none;
+}
+
+/* A document table scrolls, so it would clip that bar. It draws the bar as its
+   own left border at the same spot instead; padding and max-width keep the
+   cells exactly where they were. */
+#markdown-content table.tweak-block-highlight:not([data-raw-table]) {
+  margin-left: -10px;
+  padding-left: 8px;
+  max-width: calc(100% + 10px);
+  border-left: 2px solid color-mix(in srgb, var(--tweak-highlight) 75%, transparent);
+}
+
+#markdown-content table.tweak-block-highlight:not([data-raw-table])::before {
+  content: none;
 }
 
 /* AI Chat opts in; document, editor and terminal renderers keep their own tables. */

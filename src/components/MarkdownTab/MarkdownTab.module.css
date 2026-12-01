@@ -43,6 +43,21 @@
   pointer-events: none;
 }
 
+/* A document table scrolls and would clip the rule: it draws it as its left
+   border, like a commented table in markdown-content.css (whose colour wins, as
+   it does for the bar). The id keeps max-width ahead of the base table rule, so
+   hovering never reflows the cells. */
+.content :global(#markdown-content table.tweak-block-target:not([data-raw-table]):not(.tweak-block-highlight)) {
+  margin-left: -10px;
+  padding-left: 8px;
+  max-width: calc(100% + 10px);
+  border-left: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
+.content :global(#markdown-content table.tweak-block-target:not([data-raw-table]))::before {
+  content: none;
+}
+
 .agentActions {
   composes: toolbar from "../ui/FormControls.module.css";
   margin-left: auto;
