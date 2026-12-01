@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### New features
+
+- Hovering a terminal tab shows its full name above the alias and shortcut. The tab itself still cuts long names (#174).
+
 ## [2.1.2] - 2026-11-19
 
 ### AI Chat and agent spawning

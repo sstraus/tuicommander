@@ -38,6 +38,8 @@ Manual checks that need a live build, a phone, Windows or Boss's eye. The list i
 
 ## Settings, themes, tabs, panels and terminal UI
 
+- [ ] Tab tooltip shows the full name (#174): rename a terminal tab to a name longer than the tab shows. Hover it: the tooltip starts with the full name, then the alias and the shortcut. A tab still named `Terminal N` shows that name only once.
+
 - [settings-ui-1.md](to-test/settings-ui-1.md) — 24 items
 - [settings-ui-2.md](to-test/settings-ui-2.md) — 32 items
 

@@ -126,6 +126,15 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 		else props.onSelect(props.id);
 	};
 
+	// The tab cuts a long name short, so the tooltip starts with the full name.
+	const title = () => {
+		const term = terminal();
+		const handle = term?.alias ?? `Terminal ${props.index + 1}`;
+		const shortcut = props.index < 9 ? ` (${keyFor(`switch-tab-${props.index + 1}`)})` : "";
+		const name = term?.name && term.name !== handle ? term.name : undefined;
+		return [name, `${handle}${shortcut}`, term?.lastError].filter(Boolean).join("\n");
+	};
+
 	return (
 		<Show when={terminal()}>
 			<div
@@ -156,7 +165,7 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 					}
 				}}
 				onContextMenu={(event) => props.onContextMenu(event, props.id)}
-				title={`${terminal()?.alias ?? `Terminal ${props.index + 1}`}${props.index < 9 ? ` (${keyFor(`switch-tab-${props.index + 1}`)})` : ""}${terminal()?.lastError ? `\n${terminal()?.lastError}` : ""}`}
+				title={title()}
 				onPointerDown={(event) => !props.isEditing && props.onPointerDown(event, props.id)}
 				onMouseEnter={() => setHovered(true)}
 				onMouseLeave={() => setHovered(false)}

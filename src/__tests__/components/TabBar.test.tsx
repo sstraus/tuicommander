@@ -540,7 +540,7 @@ describe("TabBar", () => {
 		const tab = container.querySelector(".tab")!;
 		expect(tab.classList.contains("awaitingInput")).toBe(true);
 		expect(tab.classList.contains("awaitingError")).toBe(true);
-		expect(tab.getAttribute("title")).toBe(`Terminal 1 (${getModifierSymbol()}1)\nmodel refuses it`);
+		expect(tab.getAttribute("title")).toBe(`Error\nTerminal 1 (${getModifierSymbol()}1)\nmodel refuses it`);
 	});
 
 	it("tab with no awaitingInput has no awaiting classes", () => {
@@ -821,9 +821,11 @@ describe("TabBar", () => {
 		expect(container.querySelectorAll(".tab").length).toBe(2);
 	});
 
-	it("tab has correct title with 1-based index", () => {
-		addTerminal({ name: "First" });
-		addTerminal({ name: "Second" });
+	// Catches: the tab cuts a long name short and the tooltip leaves it out,
+	// so the full name can never be read; and a name repeated when it equals the handle.
+	it("tab title starts with the full name, then the 1-based index", () => {
+		addTerminal({ name: "Security review of every customer package" });
+		addTerminal({ name: "Terminal 2" });
 
 		const { container } = render(() => (
 			<TabBar
@@ -835,7 +837,9 @@ describe("TabBar", () => {
 			/>
 		));
 		const tabs = container.querySelectorAll(".tab");
-		expect(tabs[0].getAttribute("title")).toBe(`Terminal 1 (${getModifierSymbol()}1)`);
+		expect(tabs[0].getAttribute("title")).toBe(
+			`Security review of every customer package\nTerminal 1 (${getModifierSymbol()}1)`,
+		);
 		expect(tabs[1].getAttribute("title")).toBe(`Terminal 2 (${getModifierSymbol()}2)`);
 	});
 
