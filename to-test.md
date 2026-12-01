@@ -38,6 +38,8 @@ Manual checks that need a live build, a phone, Windows or Boss's eye. The list i
 
 ## Settings, themes, tabs, panels and terminal UI
 
+- [ ] Files stays still while idle on Linux (#171): open a repository in Files (tree view) and expand two folders. Rest the mouse on a file inside one of them for 10 seconds: no row flickers and the highlight does not jump. `inotifywait -m -e open <repo>/.git/HEAD` stays quiet while nothing changes. From a terminal, create, rename and delete a file in an expanded folder: the tree shows each change within about a second.
+
 - [settings-ui-1.md](to-test/settings-ui-1.md) — 24 items
 - [settings-ui-2.md](to-test/settings-ui-2.md) — 32 items
 
