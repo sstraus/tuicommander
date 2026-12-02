@@ -126,13 +126,14 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 		else props.onSelect(props.id);
 	};
 
-	// The tab cuts a long name short, so the tooltip starts with the full name.
+	// Measured when the pointer enters: a name the tab cuts goes into the tooltip.
+	let nameEl: HTMLSpanElement | undefined;
+	const [nameCut, setNameCut] = createSignal(false);
 	const title = () => {
 		const term = terminal();
 		const handle = term?.alias ?? `Terminal ${props.index + 1}`;
 		const shortcut = props.index < 9 ? ` (${keyFor(`switch-tab-${props.index + 1}`)})` : "";
-		const name = term?.name && term.name !== handle ? term.name : undefined;
-		return [name, `${handle}${shortcut}`, term?.lastError].filter(Boolean).join("\n");
+		return [nameCut() && term?.name, `${handle}${shortcut}`, term?.lastError].filter(Boolean).join("\n");
 	};
 
 	return (
@@ -167,7 +168,10 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 				onContextMenu={(event) => props.onContextMenu(event, props.id)}
 				title={title()}
 				onPointerDown={(event) => !props.isEditing && props.onPointerDown(event, props.id)}
-				onMouseEnter={() => setHovered(true)}
+				onMouseEnter={() => {
+					setHovered(true);
+					setNameCut(!!nameEl && nameEl.scrollWidth > nameEl.clientWidth);
+				}}
 				onMouseLeave={() => setHovered(false)}
 				onDblClick={(event) => {
 					event.stopPropagation();
@@ -186,7 +190,7 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 				<Show
 					when={props.isEditing}
 					fallback={
-						<span class={s.tabName}>
+						<span class={s.tabName} ref={(el) => (nameEl = el)}>
 							<Show when={terminal()?.isExternallyCreated && terminal()?.agentType}>
 								<span class={s.ptyPrefix}>PTY · </span>
 							</Show>

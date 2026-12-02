@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### New features
 
-- Hovering a terminal tab shows its full name above the alias and shortcut. The tab itself still cuts long names (#174).
+- When a terminal tab cuts a long name, its tooltip now starts with the full name, above the alias and shortcut (#174).
 
 ## [2.1.2] - 2026-11-19
 
