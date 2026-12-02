@@ -241,18 +241,10 @@
   pointer-events: none;
 }
 
-/* A document table scrolls, so it would clip that bar. It draws the bar as its
-   own left border at the same spot instead; padding and max-width keep the
-   cells exactly where they were. */
+/* A document table scrolls, so it clips that bar. A shadow is painted outside
+   the box without moving it: CommentOverlay measures the box for its gutter. */
 #markdown-content table.tweak-block-highlight:not([data-raw-table]) {
-  margin-left: -10px;
-  padding-left: 8px;
-  max-width: calc(100% + 10px);
-  border-left: 2px solid color-mix(in srgb, var(--tweak-highlight) 75%, transparent);
-}
-
-#markdown-content table.tweak-block-highlight:not([data-raw-table])::before {
-  content: none;
+  box-shadow: -2px 0 0 color-mix(in srgb, var(--tweak-highlight) 75%, transparent);
 }
 
 /* AI Chat opts in; document, editor and terminal renderers keep their own tables. */
