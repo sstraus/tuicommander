@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixes
+
+- A `suggest:` line cut off before its closing `]` no longer hides the rows below it. A shortened Claude Code recap could hide the agent's input box and whole answers (#177).
+
 ## [2.1.2] - 2026-11-19
 
 ### AI Chat and agent spawning

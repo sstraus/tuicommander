@@ -212,19 +212,41 @@ export function answerBlockRanges(blocks: readonly ChatBlock[]): [number, number
  *  first `|` to arrive on a wrapped continuation line, so a row like
  *  `suggest: long item that wraps...` (with the pipe on the next row) is
  *  still a new block boundary and the walk MUST stop here. (#1380-3b9c) */
-const SUGGEST_STOP_RE = new RegExp(`^[\\t ]*(?:[${AGENT_BULLETS}][\\t ]+)?suggest:\\s+\\S`);
+const SUGGEST_STOP_RE = new RegExp(`^[\\t ]*(?:[${AGENT_BULLETS}][\\t ]+)?suggest:`);
+
+/** Rows an agent may hard-wrap a token onto after its anchor. More than the parser
+ *  joins: a longer list gives no chips, but must not show up in pieces either. */
+const MAX_TAIL_ROWS = 8;
+
+/** An anchor whose list is still open at the end of the row. */
+const OPEN_SUGGEST_RE = /^[^[\]]*suggest:\s*\[[^[\]]*$/;
+
+/** Column 0 only: a hard-wrapped item is indented and may start with such a glyph. */
+const BLOCK_GLYPH_RE = new RegExp(`^[${AGENT_BULLETS}❯›]`);
+
+function startsNewBlock(text: string): boolean {
+	return [SUGGEST_STOP_RE, INTENT_RE, BLOCK_GLYPH_RE, ANSWER_MARKER_RE, FENCE_RE].some((re) => re.test(text));
+}
 
 /**
  * Given a suggest anchor row at `anchorIndex`, return the 0-based indexes of
  * subsequent rows that should be visually hidden as continuations of the same
  * `suggest: [ … ]` block.
  *
- * The bracket pair bounds the token: the closing `]` is a hard terminator, so
- * the walk simply hides every row after the anchor up to and including the row
- * that carries `]`. A single-line suggest closes on the anchor itself → nothing
- * extra to hide. A new `suggest:`/`intent:` token before the `]` stops the walk
- * defensively. Because the `]` bounds the block, stray pipe rows (Makefile /
- * mermaid / tables) can never be swallowed.
+ * The bracket pair bounds the token: the rows after the anchor are hidden up to
+ * and including the row that carries `]`. A single-line suggest closes on the
+ * anchor itself → nothing extra to hide.
+ *
+ * Rows the terminal itself wrapped are part of the anchor's line and always
+ * hidden. Rows the agent wrapped look like any other row, so they need bounds: at
+ * most [`MAX_TAIL_ROWS`] rows, up to the `]` or the next blank row. If a new block
+ * or another bracket pair comes first, the token was cut off and they stay visible.
+ * A recap cut off before its `]` would else hide everything down to the next `]`
+ * on screen, the agent's input box included.
+ *
+ * A blank row or the end of the known rows keeps the rows read so far hidden: the
+ * agent may still be writing the token, or its `]` may sit below the viewport or in
+ * a row that is not loaded. A token must not show up in pieces there.
  */
 export function continuationRowsAfterSuggest(
 	anchorIndex: number,
@@ -234,17 +256,30 @@ export function continuationRowsAfterSuggest(
 	const anchor = getRow(anchorIndex);
 	// Single-line bracketed suggest closes on the anchor row.
 	if (!anchor || anchor.text.includes("]")) return [];
+	// A second `[` is not a list, so no row the agent wrapped can belong to it.
+	const open = OPEN_SUGGEST_RE.test(anchor.text);
 	const hidden: number[] = [];
-	for (let i = anchorIndex + 1; i < totalRows; i++) {
-		const row = getRow(i);
-		if (!row) break;
-		// A new token begins a different block — stop before it.
-		if (SUGGEST_STOP_RE.test(row.text) || INTENT_RE.test(row.text)) break;
+	// Leading rows of `hidden` that the terminal wrapped from the anchor's line.
+	let softRows = 0;
+	for (let i = anchorIndex + 1; ; i++) {
+		const row = i < totalRows ? getRow(i) : null;
+		if (!row || (!row.isWrapped && row.text.trim() === "")) return hidden;
+		// An item may hold a bracket pair; only a `]` without its `[` closes the token.
+		const text = row.text.replace(/\[[^[\]]*\]/g, "");
+		const closes = text.includes("]") && !text.includes("[");
+		if (row.isWrapped && softRows === hidden.length) {
+			softRows++;
+		} else if (
+			!open ||
+			i > anchorIndex + MAX_TAIL_ROWS ||
+			(row.text.includes("[") && !closes) ||
+			(!row.isWrapped && startsNewBlock(row.text))
+		) {
+			return hidden.slice(0, softRows);
+		}
 		hidden.push(i);
-		// The closing `]` ends the bracketed token — hide it, then stop.
-		if (row.text.includes("]")) break;
+		if (closes) return hidden;
 	}
-	return hidden;
 }
 
 /**

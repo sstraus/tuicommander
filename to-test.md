@@ -41,6 +41,8 @@ Manual checks that need a live build, a phone, Windows or Boss's eye. The list i
 - [settings-ui-1.md](to-test/settings-ui-1.md) — 24 items
 - [settings-ui-2.md](to-test/settings-ui-2.md) — 32 items
 
+- [ ] A cut-off `suggest:` line hides only itself: in a Claude Code terminal, print `  suggest: [ One | Two |…` followed by a blank row and more output. The rows below and the input box stay visible, and scrolling back shows them. A complete `suggest: [ A | B | C ]` line is still hidden and shows its chips.
+
 ## Mobile and phone PWA
 
 - [mobile-1.md](to-test/mobile-1.md) — 36 items

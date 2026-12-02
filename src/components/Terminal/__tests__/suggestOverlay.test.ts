@@ -79,6 +79,125 @@ describe("continuationRowsAfterSuggest", () => {
 		expect(continuationRowsAfterSuggest(0, 2, get)).toEqual([]);
 	});
 
+	// catches: a recap cut off by Claude Code ("suggest: [ A | B |…") hid everything
+	// down to the "]" of the status line, input box included
+	it("hides nothing after an anchor that a blank row leaves unclosed", () => {
+		const get = rows([
+			["  suggest: [ A | B |…", false],
+			["", false],
+			["❯ ", false],
+			["  project  [Opus 5.5] • main", false],
+		]);
+		expect(continuationRowsAfterSuggest(0, 4, get)).toEqual([]);
+	});
+
+	it("hides nothing when a nested [ arrives before the closing ]", () => {
+		const get = rows([
+			["suggest: [ A | B |…", false],
+			["  project  [Opus 5.5] • main", false],
+		]);
+		expect(continuationRowsAfterSuggest(0, 2, get)).toEqual([]);
+	});
+
+	it("hides a token that closes within the bound, and none that closes later", () => {
+		const screen = (wraps: number): Array<[string, boolean]> => [
+			["suggest: [ A |", false],
+			...Array.from({ length: wraps - 1 }, (): [string, boolean] => ["  B |", false]),
+			["  C ]", false],
+		];
+		expect(continuationRowsAfterSuggest(0, 9, rows(screen(8)))).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+		expect(continuationRowsAfterSuggest(0, 10, rows(screen(9)))).toEqual([]);
+	});
+
+	// catches: a complete token shown in pieces while its "]" is below the viewport
+	it("keeps the rows hidden when the known rows end before the closing ]", () => {
+		const get = rows([
+			["suggest: [ A |", false],
+			["B |", true],
+			["C ]", true],
+		]);
+		expect(continuationRowsAfterSuggest(0, 2, get)).toEqual([1]);
+		const notLoaded = (i: number) => (i === 2 ? null : get(i));
+		expect(continuationRowsAfterSuggest(0, 3, notLoaded)).toEqual([1]);
+	});
+
+	// catches: a narrow pane or a token still being written showing its tail without its head
+	it("hides every row the terminal wrapped, however many, closed or not", () => {
+		const closed = rows([
+			["suggest: [ A |", false],
+			...Array.from({ length: 6 }, (): [string, boolean] => ["B |", true]),
+			["C ]", true],
+		]);
+		expect(continuationRowsAfterSuggest(0, 8, closed)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+		const open = rows([
+			["suggest: [ A |", false],
+			["suggest: marker | B", true],
+			["", false],
+			["  project  [Opus 5.5] • main", false],
+		]);
+		expect(continuationRowsAfterSuggest(0, 4, open)).toEqual([1]);
+	});
+
+	// catches: the second row flashing while the agent still writes the token
+	it("hides the rows of an unfinished token up to the blank row, nothing below it", () => {
+		const get = rows([
+			["  suggest: [ Run the tests | Open the", false],
+			["  pull request | St", false],
+			["", false],
+			["❯ ", false],
+			["  project  [Opus 5.5] • main", false],
+		]);
+		expect(continuationRowsAfterSuggest(0, 5, get)).toEqual([1]);
+	});
+
+	it("hides a row whose item holds a bracket pair before the closing ]", () => {
+		const get = rows([
+			["  suggest: [ Run A |", false],
+			["  fix arr[0] ]", false],
+			["  project  [Opus 5.5] • main", false],
+		]);
+		expect(continuationRowsAfterSuggest(0, 3, get)).toEqual([1]);
+	});
+
+	it("hides an indented item that starts with a prompt or bullet glyph", () => {
+		const get = rows([
+			["● suggest: [ Run tests | Open Settings", false],
+			["  › Terminal | Stop ]", false],
+		]);
+		expect(continuationRowsAfterSuggest(0, 2, get)).toEqual([1]);
+	});
+
+	it("hides only terminal-wrapped rows when the anchor itself holds a second [", () => {
+		const get = rows([
+			["suggest: [ Fix [#12 | Port it |…", false],
+			["  value is x]", false],
+		]);
+		expect(continuationRowsAfterSuggest(0, 2, get)).toEqual([]);
+		// The terminal wrapped the second row, so it is part of the anchor's line.
+		const wrapped = rows([
+			["suggest: [ Fix [#12 | Port", false],
+			["it | Stop ]", true],
+		]);
+		expect(continuationRowsAfterSuggest(0, 2, wrapped)).toEqual([1]);
+	});
+
+	it.each([
+		["a bulleted intent", "● intent: update list (List)"],
+		["an agent output row", "● The list is updated"],
+		["the prompt", "❯ remove the stray ]"],
+		["a suggest keyword alone on its row", "suggest:"],
+		["an answer", "💬 The fix is in item 2"],
+		["a code block", "```"],
+	])("hides nothing when %s follows without a blank row", (_name, next) => {
+		const get = rows([
+			["suggest: [ A | B |…", false],
+			["────────", false],
+			[next, false],
+			["  see item 3]", false],
+		]);
+		expect(continuationRowsAfterSuggest(0, 4, get)).toEqual([]);
+	});
+
 	it("handles empty buffer past the anchor", () => {
 		const get = rows([["suggest: [ A | B ]", false]]);
 		expect(continuationRowsAfterSuggest(0, 1, get)).toEqual([]);
@@ -203,6 +322,28 @@ describe("planSuggestOverlay", () => {
 			{ row: 1, kind: "continuation" },
 			{ row: 2, kind: "continuation" },
 		]);
+	});
+
+	// catches: the input box and the status line vanishing below a truncated recap
+	it("keeps the input box visible below a truncated suggest row", () => {
+		const screen: Array<[string, boolean]> = [
+			["※ recap: The export is done.", false],
+			["", false],
+			["  suggest: [ Add the reviewer | Port the fix |…", false],
+			["", false],
+			["❯ test", false],
+			["", false],
+			["* Burrowing… (4s)", false],
+			["", false],
+			["────────", false],
+			["❯ ", false],
+			["────────", false],
+			["  project  [Opus 5.5] • main", false],
+			["  auto mode on", false],
+		];
+		const hidden = hiddenMarkerRows(planSuggestOverlay(screen.length, rows(screen)).blocks);
+		// Only the marker row and the one blank separator behind it.
+		expect([...hidden]).toEqual([2, 3]);
 	});
 
 	it("has an empty key when nothing needs masking", () => {
