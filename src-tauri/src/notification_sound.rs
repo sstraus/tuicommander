@@ -470,10 +470,13 @@ fn open_capped(path: &Path) -> Result<CappedSource<FileSource>, String> {
 }
 
 /// Choose the user's file when it is set and has audio, else the built-in tone.
-/// A moved, broken or empty file must never silence the notification.
+/// A moved, broken or empty file must never silence the notification. That
+/// includes a file the decoder panics on, such as a WAV with sample rate 0.
 fn select_playback(sound: NotificationSound, file: Option<&Path>) -> Playback {
     if let Some(path) = file {
-        match open_capped(path) {
+        match std::panic::catch_unwind(|| open_capped(path))
+            .unwrap_or_else(|_| Err("decoder panicked".to_string()))
+        {
             Ok(source) => return Playback::File(source),
             Err(error) => tracing::warn!(
                 source = "notification_sound",
@@ -870,6 +873,20 @@ mod tests {
                 "{name} has no audio and must play the tone"
             );
         }
+    }
+
+    // Catches: a decoder panic ending the playback thread, so that neither the
+    // file nor the tone plays.
+    #[test]
+    fn a_file_the_decoder_panics_on_falls_back_to_the_built_in_tone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut bytes = wav_bytes(8_000, 0.1);
+        bytes[24..28].copy_from_slice(&0u32.to_le_bytes()); // sample rate
+        let path = write_file(&dir, "rate-zero.wav", &bytes);
+        assert!(matches!(
+            select_playback(NotificationSound::Question, Some(&path)),
+            Playback::Tones(_)
+        ));
     }
 
     #[test]
