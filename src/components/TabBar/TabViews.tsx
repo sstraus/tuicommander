@@ -1,4 +1,4 @@
-import { type Component, createSignal, For, Show } from "solid-js";
+import { type Component, createEffect, createSignal, For, Show } from "solid-js";
 import { t } from "../../i18n";
 import { diffTabsStore } from "../../stores/diffTabs";
 import { editorTabsStore } from "../../stores/editorTabs";
@@ -126,10 +126,18 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 		else props.onSelect(props.id);
 	};
 
-	// Measured when the pointer enters: a name the tab cuts goes into the tooltip.
-	// Only the name counts, not the prefix and the badges beside it.
+	// A name the tab cuts goes into the tooltip. Only the name counts, not the prefix and
+	// the badges beside it. Measured while the pointer is over the tab, again on a rename.
 	let nameEl: HTMLSpanElement | undefined;
 	const [nameCut, setNameCut] = createSignal(false);
+	createEffect(() => {
+		if (!hovered() || props.isEditing || !terminal()?.name) return;
+		const box = nameEl?.parentElement;
+		if (!nameEl || !box) return;
+		// A badge that overflows brings the "…" (at most 1em wide), which can hide the end of the name.
+		const dots = box.scrollWidth > box.clientWidth ? Number.parseFloat(getComputedStyle(box).fontSize) || 0 : 0;
+		setNameCut(nameEl.getBoundingClientRect().right > box.getBoundingClientRect().right - dots);
+	});
 	const title = () => {
 		const term = terminal();
 		const handle = term?.alias ?? `Terminal ${props.index + 1}`;
@@ -169,11 +177,7 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 				onContextMenu={(event) => props.onContextMenu(event, props.id)}
 				title={title()}
 				onPointerDown={(event) => !props.isEditing && props.onPointerDown(event, props.id)}
-				onMouseEnter={() => {
-					setHovered(true);
-					const box = nameEl?.parentElement;
-					setNameCut(!!nameEl && !!box && nameEl.getBoundingClientRect().right > box.getBoundingClientRect().right);
-				}}
+				onMouseEnter={() => setHovered(true)}
 				onMouseLeave={() => setHovered(false)}
 				onDblClick={(event) => {
 					event.stopPropagation();

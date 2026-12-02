@@ -840,16 +840,20 @@ describe("TabBar", () => {
 	});
 
 	// Catches: a name the tab cuts that can never be read in full, and a short name
-	// ("Claude Code") repeated in the tooltip because a badge beside it is cut.
+	// ("Claude Code") repeated in the tooltip because a badge beside it is cut. Also: a name
+	// whose end lies under the "…" of an overflowing badge, and a rename under the pointer.
 	it("puts the full name into the tooltip only when the tab cuts it", () => {
 		const long = addTerminal({ name: "Security review of every customer package" });
 		const short = addTerminal({ name: "Claude Code" });
 		terminalsStore.update(short, { alias: "tc-2" });
 		terminalsStore.update(short, { standby: true });
-		// The box ends at 180px. The badge of the short tab runs past it, its name does not.
+		const covered = addTerminal({ name: "Ends under the dots" });
+		terminalsStore.update(covered, { standby: true });
+		// The box ends at 180px. The badges run past it, the names of the last two tabs do not.
 		vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockReturnValue(300);
 		vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-			const right = this.classList.contains("tabName") ? 180 : this.textContent === "Claude Code" ? 80 : 300;
+			const ends: Record<string, number> = { "Claude Code": 80, "Ends under the dots": 175 };
+			const right = this.classList.contains("tabName") ? 180 : (ends[this.textContent ?? ""] ?? 300);
 			return new DOMRect(0, 0, right, 20);
 		});
 		try {
@@ -863,11 +867,15 @@ describe("TabBar", () => {
 				/>
 			));
 			const tab = (id: string) => container.querySelector(`[data-tab-id="${id}"]`)!;
-			for (const id of [long, short]) fireEvent.mouseEnter(tab(id));
+			for (const box of container.querySelectorAll<HTMLElement>(".tabName")) box.style.fontSize = "13px";
+			for (const id of [long, short, covered]) fireEvent.mouseEnter(tab(id));
 			expect(tab(long).getAttribute("title")).toBe(
 				`Security review of every customer package\nTerminal 1 (${getModifierSymbol()}1)`,
 			);
 			expect(tab(short).getAttribute("title")).toBe(`tc-2 (${getModifierSymbol()}2)`);
+			expect(tab(covered).getAttribute("title")).toContain("Ends under the dots\n");
+			terminalsStore.update(short, { name: "A new name that the tab cuts" });
+			expect(tab(short).getAttribute("title")).toContain("A new name that the tab cuts\n");
 		} finally {
 			vi.restoreAllMocks();
 		}
