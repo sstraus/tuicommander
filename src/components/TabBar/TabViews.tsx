@@ -127,6 +127,7 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 	};
 
 	// Measured when the pointer enters: a name the tab cuts goes into the tooltip.
+	// Only the name counts, not the prefix and the badges beside it.
 	let nameEl: HTMLSpanElement | undefined;
 	const [nameCut, setNameCut] = createSignal(false);
 	const title = () => {
@@ -170,7 +171,8 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 				onPointerDown={(event) => !props.isEditing && props.onPointerDown(event, props.id)}
 				onMouseEnter={() => {
 					setHovered(true);
-					setNameCut(!!nameEl && nameEl.scrollWidth > nameEl.clientWidth);
+					const box = nameEl?.parentElement;
+					setNameCut(!!nameEl && !!box && nameEl.getBoundingClientRect().right > box.getBoundingClientRect().right);
 				}}
 				onMouseLeave={() => setHovered(false)}
 				onDblClick={(event) => {
@@ -190,11 +192,11 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 				<Show
 					when={props.isEditing}
 					fallback={
-						<span class={s.tabName} ref={(el) => (nameEl = el)}>
+						<span class={s.tabName}>
 							<Show when={terminal()?.isExternallyCreated && terminal()?.agentType}>
 								<span class={s.ptyPrefix}>PTY · </span>
 							</Show>
-							{terminal()?.name}
+							<span ref={(el) => (nameEl = el)}>{terminal()?.name}</span>
 							<Show when={terminal()?.providerRecovery}>
 								<span> · recovering</span>
 							</Show>

@@ -840,14 +840,17 @@ describe("TabBar", () => {
 	});
 
 	// Catches: a name the tab cuts that can never be read in full, and a short name
-	// ("Claude Code") repeated in the tooltip although the tab shows all of it.
+	// ("Claude Code") repeated in the tooltip because a badge beside it is cut.
 	it("puts the full name into the tooltip only when the tab cuts it", () => {
 		const long = addTerminal({ name: "Security review of every customer package" });
 		const short = addTerminal({ name: "Claude Code" });
 		terminalsStore.update(short, { alias: "tc-2" });
-		vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(180);
-		vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockImplementation(function (this: HTMLElement) {
-			return this.textContent?.includes("Security review") ? 300 : 180;
+		terminalsStore.update(short, { standby: true });
+		// The box ends at 180px. The badge of the short tab runs past it, its name does not.
+		vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockReturnValue(300);
+		vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+			const right = this.classList.contains("tabName") ? 180 : this.textContent === "Claude Code" ? 80 : 300;
+			return new DOMRect(0, 0, right, 20);
 		});
 		try {
 			const { container } = render(() => (
