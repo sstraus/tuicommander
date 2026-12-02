@@ -28,6 +28,8 @@ Manual checks that need a live build, a phone, Windows or Boss's eye. The list i
 
 ## Other areas
 
+- [ ] Markdown tables keep whole words (#173): open a Markdown file with a table that has short first columns and long sentences in the others. Each short value stays on one line. Narrow the pane until the table no longer fits: only the table scrolls sideways. Add a whole-block comment to the table, then hover it: the bar shows left of the table and the cells do not move.
+
 - [misc-1.md](to-test/misc-1.md) — 37 items
 - [misc-2.md](to-test/misc-2.md) — 23 items
 - [misc-3.md](to-test/misc-3.md) — 13 items

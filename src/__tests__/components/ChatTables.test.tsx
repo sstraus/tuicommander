@@ -79,6 +79,23 @@ it("refreshes streamed tables and leaves non-chat consumers unchanged", async ()
 	await Promise.resolve();
 	expect(plain.container.querySelector(".chat-table")).toBeNull();
 });
+// Catches: document table cells inheriting break-word, so the table layout squeezes a short
+// column to one letter per line, and the document tables' own scroll box reaching chat tables.
+it("keeps whole words in document table cells and leaves chat tables their layout", async () => {
+	const style = document.createElement("style");
+	style.dataset.chatTableTest = "";
+	style.textContent = readFileSync(resolve(process.cwd(), "src/components/ui/markdown-content.css"), "utf8");
+	document.head.append(style);
+	const source = "| Nr | Paket |\n| --- | --- |\n| F1 | interaktiv.workingcopy |";
+	const doc = render(() => <ContentRenderer content={source} />);
+	const chat = render(() => <ContentRenderer content={source} tableActions={{ copy: vi.fn(), open: vi.fn() }} />);
+	await Promise.resolve();
+	const docTable = doc.container.querySelector("table")!;
+	expect(getComputedStyle(docTable).display).toBe("block");
+	expect(getComputedStyle(docTable).maxWidth).toBe("100%");
+	for (const cell of docTable.querySelectorAll("th, td")) expect(getComputedStyle(cell).wordBreak).toBe("normal");
+	expect(getComputedStyle(chat.container.querySelector("table")!).display).not.toBe("block");
+});
 // Catches: code-fenced examples or raw HTML tables stealing another table's source.
 it("maps only Markdown tables and preserves quoted container source", () => {
 	const raw = "| A | B |\n| --- | --- |\n| one | two |";

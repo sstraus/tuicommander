@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixes
+
+- Markdown tables no longer squeeze short columns to one letter per line. Cells keep whole words, and a table too wide for the pane scrolls on its own (#173).
+
 ## [2.1.2] - 2026-11-19
 
 ### AI Chat and agent spawning

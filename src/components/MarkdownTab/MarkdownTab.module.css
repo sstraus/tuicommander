@@ -43,6 +43,12 @@
   pointer-events: none;
 }
 
+/* A document table clips the rule, so it draws it as a shadow, which leaves the
+   box in place (see the commented table in markdown-content.css). */
+.content :global(table.tweak-block-target:not([data-raw-table])) {
+  box-shadow: -2px 0 0 color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
 .agentActions {
   composes: toolbar from "../ui/FormControls.module.css";
   margin-left: auto;
