@@ -7,6 +7,7 @@
 //! On desktop the user may pick a WAV or Ogg Vorbis file per notification type.
 //! The file plays instead of the tone, capped at [`MAX_SOUND_FILE_DURATION`];
 //! a file that cannot be opened or decoded falls back to the built-in tone.
+//! A new sound ends the one still playing, so sounds never overlap.
 
 use rodio::cpal::traits::HostTrait;
 use rodio::{DeviceTrait, Player, Source};
@@ -16,6 +17,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::num::NonZero;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -28,6 +30,8 @@ const OUTPUT_SETTLE_DURATION: Duration = Duration::from_millis(100);
 pub(crate) const MAX_SOUND_FILE_DURATION: Duration = Duration::from_secs(4);
 /// Fade before the cut, so a file longer than the cap ends without a click.
 const SOUND_FILE_CUT_FADE: Duration = Duration::from_millis(150);
+/// Fade of a sound that a newer one ends, so the change has no click.
+const NEXT_SOUND_FADE: Duration = Duration::from_millis(20);
 
 /// Notification sound types — mirrors the TypeScript `NotificationSound` union.
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
@@ -449,6 +453,97 @@ impl<S: Source> Source for CappedSource<S> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// One sound at a time
+// ---------------------------------------------------------------------------
+
+/// Number of the newest sound. An older sound sees a higher number and ends.
+static NEWEST_SOUND: AtomicU64 = AtomicU64::new(0);
+
+/// A sound's place in the order of sounds.
+#[derive(Clone, Copy)]
+struct Turn {
+    newest: &'static AtomicU64,
+    number: u64,
+}
+
+impl Turn {
+    /// Become the newest sound. Every sound before it ends.
+    fn take(newest: &'static AtomicU64) -> Self {
+        Self {
+            newest,
+            number: newest.fetch_add(1, Ordering::Relaxed) + 1,
+        }
+    }
+
+    fn is_over(self) -> bool {
+        self.newest.load(Ordering::Relaxed) != self.number
+    }
+}
+
+/// Plays a source until a newer sound starts. Then the source fades out over
+/// `fade` and ends. The limit between two notifications is shorter than a
+/// sound file may play, so the limit alone does not prevent an overlap.
+struct UntilNextSound<S> {
+    inner: S,
+    turn: Turn,
+    /// Seconds.
+    fade: f64,
+    gain: f64,
+    started: bool,
+}
+
+impl<S: Source> UntilNextSound<S> {
+    fn new(inner: S, turn: Turn, fade: Duration) -> Self {
+        Self {
+            inner,
+            turn,
+            fade: fade.as_secs_f64(),
+            gain: 1.0,
+            started: false,
+        }
+    }
+}
+
+impl<S: Source> Iterator for UntilNextSound<S> {
+    type Item = rodio::Sample;
+
+    fn next(&mut self) -> Option<rodio::Sample> {
+        if self.turn.is_over() {
+            // A later note of the same tone sequence must not start at all.
+            if !self.started {
+                return None;
+            }
+            let samples_per_second =
+                f64::from(self.inner.sample_rate().get()) * f64::from(self.inner.channels().get());
+            self.gain -= 1.0 / (self.fade * samples_per_second);
+            if self.gain <= 0.0 {
+                return None;
+            }
+        }
+        self.started = true;
+        Some(self.inner.next()? * self.gain as rodio::Sample)
+    }
+}
+
+impl<S: Source> Source for UntilNextSound<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+}
+
 /// What one notification plays.
 enum Playback {
     File(CappedSource<FileSource>),
@@ -527,15 +622,11 @@ pub(crate) fn list_output_devices() -> Result<Vec<AudioOutputDevice>, String> {
 pub(crate) use tuic_core::audio_output::resolve_output_stream;
 
 /// Queue a built-in tone sequence at the given volume.
-fn append_tones(player: &Player, seq: &SoundSequence, volume: f32) {
+fn append_tones(player: &Player, seq: &SoundSequence, volume: f32, turn: Turn) {
     let volume = volume * seq.gain;
     for (i, note) in seq.notes.iter().enumerate() {
-        player.append(EnvelopedTone::new(
-            note.frequency,
-            note.duration,
-            volume,
-            note.waveform,
-        ));
+        let tone = EnvelopedTone::new(note.frequency, note.duration, volume, note.waveform);
+        player.append(UntilNextSound::new(tone, turn, NEXT_SOUND_FADE));
         // Insert silence gap between notes (not after the last one)
         if i < seq.notes.len() - 1 && !seq.gap.is_zero() {
             player.append(
@@ -554,7 +645,7 @@ fn append_tones(player: &Player, seq: &SoundSequence, volume: f32) {
 /// Volume is 0.0-1.0. `device_name` selects a specific output device;
 /// `None` uses the system default. `file` is the user's sound file for this
 /// type; `None` plays the built-in tone. Returns immediately; audio plays
-/// asynchronously on a short-lived thread.
+/// asynchronously on a short-lived thread. A sound that is still playing ends.
 pub(crate) fn play(
     sound: NotificationSound,
     volume: f32,
@@ -562,6 +653,9 @@ pub(crate) fn play(
     file: Option<String>,
 ) {
     let volume = volume.clamp(0.0, 1.0);
+    // Taken here, not on the thread: the order of the calls decides which sound
+    // is the newest, however long each file takes to open.
+    let turn = Turn::take(&NEWEST_SOUND);
     std::thread::spawn(move || {
         let Some(stream) = resolve_output_stream(device_name.as_deref()) else {
             tracing::warn!(source = "notification_sound", "Failed to open audio output");
@@ -570,8 +664,12 @@ pub(crate) fn play(
         let player = Player::connect_new(stream.mixer());
 
         match select_playback(sound, file.as_deref().map(Path::new)) {
-            Playback::File(source) => player.append(source.amplify(volume)),
-            Playback::Tones(seq) => append_tones(&player, &seq, volume),
+            Playback::File(source) => player.append(UntilNextSound::new(
+                source.amplify(volume),
+                turn,
+                NEXT_SOUND_FADE,
+            )),
+            Playback::Tones(seq) => append_tones(&player, &seq, volume, turn),
         }
 
         // The audible source ends at exactly zero, then the stream remains open
@@ -887,6 +985,43 @@ mod tests {
             select_playback(NotificationSound::Question, Some(&path)),
             Playback::Tones(_)
         ));
+    }
+
+    // Catches: two sounds playing on top of each other when the second starts
+    // before the first has ended, or the first ending with a click.
+    #[test]
+    fn a_new_sound_fades_out_the_one_still_playing() {
+        static NEWEST: AtomicU64 = AtomicU64::new(0);
+        let fade = Duration::from_millis(20);
+        let sine = || rodio::source::SineWave::new(440.0);
+        let mut first = UntilNextSound::new(sine(), Turn::take(&NEWEST), fade);
+        let before: Vec<f32> = first.by_ref().take(4_800).collect();
+        let reference: Vec<f32> = sine().take(4_800).collect();
+        assert_eq!(before, reference, "unchanged while it is the newest");
+
+        let second = UntilNextSound::new(sine(), Turn::take(&NEWEST), fade);
+        // Bounded, so a source that never ends fails instead of hanging.
+        let rest: Vec<f32> = first.take(48_000).collect();
+        // 20 ms at 48 kHz, one channel.
+        assert!(rest.len().abs_diff(960) <= 1, "{} samples", rest.len());
+        for sample in &rest[rest.len() - 10..] {
+            assert!(sample.abs() < 0.02, "end sample {sample} not faded");
+        }
+        let after: Vec<f32> = second.take(4_800).collect();
+        assert_eq!(after, reference, "the newest sound plays unchanged");
+    }
+
+    // Catches: the remaining notes of a tone sequence playing under the new sound.
+    #[test]
+    fn notes_that_have_not_started_are_dropped_by_a_new_sound() {
+        static NEWEST: AtomicU64 = AtomicU64::new(0);
+        let waiting = UntilNextSound::new(
+            rodio::source::SineWave::new(440.0),
+            Turn::take(&NEWEST),
+            Duration::from_millis(20),
+        );
+        Turn::take(&NEWEST);
+        assert_eq!(waiting.take(48_000).count(), 0);
     }
 
     #[test]
