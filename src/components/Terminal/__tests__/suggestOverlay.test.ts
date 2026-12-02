@@ -159,6 +159,24 @@ describe("continuationRowsAfterSuggest", () => {
 		expect(continuationRowsAfterSuggest(0, 3, get)).toEqual([1]);
 	});
 
+	it("hides only terminal-wrapped rows when one of them holds a second [", () => {
+		const get = rows([
+			["suggest: [ A |", false],
+			["Fix [#12 | Port it |…", true],
+			["  value is x]", false],
+		]);
+		expect(continuationRowsAfterSuggest(0, 3, get)).toEqual([1]);
+	});
+
+	it("keeps a terminal-wrapped item with a bracket pair part of the list", () => {
+		const get = rows([
+			["suggest: [ Run A |", false],
+			["fix arr[0] | Port", true],
+			["  it ]", false],
+		]);
+		expect(continuationRowsAfterSuggest(0, 3, get)).toEqual([1, 2]);
+	});
+
 	it("hides an indented item that starts with a prompt or bullet glyph", () => {
 		const get = rows([
 			["● suggest: [ Run tests | Open Settings", false],

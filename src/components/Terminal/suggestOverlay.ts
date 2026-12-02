@@ -256,8 +256,8 @@ export function continuationRowsAfterSuggest(
 	const anchor = getRow(anchorIndex);
 	// Single-line bracketed suggest closes on the anchor row.
 	if (!anchor || anchor.text.includes("]")) return [];
-	// A second `[` is not a list, so no row the agent wrapped can belong to it.
-	const open = OPEN_SUGGEST_RE.test(anchor.text);
+	// A second open `[` is not a list, so no row the agent wrapped can belong to it.
+	let open = OPEN_SUGGEST_RE.test(anchor.text);
 	const hidden: number[] = [];
 	// Leading rows of `hidden` that the terminal wrapped from the anchor's line.
 	let softRows = 0;
@@ -269,6 +269,7 @@ export function continuationRowsAfterSuggest(
 		const closes = text.includes("]") && !text.includes("[");
 		if (row.isWrapped && softRows === hidden.length) {
 			softRows++;
+			if (text.includes("[")) open = false;
 		} else if (
 			!open ||
 			i > anchorIndex + MAX_TAIL_ROWS ||
