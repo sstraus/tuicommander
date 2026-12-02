@@ -716,6 +716,7 @@ Add-time secrets travel in an optional write-only `credentials` array on the sav
 | `sounds.error` | `bool` | `true` | Play on error |
 | `sounds.completion` | `bool` | `true` | Play on completion |
 | `sounds.warning` | `bool` | `true` | Play on warning |
+| `sound_files.<type>` | `Option<String>` | `None` | Desktop only: local WAV or Ogg Vorbis file played instead of the built-in tone for `question`, `error`, `completion`, `warning`, `info` or `attention`; omitted when `None`. Playback stops after 4 seconds; an unreadable file plays the tone. `POST /system/notification-sound` never takes a file |
 | `silence_remote_completions` | `bool` | `true` | Mute sounds and OS notices for parented sessions; retain the completion-chime mute for unparented HTTP/MCP sessions |
 | `toasts_in_bell` | `bool` | `true` | Mirror every toast into the toolbar bell, under a MESSAGES section |
 | `pr_native_notifications` | `bool` | `true` | OS notification for PR ready / CI failed / changes requested / merged transitions |

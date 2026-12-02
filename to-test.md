@@ -53,6 +53,8 @@ Manual checks that need a live build, a phone, Windows or Boss's eye. The list i
 
 ## Voice, dictation, audio and Telegram
 
+- [ ] Custom notification sounds (#169): in Settings → Notifications choose a WAV file for Question and an Ogg Vorbis file for Completion with the sound picker (**Choose file…**). ▶ plays each file at the master volume on the chosen output device; a real agent question and a finished task play the same files. A file longer than 4 seconds stops at 4 seconds without a click. Press ▶ again, or ▶ on another row, while a file plays: it fades out and only the new sound plays. Cancel the file dialog: the picker keeps the current sound. Rename the file on disk: the next notification plays the built-in tone and the log shows one warning. **Built-in tone** restores the tone. Open the same host in a browser: the rows show the tone pattern instead of the picker and the tones are unchanged.
+
 - [voice-telegram-1.md](to-test/voice-telegram-1.md) — 27 items
 - [voice-telegram-2.md](to-test/voice-telegram-2.md) — 26 items
 - [voice-telegram-3.md](to-test/voice-telegram-3.md) — 22 items

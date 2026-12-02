@@ -24,6 +24,10 @@ export interface NotificationConfig {
 	enabled: boolean;
 	volume: number; // 0.0 to 1.0
 	sounds: Record<NotificationSound, boolean>;
+	/** Desktop only: a local WAV or Ogg Vorbis file played instead of the
+	 *  built-in tone. A missing entry or `null` keeps the tone, which Rust also
+	 *  plays when the file cannot be read. Browser and mobile ignore it. */
+	sound_files: Partial<Record<NotificationSound, string | null>>;
 	audio_device: string | null;
 	/** Mute sounds and native notices for parented sessions. Also retains the
 	 *  legacy completion-chime mute for unparented MCP/HTTP-created sessions.
@@ -49,6 +53,7 @@ export const DEFAULT_NOTIFICATION_CONFIG: NotificationConfig = {
 		info: true,
 		attention: true,
 	},
+	sound_files: {},
 	audio_device: null,
 	silence_remote_completions: true,
 	toasts_in_bell: true,
@@ -93,10 +98,13 @@ export class NotificationManager {
 
 		try {
 			if (isTauri()) {
+				// The Test button takes this same path (only `force` differs), so a
+				// preview always sounds like the real notification.
 				await invoke("play_notification_sound", {
 					sound,
 					volume: this.config.volume,
 					device: this.config.audio_device,
+					file: this.config.sound_files[sound] ?? null,
 				});
 			} else {
 				playWebAudioTone(sound, this.config.volume);
