@@ -323,7 +323,7 @@ jobs:
           TAG="v${VERSION}"
 
           # Extract changelog section for this version
-          SCRATCH="${RUNNER_TEMP}/tuic-tests"
+          SCRATCH="${RUNNER_TEMP:?}/tuic-tests"
           mkdir -p "${SCRATCH}"
           awk "/^## \[${VERSION}\]/{found=1; next} /^## \[/{if(found) exit} found" CHANGELOG.md > "${SCRATCH}/changelog-section.md"
 
