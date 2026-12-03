@@ -79,8 +79,29 @@ impl NativeHost {
         })
     }
 
+    /// The socket the IPC server actually bound, including collision fallbacks.
+    /// Recomputing it from config could name another instance's socket.
+    pub(super) fn instance_socket(&self) -> Option<std::path::PathBuf> {
+        #[cfg(unix)]
+        {
+            let state = self.state.upgrade()?;
+            let socket = state.bound_socket_path.read().clone();
+            (!socket.as_os_str().is_empty()).then_some(socket)
+        }
+        #[cfg(not(unix))]
+        None
+    }
+
     pub(super) fn script(
+        &self,
         bound: &NativeBinding,
+    ) -> Result<super::super::neutral_script::ScriptAdapter, String> {
+        Self::script_for(bound, self.instance_socket())
+    }
+
+    pub(super) fn script_for(
+        bound: &NativeBinding,
+        instance_socket: Option<std::path::PathBuf>,
     ) -> Result<super::super::neutral_script::ScriptAdapter, String> {
         let parent = bound
             .store
@@ -90,6 +111,7 @@ impl NativeHost {
         Ok(super::super::neutral_script::ScriptAdapter {
             runs_db: bound.store.database_path().into(),
             input_directory: parent.join("neutral-script-inputs"),
+            instance_socket,
         })
     }
 

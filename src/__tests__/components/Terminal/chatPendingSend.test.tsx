@@ -13,7 +13,6 @@ vi.mock("../../../hooks/usePty", () => ({
 		removeQueuedCommand: pending.remove,
 		resize: vi.fn(),
 		close: vi.fn(),
-		getKittyFlags: vi.fn().mockResolvedValue(0),
 	}),
 }));
 vi.mock("../../../transport", async (importOriginal) => ({

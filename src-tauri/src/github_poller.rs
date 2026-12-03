@@ -31,6 +31,85 @@ fn emit_window<T: Serialize + Clone>(state: &AppState, event: &str, payload: T) 
     let _ = (state, event, payload);
 }
 
+/// Last successful PR and issue lists per repository.
+///
+/// A client store is empty after a webview reload and fills only from poller
+/// events. This copy lets a (re)subscribing client get its lists back at once,
+/// so a failed poll round leaves the lists as they were instead of blank.
+/// It lives outside the poller task because a client can stop and restart it.
+/// Retention: entries leave when their path leaves the monitored set.
+#[derive(Default)]
+pub(crate) struct LastGoodSnapshots {
+    prs: HashMap<String, Vec<BranchPrStatus>>,
+    issues: HashMap<String, Vec<crate::github::GitHubIssue>>,
+}
+
+impl LastGoodSnapshots {
+    fn retain_paths(&mut self, paths: &[String]) {
+        let retained: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        self.prs.retain(|path, _| retained.contains(path.as_str()));
+        self.issues
+            .retain(|path, _| retained.contains(path.as_str()));
+    }
+}
+
+fn emit_pr_update(state: &AppState, repo_path: String, statuses: Vec<BranchPrStatus>) {
+    emit_window(
+        state,
+        "github-pr-update",
+        PrUpdatePayload {
+            repo_path: repo_path.clone(),
+            statuses: statuses.clone(),
+        },
+    );
+    let _ = state.event_bus.send(AppEvent::GitHubPrUpdate {
+        repo_path,
+        statuses,
+    });
+}
+
+fn emit_issues_update(
+    state: &AppState,
+    repo_path: String,
+    issues: Vec<crate::github::GitHubIssue>,
+) {
+    emit_window(
+        state,
+        "github-issues-update",
+        IssuesUpdatePayload {
+            repo_path: repo_path.clone(),
+            issues: issues.clone(),
+        },
+    );
+    let _ = state
+        .event_bus
+        .send(AppEvent::GitHubIssuesUpdate { repo_path, issues });
+}
+
+/// Send the last successful lists of `paths` to a (re)subscribing client.
+fn replay_last_good(state: &AppState, paths: &[String]) {
+    // Copy out first: no lock is held across an emit.
+    let (prs, issues): (Vec<_>, Vec<_>) = {
+        let last_good = state.github.last_good.read();
+        (
+            paths
+                .iter()
+                .filter_map(|path| Some((path.clone(), last_good.prs.get(path)?.clone())))
+                .collect(),
+            paths
+                .iter()
+                .filter_map(|path| Some((path.clone(), last_good.issues.get(path)?.clone())))
+                .collect(),
+        )
+    };
+    for (repo_path, statuses) in prs {
+        emit_pr_update(state, repo_path, statuses);
+    }
+    for (repo_path, issues) in issues {
+        emit_issues_update(state, repo_path, issues);
+    }
+}
+
 // ---------------------------------------------------------------------------
 pub(crate) use tuic_git::github_poller::{PrTransition, detect_transitions};
 
@@ -204,10 +283,10 @@ async fn poll_loop(
                 pending_poll_at = None;
                 let rate_budget = crate::github::min_rate_budget(&state);
                 let batch = if pending_poll_paths.is_empty() { &paths } else { &pending_poll_paths };
-                let finished = poll_batch_or_stop(
+                let finished = Box::pin(poll_batch_or_stop(
                     &stop,
                     poll_batch(&state, batch, false, &issue_filter, pr_hide_drafts, &mut ps),
-                )
+                ))
                 .await;
                 if !finished {
                     break;
@@ -225,10 +304,10 @@ async fn poll_loop(
                     let hot = state.hot_repo_paths.read();
                     tiered_paths(&paths, &ps.last_changed, poll_cycle, &hot)
                 };
-                let finished = poll_batch_or_stop(
+                let finished = Box::pin(poll_batch_or_stop(
                     &stop,
                     poll_batch(&state, &batch_paths, startup, &issue_filter, pr_hide_drafts, &mut ps),
-                )
+                ))
                 .await;
                 if !finished {
                     break;
@@ -268,12 +347,14 @@ async fn poll_loop(
                         client_paths = new_paths;
                         paths = merged_paths(&client_paths, &ps.intake_paths);
                         ps.retain_paths(&paths);
+                        state.github.last_good.write().retain_paths(&paths);
                         pending_poll_paths.retain(|path| paths.contains(path));
                     }
                     Some(PollerCmd::SetNeutralIntakePaths(new_paths)) => {
                         ps.intake_paths = new_paths;
                         paths = merged_paths(&client_paths, &ps.intake_paths);
                         ps.retain_paths(&paths);
+                        state.github.last_good.write().retain_paths(&paths);
                         pending_poll_paths.clear();
                         ps.force_resync = true;
                         pending_poll_at = Some(tokio::time::Instant::now());
@@ -408,6 +489,9 @@ async fn poll_batch(
     pr_hide_drafts: bool,
     ps: &mut PollMutableState,
 ) {
+    if let Err(error) = crate::github::prune_repo_access_errors(state, paths).await {
+        tracing::warn!(source = "github", %error, "Repo access diagnostics were not pruned");
+    }
     let (intake, client): (Vec<_>, Vec<_>) = paths
         .iter()
         .cloned()
@@ -547,19 +631,14 @@ async fn poll_filtered_batch(
                 let emit = should_emit(ps.last_pr_updated_at.get(&repo_path), &cur_ts, force);
                 ps.last_pr_updated_at.insert(repo_path.clone(), cur_ts);
 
+                state
+                    .github
+                    .last_good
+                    .write()
+                    .prs
+                    .insert(repo_path.clone(), statuses.clone());
                 if emit {
-                    emit_window(
-                        state,
-                        "github-pr-update",
-                        PrUpdatePayload {
-                            repo_path: repo_path.clone(),
-                            statuses: statuses.clone(),
-                        },
-                    );
-                    let _ = state.event_bus.send(AppEvent::GitHubPrUpdate {
-                        repo_path,
-                        statuses,
-                    });
+                    emit_pr_update(state, repo_path, statuses);
                 }
             }
 
@@ -579,18 +658,14 @@ async fn poll_filtered_batch(
                 let emit = should_emit(ps.last_issue_updated_at.get(&repo_path), &cur_ts, force);
                 ps.last_issue_updated_at.insert(repo_path.clone(), cur_ts);
 
+                state
+                    .github
+                    .last_good
+                    .write()
+                    .issues
+                    .insert(repo_path.clone(), issues.clone());
                 if emit {
-                    emit_window(
-                        state,
-                        "github-issues-update",
-                        IssuesUpdatePayload {
-                            repo_path: repo_path.clone(),
-                            issues: issues.clone(),
-                        },
-                    );
-                    let _ = state
-                        .event_bus
-                        .send(AppEvent::GitHubIssuesUpdate { repo_path, issues });
+                    emit_issues_update(state, repo_path, issues);
                 }
             }
         }
@@ -733,6 +808,8 @@ pub(crate) fn ensure_polling(
     issue_filter: String,
     pr_hide_drafts: bool,
 ) {
+    // A failed poll round must not leave the subscribing client blank.
+    replay_last_good(state, &paths);
     let mut guard = state.github.poller.lock();
     if let Some(poller) = guard.as_ref() {
         send_poller_config(poller, paths, issue_filter, pr_hide_drafts, true);
@@ -1201,6 +1278,7 @@ mod tests {
             labels: vec![],
             is_draft: false,
             base_ref_name: "main".into(),
+            is_cross_repository: false,
             head_ref_oid: "head".into(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -1474,6 +1552,84 @@ mod tests {
         let cur: Option<String> = None;
         assert!(!should_emit(Some(&prev), &cur, false));
         assert!(should_emit(Some(&prev), &cur, true));
+    }
+
+    // Catches: a client that (re)subscribes while GitHub is failing (webview reload
+    // during an outage) staying blank until a poll round succeeds.
+    #[tokio::test]
+    async fn resubscribe_replays_the_last_successful_lists_while_polls_fail() {
+        let scratch = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _config = crate::config::set_config_dir_override(scratch.path().join("config"));
+        std::fs::create_dir_all(scratch.path().join("config")).unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            vec!["init", "--quiet"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/sstraus/tuicommander.git",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let path = repo.to_string_lossy().into_owned();
+        let fixture = crate::github::partial_tests::PollHttpFixture::start(true).await;
+        let state = Arc::clone(&fixture.state);
+        let snapshot = |events: &mut crate::app_event_bus::AppEventReceiver| {
+            let (mut prs, mut issues) = (None, None);
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    AppEvent::GitHubPrUpdate {
+                        repo_path,
+                        statuses,
+                    } if repo_path == path => prs = Some(serde_json::to_value(statuses).unwrap()),
+                    AppEvent::GitHubIssuesUpdate {
+                        repo_path,
+                        issues: list,
+                    } if repo_path == path => issues = Some(serde_json::to_value(list).unwrap()),
+                    _ => {}
+                }
+            }
+            (prs, issues)
+        };
+
+        let mut events = state.event_bus.subscribe();
+        let mut ps = PollMutableState::default();
+        poll_batch(
+            &state,
+            std::slice::from_ref(&path),
+            false,
+            "all",
+            false,
+            &mut ps,
+        )
+        .await;
+        let delivered = snapshot(&mut events);
+        assert!(
+            delivered.0.is_some() && delivered.1.is_some(),
+            "fixture: the successful round delivers both lists"
+        );
+
+        // GitHub is gone: every later round fails.
+        fixture.close().await;
+        ensure_polling(&state, vec![path.clone()], "all".into(), false);
+        assert_eq!(
+            snapshot(&mut events),
+            delivered,
+            "a subscribing client gets the last successful lists without a poll"
+        );
+        stop_poller(&state).await.unwrap();
     }
 
     // --- IPC/HTTP parity: shared poller start/config path (story 127-89ec) ----

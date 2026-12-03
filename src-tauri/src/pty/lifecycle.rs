@@ -192,6 +192,45 @@ pub(crate) fn bind_pty_identity(
     state.bind_live_pty(identity, session_id);
 }
 
+/// Undoes [`bind_pty_identity`] when a spawn fails before the session is
+/// registered (review #108): the identity map, hook generation and attachments
+/// directory it created would otherwise outlive a session that never existed.
+/// Create it before the bind and call [`Self::disarm`] once the session is
+/// stored; any earlier return (including `?`) then cleans up on drop.
+pub(crate) struct PtyBindingGuard<'a> {
+    state: &'a AppState,
+    session_id: String,
+    armed: bool,
+}
+
+impl<'a> PtyBindingGuard<'a> {
+    pub(crate) fn new(state: &'a AppState, session_id: &str) -> Self {
+        Self {
+            state,
+            session_id: session_id.to_string(),
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PtyBindingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.state.unbind_live_pty(&self.session_id);
+        self.state
+            .session_maps
+            .attachment_launch_dirs
+            .remove(&self.session_id);
+        crate::attachments::cleanup_session(&self.state.data_dir, "pty", &self.session_id);
+    }
+}
+
 /// Apply the same Claude screen choice after PTY identity defaults on IPC,
 /// HTTP and MCP paths. Caller environment is applied afterward, so an explicit
 /// Claude setting retains precedence over the TUIC opt-out.
@@ -1320,6 +1359,13 @@ pub(crate) struct SilenceState {
     /// turn owns the shell state, and a busy outside a turn means work ego
     /// still owns (a subagent or background exec): agent working, input ready.
     pub(crate) native_owned_work: bool,
+    /// A Codex Stop hook reported idle, not yet confirmed (#3160-8006). Codex
+    /// starts its Stop hooks together, and one of them can block and continue
+    /// the turn, so the TUIC hook's idle only requests the stop. The silence
+    /// timer confirms it once the screen has shown no Working row for
+    /// [`AGENT_READY_CONFIRM`]; a Working row (`Running hooks`, a continued
+    /// answer) restarts that window.
+    pub(crate) codex_stop_requested_at: Option<std::time::Instant>,
     /// Last screen classification and when it was computed, shared between the
     /// reader chunk path (which computes it fresh on every chunk) and the
     /// silence timer (which reuses this instead of re-classifying, so
@@ -1438,6 +1484,7 @@ impl SilenceState {
             evidence: TurnEvidence::default(),
             native_state: NativeActivity::Unseen,
             native_owned_work: false,
+            codex_stop_requested_at: None,
             cached_screen_activity: AgentScreenActivity::Unknown,
             last_ready_screen_offset: 0,
             last_working_screen_offset: 0,
@@ -1698,6 +1745,8 @@ impl SilenceState {
         self.screen_ready_pending_since = None;
         match state {
             SHELL_BUSY => {
+                // A new busy frame starts work; a pending Codex stop is stale.
+                self.codex_stop_requested_at = None;
                 let source = if hook_state {
                     "hook-busy"
                 } else {
@@ -1863,6 +1912,7 @@ impl SilenceState {
         self.interrupt_requested_at = None;
         self.dialog_answered_at = None;
         self.completion_declared = false;
+        self.codex_stop_requested_at = None;
         self.note_busy_evidence();
         if protocol_instrumented {
             self.evidence
@@ -2864,7 +2914,7 @@ pub(super) fn emit_shell_state(
         .session_maps
         .session_states
         .get(session_id)
-        .and_then(|s| s.agent_type.clone());
+        .and_then(|s| s.agent_type.as_deref().map(str::to_owned));
     let parsed = ParsedEvent::ShellState {
         state: shell_state.to_string(),
         agent_type,
@@ -2900,8 +2950,79 @@ pub(super) fn transition_explicit_shell_state(
         label,
         hook_state,
         || {},
-        false,
+        TransitionMode::Plain,
     );
+}
+
+/// Hold a Codex Stop-hook idle as a stop request (#3160-8006). True when held.
+///
+/// Recorded with Codex 0.169.0 (fixture `codex-0.169-stop-hook-continuation-3160`):
+/// the TUIC Stop hook's idle arrives about 0.3 s before the `Running hooks`
+/// footer, a second identical idle arrives while another Stop hook still runs,
+/// and a Stop hook that blocks continues the turn with no frame of its own. So
+/// no hook frame ends a Codex turn; [`confirm_codex_stop`] does, from the screen.
+pub(super) fn defer_codex_stop(state: &crate::state::AppState, session_id: &str) -> bool {
+    let is_codex = state
+        .session_maps
+        .session_states
+        .get(session_id)
+        .is_some_and(|session| session.agent_type.as_deref() == Some("codex"));
+    if !is_codex {
+        return false;
+    }
+    let Some(silence) = state
+        .session_maps
+        .silence_states
+        .get(session_id)
+        .map(|entry| Arc::clone(entry.value()))
+    else {
+        return false;
+    };
+    let mut silence = silence.lock();
+    if silence.native_state != NativeActivity::Busy {
+        return false;
+    }
+    silence.codex_stop_requested_at = Some(std::time::Instant::now());
+    true
+}
+
+/// Confirm a held Codex stop once the screen has shown no Working row for
+/// [`AGENT_READY_CONFIRM`]. Called by the silence timer on every tick; a
+/// Working row restarts the window. True when the stop became idle.
+pub(super) fn confirm_codex_stop(
+    state: &crate::state::AppState,
+    silence: &Arc<Mutex<SilenceState>>,
+    session_id: &str,
+    screen_activity: AgentScreenActivity,
+) -> bool {
+    let requested_at = {
+        let mut silence = silence.lock();
+        let Some(requested_at) = silence.codex_stop_requested_at else {
+            return false;
+        };
+        // The reader may have recorded a newer screen than the timer's read.
+        if screen_activity == AgentScreenActivity::Working
+            || silence.cached_screen_activity == AgentScreenActivity::Working
+        {
+            silence.codex_stop_requested_at = Some(std::time::Instant::now());
+            return false;
+        }
+        if requested_at.elapsed() < AGENT_READY_CONFIRM {
+            return false;
+        }
+        requested_at
+    };
+    let confirmed = std::cell::Cell::new(false);
+    transition_explicit_shell_state_impl(
+        state,
+        session_id,
+        SHELL_IDLE,
+        "idle",
+        true,
+        || {},
+        TransitionMode::ConfirmCodexStop(requested_at, &confirmed),
+    );
+    confirmed.get()
 }
 
 #[cfg(test)]
@@ -2920,8 +3041,20 @@ pub(super) fn transition_explicit_shell_state_with_hook<F: FnOnce()>(
         label,
         hook_state,
         before_transaction,
-        true,
+        TransitionMode::FlushOnIdle,
     );
+}
+
+/// What an explicit transition does besides the transition itself.
+#[derive(Clone, Copy)]
+enum TransitionMode<'a> {
+    Plain,
+    /// Deliver queued input synchronously after an idle edge.
+    #[cfg_attr(not(test), allow(dead_code))]
+    FlushOnIdle,
+    /// Apply only if this held Codex stop is still current and the screen is
+    /// not Working, checked under the lifecycle lock; records the outcome.
+    ConfirmCodexStop(std::time::Instant, &'a std::cell::Cell<bool>),
 }
 
 fn transition_explicit_shell_state_impl<F: FnOnce()>(
@@ -2931,7 +3064,7 @@ fn transition_explicit_shell_state_impl<F: FnOnce()>(
     label: &str,
     hook_state: bool,
     before_transaction: F,
-    flush_on_idle: bool,
+    mode: TransitionMode<'_>,
 ) {
     // A hook busy/idle transition proves the agent is no longer blocked on a
     // question, so it retracts the awaiting badge. Emit ONLY when a badge is
@@ -2963,6 +3096,21 @@ fn transition_explicit_shell_state_impl<F: FnOnce()>(
         .map(|entry| Arc::clone(entry.value()));
     let (transitioned, parent_dispatch) = {
         let mut silence_guard = silence.as_ref().map(|silence| silence.lock());
+        // A held Codex stop is confirmed inside this transaction, so a Working
+        // screen the reader recorded, a busy frame or a submission that won the
+        // lock first keeps the turn (#3160-8006).
+        if let TransitionMode::ConfirmCodexStop(requested_at, confirmed) = mode {
+            let Some(silence) = silence_guard.as_mut() else {
+                return;
+            };
+            if silence.codex_stop_requested_at != Some(requested_at)
+                || silence.cached_screen_activity == AgentScreenActivity::Working
+            {
+                return;
+            }
+            silence.codex_stop_requested_at = None;
+            confirmed.set(true);
+        }
         // OSC 133 belongs to the shell command, not a native agent turn.
         if !hook_state
             && silence_guard
@@ -2988,7 +3136,13 @@ fn transition_explicit_shell_state_impl<F: FnOnce()>(
             return;
         }
         if let Some(silence) = silence_guard.as_mut() {
+            let native_before = silence.native_state;
             silence.note_explicit_state(target, hook_state);
+            // Native authority is a snapshot input; the atom below may not
+            // move, so no shell-state event would carry the change.
+            if silence.native_state != native_before {
+                state.touch_session_inputs(session_id);
+            }
             if hook_state && target == SHELL_BUSY {
                 silence.last_hook_busy_offset = state
                     .session_maps
@@ -3040,7 +3194,7 @@ fn transition_explicit_shell_state_impl<F: FnOnce()>(
         // the stale IDLE emitted by this caller.
         if target == SHELL_IDLE {
             reevaluate_orchestrator_mail_wake(state, session_id);
-            if flush_on_idle {
+            if matches!(mode, TransitionMode::FlushOnIdle) {
                 flush_pending_injections_blocking(state, session_id);
             }
         }
@@ -3343,7 +3497,8 @@ fn retire_peer_identity(state: &AppState, tuic_session: &str) {
     state.agent_inbox_evictions.remove(tuic_session);
     state.agent_read_cursor.remove(tuic_session);
     state.active_agent_waiters.remove(tuic_session);
-    state.pending_injections.remove(tuic_session);
+    // Injection queues belong to PTY keys. Only the closing PTY's own
+    // cleanup may remove its queue, not the retirement of a peer alias.
     let _ = state
         .event_bus
         .send(crate::state::AppEvent::PeerUnregistered {
@@ -3396,7 +3551,6 @@ fn remove_live_session_state(session_id: &str, state: &AppState) {
     state.grid.watch.remove(session_id);
     state.grid.gates.remove(session_id);
     state.grid.pending_scroll.remove(session_id);
-    state.session_maps.kitty_states.remove(session_id);
     state.session_maps.terminal_replies.remove(session_id);
     state.session_maps.input_buffers.remove(session_id);
     state.session_maps.input_transactions.remove(session_id);
@@ -3975,11 +4129,13 @@ pub(crate) fn resize_session_core(
     }
     // Only now signal the child (TIOCSWINSZ → SIGWINCH): everything it repaints
     // from here on meets a grid that already wraps at the new width.
-    let entry = state
-        .session_maps
-        .sessions
-        .get(session_id)
-        .ok_or_else(|| format!("Session not found: {session_id}"))?;
+    let Some(entry) = state.session_maps.sessions.get(session_id) else {
+        // An unknown id or a racing close must not leave the lock entry created above:
+        // nothing would ever reap it (review #106).
+        drop(applied);
+        state.session_maps.resize_locks.remove(session_id);
+        return Err(format!("Session not found: {session_id}"));
+    };
     let session = entry.lock();
     session
         .master
@@ -4381,6 +4537,9 @@ pub(crate) fn close_pty_core_with_reason(
         .active_sessions
         .fetch_sub(1, Ordering::Relaxed);
     let mut session = session_mutex.into_inner();
+    // A reader parked on flow-control pause never reads again; unpark it so it
+    // sees EOF after the kill and runs its exit path (review #34).
+    session.paused.store(false, Ordering::Relaxed);
 
     tracing::info!(
         source = "session",

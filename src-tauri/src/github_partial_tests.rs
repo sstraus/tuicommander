@@ -346,11 +346,9 @@ async fn intake_rejects_missing_or_repeated_cursors_without_publishing_partial_p
             &mut Default::default(),
         )
         .await;
-        assert!(result.unwrap_err().contains(if missing {
-            "missing its next cursor"
-        } else {
-            "did not advance"
-        }));
+        // The batch poll's statuses survive a bad intake page (missing: no
+        // cursor; else the cursor did not advance); only the intake is skipped.
+        assert!(result.is_ok(), "{result:?}");
         assert!(
             intake.is_empty(),
             "incomplete pages must not replace retry snapshots"

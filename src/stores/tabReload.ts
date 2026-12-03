@@ -12,7 +12,11 @@ let saveOrder = () => {};
 function validTab(name: string, tab: Record<string, unknown>): boolean {
 	const strings = (...keys: string[]) => keys.every((key) => typeof tab[key] === "string");
 	if (["pinned", "pinAcrossRepos"].some((key) => tab[key] !== undefined && typeof tab[key] !== "boolean")) return false;
-	if (["repoPath", "branchKey", "mcpUiId"].some((key) => tab[key] !== undefined && typeof tab[key] !== "string"))
+	if (
+		["repoPath", "openingRepoPath", "branchKey", "mcpUiId"].some(
+			(key) => tab[key] !== undefined && typeof tab[key] !== "string",
+		)
+	)
 		return false;
 	if (name === "editor") {
 		const draft = tab.reloadDraft as Record<string, unknown> | undefined;
@@ -41,6 +45,8 @@ function validTab(name: string, tab: Record<string, unknown>): boolean {
 				Number.isSafeInteger(tab.prNumber) &&
 				Number(tab.prNumber) > 0
 			);
+		case "browser":
+			return strings("title") && typeof tab.url === "string";
 		case "claude-usage":
 		case "codex-usage":
 		case "grok-usage":
@@ -190,6 +196,7 @@ export function trackTabsForReload<T extends BaseTab>(
 				for (const key of [
 					"id",
 					"repoPath",
+					"openingRepoPath",
 					"fsRoot",
 					"filePath",
 					"fileName",

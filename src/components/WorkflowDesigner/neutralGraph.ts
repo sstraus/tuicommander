@@ -31,16 +31,49 @@ export function nodePorts(
 	}
 }
 
-export function nodeTitle(id: string, definition: NeutralDefinition, labels: Record<string, string>): string {
-	if (labels[id]) return labels[id];
+/** The unlabelled name of a node: its activity, or its control type. */
+function baseTitle(node: ControlNode, definition: NeutralDefinition): string {
+	if (node.type === "activity") return definition.instances[node.activity]?.descriptor.name ?? "Activity";
+	return `${node.type[0].toUpperCase()}${node.type.slice(1)}`;
+}
+
+/** The default title, numbered only when another node shares the same base name. */
+export function defaultNodeTitle(id: string, definition: NeutralDefinition): string {
 	const node = definition.control.nodes[id];
 	if (!node) return "Missing node";
-	if (node.type === "activity")
-		return `${definition.instances[node.activity]?.descriptor.name ?? "Activity"} ${node.activity + 1}`;
 	if (node.type === "end") return `End · ${node.outcome}`;
 	if (node.type === "start") return "Start";
-	const peers = Object.entries(definition.control.nodes).filter(([, item]) => item.type === node.type);
-	return `${node.type[0].toUpperCase()}${node.type.slice(1)} ${peers.findIndex(([key]) => key === id) + 1}`;
+	const base = baseTitle(node, definition);
+	const peers = Object.entries(definition.control.nodes)
+		.filter(([, item]) => item.type !== "start" && item.type !== "end" && baseTitle(item, definition) === base)
+		.map(([key]) => key);
+	return peers.length > 1 ? `${base} ${peers.indexOf(id) + 1}` : base;
+}
+
+export function nodeTitle(id: string, definition: NeutralDefinition, labels: Record<string, string>): string {
+	return labels[id] || defaultNodeTitle(id, definition);
+}
+
+/** What a node is, shown under its title. */
+export function nodeKind(node: ControlNode, definition: NeutralDefinition): string {
+	switch (node.type) {
+		case "start":
+			return "Workflow entry";
+		case "end":
+			return "Workflow outcome";
+		case "wait":
+			return `Wait · ${node.duration_ms} ms`;
+		case "fork":
+			return "Parallel branches";
+		case "collection":
+			return "For each item";
+		case "activity": {
+			const id = definition.instances[node.activity]?.descriptor;
+			return id ? `Activity · ${id.name} v${id.version}` : "Missing activity";
+		}
+		default:
+			return baseTitle(node, definition);
+	}
 }
 
 /** The title of the node that runs an activity, so bindings name it as the graph does. */
@@ -73,8 +106,11 @@ export function connectRoute(
 	};
 }
 
-export const GRAPH_NODE_WIDTH = 196;
-export const GRAPH_NODE_HEIGHT = 84;
+export const GRAPH_NODE_WIDTH = 220;
+export const GRAPH_NODE_HEIGHT = 56;
+const COLUMN_PITCH = GRAPH_NODE_WIDTH + 48;
+/** Room under a node for its route pills and the label of the incoming route. */
+const ROW_PITCH = GRAPH_NODE_HEIGHT + 72;
 /** Stable layered DAG layout; corrupt/cyclic imports still render every node. */
 export function graphLayout(definition: NeutralDefinition) {
 	const ids = Object.keys(definition.control.nodes);
@@ -101,11 +137,14 @@ export function graphLayout(definition: NeutralDefinition) {
 		const rank = level.get(id) ?? 0;
 		rows.set(rank, [...(rows.get(rank) ?? []), id]);
 	}
-	const width = Math.max(1, ...[...rows.values()].map((row) => row.length)) * 252 + 80;
+	const width = Math.max(1, ...[...rows.values()].map((row) => row.length)) * COLUMN_PITCH + 80;
 	const positions: Record<string, { x: number; y: number }> = {};
 	for (const [rank, row] of rows)
 		row.forEach((id, index) => {
-			positions[id] = { x: (width - row.length * 252) / 2 + index * 252 + 28, y: rank * 144 + 40 };
+			positions[id] = {
+				x: (width - row.length * COLUMN_PITCH) / 2 + index * COLUMN_PITCH + 24,
+				y: rank * ROW_PITCH + 24,
+			};
 		});
-	return { positions, width, height: (Math.max(0, ...level.values()) + 1) * 144 + 40 };
+	return { positions, width, height: (Math.max(0, ...level.values()) + 1) * ROW_PITCH + 24 };
 }

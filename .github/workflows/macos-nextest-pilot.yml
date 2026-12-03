@@ -1,0 +1,134 @@
+name: macOS Nextest recovery pilot
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Not a required check. Do not cancel a working attempt when starting another.
+concurrency:
+  group: macos-nextest-pilot-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: '1.99.1'
+  NEXTEST_VERSION: '0.9.140'
+
+jobs:
+  archive:
+    name: Build macOS test archive
+    runs-on: macos-latest
+    timeout-minutes: 120
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install meson ninja
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@${{ env.NEXTEST_VERSION }}
+          fallback: none
+      - name: Prepare desktop build inputs
+        run: |
+          test "$(uname -m)" = arm64
+          mkdir -p dist
+          for page in index mobile; do echo '<html></html>' > "dist/$page.html"; done
+          target=$(rustc --print host-tuple)
+          touch "src-tauri/binaries/tuic-bridge-$target" "src-tauri/binaries/tuic-$target"
+      - name: Build and archive workspace tests
+        working-directory: src-tauri
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_TEST_OPT_LEVEL: '0'
+          CMAKE_C_FLAGS: '-march=armv8.4-a'
+          CMAKE_CXX_FLAGS: '-march=armv8.4-a'
+        run: |
+          mkdir -p "$RUNNER_TEMP/nextest-pilot"
+          bash ../scripts/with-test-tmp.sh cargo nextest archive --locked --workspace \
+            --features dictation,test-fixtures --profile ci \
+            --archive-file "$RUNNER_TEMP/nextest-pilot/tests.tar.zst"
+          tar -tf "$RUNNER_TEMP/nextest-pilot/tests.tar.zst" > "$RUNNER_TEMP/nextest-members"
+          for fixture in tuic-acp-fixture-agent tuic-mcp-fixture-server; do
+            grep -Fx "target/debug/$fixture" "$RUNNER_TEMP/nextest-members"
+          done
+      - name: Prepare relay and record archive identity
+        run: |
+          out="$RUNNER_TEMP/nextest-pilot"
+          NEXTEST_ENV="$RUNNER_TEMP/relay-env" python3 src-tauri/scripts/build-relay-test.py
+          relay=$(sed -n 's/^TUIC_RELAY_BIN=//p' "$RUNNER_TEMP/relay-env")
+          test -x "$relay"
+          tar -cf "$out/relay.tar" -C "$(dirname "$relay")" "$(basename "$relay")"
+          git rev-parse HEAD > "$out/commit"
+          (cd "$out" && shasum -a 256 tests.tar.zst relay.tar commit > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: macos-nextest-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nextest-pilot/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  tests:
+    name: macOS Nextest (${{ matrix.partition }}/4)
+    needs: archive
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - run: scripts/install-launch-shells.sh
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@${{ env.NEXTEST_VERSION }}
+          fallback: none
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.archive.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/nextest-pilot
+      - name: Verify and execute archived partition
+        working-directory: src-tauri
+        env:
+          PARTITION: ${{ matrix.partition }}
+        run: |
+          test "$(uname -m)" = arm64
+          out="$RUNNER_TEMP/nextest-pilot"
+          (cd "$out" && shasum -a 256 -c SHA256SUMS)
+          test "$(cat "$out/commit")" = "$(git rev-parse HEAD)"
+          tar -xf "$out/relay.tar" -C "$out"
+          test -x "$out/tuic-relay"
+          export TUIC_RELAY_BIN="$out/tuic-relay"
+          export TUIC_PREBUILT_FIXTURE_DIR="$PWD/target/debug"
+          bash ../scripts/with-test-tmp.sh cargo-nextest nextest run --profile ci \
+            --archive-file "$out/tests.tar.zst" --extract-to "$PWD" \
+            --partition "hash:$PARTITION/4" --no-tests=fail
+
+  result:
+    name: macOS Nextest pilot result
+    needs: [archive, tests]
+    if: always()
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Require successful archive and all partitions
+        env:
+          ARCHIVE_RESULT: ${{ needs.archive.result }}
+          TESTS_RESULT: ${{ needs.tests.result }}
+        run: test "$ARCHIVE_RESULT" = success && test "$TESTS_RESULT" = success

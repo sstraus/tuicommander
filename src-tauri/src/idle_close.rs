@@ -391,9 +391,8 @@ fn sweep_abandoned_shells_at(
 /// Share the idle-close observation and ready-state refusal contract, but never
 /// apply child teardown to a top-level tab. A scan/storage error fails closed.
 fn hibernate_observation(state: &AppState, id: &str) -> Option<Observation> {
-    let identity = crate::mcp_http::session::live_tuic_sessions_by_pty(state)
-        .remove(id)
-        .unwrap_or_else(|| id.into());
+    let identity =
+        crate::mcp_http::session::live_tuic_session_for_pty(state, id).unwrap_or_else(|| id.into());
     if state.session_maps.session_parent.contains_key(id)
         || state.keep_open_sessions.contains(id)
         || state.keep_open_sessions.contains(&identity)
@@ -530,8 +529,7 @@ fn sweep_hibernation(
         let Some(commands) = commands.get_or_insert_with(&mut *snapshot).as_ref() else {
             continue;
         };
-        let identity = crate::mcp_http::session::live_tuic_sessions_by_pty(state)
-            .remove(&id)
+        let identity = crate::mcp_http::session::live_tuic_session_for_pty(state, &id)
             .unwrap_or_else(|| id.clone());
         if live_bg_runner_for_session(commands, &identity)
             || hibernate_observation(state, &id).as_ref() != Some(&observed)
@@ -649,9 +647,12 @@ mod tests {
                 state: crate::agent_report::ReportState::Waiting,
                 wait_for: Some(crate::agent_report::WaitFor::Dependency),
                 question: None,
+                artifacts: Vec::new(),
             },
         );
-        state.agent_reports.commit(id, "declared-wait", accepted);
+        state
+            .agent_reports
+            .commit(state, id, "declared-wait", accepted);
         sweep_with_commands(state, &mut tracker, 7_200_000, &[]);
         assert!(
             !state.agent_inbox.contains_key("coordinator"),
@@ -1103,6 +1104,32 @@ mod tests {
                 from_tuic_session: fixture.id.clone(),
                 from_name: "worker".into(),
                 content: "RESULT done".into(),
+                timestamp: 1,
+                report: None,
+                delivered_via_channel: false,
+            },
+        );
+        let quiet = quiet_agent_tree(state, &fixture.id);
+        report_stops_at(state, 0, &quiet);
+        report_stops_at(state, 60_000, &quiet);
+        assert_eq!(child_reports(state), Vec::<serde_json::Value>::new());
+    }
+
+    // Catches: a report obligation not cleared by a delivered send whose text
+    // does not start with RESULT or BLOCKED (story 3240: real reports began
+    // with `REPORT` and `DECISION NEEDED`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_that_sent_a_free_text_report_gets_no_child_report() {
+        let fixture = stalled_recovery_fixture();
+        let state = &fixture.state;
+        state.push_agent_inbox(
+            "coordinator",
+            crate::state::AgentMessage {
+                id: "report-1".into(),
+                from_tuic_session: fixture.id.clone(),
+                from_name: "worker".into(),
+                content: "REPORT wave 1 done; commit 430a20cb2d".into(),
                 timestamp: 1,
                 report: None,
                 delivered_via_channel: false,
@@ -1802,7 +1829,7 @@ mod tests {
             state.session_maps.session_states.insert(
                 sid.into(),
                 crate::state::SessionState {
-                    agent_type: agent.map(str::to_owned),
+                    agent_type: agent.map(Arc::from),
                     ..idle.clone()
                 },
             );

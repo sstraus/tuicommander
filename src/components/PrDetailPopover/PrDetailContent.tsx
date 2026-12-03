@@ -570,10 +570,14 @@ export const PrDetailContent: Component<PrDetailContentProps> = (props) => {
 													: []
 									}
 								/>
-								<Show when={pr().state?.toUpperCase() === "OPEN" && pr().url}>
-									{(url) => <PrReviewWorkflowAction project={props.repoPath} pullRequestUrl={url()} />}
-								</Show>
 							</div>
+							<Show when={pr().state?.toUpperCase() === "OPEN" && pr().url}>
+								{(url) => (
+									<div class={s.nextActionWorkflow}>
+										<PrReviewWorkflowAction project={props.repoPath} pullRequestUrl={url()} compact />
+									</div>
+								)}
+							</Show>
 						</div>
 					</Show>
 

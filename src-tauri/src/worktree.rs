@@ -215,8 +215,13 @@ pub(crate) struct WorktreeRemovalPreview {
 pub(crate) struct ArchiveChecklist {
     pub checks: Vec<ArchiveCheck>,
     pub can_delete: bool,
+    /// Clean, session-free checkout whose commits lack integration proof: the
+    /// folder can go while the local branch keeps every commit.
+    pub can_remove_keeping_branch: bool,
     pub archive_explanation: String,
     pub delete_explanation: String,
+    /// Empty unless `can_remove_keeping_branch`.
+    pub remove_explanation: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -229,6 +234,8 @@ pub(crate) struct ArchiveCheck {
 pub(crate) struct WorktreeLiveSession {
     pub session_id: String,
     pub name: String,
+    #[serde(skip)]
+    closable_pty: bool,
 }
 
 /// Durable tabs still own their checkout even though their PTY has ended.
@@ -254,6 +261,7 @@ fn suspended_users_in(checkout: &Path) -> Result<Vec<WorktreeLiveSession>, Strin
         })
         .map(|record| WorktreeLiveSession {
             session_id: record.tuic_session.clone(),
+            closable_pty: false,
             name: format!(
                 "Suspended tab: {}",
                 record.name.as_deref().unwrap_or(&record.tuic_session)
@@ -288,15 +296,23 @@ pub(crate) fn live_sessions_in(state: &AppState, checkout: &Path) -> Vec<Worktre
     let mut live_sessions = Vec::new();
     for entry in &state.session_maps.sessions {
         let session = entry.value().lock();
-        let cwd = session.cwd.as_ref().map(PathBuf::from).or_else(|| {
-            session
-                .worktree
-                .as_ref()
-                .map(|worktree| worktree.path.clone())
-        });
-        if cwd.is_some_and(|cwd| cwd.canonicalize().unwrap_or(cwd).starts_with(&root)) {
+        let in_checkout = |path: &Path| {
+            path.canonicalize()
+                .unwrap_or_else(|_| path.to_path_buf())
+                .starts_with(&root)
+        };
+        let cwd_matches = session
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| in_checkout(Path::new(cwd)));
+        let declared_here = session
+            .worktree
+            .as_ref()
+            .is_some_and(|worktree| in_checkout(&worktree.path));
+        if cwd_matches || declared_here {
             live_sessions.push(WorktreeLiveSession {
                 session_id: entry.key().clone(),
+                closable_pty: cwd_matches,
                 name: session
                     .display_name
                     .clone()
@@ -311,6 +327,7 @@ pub(crate) fn live_sessions_in(state: &AppState, checkout: &Path) -> Vec<Worktre
             tracing::error!(%error, "Cannot inspect suspended checkout users");
             live_sessions.push(WorktreeLiveSession {
                 session_id: "suspended-storage-unavailable".into(),
+                closable_pty: false,
                 name: format!("Suspended tabs unavailable: {error}"),
             });
         }
@@ -466,9 +483,40 @@ pub(crate) fn inspect_worktree_removal(
             ),
         });
     }
-    let can_delete = checks.iter().all(|check| check.passed)
-        && lifecycle.removal_safety == WorkspaceRemovalSafety::Safe
-        && !lifecycle.missing_checkout;
+    let removable_checkout =
+        lifecycle.removal_safety == WorkspaceRemovalSafety::Safe && !lifecycle.missing_checkout;
+    let can_delete = removable_checkout
+        && dirty == Some(0)
+        && commits_passed
+        && lifecycle.submodule_unpushed_commits.is_empty()
+        && live_sessions.iter().all(|session| session.closable_pty);
+    // Keeping the branch keeps every commit, so only work outside the commits
+    // (changes, sessions, submodule commits) can be lost by removing the folder.
+    let can_remove_keeping_branch = !can_delete
+        && removable_checkout
+        && workspace.is_some()
+        && dirty == Some(0)
+        && live_sessions.is_empty()
+        && lifecycle.submodule_unpushed_commits.is_empty();
+    let unproven = match &commits {
+        Ok((base, count)) if *count > 0 => {
+            format!("{count} commits are not proven to be in {base}")
+        }
+        _ => "branch integration is not proven".into(),
+    };
+    let remove_explanation = match &workspace {
+        Some(workspace) if can_remove_keeping_branch => {
+            let kept = match &commits {
+                Ok((_, count)) if *count > 0 => format!("its {count} commits"),
+                _ => "all its commits".into(),
+            };
+            format!(
+                "removes the folder only. The local branch {} and {kept} are kept, so nothing is lost.",
+                workspace.branch
+            )
+        }
+        _ => String::new(),
+    };
     let mut losses = Vec::new();
     if let Some(count) = dirty.filter(|count| *count > 0) {
         losses.push(format!("{count} changes"));
@@ -479,12 +527,18 @@ pub(crate) fn inspect_worktree_removal(
     {
         losses.push(format!("{count} commits"));
     }
-    let delete_explanation = if let (true, Some((base, count))) = (can_delete, &squashed) {
+    let mut delete_explanation = if can_remove_keeping_branch {
+        format!("{unproven}, so the branch is not deleted.")
+    } else if let (true, Some((base, count))) = (can_delete, &squashed) {
         format!(
             "removes the folder and the local branch. Its {count} commits are not kept, but their changes are already in {base}."
         )
     } else if can_delete {
-        "removes the folder and the local branch. Nothing is lost.".into()
+        if live_sessions.is_empty() {
+            "removes the folder and the local branch. Nothing is lost.".into()
+        } else {
+            "removes the folder and the local branch.".into()
+        }
     } else if !losses.is_empty() {
         format!(
             "you would lose {}.{}",
@@ -511,9 +565,21 @@ pub(crate) fn inspect_worktree_removal(
     } else {
         "workspace safety could not be verified. Review the failed checks.".into()
     };
+    if can_delete && !live_sessions.is_empty() {
+        delete_explanation.push_str(&format!(
+            " Delete closes {} before removing the workspace.",
+            if live_sessions.len() == 1 {
+                "the open terminal or agent".into()
+            } else {
+                format!("all {} open terminals or agents", live_sessions.len())
+            }
+        ));
+    }
     let archive_checklist = ArchiveChecklist {
         checks,
         can_delete,
+        can_remove_keeping_branch,
+        remove_explanation,
         archive_explanation: if can_delete {
             "the folder is kept for reuse, the branch stays."
         } else {
@@ -633,14 +699,29 @@ pub(crate) fn remove_worktree_with_presence_confirmation(
     if permanent_delete {
         // Delete is not force removal: a stale dialog must never discard new work
         // or close an agent before the ownership check can see it.
+        // Without branch deletion it removes only the folder: the branch keeps
+        // every commit, so integration proof is not required, cleanliness is.
+        // DEFERRED (2026-12-02) — session admission and cwd changes are not
+        // serialized with Git removal. This is a fresh check, not an atomic guard.
         let preview = inspect_worktree_removal(state, Path::new(repo_path), workspace_id);
-        if !delete_branch
-            || force
+        let checklist = &preview.archive_checklist;
+        let allowed = if delete_branch {
+            checklist.can_delete
+        } else {
+            checklist.can_delete || checklist.can_remove_keeping_branch
+        };
+        if force
             || override_lock
             || confirm_missing_checkout
-            || !preview.archive_checklist.can_delete
+            || !allowed
+            || !preview.live_sessions.is_empty()
         {
-            return Err("Cannot delete workspace: it must be clean, integrated and have no live sessions; review its current state".into());
+            return Err(if delete_branch {
+                "Cannot delete workspace: it must be clean, integrated and have no live sessions; review its current state"
+            } else {
+                "Cannot remove workspace: it must be clean and have no live sessions or unpushed submodule commits; review its current state"
+            }
+            .into());
         }
     }
     if !permanent_delete
@@ -945,7 +1026,7 @@ pub(crate) fn get_worktrees_dir(
 
 /// Branch labels are branch-keyed, so a removed worktree drops the label only
 /// when the branch itself is gone. Recycling and `delete_branch=false` keep it.
-fn drop_label_of_deleted_branch(repo_path: &str, outcome: &RemoveWorktreeOutcome) {
+pub(crate) fn drop_label_of_deleted_branch(repo_path: &str, outcome: &RemoveWorktreeOutcome) {
     let branch_survives = git_cmd(Path::new(repo_path))
         .args([
             "show-ref",
@@ -1100,11 +1181,11 @@ pub(crate) fn archive_pool_for_repo(repo_path: &Path, app_worktrees_dir: &Path) 
     resolve_worktree_dir_for_repo(&root, app_worktrees_dir).join("__archived")
 }
 
-/// Cached workspaces (id -> checkout) for synchronous callers (MCP handlers, etc.).
+/// Shared cached inventory for synchronous callers (MCP handlers, etc.).
 pub(crate) fn get_worktree_paths_cached(
     state: &crate::state::AppState,
     repo_path: &str,
-) -> Result<HashMap<String, WorkspaceWorktree>, String> {
+) -> Result<std::sync::Arc<WorktreeInventory>, String> {
     let p = repo_path.to_string();
     state
         .git_cache
@@ -1115,7 +1196,6 @@ pub(crate) fn get_worktree_paths_cached(
                 .worktree_inventory(Path::new(&p), Some(&pool))
                 .map(std::sync::Arc::new)
         })
-        .map(|inventory| inventory.worktree_paths.clone())
         .map_err(|error| format!("Worktree discovery failed: {error}"))
 }
 
@@ -1252,6 +1332,34 @@ pub(crate) async fn resolve_worktree_diagnostic_cmd(
     .map_err(|e| format!("Task panic: {e}"))?
 }
 
+/// Reattach (create a branch in) or remove one detached checkout shown in the sidebar.
+/// The path must be a current detached checkout of the repository.
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub(crate) async fn resolve_detached_worktree_cmd(
+    state: State<'_, Arc<AppState>>,
+    repo_path: String,
+    worktree_path: String,
+    action: tuic_git::detached_worktree::DetachedWorktreeAction,
+    branch: Option<String>,
+    allow_unreferenced_head: Option<bool>,
+) -> Result<tuic_git::detached_worktree::DetachedWorktreeOutcome, String> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let outcome = tuic_git::detached_worktree::resolve_detached_worktree(
+            &repo_path,
+            &worktree_path,
+            action,
+            branch.as_deref(),
+            allow_unreferenced_head.unwrap_or(false),
+        )?;
+        state.invalidate_repo_caches(&repo_path);
+        Ok(outcome)
+    })
+    .await
+    .map_err(|e| format!("Task panic: {e}"))?
+}
+
 /// Result of switching the main worktree to a different branch.
 #[derive(Clone, Serialize)]
 pub(crate) struct SwitchBranchResult {
@@ -1334,10 +1442,20 @@ pub(crate) fn switch_branch_impl(
     }
     args.push(&branch_name);
 
-    git_cmd(&base_repo).args(&args).run().map_err(|e| {
-        crate::git_locks::describe_stale_lock(&base_repo)
-            .unwrap_or_else(|| format!("Checkout failed: {e}"))
-    })?;
+    if let Err(e) = git_cmd(&base_repo).args(&args).run() {
+        let reason = crate::git_locks::describe_stale_lock(&base_repo)
+            .unwrap_or_else(|| format!("Checkout failed: {e}"));
+        // The changes were stashed for the switch that did not happen: give them
+        // back instead of leaving a clean tree and a forgotten stash entry.
+        let note = if !did_stash {
+            ""
+        } else if git_cmd(&base_repo).args(["stash", "pop"]).run().is_ok() {
+            " (your stashed changes were restored)"
+        } else {
+            " (your changes are still in the stash: run `git stash pop`)"
+        };
+        return Err(format!("{reason}{note}"));
+    }
 
     state.invalidate_repo_caches(&repo_path);
 
@@ -1447,6 +1565,18 @@ fn cleanup_needs_lifecycle_confirmation(
         || (require_merged && preview.lifecycle.commit_status != WorkspaceCommitStatus::Merged)
 }
 
+/// An agent peer that created a worktree through MCP owns it until it exits: its
+/// processes can run there from any cwd, so only the creator removes it while alive.
+fn guard_live_creator(state: &AppState, repo: &Path, workspace_id: &str) -> Result<(), String> {
+    let workspace = resolve_workspace(repo, workspace_id)?;
+    match tuic_git::worktree::worktree_creator_session(Path::new(&workspace.path)) {
+        Some(creator) if state.live_pty_for_peer(&creator).is_some() => Err(format!(
+            "Automatic cleanup waits for creator session {creator} to exit"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Archive the checkout and drop its branch (recovery ref kept). Only the
 /// unattended merged-worktree sweep asks for it; plain "archive" keeps the branch.
 pub(crate) const ARCHIVE_AND_DROP_BRANCH: &str = "archive_and_drop_branch";
@@ -1511,6 +1641,7 @@ pub(crate) fn finalize_merged_worktree_impl_with_confirmation(
                         .content_integration_proof(&base_repo, &branch)
                         .is_some());
             let archive_path = if action == ARCHIVE_AND_DROP_BRANCH {
+                guard_live_creator(state, &base_repo, &workspace_id)?;
                 archive_worktree_automatic(&base_repo, &workspace_id, script.as_deref())?
             } else {
                 archive_worktree(&base_repo, &workspace_id, script.as_deref())?
@@ -1655,6 +1786,10 @@ pub(crate) fn merge_and_archive_worktree_impl_with_confirmation(
     force: bool,
     expected_fingerprint: Option<&str>,
 ) -> Result<MergeArchiveResult, String> {
+    // Both names reach `git checkout` / `git merge` as bare arguments: a leading
+    // `-` would parse as an option (`-f` discards the base checkout's edits).
+    crate::git::validate_branch_name(&target_branch)?;
+    crate::git::validate_branch_name(&branch_name)?;
     let script = resolve_archive_script(&repo_path);
     let base_repo = PathBuf::from(&repo_path);
     if after_merge == "archive" || after_merge == "delete" {
@@ -2138,6 +2273,10 @@ pub(crate) fn run_setup_script(script: String, cwd: String) -> Result<serde_json
 }
 
 #[cfg(test)]
+#[path = "worktree_keep_branch_removal_tests.rs"]
+mod keep_branch_removal_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::WorktreeStorage;
@@ -2360,6 +2499,7 @@ mod tests {
             vec![WorktreeLiveSession {
                 session_id: "pty-active".to_string(),
                 name: "Codex: gate work".to_string(),
+                closable_pty: true,
             }]
         );
         assert!(
@@ -2414,6 +2554,50 @@ mod tests {
                     && warning.contains("no common ancestor")),
             "{preview:?}"
         );
+    }
+
+    // Catches: an open PTY blocks the dialog or the backend deletes before it closes.
+    #[test]
+    fn archive_checklist_warns_for_live_pty_but_delete_requires_it_closed() {
+        let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+        let repo = setup_test_repo();
+        let worktree = worktree_with(repo.path(), "live-delete", false);
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        crate::state::tests_support::insert_dummy_session(&state, "pty-reviewed");
+        crate::state::tests_support::set_session_cwd(
+            &state,
+            "pty-reviewed",
+            &worktree.to_string_lossy(),
+        );
+
+        let preview = inspect_worktree_removal(&state, repo.path(), "live-delete");
+        assert!(preview.archive_checklist.can_delete, "{preview:?}");
+        assert!(
+            preview
+                .archive_checklist
+                .delete_explanation
+                .contains("Delete closes the open terminal or agent")
+        );
+        let remove = || {
+            remove_worktree_with_presence_confirmation(
+                &state,
+                &repo.path().to_string_lossy(),
+                "live-delete",
+                true,
+                None,
+                false,
+                false,
+                None,
+                false,
+                true,
+            )
+        };
+        assert!(remove().is_err());
+        assert!(worktree.exists());
+        state.session_maps.sessions.remove("pty-reviewed");
+        remove().unwrap();
+        assert!(!worktree.exists());
     }
 
     // Catches: the archive checklist hides dirty files/unmerged commits or allows stale Delete.
@@ -2859,6 +3043,34 @@ mod tests {
         );
     }
 
+    // Catches: a `-f` target reaching `git checkout` as an option and discarding
+    // the base checkout's uncommitted edits (review #121, story 3202-fdeb).
+    #[test]
+    fn merge_and_archive_rejects_an_option_shaped_target_branch() {
+        let (_cfg, _guard) = isolated_config();
+        let repo = setup_test_repo();
+        worktree_with(repo.path(), "feat-opt-target", true);
+        fs::write(repo.path().join("README.md"), "# uncommitted edit").unwrap();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+
+        let res = merge_and_archive_worktree_impl(
+            &state,
+            repo.path().to_string_lossy().to_string(),
+            "feat-opt-target".to_string(),
+            "feat-opt-target".to_string(),
+            "-f".to_string(),
+            "archive".to_string(),
+            false,
+        );
+
+        assert!(res.is_err(), "an option-shaped target must be refused");
+        assert_eq!(
+            fs::read_to_string(repo.path().join("README.md")).unwrap(),
+            "# uncommitted edit",
+            "the base checkout's edit survived"
+        );
+    }
+
     #[test]
     fn merge_and_archive_proceeds_once_the_user_confirms() {
         let (_cfg, _guard) = isolated_config();
@@ -3119,6 +3331,99 @@ mod tests {
         assert!(wt.join("scratch.txt").exists());
     }
 
+    // Catches: the sweep archiving an MCP-created checkout while its creator peer is alive,
+    // e.g. a cargo job the creator started from the main checkout (#3163-d93b).
+    #[test]
+    fn sweep_keeps_merged_worktree_while_its_creator_peer_lives() {
+        let (_cfg, _guard) = isolated_config();
+        let repo = setup_test_repo();
+        let git = |args: &[&str]| {
+            git_cmd(repo.path())
+                .args(args.iter().copied())
+                .run()
+                .unwrap();
+        };
+        git(&["checkout", "-b", "feat/geo"]);
+        fs::write(repo.path().join("geo.txt"), "geo").unwrap();
+        git(&["add", "geo.txt"]);
+        git(&["commit", "-m", "geo work"]);
+        let storage = TempDir::new().unwrap();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let config = WorktreeConfig {
+            task_name: "owned".into(),
+            base_repo: repo.path().to_string_lossy().into_owned(),
+            branch: Some("owned".into()),
+            create_branch: true,
+        };
+        let (created, _) =
+            allocate_workspace_with_creator(&state, storage.path(), &config, None, Some("creator"))
+                .unwrap();
+        backdate_worktree_creation(repo.path(), "owned");
+        // The creator works from the main checkout, never from inside the worktree.
+        crate::test_support::insert_recording_session(&state, "creator");
+        state
+            .session_maps
+            .sessions
+            .get("creator")
+            .unwrap()
+            .lock()
+            .cwd = Some(repo.path().to_string_lossy().into_owned());
+        let finalize = || {
+            finalize_merged_worktree_impl(
+                &state,
+                repo.path().to_string_lossy().into_owned(),
+                "owned".into(),
+                ARCHIVE_AND_DROP_BRANCH.into(),
+                false,
+            )
+        };
+        let Err(error) = finalize() else {
+            panic!("a live creator must stop automatic archive");
+        };
+        assert!(error.contains("creator"), "{error}");
+        assert!(created.path.exists());
+        assert!(branch_exists(repo.path(), "owned"));
+
+        // Once the creator exits, the merged checkout is ordinary cleanup again.
+        state.session_maps.sessions.remove("creator");
+        assert_eq!(finalize().expect("finalize").action, "archived");
+        assert!(!created.path.exists());
+    }
+
+    // Catches: the sweep archiving a merged checkout whose live owner's cwd is elsewhere,
+    // once the five-minute allocation guard has expired.
+    #[test]
+    fn sweep_keeps_merged_worktree_owned_by_a_live_session() {
+        let (_cfg, _guard) = isolated_config();
+        let repo = setup_test_repo();
+        let agent = checked_out_feature_with_agent(repo.path(), "o1");
+        backdate_worktree_creation(repo.path(), "agent-o1");
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        crate::test_support::insert_recording_session(&state, "owner");
+        {
+            let entry = state.session_maps.sessions.get("owner").unwrap();
+            let mut session = entry.lock();
+            session.cwd = Some(repo.path().to_string_lossy().into_owned());
+            session.worktree = Some(WorktreeInfo {
+                name: "agent-o1".into(),
+                path: agent.clone(),
+                branch: Some("worktree-agent-o1".into()),
+                base_repo: repo.path().into(),
+            });
+        }
+        let result = finalize_merged_worktree_impl(
+            &state,
+            repo.path().to_string_lossy().into_owned(),
+            "worktree-agent-o1".into(),
+            ARCHIVE_AND_DROP_BRANCH.into(),
+            false,
+        )
+        .expect("finalize");
+        assert_eq!(result.action, "needs_confirmation");
+        assert!(agent.exists());
+        assert!(branch_exists(repo.path(), "worktree-agent-o1"));
+    }
+
     #[test]
     fn finalize_refuses_to_destroy_a_dirty_worktree() {
         let (_cfg, _guard) = isolated_config();
@@ -3191,14 +3496,17 @@ mod tests {
     /// leaving its branch behind forever, or deleting it without a recovery ref.
     /// Age a plain `git worktree add` checkout past the five-minute cleanup grace.
     fn backdate_worktree_creation(repo: &Path, admin_name: &str) {
-        let gitdir = repo.join(".git/worktrees").join(admin_name).join("gitdir");
+        let admin = repo.join(".git/worktrees").join(admin_name);
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(301);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(gitdir)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(old))
-            .unwrap();
+        // A TUIC allocation marker, when present, decides the age instead of gitdir.
+        for file in ["gitdir", "tuic-allocation"] {
+            let Ok(handle) = fs::OpenOptions::new().write(true).open(admin.join(file)) else {
+                continue;
+            };
+            handle
+                .set_times(fs::FileTimes::new().set_modified(old))
+                .unwrap();
+        }
     }
 
     // Catches: the sweep archiving an agent's own fresh worktree (no TUIC marker) before it starts.
@@ -3422,6 +3730,45 @@ mod tests {
                 .run()
                 .is_ok()
         );
+    }
+
+    // Catches: a failed checkout after an auto-stash leaving a clean tree and a hidden stash.
+    #[test]
+    fn failed_checkout_after_stash_restores_the_changes() {
+        let repo = setup_test_repo();
+        let root = repo.path();
+        let path = root.to_string_lossy().to_string();
+        std::fs::write(root.join("tracked.txt"), "v1").unwrap();
+        git_cmd(root).args(["add", "."]).run().unwrap();
+        git_cmd(root)
+            .args(["commit", "-m", "tracked"])
+            .run()
+            .unwrap();
+        let base = crate::git::read_branch_from_head(root).unwrap();
+        git_cmd(root)
+            .args(["checkout", "-b", "other"])
+            .run()
+            .unwrap();
+        std::fs::write(root.join("clash.txt"), "from other").unwrap();
+        git_cmd(root).args(["add", "."]).run().unwrap();
+        git_cmd(root).args(["commit", "-m", "clash"]).run().unwrap();
+        git_cmd(root).args(["checkout", &base]).run().unwrap();
+        // An untracked file the checkout would overwrite makes it fail after the stash.
+        std::fs::write(root.join("clash.txt"), "untracked").unwrap();
+        std::fs::write(root.join("tracked.txt"), "v2 edited").unwrap();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+
+        let Err(err) = switch_branch_impl(&state, path, "other".into(), false, true) else {
+            panic!("checkout must fail on the untracked clash");
+        };
+
+        assert!(err.contains("restored"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+            "v2 edited"
+        );
+        let stashes = git_cmd(root).args(["stash", "list"]).run().unwrap();
+        assert!(stashes.stdout.trim().is_empty(), "stash left behind");
     }
 
     // Catches: label dropped on every removal regardless of branch survival (#2147-d735).

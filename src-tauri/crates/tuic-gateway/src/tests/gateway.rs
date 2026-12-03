@@ -41,7 +41,6 @@ pub(super) fn request(method: Method, path: &str, caller: &'static str) -> Gatew
         channel: Channel::Visible,
         freshness: Freshness::Default,
         caller: CallerId(caller),
-        graphql: None,
     }
 }
 
@@ -116,6 +115,106 @@ async fn stale_if_error_serves_cached_body_as_stale_with_budget() {
     t.push_reply(Err(TransportError::Timeout));
     let e = gw.execute(get("/repos/o/r/pulls/1")).await.unwrap_err();
     assert!(matches!(e, GatewayError::Transport(_)), "{e:?}");
+}
+
+fn current(path: &str) -> GatewayRequest {
+    GatewayRequest {
+        freshness: Freshness::Current,
+        ..get(path)
+    }
+}
+
+// Catches: a pre-write read answered from a fresh cached entry, so the write
+// acts on a PR head or issue body that already changed.
+#[tokio::test]
+async fn current_read_skips_a_fresh_cached_entry() {
+    let (gw, _clock, t) = setup();
+    t.push_reply(Ok(wire(200, Some((5000, 4000, 7200)), None, "old")));
+    gw.execute(get("/repos/o/r/pulls/1")).await.unwrap();
+    t.push_reply(Ok(wire(200, Some((5000, 3999, 7200)), None, "new")));
+    let r = gw.execute(current("/repos/o/r/pulls/1")).await.unwrap();
+    assert_eq!(r.source, Source::Network);
+    assert_eq!(r.body, Bytes::from_static(b"new"));
+}
+
+// Catches: stale-if-error handing a pre-write read the cached body when the
+// provider is unreachable or answers 5xx, instead of an error.
+#[tokio::test]
+async fn current_read_never_falls_back_to_a_cached_entry() {
+    let (gw, clock, t) = setup();
+    t.push_reply(Ok(wire(200, Some((5000, 4000, 7200)), None, "old")));
+    gw.execute(get("/repos/o/r/pulls/1")).await.unwrap();
+    clock.advance(HOUR);
+    t.push_reply(Err(TransportError::Timeout));
+    let e = gw.execute(current("/repos/o/r/pulls/1")).await.unwrap_err();
+    assert!(matches!(e, GatewayError::Transport(_)), "{e:?}");
+    t.push_reply(Ok(wire(503, None, None, "down")));
+    let r = gw.execute(current("/repos/o/r/pulls/1")).await.unwrap();
+    assert_eq!(r.status, 503);
+    assert_eq!(r.source, Source::Network);
+}
+
+// Catches: a 5xx or a limit answer dropping the stored entry, so stale-if-error
+// serves once and every later call gets the raw failure.
+#[tokio::test]
+async fn stale_if_error_keeps_serving_through_repeated_failures() {
+    let (gw, clock, t) = setup();
+    t.push_reply(Ok(wire(200, Some((5000, 4000, 7200)), None, "cached")));
+    gw.execute(get("/repos/o/r/pulls/1")).await.unwrap();
+    clock.advance(HOUR);
+
+    let mut limited = wire(429, None, None, "");
+    limited
+        .headers
+        .insert("retry-after", HeaderValue::from_static("60"));
+    for reply in [
+        wire(503, None, None, "down"),
+        wire(502, None, None, "down"),
+        limited,
+    ] {
+        t.push_reply(Ok(reply));
+        let r = gw.execute(get("/repos/o/r/pulls/1")).await.unwrap();
+        assert_eq!(r.source, Source::Stale);
+        assert_eq!(r.body, Bytes::from_static(b"cached"));
+        clock.advance(Duration::from_secs(120)); // past every back-off
+    }
+
+    // A 404 proves the resource gone: the entry is dropped.
+    t.push_reply(Ok(wire(404, None, None, "gone")));
+    let r = gw.execute(get("/repos/o/r/pulls/1")).await.unwrap();
+    assert_eq!(r.status, 404);
+    clock.advance(Duration::from_secs(120));
+    t.push_reply(Ok(wire(503, None, None, "down")));
+    let r = gw.execute(get("/repos/o/r/pulls/1")).await.unwrap();
+    assert_eq!((r.status, r.source), (503, Source::Network));
+}
+
+// Catches: a CI log read cached like any item read, so raw log text is kept in
+// memory and on disk and a running job's log is served stale.
+#[tokio::test]
+async fn a_ci_log_read_is_never_cached() {
+    let (gw, _clock, t) = setup();
+    for body in ["line 1", "line 1\nline 2"] {
+        t.push_reply(Ok(wire(
+            200,
+            Some((5000, 4000, 7200)),
+            Some("\"v1\""),
+            body,
+        )));
+        let r = gw
+            .execute(get("/repos/o/r/actions/jobs/7/logs"))
+            .await
+            .unwrap();
+        assert_eq!(r.source, Source::Network);
+        assert_eq!(r.body, Bytes::from_static(body.as_bytes()));
+    }
+    assert_eq!(t.requests().len(), 2, "every log read reaches the wire");
+    assert!(
+        t.requests()
+            .iter()
+            .all(|r| !r.headers.contains_key(http::header::IF_NONE_MATCH)),
+        "no stored entry means no validator"
+    );
 }
 
 /// Primes `core` to Tight (10 of 100 left, reset in 1000 s) through one read.
@@ -354,7 +453,7 @@ async fn bucket_snapshot_reports_limit_remaining_in_flight() {
     gw.execute(get("/repos/o/r/pulls/1")).await.unwrap();
     let held = gw
         .budgets()
-        .reserve(&account(), &BucketId("core".into()), 2)
+        .reserve(&account(), &BucketId("core".into()), 2, Effect::Read)
         .unwrap();
 
     let snap = gw.bucket_snapshots();
@@ -399,4 +498,150 @@ async fn reset_account_clears_limit_memory_and_quota_of_that_account_only() {
     t.push_reply(Ok(wire(200, None, None, "ok")));
     gw.execute(get("/repos/o/r/pulls/2")).await.unwrap();
     assert_eq!(t.requests().len(), 2);
+}
+
+/// Catches: the local search limiter existing but never configured, so a
+/// host without rate headers (GHES) lets every search through.
+#[tokio::test]
+async fn github_search_is_held_to_thirty_per_minute_without_headers() {
+    let (gw, clock, t) = setup();
+    let search = |n: u32| {
+        let mut r = request(Method::GET, &format!("/search/issues?q={n}"), "tasks");
+        r.channel = Channel::Interactive;
+        r
+    };
+    for n in 0..30 {
+        t.push_reply(Ok(wire(200, None, None, "[]")));
+        gw.execute(search(n)).await.unwrap();
+    }
+    t.push_reply(Ok(wire(200, None, None, "[]")));
+    let e = gw.execute(search(30)).await.unwrap_err();
+    assert!(matches!(e, GatewayError::RateLimited { .. }), "{e:?}");
+    assert_eq!(t.requests().len(), 30, "the 31st search reached the wire");
+
+    // The bucket refills at 30 per minute: one token after 2 s.
+    clock.advance(Duration::from_secs(2));
+    gw.execute(search(31)).await.unwrap();
+    assert_eq!(t.requests().len(), 31);
+}
+
+/// Catches: write spacing never configured (back-to-back writes trip the
+/// GitHub content-creation limit), or applied to reads too.
+#[tokio::test(start_paused = true)]
+async fn github_writes_are_spaced_one_second_and_reads_are_not() {
+    let (gw, _clock, t) = setup();
+    for _ in 0..3 {
+        t.push_reply(Ok(wire(200, None, None, "{}")));
+    }
+    let start = tokio::time::Instant::now();
+    gw.execute(request(Method::PATCH, "/repos/o/r/issues/1", "w"))
+        .await
+        .unwrap();
+    gw.execute(request(Method::PATCH, "/repos/o/r/issues/2", "w"))
+        .await
+        .unwrap();
+    assert!(
+        start.elapsed() >= Duration::from_secs(1),
+        "second write sent after {:?}",
+        start.elapsed()
+    );
+
+    let read = tokio::time::Instant::now();
+    gw.execute(get("/repos/o/r/pulls/5")).await.unwrap();
+    assert_eq!(read.elapsed(), Duration::ZERO, "a read waited for writes");
+}
+
+/// Catches: `ttl_multiplier` existing but never applied, so quota pressure
+/// does not stretch the TTL and Background or Visible reads keep spending.
+#[tokio::test]
+async fn pressure_stretches_the_ttl_of_background_and_visible_reads() {
+    // Watch (40 of 100 left): Background serves an Item entry up to 2 x 60 s.
+    let (gw, clock, t) = setup();
+    t.push_reply(Ok(wire(200, Some((100, 40, 1000)), None, "v1")));
+    gw.execute(get("/repos/o/r/pulls/1")).await.unwrap();
+    clock.advance(Duration::from_secs(90));
+    let mut bg = get("/repos/o/r/pulls/1");
+    bg.channel = Channel::Background;
+    let r = gw.execute(bg).await.unwrap();
+    assert_eq!(r.source, Source::Cache);
+    assert_eq!(
+        t.requests().len(),
+        1,
+        "Background at Watch went to the wire"
+    );
+
+    // Tight (10 of 100 left): Visible serves it up to 4 x 60 s; Interactive
+    // keeps the base TTL.
+    let (gw, clock, t) = setup();
+    t.push_reply(Ok(wire(200, Some((100, 10, 1000)), None, "v1")));
+    gw.execute(get("/repos/o/r/pulls/1")).await.unwrap();
+    clock.advance(Duration::from_secs(200));
+    let r = gw.execute(get("/repos/o/r/pulls/1")).await.unwrap();
+    assert_eq!(r.source, Source::Cache);
+    assert_eq!(t.requests().len(), 1, "Visible at Tight went to the wire");
+    t.push_reply(Ok(wire(200, Some((100, 9, 1000)), None, "v2")));
+    let mut now = get("/repos/o/r/pulls/1");
+    now.channel = Channel::Interactive;
+    let r = gw.execute(now).await.unwrap();
+    assert_eq!(r.source, Source::Network);
+}
+
+/// Catches: a stale entry served at Watch never being refreshed, so a
+/// Visible panel keeps the stale body until the bucket recovers.
+#[tokio::test]
+async fn stale_entry_served_at_watch_is_revalidated_in_the_background() {
+    let (gw, clock, t) = setup();
+    t.push_reply(Ok(wire(200, Some((100, 40, 1000)), Some("\"v1\""), "old")));
+    gw.execute(get("/repos/o/r/pulls/1")).await.unwrap();
+    clock.advance(Duration::from_secs(90));
+
+    t.push_reply(Ok(wire(200, Some((100, 39, 1000)), Some("\"v2\""), "new")));
+    let r = gw.execute(get("/repos/o/r/pulls/1")).await.unwrap();
+    assert_eq!(
+        (r.source, r.body.as_ref()),
+        (Source::Stale, b"old".as_ref())
+    );
+
+    let background = || {
+        gw.metrics()
+            .snapshot()
+            .recent
+            .iter()
+            .any(|r| r.channel == Channel::Background)
+    };
+    for _ in 0..1000 {
+        if background() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(background(), "no background revalidation was counted");
+    let sent = t.requests();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].headers.get("if-none-match").unwrap(), "\"v1\"");
+
+    let r = gw.execute(get("/repos/o/r/pulls/1")).await.unwrap();
+    assert_eq!(
+        (r.source, r.body.as_ref()),
+        (Source::Cache, b"new".as_ref())
+    );
+}
+
+/// Catches a cancelled queued write permanently occupying quota.
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_spaced_write_releases_its_in_flight_quota() {
+    let (gw, _clock, t) = setup();
+    t.push_reply(Ok(wire(200, Some((100, 80, 1000)), None, "{}")));
+    gw.execute(request(Method::PATCH, "/repos/o/r/issues/1", "w"))
+        .await
+        .unwrap();
+    let mut queued = Box::pin(gw.execute(request(Method::PATCH, "/repos/o/r/issues/2", "w")));
+    assert!(futures::poll!(queued.as_mut()).is_pending());
+    assert_eq!(gw.bucket_snapshots()[0].in_flight, 1);
+    drop(queued);
+    assert_eq!(
+        gw.bucket_snapshots()[0].in_flight,
+        0,
+        "cancelled write retained quota"
+    );
 }

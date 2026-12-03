@@ -16,7 +16,7 @@ pub(crate) use gateway::Origin;
 const POLL_ORIGIN: Origin = Origin::background("github.poll");
 
 #[path = "github_ci_checks.rs"]
-mod ci_checks;
+pub(crate) mod ci_checks;
 
 #[path = "github_ci_logs.rs"]
 mod ci_logs;
@@ -223,6 +223,18 @@ pub(crate) fn http_error_message(status: reqwest::StatusCode, body: &[u8]) -> St
     format!("GitHub API error ({status}): {}", error_body_message(body))
 }
 
+/// Whether `message` from `http_error_message` is a definite refusal: GitHub
+/// answered 4xx (validation, permission, not found), so the write did not
+/// happen. A timeout (408) or a limit (429) is not one; nor is a 5xx, a lost
+/// reply or any other text, whose outcome stays unknown.
+pub(crate) fn is_definite_refusal(message: &str) -> bool {
+    message
+        .strip_prefix("GitHub API error (")
+        .and_then(|rest| rest.get(..3))
+        .and_then(|code| code.parse::<u16>().ok())
+        .is_some_and(|code| (400..500).contains(&code) && code != 408 && code != 429)
+}
+
 /// Single-line, length-capped preview of a response body for error messages.
 /// GitHub/proxy error pages are HTML — a snippet identifies them instantly.
 fn body_snippet(body: &[u8]) -> String {
@@ -252,6 +264,15 @@ pub(crate) fn github_rest_request(
     token: &str,
     accept: &str,
 ) -> reqwest::RequestBuilder {
+    // Test transport: a synthetic loopback token never reaches a real host.
+    #[cfg(test)]
+    if let Some(port) = token
+        .strip_prefix("test-native-shed-loopback:")
+        .or_else(|| token.strip_prefix("test-native-uncertain-loopback:"))
+    {
+        let port: u16 = port.parse().expect("native shed fixture port");
+        return client.request(method, format!("http://127.0.0.1:{port}{path}"));
+    }
     client
         .request(method, crate::github_account::github_rest_url(host, path))
         .bearer_auth(token)
@@ -306,6 +327,7 @@ pub(crate) async fn graphql_request(
         url,
         headers,
         Some(payload.into()),
+        gateway::graphql_effect(query),
     )
     .await
     .map_err(|e| match e {
@@ -366,7 +388,9 @@ pub(crate) fn github_com_account(state: &AppState) -> crate::github_account::Git
     let kind = match *state.github.token_source.read() {
         TokenSource::Env => AccountKind::GithubComEnv,
         // OAuth, Pat (n/a for cloud), and None all map to the OAuth default.
-        TokenSource::OAuth | TokenSource::Pat | TokenSource::None => AccountKind::GithubComOauth,
+        TokenSource::OAuth | TokenSource::GhCli | TokenSource::Pat | TokenSource::None => {
+            AccountKind::GithubComOauth
+        }
     };
     let login = state.github.viewer_login.read().clone();
     crate::github_account::GitHubAccount::github_com(kind, login)
@@ -524,8 +548,16 @@ async fn graphql_at(
                 source = "github",
                 "401 with current token, trying fallback candidates"
             );
-            // Try other candidates
-            let candidates = resolve_github_token_candidates();
+            // Try other candidates; gh may hold a newer token, so read it again.
+            // `gh auth token` (up to 5 s) and the keyring block: keep them off
+            // the async worker.
+            crate::github_auth::forget_gh_cli_token();
+            let candidates = tokio::task::spawn_blocking(resolve_github_token_candidates)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(source = "github", error = %e, "Token candidate resolution panicked");
+                    Vec::new()
+                });
             for (candidate, candidate_source) in &candidates {
                 if candidate == &token {
                     continue; // Skip the one that already failed
@@ -792,6 +824,60 @@ pub(crate) fn pr_intake_poll_sources() -> Result<std::collections::BTreeSet<Stri
         .collect())
 }
 
+/// Each path with the account, owner and repository it polls as. An ambiguous
+/// repository, one with no account, or a non-GitHub one is not polled.
+fn resolve_polled_repos(
+    paths: &[String],
+    registry: &crate::github_account::GitHubAccountRegistry,
+    bindings: &crate::github_account::RepoBindingStore,
+    default: &crate::github_account::GitHubAccount,
+) -> Vec<(String, crate::github_account::GitHubAccount, String, String)> {
+    use crate::github_account::{RepoResolution, resolve_repo_account};
+    paths
+        .iter()
+        .filter_map(|path| {
+            match resolve_repo_account(
+                std::path::Path::new(path),
+                registry,
+                bindings,
+                Some(default),
+            ) {
+                RepoResolution::Bound {
+                    account,
+                    owner,
+                    repo,
+                } => Some((path.clone(), account, owner, repo)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Forgets the access diagnostics of repositories that no monitored path polls
+/// any more. The poller calls it once per tick with every monitored path: a batch
+/// sees only its own partition, so pruning there wiped the other half's errors.
+pub(crate) async fn prune_repo_access_errors(
+    state: &AppState,
+    monitored: &[String],
+) -> Result<(), String> {
+    use crate::github_account::{GitHubAccountRegistry, RepoBindingStore};
+    let (registry, bindings) =
+        tokio::task::spawn_blocking(|| (GitHubAccountRegistry::load(), RepoBindingStore::load()))
+            .await
+            .map_err(|e| format!("account registry load task panicked: {e}"))?;
+    let default = github_com_account(state);
+    let active_keys: std::collections::HashSet<_> =
+        resolve_polled_repos(monitored, &registry, &bindings, &default)
+            .iter()
+            .map(|(_, account, owner, repo)| cooldown_key(account, owner, repo))
+            .collect();
+    state
+        .git_cache
+        .github_repo_access_errors
+        .retain(|key, _| active_keys.contains(key));
+    Ok(())
+}
+
 pub(crate) async fn get_all_batch_with_intake_impl(
     paths: &[String],
     include_merged: bool,
@@ -800,9 +886,7 @@ pub(crate) async fn get_all_batch_with_intake_impl(
     state: &AppState,
     intake: bool,
 ) -> Result<BatchPollResult, String> {
-    use crate::github_account::{
-        GitHubAccountRegistry, RepoBindingStore, RepoResolution, resolve_repo_account,
-    };
+    use crate::github_account::{GitHubAccountRegistry, RepoBindingStore};
 
     let (intake_sources, intake_pr_repos) = if intake {
         tokio::task::spawn_blocking(|| {
@@ -835,18 +919,8 @@ pub(crate) async fn get_all_batch_with_intake_impl(
     let mut by_account: std::collections::HashMap<(String, Option<String>), Group> =
         std::collections::HashMap::new();
 
-    for path in paths {
-        let p = std::path::Path::new(path);
-        let (account, owner, repo) =
-            match resolve_repo_account(p, &registry, &bindings, Some(&default)) {
-                RepoResolution::Bound {
-                    account,
-                    owner,
-                    repo,
-                } => (account, owner, repo),
-                // Ambiguous / no account / not a GitHub repo → not polled.
-                _ => continue,
-            };
+    for (path, account, owner, repo) in resolve_polled_repos(paths, &registry, &bindings, &default)
+    {
         let intake_label = intake_sources
             .get(&format!("{owner}/{repo}").to_ascii_lowercase())
             .cloned();
@@ -854,21 +928,8 @@ pub(crate) async fn get_all_batch_with_intake_impl(
             .entry((account.id.clone(), intake_label))
             .or_insert_with(|| (account, Vec::new()))
             .1
-            .push((path.clone(), owner, repo));
+            .push((path, owner, repo));
     }
-
-    let active_keys: std::collections::HashSet<_> = by_account
-        .values()
-        .flat_map(|(account, repos)| {
-            repos
-                .iter()
-                .map(|(_, owner, repo)| cooldown_key(account, owner, repo))
-        })
-        .collect();
-    state
-        .git_cache
-        .github_repo_access_errors
-        .retain(|key, _| active_keys.contains(key));
 
     let mut pr_results: std::collections::HashMap<String, Vec<BranchPrStatus>> = Default::default();
     let mut issue_results: std::collections::HashMap<String, Vec<GitHubIssue>> = Default::default();
@@ -1047,127 +1108,24 @@ async fn poll_one_account(
 
     if let Some(label) = intake_label {
         for (i, (alias, path)) in aliases.iter().enumerate() {
-            let mut connection = response["data"][alias]["intakeIssues"].clone();
+            let connection = response["data"][alias]["intakeIssues"].clone();
             // A denied repository is not an empty successful intake snapshot.
             if connection.is_null() {
                 continue;
             }
-            let mut issues = Vec::new();
-            let mut cursors = std::collections::HashSet::new();
-            loop {
-                let nodes = connection["nodes"]
-                    .as_array()
-                    .ok_or("GitHub intake issues page is missing nodes")?;
-                for node in nodes {
-                    let mut node = node.clone();
-                    if label.is_empty() {
-                        let mut labels = node["labels"].clone();
-                        let mut label_nodes = labels["nodes"]
-                            .as_array()
-                            .ok_or("GitHub intake labels page is missing nodes")?
-                            .clone();
-                        let mut label_cursors = std::collections::HashSet::new();
-                        loop {
-                            match labels["pageInfo"]["hasNextPage"].as_bool() {
-                                Some(false) => break,
-                                Some(true) => {}
-                                None => {
-                                    return Err(
-                                        "GitHub intake labels page is missing pageInfo".into()
-                                    );
-                                }
-                            }
-                            let cursor = labels["pageInfo"]["endCursor"]
-                                .as_str()
-                                .filter(|c| !c.is_empty())
-                                .ok_or("GitHub intake labels page is missing its next cursor")?;
-                            if !label_cursors.insert(cursor.to_string()) {
-                                return Err("GitHub intake labels cursor did not advance".into());
-                            }
-                            let (_, owner, name) = &repos[i];
-                            let number = node["number"]
-                                .as_i64()
-                                .ok_or("GitHub intake issue is missing number")?;
-                            let after =
-                                serde_json::to_string(cursor).expect("a cursor is a JSON string");
-                            let query = format!(
-                                "query IntakeIssueLabels {{ repository(owner: \"{owner}\", name: \"{name}\") {{ issue(number: {number}) {{ labels(first: 100, after: {after}) {{ nodes {{ name color }} pageInfo {{ hasNextPage endCursor }} }} }} }} rateLimit {{ cost remaining resetAt }} }}"
-                            );
-                            let page = graphql_with_retry(
-                                state,
-                                account,
-                                POLL_ORIGIN,
-                                &query,
-                                serde_json::Value::Null,
-                                prefetched_token,
-                            )
-                            .await?;
-                            if !page["data"]["rateLimit"].is_null() {
-                                response["data"]["rateLimit"] = page["data"]["rateLimit"].clone();
-                            }
-                            labels = page["data"]["repository"]["issue"]["labels"].clone();
-                            label_nodes.extend(
-                                labels["nodes"]
-                                    .as_array()
-                                    .ok_or("GitHub intake labels page is missing nodes")?
-                                    .iter()
-                                    .cloned(),
-                            );
-                        }
-                        node["labels"]["nodes"] = serde_json::Value::Array(label_nodes);
-                    }
-                    let Some(mut issue) = parse_issue_node(&node) else {
-                        continue;
-                    };
-                    // The server predicate proves membership even when the matching
-                    // label is outside the node's first ten display labels.
-                    if !label.is_empty()
-                        && !issue
-                            .labels
-                            .iter()
-                            .any(|l| l.name.eq_ignore_ascii_case(label))
-                    {
-                        issue.labels.push(tuic_git::github::PrLabel {
-                            name: label.to_string(),
-                            color: String::new(),
-                            text_color: String::new(),
-                            background_color: String::new(),
-                        });
-                    }
-                    issues.push(issue);
-                }
-                match connection["pageInfo"]["hasNextPage"].as_bool() {
-                    Some(false) => break,
-                    Some(true) => {}
-                    None => return Err("GitHub intake issues page is missing pageInfo".into()),
-                }
-                let cursor = connection["pageInfo"]["endCursor"]
-                    .as_str()
-                    .filter(|c| !c.is_empty())
-                    .ok_or("GitHub intake issues page is missing its next cursor")?;
-                if !cursors.insert(cursor.to_string()) {
-                    return Err("GitHub intake issues cursor did not advance".into());
-                }
-                let (_, owner, name) = &repos[i];
-                let section = tuic_git::github::intake_issues_section(label, Some(cursor));
-                let query = format!(
-                    "query IntakeIssues {{ repository(owner: \"{owner}\", name: \"{name}\") {{ {section} }} rateLimit {{ cost remaining resetAt }} }}"
-                );
-                let page = graphql_with_retry(
-                    state,
-                    account,
-                    POLL_ORIGIN,
-                    &query,
-                    serde_json::Value::Null,
-                    prefetched_token,
-                )
-                .await?;
-                if !page["data"]["rateLimit"].is_null() {
-                    response["data"]["rateLimit"] = page["data"]["rateLimit"].clone();
-                }
-                connection = page["data"]["repository"]["intakeIssues"].clone();
-            }
+            let (_, owner, name) = &repos[i];
+            let issues = read_intake_issues(
+                state,
+                account,
+                prefetched_token,
+                (owner, name),
+                label,
+                connection,
+                &mut response,
+            )
+            .await?;
             // Publish only complete pages so capacity retries retain the whole eligible set.
+            let Some(issues) = issues else { continue };
             intake_results.insert(path.clone(), issues);
             if !include_issues {
                 issue_results.insert(path.clone(), Vec::new());
@@ -1205,9 +1163,180 @@ async fn poll_one_account(
     .await
 }
 
+/// Read every page of a repository's intake issues. `None` means the set is not
+/// proven complete (a failed or malformed page), so it is not published this
+/// cycle: a failed page never fails the batch poll whose first page already
+/// holds every repo's statuses.
+async fn read_intake_issues(
+    state: &AppState,
+    account: &crate::github_account::GitHubAccount,
+    prefetched_token: Option<&str>,
+    (owner, name): (&str, &str),
+    label: &str,
+    connection: serde_json::Value,
+    response: &mut serde_json::Value,
+) -> Result<Option<Vec<GitHubIssue>>, String> {
+    let read = read_intake_issue_pages(
+        state,
+        account,
+        prefetched_token,
+        (owner, name),
+        label,
+        connection,
+        response,
+        tuic_git::github::INTAKE_ISSUE_MAX_PAGES,
+    )
+    .await;
+    match read {
+        Ok(issues) => Ok(Some(issues)),
+        Err(error) => {
+            tracing::warn!(
+                source = "github",
+                repo = %format!("{owner}/{name}"),
+                %error,
+                "Intake issue page failed; the intake keeps its last complete set"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Every page of a repository's intake issues (and each issue's label pages
+/// when the label filter is empty). A newer `rateLimit` is copied into
+/// `response`.
+#[allow(clippy::too_many_arguments)] // The page walk's source, cursor state and bound.
+async fn read_intake_issue_pages(
+    state: &AppState,
+    account: &crate::github_account::GitHubAccount,
+    prefetched_token: Option<&str>,
+    (owner, name): (&str, &str),
+    label: &str,
+    mut connection: serde_json::Value,
+    response: &mut serde_json::Value,
+    max_pages: usize,
+) -> Result<Vec<GitHubIssue>, String> {
+    let mut issues = Vec::new();
+    let mut cursors = std::collections::HashSet::new();
+    for page_number in 1.. {
+        let nodes = connection["nodes"]
+            .as_array()
+            .ok_or("GitHub intake issues page is missing nodes")?;
+        for node in nodes {
+            let mut node = node.clone();
+            if label.is_empty() {
+                let mut labels = node["labels"].clone();
+                let mut label_nodes = labels["nodes"]
+                    .as_array()
+                    .ok_or("GitHub intake labels page is missing nodes")?
+                    .clone();
+                let mut label_cursors = std::collections::HashSet::new();
+                loop {
+                    match labels["pageInfo"]["hasNextPage"].as_bool() {
+                        Some(false) => break,
+                        Some(true) => {}
+                        None => {
+                            return Err("GitHub intake labels page is missing pageInfo".into());
+                        }
+                    }
+                    let cursor = labels["pageInfo"]["endCursor"]
+                        .as_str()
+                        .filter(|c| !c.is_empty())
+                        .ok_or("GitHub intake labels page is missing its next cursor")?;
+                    if !label_cursors.insert(cursor.to_string()) {
+                        return Err("GitHub intake labels cursor did not advance".into());
+                    }
+                    let number = node["number"]
+                        .as_i64()
+                        .ok_or("GitHub intake issue is missing number")?;
+                    let after = serde_json::to_string(cursor).expect("a cursor is a JSON string");
+                    let query = format!(
+                        "query IntakeIssueLabels {{ repository(owner: \"{owner}\", name: \"{name}\") {{ issue(number: {number}) {{ labels(first: 100, after: {after}) {{ nodes {{ name color }} pageInfo {{ hasNextPage endCursor }} }} }} }} rateLimit {{ cost remaining resetAt }} }}"
+                    );
+                    let page = graphql_with_retry(
+                        state,
+                        account,
+                        POLL_ORIGIN,
+                        &query,
+                        serde_json::Value::Null,
+                        prefetched_token,
+                    )
+                    .await?;
+                    if !page["data"]["rateLimit"].is_null() {
+                        response["data"]["rateLimit"] = page["data"]["rateLimit"].clone();
+                    }
+                    labels = page["data"]["repository"]["issue"]["labels"].clone();
+                    label_nodes.extend(
+                        labels["nodes"]
+                            .as_array()
+                            .ok_or("GitHub intake labels page is missing nodes")?
+                            .iter()
+                            .cloned(),
+                    );
+                }
+                node["labels"]["nodes"] = serde_json::Value::Array(label_nodes);
+            }
+            let Some(mut issue) = parse_issue_node(&node) else {
+                continue;
+            };
+            // The server predicate proves membership even when the matching
+            // label is outside the node's first ten display labels.
+            if !label.is_empty()
+                && !issue
+                    .labels
+                    .iter()
+                    .any(|l| l.name.eq_ignore_ascii_case(label))
+            {
+                issue.labels.push(tuic_git::github::PrLabel {
+                    name: label.to_string(),
+                    color: String::new(),
+                    text_color: String::new(),
+                    background_color: String::new(),
+                });
+            }
+            issues.push(issue);
+        }
+        match connection["pageInfo"]["hasNextPage"].as_bool() {
+            Some(false) => break,
+            Some(true) => {}
+            None => return Err("GitHub intake issues page is missing pageInfo".into()),
+        }
+        if page_number >= max_pages {
+            return Err(format!(
+                "GitHub intake issues has more than {max_pages} pages; the sweep is refused"
+            ));
+        }
+        let cursor = connection["pageInfo"]["endCursor"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .ok_or("GitHub intake issues page is missing its next cursor")?;
+        if !cursors.insert(cursor.to_string()) {
+            return Err("GitHub intake issues cursor did not advance".into());
+        }
+        let section = tuic_git::github::intake_issues_section(label, Some(cursor));
+        let query = format!(
+            "query IntakeIssues {{ repository(owner: \"{owner}\", name: \"{name}\") {{ {section} }} rateLimit {{ cost remaining resetAt }} }}"
+        );
+        let page = graphql_with_retry(
+            state,
+            account,
+            POLL_ORIGIN,
+            &query,
+            serde_json::Value::Null,
+            prefetched_token,
+        )
+        .await?;
+        if !page["data"]["rateLimit"].is_null() {
+            response["data"]["rateLimit"] = page["data"]["rateLimit"].clone();
+        }
+        connection = page["data"]["repository"]["intakeIssues"].clone();
+    }
+    Ok(issues)
+}
+
 /// Read every page of a repository's open PRs. `None` means the list is not proven
-/// complete (a label list cut at ten, a bad page, or more pages than the bound), so the
-/// trigger source reads the REST list instead.
+/// complete (a label list cut at ten, a bad or failed page, or more pages than the
+/// bound), so the trigger source reads the REST list instead. A failed page never
+/// fails the batch poll whose first page already holds every repo's statuses.
 async fn read_intake_prs(
     state: &AppState,
     account: &crate::github_account::GitHubAccount,
@@ -1242,7 +1371,7 @@ async fn read_intake_prs(
         let query = format!(
             "query IntakePullRequests {{ repository(owner: \"{owner}\", name: \"{name}\") {{ {section} }} rateLimit {{ cost remaining resetAt }} }}"
         );
-        let page = graphql_with_retry(
+        let page = match graphql_with_retry(
             state,
             account,
             POLL_ORIGIN,
@@ -1250,7 +1379,19 @@ async fn read_intake_prs(
             serde_json::Value::Null,
             prefetched_token,
         )
-        .await?;
+        .await
+        {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(
+                    source = "github",
+                    repo = %format!("{owner}/{name}"),
+                    %error,
+                    "Intake PR page failed; the trigger reads the REST list"
+                );
+                return Ok(None);
+            }
+        };
         connection = page["data"]["repository"]["intakePullRequests"].clone();
     }
     Ok(None)
@@ -1485,6 +1626,20 @@ pub(crate) async fn reopen_issue(
     reopen_issue_impl(&repo_path, issue_number, &state).await
 }
 
+/// Retain the gateway refusal that proves a request never reached HTTP.
+pub(crate) enum RestSendError {
+    Shed(String),
+    Other(String),
+}
+
+impl From<RestSendError> for String {
+    fn from(error: RestSendError) -> Self {
+        match error {
+            RestSendError::Shed(message) | RestSendError::Other(message) => message,
+        }
+    }
+}
+
 /// Send a direct REST request through the gateway.
 ///
 /// The gateway owns the budget, the back-off and the cache for the account, so a
@@ -1497,17 +1652,28 @@ pub(crate) async fn reopen_issue(
 /// as an ordinary failure. A plain permission-denied 403 is not one: the gateway
 /// reads the headers and the body to tell them apart.
 ///
-/// The body is buffered by the gateway transport, so a log download is read whole
-/// before the caller keeps its tail.
+/// The body is buffered by the gateway transport; a CI log goes through
+/// `send_rest_stream_with_breaker` instead.
 pub(crate) async fn send_rest_with_breaker(
     state: &AppState,
     account: &crate::github_account::GitHubAccount,
     origin: Origin,
     request: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, String> {
+    send_rest_preserving_admission(state, account, origin, request)
+        .await
+        .map_err(Into::into)
+}
+
+pub(crate) async fn send_rest_preserving_admission(
+    state: &AppState,
+    account: &crate::github_account::GitHubAccount,
+    origin: Origin,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, RestSendError> {
     let request = request
         .build()
-        .map_err(|e| format!("GitHub API request failed: {e}"))?;
+        .map_err(|e| RestSendError::Other(format!("GitHub API request failed: {e}")))?;
     let body = request
         .body()
         .and_then(reqwest::Body::as_bytes)
@@ -1520,10 +1686,31 @@ pub(crate) async fn send_rest_with_breaker(
         request.url().clone(),
         request.headers().clone(),
         body,
+        gateway::method_effect(request.method()),
     )
     .await
-    .map_err(|e| gateway::error_message(&e))?;
-    gateway::into_response(response)
+    .map_err(|error| {
+        let message = gateway::error_message(&error);
+        match error {
+            tuic_gateway::model::GatewayError::Shed { .. } => RestSendError::Shed(message),
+            _ => RestSendError::Other(message),
+        }
+    })?;
+    gateway::into_response(response).map_err(RestSendError::Other)
+}
+
+/// Like `send_rest_with_breaker` for a GET whose body may be large (a CI log):
+/// the body streams to the caller and is never cached.
+pub(crate) async fn send_rest_stream_with_breaker(
+    state: &AppState,
+    account: &crate::github_account::GitHubAccount,
+    origin: Origin,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, String> {
+    let request = request
+        .build()
+        .map_err(|e| format!("GitHub API request failed: {e}"))?;
+    gateway::execute_stream(state, account, origin, request).await
 }
 
 /// GET a GitHub REST endpoint and parse the JSON body, returning a descriptive
@@ -1874,31 +2061,38 @@ pub(crate) async fn get_repo_pr_statuses(
     state: State<'_, Arc<AppState>>,
     path: String,
     include_merged: Option<bool>,
-) -> Result<Vec<BranchPrStatus>, String> {
-    let include_merged = include_merged.unwrap_or(false);
-    let state = state.inner().clone();
+) -> Result<Arc<Vec<BranchPrStatus>>, String> {
+    repo_pr_statuses_cached(state.inner(), &path, include_merged.unwrap_or(false)).await
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) async fn repo_pr_statuses_cached(
+    state: &AppState,
+    path: &str,
+    include_merged: bool,
+) -> Result<Arc<Vec<BranchPrStatus>>, String> {
     // Skip cache when include_merged is true (startup poll only). The loader is
     // async (network GraphQL), so this cache uses plain get/insert (TTL + bound)
     // rather than coalescing get_with.
-    if !include_merged && let Some(cached) = state.git_cache.github_status.get(&path) {
-        return Ok((*cached).clone());
+    if !include_merged && let Some(cached) = state.git_cache.github_status.get(path) {
+        return Ok(cached);
     }
 
-    let statuses = get_repo_pr_statuses_impl(&path, include_merged, &state).await?;
-    match get_github_remote_url(Path::new(&path)).and_then(|url| parse_remote_url(&url)) {
+    let statuses = Arc::new(get_repo_pr_statuses_impl(path, include_merged, state).await?);
+    match get_github_remote_url(Path::new(path)).and_then(|url| parse_remote_url(&url)) {
         Some((owner, repo)) => gateway::cache_status(
-            &state,
-            &github_com_account(&state),
+            state,
+            &github_com_account(state),
             &owner,
             &repo,
-            &path,
-            statuses.clone(),
+            path,
+            Arc::clone(&statuses),
         ),
         // No GitHub remote means no PR, so no write can make this entry stale.
         None => state
             .git_cache
             .github_status
-            .insert(path.clone(), Arc::new(statuses.clone())),
+            .insert(path.to_owned(), Arc::clone(&statuses)),
     }
     Ok(statuses)
 }
@@ -1945,7 +2139,7 @@ fn build_multi_repo_pr_query(
         "[OPEN]"
     };
     let node_fields = format!(
-        r#"number title state url headRefName headRefOid baseRefName isDraft
+        r#"number title state url headRefName headRefOid baseRefName isCrossRepository isDraft
         additions deletions mergeable mergeStateStatus reviewDecision
         viewerLatestReview {{ state }}
         createdAt updatedAt
@@ -2058,13 +2252,11 @@ pub(crate) fn get_github_status_impl(path: &str) -> GitHubStatus {
 }
 
 /// Cached github status for synchronous callers (MCP handlers, etc.).
-pub(crate) fn get_github_status_cached(state: &AppState, path: &str) -> GitHubStatus {
-    let p = path.to_string();
-    (*state
+pub(crate) fn get_github_status_cached(state: &AppState, path: &str) -> Arc<GitHubStatus> {
+    state
         .git_cache
         .git_status
-        .get_with(path.to_string(), || Arc::new(get_github_status_impl(&p))))
-    .clone()
+        .get_with(path.to_owned(), || Arc::new(get_github_status_impl(path)))
 }
 
 /// Tauri command wrapper — cached with GIT_CACHE_TTL to avoid spawning git subprocesses every poll.
@@ -2073,18 +2265,11 @@ pub(crate) fn get_github_status_cached(state: &AppState, path: &str) -> GitHubSt
 pub(crate) async fn get_github_status(
     path: String,
     state: State<'_, Arc<AppState>>,
-) -> Result<GitHubStatus, String> {
+) -> Result<Arc<GitHubStatus>, String> {
     let state = state.inner().clone();
-    tokio::task::spawn_blocking(move || {
-        let p = path.clone();
-        (*state
-            .git_cache
-            .git_status
-            .get_with(path, || Arc::new(get_github_status_impl(&p))))
-        .clone()
-    })
-    .await
-    .map_err(|e| format!("Task failed: {e}"))
+    tokio::task::spawn_blocking(move || get_github_status_cached(&state, &path))
+        .await
+        .map_err(|e| format!("Task failed: {e}"))
 }
 
 /// Get the authenticated GitHub viewer's login (username).
@@ -6561,6 +6746,14 @@ mod tests {
 mod critic2_tests {
     use super::*;
 
+    /// Catches review #167: the multi-repo builder omitting the fork flag the unified builder has.
+    #[test]
+    fn multi_repo_query_selects_the_fork_flag() {
+        let repos = vec![("/r".to_string(), "o".to_string(), "r".to_string())];
+        let (q, _) = build_multi_repo_pr_query(&repos, true);
+        assert!(q.contains("isCrossRepository"), "{q}");
+    }
+
     /// Catches: the single-repo/multi-repo query builder dropping the thread selection
     /// while the unified builder has it (two verdicts for the same PR).
     #[test]
@@ -7249,6 +7442,60 @@ mod pr_panel_mutant_tests {
         assert!(prs.is_empty() && issues.is_empty());
     }
 
+    /// Catches: one failed intake-issue page request returned as `Err`, which aborts
+    /// the whole batch poll (every repo's statuses) instead of skipping the intake.
+    #[tokio::test]
+    async fn a_failed_intake_issue_page_skips_the_intake_instead_of_failing_the_poll() {
+        let state = crate::state::tests_support::make_test_app_state();
+        let account = github_com_account(&state);
+        *state.github.token.write() = Some("test-token".into());
+        github_gateway_tests::trip_graphql_limit(&state, &account).await;
+        let first_page = serde_json::json!({
+            "nodes": [],
+            "pageInfo": { "hasNextPage": true, "endCursor": "c1" }
+        });
+        let mut response = serde_json::json!({ "data": {} });
+
+        let read = read_intake_issues(
+            &state,
+            &account,
+            None,
+            ("o", "r"),
+            "triage",
+            first_page,
+            &mut response,
+        )
+        .await;
+
+        match read {
+            Ok(None) => {}
+            Ok(Some(_)) => panic!("a failed page must not prove the intake complete"),
+            Err(e) => panic!("a failed page must not fail the poll: {e}"),
+        }
+    }
+
+    /// Catches: one failed intake-PR page request returned as `Err`, which aborts the
+    /// whole batch poll (every repo's statuses) instead of falling back to REST.
+    #[tokio::test]
+    async fn a_failed_intake_pr_page_falls_back_instead_of_failing_the_poll() {
+        let state = crate::state::tests_support::make_test_app_state();
+        let account = github_com_account(&state);
+        *state.github.token.write() = Some("test-token".into());
+        github_gateway_tests::trip_graphql_limit(&state, &account).await;
+        let first_page = serde_json::json!({
+            "nodes": [],
+            "pageInfo": { "hasNextPage": true, "endCursor": "c1" }
+        });
+
+        let list = read_intake_prs(&state, &account, None, "o", "r", first_page).await;
+
+        match list {
+            Ok(None) => {}
+            Ok(Some(_)) => panic!("a failed page must not prove the list complete"),
+            Err(e) => panic!("a failed page must not fail the poll: {e}"),
+        }
+    }
+
     /// Catches (get_pr_review_threads_impl whole-fn `Ok(Default)`): a path with no GitHub remote
     /// reading as "zero unresolved threads".
     #[tokio::test]
@@ -7268,5 +7515,97 @@ mod pr_panel_mutant_tests {
         close_pr_impl("/nonexistent", 1, &state)
             .await
             .expect_err("nothing was closed, so it must not succeed");
+    }
+
+    /// Catches an intake issue sweep with no page bound: a repository with thousands of
+    /// open issues drives the graphql bucket to Tight on every poll. Past the bound the
+    /// set is refused before any further request.
+    #[tokio::test]
+    async fn intake_issue_paging_stops_at_its_page_bound() {
+        let state = crate::state::tests_support::make_test_app_state();
+        let account = github_com_account(&state);
+        *state.github.token.write() = Some("test-token".into());
+        let first_page = serde_json::json!({
+            "nodes": [],
+            "pageInfo": { "hasNextPage": true, "endCursor": "c1" }
+        });
+        let mut response = serde_json::json!({ "data": {} });
+
+        let error = read_intake_issue_pages(
+            &state,
+            &account,
+            None,
+            ("o", "r"),
+            "triage",
+            first_page,
+            &mut response,
+            1,
+        )
+        .await
+        .expect_err("a second page is past a one-page bound");
+        assert!(error.contains("more than 1 pages"), "{error}");
+    }
+
+    /// Catches the access-error diagnostics of one poll partition being wiped by the
+    /// other: `poll_batch` calls the batch twice with disjoint path sets.
+    #[tokio::test]
+    async fn a_batch_poll_keeps_access_errors_of_repositories_it_does_not_poll() {
+        let state = crate::state::tests_support::make_test_app_state();
+        let account = github_com_account(&state);
+        let key = cooldown_key(&account, "o", "denied");
+        state.git_cache.github_repo_access_errors.insert(
+            key.clone(),
+            RepoAccessFailure {
+                account_id: account.id.clone(),
+                host: account.host.as_str().to_string(),
+                owner: "o".into(),
+                error: tuic_git::github_access::RepoAccessError {
+                    repo: "denied".into(),
+                    reason: tuic_git::github_access::RepoAccessReason::Forbidden,
+                    message: "denied".into(),
+                },
+                oauth_app: false,
+            },
+        );
+
+        get_all_batch_with_intake_impl(
+            &["/nonexistent/other-partition".to_string()],
+            false,
+            "disabled",
+            false,
+            &state,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(state.git_cache.github_repo_access_errors.contains_key(&key));
+    }
+
+    /// Catches the per-tick prune keeping errors of repositories no path polls any more
+    /// (the diagnostic would show a repository the user removed).
+    #[tokio::test]
+    async fn pruning_forgets_access_errors_of_repositories_no_path_polls() {
+        let state = crate::state::tests_support::make_test_app_state();
+        let account = github_com_account(&state);
+        let key = cooldown_key(&account, "o", "gone");
+        state.git_cache.github_repo_access_errors.insert(
+            key.clone(),
+            RepoAccessFailure {
+                account_id: account.id.clone(),
+                host: account.host.as_str().to_string(),
+                owner: "o".into(),
+                error: tuic_git::github_access::RepoAccessError {
+                    repo: "gone".into(),
+                    reason: tuic_git::github_access::RepoAccessReason::Forbidden,
+                    message: "denied".into(),
+                },
+                oauth_app: false,
+            },
+        );
+        prune_repo_access_errors(&state, &["/nonexistent/other".to_string()])
+            .await
+            .unwrap();
+        assert!(!state.git_cache.github_repo_access_errors.contains_key(&key));
     }
 }

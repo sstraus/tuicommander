@@ -464,10 +464,11 @@ mod tests {
         let dir = crate::test_support::short_socket_tempdir();
         let socket = dir.path().join("t.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        // The outer sh plays the headless agent, so the hook's $PPID has no tty.
+        // Keep the detached outer shell alive as the hook's parent. Some
+        // shells exec their last command instead of spawning a child.
         let mut command = std::process::Command::new("sh");
         command
-            .args(["-c", r#"sh -c "$1""#, "agent"])
+            .args(["-c", r#"sh -c "$1"; status=$?; exit "$status""#, "agent"])
             .arg(hook_command("idle"))
             .env("TUIC_SESSION", "parent-tab")
             .env("TUIC_SOCKET", &socket)

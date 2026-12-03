@@ -384,10 +384,28 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 	onCleanup(() => {
 		++request;
 	});
+	const [detailWidth, setDetailWidth] = createSignal<number>();
+	const detailId = createUniqueId();
+	let detailPane!: HTMLElement;
+	let detailDrag: { pointerId: number; x: number; width: number } | undefined;
+	function resizeDetail(width: number): void {
+		const max = (detailPane.parentElement?.clientWidth ?? 0) * 0.55;
+		setDetailWidth(Math.round(Math.max(240, Math.min(max, width))));
+	}
+
 	const [backendStatus, setBackendStatus] = createSignal<BackendStatus | null>(null);
 	const [backendDetails, setBackendDetails] = createSignal(false);
 	const backendDetailsId = createUniqueId();
 	let backendButton: HTMLButtonElement | undefined;
+	let backendControl: HTMLDivElement | undefined;
+	createEffect(() => {
+		if (!backendDetails()) return;
+		const dismissOutside = (event: PointerEvent): void => {
+			if (event.target instanceof Node && !backendControl?.contains(event.target)) setBackendDetails(false);
+		};
+		document.addEventListener("pointerdown", dismissOutside, true);
+		onCleanup(() => document.removeEventListener("pointerdown", dismissOutside, true));
+	});
 	const closeBackendDetails = (): void => {
 		setBackendDetails(false);
 		backendButton?.focus();
@@ -425,6 +443,14 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 	const selectedStory = () => stories().find((story) => story.id === storyId());
 	const storyPlan = () => plans().find((plan) => plan.id === selectedStory()?.planId);
 	const planTitleFor = (story: Story) => plans().find((plan) => plan.id === story.planId)?.title ?? story.planId;
+	/** A URL opens in the browser; a local document opens in a file tab and leaves the dialog. */
+	const openPlanSource = (source: string) => {
+		if (/^https?:\/\//i.test(source)) handleOpenUrl(source);
+		else {
+			openFileAction(source, props.project);
+			props.onClose();
+		}
+	};
 	const fail = (cause: unknown): void => {
 		const message = String(cause);
 		appLogger.warn("store", "Stories: action failed", { error: message });
@@ -949,6 +975,7 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 		setBusy(true);
 		try {
 			await call({ action: "approve_connector", installation, expected_identity });
+			if (backendDetails()) closeBackendDetails();
 			await refresh(null, null);
 		} catch (cause) {
 			fail(cause);
@@ -987,13 +1014,21 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 				onClick={(event) => event.stopPropagation()}
 			>
 				<header class={s.header}>
-					<div>
+					<div class={s.headerTitle}>
 						<h2>{t("stories.title", "Plans and Stories")}</h2>
 						<span class={s.project} title={props.project}>
-							{props.project}
+							{props.project.split(/[\\/]/).filter(Boolean).pop() ?? props.project}
 						</span>
 					</div>
 					<div class={s.headerTools}>
+						<Button
+							variant="primary"
+							type="button"
+							disabled={!selectedPlan() || selectedPlan()?.archived || !can("create_story")}
+							onClick={() => setNewStory(!newStory())}
+						>
+							{t("stories.newStory", "New story")}
+						</Button>
 						<Show
 							when={backendStatus()}
 							fallback={
@@ -1002,6 +1037,7 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 						>
 							{(status) => (
 								<div
+									ref={backendControl}
 									class={s.backendControl}
 									aria-label={t("stories.backend.label", "Story backend")}
 									onKeyDown={(event) => {
@@ -1016,14 +1052,17 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 										ref={(button) => {
 											backendButton = button;
 										}}
+										variant="ghost"
 										size="compact"
 										type="button"
+										data-availability={status().availability}
 										aria-label={t("stories.backend.details", "Story backend details")}
 										aria-expanded={backendDetails()}
 										aria-controls={backendDetailsId}
 										title={`${status().label} · ${status().provenance} · ${status().availability}`}
 										onClick={() => setBackendDetails(!backendDetails())}
 									>
+										<i class={s.backendDot} aria-hidden="true" />
 										{status().label} · {status().availability}
 									</Button>
 									<Show when={backendDetails()}>
@@ -1081,7 +1120,7 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 							)}
 						</Show>
 						{/* Definitions and the Designer live in the Workflows space (Boss Q6=A); it opens on top, so this selection stays. */}
-						<Button size="compact" type="button" onClick={() => workflowsUi.open(props.project)}>
+						<Button variant="ghost" size="compact" type="button" onClick={() => workflowsUi.open(props.project)}>
 							Workflows
 						</Button>
 					</div>
@@ -1124,13 +1163,7 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 								busy={busy()}
 								error={planEditError()}
 								onRefreshSources={() => void loadPlanSources()}
-								onOpenSource={(source) => {
-									if (/^https?:\/\//i.test(source)) handleOpenUrl(source);
-									else {
-										openFileAction(source, props.project);
-										props.onClose();
-									}
-								}}
+								onOpenSource={openPlanSource}
 								onSave={savePlan}
 								onCancel={cancelPlanEdit}
 							/>
@@ -1281,81 +1314,82 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 					</section>
 				</Show>
 				<Show when={!editingPlan() && !newStory() && !readFailed()}>
-					<div class={s.content} classList={{ [s.kanbanContent]: storiesUi.view() === "kanban" }}>
+					<div class={s.storiesBar}>
+						<h3>{t("stories.stories", "Stories")}</h3>
+						<span class={s.count}>{listedStories().length}</span>
+						<span class={s.spacer} />
+						<Select
+							aria-label={t("stories.filter.status", "Status")}
+							value={storiesUi.visibility()}
+							onChange={(event) => {
+								storiesUi.setVisibility(event.currentTarget.value as StoryVisibility);
+								changeFilters();
+							}}
+						>
+							<option value="all">{t("stories.filter.allStatuses", "All statuses")}</option>
+							<option value="open">{t("stories.filter.open", "Open only")}</option>
+							<option value="closed">{t("stories.filter.closed", "Closed only")}</option>
+							<option value="qa">{t("stories.filter.qa", "QA only")}</option>
+						</Select>
+						<Select
+							aria-label={t("stories.typeLabel", "Story type")}
+							value={storiesUi.storyType()}
+							onChange={(event) => {
+								storiesUi.setStoryType(event.currentTarget.value as StoryType | "all" | "untyped");
+								changeFilters();
+							}}
+						>
+							<option value="all">{t("stories.filter.allTypes", "All types")}</option>
+							<option value="untyped">{storyTypeLabel(undefined)}</option>
+							<For each={STORY_TYPES}>{(kind) => <option value={kind}>{storyTypeLabel(kind)}</option>}</For>
+						</Select>
+						<label class={s.archiveToggle}>
+							<input
+								type="checkbox"
+								checked={archivedStories()}
+								disabled={busy()}
+								onChange={(event) => {
+									setArchivedStories(event.currentTarget.checked);
+									void refresh(planId(), null);
+								}}
+							/>
+							{t("stories.archive.stories", "Archived stories")}
+						</label>
+						<span class={s.separator} />
+						<SegmentedControl
+							aria-label={t("stories.view.label", "Story view")}
+							value={storiesUi.view()}
+							onChange={storiesUi.setView}
+							options={[
+								{ id: "list", label: t("stories.view.list", "List") },
+								{ id: "kanban", label: t("stories.view.kanban", "Kanban") },
+							]}
+						/>
+					</div>
+					<div
+						class={s.content}
+						style={{ "--story-detail-width": detailWidth() === undefined ? undefined : `${detailWidth()}px` }}
+					>
 						<aside class={s.planColumn} aria-label={t("stories.plans", "Plans")}>
 							<div class={s.columnHeader}>
 								<h3>{t("stories.plans", "Plans")}</h3>
 								<Button
+									shape="icon"
+									variant="ghost"
 									type="button"
+									aria-label={t("stories.newPlan", "New plan")}
+									title={t("stories.newPlan", "New plan")}
 									disabled={!can("create_plan")}
 									onClick={() => {
 										if (!newPlan()) void loadPlanSources();
 										setNewPlan(!newPlan());
 									}}
 								>
-									{t("stories.newPlan", "New plan")}
+									<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+										<path d="M7.2 3h1.6v4.2H13v1.6H8.8V13H7.2V8.8H3V7.2h4.2z" />
+									</svg>
 								</Button>
 							</div>
-							<div class={s.filters}>
-								<label class={s.archiveToggle}>
-									<input
-										type="checkbox"
-										checked={archivedPlans()}
-										disabled={busy()}
-										onChange={(event) => {
-											setArchivedPlans(event.currentTarget.checked);
-											setNewPlan(false);
-											void refresh(planId() === ALL_PLANS ? ALL_PLANS : null, null);
-										}}
-									/>
-									{t("stories.archive.plans", "Archived plans")}
-								</label>
-							</div>
-							<Show when={selectedPlan()}>
-								<div class={s.planActions} role="group" aria-label={t("stories.planEdit.actions", "Plan actions")}>
-									<Button
-										size="compact"
-										disabled={busy() || !can("update_plan")}
-										onClick={() => {
-											const plan = selectedPlan();
-											if (plan) {
-												setEditingPlan({ ...plan });
-												setPlanEditError("");
-												void loadPlanSources();
-											}
-										}}
-									>
-										{t("stories.planEdit.open", "Edit plan")}
-									</Button>
-									<Show when={selectedPlan()}>
-										{(plan) => (
-											<Button
-												size="compact"
-												type="button"
-												disabled={busy() || !can("archive_plan")}
-												onClick={() =>
-													void mutate({
-														action: plan().archived ? "unarchive_plan" : "archive_plan",
-														plan_id: plan().id,
-														expected_revision: plan().revision,
-													})
-												}
-											>
-												{plan().archived
-													? t("stories.archive.restorePlan", "Restore plan")
-													: t("stories.archive.archivePlan", "Archive plan")}
-											</Button>
-										)}
-									</Show>
-								</div>
-							</Show>
-							<Show when={selectedPlan() && wontFixCount() > 0}>
-								<p class={s.planNotice}>
-									{allCancelled()
-										? t("stories.allCancelled", "All cancelled")
-										: t("stories.wontFixCount", "{count} won't fix", { count: String(wontFixCount()) })}
-								</p>
-							</Show>
 							<Show when={newPlan()}>
 								<div class={s.form}>
 									<div class={s.sourceHeader}>
@@ -1442,186 +1476,228 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 									)}
 								</For>
 							</nav>
+							<label class={s.planFooter}>
+								<input
+									type="checkbox"
+									checked={archivedPlans()}
+									disabled={busy()}
+									onChange={(event) => {
+										setArchivedPlans(event.currentTarget.checked);
+										setNewPlan(false);
+										void refresh(planId() === ALL_PLANS ? ALL_PLANS : null, null);
+									}}
+								/>
+								{t("stories.archive.plans", "Archived plans")}
+							</label>
 						</aside>
 						<section class={s.storyColumn} aria-label={t("stories.stories", "Stories")}>
-							<div class={s.columnHeader}>
-								<h3>{t("stories.stories", "Stories")}</h3>
-								<div class={s.storyHeaderActions}>
-									<SegmentedControl
-										aria-label={t("stories.view.label", "Story view")}
-										value={storiesUi.view()}
-										onChange={storiesUi.setView}
-										options={[
-											{ id: "list", label: t("stories.view.list", "List") },
-											{ id: "kanban", label: t("stories.view.kanban", "Kanban") },
-										]}
-									/>
-									<Button
-										type="button"
-										disabled={!selectedPlan() || selectedPlan()?.archived || !can("create_story")}
-										onClick={() => setNewStory(!newStory())}
-									>
-										{t("stories.newStory", "New story")}
-									</Button>
-								</div>
-							</div>
-							<div class={s.filters}>
-								<label class={s.archiveToggle}>
-									<input
-										type="checkbox"
-										checked={archivedStories()}
-										disabled={busy()}
-										onChange={(event) => {
-											setArchivedStories(event.currentTarget.checked);
-											void refresh(planId(), null);
-										}}
-									/>
-									{t("stories.archive.stories", "Archived stories")}
-								</label>
-								<label>
-									{t("stories.filter.status", "Status")}
-									<Select
-										value={storiesUi.visibility()}
-										onChange={(event) => {
-											storiesUi.setVisibility(event.currentTarget.value as StoryVisibility);
-											changeFilters();
-										}}
-									>
-										<option value="all">{t("stories.filter.allStatuses", "All statuses")}</option>
-										<option value="open">{t("stories.filter.open", "Open only")}</option>
-										<option value="closed">{t("stories.filter.closed", "Closed only")}</option>
-										<option value="qa">{t("stories.filter.qa", "QA only")}</option>
-									</Select>
-								</label>
-								<label>
-									{t("stories.typeLabel", "Story type")}
-									<Select
-										value={storiesUi.storyType()}
-										onChange={(event) => {
-											storiesUi.setStoryType(event.currentTarget.value as StoryType | "all" | "untyped");
-											changeFilters();
-										}}
-									>
-										<option value="all">{t("stories.filter.allTypes", "All types")}</option>
-										<option value="untyped">{storyTypeLabel(undefined)}</option>
-										<For each={STORY_TYPES}>{(kind) => <option value={kind}>{storyTypeLabel(kind)}</option>}</For>
-									</Select>
-								</label>
-							</div>
-
-							<Show when={!loading() && planId() && listedStories().length === 0}>
-								<p class={s.empty}>
-									{stories().length || planId() === ALL_PLANS
-										? t("stories.filter.empty", "No stories match these filters.")
-										: t("stories.emptyStories", "This plan has no stories.")}
-								</p>
-							</Show>
-							{/* DEFERRED (2026-10-23) — core and the independently released Wiz plugin keep
-                                separate boards; extract a shared package when a third consumer needs one. */}
 							<Show
-								when={storiesUi.view() === "kanban"}
+								when={listedStories().length}
 								fallback={
-									<nav class={s.items}>
-										<For each={listedStories()}>
-											{(story) => (
-												<div class={s.storyListRow}>
-													<button
-														data-control-layout="row"
-														type="button"
-														class={s.item}
-														aria-current={storyId() === story.id ? "true" : undefined}
-														onClick={() => setStoryId(story.id)}
-													>
-														<span>{story.title}</span>
-														<small>{planTitleFor(story)}</small>
-														<small>
-															{statusLabel(story.status)}
-															{story.completedOutside
-																? ` · ${t("stories.completedOutside", "completed outside TUIC")}`
-																: ""}{" "}
-															· {storyTypeLabel(story.storyType)}
-														</small>
-													</button>
-													<PhaseSelector
-														story={story}
-														choices={phaseChoices().get(story.id)}
-														disabled={busy() || loading() || !!editing() || !can("transitions")}
-														label={t("stories.phase.forStory", "Phase for {title}", { title: story.title })}
-														onMove={moveStory}
-													/>
-												</div>
-											)}
-										</For>
-									</nav>
+									<Show when={!loading() && planId()}>
+										<div class={s.emptyState}>
+											<svg viewBox="0 0 16 16" width="28" height="28" fill="currentColor" aria-hidden="true">
+												<path d="M3 2h10v12H3zm1.5 1.5v9h7v-9zM6 5.5h4V7H6zm0 3h4V10H6z" />
+											</svg>
+											<p>
+												{stories().length || planId() === ALL_PLANS
+													? t("stories.filter.empty", "No stories match these filters.")
+													: t("stories.emptyStories", "This plan has no stories.")}
+											</p>
+										</div>
+									</Show>
 								}
 							>
-								<div ref={boardRoot} class={s.board} role="region" aria-label={t("stories.view.kanban", "Kanban")}>
-									<For each={columns()}>
-										{(column) => (
-											<section
-												class={s.boardColumn}
-												aria-label={statusLabel(column.status)}
-												data-story-column={column.status}
-												data-drop-allowed={
-													draggedStory() && legalMove(draggedStory()!, column.status) ? "true" : undefined
-												}
-												data-drop-target={dropTarget() === column.status ? "true" : undefined}
-											>
-												<header class={s.boardColumnHeader} data-status={column.status}>
-													<span>{statusLabel(column.status)}</span>
-													<span>{column.storyIds.length}</span>
-												</header>
-												<div class={s.boardCards}>
-													<Show
-														when={column.storyIds.length}
-														fallback={<p class={s.boardEmpty}>{t("stories.board.empty", "No stories")}</p>}
-													>
-														<For each={column.storyIds}>
-															{(id) => (
-																<Show when={storiesById().get(id)}>
-																	{(story) => (
-																		<button
-																			data-control-layout="card"
-																			type="button"
-																			class={s.boardCard}
-																			aria-current={storyId() === id ? "true" : undefined}
-																			onPointerDown={(event) => {
-																				suppressCardClick = false;
-																				startStoryDrag(event, story());
-																			}}
-																			onClick={(event) => {
-																				if (suppressCardClick) {
+								{/* DEFERRED (2026-10-23) — core and the independently released Wiz plugin keep
+                                separate boards; extract a shared package when a third consumer needs one. */}
+								<Show
+									when={storiesUi.view() === "kanban"}
+									fallback={
+										<nav class={s.items}>
+											<For each={listedStories()}>
+												{(story) => (
+													<div class={s.storyListRow}>
+														<button
+															data-control-layout="row"
+															type="button"
+															class={s.item}
+															aria-current={storyId() === story.id ? "true" : undefined}
+															onClick={() => setStoryId(story.id)}
+														>
+															<span>{story.title}</span>
+															<small>{planTitleFor(story)}</small>
+															<small>
+																{statusLabel(story.status)}
+																{story.completedOutside
+																	? ` · ${t("stories.completedOutside", "completed outside TUIC")}`
+																	: ""}{" "}
+																· {storyTypeLabel(story.storyType)}
+															</small>
+														</button>
+														<PhaseSelector
+															story={story}
+															choices={phaseChoices().get(story.id)}
+															disabled={busy() || loading() || !!editing() || !can("transitions")}
+															label={t("stories.phase.forStory", "Phase for {title}", { title: story.title })}
+															onMove={moveStory}
+														/>
+													</div>
+												)}
+											</For>
+										</nav>
+									}
+								>
+									<div ref={boardRoot} class={s.board} role="region" aria-label={t("stories.view.kanban", "Kanban")}>
+										<For each={columns()}>
+											{(column) => (
+												<section
+													class={s.boardColumn}
+													aria-label={statusLabel(column.status)}
+													data-story-column={column.status}
+													data-drop-allowed={
+														draggedStory() && legalMove(draggedStory()!, column.status) ? "true" : undefined
+													}
+													data-drop-target={dropTarget() === column.status ? "true" : undefined}
+													data-empty={column.storyIds.length ? undefined : "true"}
+													title={column.storyIds.length ? undefined : statusLabel(column.status)}
+												>
+													<header class={s.boardColumnHeader} data-status={column.status}>
+														<span>{statusLabel(column.status)}</span>
+														<span>{column.storyIds.length}</span>
+													</header>
+													<div class={s.boardCards}>
+														<Show when={column.storyIds.length}>
+															<For each={column.storyIds}>
+																{(id) => (
+																	<Show when={storiesById().get(id)}>
+																		{(story) => (
+																			<button
+																				data-control-layout="card"
+																				type="button"
+																				class={s.boardCard}
+																				aria-current={storyId() === id ? "true" : undefined}
+																				onPointerDown={(event) => {
 																					suppressCardClick = false;
-																					event.preventDefault();
-																					return;
-																				}
-																				setStoryId(id);
-																			}}
-																		>
-																			<small class={s.boardCardId}>{story().id}</small>
-																			<span>{story().title}</span>
-																			<small>{planTitleFor(story())}</small>
-																			<small>
-																				{storyTypeLabel(story().storyType)} · P{story().priority}
-																			</small>
-																		</button>
-																	)}
-																</Show>
-															)}
-														</For>
-													</Show>
-												</div>
-											</section>
-										)}
-									</For>
-								</div>
+																					startStoryDrag(event, story());
+																				}}
+																				onClick={(event) => {
+																					if (suppressCardClick) {
+																						suppressCardClick = false;
+																						event.preventDefault();
+																						return;
+																					}
+																					setStoryId(id);
+																				}}
+																			>
+																				<small class={s.boardCardId}>{story().id}</small>
+																				<span>{story().title}</span>
+																				<small>{planTitleFor(story())}</small>
+																				<small>
+																					{storyTypeLabel(story().storyType)} · P{story().priority}
+																				</small>
+																			</button>
+																		)}
+																	</Show>
+																)}
+															</For>
+														</Show>
+													</div>
+												</section>
+											)}
+										</For>
+									</div>
+								</Show>
 							</Show>
 						</section>
-						<section class={s.detail} aria-label={t("stories.details", "Story details")}>
+						<div
+							class={s.detailResize}
+							role="separator"
+							tabIndex={0}
+							aria-label={t("stories.details.resize", "Resize story details")}
+							aria-orientation="vertical"
+							aria-controls={detailId}
+							onPointerDown={(event) => {
+								if (event.button !== 0 || detailDrag) return;
+								event.currentTarget.setPointerCapture(event.pointerId);
+								detailDrag = { pointerId: event.pointerId, x: event.clientX, width: detailPane.offsetWidth };
+							}}
+							onPointerMove={(event) => {
+								if (detailDrag && detailDrag.pointerId === event.pointerId) {
+									resizeDetail(detailDrag.width + detailDrag.x - event.clientX);
+								}
+							}}
+							onLostPointerCapture={() => {
+								detailDrag = undefined;
+							}}
+							onKeyDown={(event) => {
+								if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+								event.preventDefault();
+								resizeDetail(detailPane.offsetWidth + (event.key === "ArrowLeft" ? 24 : -24));
+							}}
+						/>
+						<section ref={detailPane} id={detailId} class={s.detail} aria-label={t("stories.details", "Story details")}>
+							<Show when={selectedStory()}>
+								<Button
+									variant="ghost"
+									size="compact"
+									type="button"
+									class={s.backToPlan}
+									aria-label={t("stories.backToPlan", "Back to {title}", {
+										title: storyPlan()?.title ?? t("stories.allPlans", "All plans"),
+									})}
+									onClick={() => setStoryId(null)}
+								>
+									<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+										<path d="M14 7.3H4.8L8 4.1l-1-1L2 8l5 4.9 1-1-3.2-3.2H14z" />
+									</svg>
+									<span>{storyPlan()?.title ?? t("stories.allPlans", "All plans")}</span>
+								</Button>
+							</Show>
 							<Show when={selectedPlan()}>
-								<p class={s.planState}>
-									{t("stories.state", "State")}: {planStateLabel(planState())}
-								</p>
+								{(plan) => (
+									<div class={s.planState}>
+										<span class={s.stateBadge} data-state={planState()}>
+											{t("stories.state", "State")}: {planStateLabel(planState())}
+										</span>
+										<Show when={wontFixCount() > 0}>
+											<span>
+												{allCancelled()
+													? t("stories.allCancelled", "All cancelled")
+													: t("stories.wontFixCount", "{count} won't fix", { count: String(wontFixCount()) })}
+											</span>
+										</Show>
+										<div class={s.planActions} role="group" aria-label={t("stories.planEdit.actions", "Plan actions")}>
+											<Button
+												size="compact"
+												type="button"
+												disabled={busy() || !can("update_plan")}
+												onClick={() => {
+													setEditingPlan({ ...plan() });
+													setPlanEditError("");
+													void loadPlanSources();
+												}}
+											>
+												{t("stories.planEdit.open", "Edit plan")}
+											</Button>
+											<Button
+												size="compact"
+												type="button"
+												disabled={busy() || !can("archive_plan")}
+												onClick={() =>
+													void mutate({
+														action: plan().archived ? "unarchive_plan" : "archive_plan",
+														plan_id: plan().id,
+														expected_revision: plan().revision,
+													})
+												}
+											>
+												{plan().archived
+													? t("stories.archive.restorePlan", "Restore plan")
+													: t("stories.archive.archivePlan", "Archive plan")}
+											</Button>
+										</div>
+									</div>
+								)}
 							</Show>
 							<Show
 								when={selectedStory()}
@@ -1633,9 +1709,15 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 										{(plan) => (
 											<div class={s.planDetail}>
 												<h3>{plan().title}</h3>
-												<p>
-													{t("stories.source", "Source")}: {plan().source}
-												</p>
+												<h4>{t("stories.source", "Source")}</h4>
+												<div class={s.sourceRow}>
+													<code class={s.sourcePath} title={plan().source}>
+														{plan().source}
+													</code>
+													<Button size="compact" type="button" onClick={() => openPlanSource(plan().source)}>
+														{t("stories.open", "Open")}
+													</Button>
+												</div>
 											</div>
 										)}
 									</Show>
@@ -1683,10 +1765,6 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 												</Show>
 											</div>
 										</div>
-										<StoryMetadata project={props.project} story={story()} />
-										<Show when={!editing() && !story().archived}>
-											<StoryDelivery project={props.project} storyId={story().id} />
-										</Show>
 										<Show when={editing()} keyed>
 											{(snapshot) => (
 												<StoryEditForm
@@ -1703,6 +1781,15 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 											)}
 										</Show>
 										<Show when={!editing()}>
+											<section aria-label={t("stories.description", "Description")}>
+												<h4>{t("stories.description", "Description")}</h4>
+												<Show
+													when={story().problem?.trim()}
+													fallback={<p class={s.muted}>{t("stories.description.empty", "No description provided.")}</p>}
+												>
+													{(problem) => <div class={s.storyDescription}>{problem()}</div>}
+												</Show>
+											</section>
 											<section>
 												<h4>{t("stories.criteria", "Acceptance criteria")}</h4>
 												<ul class={s.criteria}>
@@ -1920,6 +2007,12 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 														: t("stories.archive.archiveStory", "Archive story")}
 												</Button>
 											</div>
+										</Show>
+										<Show when={!editing()}>
+											<StoryMetadata project={props.project} story={story()} />
+											<Show when={!story().archived}>
+												<StoryDelivery project={props.project} storyId={story().id} />
+											</Show>
 										</Show>
 										{/* Notes load independently; never suspend the host's whole-dialog lazy boundary. */}
 										<Suspense

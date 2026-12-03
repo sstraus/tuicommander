@@ -90,11 +90,23 @@ function createEditorTabsStore() {
 			repoPath: string,
 			filePath: string,
 			initialLine?: number,
-			opts?: { fsRoot?: string; externalEditable?: boolean; background?: boolean; initialCol?: number },
+			opts?: {
+				fsRoot?: string;
+				externalEditable?: boolean;
+				background?: boolean;
+				initialCol?: number;
+				openingRepoPath?: string;
+			},
 		): string {
 			const fsRoot = opts?.fsRoot ?? repoPath;
+			const openingRepoPath = repoPath ? undefined : opts?.openingRepoPath;
 			const existing = Object.values(base.state.tabs).find(
-				(tab) => !tab.mcpUiId && tab.repoPath === repoPath && tab.fsRoot === fsRoot && tab.filePath === filePath,
+				(tab) =>
+					!tab.mcpUiId &&
+					tab.repoPath === repoPath &&
+					tab.fsRoot === fsRoot &&
+					tab.filePath === filePath &&
+					tab.openingRepoPath === openingRepoPath,
 			);
 			if (existing) {
 				if (initialLine !== undefined) {
@@ -115,6 +127,7 @@ function createEditorTabsStore() {
 			return add({
 				id,
 				repoPath,
+				openingRepoPath,
 				fsRoot,
 				filePath,
 				fileName,

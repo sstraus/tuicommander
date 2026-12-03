@@ -246,6 +246,11 @@
   color: var(--activity);
 }
 
+.agentStatePill_stalled {
+  background: color-mix(in srgb, var(--warning) 20%, transparent);
+  color: var(--warning);
+}
+
 .agentStatePill_input {
   background: color-mix(in srgb, var(--attention) 20%, transparent);
   color: var(--attention);
@@ -308,7 +313,13 @@
 
 
 /* Rich agent rows: the title wraps, the intent takes its own line. */
+/* Indent the session tree on the left only so its timestamps share the branch gutter. */
+.sidebar[data-density="rich"] .branchTabList {
+  padding-inline-end: 0;
+}
+
 .sidebar[data-density="rich"] button[data-control-layout="row"].branchTabItemRich {
+  padding-inline-end: var(--row-pad-x);
   flex-wrap: wrap;
   align-items: flex-start;
   row-gap: 1px;
@@ -449,16 +460,11 @@
   vertical-align: -0.05em;
 }
 
-/* Quiet branches fold like idle sessions: a quiet line, aligned to the branch icons. */
+/* Quiet branches fold into a quiet line, aligned to the branch icons. */
 .quietFold {
   display: flex;
   padding: 2px 10px 4px 0;
   margin-left: -7px;
-}
-
-/* Idle sessions fold out of the agent column, level with the repository name. */
-.idleFold {
-  margin-left: -11px;
 }
 
 .subagentFold {
@@ -933,6 +939,35 @@
   font-size: var(--font-xs);
 }
 
+.detachedActions {
+  display: none;
+  flex-shrink: 0;
+  gap: 2px;
+  font-family: var(--font-sans);
+}
+
+.detachedWorktree:hover .detachedActions,
+.detachedWorktree:focus-within .detachedActions {
+  display: flex;
+}
+
+.detachedWarning {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 12px 4px;
+  font-size: var(--font-xs);
+  color: var(--warning);
+}
+
+.detachedWarningText {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .worktreeDiagnostic {
   display: flex;
   align-items: center;
@@ -1252,6 +1287,50 @@ button[data-control-layout="row"].branchTabItem {
   color: var(--fg-primary);
 }
 
+/* The active tab owns the selection: its branch group turns into a quiet card,
+   the branch row drops its own tint, and the tab carries the accent bar that
+   marks the active tab in the tab bar. The bar never takes a status colour:
+   the dot already says the state, and a second coloured mark would repeat it. */
+.branchGroup:has(.branchTabItem.active) {
+  background: color-mix(in srgb, var(--fg-primary) 4%, transparent);
+}
+
+.branchGroup:has(.branchTabItem.active) .branchItem.active {
+  background: transparent;
+}
+
+button[data-control-layout="row"].branchTabItem.active {
+  position: relative;
+  background: color-mix(in srgb, var(--fg-primary) 12%, transparent);
+}
+
+/* On the active tint, each muted part steps up one level so it keeps its contrast. */
+.branchTabItem.active .branchAgentActivity,
+.branchTabItem.active .branchAgentIcon {
+  color: var(--fg-primary);
+}
+
+.branchTabItem.active .branchAgentTime,
+.branchTabItem.active .branchTabDetail,
+.branchTabItem.active .branchSubAgentTag {
+  color: var(--fg-secondary);
+}
+
+.branchTabItem.active .agentStatePill {
+  background: color-mix(in srgb, currentColor 26%, transparent);
+}
+
+button[data-control-layout="row"].branchTabItem.active::before {
+  content: "";
+  position: absolute;
+  inset-block: 4px;
+  inset-inline-start: 0;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  pointer-events: none;
+}
+
 @media (hover: hover) {
   .branchTabItem:hover {
     background: color-mix(in srgb, var(--fg-primary) 8%, transparent);
@@ -1259,7 +1338,7 @@ button[data-control-layout="row"].branchTabItem {
   }
 
   .branchTabItem.active:hover {
-    background: color-mix(in srgb, var(--fg-primary) 11%, transparent);
+    background: color-mix(in srgb, var(--fg-primary) 14%, transparent);
   }
 }
 
@@ -1795,6 +1874,10 @@ button[data-control-layout="row"].branchTabItem {
 .parkedPopoverUnpark:hover {
   background: var(--bg-tertiary);
   color: var(--fg-primary);
+}
+
+.parkedPopoverRemove:hover {
+  color: var(--error);
 }
 
 /* Stale-temp repair popover (#763-d219) */

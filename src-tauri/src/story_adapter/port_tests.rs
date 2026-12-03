@@ -221,7 +221,8 @@ fn a_change_under_a_watch_path_publishes_the_changed_story_ids() {
     // does not watch.
     let bound = bind_reference();
     let project = bound.project();
-    let (bus, mut rx) = tokio::sync::broadcast::channel(8);
+    let bus = crate::app_event_bus::AppEventBus::new(8);
+    let mut rx = bus.subscribe();
     let create = |title: &str| {
         act(
             &project,
@@ -236,7 +237,7 @@ fn a_change_under_a_watch_path_publishes_the_changed_story_ids() {
             .to_string()
     };
     create("first");
-    let payload = |rx: &mut tokio::sync::broadcast::Receiver<AppEvent>| match rx.try_recv() {
+    let payload = |rx: &mut crate::app_event_bus::AppEventReceiver| match rx.try_recv() {
         Ok(AppEvent::StoriesChanged { repo_path, payload }) => {
             assert_eq!(Path::new(&repo_path), project);
             Some(payload)

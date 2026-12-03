@@ -27,8 +27,11 @@
 /acp/connections/x/sessions/x/prompt
 /acp/connections/x/sessions/x/queue/x
 /acp/connections/x/sessions/x/queue/x/recall
+/acp/connections/x/sessions/x/queue/x/steer
 /acp/connections/x/sessions/x/resume
 /acp/connections/x/sessions/x/resume-turn
+/acp/connections/x/sessions/x/retry-provider
+/acp/connections/x/sessions/x/tool-calls/x/cancel
 /acp/connections/x/sessions/x/viewed-repo
 /acp/one-shot
 /acp/one-shot/prepare
@@ -38,6 +41,7 @@
 /agent/claude-project-dir
 /agent/discover-session
 /agent/open-in-custom
+/agent/run-configs
 /agents
 /agents/attention
 /agents/attention/outside-request
@@ -74,6 +78,16 @@
 /api/plugins/x/unregister
 /audio/output-devices
 /automations/action
+/browser/chrome-download
+/browser/tabs
+/browser/tabs/x
+/browser/tabs/x/design
+/browser/tabs/x/drawn
+/browser/tabs/x/file-chooser
+/browser/tabs/x/input
+/browser/tabs/x/navigate
+/browser/tabs/x/resize
+/browser/tabs/x/unsubscribe
 /circleci/token
 /claude/projects
 /claude/session-stats
@@ -170,6 +184,7 @@
 /exec/shell-script
 /fs/copy
 /fs/copy-abs
+/fs/create-file
 /fs/delete
 /fs/gitignore
 /fs/list
@@ -264,6 +279,7 @@
 /repo/create-pr
 /repo/delete-branch
 /repo/delete-local-branch
+/repo/detached-worktree/resolve
 /repo/diff
 /repo/diff-stats
 /repo/diff-stats/batch
@@ -354,7 +370,6 @@
 /sessions/x/has-foreground
 /sessions/x/input-buffer
 /sessions/x/input-if-empty
-/sessions/x/kitty-flags
 /sessions/x/last-prompt
 /sessions/x/leaf-pid
 /sessions/x/name
@@ -422,6 +437,8 @@
 /workitem-links
 /worktrees
 /worktrees/archive-retention
+/worktrees/archived
+/worktrees/archived/remove
 /worktrees/dir
 /worktrees/finalize
 /worktrees/generate-name

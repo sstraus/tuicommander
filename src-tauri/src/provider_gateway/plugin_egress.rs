@@ -96,12 +96,13 @@ pub(crate) struct Declared {
 impl Declared {
     /// A workflow connector: its reads decide what an effect does next, and
     /// reconcile observes a write that just landed, so they never take a cached
-    /// answer (the gateway still limits and coalesces them).
+    /// answer, not even from a held bucket or a failed send (`Current`). The
+    /// gateway still limits them.
     pub(crate) fn workflow(read: bool, caller: &'static str) -> Self {
         Self {
             effect: Some(if read { Effect::Read } else { Effect::Write }),
             caller: Some(CallerId(caller)),
-            freshness: Some(Freshness::Force),
+            freshness: Some(Freshness::Current),
         }
     }
 }
@@ -341,7 +342,6 @@ impl Admitted {
             channel: Channel::Interactive,
             freshness: self.freshness,
             caller: self.caller,
-            graphql: None,
         };
         match gateway.execute(request).await {
             Ok(response) => Ok(Reply::Wire(response)),

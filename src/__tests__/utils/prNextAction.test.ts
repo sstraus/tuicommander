@@ -17,6 +17,7 @@ const ready: BranchPrStatus = {
 	labels: [],
 	is_draft: false,
 	base_ref_name: "main",
+	is_cross_repository: false,
 	head_ref_oid: "abc",
 	created_at: "",
 	updated_at: "",

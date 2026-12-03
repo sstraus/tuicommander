@@ -163,6 +163,26 @@ async fn batches_are_bounded_and_never_nest() {
     assert_eq!(nested["errors"], 2, "{nested}");
 }
 
+/// Catches: a schema request in a batch surfacing the internal dispatcher's error.
+#[tokio::test]
+async fn batch_item_metadata_error_names_the_public_tool() {
+    let state = test_state();
+    let reply = batch(
+        &state,
+        json!({"calls":[{"tool":"get_tool_schema","arguments":{"tool_name":"agent"}}]}),
+    )
+    .await;
+    assert_eq!(reply["errors"], 1, "{reply}");
+    let item = &reply["results"][0];
+    assert_eq!(item["effect"], "not_started", "{reply}");
+    let message = item["error"].as_str().expect("batch item error");
+    assert!(
+        message.contains("meta-tools are not valid batch items"),
+        "{reply}"
+    );
+    assert!(!message.contains("call_tool"), "{reply}");
+}
+
 /// Catches: the tool reachable only in one catalogue mode, so a client on the
 /// other mode never learns it exists.
 #[test]

@@ -177,3 +177,35 @@ describe("buildPartialPatch", () => {
 		expect(patch).toContain("+++ b/src/main.ts");
 	});
 });
+
+describe("buildPartialPatch with `\\ No newline at end of file`", () => {
+	const EOF_DIFF = [
+		"diff --git a/a.txt b/a.txt",
+		"--- a/a.txt",
+		"+++ b/a.txt",
+		"@@ -1,2 +1,2 @@",
+		" a",
+		"-b",
+		"\\ No newline at end of file",
+		"+c",
+		"\\ No newline at end of file",
+	].join("\n");
+
+	it("does not count the marker as a context line and drops it with its dropped deletion", () => {
+		// Select only "+c" (body index 3): "-b" and its marker are dropped.
+		const patch = buildPartialPatch(EOF_DIFF, 0, new Set([3]));
+		expect(patch.split("\n").slice(3)).toEqual(["@@ -1,1 +1,2 @@", " a", "+c", "\\ No newline at end of file"]);
+	});
+
+	it("keeps the marker after a selected deletion without counting it", () => {
+		const patch = buildPartialPatch(EOF_DIFF, 0, new Set([1]));
+		expect(patch.split("\n").slice(3)).toEqual([
+			"@@ -1,3 +1,2 @@",
+			" a",
+			"-b",
+			"\\ No newline at end of file",
+			" c",
+			"\\ No newline at end of file",
+		]);
+	});
+});

@@ -67,12 +67,23 @@ const PlusIcon = () => (
 	</svg>
 );
 
-/** Convert an ISO date string to a short relative label like "3d ago", "2mo ago" */
-function relativeDate(isoDate: string | null): string {
-	if (!isoDate) return "";
-	const then = new Date(isoDate).getTime();
-	if (Number.isNaN(then)) return "";
-	const diffMs = Date.now() - then;
+/** Parse Git's loose ISO 8601 and strict ISO dates without legacy parser coercions. */
+export function parseBranchCommitDate(value: string | null): Date | null {
+	if (!value) return null;
+	const iso = value.replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) ([+-]\d{2})(\d{2})$/, "$1T$2$3:$4");
+	const match = /^(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$/.exec(iso);
+	if (!match) return null;
+
+	// Validate the written calendar day before the offset can move it to another day.
+	const day = new Date(`${match[1]}T00:00:00Z`);
+	if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== match[1]) return null;
+	const date = new Date(iso);
+	return Number.isNaN(date.getTime()) ? null : date;
+}
+
+/** Convert a commit date to a short relative label like "3d ago", "2mo ago" */
+function relativeDate(date: Date): string {
+	const diffMs = Date.now() - date.getTime();
 	const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
 	if (diffDays < 1) return "today";
 	if (diffDays < 7) return `${diffDays}d ago`;
@@ -85,19 +96,14 @@ function relativeDate(isoDate: string | null): string {
 }
 
 /** A branch is considered stale if its last commit is older than 30 days */
-function isStale(isoDate: string | null): boolean {
-	if (!isoDate) return false;
-	const then = new Date(isoDate).getTime();
-	if (Number.isNaN(then)) return false;
-	return Date.now() - then > 30 * 24 * 60 * 60 * 1000;
+function isStale(date: Date): boolean {
+	return Date.now() - date.getTime() > 30 * 24 * 60 * 60 * 1000;
 }
 
 /** Build a multi-line tooltip string with full branch commit info */
-function branchTooltip(branch: BranchDetail, merged: boolean): string {
+function branchTooltip(branch: BranchDetail, merged: boolean, date: Date | null): string {
 	const parts: string[] = [branch.name];
-	if (branch.last_commit_date) {
-		parts.push(`Last commit: ${new Date(branch.last_commit_date).toLocaleDateString()}`);
-	}
+	if (date) parts.push(`Last commit: ${date.toLocaleDateString()}`);
 	if (branch.last_commit_author) {
 		parts.push(`Author: ${branch.last_commit_author}`);
 	}
@@ -169,6 +175,7 @@ interface CreateBranchState {
 export const BranchesTab: Component<BranchesTabProps> = (props) => {
 	const [branches, setBranches] = createSignal<BranchDetail[]>([]);
 	const [loading, setLoading] = createSignal(false);
+	const [loadError, setLoadError] = createSignal<string | null>(null);
 	const [recentNames, setRecentNames] = createSignal<string[]>([]);
 	// Merge classification runs per local branch and is far slower than the
 	// list itself (#2777-1579), so it loads separately and never blocks the rows.
@@ -223,7 +230,10 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 		}
 	}
 
+	let branchesSeq = 0;
+
 	async function fetchBranches(repoPath: string) {
+		const seq = ++branchesSeq;
 		void fetchMergedNames(repoPath);
 		if (branches().length === 0) setLoading(true);
 		try {
@@ -237,14 +247,19 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 			// Early-bail: skip setBranches when a revision bump produced an identical
 			// list (e.g. staging a file bumps the repo revision but the branches are
 			// unchanged) so Solid doesn't re-reconcile identical rows.
+			// A newer fetch (repo switch or revision bump) owns the state now.
+			if (seq !== branchesSeq) return;
+			setLoadError(null);
 			if (!branchListsEqual(branches(), result)) setBranches(result);
 			setRecentNames(recent);
 		} catch (err) {
+			if (seq !== branchesSeq) return;
 			appLogger.error("git", "Failed to load branches", err);
+			setLoadError(String(err));
 			setBranches([]);
 			setRecentNames([]);
 		} finally {
-			setLoading(false);
+			if (seq === branchesSeq) setLoading(false);
 		}
 	}
 
@@ -259,7 +274,11 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 			() => {
 				const repoPath = props.repoPath;
 				if (repoPath) void fetchBranches(repoPath);
-				else setBranches([]);
+				else {
+					branchesSeq++;
+					setBranches([]);
+					setLoading(false);
+				}
 			},
 		),
 	);
@@ -346,6 +365,7 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 				setDirtyCheckout({ branchName: branch.name, isRemote: branch.is_remote });
 			} else {
 				appLogger.error("git", `Failed to switch to ${branch.name}`, err);
+				toastsStore.add("Checkout failed", `Could not switch to "${branch.name}": ${errStr}`, "error", true);
 			}
 		}
 	}
@@ -522,6 +542,7 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 			appLogger.info("git", `Renamed branch ${oldName} to ${newName}`);
 		} catch (err) {
 			appLogger.error("git", `Failed to rename branch ${oldName}`, err);
+			toastsStore.add("Rename failed", `Could not rename "${oldName}": ${String(err)}`, "error", true);
 		}
 	}
 
@@ -749,6 +770,7 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 			repositoriesStore.bumpGitRevision(props.repoPath);
 		} catch (err) {
 			appLogger.error("git", `Update from base failed for ${branch.name}`, err);
+			toastsStore.add("Update failed", `Could not update "${branch.name}" from base: ${String(err)}`, "error", true);
 		}
 	}
 
@@ -976,6 +998,7 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 	}
 
 	function renderBranchRow(branch: BranchDetail, isLocal: boolean, indented = false) {
+		const commitDate = parseBranchCommitDate(branch.last_commit_date);
 		const flatIndex = () => getFlatIndex(branch);
 		const isSelected = () => selectedIndex() === flatIndex();
 		return (
@@ -983,10 +1006,10 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 				class={cx(
 					s.branchRow,
 					indented && s.branchRowIndented,
-					isStale(branch.last_commit_date) && s.stale,
+					commitDate && isStale(commitDate) && s.stale,
 					isSelected() && s.selected,
 				)}
-				title={branchTooltip(branch, isMerged(branch))}
+				title={branchTooltip(branch, isMerged(branch), commitDate)}
 				onClick={() => {
 					setSelectedIndex(flatIndex());
 					containerRef?.focus();
@@ -1016,9 +1039,7 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 					<Show when={isMerged(branch)}>
 						<span class={s.merged}>merged</span>
 					</Show>
-					<Show when={branch.last_commit_date}>
-						<span class={s.metaDate}>{relativeDate(branch.last_commit_date)}</span>
-					</Show>
+					<Show when={commitDate}>{(date) => <span class={s.metaDate}>{relativeDate(date())}</span>}</Show>
 				</span>
 			</div>
 		);
@@ -1193,7 +1214,14 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 			</Show>
 
 			<Show when={!loading()} fallback={<div class={s.empty}>Loading branches...</div>}>
-				<Show when={branches().length > 0} fallback={<div class={s.empty}>No branches</div>}>
+				<Show
+					when={branches().length > 0}
+					fallback={
+						<div class={s.empty} role={loadError() ? "alert" : undefined}>
+							{loadError() ? `Failed to load branches: ${loadError()}` : "No branches"}
+						</div>
+					}
+				>
 					{/* Recent section */}
 					<Show when={recentBranches().length > 0}>
 						<div

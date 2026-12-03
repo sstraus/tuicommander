@@ -1,0 +1,16 @@
+{
+  "seed": "1e5292f601f92f577da29fafc107dbb9292a6a8e",
+  "tree": "b484e723a7033154ee0ccae1210453af622834fd",
+  "questions": [
+    {"id":"Q01","kind":"single","question":"Where is agent-aware Enter and multiline framing implemented for commands sent into the terminal?","query":"agent command Enter multiline framing","symbol":"sendCommand","expected":["src/utils/sendCommand.ts"]},
+    {"id":"Q02","kind":"single","question":"Where does the terminal parser find the first chrome row so input and status rows are excluded?","query":"terminal parser chrome cutoff input status rows","symbol":"find_chrome_cutoff","expected":["src-tauri/crates/tuic-terminal/src/chrome.rs"]},
+    {"id":"Q03","kind":"single","question":"Where is the Git-only revision counter read and updated for panels showing committed history?","query":"Git revision counter panels committed history","symbol":"getGitRevision","expected":["src/stores/repositories.ts"]},
+    {"id":"Q04","kind":"single","question":"Where does the repo watcher classify and publish repo-changed notifications from filesystem changes?","query":"repo watcher filesystem repo-changed notifications","symbol":"RepoChanged","expected":["src-tauri/src/repo_watcher.rs"]},
+    {"id":"Q05","kind":"cross","question":"Starting at frontend command submission, which source handles the browser POST /sessions/{id}/write and returns success?","query":"terminal command submission browser session write confirmation","symbol":"write_to_session","expected":["src-tauri/src/mcp_http/session.rs"]},
+    {"id":"Q06","kind":"cross","question":"Where does the browser command mapper convert write_pty to its REST method, path and body?","query":"browser transport write_pty command mapper REST","symbol":"write_pty","expected":["src/transport/commandTable.ts"]},
+    {"id":"Q07","kind":"cross","question":"When the watcher emits repo-changed, what frontend listener decides whether to bump the Git-only revision?","query":"repo-changed frontend listener git-state revision bump","symbol":"repo-changed","expected":["src/hooks/useAppInit.ts"]},
+    {"id":"Q08","kind":"cross","question":"Where is repo-changed named and serialized as an SSE event for remote browser clients?","query":"repo-changed SSE browser event serialization","symbol":"RepoChanged","expected":["src-tauri/src/mcp_http/sse_routes.rs"]},
+    {"id":"Q09","kind":"wrong-subsystem","question":"Which route-parity gate catches a command-table endpoint missing from the backend router (not the provider gateway)?","query":"gateway command table route parity missing router","symbol":"command_table_paths_all_hit_a_registered_route","expected":["src-tauri/src/mcp_http/mod.rs"]},
+    {"id":"Q10","kind":"single","question":"Where is the browser terminal's raw write and the agent-aware send wrapper exposed by the same hook?","query":"frontend PTY hook raw write send command","symbol":"sendCommand","expected":["src/hooks/usePty.ts"]}
+  ]
+}

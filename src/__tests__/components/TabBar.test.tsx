@@ -219,7 +219,7 @@ describe("TabBar", () => {
 				onNewTab={() => {}}
 			/>
 		));
-		await menus.buildSidebarAgentMenuItems("/repo", "main", true)[0].action();
+		await (await menus.buildNewTabAgentMenuItems("/repo", "main"))[0].action();
 		handleIntentEvent({
 			terminalId: id,
 			text: "Working on images",
@@ -247,7 +247,10 @@ describe("TabBar", () => {
 	});
 
 	describe("long press on new tab button", () => {
-		const renderWithAgents = (onNewTab: () => void, getNewAgentMenuItems: () => ContextMenuItem[]) =>
+		const renderWithAgents = (
+			onNewTab: () => void,
+			getNewAgentMenuItems: () => ContextMenuItem[] | Promise<ContextMenuItem[]>,
+		) =>
 			render(() => (
 				<TabBar
 					onTabSelect={() => {}}
@@ -260,6 +263,28 @@ describe("TabBar", () => {
 			));
 		const menuLabels = (container: HTMLElement) =>
 			Array.from(container.querySelectorAll(".menu .label")).map((l) => l.textContent);
+
+		it("keeps Terminal available while checking and ignores results from a previous opening", async () => {
+			const first = Promise.withResolvers<ContextMenuItem[]>();
+			const second = Promise.withResolvers<ContextMenuItem[]>();
+			const load = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+			const { container } = renderWithAgents(vi.fn(), load);
+			const btn = container.querySelector(".newBtn")!;
+			fireEvent.click(btn);
+			expect(menuLabels(container)).toEqual(["Terminal", "Browser"]);
+			fireEvent.keyDown(document, { key: "Escape" });
+			fireEvent.click(btn);
+			const terminal = container.querySelector('button[aria-label="Terminal"]');
+			expect(terminal).not.toBeNull();
+			second.resolve([{ label: "Codex", action: () => {} }]);
+			await second.promise;
+			await Promise.resolve();
+			first.resolve([{ label: "Claude Code", action: () => {} }]);
+			await first.promise;
+			await Promise.resolve();
+			expect(menuLabels(container)).toEqual(["Terminal", "Browser", "Codex"]);
+			expect(container.querySelector('button[aria-label="Terminal"]')).toBe(terminal);
+		});
 
 		it("opens the agent list instead of a plain tab, and launching an agent is one click away", () => {
 			const onNewTab = vi.fn();
@@ -426,7 +451,35 @@ describe("TabBar", () => {
 			fireEvent.click(btn);
 
 			expect(onNewTab).not.toHaveBeenCalled();
-			expect(menuLabels(container)).toEqual(["Terminal"]);
+			expect(menuLabels(container)).toEqual(["Terminal", "Browser"]);
+		});
+
+		it("opens a Browser tab from the new-tab menu", () => {
+			const { container } = renderWithAgents(vi.fn(), () => []);
+			const btn = container.querySelector(".newBtn")!;
+			fireEvent.pointerDown(btn, { button: 0 });
+			vi.advanceTimersByTime(500);
+			fireEvent.pointerUp(btn);
+			fireEvent.click(btn);
+			const before = mdTabsStore.getIds().length;
+			fireEvent.click(container.querySelector('button[aria-label="Browser"]')!);
+			expect(mdTabsStore.getIds().length).toBe(before + 1);
+			expect(mdTabsStore.getActive()?.type).toBe("browser");
+		});
+
+		// Catches: a user-opened Browser tab without the active repository, which an agent of that
+		// repository then cannot see (the tool scopes tabs by repository).
+		it("opens the Browser tab for the active repository", () => {
+			repositoriesStore.add({ path: "/test/browser-repo", displayName: "Browser Repo" });
+			repositoriesStore.setActive("/test/browser-repo");
+			const { container } = renderWithAgents(vi.fn(), () => []);
+			const btn = container.querySelector(".newBtn")!;
+			fireEvent.pointerDown(btn, { button: 0 });
+			vi.advanceTimersByTime(500);
+			fireEvent.pointerUp(btn);
+			fireEvent.click(btn);
+			fireEvent.click(container.querySelector('button[aria-label="Browser"]')!);
+			expect(mdTabsStore.getActive()).toMatchObject({ type: "browser", repoPath: "/test/browser-repo" });
 		});
 	});
 
@@ -1018,6 +1071,26 @@ describe("TabBar", () => {
 			));
 			fireEvent(container.querySelector(".diffTab")!, new MouseEvent("auxclick", { button: 1, bubbles: true }));
 			expect(handleClose).toHaveBeenCalledWith(id, true);
+		});
+
+		// Catches: middle-click passing skipConfirm, so a dirty editor tab closed without the save prompt (review #80).
+		it("middle-click closes an editor tab without skipping the save prompt", () => {
+			setupActiveRepo();
+			const id = editorTabsStore.add("/repo", "/repo/edit.ts");
+			const handleClose = vi.fn();
+
+			const { container } = render(() => (
+				<TabBar
+					onTabSelect={() => {}}
+					onTabClose={handleClose}
+					onCloseOthers={() => {}}
+					onCloseToRight={() => {}}
+					onNewTab={() => {}}
+				/>
+			));
+			fireEvent(container.querySelector(".editTab")!, new MouseEvent("auxclick", { button: 1, bubbles: true }));
+			expect(handleClose).toHaveBeenCalledTimes(1);
+			expect(handleClose).toHaveBeenCalledWith(id);
 		});
 	});
 
@@ -1794,7 +1867,7 @@ describe("TabBar", () => {
 			expect(onDetachTab).toHaveBeenCalledExactlyOnceWith(id);
 		});
 
-		describe("Unsplit Panes", () => {
+		describe("Split pane menu", () => {
 			afterEach(() => paneLayoutStore.reset());
 			const menuLabels = (container: HTMLElement) =>
 				Array.from(container.querySelectorAll(".menu .item .label")).map((n) => n.textContent);
@@ -1830,7 +1903,38 @@ describe("TabBar", () => {
 				expect(onUnsplit).toHaveBeenCalledOnce();
 			});
 
-			// catches: an Unsplit item shown when there is nothing to merge.
+			it("removes only the clicked tab from the split and keeps its session open", () => {
+				const first = addTerminal({ name: "First" });
+				const second = addTerminal({ name: "Second" });
+				const target = addTerminal({ name: "Target", sessionId: "target-session" });
+				const g1 = paneLayoutStore.createGroup();
+				paneLayoutStore.setRoot({ type: "leaf", id: g1 });
+				paneLayoutStore.addTab(g1, { id: first, type: "terminal" });
+				const g2 = paneLayoutStore.split(g1, "vertical")!;
+				paneLayoutStore.addTab(g2, { id: second, type: "terminal" });
+				const g3 = paneLayoutStore.split(g2, "horizontal")!;
+				paneLayoutStore.addTab(g3, { id: target, type: "terminal" });
+				paneLayoutStore.setActiveGroup(g1);
+				terminalsStore.setActive(first);
+
+				const onUnsplit = vi.fn();
+				const { container, getByText } = renderWith(onUnsplit);
+				const targetTab = () => container.querySelector(`[data-tab-id="${target}"]`)!;
+				fireEvent.contextMenu(targetTab());
+				fireEvent.click(getByText("Remove from Split"));
+
+				expect(paneLayoutStore.getAllGroupIds()).toEqual([g1, g2]);
+				expect(paneLayoutStore.getGroupForTab(first)).toBe(g1);
+				expect(paneLayoutStore.getGroupForTab(second)).toBe(g2);
+				expect(paneLayoutStore.getGroupForTab(target)).toBeNull();
+				expect(terminalsStore.get(target)?.sessionId).toBe("target-session");
+				expect(targetTab()).not.toBeNull();
+				expect(onUnsplit).not.toHaveBeenCalled();
+				fireEvent.contextMenu(targetTab());
+				expect(menuLabels(container)).not.toContain("Remove from Split");
+			});
+
+			// catches: split commands shown when there is no split.
 			it("does not offer Unsplit Panes without a split", () => {
 				const id = addTerminal({ name: "Tab 1" });
 				expect(paneLayoutStore.isSplit()).toBe(false);
@@ -1838,6 +1942,7 @@ describe("TabBar", () => {
 				fireEvent.contextMenu(container.querySelector(`[data-tab-id="${id}"]`)!);
 				expect(menuLabels(container)).toContain("Rename Tab");
 				expect(menuLabels(container)).not.toContain("Unsplit Panes");
+				expect(menuLabels(container)).not.toContain("Remove from Split");
 			});
 		});
 

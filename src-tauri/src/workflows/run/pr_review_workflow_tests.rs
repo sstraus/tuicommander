@@ -13,6 +13,7 @@ use crate::workflows::catalog::{
 };
 use crate::workflows::github_trigger::GithubResource;
 use crate::workflows::neutral_admission::{HostAdmission, HostContext, HostRegistry};
+use crate::workflows::neutral_host::NeutralCatalogHost;
 use crate::workflows::neutral_publication::{NeutralPublication, PublicationRef};
 use crate::workflows::trigger::*;
 use crate::workflows::{WorkflowStore, github_event::from_rest};
@@ -34,26 +35,50 @@ pub(super) struct PrState {
     pub(super) base: String,
     /// Simulates a push that lands between the snapshot and the review.
     head_after_compare: Option<String>,
+    // The ref can advance before the pull request reports the new head.
+    published_head: Option<String>,
+    published_head_after_compare: Option<String>,
+    review_posts: Vec<String>,
     reviews: Vec<Value>,
+    /// GitHub's answer to every review POST, when it refuses them.
+    pub(super) review_refusal: Option<String>,
 }
 impl FakeGitHub {
-    fn handle(&self, method: &str, endpoint: &str, body: Value) -> Result<Value, String> {
+    pub(super) fn handle(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body: Value,
+    ) -> Result<Value, String> {
         let mut pr = self.state.lock();
         match (method, endpoint) {
             ("GET", "pulls/1347") => Ok(json!({
                 "number": 1347, "state": "open", "title": "Found a bug", "body": "Fix it",
                 "labels": [], "updated_at": "2026-11-22T10:00:00Z",
-                "head": {"sha": pr.head}, "base": {"sha": pr.base},
+                "head": {"sha": pr.head, "ref": "feature", "repo": {"full_name": REPO}},
+                "base": {"sha": pr.base},
+            })),
+            ("GET", "git/refs/heads/feature") => Ok(json!({
+                "ref": "refs/heads/feature",
+                "object": {"type": "commit", "sha": pr.published_head.as_ref().unwrap_or(&pr.head)},
             })),
             ("GET", e) if e.starts_with("compare/") => {
                 if let Some(next) = pr.head_after_compare.take() {
                     pr.head = next;
+                }
+                if let Some(next) = pr.published_head_after_compare.take() {
+                    pr.published_head = Some(next);
                 }
                 Ok(
                     json!({"files": [{"filename": "src/lib.rs", "status": "modified", "patch": "@@ -1 +1 @@\n-a\n+b"}]}),
                 )
             }
             ("POST", "pulls/1347/reviews") => {
+                pr.review_posts
+                    .push(body["commit_id"].as_str().unwrap_or_default().into());
+                if let Some(refusal) = pr.review_refusal.clone() {
+                    return Err(refusal);
+                }
                 let state = match body["event"].as_str() {
                     Some("COMMENT") => "COMMENTED",
                     _ => return Err("unexpected review event".into()),
@@ -75,6 +100,10 @@ impl FakeGitHub {
             _ => Err(format!("unexpected GitHub call {method} {endpoint}")),
         }
     }
+    pub(super) fn review_posts(&self) -> Vec<String> {
+        self.state.lock().review_posts.clone()
+    }
+
     pub(super) fn reviewed_heads(&self) -> Vec<String> {
         self.state
             .lock()
@@ -113,6 +142,46 @@ struct ReviewHost {
     live: Option<github::GitHubHost>,
     repo: String,
     handlers: Vec<HandlerRef>,
+    catalog: WorkflowCatalog,
+    provenance: Option<Arc<super::native_host::NativeHost>>,
+}
+impl NeutralCatalogHost for ReviewHost {
+    fn requires_trusted_caller(&self) -> bool {
+        self.provenance.is_some()
+    }
+
+    fn resume_run(
+        &self,
+        store: &super::RunStore,
+        run: &str,
+        caller: Option<&super::NativeCaller>,
+        project: &str,
+    ) -> Result<bool, String> {
+        self.provenance
+            .as_ref()
+            .unwrap()
+            .resume_run(store, run, caller, project)
+    }
+
+    fn bind_run(
+        &self,
+        store: &super::RunStore,
+        run: &str,
+        context: super::NativeContext,
+    ) -> Result<(), String> {
+        self.provenance
+            .as_ref()
+            .unwrap()
+            .bind_run(store, run, context)
+    }
+
+    fn catalog(&self, _: &str) -> Result<WorkflowCatalog, String> {
+        Ok(self.catalog.clone())
+    }
+
+    fn publication_context(&self, _: &str) -> Result<Box<dyn HostContext>, String> {
+        Ok(Box::new(Context))
+    }
 }
 impl HostAdmission for ReviewHost {
     fn publication(
@@ -158,6 +227,7 @@ impl NeutralHost for ReviewHost {
             resources: BTreeSet::new(),
             approval: None,
             model_tools: None,
+            hold_resources_for_run: false,
         })
     }
     fn invoke_effect(&self, effect: NeutralEffect) -> ObservationFuture {
@@ -215,10 +285,34 @@ pub(super) fn fixture() -> Fixture {
     fixture_for("/project", REPO, None)
 }
 
+pub(super) fn manual_start_fixture(project: &str) -> Fixture {
+    fixture_with_store(project, REPO, None, WorkflowStore::open().unwrap())
+}
+
 fn fixture_for(project: &str, repo: &str, live: Option<github::GitHubHost>) -> Fixture {
     let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let owner = RuntimeOwner::acquire(&dir.path().join("runs.sqlite3")).unwrap();
     let workflows = WorkflowStore::open_at(&dir.path().join("definitions.sqlite3")).unwrap();
+    fixture_at(project, repo, live, workflows, dir)
+}
+
+fn fixture_with_store(
+    project: &str,
+    repo: &str,
+    live: Option<github::GitHubHost>,
+    workflows: WorkflowStore,
+) -> Fixture {
+    let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    fixture_at(project, repo, live, workflows, dir)
+}
+
+fn fixture_at(
+    project: &str,
+    repo: &str,
+    live: Option<github::GitHubHost>,
+    workflows: WorkflowStore,
+    dir: tempfile::TempDir,
+) -> Fixture {
+    let owner = RuntimeOwner::acquire(&dir.path().join("runs.sqlite3")).unwrap();
     let runtime = crate::acp::EgoAcpConfig {
         executable: std::env::current_exe().unwrap(),
         profile: "review".into(),
@@ -241,6 +335,8 @@ fn fixture_for(project: &str, repo: &str, live: Option<github::GitHubHost>) -> F
         live,
         repo: repo.into(),
         handlers: handlers.iter().cloned().collect(),
+        catalog: catalog.clone(),
+        provenance: None,
     }));
     let mut definition = crate::workflows::neutral_api::templates::templates()
         .unwrap()
@@ -373,6 +469,21 @@ impl Fixture {
             + chrono::Duration::seconds(1);
         raw["updated_at"] = json!(next.to_rfc3339());
     }
+    pub(super) fn attach_native_provenance(&self, state: &Arc<crate::state::AppState>) {
+        let provenance = super::native_host::NativeHost::install(state).unwrap();
+        state.workflow_runtime.attach_owner(self.owner.clone());
+        state
+            .workflow_runtime
+            .install_neutral_catalog_host(Arc::new(ReviewHost {
+                github: self.github.clone(),
+                live: None,
+                repo: self.repo.clone(),
+                handlers: self.handlers.iter().cloned().collect(),
+                catalog: self.catalog.clone(),
+                provenance: Some(provenance),
+            }));
+    }
+
     pub(super) async fn drive(&self, run: &str) -> NeutralStatus {
         run_actor(
             Arc::downgrade(&self.owner),
@@ -430,9 +541,12 @@ async fn updates_of_an_active_pr_follow_overlap_policy_and_publish_one_review_pe
         }
     );
     assert_eq!(f.github.reviewed_heads(), vec!["c".repeat(40)]);
-    // A repeated poll of the same head is the same generation: it reports the
-    // retained admission of the run that already reviewed it, never a new run.
-    assert_eq!(only_existing(&f.poll(None)), vec![latest.clone()]);
+    // A repeated poll of the same head is the same generation: its event was
+    // admitted already, so the poll admits nothing and starts no run.
+    assert_eq!(
+        f.poll(None),
+        Vec::<crate::workflows::trigger::TriggerAdmission>::new()
+    );
     assert_eq!(f.runs().len(), 3);
     assert_eq!(f.github.reviewed_heads().len(), 1);
 }
@@ -451,9 +565,8 @@ async fn the_published_review_does_not_start_a_new_run() {
     );
     assert_eq!(f.github.reviewed_heads(), vec!["a".repeat(40)]);
     f.touch();
-    assert_eq!(
-        only_existing(&f.poll(None)),
-        vec![run.clone()],
+    assert!(
+        f.poll(None).is_empty(),
         "the own review must not admit the PR again"
     );
     assert_eq!(f.runs(), vec![run]);
@@ -474,6 +587,45 @@ async fn a_head_pushed_during_review_supersedes_the_publication() {
         }
     );
     assert_eq!(f.github.reviewed_heads(), [] as [String; 0]);
+}
+
+// Catches: publication uses the lagging PR view after the published ref moves.
+#[tokio::test]
+async fn a_published_ref_ahead_of_the_pr_view_supersedes_the_review() {
+    let f = fixture();
+    let old_head = "a".repeat(40);
+    let new_head = "b".repeat(40);
+    f.github.state.lock().published_head_after_compare = Some(new_head.clone());
+    let old_run = started(&f.poll(Some('a')));
+    let status = f.drive(&old_run).await;
+    {
+        let pr = f.github.state.lock();
+        assert_eq!(pr.published_head.as_deref(), Some(new_head.as_str()));
+        assert_eq!(
+            pr.head, old_head,
+            "the PR endpoint still exposes the old head"
+        );
+        assert!(
+            pr.review_posts.is_empty(),
+            "unexpected review POSTs: {:?}",
+            pr.review_posts
+        );
+    }
+    assert_eq!(
+        status,
+        NeutralStatus::Completed {
+            outcome: "superseded".into()
+        }
+    );
+
+    let new_run = started(&f.poll(Some('b')));
+    assert_eq!(
+        f.drive(&new_run).await,
+        NeutralStatus::Completed {
+            outcome: "published".into()
+        }
+    );
+    assert_eq!(f.github.state.lock().review_posts, [new_head]);
 }
 
 // Catches: the approval that a failed verification opens showing only a fixed

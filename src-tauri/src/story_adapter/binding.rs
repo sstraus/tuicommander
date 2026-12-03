@@ -256,7 +256,7 @@ pub(crate) fn watcher_event(
     rt: &tokio::runtime::Handle,
     repo: &Path,
     paths: &[PathBuf],
-    bus: &tokio::sync::broadcast::Sender<crate::state::AppEvent>,
+    bus: &crate::app_event_bus::AppEventBus,
 ) {
     if lock(&BOUND).is_empty() {
         return;
@@ -276,7 +276,7 @@ pub(crate) fn watcher_event(
 pub(crate) fn paths_changed(
     project: &Path,
     paths: &[PathBuf],
-    bus: &tokio::sync::broadcast::Sender<crate::state::AppEvent>,
+    bus: &crate::app_event_bus::AppEventBus,
 ) {
     let (backend, cursor) = {
         let bound = lock(&BOUND);
@@ -328,11 +328,7 @@ fn poll(
     })
 }
 
-fn publish(
-    bus: &tokio::sync::broadcast::Sender<crate::state::AppEvent>,
-    project: &Path,
-    payload: serde_json::Value,
-) {
+fn publish(bus: &crate::app_event_bus::AppEventBus, project: &Path, payload: serde_json::Value) {
     #[cfg(feature = "desktop")]
     if let Some(state) = STATE.get().and_then(std::sync::Weak::upgrade)
         && let Some(app) = state.app_handle.read().as_ref()
@@ -381,7 +377,7 @@ pub(crate) fn spawn_poller(state: &Arc<crate::AppState>) {
     }
 }
 
-fn poll_running(bus: &tokio::sync::broadcast::Sender<crate::state::AppEvent>) {
+fn poll_running(bus: &crate::app_event_bus::AppEventBus) {
     let running: Vec<_> = lock(&BOUND)
         .iter()
         .filter(|(_, entry)| entry.backend.running_watch_paths().is_some())

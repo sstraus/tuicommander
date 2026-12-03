@@ -72,7 +72,6 @@ fn get(acct: &str, path: &str) -> GatewayRequest {
         channel: Channel::Visible,
         freshness: Freshness::Default,
         caller: CallerId("test"),
-        graphql: None,
     }
 }
 

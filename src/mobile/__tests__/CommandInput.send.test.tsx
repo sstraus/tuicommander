@@ -3,7 +3,7 @@ import { createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CommandInput } from "../components/CommandInput";
 import { useSessionChatView } from "../components/useSessionChatView";
-import { clearDictationPartial, saveDictationPartial } from "../utils/dictationPartial";
+import { loadDictationPartial, saveDictationPartial } from "../utils/dictationPartial";
 
 const writes: { data: string; at: number }[] = [];
 vi.mock("../../invoke", () => ({
@@ -23,7 +23,6 @@ import { rpc } from "../../transport";
 
 afterEach(() => {
 	cleanup();
-	clearDictationPartial("restored-dictation");
 	writes.length = 0;
 	vi.unstubAllGlobals();
 });
@@ -39,6 +38,40 @@ it("sends the restored dictated text when the desktop cleared the terminal befor
 	fireEvent.click(getByRole("button", { name: "Send" }));
 	await waitFor(() => expect(writes.some((write) => write.data === "\r")).toBe(true));
 	expect(writes.map((write) => write.data).join("")).toBe("review the latest changes\r");
+});
+
+describe("composer draft persistence", () => {
+	afterEach(() => vi.useRealTimers());
+
+	// Catches: text typed in chat mode lives only in the component and is lost when the person leaves the session.
+	it("restores typed chat text after leaving and re-entering the session", () => {
+		const first = render(() => <CommandInput sessionId="chat-draft" chatMode agentType="claude" />);
+		fireEvent.input(first.container.querySelector("textarea")!, { target: { value: "half a thought" } });
+		first.unmount();
+		const second = render(() => <CommandInput sessionId="chat-draft" chatMode agentType="claude" />);
+		expect(second.container.querySelector("textarea")?.value).toBe("half a thought");
+	});
+
+	// Catches: a sent prompt comes back into the composer on the next visit.
+	it("forgets the draft once it is sent", async () => {
+		saveDictationPartial("restored-dictation", "review the latest changes");
+		const { getByRole } = render(() => <CommandInput sessionId="restored-dictation" ptyInputLine="" />);
+		fireEvent.click(getByRole("button", { name: "Send" }));
+		await waitFor(() => expect(writes.some((write) => write.data === "\r")).toBe(true));
+		expect(loadDictationPartial("restored-dictation")).toBe("");
+	});
+
+	// Catches: drafts never expire, or expire before the promised three days.
+	it("keeps a draft for three days and drops it after the retention", () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-11-01T10:00:00Z"));
+		saveDictationPartial("chat-draft", "still here");
+		vi.setSystemTime(new Date("2026-11-04T10:00:00Z"));
+		expect(loadDictationPartial("chat-draft")).toBe("still here");
+		vi.setSystemTime(new Date("2026-11-08T10:00:01Z"));
+		expect(loadDictationPartial("chat-draft")).toBe("");
+		expect(localStorage.getItem("tuic-mobile-dictation-partial:chat-draft")).toBeNull();
+	});
 });
 
 // Catches: first edit sends only the appended suffix, and later edits replay a stale PTY snapshot.

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { menuItem, selectMenuItem } from "../helpers/panelToolbarMenu";
 import { mockInvoke } from "../mocks/tauri";
 import "../mocks/tauri";
 import { fireEvent, render, waitFor } from "@solidjs/testing-library";
@@ -19,6 +20,7 @@ vi.mock("../../stores/github", () => ({
 		getCheckSummary: mockGetCheckSummary,
 		getCheckDetails: mockGetCheckDetails,
 		loadCheckDetails: vi.fn(() => Promise.resolve()),
+		triggerCiHeal: vi.fn(),
 		pollRepo: vi.fn(),
 		state: { viewerLogin: null },
 	},
@@ -28,7 +30,9 @@ vi.mock("../../stores/github", () => ({
 // ordered invoke replies these tests queue for the merge and launch flows.
 vi.mock("../../components/PrReviewWorkflow/PrReviewWorkflowAction", () => ({ PrReviewWorkflowAction: () => null }));
 
+import { createSignal, Show } from "solid-js";
 import { PrDetailPopover } from "../../components/PrDetailPopover/PrDetailPopover";
+import { githubStore } from "../../stores/github";
 
 describe("PrDetailPopover", () => {
 	const defaultProps = {
@@ -75,6 +79,40 @@ describe("PrDetailPopover", () => {
 		const { getByText } = render(() => <PrDetailPopover {...defaultProps} onReview={onReview} />);
 		fireEvent.click(getByText("Review"));
 		await waitFor(() => expect(onReview).toHaveBeenCalledWith("/repo", "feature/x", expected));
+	});
+
+	// Catches: {branch}/{base_branch} spliced unquoted into the review run-config shell command (review #78).
+	it("shell-quotes PR-controlled placeholders in the review run-config command", async () => {
+		vi.useRealTimers();
+		mockGetBranchPrData.mockReturnValue({
+			number: 42,
+			title: "Change",
+			state: "OPEN",
+			url: "https://github.com/o/r/pull/42",
+			base_ref_name: "main",
+			checks: { passed: 0, failed: 0, pending: 0, total: 0 },
+		});
+		vi.spyOn(repositoriesStore, "get").mockReturnValue({ workspaces: { feature: { terminals: ["term-1"] } } } as never);
+		vi.spyOn(repositoriesStore, "workspaceIdOnBranch").mockReturnValue("feature");
+		vi.spyOn(terminalsStore, "get").mockReturnValue({ agentType: "codex" } as never);
+		vi.spyOn(agentConfigsStore, "getRunConfigs").mockReturnValue([
+			{ name: "review", command: "codex", args: ["--branch", "{branch}"], env: {} },
+		] as never);
+		mockInvoke.mockImplementation(async (command: string, args: Record<string, unknown> = {}) => {
+			if (command === "prepare_agent_launch_args") return args.args;
+			if (command === "process_prompt_content_shell_safe") {
+				const vars = args.variables as Record<string, string>;
+				return (args.content as string).replace(/\{(\w+)\}/g, (_m, k: string) => `'${vars[k] ?? ""}'`);
+			}
+			return null;
+		});
+		const onReview = vi.fn();
+		const { getByText } = render(() => (
+			<PrDetailPopover {...defaultProps} branch="x;touch pwned" onReview={onReview} />
+		));
+		fireEvent.click(getByText("Review"));
+		await waitFor(() => expect(onReview).toHaveBeenCalled());
+		expect(onReview.mock.calls[0][2]).toBe("codex --branch 'x;touch pwned'");
 	});
 
 	// Catches: the sidebar popover exposing only a count with no usable conversation route.
@@ -239,6 +277,32 @@ describe("PrDetailPopover", () => {
 		const { getByText } = render(() => <PrDetailPopover {...defaultProps} onClose={onClose} />);
 		fireEvent.pointerDown(getByText(/No PR data available/));
 		expect(onClose).not.toHaveBeenCalled();
+	});
+
+	// Catches: pointerdown on the portaled menu unmounts the popover before click can enable healing.
+	it("toggles auto-heal without dismissing the PR and handles an already failed check", () => {
+		const checks = { passed: 7, failed: 1, pending: 0, total: 8 };
+		mockGetBranchPrData.mockReturnValue({ number: 42, title: "Change", state: "OPEN", checks });
+		mockGetCheckSummary.mockReturnValue(checks);
+		repositoriesStore.add({ path: "/repo", displayName: "Test" });
+		repositoriesStore.setWorkspace("/repo", "worktree-1", { branchName: "feature/x" });
+		try {
+			const [open, setOpen] = createSignal(true);
+			render(() => (
+				<Show when={open()}>
+					<PrDetailPopover {...defaultProps} onClose={() => setOpen(false)} />
+				</Show>
+			));
+			selectMenuItem(document.body, "Auto-heal CI: off");
+			expect(open()).toBe(true);
+			expect(githubStore.triggerCiHeal).toHaveBeenCalledExactlyOnceWith("/repo", "feature/x", 42);
+			selectMenuItem(document.body, "Auto-heal CI: on");
+			expect(menuItem(document.body, "Auto-heal CI: off")).toBeDefined();
+			expect(githubStore.triggerCiHeal).toHaveBeenCalledOnce();
+		} finally {
+			repositoriesStore.remove("/repo");
+			repositoriesStore._testCancelPendingSave();
+		}
 	});
 
 	// Catches: a removed popover retains an outside listener and closes newer UI on the next press.
@@ -1063,6 +1127,26 @@ describe("PrDetailPopover", () => {
 			});
 			// Catches: the popover's outside listener dismisses its replacement cleanup dialog.
 			fireEvent.pointerDown(getByText("Post-merge cleanup"));
+			expect(onClose).not.toHaveBeenCalled();
+		});
+
+		// Catches: the dialog closing 600 ms after a failed step, so the step error is never seen (review #86).
+		it("keeps the cleanup dialog open with the step error after a failed step", async () => {
+			mockInvoke.mockImplementation(async (command: string) => {
+				if (command === "merge_pr_via_github") return "sha123";
+				if (command === "run_git_command") return { stdout: "" };
+				if (command === "switch_branch") throw new Error("checkout conflict");
+				return null;
+			});
+			const onClose = vi.fn();
+			const { container, getByTestId } = render(() => <PrDetailPopover {...defaultProps} onClose={onClose} />);
+			fireEvent.click(container.querySelector("[data-testid='pr-merge']") as HTMLButtonElement);
+			await waitFor(() => expect(container.textContent).toContain("Post-merge cleanup"));
+			fireEvent.click(getByTestId("execute-btn"));
+			await waitFor(() => expect(getByTestId("step-error-switch").textContent).toBe("checkout conflict"));
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(container.textContent).toContain("Post-merge cleanup");
+			expect(getByTestId("step-error-switch").textContent).toBe("checkout conflict");
 			expect(onClose).not.toHaveBeenCalled();
 		});
 

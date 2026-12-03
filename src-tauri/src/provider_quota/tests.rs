@@ -131,6 +131,47 @@ async fn fresh_passive_value_suppresses_active_read() {
     assert_eq!(view.snapshot.unwrap().source, QuotaSource::Passive);
 }
 
+/// Owner whose `observed()` blocks its thread, like a Codex rollout walk.
+struct SlowObservedOwner;
+
+impl QuotaOwner for SlowObservedOwner {
+    fn owner(&self) -> &'static str {
+        "fake"
+    }
+
+    fn observed(&self, _key: &SubscriptionKey) -> Option<QuotaSnapshot> {
+        std::thread::sleep(Duration::from_millis(400));
+        Some(snapshot(T0 - 1_000, 13.0, QuotaSource::Passive))
+    }
+
+    fn read<'a>(
+        &'a self,
+        _key: &'a SubscriptionKey,
+    ) -> BoxFuture<'a, Result<QuotaSnapshot, QuotaError>> {
+        Box::pin(async { Err(QuotaError::Unavailable("unused".into())) })
+    }
+}
+
+/// Catches: a blocking directory walk in `observed()` running inline on the
+/// tokio worker and stalling every other task for its duration (review #63).
+#[tokio::test(flavor = "current_thread")]
+async fn blocking_observed_does_not_stall_the_runtime() {
+    let clock = Arc::new(ManualClock(AtomicU64::new(T0)));
+    let registry = QuotaRegistry::new(clock, QuotaConfig::default());
+    registry.register_owner(Arc::new(SlowObservedOwner));
+    let started = std::time::Instant::now();
+    let ticker = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        started.elapsed()
+    });
+    registry.ensure(&key("~/.codex")).await;
+    let ticked_after = ticker.await.unwrap();
+    assert!(
+        ticked_after < Duration::from_millis(200),
+        "another task ran only after {ticked_after:?}: the runtime was blocked"
+    );
+}
+
 /// Catches: no fresh value after the harness has been idle for a long time.
 #[tokio::test]
 async fn stale_key_of_idle_harness_triggers_one_active_read() {
@@ -138,8 +179,8 @@ async fn stale_key_of_idle_harness_triggers_one_active_read() {
         *o.observed.get_mut() = Some(snapshot(T0 - 2 * CADENCE_MS, 13.0, QuotaSource::Passive));
     });
     registry.bind("tab-1", key("~/.codex"));
-    registry.tick().await;
-    registry.tick().await;
+    registry.tick(&[]).await;
+    registry.tick(&[]).await;
     assert_eq!(owner.reads(), 1);
     let view = registry.get(&key("~/.codex"));
     assert_eq!(view.state, QuotaState::Fresh);
@@ -165,6 +206,38 @@ async fn auth_failure_blocks_reads_until_credential_changes() {
     *owner.fingerprint.lock() = Some("login-2".into());
     assert_eq!(registry.ensure(&k).await.state, QuotaState::Fresh);
     assert_eq!(owner.reads(), 2);
+}
+
+/// Catches: an expired token blocking reads like a 401, so the badge says
+/// "auth invalid" and the value stays frozen after the agent renews it.
+#[tokio::test]
+async fn expired_token_keeps_last_value_and_reads_again_after_renewal() {
+    let (clock, owner, registry) = setup(|_| {});
+    let k = key("default");
+    assert_eq!(registry.ensure(&k).await.state, QuotaState::Fresh);
+    clock.advance(CADENCE_MS);
+    owner.answer(Err(QuotaError::CredentialExpired));
+    let expired = registry.ensure(&k).await;
+    assert_eq!(expired.state, QuotaState::Stale);
+    assert_eq!(expired.snapshot.unwrap().windows[0].used_percent, 40.0);
+    // Same fingerprint: the agent renewed the token without a new login.
+    clock.advance(CADENCE_MS);
+    assert_eq!(registry.ensure(&k).await.state, QuotaState::Fresh);
+    assert_eq!(owner.reads(), 3);
+}
+
+/// Catches: a key with no value yet hiding why it has none while the token is expired.
+#[tokio::test]
+async fn expired_token_without_a_value_names_the_wait() {
+    let (_, owner, registry) = setup(|_| {});
+    owner.answer(Err(QuotaError::CredentialExpired));
+    let view = registry.ensure(&key("default")).await;
+    assert_eq!(
+        view.state,
+        QuotaState::Unavailable {
+            reason: "waiting for the agent to renew its login".into()
+        }
+    );
 }
 
 /// Catches: a blank badge, or a retry inside the server's retry-after, after a 429.
@@ -329,11 +402,11 @@ async fn unbound_key_is_not_scheduled() {
         snapshot(T0 - 2 * CADENCE_MS, 1.0, QuotaSource::Passive),
     );
     registry.bind("tab-1", key("bound"));
-    registry.tick().await;
+    registry.tick(&[]).await;
     assert_eq!(owner.reads(), 1, "only the bound key is read");
     registry.unbind("tab-1");
     clock.advance(CADENCE_MS);
-    registry.tick().await;
+    registry.tick(&[]).await;
     assert_eq!(owner.reads(), 1);
 }
 
@@ -359,6 +432,26 @@ async fn contract_error_hides_the_stale_value() {
     let view = registry.ensure(&k).await;
     assert!(view.snapshot.is_none());
     assert!(matches!(view.state, QuotaState::ContractError { .. }));
+}
+
+/// Catches: the legacy API_CACHE re-seeding a key that holds a contract verdict, which
+/// clears the verdict and returns the old quota as a success.
+#[tokio::test]
+async fn legacy_cache_seeds_only_an_empty_entry() {
+    let (clock, owner, registry) = setup(|_| {});
+    let k = key("default");
+    assert!(
+        registry.accepts_legacy_seed(&k),
+        "a never-read key is empty"
+    );
+    registry.ensure(&k).await;
+    clock.advance(CADENCE_MS);
+    owner.answer(Err(QuotaError::Contract("missing five_hour".into())));
+    registry.ensure(&k).await;
+    assert!(
+        !registry.accepts_legacy_seed(&k),
+        "a contract verdict must not be overwritten from the legacy cache"
+    );
 }
 
 /// Catches: a weekly window shown as five-hour because a provider calls it "primary",
@@ -524,4 +617,22 @@ async fn registry_and_codex_consumers_share_details() {
         .unwrap_err();
     assert!(error.contains("profile not supported"), "{error}");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+// Catches: the inventory omits accounts without a PTY, or polls a bound host key twice.
+#[tokio::test]
+async fn overview_tick_includes_unbound_host_accounts() {
+    let (_, owner, registry) = setup(|_| {});
+    let active = key("/active");
+    let inactive = key("/inactive");
+    registry.bind("active-pty", active.clone());
+    registry.tick(&[active, inactive.clone()]).await;
+    assert_eq!(owner.reads(), 2);
+    let view = registry
+        .all()
+        .into_iter()
+        .find(|view| view.key == inactive)
+        .unwrap();
+    assert_eq!(view.session_ids, Vec::<String>::new());
+    assert!(view.snapshot.is_some());
 }

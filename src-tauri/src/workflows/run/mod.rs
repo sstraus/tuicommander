@@ -59,6 +59,8 @@ mod native_http_dispatch_tests;
 #[cfg(test)]
 mod native_issue_child_tests;
 mod native_issue_effect;
+#[cfg(test)]
+mod native_issue_effect_tests;
 mod native_issue_graph;
 #[cfg(test)]
 mod native_issue_graph_tests;
@@ -95,6 +97,7 @@ mod native_role_context;
 #[cfg(test)]
 mod native_role_context_tests;
 mod native_stage;
+mod native_worker;
 pub(crate) use native_review::{ReviewReceipt, observed_review};
 #[cfg(test)]
 mod native_review_tests;
@@ -122,8 +125,12 @@ mod neutral_github_admission;
 #[cfg(test)]
 mod neutral_github_intake_tests;
 #[cfg(test)]
+mod neutral_github_outbox_tests;
+#[cfg(test)]
 mod neutral_github_poll_tests;
 pub(crate) mod neutral_github_review;
+#[cfg(test)]
+mod neutral_github_review_tests;
 mod neutral_github_source;
 #[cfg(test)]
 mod neutral_github_tests;
@@ -137,6 +144,7 @@ mod neutral_gitlab_intake_tests;
 mod neutral_gitlab_read_tests;
 #[cfg(test)]
 mod neutral_gitlab_tests;
+mod neutral_mail;
 pub(crate) mod neutral_pr_review;
 #[cfg(test)]
 mod neutral_pr_review_tests;
@@ -194,7 +202,7 @@ mod neutral_runtime_tests;
 #[cfg(test)]
 mod neutral_scope_tests;
 mod neutral_scopes;
-mod neutral_script;
+pub(super) mod neutral_script;
 #[cfg(test)]
 mod neutral_tests;
 #[cfg(test)]
@@ -213,6 +221,8 @@ mod live_connector_tests;
 mod live_delivery_tests;
 #[cfg(test)]
 mod live_support;
+#[cfg(test)]
+mod neutral_trigger_isolation_tests;
 mod neutral_trigger_start;
 mod neutral_trigger_store;
 #[cfg(test)]

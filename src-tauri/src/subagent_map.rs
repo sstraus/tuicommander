@@ -798,8 +798,7 @@ pub(crate) fn transcript_source(
         .session_maps
         .session_states
         .get(session_id)
-        .and_then(|s| s.agent_type.clone())
-        .is_some_and(|t| t == "claude");
+        .is_some_and(|s| s.agent_type.as_deref() == Some("claude"));
     if !is_claude {
         return None;
     }

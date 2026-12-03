@@ -30,6 +30,9 @@ pub(crate) enum NeutralAction {
     ReplayTrigger {
         binding_id: String,
         resource: String,
+        /// Empty or absent: the latest generation retained for the resource,
+        /// so an operator can run a binding on one issue by hand.
+        #[serde(default)]
         generation: String,
         replay_id: String,
     },
@@ -87,6 +90,11 @@ pub(crate) enum NeutralAction {
         expected_version: u32,
         descriptor: ActivityDescriptor,
     },
+    /// Capture explicit UTF-8 text or a project-relative file as an immutable typed script.
+    SaveScript {
+        expected_version: u32,
+        script: Box<super::scripts::ScriptAuthoring>,
+    },
     /// Register an exact publication of this project as a reusable subflow activity.
     /// The backend reads the publication and pins its digest and interface.
     SaveSubflow {
@@ -140,12 +148,20 @@ pub(crate) enum NeutralAction {
     ListRuns {},
     Inspect {
         run_id: String,
+        /// Absent: read from the first event.
+        #[serde(default)]
         after_sequence: i64,
+        /// Absent: the largest page the view accepts.
+        #[serde(default = "default_event_page")]
         limit: usize,
     },
     Events {
         run_id: String,
+        /// Absent: read from the first event.
+        #[serde(default)]
         after_sequence: i64,
+        /// Absent: the largest page the view accepts.
+        #[serde(default = "default_event_page")]
         limit: usize,
     },
     Cancel {
@@ -264,4 +280,40 @@ pub(crate) struct PublicationView {
     #[serde(flatten)]
     pub publication: NeutralPublication,
     pub editor: EditorMetadata,
+}
+
+/// The largest event page a run view accepts (`run/neutral_views.rs`).
+pub(crate) const MAX_EVENT_PAGE: usize = 500;
+
+fn default_event_page() -> usize {
+    MAX_EVENT_PAGE
+}
+
+#[cfg(test)]
+mod cursor_default_tests {
+    use super::NeutralAction;
+
+    // Catches: a caller that omits the cursor gets a 422 instead of the first page.
+    #[test]
+    fn inspect_and_events_default_to_the_first_full_page() {
+        for action in ["inspect", "events"] {
+            let parsed: NeutralAction =
+                serde_json::from_value(serde_json::json!({"action": action, "run_id": "r"}))
+                    .unwrap();
+            let (after, limit) = match parsed {
+                NeutralAction::Inspect {
+                    after_sequence,
+                    limit,
+                    ..
+                }
+                | NeutralAction::Events {
+                    after_sequence,
+                    limit,
+                    ..
+                } => (after_sequence, limit),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!((after, limit), (0, 500), "{action}");
+        }
+    }
 }

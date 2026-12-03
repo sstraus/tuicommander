@@ -23,7 +23,12 @@ Settings shows the requested scopes before login, using the same scope list as t
 
 Set `GH_TOKEN` or `GITHUB_TOKEN` before you start TUICommander. A macOS app started from the Dock or Finder does not see variables from your shell profile, so OAuth login is the practical choice there.
 
-TUICommander does not read the `gh` CLI login. If you only signed in with `gh auth login`, the GitHub tab shows "Not connected" until you use OAuth login or set a token variable.
+### Option 3: gh CLI login (on by default)
+
+When `gh` is installed and logged in to github.com, TUICommander uses its login by default. The **GitHub Authentication** card shows a **Use gh CLI login** toggle (on by default) to turn it off. When `gh` is missing or not logged in, the card says so instead of showing the toggle.
+
+With the toggle on, TUICommander runs `gh auth token --hostname github.com` (no shell, 5-second limit) and keeps the result in memory. It reads gh again on **Refresh status** and after GitHub rejects the token. Use it when an organization restricts OAuth app access: repositories that the TUICommander OAuth token cannot see stay visible through the gh login. When gh fails, hangs or prints nothing, TUICommander uses the next token source and the card says why. The token is never logged or shown; the account card shows **gh CLI login** as the source.
+
 
 OAuth credentials show **Logout**. It removes the stored OAuth token and falls back to an environment token, if present. Environment credentials show **Switch to OAuth** and **Disconnect**. Disconnect stops using the default account until you log in again or restart the app; it does not remove your environment variables.
 
@@ -33,7 +38,8 @@ When multiple sources are available, TUICommander uses this priority:
 
 1. `GH_TOKEN` environment variable
 2. `GITHUB_TOKEN` environment variable
-3. OAuth token (from Settings login)
+3. gh CLI login (only when **Use gh CLI login** is on)
+4. OAuth token (from Settings login)
 
 ## Multiple Accounts (github.com + GitHub Enterprise)
 
@@ -152,7 +158,7 @@ While TUICommander is in the background, **ready**, **CI failed**, **changes req
 
 ### PR Badge on Sidebar Branches
 
-Click the colored PR status badge on any branch in the sidebar to open the PR detail popover directly.
+Click the colored PR status badge on any branch in the sidebar to open the PR detail popover directly. If the details do not fit, scroll inside the popover. The PR title and close button stay visible. Dismissing the popover keeps it closed on the current branch, even after PR data refreshes. Click the PR badge to reopen it, or switch branches to let auto-show run again.
 
 ## Polling
 
@@ -185,7 +191,7 @@ The PR panel also shows the number of unresolved review threads, split into huma
 
 Actions log fetching uses the repository account on github.com or GitHub Enterprise and does not require the GitHub CLI. It keeps failure tails and stops the log sweep after 60 seconds.
 
-Enable **Auto-heal** in a blocked PR's detail popover to send failed GitHub Actions or configured CircleCI job logs to the agent terminal assigned to that branch. A completed failed job can trigger healing while other jobs in the same workflow are still running. The displayed three-attempt budget counts only prompts successfully delivered to the agent; log-fetch and terminal-delivery errors do not consume it.
+In either PR detail view, open **More actions (⋯)** and select **Auto-heal CI: off** to enable it. Enable auto-heal on a blocked PR to send failed GitHub Actions or configured CircleCI job logs to the agent terminal assigned to that branch. A completed failed job can trigger healing while other jobs in the same workflow are still running. The displayed three-attempt budget counts only prompts successfully delivered to the agent; log-fetch and terminal-delivery errors do not consume it.
 
 Auto-heal reads failing checks directly from the selected or local head commit, including external CI links. It uses the repository's GitHub account and reads every check page before discarding older reruns; the number of open PRs does not limit this lookup.
 

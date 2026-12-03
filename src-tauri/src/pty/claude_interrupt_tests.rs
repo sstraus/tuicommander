@@ -37,9 +37,9 @@ async fn claude_permission_cancel_or_reject_returns_to_idle_without_stop() {
                     std::str::from_utf8(&record.data).unwrap(),
                 );
             } else {
-                let data = escapes.push(&utf8.push(&record.data));
-                let (clean, _) = crate::state::strip_kitty_sequences(&data);
-                processor.process_chunk(&clean, &silence, &sid, &state);
+                let data = escapes.push(utf8.push(&record.data));
+                let clean: &str = &data;
+                processor.process_chunk(clean, &silence, &sid, &state);
                 tokio::task::yield_now().await;
             }
         }

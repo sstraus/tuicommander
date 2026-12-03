@@ -331,7 +331,9 @@ fn launches(path: &Path, cutoff: i64) -> Result<usize, String> {
     in_transaction(path, |tx| {
         tx.execute(
             "DELETE FROM launches WHERE updated_ms < ?1
-               AND json_extract(record, '$.stage') IN ('created', 'blocked')",
+               AND (json_extract(record, '$.worker.closed') = 1
+                    OR (json_extract(record, '$.worker') IS NULL
+                         AND json_extract(record, '$.stage') IN ('created', 'blocked')))",
             [cutoff],
         )
     })

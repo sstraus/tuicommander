@@ -6,3 +6,6 @@ mod named_instance;
 mod named_instance_pointer;
 #[path = "cases/offline_contract.rs"]
 mod offline_contract;
+
+#[path = "cases/cancellation_notification.rs"]
+mod cancellation_notification;

@@ -75,14 +75,13 @@ pub(crate) async fn ask(
     .await?;
     let (session, q) = (session_id.clone(), question.clone());
     let (entry, turn_id) = blocking(move || {
-        let journal = ProgressStore::open()?;
-        if store::running_count(&journal, &session)? >= MAX_RUNNING_PER_TERMINAL {
-            return Err(format!(
-                "{MAX_RUNNING_PER_TERMINAL} questions are already running for this terminal; wait for one or cancel it"
-            ));
-        }
-        let new = NewQuestion { project: &project, pty_id: &session, agent_name: agent_name.as_deref(), question: &q };
-        store::ask(&journal, &new)
+        let new = NewQuestion {
+            project: &project,
+            pty_id: &session,
+            agent_name: agent_name.as_deref(),
+            question: &q,
+        };
+        store::ask(&ProgressStore::open()?, &new, MAX_RUNNING_PER_TERMINAL)
     })
     .await?;
     emit(&state, entry.clone());
@@ -116,8 +115,15 @@ pub(crate) async fn follow_up(
         .await
         .map_err(|e| format!("cannot continue this thread: {e}"))?;
     let (thread_id, q) = (thread.thread_id, question.clone());
-    let (entry, turn_id, fork_session_id) =
-        blocking(move || store::follow_up(&ProgressStore::open()?, thread_id, &q)).await?;
+    let (entry, turn_id, fork_session_id) = blocking(move || {
+        store::follow_up(
+            &ProgressStore::open()?,
+            thread_id,
+            &q,
+            MAX_RUNNING_PER_TERMINAL,
+        )
+    })
+    .await?;
     emit(&state, entry.clone());
     let prior = thread.turns.iter().filter_map(exchange).collect();
     spawn_turn(

@@ -79,7 +79,7 @@ pub(crate) fn run_action(
             let view = inspect(&store, project, &run_id, after_sequence, limit)?;
             Ok(NeutralReply::Events(view["events"].clone()))
         }
-        NeutralAction::Start { request } => start_request(state, project, request, caller),
+        NeutralAction::Start { request } => start_request(state, project, request, caller, false),
         NeutralAction::StartDelivery { story, key } => {
             start_delivery(state, project, &story, &key, caller)
         }
@@ -241,6 +241,7 @@ fn start_request(
     project: &str,
     request: super::neutral::NeutralStartRequest,
     caller: Option<super::NativeCaller>,
+    from_start_delivery: bool,
 ) -> Result<NeutralReply, String> {
     if request.publication.project != project {
         return Err(crate::workflows::neutral_api::refusal::PUBLICATION_FOREIGN_PROJECT.into());
@@ -268,6 +269,12 @@ fn start_request(
         state.workflow_runtime.wake(&run.id);
         return inspect(&owner.store, project, &run.id, 0, 500).map(NeutralReply::Inspection);
     }
+    let is_delivery_key = request
+        .request_id
+        .starts_with(super::plan_delivery::RUN_PREFIX);
+    if is_delivery_key && !from_start_delivery {
+        return Err(crate::workflows::neutral_api::refusal::DELIVERY_KEY_RESERVED.into());
+    }
     let store = WorkflowStore::open()?;
     let installed = host.catalog(project)?;
     let registry = host.registry();
@@ -283,12 +290,13 @@ fn start_request(
     let context = super::neutral_native::capture(
         state,
         host.as_ref(),
-        caller,
+        caller.clone(),
         project,
         std::iter::once(&root).chain(&children),
         &catalog.descriptors().cloned().collect::<Vec<_>>(),
     )?;
-    let run = owner.start_neutral(&store, &request, &catalog, &handlers)?;
+    let run =
+        owner.start_neutral_for_caller(&store, &request, &catalog, &handlers, caller.as_ref())?;
     if let Some(context) = context {
         host.bind_run(&owner.store, &run.id, context)?;
     }
@@ -301,6 +309,12 @@ fn delivery_prefix(story: &str) -> Result<String, String> {
         return Err(crate::workflows::neutral_api::refusal::STORY_ID_INVALID.into());
     }
     Ok(format!("{}{story}:", super::plan_delivery::RUN_PREFIX))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_DELIVERY_INSTALL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Start the plan and story delivery workflow for one story, installing it on
@@ -325,20 +339,47 @@ fn start_delivery(
         .find(|(_, existing)| *existing == request_id)
     {
         let request = owner.store.neutral_run(&id)?.request;
-        return start_request(state, project, request, caller);
+        return start_request(state, project, request, caller, true);
     }
-    let host = state.workflow_runtime.neutral_catalog_host()?;
-    let installed = host.catalog(project)?;
-    let registry = host.registry();
-    let context = host.publication_context(project)?;
-    let draft = super::plan_delivery::install(
-        &WorkflowStore::open()?,
-        project,
-        &installed,
-        &registry,
-        context.as_ref(),
-        &super::plan_delivery::Commands::default(),
-    )?;
+    #[cfg(test)]
+    BEFORE_DELIVERY_INSTALL.with(|hook| {
+        let hook = hook.take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    });
+    let draft = {
+        // Guard the entire first install, not just run admission. Drop this
+        // guard before start_request, which takes the same lock.
+        let _start = owner.neutral_start_lock.lock();
+        let host = state.workflow_runtime.neutral_catalog_host()?;
+        let installed = host.catalog(project)?;
+        let registry = host.registry();
+        let context = host.publication_context(project)?;
+        let store = WorkflowStore::open()?;
+        let draft = super::plan_delivery::install(
+            &store,
+            project,
+            &installed,
+            &registry,
+            context.as_ref(),
+            &super::plan_delivery::Commands::default(),
+            || super::plan_delivery::ScriptSource::for_runtime(state),
+        )?;
+        let catalog = store.build_project_catalog(project, &installed, &registry)?;
+        let closure = super::neutral::RetainedClosure::resolve(
+            &store,
+            &crate::workflows::neutral_publication::PublicationRef {
+                project: project.into(),
+                id: draft.id.clone(),
+                revision: draft.latest_published_revision,
+            },
+            &catalog,
+            &registry.available_handlers(),
+        )?;
+        super::plan_delivery::require_candidate_scripts(&closure)?;
+        draft
+    };
     let request = super::neutral::NeutralStartRequest {
         publication: crate::workflows::neutral_publication::PublicationRef {
             project: project.into(),
@@ -364,7 +405,7 @@ fn start_delivery(
             max_duration_ms: 86_400_000,
         },
     };
-    start_request(state, project, request, caller)
+    start_request(state, project, request, caller, true)
 }
 
 /// Selects the binding before reading GitHub, so a missing or ambiguous PR
@@ -412,7 +453,7 @@ fn start_pr_review(
         )
         .await
     })?;
-    start_request(state, project, request, caller)
+    start_request(state, project, request, caller, false)
 }
 
 /// The delivery runs of one story, newest first. `bound` is false for a

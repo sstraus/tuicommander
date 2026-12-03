@@ -116,13 +116,15 @@ fn headers_limited_verdict_per_fixture() {
             b"{}",
             Some(Primary),
         ),
+        // Catches: a successful read whose content quotes the phrase (a PR
+        // title) refused as a secondary limit.
         (
-            "gh graphql 200 secondary",
+            "gh 200 body quotes secondary rate limit",
             GitHub,
             200,
             GH_CORE,
-            SECONDARY_BODY,
-            Some(Secondary),
+            br#"{"data":{"repository":{"pullRequests":{"nodes":[{"title":"fix: secondary rate limit handling"}]}}}}"#,
+            None,
         ),
         ("gh 500", GitHub, 500, GH_CORE, b"", None),
         ("gl 200", GitLab, 200, GL_OK, b"", None),
@@ -277,4 +279,11 @@ fn headers_garbage_values_are_ignored() {
     ]);
     let o = observe(Provider::GitHub, 200, &bad, b"");
     assert_eq!((o.remaining, o.reset, o.limited), (None, None, None));
+}
+
+#[test]
+fn headers_oversized_reset_epoch_does_not_panic() {
+    let huge = hm(&[("x-ratelimit-reset", "18446744073709551615")]);
+    let o = observe(Provider::GitHub, 429, &huge, b"");
+    assert_eq!(o.reset, None);
 }

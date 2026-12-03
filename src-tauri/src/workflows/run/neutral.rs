@@ -1,5 +1,6 @@
 //! Neutral run persistence in the existing owner's ledger. Creation grants no rights.
 
+use super::NativeCaller;
 use super::runtime::RuntimeOwner;
 use super::store::{RunStore, now_ms};
 use crate::workflows::WorkflowStore;
@@ -114,6 +115,9 @@ impl RetainedClosure {
 pub(crate) struct NeutralRun {
     pub contract_version: u32,
     pub id: String,
+    // Private delivery metadata, not part of the replay event or inspection JSON.
+    #[serde(skip)]
+    pub initiating_session: Option<String>,
     pub request: NeutralStartRequest,
     pub closure: RetainedClosure,
     pub inputs: BTreeMap<String, Value>,
@@ -194,6 +198,17 @@ impl RuntimeOwner {
         catalog: &WorkflowCatalog,
         handlers: &BTreeSet<HandlerRef>,
     ) -> Result<NeutralRun, String> {
+        self.start_neutral_for_caller(workflows, request, catalog, handlers, None)
+    }
+
+    pub(super) fn start_neutral_for_caller(
+        &self,
+        workflows: &WorkflowStore,
+        request: &NeutralStartRequest,
+        catalog: &WorkflowCatalog,
+        handlers: &BTreeSet<HandlerRef>,
+        caller: Option<&NativeCaller>,
+    ) -> Result<NeutralRun, String> {
         if request.request_id.trim().is_empty() {
             return Err("neutral start requires a request identity".into());
         }
@@ -211,6 +226,10 @@ impl RuntimeOwner {
         let run = NeutralRun {
             contract_version: CONTRACT_VERSION,
             id: uuid::Uuid::new_v4().to_string(),
+            initiating_session: match caller {
+                Some(NativeCaller::Agent(session)) => Some(session.clone()),
+                Some(NativeCaller::Owner) | None => None,
+            },
             request: request.clone(),
             closure,
             inputs,
@@ -237,8 +256,9 @@ impl RuntimeOwner {
             return Ok(existing);
         }
         tx.execute(
-            "INSERT INTO neutral_workflow_runs(id,project,request_id,request_hash,contract_version) VALUES (?1,?2,?3,?4,?5)",
-            params![run.id, request.publication.project, request.request_id, request_hash, CONTRACT_VERSION],
+            "INSERT INTO neutral_workflow_runs(id,project,request_id,request_hash,contract_version,initiating_session)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![run.id, request.publication.project, request.request_id, request_hash, CONTRACT_VERSION, run.initiating_session],
         ).map_err(|e| format!("save neutral run: {e}"))?;
         let document =
             serde_json::to_string(&event).map_err(|e| format!("encode neutral event: {e}"))?;
@@ -315,10 +335,28 @@ fn start_receipt(
 }
 
 pub(super) fn read_run(conn: &Connection, id: &str) -> Result<NeutralRun, String> {
-    let (project, request_id, request_hash, version): (String, String, String, u32) = conn.query_row(
-        "SELECT project,request_id,request_hash,contract_version FROM neutral_workflow_runs WHERE id=?1",
-        [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ).map_err(|e| format!("read neutral run identity: {e}"))?;
+    let (project, request_id, request_hash, version, initiating_session): (
+        String,
+        String,
+        String,
+        u32,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT project,request_id,request_hash,contract_version,initiating_session
+         FROM neutral_workflow_runs WHERE id=?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .map_err(|e| format!("read neutral run identity: {e}"))?;
     if version != CONTRACT_VERSION {
         return Err("unsupported neutral run contract".into());
     }
@@ -339,7 +377,7 @@ pub(super) fn read_run(conn: &Connection, id: &str) -> Result<NeutralRun, String
     {
         return Err("neutral start event identity or content mismatch".into());
     }
-    let NeutralEventKind::Started { run } = event.kind else {
+    let NeutralEventKind::Started { mut run } = event.kind else {
         return Err("neutral first event is not a start".into());
     };
     if run.contract_version != CONTRACT_VERSION
@@ -350,5 +388,6 @@ pub(super) fn read_run(conn: &Connection, id: &str) -> Result<NeutralRun, String
     {
         return Err("neutral run identity or request mismatch".into());
     }
+    run.initiating_session = initiating_session;
     Ok(*run)
 }

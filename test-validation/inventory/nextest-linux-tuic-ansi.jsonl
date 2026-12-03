@@ -1,0 +1,2 @@
+{"binary_id":"tuic-ansi","kind":"lib","status":"listed","platform":"target","cases":[["tests::ansi_strip_preserves_text_and_linefeeds_without_terminal_controls",false,[["src-tauri/crates/tuic-ansi/src/lib.rs",51]]],["tests::tabs_survive_only_outside_terminal_control_strings",false,[["src-tauri/crates/tuic-ansi/src/lib.rs",42]]]]}
+{"binary_id":"tuic-ansi::log_critic","kind":"test","status":"listed","platform":"target","cases":[["ci_log_progress_and_lone_escape_keep_legacy_visible_bytes",false,[["src-tauri/crates/tuic-ansi/tests/log_critic.rs",4]]]]}

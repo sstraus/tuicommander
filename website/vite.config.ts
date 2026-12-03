@@ -28,7 +28,10 @@ const film = Object.fromEntries(
   readFileSync(resolve(__dirname, "film.env"), "utf8")
     .split("\n")
     .filter((l) => /^[A-Z_]+=/.test(l))
-    .map((l) => l.split("=", 2)),
+    .map((line) => {
+      const separator = line.indexOf("=");
+      return [line.slice(0, separator), line.slice(separator + 1)];
+    }),
 );
 
 // `<!-- @include nav -->` → partials/nav.html, so the pages share one nav and footer
@@ -37,13 +40,17 @@ function partials(): Plugin {
     name: "partials",
     transformIndexHtml: {
       order: "pre",
-      handler: (html) =>
+      handler: (html, { filename }) =>
         html
           .replace(/<!-- @include ([a-z-]+) -->/g, (_, name) =>
             readFileSync(resolve(__dirname, "partials", `${name}.html`), "utf8"),
           )
           .replaceAll("%DISCORD_URL%", DISCORD_URL)
-          .replaceAll("%FILM_SRC%", `/video/${film.FILM_ASSET}`),
+          .replaceAll("%FILM_PLAYBACK%", filename === input.main ? 'autoplay muted' : 'preload="none"')
+          .replaceAll(
+            "%FILM_SRC%",
+            filename === input.main ? film.HOME_FILM_URL : `/video/${film.FILM_ASSET}`,
+          ),
     },
   };
 }

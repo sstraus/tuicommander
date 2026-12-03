@@ -865,6 +865,24 @@ describe("FileBrowserPanel create file", () => {
 		fireEvent.click(item);
 	};
 
+	it("duplicates onto the first free copy name instead of replacing an edited copy", async () => {
+		listings.set("/repo|.", [file("a.md"), file("a copy.md")]);
+		const { container, queryByText } = render(() => (
+			<FileBrowserPanel visible={true} repoPath="/repo" onClose={() => {}} onFileOpen={() => {}} />
+		));
+		await waitFor(() => expect(queryByText("a.md")).not.toBeNull());
+		openContextMenuOn(container, "a.md");
+		clickMenuItem("Duplicate");
+
+		await waitFor(() =>
+			expect(mockInvoke).toHaveBeenCalledWith("copy_path", {
+				repoPath: "/repo",
+				from: "a.md",
+				to: "a copy 2.md",
+			}),
+		);
+	});
+
 	it("creates a dotfile from the tree view too", async () => {
 		listings.set("/repo|.", [dir("src"), file("README.md")]);
 		listings.set("/repo|src", [file("main.ts", "src/main.ts")]);
@@ -885,7 +903,7 @@ describe("FileBrowserPanel create file", () => {
 		fireEvent.click(confirm as HTMLButtonElement);
 
 		await waitFor(() =>
-			expect(mockInvoke).toHaveBeenCalledWith("write_file", { repoPath: "/repo", file: "src/.env", content: "" }),
+			expect(mockInvoke).toHaveBeenCalledWith("create_file", { repoPath: "/repo", file: "src/.env" }),
 		);
 		// And the new row must actually appear — creating it invisibly is the bug.
 		listings.set("/repo|src", [file("main.ts", "src/main.ts"), file(".env", "src/.env")]);
@@ -935,7 +953,7 @@ describe("FileBrowserPanel create file", () => {
 		fireEvent.click(confirm as HTMLButtonElement);
 
 		await waitFor(() =>
-			expect(mockInvoke).toHaveBeenCalledWith("write_file", { repoPath: "/repo", file: "src/notes.txt", content: "" }),
+			expect(mockInvoke).toHaveBeenCalledWith("create_file", { repoPath: "/repo", file: "src/notes.txt" }),
 		);
 	});
 
@@ -958,9 +976,7 @@ describe("FileBrowserPanel create file", () => {
 		expect(confirm?.disabled).toBe(false);
 		fireEvent.click(confirm as HTMLButtonElement);
 
-		await waitFor(() =>
-			expect(mockInvoke).toHaveBeenCalledWith("write_file", { repoPath: "/repo", file: ".env", content: "" }),
-		);
+		await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("create_file", { repoPath: "/repo", file: ".env" }));
 	});
 });
 

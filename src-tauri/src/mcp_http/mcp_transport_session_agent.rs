@@ -401,7 +401,7 @@ pub(super) async fn handle_session_wait(
 }
 
 /// Upper bound of `input` with `wait_ms`.
-const INPUT_READ_MAX_MS: u64 = 30_000;
+pub(super) const INPUT_READ_MAX_MS: u64 = 30_000;
 /// Output silence that counts as "the command finished printing".
 const INPUT_READ_QUIET_MS: u64 = 400;
 const INPUT_READ_CHECK_MS: u64 = 50;
@@ -840,30 +840,32 @@ fn mask_literal(state: &AppState, session_id: &str, text: &str) -> String {
 /// Secrets the terminal knows whole, so that a read showing only a fragment of
 /// one can still scrub it: the retained log (cached until it changes), and the
 /// screen with the history rows that wrap into it.
-fn terminal_secrets(buf: &mut crate::state::VtLogBuffer) -> Vec<String> {
+fn terminal_secrets(buf: &mut crate::state::VtLogBuffer) -> Arc<Vec<String>> {
     let mut secrets = buf.cached_log_secrets(|buf| {
-        let (log_lines, _) = buf.lines_since_owned(buf.oldest_offset(), usize::MAX);
         crate::redaction::secrets_in(&crate::redaction::join_wrapped_rows(
-            log_lines.iter().map(|ll| (ll.text(), ll.wrapped)),
+            buf.retained_text_rows(),
         ))
     });
-    let screen = crate::redaction::join_wrapped_rows(
-        buf.screen_rows().into_iter().zip(buf.screen_row_wraps()),
-    );
-    let screen_context = format!("{}{screen}", buf.screen_head_context());
-    secrets.extend(crate::redaction::secrets_in(&screen_context));
-    // A PEM footer can still be on screen while its header/body are in history.
-    // Join both only for that boundary; ordinary polling keeps the log cache.
-    if screen_context.contains("-----END ") && screen_context.contains("PRIVATE KEY-----") {
-        let (log_lines, _) = buf.lines_since_owned(buf.oldest_offset(), usize::MAX);
-        secrets.extend(crate::redaction::secrets_in(
-            &crate::redaction::join_wrapped_rows(
-                log_lines
-                    .iter()
-                    .map(|ll| (ll.text(), ll.wrapped))
-                    .chain(buf.screen_rows().into_iter().zip(buf.screen_row_wraps())),
-            ),
-        ));
+    let screen_secrets = buf.with_screen_rows(|rows| {
+        let wraps = buf.screen_row_wraps();
+        let screen_rows = rows
+            .iter()
+            .map(|row| std::borrow::Cow::Borrowed(row.as_str()))
+            .zip(wraps.iter().copied());
+        let screen = crate::redaction::join_wrapped_rows(screen_rows.clone());
+        let screen_context = format!("{}{screen}", buf.screen_head_context());
+        let mut screen_secrets = crate::redaction::secrets_in(&screen_context);
+        // A PEM footer can still be on screen while its header/body are in history.
+        // Join both only for that boundary; ordinary polling keeps the log cache.
+        if screen_context.contains("-----END ") && screen_context.contains("PRIVATE KEY-----") {
+            screen_secrets.extend(crate::redaction::secrets_in(
+                &crate::redaction::join_wrapped_rows(buf.retained_text_rows().chain(screen_rows)),
+            ));
+        }
+        screen_secrets
+    });
+    if !screen_secrets.is_empty() {
+        Arc::make_mut(&mut secrets).extend(screen_secrets);
     }
     secrets
 }
@@ -881,7 +883,8 @@ fn redact_raw_output(
     paged: bool,
 ) -> String {
     if let Some(vt) = state.grid.vt_log_buffers.get(session_id) {
-        known.extend(terminal_secrets(&mut vt.lock()));
+        let terminal_known = terminal_secrets(&mut vt.lock());
+        known.extend(terminal_known.iter().cloned());
     }
     if !paged {
         return state.secrets.mask(&crate::redaction::redact_secrets(
@@ -1477,7 +1480,16 @@ fn handle_session_unpaged(
                         });
                     }
                 };
+                #[cfg(all(test, not(feature = "heap-profile")))]
+                let start = super::output_poll_probe::before_lock();
                 let mut buf = vt_log.lock();
+                #[cfg(all(test, not(feature = "heap-profile")))]
+                let _probe = {
+                    if start.is_none() {
+                        super::output_poll_probe::after_lock();
+                    }
+                    start.map(super::output_poll_probe::held)
+                };
                 let total = buf.total_lines();
                 let oldest = buf.oldest_offset();
                 let scrollback_lines = total - oldest;
@@ -1529,19 +1541,20 @@ fn handle_session_unpaged(
                     log_lines.iter().map(|ll| (ll.text(), ll.wrapped)).collect();
                 // Only append screen rows when reading the tail (no from_line).
                 if args["from_line"].is_null() {
-                    let mut screen: Vec<(String, bool)> = buf
-                        .screen_rows()
-                        .into_iter()
-                        .zip(buf.screen_row_wraps())
-                        .collect();
-                    let cutoff = {
-                        let refs: Vec<&str> = screen.iter().map(|(row, _)| row.as_str()).collect();
-                        crate::chrome::find_empty_input_box_cutoff(&refs)
-                    };
-                    if let Some(cutoff) = cutoff {
-                        screen.truncate(cutoff);
-                    }
-                    all_lines.extend(screen.into_iter().filter(|(row, _)| !row.is_empty()));
+                    buf.with_screen_rows(|rows| {
+                        let wraps = buf.screen_row_wraps();
+                        // Apply the cutoff to the same rows that have wrap metadata.
+                        let rows = &rows[..rows.len().min(wraps.len())];
+                        let cutoff =
+                            crate::chrome::find_empty_input_box_cutoff(rows).unwrap_or(rows.len());
+                        all_lines.extend(
+                            rows[..cutoff]
+                                .iter()
+                                .zip(wraps)
+                                .filter(|(row, _)| !row.is_empty())
+                                .map(|(row, wrapped)| (row.clone(), wrapped)),
+                        );
+                    });
                 }
                 let data = if literal {
                     mask_literal(
@@ -1897,7 +1910,7 @@ fn handle_session_unpaged(
                     insert_optional_value(
                         object,
                         "agent_type",
-                        ss.agent_type.map(serde_json::Value::String),
+                        ss.agent_type.as_deref().map(serde_json::Value::from),
                     );
                     insert_optional_value(
                         object,
@@ -2378,8 +2391,10 @@ pub(super) fn spawn_with_identity(
                 Err(error) => return serde_json::json!({"error": error}),
             };
 
-            let mut cmd =
-                CommandBuilder::new(crate::windows_launch::resolve_launch_program(&binary_path));
+            let mut cmd = CommandBuilder::new(crate::windows_launch::resolve_launch_program(
+                &binary_path,
+                std::env::var_os("PATH").as_deref(),
+            ));
             crate::pty::sanitize_pty_parent_env(&mut cmd);
 
             let mut screen_env = resolved
@@ -2416,6 +2431,8 @@ pub(super) fn spawn_with_identity(
             } else {
                 cmd.env_remove("TUIC_PARENT");
             }
+            // Every early return below leaves the bind behind unless disarmed.
+            let binding = crate::pty::PtyBindingGuard::new(state, &session_id);
             crate::pty::bind_pty_identity(state, &mut cmd, &session_id, None);
             crate::pty::apply_agent_screen_env(&mut cmd, &screen_env);
 
@@ -2773,6 +2790,7 @@ pub(super) fn spawn_with_identity(
             // broadcast, sharing one helper with session::spawn_pty_session so the
             // VT screen can only ever be built at the geometry the PTY was opened
             // with.
+            binding.disarm();
             super::session::register_pty_session(
                 state,
                 &session_id,
@@ -3037,6 +3055,9 @@ pub(super) fn handle_agent_unified_with_parent_cwd(
         }
         "spawn" => {
             handle_agent_with_parent_cwd(state, caller, args, mcp_session_id, managed_parent_cwd)
+        }
+        "list_run_configs" => {
+            super::mcp_transport::to_json_or_error(crate::config::read_agent_run_configs())
         }
         "register" | "list_peers" | "send" | "inbox" => {
             // Inter-agent messaging needs owner authority: a loopback caller or

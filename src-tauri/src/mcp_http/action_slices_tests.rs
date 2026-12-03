@@ -399,3 +399,14 @@ fn search_ships_prerequisites_and_next_actions_within_the_cap() {
         "{none}"
     );
 }
+
+/// Catches: an upstream server named like a native tool (`repo__list_issues`) being
+/// split into native `repo` + action `_list_issues`, so the upstream is never called.
+#[test]
+fn an_upstream_tool_name_is_not_split_as_a_native_action() {
+    use crate::mcp_http::action_slices::split_action_tool_name;
+    for server in SLICED {
+        assert_eq!(split_action_tool_name(&format!("{server}__list_issues")), None);
+    }
+    assert_eq!(split_action_tool_name("repo_list_issues"), Some(("repo", "list_issues")));
+}

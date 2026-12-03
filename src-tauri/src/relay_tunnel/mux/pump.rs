@@ -13,7 +13,7 @@ pub(super) fn spawn(
     core: Arc<Core>,
     channel: SecureChannel,
     link_tx: mpsc::Sender<Vec<u8>>,
-    link_rx: mpsc::Receiver<Vec<u8>>,
+    link_rx: mpsc::Receiver<Bytes>,
     data_rx: mpsc::Receiver<Frame>,
     ctl_rx: mpsc::UnboundedReceiver<Frame>,
     inbound_tx: mpsc::Sender<Inbound>,
@@ -100,7 +100,7 @@ async fn write_task(
 async fn read_loop(
     core: &Arc<Core>,
     channel: &SharedChannel,
-    mut link_rx: mpsc::Receiver<Vec<u8>>,
+    mut link_rx: mpsc::Receiver<Bytes>,
     inbound_tx: &mpsc::Sender<Inbound>,
 ) -> CloseReason {
     let config = core.config;
@@ -120,7 +120,7 @@ async fn read_loop(
                 let Some(record) = record else { return CloseReason::LinkClosed };
                 let opened = channel.lock().expect("channel poisoned").open(&record);
                 let frame = match opened {
-                    Ok(plain) => match Frame::decode(&plain) {
+                    Ok(plain) => match Frame::decode(Bytes::from(plain)) {
                         Ok(frame) => frame,
                         Err(e) => return CloseReason::Frame(e),
                     },

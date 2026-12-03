@@ -509,7 +509,7 @@ pub fn progress_flow(
             id.clone(),
             LiveTerminal {
                 title,
-                agent_type,
+                agent_type: agent_type.as_deref().map(str::to_owned),
                 state: Some(match &snapshot {
                     Some(s) if s.awaiting_input => FlowState::Awaiting,
                     Some(s) if s.shell_state.as_deref() == Some("busy") => FlowState::Busy,

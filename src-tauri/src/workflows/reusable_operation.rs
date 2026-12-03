@@ -1,12 +1,6 @@
 //! Immutable project-owned operation descriptors. Saving does not authorize a
 //! handler or execute a script/subflow. Native descriptors remain host-owned.
 
-// DEFERRED (2026-11-10) — contract entry points await the 004-2809 runtime consumer.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "002-eeb6 contract; first consumer 004-2809")
-)]
-
 use super::WorkflowStore;
 use super::catalog::{
     ActivityDescriptor, DescriptorId, HandlerRef, ObjectSchema, ReusableTarget, WorkflowCatalog,
@@ -123,7 +117,11 @@ impl WorkflowStore {
         registry: &HostRegistry<'_>,
     ) -> Result<(), String> {
         if expected_version.checked_add(1) != Some(descriptor.id.version) {
-            return Err("invalid reusable operation version".into());
+            use super::neutral_api::refusal::OPERATION_VERSION_INVALID;
+            return Err(format!(
+                "{OPERATION_VERSION_INVALID}: expected_version={expected_version}, descriptor version={}",
+                descriptor.id.version
+            ));
         }
         if catalog.get(&descriptor.id).is_some() {
             return Err("reusable operation descriptor collision".into());
@@ -158,6 +156,10 @@ impl WorkflowStore {
 
     /// Load an exact version for registration in a host-built project catalog.
     /// The caller does not get native registration or dispatch authority.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "exact single-version read; tests only")
+    )]
     pub(crate) fn get_reusable_operation(
         &self,
         project: &str,

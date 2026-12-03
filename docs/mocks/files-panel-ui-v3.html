@@ -1,0 +1,157 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Files panel — UI v3 alternatives</title><style>
+:root{--bg2:#252526;--bg3:#2d2d30;--bd:#3a3a3a;--fg:#e6e6e6;--mu:#9a9a9a;--red:#f14c4c;--grn:#3fb950;--yel:#d7ba3d;--acc:#3b82f6;--pur:#a371f7}
+*{box-sizing:border-box}body{margin:0;background:#141414;color:var(--fg);font:13px -apple-system,system-ui,sans-serif;padding:20px}
+h1{font-size:18px;margin:0 0 4px}.sub{color:var(--mu);margin-bottom:18px;max-width:1400px;line-height:1.5}
+.grid{display:grid;grid-template-columns:repeat(4,310px);gap:22px;align-items:start}
+.lbl{font-weight:700}.lbl span{color:var(--mu);font-weight:400;font-size:12px;display:block;margin-top:2px;line-height:1.4}
+.p{background:var(--bg2);border:1px solid var(--bd);border-radius:8px;margin-top:8px;position:relative;overflow:hidden}
+.hd{padding:10px 12px;border-bottom:1px solid var(--bd);background:#202022}
+.num{color:var(--mu);font-size:12px;display:flex;justify-content:space-between}.num .x{color:var(--mu)}
+.ttl{font-weight:600;font-size:13.5px;margin:2px 0 6px}
+.st{display:flex;gap:5px;flex-wrap:wrap}.pill{font-size:11px;padding:1px 7px;border-radius:9px;white-space:nowrap}
+.pm{background:#333;color:var(--mu)}.pmod{background:#1b2a40;color:#8fb8ff}.pstg{background:#173a22;color:var(--grn)}.pnew{background:#3a3320;color:var(--yel)}
+.pill.on{outline:1px solid currentColor}
+.srch{margin-top:8px;display:flex;align-items:center;gap:6px;background:var(--bg3);border:1px solid var(--bd);border-radius:5px;padding:4px 8px;font-size:12px;color:var(--mu)}
+.srch b{color:var(--fg);font-weight:400}.srch .k{margin-left:auto;font-size:10.5px;border:1px solid var(--bd);border-radius:4px;padding:0 4px}
+.next{margin-top:9px;padding:8px;border-radius:6px;background:#1b2433;border:1px solid #2c3e5c}.next .why{font-size:11px;color:#9bb4d8;margin-bottom:6px}
+.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.b{border:1px solid var(--bd);background:var(--bg3);color:var(--fg);border-radius:5px;padding:4px 9px;font-size:12px;white-space:nowrap}.b.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+.tools{display:flex;gap:2px;padding:5px 8px;border-bottom:1px solid var(--bd);align-items:center}
+.tl{color:#c8c8c8;border-radius:5px;padding:4px 7px;font-size:12px;white-space:nowrap}.tl i{font-style:normal;color:var(--mu);margin-right:4px}.tl.sel{background:#2f3a4d;color:#fff}
+.seg{display:inline-flex;border:1px solid var(--bd);border-radius:5px;overflow:hidden}.seg .tl{border-radius:0}
+.sec{border-bottom:1px solid var(--bd)}.sec:last-child{border:0}
+.sh{display:flex;justify-content:space-between;align-items:center;padding:7px 12px;font-size:12px}
+.car{color:var(--mu);margin-right:5px;display:inline-block;width:9px}.m{color:var(--mu)}
+.body{padding:0 0 6px}
+/* tree rows */
+.r{display:flex;align-items:center;height:24px;padding-right:10px;font-size:12.5px;gap:6px}
+.r:hover,.r.hl{background:#2a2d2e}.r.cur{background:#2f4a73}
+.r .tw{color:var(--mu);width:10px;font-size:10px;text-align:center}
+.r .nm{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.r .sz{color:var(--mu);font-size:11px;font-variant-numeric:tabular-nums}
+.r .gs{width:12px;text-align:center;font-size:11px;font-weight:600}
+.gM{color:#8fb8ff}.gA{color:var(--grn)}.gU{color:var(--yel)}.dot{width:6px;height:6px;border-radius:50%;background:#8fb8ff;display:inline-block}
+.r.ign{opacity:.45}
+.r .lk{color:var(--mu);font-size:11px}
+.path{color:var(--mu);font-size:11px}
+/* plugin icon slot: opaque 16px image, never tinted or redrawn by the panel */
+.ic{width:16px;height:16px;flex:none;border-radius:2px;position:relative}
+.ic.dir{background:linear-gradient(#c8963e 0 30%,#e0ac4c 30%);border-radius:2px 2px 2px 2px}
+.ic.rs{background:#dea584}.ic.md{background:#4a7ab5}.ic.tom{background:#9c4221}.ic.git{background:#e64a19;transform:rotate(45deg) scale(.75)}
+.ic.html{background:#e44d26}.ic.txt{background:#8a8a8a}.ic.sh{background:#5b8c3a}.ic.lic{background:#c9a227;border-radius:50%}.ic.gh{background:#ddd;border-radius:50%}.ic.cfg{background:#6d8fa8}
+.ic.lock{background:#c69a4c}.ic.mk{background:#b05656}
+.legend{margin-top:22px;max-width:1340px;background:var(--bg2);border:1px solid var(--bd);border-radius:8px;padding:12px 16px;line-height:1.6;font-size:12.5px}
+.legend table{border-collapse:collapse;margin-top:6px}.legend td{padding:3px 14px 3px 0;vertical-align:top}.legend td:first-child{color:var(--mu);white-space:nowrap}
+.menu{position:absolute;background:#2a2a2d;border:1px solid #4a4a4a;border-radius:7px;box-shadow:0 8px 24px #000a;padding:5px 0;width:220px;z-index:5;font-size:12px}
+.menu .g{color:var(--mu);font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;padding:6px 12px 3px}.menu .it{padding:5px 12px;display:flex;justify-content:space-between}.menu .it small{color:var(--mu)}.menu .it.hl{background:#2f4a73}.menu hr{border:0;border-top:1px solid #444;margin:4px 0}
+.chk{color:var(--acc);width:12px;display:inline-block}
+</style></head><body>
+<h1>Files panel — UI v3 alternatives</h1>
+<div class="sub">Each variant keeps the three UI v3 layers: a sticky header, a fixed toolbar whose buttons have an icon and a label, and the content. The coloured squares stand for the <b>icon slot of the file-icon plugin</b> (<code>FileIconProvider</code>). The panel only reserves a 16px slot and never tints or redraws it. Without the plugin, the slot shows the monochrome fallback. The git state is therefore carried by <b>text and colour beside the name</b>, never by the icon.</div>
+<div class="grid">
+
+<!-- A -->
+<div><div class="lbl">A · Faithful<span>Today's panel in UI v3: the legend becomes counting pills, the three icon-only buttons become labelled ones. Ignored folders stay in the tree, dimmed.</span></div>
+<div class="p"><div class="hd">
+<div class="num"><span>ego · master</span><span class="x">↗ &nbsp;✕</span></div>
+<div class="ttl">Files</div>
+<div class="st"><span class="pill pm">48 items</span><span class="pill pmod">● 2 modified</span><span class="pill pstg">● 0 staged</span><span class="pill pnew">● 1 new</span></div>
+<div class="srch">⌕ <span>Search files… (*, ** wildcards)</span><span class="k">⌘P</span></div></div>
+<div class="tools"><span class="seg"><span class="tl sel"><i>⊢</i>Tree</span><span class="tl"><i>≡</i>List</span></span><span class="tl"><i>⧩</i>Filter</span><span class="tl" style="margin-left:auto">⋯</span></div>
+<div class="body" style="padding-top:4px">
+<div class="r"><span class="tw">▸</span><span class="ic dir"></span><span class="nm">.agents</span></div>
+<div class="r ign"><span class="tw">▸</span><span class="ic dir"></span><span class="nm">.claude</span></div>
+<div class="r"><span class="tw">▸</span><span class="ic cfg"></span><span class="nm">.config</span></div>
+<div class="r"><span class="tw">▸</span><span class="ic gh"></span><span class="nm">.github</span></div>
+<div class="r ign"><span class="tw">▸</span><span class="ic dir"></span><span class="nm">.mdkb</span></div>
+<div class="r"><span class="tw">▸</span><span class="ic dir"></span><span class="nm">completions</span></div>
+<div class="r"><span class="tw">▸</span><span class="ic rs"></span><span class="nm">crates</span><span class="dot"></span></div>
+<div class="r"><span class="tw">▸</span><span class="ic md"></span><span class="nm">docs</span></div>
+<div class="r ign"><span class="tw">▸</span><span class="ic dir"></span><span class="nm">mutants.out</span></div>
+<div class="r"><span class="tw"></span><span class="ic txt"></span><span class="nm" style="opacity:.45">.env</span><span class="sz">646 B</span></div>
+<div class="r"><span class="tw"></span><span class="ic git"></span><span class="nm">.gitignore</span><span class="sz">1.6 KB</span></div>
+<div class="r"><span class="tw"></span><span class="ic md"></span><span class="nm">AGENTS.md</span><span class="sz">5.8 KB</span></div>
+<div class="r"><span class="tw"></span><span class="ic lock"></span><span class="nm">Cargo.lock</span><span class="sz">139.4 KB</span></div>
+<div class="r"><span class="tw"></span><span class="ic md"></span><span class="nm">CHANGELOG.md</span><span class="dot"></span><span class="sz">135.1 KB</span></div>
+<div class="r"><span class="tw"></span><span class="ic md"></span><span class="nm">CLAUDE.md <span class="lk">→ AGENTS.md</span></span><span class="sz">link</span></div>
+<div class="r"><span class="tw"></span><span class="ic mk"></span><span class="nm">Makefile</span><span class="sz">295 B</span></div>
+</div></div></div>
+
+<!-- B -->
+<div><div class="lbl">B · Sections<span>Changes open by themselves when the tree is dirty. Ignored entries go to their own collapsed section and no longer take half the tree.</span></div>
+<div class="p"><div class="hd">
+<div class="num"><span>ego · master</span><span class="x">↗ &nbsp;✕</span></div>
+<div class="ttl">Files</div>
+<div class="st"><span class="pill pmod">● 2 modified</span><span class="pill pnew">● 1 new</span><span class="pill pm">12 ignored</span></div>
+<div class="srch">⌕ <span>Search files… (*, ** wildcards)</span><span class="k">⌘P</span></div></div>
+<div class="tools"><span class="seg"><span class="tl sel"><i>⊢</i>Tree</span><span class="tl"><i>≡</i>List</span></span><span class="tl"><i>⧩</i>Filter</span><span class="tl" style="margin-left:auto">⋯</span></div>
+<div class="sec"><div class="sh"><span><span class="car">▾</span>Changes</span><span class="m">2 M · 1 U</span></div>
+<div class="body">
+<div class="r"><span class="tw"></span><span class="ic md"></span><span class="nm">CHANGELOG.md</span><span class="gs gM">M</span></div>
+<div class="r"><span class="tw"></span><span class="ic rs"></span><span class="nm">turns.rs <span class="path">crates/ego-cli/src/run</span></span><span class="gs gM">M</span></div>
+<div class="r"><span class="tw"></span><span class="ic rs"></span><span class="nm">root_approval_…rs <span class="path">tests/live_surface_pty</span></span><span class="gs gU">U</span></div>
+</div></div>
+<div class="sec"><div class="sh"><span><span class="car">▾</span>Workspace</span><span class="m">36</span></div>
+<div class="body">
+<div class="r"><span class="tw">▸</span><span class="ic dir"></span><span class="nm">.agents</span></div>
+<div class="r"><span class="tw">▸</span><span class="ic cfg"></span><span class="nm">.config</span></div>
+<div class="r"><span class="tw">▸</span><span class="ic gh"></span><span class="nm">.github</span></div>
+<div class="r"><span class="tw">▸</span><span class="ic rs"></span><span class="nm">crates</span><span class="dot"></span></div>
+<div class="r"><span class="tw">▸</span><span class="ic md"></span><span class="nm">docs</span></div>
+<div class="r"><span class="tw"></span><span class="ic md"></span><span class="nm">AGENTS.md</span><span class="sz">5.8 KB</span></div>
+<div class="r"><span class="tw"></span><span class="ic lock"></span><span class="nm">Cargo.lock</span><span class="sz">139.4 KB</span></div>
+<div class="r"><span class="tw"></span><span class="ic md"></span><span class="nm">CLAUDE.md <span class="lk">→ AGENTS.md</span></span><span class="sz">link</span></div>
+</div></div>
+<div class="sec"><div class="sh"><span><span class="car">▸</span>Ignored</span><span class="m">12 · .claude .mdkb mutants.out …</span></div></div>
+</div></div>
+
+<!-- C -->
+<div><div class="lbl">C · Git column<span>One right-hand column for the git state (M / A / U), in place of dots and the legend. Size only on hover or on the selected row. Most compact.</span></div>
+<div class="p"><div class="hd">
+<div class="num"><span>ego · master · 48 items</span><span class="x">↗ &nbsp;✕</span></div>
+<div class="ttl">Files</div>
+<div class="st"><span class="pill pmod">M 2</span><span class="pill pstg">A 0</span><span class="pill pnew">U 1</span></div>
+<div class="srch">⌕ <b>Cargo</b><span class="k">2 matches</span></div></div>
+<div class="tools"><span class="seg"><span class="tl sel"><i>⊢</i>Tree</span><span class="tl"><i>≡</i>List</span></span><span class="tl"><i>⧩</i>Filter</span><span class="tl" style="margin-left:auto">⋯</span></div>
+<div class="body" style="padding-top:4px">
+<div class="r"><span class="tw">▾</span><span class="ic rs"></span><span class="nm">crates</span><span class="gs gM">•</span></div>
+<div class="r" style="padding-left:14px"><span class="tw">▸</span><span class="ic dir"></span><span class="nm">ego-cli</span><span class="gs gM">•</span></div>
+<div class="r" style="padding-left:14px"><span class="tw"></span><span class="ic tom"></span><span class="nm"><b>Cargo</b>.toml</span><span class="gs"></span></div>
+<div class="r hl"><span class="tw"></span><span class="ic lock"></span><span class="nm"><b>Cargo</b>.lock</span><span class="sz">139.4 KB</span><span class="gs"></span></div>
+<div class="r cur"><span class="tw"></span><span class="ic tom"></span><span class="nm"><b>Cargo</b>.toml</span><span class="sz">2.7 KB</span><span class="gs"></span></div>
+<div class="r"><span class="tw"></span><span class="ic md"></span><span class="nm">CHANGELOG.md</span><span class="gs gM">M</span></div>
+<div class="r"><span class="tw"></span><span class="ic md"></span><span class="nm">CLI.md</span><span class="gs"></span></div>
+<div class="r"><span class="tw"></span><span class="ic tom"></span><span class="nm">deny.toml</span><span class="gs"></span></div>
+<div class="r"><span class="tw"></span><span class="ic html"></span><span class="nm">prompt-mock.html</span><span class="gs gU">U</span></div>
+<div class="r ign"><span class="tw"></span><span class="ic md"></span><span class="nm">POTENTIALS.md</span><span class="gs m">I</span></div>
+</div></div></div>
+
+<!-- D -->
+<div><div class="lbl">D · Pills as filters<span>The header pills are the filter: a click shows only the modified files. The Filter button opens a grouped menu. Same layout as the UI v3 ▾ menus.</span></div>
+<div class="p"><div class="hd">
+<div class="num"><span>ego · master</span><span class="x">↗ &nbsp;✕</span></div>
+<div class="ttl">Files</div>
+<div class="st"><span class="pill pmod on">● 2 modified ✕</span><span class="pill pnew">● 1 new</span><span class="pill pm">48 all</span></div>
+<div class="srch">⌕ <span>Search in 2 modified…</span><span class="k">⌘P</span></div></div>
+<div class="tools"><span class="seg"><span class="tl"><i>⊢</i>Tree</span><span class="tl sel"><i>≡</i>List</span></span><span class="tl sel"><i>⧩</i>Filter · 1</span><span class="tl" style="margin-left:auto">⋯</span></div>
+<div class="menu" style="left:110px;top:150px">
+<div class="g">Git state</div><div class="it hl"><span><span class="chk">✓</span>Modified</span><small>2</small></div><div class="it"><span><span class="chk"></span>Staged</span><small>0</small></div><div class="it"><span><span class="chk"></span>New</span><small>1</small></div>
+<hr><div class="g">Show</div><div class="it"><span><span class="chk">✓</span>Hidden files</span></div><div class="it"><span><span class="chk"></span>Ignored files</span><small>12</small></div>
+<hr><div class="it"><span class="m">Clear filters</span></div></div>
+<div class="body" style="padding-top:4px">
+<div class="r"><span class="tw"></span><span class="ic md"></span><span class="nm">CHANGELOG.md</span><span class="sz">135.1 KB</span><span class="gs gM">M</span></div>
+<div class="r"><span class="tw"></span><span class="ic rs"></span><span class="nm">turns.rs <span class="path">crates/ego-cli/src/run</span></span><span class="gs gM">M</span></div>
+<div style="height:190px"></div>
+</div></div></div>
+
+</div>
+<div class="legend"><b>Constant parts in all variants</b>
+<table>
+<tr><td>Icon</td><td>A 16px slot filled by the file-icon plugin. The panel does not colour, dim or replace it. A dimmed row (ignored) dims the name only in B/C, and the whole row in A. Decide which one.</td></tr>
+<tr><td>Git state</td><td>Text beside the name (dot or M/A/U letter), never encoded in the icon, so it works with every icon theme and with none.</td></tr>
+<tr><td>Toolbar</td><td>⊢ Tree · ≡ List (segmented) · ⧩ Filter · ⋯. The ⋯ menu holds: Collapse all, Reveal active file, Copy path, Show sizes.</td></tr>
+<tr><td>Header</td><td>Meta line <code>repo · branch</code> with ↗ pop-out and ✕ on the right. Title. One row of pills. Search always visible.</td></tr>
+<tr><td>Symlink</td><td><code>CLAUDE.md → AGENTS.md</code> on one line, muted target. No second line.</td></tr>
+</table>
+<b>Open question:</b> UI v3 is written for detail panels (one item). The Files panel is a list. A, C and D keep it as one list. B is the only variant that uses UI v3 accordion sections.</div>
+</body></html>

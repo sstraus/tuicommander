@@ -21,6 +21,7 @@ import {
 	type JSX,
 	Match,
 	onCleanup,
+	onMount,
 	Show,
 	Switch,
 } from "solid-js";
@@ -29,18 +30,19 @@ import type { AcpNoticeAction, AcpTranscriptEntry } from "../../stores/acpTransc
 import { appLogger } from "../../stores/appLogger";
 import { settingsStore } from "../../stores/settings";
 import { transcriptPreferences } from "../../stores/transcriptPreferences";
-import type { AcpToolCall, AcpToolCallContent } from "../../types/acp";
+import type { AcpTerminal, AcpToolCall, AcpToolCallContent } from "../../types/acp";
 import { cx } from "../../utils";
 import { writeClipboard } from "../../utils/clipboard";
 import { handleOpenUrl } from "../../utils/openUrl";
-import { stripAnswerMarkers } from "../../utils/stripAnswerMarkers";
+import { hasChatAnswerMarker, stripChatAnswerMarkers } from "../../utils/stripAnswerMarkers";
 import { TerminalUserText, terminalAnswerRows, terminalToolTitle } from "../Terminal/chatPresentation";
 import { filePathRegex, matchWebUrls } from "../Terminal/linkProvider";
-import { ANSWER_MARKER_RE, answerBlockRanges, type ChatBlock } from "../Terminal/suggestOverlay";
+import { answerBlockRanges, type ChatBlock } from "../Terminal/suggestOverlay";
 import { ContentRenderer } from "../ui/ContentRenderer";
 import s from "./AIChatPanel.module.css";
 import { feedbackMessage, MessageMenu, quoteMessage } from "./MessageMenu";
 import { projectChatProtocolText } from "./protocolText";
+import { diffChangePaths, ToolCallContent } from "./ToolCallContent";
 import { ToolTitle } from "./ToolTitle";
 import { TruncatedTextAction } from "./TruncatedTextAction";
 import { WorkingIndicator } from "./WorkingIndicator";
@@ -72,9 +74,23 @@ function settlement(stopReason: string): string {
 const STATUS_CLASS: Record<string, string> = {
 	pending: s.toolCallPending,
 	in_progress: s.toolCallPending,
+	paused: s.toolCallPaused,
 	completed: s.toolCallSuccess,
 	failed: s.toolCallFailure,
+	cancelled: s.toolCallCancelled,
 };
+
+const STATUS_LABEL: Record<string, string> = {
+	paused: "Paused",
+	completed: "Completed",
+	failed: "Failed",
+	cancelled: "Cancelled",
+};
+
+/** A call that can still produce output; only such a call can be stopped. */
+function isRunning(call: AcpToolCall): boolean {
+	return !call.status || call.status === "pending" || call.status === "in_progress";
+}
 
 /** The one line a tool-call body is worth: what it touched, or what it said. */
 function toolCallDetail(call: AcpToolCall): string {
@@ -84,8 +100,9 @@ function toolCallDetail(call: AcpToolCall): string {
 }
 
 function contentLine(content: AcpToolCallContent): string {
-	if (content.type === "diff") return content.path;
-	if (content.type === "terminal") return `terminal ${content.terminalId}`;
+	if (content.type === "diff") return "changes" in content ? diffChangePaths(content).join(", ") : content.path;
+	// The terminal disclosure shows the command and its output.
+	if (content.type === "terminal") return "";
 	return content.content.type === "text" ? content.content.text : "";
 }
 
@@ -98,6 +115,8 @@ const ToolActivity: Component<{
 	observeDuration?: boolean;
 	terminalAgent?: string;
 	intent?: { title?: string | null; text: string };
+	terminal?: (terminalId: string) => AcpTerminal | undefined;
+	onCancelToolCall?: (toolCallId: string) => void;
 }> = (props) => {
 	const startedAt = performance.now();
 	let finishedAt: number | undefined;
@@ -105,8 +124,8 @@ const ToolActivity: Component<{
 	const status = () => {
 		const calls = props.calls();
 		if (calls.some((call) => call.status === "failed")) return "Failed";
-		if (calls.some((call) => call.status === "pending" || call.status === "in_progress" || !call.status))
-			return "Running";
+		if (calls.some(isRunning)) return "Running";
+		if (calls.some((call) => call.status === "paused")) return "Paused";
 		return "Completed";
 	};
 	const duration = () => {
@@ -115,8 +134,7 @@ const ToolActivity: Component<{
 			observedCount = calls.length;
 			finishedAt = undefined;
 		}
-		if (calls.every((call) => call.status === "completed" || call.status === "failed"))
-			finishedAt ??= performance.now();
+		if (calls.every((call) => !isRunning(call) && call.status !== "paused")) finishedAt ??= performance.now();
 		const seconds = ((finishedAt ?? performance.now()) - startedAt) / 1000;
 		return `${seconds.toFixed(1)}s`;
 	};
@@ -126,7 +144,13 @@ const ToolActivity: Component<{
 				<span
 					class={cx(
 						s.toolCallStatusDot,
-						status() === "Failed" ? s.toolCallFailure : status() === "Running" ? s.toolCallPending : s.toolCallSuccess,
+						status() === "Failed"
+							? s.toolCallFailure
+							: status() === "Running"
+								? s.toolCallPending
+								: status() === "Paused"
+									? s.toolCallPaused
+									: s.toolCallSuccess,
 					)}
 				/>
 				<Show when={props.intent}>
@@ -172,39 +196,26 @@ const ToolActivity: Component<{
 									<ToolTitle title={call.title} />
 								</span>
 								<span class={s.toolCallDuration}>
-									{call.kind ?? "other"} ·{" "}
-									{call.status === "failed" ? "Failed" : call.status === "completed" ? "Completed" : "Running"}
+									{call.kind ?? "other"} · {STATUS_LABEL[call.status ?? ""] ?? "Running"}
 								</span>
+								{/* ACP v2: only a call that advertised `capabilities.cancel` can be stopped alone. */}
+								<Show when={props.onCancelToolCall && call.capabilities?.cancel && isRunning(call)}>
+									<Button
+										variant="ghost"
+										size="compact"
+										aria-label={`Stop tool call: ${call.title}`}
+										onClick={(event) => {
+											// The button is inside the summary: do not toggle the disclosure.
+											event.preventDefault();
+											props.onCancelToolCall?.(call.toolCallId);
+										}}
+									>
+										Stop
+									</Button>
+								</Show>
 							</summary>
 							<For each={call.content}>
-								{(content) => (
-									<Show when={content.type === "diff" && content}>
-										{(diff) => (
-											<figure class={s.editDiff} aria-label={`Edit diff: ${diff().path}`}>
-												<figcaption>{diff().path}</figcaption>
-												<div
-													class={s.editDiffScroll}
-													role="region"
-													aria-label={`Scrollable edit: ${diff().path}`}
-													tabindex="0"
-												>
-													<div class={s.editDiffVersions}>
-														<Show when={diff().oldText != null}>
-															<div class={s.editDiffOld}>
-																<span>Old</span>
-																<pre aria-label="Old text">{diff().oldText}</pre>
-															</div>
-														</Show>
-														<div class={s.editDiffNew}>
-															<span>New</span>
-															<pre aria-label="New text">{diff().newText}</pre>
-														</div>
-													</div>
-												</div>
-											</figure>
-										)}
-									</Show>
-								)}
+								{(content) => <ToolCallContent content={content} terminal={props.terminal} />}
 							</For>
 							<Show when={toolCallDetail(call)}>
 								<div class={s.toolCallBody}>
@@ -220,9 +231,6 @@ const ToolActivity: Component<{
 	);
 };
 
-/** A 💬 line anywhere in the message: an answer is never intermediate text. */
-const ANSWER_LINE_RE = new RegExp(ANSWER_MARKER_RE.source, "m");
-
 /** Keep the first call as the stable row anchor; later calls belong to it. */
 function activityRows(
 	entries: AcpTranscriptEntry[],
@@ -235,6 +243,8 @@ function activityRows(
 	intermediate: Set<string>;
 	intents: Map<string, { title?: string | null; text: string }>;
 	mergedIntents: Set<string>;
+	/** Unmarked text at the end of the open turn: a later tool call can still make it intermediate. */
+	tail: Set<string>;
 } {
 	const visible: AcpTranscriptEntry[] = [];
 	const calls = new Map<string, AcpToolCall[]>();
@@ -252,6 +262,7 @@ function activityRows(
 			const projected = projectChatProtocolText(entry.text);
 			if (projected.intent) pendingIntent = { id: entry.id, ...projected.intent };
 			if (!projected.body.trim() && !projected.intent && !(showSuggestions && projected.suggestions.length)) continue;
+			if (!hasChatAnswerMarker(projected.body)) pendingText.push(entry.id);
 		}
 		if (entry.kind === "thought") {
 			if (!entry.text.trim()) continue;
@@ -263,6 +274,7 @@ function activityRows(
 			thoughts.set(entry.id, entry.text);
 		}
 		if (
+			entry.kind === "freshStart" ||
 			entry.kind === "user" ||
 			entry.kind === "settled" ||
 			entry.kind === "failed" ||
@@ -281,12 +293,10 @@ function activityRows(
 			}
 			refusals.set(entry.id, reply.join(" ").replace(/\s+/g, " ").trim());
 		}
-		if (entry.kind === "user" || entry.kind === "settled" || entry.kind === "failed") {
+		if (entry.kind === "freshStart" || entry.kind === "user" || entry.kind === "settled" || entry.kind === "failed") {
 			pendingText = [];
 			pendingIntent = undefined;
 		}
-		if (entry.kind === "agent" && !ANSWER_LINE_RE.test(projectChatProtocolText(entry.text).body))
-			pendingText.push(entry.id);
 		if (entry.kind === "tool") {
 			for (const id of pendingText) intermediate.add(id);
 			pendingText = [];
@@ -305,7 +315,7 @@ function activityRows(
 			visible.push(entry);
 		}
 	}
-	return { visible, calls, refusals, thoughts, intermediate, intents, mergedIntents };
+	return { visible, calls, refusals, thoughts, intermediate, intents, mergedIntents, tail: new Set(pendingText) };
 }
 
 export interface TranscriptSearchRef {
@@ -339,10 +349,15 @@ export interface TranscriptProps {
 	busyLabel?: string;
 	/** History has no execution timestamps: never time it from the view's mount. */
 	observeToolDuration?: boolean;
+	/** ACP v2 agent-owned terminals of this conversation, by terminal id. */
+	terminal?: (terminalId: string) => AcpTerminal | undefined;
+	/** Stop one tool call that advertised `capabilities.cancel`; the turn goes on. */
+	onCancelToolCall?: (toolCallId: string) => void;
 	/** Opens Settings > AI Chat; offered under a failed turn that names a missing provider or model. */
 	onSetupProvider?: () => void;
 	/** ego's provider-retry line ("… retrying in 2s (attempt 2/6)"), shown instead of the pulse. */
 	retry?: () => string | null;
+	retryAction?: { run: () => Promise<void>; available: () => boolean; disabled: () => boolean };
 	emptyMessage: string;
 	onOpenFile?: (href: string) => void | Promise<boolean | undefined> | Promise<void>;
 	onOpenTable?: (source: string) => void;
@@ -502,14 +517,16 @@ function highlightAnswers(container: HTMLDivElement | undefined, outerRail: bool
 	for (const region of container?.querySelectorAll("[data-tuic-answer-region]") ?? []) {
 		region.replaceWith(...region.childNodes);
 	}
-	const elements = Array.from(container?.querySelectorAll<HTMLElement>(":scope > div > *") ?? []);
+	const elements = Array.from(container?.querySelectorAll<HTMLElement>(":scope > div > *") ?? []).flatMap((element) =>
+		element.tagName === "P" ? markAnswerParagraph(element) : [element],
+	);
 	const blocks: ChatBlock[] = elements.map((element) => {
 		const text = element.textContent ?? "";
 		const paragraph = element.tagName === "P";
 		return {
 			kind: paragraph ? "paragraph" : element.tagName === "PRE" ? "code" : "other",
 			text,
-			marker: paragraph && (element.hasAttribute("data-tuic-answer-start") || ANSWER_MARKER_RE.test(text)),
+			marker: paragraph && element.hasAttribute("data-tuic-answer-start"),
 		};
 	});
 	for (const element of elements) {
@@ -521,24 +538,16 @@ function highlightAnswers(container: HTMLDivElement | undefined, outerRail: bool
 		for (let index = first; index <= last; index++)
 			elements[index].setAttribute("data-tuic-answer", index === last ? "end" : "");
 	}
-	for (const [index, block] of blocks.entries()) {
-		if (block.marker) stripAnswerMarker(elements[index]);
-	}
 	// A list answer belongs to the item, not its entire UL/OL (which may also
 	// contain unmarked siblings). A paragraph answer above a list still owns it.
 	for (const item of container?.querySelectorAll<HTMLElement>("li") ?? []) {
 		if (item.closest("blockquote, pre")) continue;
-		let text = "";
-		for (const node of item.childNodes) {
-			if (node instanceof HTMLElement && /^(UL|OL|PRE|BLOCKQUOTE)$/.test(node.tagName)) break;
-			text += node.textContent ?? "";
-		}
-		if (!item.hasAttribute("data-tuic-answer-start") && !ANSWER_MARKER_RE.test(text)) continue;
+		if (!item.hasAttribute("data-tuic-answer-start") && !stripRenderedAnswerMarkers(item)) continue;
+		item.setAttribute("data-tuic-answer-start", "");
 		if (!item.parentElement?.closest("[data-tuic-answer]")) {
 			item.setAttribute("data-tuic-answer-region-start", "");
 			item.setAttribute("data-tuic-answer", "end");
 		}
-		stripAnswerMarker(item);
 	}
 	// When every top-level item is an answer, the list owns the rule and its
 	// marker gutter, just like a list continuing an answer paragraph.
@@ -577,18 +586,67 @@ function highlightAnswers(container: HTMLDivElement | undefined, outerRail: bool
 	}
 }
 
-/** Strip only the opening marker, including when Markdown splits it across text nodes. */
-function stripAnswerMarker(head: HTMLElement): void {
-	if (head.hasAttribute("data-tuic-answer-start")) return;
-	head.setAttribute("data-tuic-answer-start", "");
-	let remaining = /^[\s●⏺•]*💬[\t ]*/.exec(head.textContent ?? "")?.[0].length ?? 0;
-	const walker = document.createTreeWalker(head, NodeFilter.SHOW_TEXT);
-	while (remaining > 0 && walker.nextNode()) {
+/** Visit an item's own prose, never the text of an example or nested item. */
+function proseNodes(head: HTMLElement): TreeWalker {
+	return document.createTreeWalker(head, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, (node) => {
+		if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+		const tag = (node as Element).tagName;
+		if (/^(CODE|PRE|BLOCKQUOTE|UL|OL)$/.test(tag)) return NodeFilter.FILTER_REJECT;
+		return tag === "BR" ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+	});
+}
+
+/** Leave lines before the first marker outside the rail. Later lines continue the answer. */
+function markAnswerParagraph(paragraph: HTMLElement): HTMLElement[] {
+	if (paragraph.hasAttribute("data-tuic-answer-start")) return [paragraph];
+	const walker = proseNodes(paragraph);
+	let previousBreak: ChildNode | undefined;
+	let answer = paragraph;
+	while (walker.nextNode()) {
 		const node = walker.currentNode;
-		const text = node.textContent ?? "";
-		node.textContent = text.slice(remaining);
-		remaining -= Math.min(remaining, text.length);
+		if (node.nodeType === Node.ELEMENT_NODE) previousBreak = node as ChildNode;
+		else if (node.textContent?.includes("💬")) {
+			if (previousBreak) {
+				const tail = document.createRange();
+				tail.setStartAfter(previousBreak);
+				tail.setEnd(paragraph, paragraph.childNodes.length);
+				answer = document.createElement("p");
+				answer.append(tail.extractContents());
+				paragraph.after(answer);
+				previousBreak.remove();
+			}
+			break;
+		}
 	}
+	if (stripRenderedAnswerMarkers(answer)) answer.setAttribute("data-tuic-answer-start", "");
+	return answer === paragraph ? [paragraph] : [paragraph, answer];
+}
+
+function stripRenderedAnswerMarkers(head: HTMLElement): boolean {
+	const walker = proseNodes(head);
+	let marked = false;
+	let lineStart = true;
+	let trailingSpace = false;
+	while (walker.nextNode()) {
+		const node = walker.currentNode;
+		if (node.nodeType === Node.ELEMENT_NODE) {
+			lineStart = true;
+			trailingSpace = false;
+			continue;
+		}
+		const text = node.textContent ?? "";
+		if (text.includes("💬")) {
+			const prose = lineStart ? text.replace(/^[\t ●⏺•]*(?=💬)/u, "") : text;
+			node.textContent = prose.replace(/💬[\t ]*/gu, (marker, offset) => {
+				const hasSpace = offset ? /[\t ]$/.test(prose.slice(0, offset)) : lineStart || trailingSpace;
+				return hasSpace ? "" : marker.slice("💬".length);
+			});
+			marked = true;
+		}
+		if (node.textContent?.trim()) lineStart = false;
+		if (node.textContent) trailingSpace = /[\t ]$/.test(node.textContent);
+	}
+	return marked;
 }
 
 export const Transcript: Component<TranscriptProps> = (props) => {
@@ -601,10 +659,17 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 		}
 		return activity;
 	});
+	// While the turn works, "Working…" already stands for the thought in
+	// progress; the trailing Thinking row joins the history once anything follows.
+	const workingThoughtId = createMemo(() => {
+		if (reasoning() === null && !(props.working ?? props.busy)()) return undefined;
+		const last = activity().visible.at(-1);
+		return last?.kind === "thought" ? last.id : undefined;
+	});
 	const latestAnswerId = createMemo(
 		() =>
 			props.entries().findLast((entry) => {
-				if (entry.kind !== "agent") return false;
+				if (entry.kind !== "agent" || entry.historical) return false;
 				const projected = projectChatProtocolText(entry.text);
 				return !!projected.body.trim() || projected.suggestions.length > 0;
 			})?.id,
@@ -617,6 +682,7 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 	const [finding, setFinding] = createSignal(false);
 	const [query, setQuery] = createSignal("");
 	let container: HTMLDivElement | undefined;
+	let transcriptContent: HTMLDivElement | undefined;
 	let searchInput: HTMLInputElement | undefined;
 	let matchIndex = -1;
 	let stickToBottom = true;
@@ -626,6 +692,23 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 	let lastScrollTop = 0;
 	const [newTextBelow, setNewTextBelow] = createSignal(false);
 	createEffect(() => props.onNewTextBelowChange?.(newTextBelow() && transcriptPreferences.enabled()));
+	const followBottom = () => {
+		if (!container || !stickToBottom || touchActive) return;
+		if (selectionPointerDown || hasTranscriptSelection()) {
+			selectionFollowPending = true;
+			return;
+		}
+		container.scrollTop = container.scrollHeight;
+		lastScrollTop = container.scrollTop;
+		props.onAtBottomChange?.(true);
+	};
+	onMount(() => {
+		if (!container || !transcriptContent || typeof ResizeObserver === "undefined") return;
+		const observer = new ResizeObserver(followBottom);
+		observer.observe(container);
+		observer.observe(transcriptContent);
+		onCleanup(() => observer.disconnect());
+	});
 	let previousContent = new Map<string, number>();
 	createEffect(() => {
 		props.busy();
@@ -646,17 +729,7 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 		if (!sameConversation || !transcriptPreferences.enabled()) setNewTextBelow(false);
 		else if (grew && !stickToBottom) setNewTextBelow(true);
 		previousContent = content;
-		queueMicrotask(() => {
-			if (container && stickToBottom && !touchActive) {
-				if (selectionPointerDown || hasTranscriptSelection()) {
-					selectionFollowPending = true;
-					return;
-				}
-				container.scrollTop = container.scrollHeight;
-				lastScrollTop = container.scrollTop;
-				props.onAtBottomChange?.(true);
-			}
-		});
+		queueMicrotask(followBottom);
 	});
 	const scrollToBottom = () => {
 		stickToBottom = true;
@@ -696,10 +769,13 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 	const onScroll = () => {
 		if (!container) return;
 		const atBottom = container.scrollHeight - container.clientHeight - container.scrollTop <= 1;
-		props.onAtBottomChange?.(atBottom);
 		if (atBottom) stickToBottom = true;
 		else if (container.scrollTop < lastScrollTop) stickToBottom = false;
 		lastScrollTop = container.scrollTop;
+		// Report the detach, not the geometry: a follower briefly short of a grown
+		// bottom would flash the mobile jump button, and iOS WebKit drops a tap's
+		// click when an actionable element appears during it.
+		props.onAtBottomChange?.(stickToBottom);
 		if (stickToBottom) setNewTextBelow(false);
 	};
 
@@ -880,398 +956,503 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 				onTouchEnd={onTouchEnd}
 				onTouchCancel={onTouchEnd}
 			>
-				<Show when={finding()}>
-					<div class={s.findBar}>
-						<Input
-							ref={searchInput}
-							aria-label="Find in chat"
-							value={query()}
-							onInput={(event) => {
-								clearSearchSelection();
-								setQuery(event.currentTarget.value);
-								matchIndex = -1;
-							}}
-							onKeyDown={(event) => {
-								if (event.key === "Enter") {
-									event.preventDefault();
-									event.stopPropagation();
-									findNext(event.shiftKey ? -1 : 1);
-								}
-								if (event.key === "Escape") {
-									event.preventDefault();
-									event.stopPropagation();
-									closeSearch();
-								}
-							}}
-						/>
-						<Button type="button" onClick={() => findNext(-1)}>
-							Previous
-						</Button>
-						<Button type="button" onClick={() => findNext()}>
-							Next
-						</Button>
-						<Button type="button" shape="icon" aria-label="Close chat search" onClick={closeSearch}>
-							<svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-								<path d="M2.8 2l3.2 3.2L9.2 2l.8.8L6.8 6l3.2 3.2-.8.8L6 6.8 2.8 10l-.8-.8L5.2 6 2 2.8z" />
-							</svg>
-						</Button>
-					</div>
-				</Show>
-				<Show when={props.entries().length > 0} fallback={<div class={s.emptyState}>{props.emptyMessage}</div>}>
-					<Show when={props.entries()[0]?.inherited}>
-						<div class={s.historyBoundary}>Inherited history</div>
+				<div ref={transcriptContent} class={s.transcriptContent}>
+					<Show when={finding()}>
+						<div class={s.findBar}>
+							<Input
+								ref={searchInput}
+								aria-label="Find in chat"
+								value={query()}
+								onInput={(event) => {
+									clearSearchSelection();
+									setQuery(event.currentTarget.value);
+									matchIndex = -1;
+								}}
+								onKeyDown={(event) => {
+									if (event.key === "Enter") {
+										event.preventDefault();
+										event.stopPropagation();
+										findNext(event.shiftKey ? -1 : 1);
+									}
+									if (event.key === "Escape") {
+										event.preventDefault();
+										event.stopPropagation();
+										closeSearch();
+									}
+								}}
+							/>
+							<Button type="button" onClick={() => findNext(-1)}>
+								Previous
+							</Button>
+							<Button type="button" onClick={() => findNext()}>
+								Next
+							</Button>
+							<Button type="button" shape="icon" aria-label="Close chat search" onClick={closeSearch}>
+								<svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+									<path d="M2.8 2l3.2 3.2L9.2 2l.8.8L6.8 6l3.2 3.2-.8.8L6 6.8 2.8 10l-.8-.8L5.2 6 2 2.8z" />
+								</svg>
+							</Button>
+						</div>
 					</Show>
-					<For each={activity().visible}>
-						{(entry) => (
-							<>
-								<Show when={entry.id === firstLocalId()}>
-									<div class={s.historyBoundary} role="separator" aria-label="Inherited history ends">
-										This conversation
-									</div>
-								</Show>
-								<Switch>
-									<Match when={entry.kind === "user" && entry}>
-										{(user) => (
-											<Show
-												when={!isHarnessNotice(user().text)}
-												fallback={
-													<Show when={!props.terminalAgent || !user().text.trim().startsWith("[TUIC]")}>
-														<div class={s.systemNotice} role="note" title={user().text}>
-															{user().text}
-														</div>
-													</Show>
-												}
-											>
-												<div
-													class={s.userMsg}
-													data-pending={user().pending || undefined}
-													aria-label={user().pending ? "Pending prompt" : undefined}
-												>
-													<Show when={user().pending}>
-														<span class={s.pendingLabel}>Pending</span>
-													</Show>
-													<PromptContent
-														text={user().text}
-														prose={(text) => (
-															<Show
-																when={props.terminalAgent}
-																fallback={<UserText text={text} onOpenFile={props.onOpenFile} />}
-															>
-																<TerminalUserText
-																	text={text}
-																	prose={(prose) => <UserText text={prose} onOpenFile={props.onOpenFile} />}
-																/>
-															</Show>
-														)}
-													/>
-													<Show when={user().queuedCommandId != null}>
-														<span class={s.pendingActions}>
-															<Show when={props.onSendPendingNow && user().sendNow}>
-																<Button
-																	variant="ghost"
-																	size="compact"
-																	shape="icon"
-																	aria-label={SEND_NOW_LABEL[user().sendNow!]}
-																	title={SEND_NOW_LABEL[user().sendNow!]}
-																	disabled={props.pendingAction}
-																	onClick={() => props.onSendPendingNow?.(user().queuedCommandId!)}
-																>
-																	<svg
-																		aria-hidden="true"
-																		width="16"
-																		height="16"
-																		viewBox="0 0 24 24"
-																		fill="currentColor"
-																	>
-																		<path d="M19 4h2v7a5 5 0 0 1-5 5H6.8l3.6 3.6L9 21l-6-6 6-6 1.4 1.4L6.8 14H16a3 3 0 0 0 3-3z" />
-																	</svg>
-																</Button>
-															</Show>
-															<Show when={props.onCancelPending}>
-																<Button
-																	variant="ghost"
-																	size="compact"
-																	shape="icon"
-																	aria-label="Cancel pending prompt"
-																	title="Cancel pending prompt"
-																	disabled={props.pendingAction}
-																	onClick={() => props.onCancelPending?.(user().queuedCommandId!)}
-																>
-																	×
-																</Button>
-															</Show>
+					<Show when={props.entries().length > 0} fallback={<div class={s.emptyState}>{props.emptyMessage}</div>}>
+						<Show when={props.entries()[0]?.inherited}>
+							<div class={s.historyBoundary}>Inherited history</div>
+						</Show>
+						<For each={activity().visible}>
+							{(entry) => (
+								<>
+									<Show when={entry.id === firstLocalId()}>
+										<div class={s.historyBoundary} role="separator" aria-label="Inherited history ends">
+											This conversation
+										</div>
+									</Show>
+									<Switch>
+										<Match when={entry.kind === "freshStart" && entry}>
+											{(boundary) => (
+												<div class={s.freshStartBoundary}>
+													<time dateTime={new Date(boundary().at).toISOString()}>
+														{new Date(boundary().at).toLocaleString()}
+													</time>
+													<div role="separator" aria-label="Fresh start: earlier messages are not sent to the agent">
+														<span>
+															<strong>Fresh start</strong> · Messages above this line aren’t sent to the agent
 														</span>
-													</Show>
-													<TruncatedTextAction
-														text={user().text}
-														messageId={user().messageId}
-														onShow={props.onShowFullText}
-													/>
-													<MessageMenu
-														role="user"
-														onCopy={() => copyMessage(user().text)}
-														onReply={props.onQuote ? () => props.onQuote?.(quoteMessage(user().text)) : undefined}
-													/>
+													</div>
 												</div>
-											</Show>
-										)}
-									</Match>
-									<Match when={entry.kind === "agent" && entry}>
-										{(agent) => {
-											const projected = createMemo(() => projectChatProtocolText(agent().text));
-											const intermediate = () =>
-												props.muteIntermediate !== false && activity().intermediate.has(agent().id);
-											let content: HTMLDivElement | undefined;
-											const [rawShown, setRawShown] = createSignal(false);
-											const messageActions = createMemo(() => {
-												const actions = props.messageActions;
-												const messageId = agent().messageId;
-												if (!actions || !messageId) return undefined;
-												const text = stripAnswerMarkers(agent().text);
-												return {
-													reactions: actions.reactions()[messageId] ?? [],
-													disabled: props.busy() && latestAnswerId() === agent().id,
-													onReact: (reaction: MessageActionReaction, remove: boolean) =>
-														actions.send(messageId, text, { kind: "reaction", reaction, remove }),
-													onComment: (comment: string) => actions.send(messageId, text, { kind: "comment", comment }),
-												};
-											});
-											createEffect(() => {
-												projected().body;
-												queueMicrotask(() => highlightAnswers(content, !!props.terminalAgent));
-											});
-											return (
-												<Show
-													when={
-														projected().body.trim() ||
-														(projected().intent && !activity().mergedIntents.has(agent().id)) ||
-														(props.onSuggestion &&
-															latestAnswerId() === agent().id &&
-															projected().suggestions.length > 0)
-													}
-												>
-													<div
-														class={cx(s.assistantMsg, intermediate() && s.intermediateMsg)}
-														data-intermediate={intermediate() ? "" : undefined}
-														data-answer-card={
-															props.terminalAgent && !activity().intermediate.has(agent().id) && projected().body.trim()
-																? ""
-																: undefined
+											)}
+										</Match>
+										<Match when={entry.kind === "user" && entry}>
+											{(user) => {
+												const [reviewSubmission, setReviewSubmission] = createSignal(false);
+												const uncertain = () => user().delivery?.state === "uncertain";
+												return (
+													<Show
+														when={!isHarnessNotice(user().text)}
+														fallback={
+															<Show when={!props.terminalAgent || !user().text.trim().startsWith("[TUIC]")}>
+																<div class={s.systemNotice} role="note" title={user().text}>
+																	{user().text}
+																</div>
+															</Show>
 														}
 													>
-														<Show
-															when={
-																projected().intent && !activity().mergedIntents.has(agent().id)
-																	? projected().intent
+														<div
+															class={uncertain() ? s.deliveryReceipt : s.userMsg}
+															data-pending={user().pending || undefined}
+															data-delivery={user().delivery?.state}
+															aria-label={user().pending ? "Pending prompt" : undefined}
+														>
+															<Show when={user().pending}>
+																<span class={s.pendingLabel}>Pending</span>
+															</Show>
+															<Show when={!uncertain() || reviewSubmission()}>
+																<PromptContent
+																	text={user().text}
+																	images={user().images}
+																	prose={(text) => (
+																		<Show
+																			when={props.terminalAgent}
+																			fallback={<UserText text={text} onOpenFile={props.onOpenFile} />}
+																		>
+																			<TerminalUserText
+																				text={text}
+																				prose={(prose) => <UserText text={prose} onOpenFile={props.onOpenFile} />}
+																			/>
+																		</Show>
+																	)}
+																/>
+															</Show>
+															<Show when={user().delivery}>
+																{(delivery) => (
+																	<>
+																		<Show when={!uncertain() || reviewSubmission()}>
+																			<For each={delivery().files}>
+																				{(file) => <span class={s.pendingLabel}>{file}</span>}
+																			</For>
+																		</Show>
+																		<Show when={delivery().state !== "confirmed"}>
+																			<div class={s.deliveryStatus}>
+																				<span class={s.pendingLabel} role="status">
+																					<Switch>
+																						<Match when={delivery().state === "sending"}>Sending…</Match>
+																						<Match when={delivery().state === "uncertain"}>
+																							Delivery not confirmed. Dismissal does not cancel the send.
+																						</Match>
+																						<Match when={delivery().state === "failed"}>
+																							Send failed. {delivery().failure ?? "Submission could not complete."}{" "}
+																							Check the conversation before retrying.
+																						</Match>
+																					</Switch>
+																				</span>
+																				<Show when={delivery().state === "uncertain"}>
+																					<Button
+																						type="button"
+																						variant="ghost"
+																						size="compact"
+																						aria-expanded={reviewSubmission()}
+																						onClick={() => setReviewSubmission(!reviewSubmission())}
+																					>
+																						{reviewSubmission()
+																							? "Hide original submission"
+																							: "View original submission"}
+																					</Button>
+
+																					<Button
+																						type="button"
+																						variant="ghost"
+																						size="compact"
+																						aria-label={`Dismiss receipt for ${user().text}`}
+																						onClick={delivery().dismiss}
+																					>
+																						Dismiss receipt
+																					</Button>
+																				</Show>
+																				<Show when={delivery().state === "failed"}>
+																					<Button
+																						type="button"
+																						variant="ghost"
+																						size="compact"
+																						aria-label={`Retry sending ${user().text}`}
+																						onClick={delivery().retry}
+																					>
+																						Retry
+																					</Button>
+																				</Show>
+																			</div>
+																		</Show>
+																	</>
+																)}
+															</Show>
+															<Show when={user().queuedCommandId != null}>
+																<span class={s.pendingActions}>
+																	<Show when={props.onSendPendingNow && user().sendNow}>
+																		<Button
+																			variant="ghost"
+																			size="compact"
+																			shape="icon"
+																			aria-label={SEND_NOW_LABEL[user().sendNow!]}
+																			title={SEND_NOW_LABEL[user().sendNow!]}
+																			disabled={props.pendingAction}
+																			onClick={() => props.onSendPendingNow?.(user().queuedCommandId!)}
+																		>
+																			<svg
+																				aria-hidden="true"
+																				width="16"
+																				height="16"
+																				viewBox="0 0 24 24"
+																				fill="currentColor"
+																			>
+																				<path d="M19 4h2v7a5 5 0 0 1-5 5H6.8l3.6 3.6L9 21l-6-6 6-6 1.4 1.4L6.8 14H16a3 3 0 0 0 3-3z" />
+																			</svg>
+																		</Button>
+																	</Show>
+																	<Show when={props.onCancelPending}>
+																		<Button
+																			variant="ghost"
+																			size="compact"
+																			shape="icon"
+																			aria-label="Cancel pending prompt"
+																			title="Cancel pending prompt"
+																			disabled={props.pendingAction}
+																			onClick={() => props.onCancelPending?.(user().queuedCommandId!)}
+																		>
+																			×
+																		</Button>
+																	</Show>
+																</span>
+															</Show>
+															<Show when={!uncertain()}>
+																<TruncatedTextAction
+																	text={user().text}
+																	messageId={user().messageId}
+																	onShow={props.onShowFullText}
+																/>
+																<MessageMenu
+																	role="user"
+																	onCopy={() => copyMessage(user().text)}
+																	onReply={props.onQuote ? () => props.onQuote?.(quoteMessage(user().text)) : undefined}
+																/>
+															</Show>
+														</div>
+													</Show>
+												);
+											}}
+										</Match>
+										<Match when={entry.kind === "agent" && entry}>
+											{(agent) => {
+												const projected = createMemo(() => projectChatProtocolText(agent().text));
+												const intermediate = () =>
+													props.muteIntermediate !== false && activity().intermediate.has(agent().id);
+												// While the turn works, unmarked trailing text is usually a status line that the
+												// next tool call demotes; a card now would shift it in and out on every step.
+												const tentative = () =>
+													(props.working ?? props.busy)() &&
+													activity().tail.has(agent().id) &&
+													!hasChatAnswerMarker(projected().body);
+												let content: HTMLDivElement | undefined;
+												const [rawShown, setRawShown] = createSignal(false);
+												const messageActions = createMemo(() => {
+													const actions = props.messageActions;
+													const messageId = agent().messageId;
+													if (!actions || !messageId) return undefined;
+													const text = stripChatAnswerMarkers(agent().text);
+													return {
+														reactions: actions.reactions()[messageId] ?? [],
+														disabled: props.busy() && latestAnswerId() === agent().id,
+														onReact: (reaction: MessageActionReaction, remove: boolean) =>
+															actions.send(messageId, text, { kind: "reaction", reaction, remove }),
+														onComment: (comment: string) => actions.send(messageId, text, { kind: "comment", comment }),
+													};
+												});
+												createEffect(() => {
+													projected().body;
+													if (!rawShown()) queueMicrotask(() => highlightAnswers(content, !!props.terminalAgent));
+												});
+												return (
+													<Show
+														when={
+															projected().body.trim() ||
+															(projected().intent && !activity().mergedIntents.has(agent().id)) ||
+															(props.onSuggestion &&
+																latestAnswerId() === agent().id &&
+																projected().suggestions.length > 0)
+														}
+													>
+														<div
+															class={cx(s.assistantMsg, intermediate() && s.intermediateMsg)}
+															data-intermediate={intermediate() ? "" : undefined}
+															data-answer-card={
+																props.terminalAgent &&
+																!activity().intermediate.has(agent().id) &&
+																!tentative() &&
+																projected().body.trim()
+																	? ""
 																	: undefined
 															}
 														>
-															{(intent) => (
-																<div class={s.agentIntent} aria-label="Agent intent">
-																	<span>{intent().title ?? "Status"}</span>
-																	{intent().text}
-																</div>
-															)}
-														</Show>
-														<Show when={projected().body && rawShown()}>
-															<pre class={s.rawMarkdown} aria-label="Raw Markdown">
-																{stripAnswerMarkers(agent().text)}
-															</pre>
-														</Show>
-														<Show when={projected().body && !rawShown()}>
-															<ContentRenderer
-																contentRef={(element) => {
-																	content = element;
-																}}
-																content={projected().body}
-																incremental={true}
-																tableActions={
-																	!props.terminalAgent && props.onOpenTable
-																		? {
-																				copy: (source) =>
-																					void writeClipboard(source).catch((error) =>
-																						appLogger.error("ai-chat", "Copy failed", error),
-																					),
-																				open: props.onOpenTable,
-																			}
+															<Show
+																when={
+																	projected().intent && !activity().mergedIntents.has(agent().id)
+																		? projected().intent
 																		: undefined
 																}
-																onLinkClick={props.onOpenFile}
-																autoLinkFiles={true}
-															/>
-														</Show>
-														<TruncatedTextAction
-															text={agent().text}
-															messageId={agent().messageId}
-															onShow={props.onShowFullText}
-														/>
-														<div class={s.replyActions}>
-															<MessageMenu
-																role="assistant"
-																actions={messageActions()}
-																onCopy={() => copyMessage(stripAnswerMarkers(agent().text))}
-																raw={{ shown: rawShown(), onToggle: () => setRawShown(!rawShown()) }}
-																onReply={
-																	props.onQuote
-																		? () => props.onQuote?.(quoteMessage(stripAnswerMarkers(agent().text)))
-																		: undefined
-																}
-																onReact={
-																	!props.messageActions && props.onQuote && !props.busy()
-																		? (reaction) =>
-																				props.onQuote?.(feedbackMessage(stripAnswerMarkers(agent().text), reaction))
-																		: undefined
-																}
-															/>
-															<Show when={props.canForkAtMessage?.() && agent().messageId}>
-																<Button
-																	type="button"
-																	variant="ghost"
-																	size="compact"
-																	class={s.copyAction}
-																	aria-label="Fork"
-																	onClick={() => {
-																		const id = agent().messageId;
-																		if (id) props.onFork?.(id);
+															>
+																{(intent) => (
+																	<div class={s.agentIntent} aria-label="Agent intent">
+																		<span>{intent().title ?? "Status"}</span>
+																		{intent().text}
+																	</div>
+																)}
+															</Show>
+															<Show when={projected().body && rawShown()}>
+																<pre class={s.rawMarkdown} aria-label="Raw Markdown">
+																	{stripChatAnswerMarkers(agent().text)}
+																</pre>
+															</Show>
+															<Show when={projected().body && !rawShown()}>
+																<ContentRenderer
+																	contentRef={(element) => {
+																		content = element;
 																	}}
-																>
-																	Fork
-																</Button>
+																	content={projected().body}
+																	incremental={true}
+																	untrustedContent={true}
+																	tableActions={
+																		!props.terminalAgent && props.onOpenTable
+																			? {
+																					copy: (source) =>
+																						void writeClipboard(source).catch((error) =>
+																							appLogger.error("ai-chat", "Copy failed", error),
+																						),
+																					open: props.onOpenTable,
+																				}
+																			: undefined
+																	}
+																	onLinkClick={props.onOpenFile}
+																	autoLinkFiles={true}
+																/>
+															</Show>
+															<TruncatedTextAction
+																text={agent().text}
+																messageId={agent().messageId}
+																onShow={props.onShowFullText}
+															/>
+															<div class={s.replyActions}>
+																<MessageMenu
+																	role="assistant"
+																	actions={messageActions()}
+																	onCopy={() => copyMessage(stripChatAnswerMarkers(agent().text))}
+																	raw={{ shown: rawShown(), onToggle: () => setRawShown(!rawShown()) }}
+																	onReply={
+																		props.onQuote
+																			? () => props.onQuote?.(quoteMessage(stripChatAnswerMarkers(agent().text)))
+																			: undefined
+																	}
+																	onReact={
+																		!agent().historical && !props.messageActions && props.onQuote && !props.busy()
+																			? (reaction) =>
+																					props.onQuote?.(
+																						feedbackMessage(stripChatAnswerMarkers(agent().text), reaction),
+																					)
+																			: undefined
+																	}
+																/>
+																<Show when={props.canForkAtMessage?.() && agent().messageId}>
+																	<Button
+																		type="button"
+																		variant="ghost"
+																		size="compact"
+																		class={s.copyAction}
+																		aria-label="Fork"
+																		onClick={() => {
+																			const id = agent().messageId;
+																			if (id) props.onFork?.(id);
+																		}}
+																	>
+																		Fork
+																	</Button>
+																</Show>
+															</div>
+															<Show
+																when={
+																	props.onSuggestion &&
+																	latestAnswerId() === agent().id &&
+																	projected().suggestions.length > 0
+																}
+															>
+																<div class={s.suggestedReplies} aria-label="Suggested replies">
+																	<For each={projected().suggestions}>
+																		{(item) => (
+																			<Button type="button" onClick={() => props.onSuggestion?.(item)}>
+																				{item}
+																			</Button>
+																		)}
+																	</For>
+																</div>
 															</Show>
 														</div>
-														<Show
-															when={
-																props.onSuggestion &&
-																latestAnswerId() === agent().id &&
-																projected().suggestions.length > 0
-															}
-														>
-															<div class={s.suggestedReplies} aria-label="Suggested replies">
-																<For each={projected().suggestions}>
-																	{(item) => (
-																		<Button type="button" onClick={() => props.onSuggestion?.(item)}>
-																			{item}
-																		</Button>
-																	)}
-																</For>
-															</div>
-														</Show>
+													</Show>
+												);
+											}}
+										</Match>
+										<Match when={entry.kind === "notice" && entry}>
+											{(notice) => (
+												<div class={s.noticeCard} role="group" aria-label="Notice">
+													<div class={s.noticeTitle}>
+														{(notice().action && NOTICE_LABELS[notice().action!.kind].title) || "Notice"}
 													</div>
-												</Show>
-											);
-										}}
-									</Match>
-									<Match when={entry.kind === "notice" && entry}>
-										{(notice) => (
-											<div class={s.noticeCard} role="group" aria-label="Notice">
-												<div class={s.noticeTitle}>
-													{(notice().action && NOTICE_LABELS[notice().action!.kind].title) || "Notice"}
-												</div>
-												<NoticeBody text={notice().text} />
-												<Show when={notice().action}>
-													{(action) => (
-														<Button type="button" class={s.noticeAction} onClick={() => runNoticeAction(action())}>
-															{NOTICE_LABELS[action().kind].button}
-														</Button>
-													)}
-												</Show>
-											</div>
-										)}
-									</Match>
-									<Match when={entry.kind === "thought" && !props.reasoning && entry}>
-										{(thought) => (
-											<details class={s.reasoningDisclosure}>
-												<summary class={s.reasoningSummary}>Thinking</summary>
-												<div class={s.reasoningBody}>{activity().thoughts.get(thought().id)}</div>
-											</details>
-										)}
-									</Match>
-									<Match when={entry.kind === "tool" && entry}>
-										{(tool) => (
-											<ToolActivity
-												calls={() => activity().calls.get(tool().id) ?? []}
-												intent={props.terminalAgent ? undefined : activity().intents.get(tool().id)}
-												observeDuration={props.observeToolDuration}
-												terminalAgent={props.terminalAgent}
-											/>
-										)}
-									</Match>
-									<Match when={entry.kind === "plan" && entry.entries.length > 0 && entry}>
-										{(plan) => (
-											<div class={s.toolCallCard}>
-												<div class={s.toolCallHeader}>
-													<span class={s.toolCallName}>Plan</span>
-												</div>
-												<ul class={s.planList}>
-													<For each={plan().entries}>
-														{(step) => (
-															<li
-																class={cx(
-																	s.planItem,
-																	step.status === "completed" && s.planItemDone,
-																	step.status === "in_progress" && s.planItemActive,
-																)}
-															>
-																<span>{step.status === "completed" ? "✓" : "•"}</span>
-																<span>{step.content}</span>
-															</li>
+													<NoticeBody text={notice().text} />
+													<Show when={!notice().historical && notice().action}>
+														{(action) => (
+															<Button type="button" class={s.noticeAction} onClick={() => runNoticeAction(action())}>
+																{NOTICE_LABELS[action().kind].button}
+															</Button>
 														)}
-													</For>
-												</ul>
-											</div>
-										)}
-									</Match>
-									<Match when={entry.kind === "settled" && entry}>
-										{(ended) => (
-											<Show
-												when={ended().stopReason === "refusal"}
-												fallback={<div class={s.settledNote}>{settlement(ended().stopReason)}</div>}
-											>
-												<div class={s.noticeCard} role="group" aria-label="Agent refusal">
-													{activity().refusals.get(ended().id) || settlement("refusal")}
+													</Show>
 												</div>
-											</Show>
-										)}
-									</Match>
-									<Match when={entry.kind === "failed" && entry}>
-										{(failed) => (
-											<div class={s.settledNote}>
-												{failed().message}
-												<Show when={props.onSetupProvider && isNoModelConfigured(failed().message)}>
-													<div>
-														<Button type="button" variant="primary" onClick={() => props.onSetupProvider?.()}>
-															Set up provider and model
-														</Button>
+											)}
+										</Match>
+										<Match when={entry.kind === "thought" && entry.id !== workingThoughtId() && entry}>
+											{(thought) => (
+												<details class={s.reasoningDisclosure}>
+													<summary class={s.reasoningSummary}>Thinking</summary>
+													<div class={s.reasoningBody}>{activity().thoughts.get(thought().id)}</div>
+												</details>
+											)}
+										</Match>
+										<Match when={entry.kind === "tool" && entry}>
+											{(tool) => (
+												<ToolActivity
+													calls={() => activity().calls.get(tool().id) ?? []}
+													intent={props.terminalAgent ? undefined : activity().intents.get(tool().id)}
+													observeDuration={props.observeToolDuration}
+													terminal={props.terminal}
+													onCancelToolCall={tool().historical ? undefined : props.onCancelToolCall}
+													terminalAgent={props.terminalAgent}
+												/>
+											)}
+										</Match>
+										<Match when={entry.kind === "plan" && entry.entries.length > 0 && entry}>
+											{(plan) => (
+												<div class={s.toolCallCard}>
+													<div class={s.toolCallHeader}>
+														<span class={s.toolCallName}>Plan</span>
+													</div>
+													<ul class={s.planList}>
+														<For each={plan().entries}>
+															{(step) => (
+																<li
+																	class={cx(
+																		s.planItem,
+																		step.status === "completed" && s.planItemDone,
+																		step.status === "in_progress" && s.planItemActive,
+																	)}
+																>
+																	<span>{step.status === "completed" ? "✓" : "•"}</span>
+																	<span>{step.content}</span>
+																</li>
+															)}
+														</For>
+													</ul>
+												</div>
+											)}
+										</Match>
+										<Match when={entry.kind === "settled" && entry}>
+											{(ended) => (
+												<Show
+													when={ended().stopReason === "refusal"}
+													fallback={<div class={s.settledNote}>{settlement(ended().stopReason)}</div>}
+												>
+													<div class={s.noticeCard} role="group" aria-label="Agent refusal">
+														{activity().refusals.get(ended().id) || settlement("refusal")}
 													</div>
 												</Show>
-											</div>
-										)}
-									</Match>
-								</Switch>
-							</>
+											)}
+										</Match>
+										<Match when={entry.kind === "failed" && entry}>
+											{(failed) => (
+												<div class={s.settledNote}>
+													{failed().message}
+													<Show when={props.onSetupProvider && isNoModelConfigured(failed().message)}>
+														<div>
+															<Button type="button" variant="primary" onClick={() => props.onSetupProvider?.()}>
+																Set up provider and model
+															</Button>
+														</div>
+													</Show>
+												</div>
+											)}
+										</Match>
+									</Switch>
+								</>
+							)}
+						</For>
+					</Show>
+					<Show
+						when={props.retry?.()}
+						fallback={
+							<Show when={reasoning() !== null || (props.working ?? props.busy)()}>
+								<WorkingIndicator label={props.busyLabel} />
+							</Show>
+						}
+					>
+						{(retry) => (
+							<div class={s.providerRetry}>
+								<span role="status">{retry()}</span>
+								<Show when={props.retryAction?.available()}>
+									<Button
+										size="compact"
+										disabled={props.retryAction?.disabled()}
+										onClick={() => void props.retryAction?.run()}
+									>
+										Retry now
+									</Button>
+								</Show>
+							</div>
 						)}
-					</For>
-				</Show>
-				<Show when={reasoning() !== null}>
-					<div class={s.transientReasoning} role="status" aria-label="Turn reasoning">
-						<em>{reasoning() || "Processing…"}</em>
-					</div>
-				</Show>
-				<Show
-					when={props.retry?.()}
-					fallback={
-						<Show when={reasoning() === null && (props.working ?? props.busy)()}>
-							<WorkingIndicator label={props.busyLabel} />
-						</Show>
-					}
-				>
-					{(retry) => (
-						<div class={s.providerRetry} role="status">
-							{retry()}
-						</div>
-					)}
-				</Show>
-				{props.children}
+					</Show>
+					{props.children}
+				</div>
 			</div>
 			<Show when={newTextBelow() && transcriptPreferences.enabled()}>
 				<Button type="button" class={s.newTextBadge} onClick={scrollToBottom}>

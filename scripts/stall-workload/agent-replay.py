@@ -19,7 +19,7 @@ profile, repo, captures = args[0], args[1], args[2:]
 
 def records(path):
     data = open(path, 'rb').read()
-    if data.startswith(b'TUICCAP2\n'):
+    if data.startswith((b'TUICCAP2\n', b'TUICCAP3\n')):
         cur = 9 + 4
     elif data.startswith(b'TUICCAP1\n'):
         cur = 9

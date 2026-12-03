@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
+import type { JSX } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getActionEntries } from "../../actions/actionRegistry";
 import { WorkflowsDialog } from "../../components/WorkflowsDialog/WorkflowsDialog";
@@ -17,7 +18,12 @@ vi.mock("../../invoke", () => ({
 }));
 vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() } }));
 vi.mock("../../components/WorkflowDesigner/WorkflowDesigner", () => ({
-	WorkflowDesigner: (props: { project: string }) => <div>Designer for {props.project}</div>,
+	WorkflowDesigner: (props: { project: string; actions?: JSX.Element }) => (
+		<div>
+			Designer for {props.project}
+			{props.actions}
+		</div>
+	),
 }));
 afterEach(() => {
 	cleanup();

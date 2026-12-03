@@ -56,6 +56,9 @@ stops ordinary desktop frames for that session, not another session's input or
 frames. Browser grid watchers have independent delivery even when the desktop
 gate is closed. The visible frontend acknowledges receipt before decoding and
 schedules canvas painting separately; an acknowledgement is not a paint receipt.
+When both transports receive a grid frame, the watch retains the producer
+buffer and desktop raw IPC receives a separate owned copy. Untagged WebSocket
+clients share the watch buffer; dual delivery is not a single allocation.
 
 The 500 ms gate warning reports a missing receipt, not its cause. Delayed
 WebView callbacks, IPC dispatch or acknowledgement delivery can all leave the
@@ -190,6 +193,9 @@ Only an observed zero exit completes a task; an unavailable status fails it.
 The task and parent link are registered before its reader starts.
 
 Ordinary post-mortem buffers expire through the five-minute tombstone sweeper.
+The raw PTY flight recorder is registered when its reader starts. Its HTTP
+endpoint returns not found until the first append. A late read cannot restore
+a raw ring after the sweeper removes it.
 A pending exit wait or an unexpired managed task keeps its diagnostics readable
 through `session action=output`. Managed diagnostics use the existing 24-hour,
 process-local task collection window, even if the parent reads them earlier.
@@ -244,14 +250,13 @@ accept a self-announced owner.
 **Processing pipeline per read:**
 
 1. Read raw bytes from PTY master (up to 64KB buffer for natural burst batching)
-2. Strip Kitty keyboard protocol sequences (non-printable noise for consumers)
-3. Push through `Utf8ReadBuffer` — accumulates bytes until valid UTF-8 boundary, returns safe string
-4. Push through `EscapeAwareBuffer` — holds incomplete ANSI escape sequences (CSI, OSC, etc.)
-5. Feed into `VtLogBuffer` for VT100-aware changed-row parsing and primary-screen log extraction (mobile/MCP consumers)
-6. Write to `OutputRingBuffer` (2 MB circular buffer for MCP access — `OUTPUT_RING_BUFFER_CAPACITY`)
-7. Serialize parsed events once with `serde_json::to_value` — reused for both Tauri IPC and event bus (avoids double serialization)
-8. Broadcast to WebSocket clients (if any connected)
-9. Assemble the lines of the chunk and match them against the compiled plugin OutputWatchers (`crates/tuic-terminal/src/output_watchers.rs`), then emit `pty-watcher-lines-{session_id}` with the batch — see [Plugin OutputWatcher matching](#plugin-outputwatcher-matching) below. No raw-output Tauri event is emitted any more: the desktop canvas renders from grid frames, and the assembled lines are the only text the WebView needs. (The raw `output` frame of step 8 is unaffected — it is fed from the output ring buffer to raw-mode WebSocket clients.)
+2. Push through `Utf8ReadBuffer` — accumulates bytes until valid UTF-8 boundary, returns safe string
+3. Push through `EscapeAwareBuffer` — holds incomplete ANSI escape sequences (CSI, OSC, etc.)
+4. Feed into `VtLogBuffer` for VT100-aware changed-row parsing and primary-screen log extraction (mobile/MCP consumers). Kitty keyboard sequences reach it unchanged: the VT owns the flag stack, answers `CSI ? u`, and publishes the active flags in the frame `keyboard_flags` byte. The same byte carries the xterm modifyOtherKeys level (bits 6-7); the cursor byte carries DECCKM (bit 1)
+5. Write to `OutputRingBuffer` (2 MB circular buffer for MCP access — `OUTPUT_RING_BUFFER_CAPACITY`)
+6. Serialize parsed events once with `serde_json::to_value` — reused for both Tauri IPC and event bus (avoids double serialization)
+7. Broadcast to WebSocket clients (if any connected)
+8. Assemble the lines of the chunk and match them against the compiled plugin OutputWatchers (`crates/tuic-terminal/src/output_watchers.rs`), then emit `pty-watcher-lines-{session_id}` with the batch — see [Plugin OutputWatcher matching](#plugin-outputwatcher-matching) below. No raw-output Tauri event is emitted any more: the desktop canvas renders from grid frames, and the assembled lines are the only text the WebView needs. (The raw `output` frame of step 7 is unaffected — it is fed from the output ring buffer to raw-mode WebSocket clients.)
 
 Ego's parser cutoff and readiness adapter share the native status/composer
 recognizer. An output insertion can overwrite that pair before ego repaints it;
@@ -408,7 +413,10 @@ than flag:
   client silently skips frames. Frames carry a Rust-internal `seq`
   (`GridWatchFrame`); when the reader sees a gap it re-serializes the whole grid
   instead of forwarding a delta onto a row map with holes in it. The sequence
-  never reaches the wire — the frame format is unchanged.
+  never reaches the wire — the frame format is unchanged. The watch stores its
+  payload in `Bytes`; uncompressed clients share that allocation. Negotiated
+  framing still builds a separate payload, and the desktop channel retains its
+  owned buffer.
 - **Hidden terminals** decode each frame (the bell rides in the header) but ack
   on a 400 ms trailing timer, below the ticker's deadline: a background tab drops
   to ~2 frames/s without making the ticker's stuck-frontend warning fire.
@@ -758,7 +766,7 @@ Goose appends its reply below the submitted `> prompt`, so the reader does not a
 
 **OSC 777 notification classification:** OSC 777 `notify` is a desktop-notification transport, not an awaiting-state protocol. Raw-stream parsing promotes only unambiguous permission or approval wording (`needs your permission`, `approval required`) to a confident question. Claude's `is waiting for your input` body also arrives after a normal reply at the ready composer; promoting it flashed Waiting input until the silence timer retracted it. Ink pickers use their visible footer and full-screen presence recovery, including hook-instrumented sessions. A debug trace at the session-state setter records the confidence, turn epoch, hook configuration and whether a generic Claude notification reached it, without logging the question text.
 
-**State-regression capture:** Enable `POST /diagnostics/capture` before reproducing (`{"enabled":true,"session_id":"<id>"}`), stop it afterward, and copy the exact `<config dir>/captures/<id>.tcap` file into `src-tauri/src/fixtures/agent_prompts/`. Set `TUIC_CAPTURE_DIR` to an absolute path before launch when captures must go elsewhere; a relative value rejects activation. `GET /diagnostics/capture` reports the selected directory and bytes written. The desktop equivalents are the `get_pty_capture` / `set_pty_capture` commands, surfaced as **Capture Session** in the tab context menu whenever `isPerfDebug()` is on (dev by default). TUICCAP2 records the initial terminal rows/columns and preserves input/output ordering, original chunk boundaries, and monotonic timestamps. The decoder still accepts geometry-less TUICCAP1 and legacy output-only `.raw` fixtures; replay code must provide independently observed dimensions for those files. Do not build fixtures from `/sessions/:id/output`: the bounded ring can overwrite the signal and its JSON string is lossy UTF-8.
+**State-regression capture:** Enable `POST /diagnostics/capture` before reproducing (`{"enabled":true,"session_id":"<id>"}`), stop it afterward, and copy the exact `<config dir>/captures/<id>.tcap` file into `src-tauri/src/fixtures/agent_prompts/`. Set `TUIC_CAPTURE_DIR` to an absolute path before launch when captures must go elsewhere; a relative value rejects activation. `GET /diagnostics/capture` reports the selected directory and bytes written. The desktop equivalents are the `get_pty_capture` / `set_pty_capture` commands, surfaced as **Capture Session** in the tab context menu whenever `isPerfDebug()` is on (dev by default). TUICCAP3 records the initial terminal rows/columns and preserves output/input/reply ordering (reply = bytes the emulator answered to a query, written by `drain_terminal_replies`), original chunk boundaries, and monotonic timestamps. The decoder still accepts TUICCAP2 (same layout, no reply records), geometry-less TUICCAP1 and legacy output-only `.raw` fixtures; replay code must provide independently observed dimensions for those files. Do not build fixtures from `/sessions/:id/output`: the bounded ring can overwrite the signal and its JSON string is lossy UTF-8.
 
 **Reading a corpus back:** `detection_over_capture_corpus` (ignored test in `pty.rs`) replays every capture in a directory through the production composition and reports, per file, the event kinds produced, whether an awaiting badge was left set at the end, and how often `find_chrome_cutoff` found no anchor — the fail-open branch, where no trim happens and every status-line row reaches every parser.
 
@@ -921,6 +929,14 @@ wait. Ranked native dialog ownership still wins over a later progress report;
 selectors, approvals and free-text modal questions remain protected.
 
 Mobile Queue supplies `expectedDraft` to validate the live InputLineBuffer before a server-side Ctrl-U and enqueue on this same FIFO. Preflight rejections leave the draft untouched. A write failure may have cleared it already; the caller reports uncertainty and does not retry automatically. Concurrent producers are not transactionally isolated.
+
+An automatic completion held for Codex is listed as a `notice` with
+`held_reason: "codex_verified_thread_unavailable"` and no `send_now` in both
+IPC and HTTP. The hold stays with the entry when the foreground agent changes;
+it does not delay explicit user input or trigger the overdue-wake diagnostic. If
+all parked entries are held, MCP `session action=list` reports the same reason
+as `queue_blocker`. When an explicit input is also parked, the listing reports
+its current composer blocker, if any.
 
 Session Chat busy Send uses this FIFO, not the native CLI queue. Its Pending bubbles use the backend entry id. Chat Send now and Compose Steer call `send_queued_agent_command_now` / `POST /sessions/:id/queue/:command_id/send-now`. They transfer the selected entry out of the FIFO and reserve the next ready composer, so neither an older queued notice nor a mail wake can take it. The shared forced-steer flow sends Escape to a working Claude Code, Codex or ego, waits up to ten seconds for independently confirmed idle, then submits the full owner text with a separate Enter. It never sends Ctrl+B or plain Enter into a busy composer. This also interrupts a running Stop hook instead of waiting for its next natural tool boundary. An idle agent needs no Escape. An absent id returns false without typing. A concurrent steer is refused; raw human input remains available during the wait. Dialogs, drafts, unsupported agents and uncertain writes fail closed. An unwritten queued prompt is restored on refusal; ambiguous payload writes are never requeued. `send_now` is `interrupt` for every supported harness and absent otherwise.
 
@@ -1090,6 +1106,11 @@ A reset carries an empty string. Titles do not change semantic session activity
 and bypass the lossless state queue. Authoritative lifecycle snapshots and pushes
 apply `agent_type` immediately, including removal when the shell returns; the
 30-second foreground probe remains a recovery/discovery path.
+
+The session-state accumulator compares each derived snapshot with the last one
+it published. On a change, the baseline and bus readers share one immutable
+snapshot. Desktop and SSE still serialize the same payload. This does not skip
+snapshot reads or change rate-limit expiry.
 
 ### History-anchored viewport scrolling
 

@@ -223,7 +223,7 @@ pub(crate) struct QuotaSnapshot {
     pub plan: Option<String>,
     /// Remaining credits or balance as reported, unparsed.
     pub credits: Option<String>,
-    /// Non-secret account id when the source reports one.
+    /// Non-secret subscription fingerprint when the source identifies the account.
     pub account: Option<String>,
     /// When the provider produced the value (ms since the epoch), not when it was read.
     pub observed_at_ms: u64,
@@ -268,6 +268,10 @@ pub(crate) enum QuotaError {
         retry_after_secs: Option<u64>,
     },
     Auth(String),
+    /// The stored access token has expired. The agent that owns the login
+    /// renews it on its next request; TUIC must not renew a rotating token
+    /// itself. This is not a login failure.
+    CredentialExpired,
     Network(String),
     Contract(String),
     /// This owner has no active source for the key.
@@ -451,6 +455,13 @@ impl QuotaRegistry {
         self.view_of(key, &entry, now)
     }
 
+    /// Whether the legacy in-memory cache may fill this key. Only an empty entry: one the
+    /// registry has judged (contract error, unavailable source) keeps its verdict.
+    pub(crate) fn accepts_legacy_seed(&self, key: &SubscriptionKey) -> bool {
+        let entry = self.entries.lock().get(key).cloned().unwrap_or_default();
+        entry.snapshot.is_none() && entry.contract_error.is_none() && entry.unavailable.is_none()
+    }
+
     /// Views of every known key, sorted by key. Never touches the network.
     pub(crate) fn all(&self) -> Vec<QuotaView> {
         let now = self.clock.now_ms();
@@ -529,9 +540,12 @@ impl QuotaRegistry {
         Ok(self.ensure_inner(key, true, false).await)
     }
 
-    /// One scheduler pass over the bound keys.
-    pub(crate) async fn tick(&self) {
-        let keys = self.bound_keys();
+    /// One scheduler pass over bound and explicitly discovered account keys.
+    pub(crate) async fn tick(&self, additional: &[SubscriptionKey]) {
+        let mut keys = self.bound_keys();
+        keys.extend_from_slice(additional);
+        keys.sort();
+        keys.dedup();
         futures_util::future::join_all(keys.iter().map(|key| self.ensure(key))).await;
     }
 
@@ -559,7 +573,15 @@ impl QuotaRegistry {
             });
             return self.get(key);
         }
-        if let Some(snapshot) = owner.observed(key) {
+        // `observed()` may walk the harness's files (Codex rollouts): keep it
+        // off the async worker.
+        let observer = Arc::clone(&owner);
+        let observed_key = key.clone();
+        let observed = tokio::task::spawn_blocking(move || observer.observed(&observed_key))
+            .await
+            .ok()
+            .flatten();
+        if let Some(snapshot) = observed {
             self.observe(key, snapshot);
         }
         if detail && !self.detail_is_stale(key) {
@@ -691,13 +713,17 @@ impl Default for QuotaRegistry {
 pub(crate) fn spawn_scheduler(state: Arc<crate::AppState>) {
     adapters::register(&state.provider_quota);
     let tick = state.provider_quota.config().tick;
+    let ego_inventory = ego::Ego::default();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(tick);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            binding::reconcile(state.clone()).await;
-            state.provider_quota.tick().await;
+            let ((), ego_keys) =
+                tokio::join!(binding::reconcile(state.clone()), ego_inventory.host_keys());
+            let mut keys = binding::host_keys();
+            keys.extend(ego_keys);
+            state.provider_quota.tick(&keys).await;
         }
     });
 }

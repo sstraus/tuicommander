@@ -461,12 +461,14 @@ impl RuntimeOwner {
         Ok(())
     }
 
-    /// A read-only script whose output is lost waits for an operator decision, as
+    /// A read-only effect whose result is lost waits for an operator decision, as
     /// an effect approval does: run the original again, or abandon the activity.
+    /// It asks once its own reconciliation settled, never during one.
     fn ask_script_rerun(&self, snapshot: &NeutralExecution) -> Result<bool, String> {
         if snapshot.status != NeutralStatus::Running {
             return Ok(false);
         }
+        let calls = self.neutral_effect_calls.lock().clone();
         let due = snapshot.effects.values().find(|effect| {
             effect.rerun_candidate()
                 && effect
@@ -474,14 +476,23 @@ impl RuntimeOwner {
                     .as_ref()
                     .is_none_or(|_| effect.answer.is_some())
                 && snapshot.effect_attempt_pending(&effect.key)
+                && !calls.iter().any(|call| call.ends_with(&effect.key.digest))
         });
         let Some(effect) = due else {
             return Ok(false);
         };
+        let id = &effect.invocation.descriptor.id;
+        let diagnostic = match effect.observation.as_ref().map(|o| &o.outcome) {
+            Some(EffectOutcome::Uncertain { diagnostic }) => diagnostic.as_str(),
+            _ => "result unknown",
+        };
         self.ask_operator(
             snapshot,
             effect,
-            "The script output was lost. Run the script again, or abandon the activity?".into(),
+            format!(
+                "The result of {}.{} (activation {}) was lost: {diagnostic}. Run it again, or abandon the activity?",
+                id.namespace, id.name, effect.key.fence.activation
+            ),
         )?;
         Ok(true)
     }
@@ -523,7 +534,17 @@ impl RuntimeOwner {
             {
                 continue;
             }
+            let worker = super::native_worker::owns(effect);
             let ended = snapshot.status != NeutralStatus::Running;
+            if worker
+                && self
+                    .neutral_effect_calls
+                    .lock()
+                    .iter()
+                    .any(|call| call.ends_with(&effect.key.digest))
+            {
+                continue;
+            }
             if ended && !effect.cancel_started {
                 self.neutral_effect_command(
                     &snapshot.run.id,
@@ -574,6 +595,7 @@ impl RuntimeOwner {
 
 pub(super) async fn actor(owner: Weak<RuntimeOwner>, id: &str, notify: &Arc<Notify>) {
     let mut observed = Vec::new();
+    let mut worker_tick = 0;
     loop {
         let Some(current) = owner.upgrade() else {
             return;
@@ -595,6 +617,11 @@ pub(super) async fn actor(owner: Weak<RuntimeOwner>, id: &str, notify: &Arc<Noti
             notify.notified().await;
             continue;
         }
+        let now = now_ms();
+        if now >= worker_tick {
+            observed.retain(|key| !snapshot.effect(key).is_ok_and(super::native_worker::owns));
+            worker_tick = now.saturating_add(super::native_worker::TICK_MS);
+        }
         match current
             .recover_neutral_effects(&snapshot, notify, &mut observed)
             .and_then(|acted| {
@@ -614,6 +641,18 @@ pub(super) async fn actor(owner: Weak<RuntimeOwner>, id: &str, notify: &Arc<Noti
             _ => {}
         }
         if snapshot.status != NeutralStatus::Running {
+            if snapshot.effects.values().any(|effect| {
+                super::native_worker::owns(effect)
+                    && current
+                        .neutral_effect_calls
+                        .lock()
+                        .iter()
+                        .any(|call| call.ends_with(&effect.key.digest))
+            }) {
+                drop(current);
+                notify.notified().await;
+                continue;
+            }
             if let Some(host) = current.neutral_host.lock().clone() {
                 snapshot
                     .effects
@@ -658,6 +697,13 @@ pub(super) async fn actor(owner: Weak<RuntimeOwner>, id: &str, notify: &Arc<Noti
             .wait_due_ms
             .unwrap_or(snapshot.deadline_ms)
             .min(snapshot.deadline_ms);
+        let due = if snapshot.effects.values().any(|effect| {
+            super::native_worker::owns(effect) && effect.dispatched && !effect.resources_released()
+        }) {
+            due.min(worker_tick)
+        } else {
+            due
+        };
         let remaining = due.saturating_sub(now_ms()).max(0) as u64;
         drop(current);
         tokio::select! {

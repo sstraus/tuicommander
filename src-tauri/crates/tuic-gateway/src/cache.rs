@@ -6,6 +6,7 @@
 //! uncompressed; compression belongs to L2 (step 2.2b).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -18,8 +19,7 @@ use url::Url;
 use crate::invalidate::TagIndex;
 use crate::l2::L2;
 use crate::model::{
-    AccountKey, Freshness, GatewayError, GatewayRequest, GraphqlRead, L1_ONLY, Source, WireRequest,
-    WireResponse,
+    AccountKey, Freshness, GatewayError, GatewayRequest, L1_ONLY, Source, WireRequest, WireResponse,
 };
 use crate::ports::{Clock, Transport};
 use crate::routes::Route;
@@ -49,7 +49,6 @@ pub struct CacheKey {
     /// URL with its query pairs sorted and its fragment dropped.
     pub url: String,
     pub accept: String,
-    pub graphql: Option<GraphqlRead>,
 }
 
 impl CacheKey {
@@ -65,7 +64,6 @@ impl CacheKey {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or_default()
                 .to_owned(),
-            graphql: req.graphql.clone(),
         }
     }
 }
@@ -102,7 +100,13 @@ pub struct Entry {
 
 impl Entry {
     pub(crate) fn is_fresh(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.fetched_at) < self.ttl_base.mul_f64(self.ttl_mult)
+        self.is_fresh_scaled(now, 1)
+    }
+
+    /// Fresh with the TTL stretched by the pressure multiplier.
+    pub(crate) fn is_fresh_scaled(&self, now: Instant, pressure_mult: u32) -> bool {
+        let ttl = self.ttl_base.mul_f64(self.ttl_mult) * pressure_mult;
+        now.saturating_duration_since(self.fetched_at) < ttl
     }
 }
 
@@ -122,6 +126,9 @@ pub struct Cache {
     pub(crate) entries: Moka<CacheKey, Arc<Entry>>,
     pub(crate) index: Arc<TagIndex>,
     pub(crate) l2: Option<Arc<L2>>,
+    /// Bumped by every invalidation. A read that started before a bump must not
+    /// store what it fetched: the write that bumped may have made it stale.
+    generation: AtomicU64,
 }
 
 impl Cache {
@@ -145,6 +152,7 @@ impl Cache {
             entries,
             index,
             l2: None,
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -162,11 +170,16 @@ impl Cache {
     }
 
     pub(crate) async fn drop_key(&self, key: &CacheKey) {
+        self.bump_generation();
         self.index.remove(key);
         self.entries.invalidate(key).await;
         if let Some(l2) = &self.l2 {
             l2.remove(key);
         }
+    }
+
+    pub(crate) fn bump_generation(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     async fn store(&self, key: CacheKey, e: Entry, persist: bool) {
@@ -192,7 +205,7 @@ impl Cache {
     /// passes through `fetch_tagged`, so it is indexed here: a later `Signal`
     /// must find an entry that came back from L2.
     pub(crate) async fn peek(&self, req: &GatewayRequest, route: &Route) -> Option<Arc<Entry>> {
-        if !req.identified_read() {
+        if !req.identified_read() || !route.cacheable {
             return None;
         }
         let key = CacheKey::new(req);
@@ -243,6 +256,7 @@ impl Cache {
     ) -> Result<Fetched, GatewayError> {
         let cacheable = policy.cacheable && req.identified_read();
         let persist = !req.headers.contains_key(L1_ONLY);
+        let generation = self.generation.load(Ordering::SeqCst);
         let key = CacheKey::new(req);
         let entry = if cacheable {
             self.lookup(&key).await
@@ -254,15 +268,10 @@ impl Cache {
             self.index.add(&key, route);
         }
 
-        match (req.freshness, &entry) {
-            (Freshness::CacheOnly, Some(e)) => return Ok(served(e, Source::Cache, false)),
-            (Freshness::CacheOnly, None) => {
-                return Err(GatewayError::Transport("cache miss".into()));
-            }
-            (Freshness::Default, Some(e)) if e.is_fresh(self.clock.now()) => {
-                return Ok(served(e, Source::Cache, false));
-            }
-            _ => {}
+        if let (Freshness::Default, Some(e)) = (req.freshness, &entry)
+            && e.is_fresh(self.clock.now())
+        {
+            return Ok(served(e, Source::Cache, false));
         }
 
         let mut headers = req.headers.clone();
@@ -283,17 +292,21 @@ impl Cache {
             && let Some(old) = &entry
         {
             let e = self.refreshed(old, policy, &resp);
-            self.store(key, e.clone(), persist).await;
+            if generation == self.generation.load(Ordering::SeqCst) {
+                self.store(key, e.clone(), persist).await;
+            }
             return Ok(served(&e, Source::Revalidated, false));
         }
         if cacheable {
             if resp.status == 200 && storable(&resp) {
-                let e = self.new_entry(&resp, policy, entry.as_deref());
-                if let Some(route) = route {
-                    self.index.add(&key, route);
+                if generation == self.generation.load(Ordering::SeqCst) {
+                    let e = self.new_entry(&resp, policy, entry.as_deref());
+                    if let Some(route) = route {
+                        self.index.add(&key, route);
+                    }
+                    self.store(key, e, persist).await;
                 }
-                self.store(key, e, persist).await;
-            } else if entry.is_some() {
+            } else if entry.is_some() && !transient(req, &resp) {
                 self.drop_key(&key).await;
             }
         }
@@ -355,6 +368,19 @@ fn storable(resp: &WireResponse) -> bool {
     resp.body.len() <= MAX_BODY_BYTES
         && !header_str(&resp.headers, &CACHE_CONTROL)
             .is_some_and(|v| v.to_ascii_lowercase().contains("no-store"))
+}
+
+/// A failed answer that says nothing about the resource: a 5xx, a timeout or
+/// a limit. The stored entry stays, so stale-if-error keeps serving it. A 404,
+/// a 410 or a permission refusal proves the entry wrong and drops it.
+fn transient(req: &GatewayRequest, resp: &WireResponse) -> bool {
+    let prefix = &resp.body[..resp.body.len().min(crate::exchange::BODY_PREFIX)];
+    resp.status >= 500
+        || matches!(resp.status, 408 | 429)
+        || resp.status >= 400
+            && crate::headers::observe(req.provider, resp.status, &resp.headers, prefix)
+                .limited
+                .is_some()
 }
 
 fn header_str(h: &HeaderMap, name: &http::header::HeaderName) -> Option<String> {

@@ -1,6 +1,19 @@
-import { createEffect, createMemo, createSignal, lazy, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
+import {
+	createEffect,
+	createMemo,
+	createSignal,
+	getOwner,
+	lazy,
+	Match,
+	on,
+	onCleanup,
+	onMount,
+	runWithOwner,
+	Show,
+	Switch,
+} from "solid-js";
+import type { AcpChat } from "../components/AIChatPanel/useAcpChat";
 import { McpConfirmHost } from "../components/McpConfirmHost/McpConfirmHost";
-import { WorkflowApprovalHost } from "../components/WorkflowDesigner/WorkflowApprovalHost";
 import { invoke } from "../invoke";
 import { appLogger } from "../stores/appLogger";
 import { ideasStore } from "../stores/ideas";
@@ -24,6 +37,11 @@ const MobileChatScreen = lazy(() =>
 	import("./screens/MobileChatScreen").then((m) => ({ default: m.MobileChatScreen })),
 );
 const FilesScreen = lazy(() => import("./screens/FilesScreen").then((m) => ({ default: m.FilesScreen })));
+// The approval host renders markdown, so its renderer (marked, DOMPurify, entities)
+// stays out of the initial mobile graph until the host mounts.
+const WorkflowApprovalHost = lazy(() =>
+	import("../components/WorkflowDesigner/WorkflowApprovalHost").then((m) => ({ default: m.WorkflowApprovalHost })),
+);
 const ProgressDialog = lazy(() => import("../components/ProgressDialog").then((m) => ({ default: m.ProgressDialog })));
 const SettingsScreen = lazy(() => import("./screens/SettingsScreen").then((m) => ({ default: m.SettingsScreen })));
 const SessionDetailScreen = lazy(() =>
@@ -180,6 +198,12 @@ export default function MobileApp() {
 	}
 
 	const showDetail = () => selectedSessionId() !== null && lastKnownSession() !== null;
+	const chatVisible = () => activeTab() === "chat" && !showDetail();
+	const appOwner = getOwner()!;
+	let mobileChat: AcpChat | undefined;
+	// Retain the controller and admission observer when the lazy route unmounts.
+	const retainChat = (create: (active: () => boolean) => AcpChat): AcpChat =>
+		(mobileChat ??= runWithOwner(appOwner, () => create(chatVisible))!);
 	useMobileNotifications(sessions, () => activeTab() === "sessions" && !showDetail());
 
 	const updateBanner = () => (
@@ -215,6 +239,7 @@ export default function MobileApp() {
 								<Switch>
 									<Match when={activeTab() === "chat"}>
 										<MobileChatScreen
+											retainChat={retainChat}
 											recoveryRevision={recoveryRevision()}
 											onOpenFile={(candidate, cwd) => {
 												setChatFileLink({ candidate, cwd });
@@ -294,6 +319,7 @@ export default function MobileApp() {
 						subscribeChatWake={subscribeChatWake}
 						session={lastKnownSession()!}
 						sessionExists={sessionExists()}
+						hostUnavailable={error() !== null || authError()}
 						onBack={handleBack}
 						onOpenFiles={() => {
 							setSessionFileLink(null);

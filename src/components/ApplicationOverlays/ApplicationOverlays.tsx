@@ -4,6 +4,7 @@ import type { useConfirmDialog } from "../../hooks/useConfirmDialog";
 import type { FolderDropRequest } from "../../hooks/useFileDrop";
 import type { useGitOperations } from "../../hooks/useGitOperations";
 import { invoke } from "../../invoke";
+import { githubStore } from "../../stores/github";
 import { remoteConnectionsStore } from "../../stores/remoteConnections";
 import { repositoriesStore } from "../../stores/repositories";
 import { terminalsStore } from "../../stores/terminals";
@@ -228,6 +229,7 @@ function CleanupOverlay(props: { contract: CleanupOverlayContract }) {
 						isOnBaseBranch={(repo?.activeWorkspaceId ?? "") === context.baseBranch}
 						isDefaultBranch={branch?.isMain ?? false}
 						hasTerminals={(branch?.terminals.length ?? 0) > 0}
+						isCrossRepository={githubStore.getBranchPrData(context.repoPath, context.branchName)?.is_cross_repository}
 						hasDirtyFiles={context.hasDirtyFiles}
 						worktreeDirty={context.worktreeDirty}
 						removalWarnings={context.removalWarnings}
@@ -276,6 +278,7 @@ export function ApplicationOverlays(props: ApplicationOverlaysProps) {
 				x={props.contextMenu.position().x}
 				y={props.contextMenu.position().y}
 				visible={props.contextMenu.visible()}
+				closeOnOutsideContextMenu
 				onClose={props.contextMenu.close}
 			/>
 			<GitDialogOverlays contract={props.git} />

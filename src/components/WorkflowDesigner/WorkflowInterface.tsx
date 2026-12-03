@@ -1,22 +1,29 @@
-import { createSignal, For, Show } from "solid-js";
+import { createSignal, For, type JSX, Show } from "solid-js";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
+import { SegmentedControl } from "../ui/SegmentedControl";
 import { Select } from "../ui/Select";
+import { BindingSourceEditor } from "./BindingSourceEditor";
 import { type ObjectSchema, type ValueType, VALUE_TYPES as valueTypes } from "./catalogTypes";
-import { type InputBindings, MappingFields } from "./MappingFields";
+import type { InputBindings } from "./MappingFields";
 import type { NeutralDefinition } from "./neutralClient";
 import s from "./WorkflowDesigner.module.css";
 
 /** Edit the backend's shallow field schema without inventing nested schema semantics. */
 export function WorkflowSchemaEditor(props: {
 	title: string;
+	/** One line under the title, such as what the fields are for. */
+	description?: string;
 	schema: ObjectSchema;
 	/** `renamed` reports a rename (`to`) or a removal (`to: null`) so dependent mappings can follow. */
 	onChange: (schema: ObjectSchema, renamed?: { from: string; to: string | null }) => void;
+	/** Extra content under one field's row, such as where a return takes its value from. */
+	rowDetail?: (key: string) => JSX.Element;
 }) {
 	const [name, setName] = createSignal("");
 	const [kind, setKind] = createSignal<ValueType>("string");
 	const [error, setError] = createSignal("");
+	const keys = () => Object.keys(props.schema.fields);
 	function add() {
 		const key = name().trim();
 		if (!key || Object.hasOwn(props.schema.fields, key)) {
@@ -30,27 +37,38 @@ export function WorkflowSchemaEditor(props: {
 		setError("");
 	}
 	return (
-		<section aria-label={props.title}>
-			<h4>{props.title}</h4>
-			<For each={Object.keys(props.schema.fields)}>
+		<section aria-label={props.title} class={s.schemaCard}>
+			<header class={s.schemaCardHeader}>
+				<h4>{props.title}</h4>
+				<span class={s.muted}>
+					{props.description ?? `${keys().length} ${keys().length === 1 ? "field" : "fields"}`}
+				</span>
+			</header>
+			<Show when={keys().length > 0}>
+				<div class={s.schemaColumns} aria-hidden="true">
+					<span>Name</span>
+					<span>Type</span>
+					<span>Presence</span>
+				</div>
+			</Show>
+			<For each={keys()}>
 				{(key) => {
 					const field = () => props.schema.fields[key];
 					return (
-						<div class={s.interfaceField}>
-							<FieldName
-								title={props.title}
-								name={key}
-								taken={(next) => Object.hasOwn(props.schema.fields, next)}
-								onRename={(next) => {
-									// Rebuild in order so the renamed field keeps its position.
-									const fields = Object.fromEntries(
-										Object.entries(props.schema.fields).map(([name, value]) => [name === key ? next : name, value]),
-									);
-									props.onChange({ fields }, { from: key, to: next });
-								}}
-							/>
-							<label>
-								Type
+						<div class={s.schemaRow}>
+							<div class={s.schemaFields}>
+								<FieldName
+									title={props.title}
+									name={key}
+									taken={(next) => Object.hasOwn(props.schema.fields, next)}
+									onRename={(next) => {
+										// Rebuild in order so the renamed field keeps its position.
+										const fields = Object.fromEntries(
+											Object.entries(props.schema.fields).map(([name, value]) => [name === key ? next : name, value]),
+										);
+										props.onChange({ fields }, { from: key, to: next });
+									}}
+								/>
 								<Select
 									aria-label={`${props.title} ${key} type`}
 									value={field()?.value_type}
@@ -65,9 +83,6 @@ export function WorkflowSchemaEditor(props: {
 								>
 									<For each={valueTypes}>{(type) => <option value={type}>{type}</option>}</For>
 								</Select>
-							</label>
-							<label>
-								Presence
 								<Select
 									aria-label={`${props.title} ${key} presence`}
 									value={field()?.required ? "required" : "optional"}
@@ -83,48 +98,56 @@ export function WorkflowSchemaEditor(props: {
 									<option value="required">Required</option>
 									<option value="optional">Optional</option>
 								</Select>
-							</label>
-							<Button
-								aria-label={`Remove ${props.title.toLowerCase()} field ${key}`}
-								onClick={() => {
-									const { [key]: _removed, ...fields } = props.schema.fields;
-									props.onChange({ fields }, { from: key, to: null });
-								}}
-							>
-								Remove
-							</Button>
+								<Button
+									variant="ghost"
+									shape="icon"
+									aria-label={`Remove ${props.title.toLowerCase()} field ${key}`}
+									title="Remove field"
+									onClick={() => {
+										const { [key]: _removed, ...fields } = props.schema.fields;
+										props.onChange({ fields }, { from: key, to: null });
+									}}
+								>
+									<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+										<path d="M6 1.5h4l.5 1H14V4H2V2.5h3.5zM3.5 5h9l-.7 9.5H4.2z" />
+									</svg>
+								</Button>
+							</div>
 							<Show when={field() && field().default !== null}>
-								<small>
+								<small class={s.muted}>
 									Default: {JSON.stringify(field()?.default ?? null)} · retained; edit in Advanced definition.
 								</small>
 							</Show>
+							{props.rowDetail?.(key)}
 						</div>
 					);
 				}}
 			</For>
-			<div class={s.interfaceAdd}>
-				<label>
-					New field name
-					<Input
-						aria-label={`${props.title} new field name`}
-						value={name()}
-						onInput={(event) => setName(event.currentTarget.value)}
-					/>
-				</label>
-				<label>
-					Type
-					<Select
-						aria-label={`${props.title} new field type`}
-						value={kind()}
-						onChange={(event) => setKind(event.currentTarget.value as ValueType)}
-					>
-						<For each={valueTypes}>{(type) => <option value={type}>{type}</option>}</For>
-					</Select>
-				</label>
-				<Button onClick={add}>Add {props.title.toLowerCase()} field</Button>
+			<div class={s.schemaAdd}>
+				<Input
+					aria-label={`${props.title} new field name`}
+					placeholder="New field name"
+					value={name()}
+					onInput={(event) => setName(event.currentTarget.value)}
+					onKeyDown={(event) => {
+						if (event.key === "Enter") add();
+					}}
+				/>
+				<Select
+					aria-label={`${props.title} new field type`}
+					value={kind()}
+					onChange={(event) => setKind(event.currentTarget.value as ValueType)}
+				>
+					<For each={valueTypes}>{(type) => <option value={type}>{type}</option>}</For>
+				</Select>
+				<Button aria-label={`Add ${props.title.toLowerCase()} field`} onClick={add}>
+					Add
+				</Button>
 			</div>
 			<Show when={error()}>
-				<p role="alert">{error()}</p>
+				<p role="alert" class={s.schemaError}>
+					{error()}
+				</p>
 			</Show>
 		</section>
 	);
@@ -150,8 +173,7 @@ function FieldName(props: {
 		props.onRename(next);
 	};
 	return (
-		<label>
-			Name
+		<div class={s.schemaName}>
 			<Input
 				aria-label={`${props.title} field ${props.name} name`}
 				value={props.name}
@@ -163,7 +185,7 @@ function FieldName(props: {
 			<Show when={error()}>
 				<span role="alert">{error()}</span>
 			</Show>
-		</label>
+		</div>
 	);
 }
 
@@ -174,15 +196,25 @@ function renameBinding(bindings: InputBindings, change?: { from: string; to: str
 	return change.to === null ? rest : { ...rest, [change.to]: moved };
 }
 
+type SubjectMode = "none" | "optional" | "required";
+
+const SUBJECT_MODES = [
+	{ id: "none", label: "None" },
+	{ id: "optional", label: "Optional" },
+	{ id: "required", label: "Required" },
+] as const;
+
 export function WorkflowInterface(props: {
 	definition: NeutralDefinition;
 	onChange: (definition: NeutralDefinition) => void;
 }) {
+	const subjectMode = (): SubjectMode =>
+		props.definition.subject ? (props.definition.subject.required ? "required" : "optional") : "none";
 	return (
 		<section class={s.interfaceEditor} aria-label="Workflow interface">
-			<p>
-				Declare the workflow's typed inputs and returns. Backend validation checks compatibility; a reference is data,
-				not execution authority.
+			<p class={s.muted}>
+				The typed interface that other workflows, triggers and Start run see. Validate checks every mapping before
+				publication.
 			</p>
 			<WorkflowSchemaEditor
 				title="Inputs"
@@ -191,6 +223,7 @@ export function WorkflowInterface(props: {
 			/>
 			<WorkflowSchemaEditor
 				title="Returns"
+				description="Each return reads one value from the workflow"
 				schema={props.definition.outputs}
 				onChange={(outputs, change) =>
 					props.onChange({
@@ -199,49 +232,68 @@ export function WorkflowInterface(props: {
 						output_bindings: renameBinding(props.definition.output_bindings, change),
 					})
 				}
+				rowDetail={(key) => (
+					<Show when={props.definition.outputs.fields[key]}>
+						{(schema) => (
+							<div class={s.schemaValueFrom}>
+								<span class={s.muted}>Value from</span>
+								<BindingSourceEditor
+									name={key}
+									schema={schema()}
+									source={props.definition.output_bindings[key]}
+									onChange={(source) => {
+										const { [key]: _removed, ...rest } = props.definition.output_bindings;
+										props.onChange({
+											...props.definition,
+											output_bindings: source ? { ...rest, [key]: source } : rest,
+										});
+									}}
+								/>
+							</div>
+						)}
+					</Show>
+				)}
 			/>
-			<MappingFields
-				title="Return mappings"
-				schema={props.definition.outputs}
-				bindings={props.definition.output_bindings}
-				onChange={(output_bindings) => props.onChange({ ...props.definition, output_bindings })}
-			/>
-			<p>
-				Return mappings describe values, not proof that their producer runs on every control path. Validate and preview
-				the intended paths before publication.
+			<p class={s.schemaHint}>
+				A mapping names a value, not a guarantee that its producer runs on every path. Preview the paths you expect
+				before publishing.
 			</p>
-			<h4>Subject</h4>
-			<label>
-				Subject requirement
-				<Select
-					value={props.definition.subject ? (props.definition.subject.required ? "required" : "optional") : "none"}
-					onChange={(event) =>
-						props.onChange({
-							...props.definition,
-							subject:
-								event.currentTarget.value === "none"
-									? null
-									: {
-											required: event.currentTarget.value === "required",
-											fields: props.definition.subject?.fields ?? { fields: {} },
-										},
-						})
+			<section aria-label="Subject" class={s.schemaCard}>
+				<header class={s.schemaCardHeader}>
+					<h4>Subject</h4>
+					<span class={s.muted}>The resource a run is about, such as a pull request</span>
+					<SegmentedControl
+						aria-label="Subject requirement"
+						options={SUBJECT_MODES}
+						value={subjectMode()}
+						onChange={(mode) =>
+							props.onChange({
+								...props.definition,
+								subject:
+									mode === "none"
+										? null
+										: { required: mode === "required", fields: props.definition.subject?.fields ?? { fields: {} } },
+							})
+						}
+					/>
+				</header>
+				<Show
+					when={props.definition.subject}
+					fallback={
+						<p class={s.schemaEmpty}>
+							This workflow takes no subject. Choose Optional or Required to declare its fields.
+						</p>
 					}
 				>
-					<option value="none">No subject</option>
-					<option value="optional">Optional subject</option>
-					<option value="required">Required subject</option>
-				</Select>
-			</label>
-			<Show when={props.definition.subject}>
-				{(subject) => (
-					<WorkflowSchemaEditor
-						title="Subject fields"
-						schema={subject().fields}
-						onChange={(fields) => props.onChange({ ...props.definition, subject: { ...subject(), fields } })}
-					/>
-				)}
-			</Show>
+					{(subject) => (
+						<WorkflowSchemaEditor
+							title="Subject fields"
+							schema={subject().fields}
+							onChange={(fields) => props.onChange({ ...props.definition, subject: { ...subject(), fields } })}
+						/>
+					)}
+				</Show>
+			</section>
 		</section>
 	);
 }

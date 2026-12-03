@@ -227,6 +227,7 @@ export function getShortcutSections(): ShortcutSection[] {
 				},
 				{ action: "command-overview", keys: keyFor("command-overview"), description: "Command overview" },
 				{ action: "open-tasks", keys: keyFor("open-tasks"), description: "Open Tasks" },
+				{ action: "open-browser", keys: keyFor("open-browser"), description: "Open Browser tab" },
 				{ action: "toggle-outline", keys: keyFor("toggle-outline"), description: "Toggle outline panel" },
 				{
 					action: "ask-side-question",

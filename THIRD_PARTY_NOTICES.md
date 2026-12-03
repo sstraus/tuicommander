@@ -22,6 +22,7 @@ authors and communities behind each project.
 | base64ct | 1.8.3 | Apache-2.0 OR MIT |
 | bcrypt | 0.19.2 | MIT |
 | bitflags | 2.13.1 | MIT OR Apache-2.0 |
+| bytes | 1.12.1 | MIT |
 | cap-fs-ext | 3.4.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | cap-std | 3.4.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | cc | 1.3.0 | MIT OR Apache-2.0 |
@@ -39,6 +40,7 @@ authors and communities behind each project.
 | dirs | 7.0.0 | MIT OR Apache-2.0 |
 | drag | 2.1.1 | Apache-2.0 OR MIT |
 | flate2 | 1.1.10 | MIT OR Apache-2.0 |
+| futures | 0.3.33 | MIT OR Apache-2.0 |
 | futures-util | 0.3.33 | MIT OR Apache-2.0 |
 | gix | 0.89.0 | MIT OR Apache-2.0 |
 | glob | 0.3.4 | MIT OR Apache-2.0 |
@@ -47,6 +49,7 @@ authors and communities behind each project.
 | grep-searcher | 0.1.17 | Unlicense OR MIT |
 | hex | 0.4.3 | MIT OR Apache-2.0 |
 | home | 0.5.12 | MIT OR Apache-2.0 |
+| http | 1.5.0 | MIT OR Apache-2.0 |
 | iana-time-zone | 0.1.65 | MIT OR Apache-2.0 |
 | ignore | 0.4.31 | Unlicense OR MIT |
 | include_dir | 0.7.4 | MIT |
@@ -65,6 +68,7 @@ authors and communities behind each project.
 | ort | 2.0.0-rc.13 | MIT OR Apache-2.0 |
 | p256 | 0.13.2 | Apache-2.0 OR MIT |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 |
+| percent-encoding | 2.3.2 | MIT OR Apache-2.0 |
 | polling | 3.11.0 | Apache-2.0 OR MIT |
 | portable-pty | 0.9.0 | MIT |
 | rand | 0.10.2 | MIT OR Apache-2.0 |
@@ -105,6 +109,7 @@ authors and communities behind each project.
 | tauri-plugin-updater | 2.14.1 | Apache-2.0 OR MIT |
 | tauri-plugin-window-state | 2.5.0 | Apache-2.0 OR MIT |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 |
+| thiserror | 2.0.19 | MIT OR Apache-2.0 |
 | tokenizers | 0.22.2 | Apache-2.0 |
 | tokio | 1.53.1 | MIT |
 | tokio-tungstenite | 0.29.0 | MIT |
@@ -118,13 +123,14 @@ authors and communities behind each project.
 | ulid | 3.0.0 | MIT |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 |
 | unicode-width | 0.2.2 | MIT OR Apache-2.0 |
-| url | 2.5.8 | MIT OR Apache-2.0 |
+| url | 2.5.9 | MIT OR Apache-2.0 |
 | uuid | 1.27.0 | Apache-2.0 OR MIT |
 | webrtc-audio-processing | 2.1.0 | BSD-3-Clause |
 | whichlang | 0.1.1 | MIT |
 | whisper-rs | 0.16.0 | Unlicense |
 | zeroize | 1.9.0 | Apache-2.0 OR MIT |
 | zip | 9.0.5 | MIT |
+| zstd | 0.14.3 | BSD-3-Clause |
 <!-- END GENERATED:rust -->
 
 ### Rust Platform-Specific Dependencies
@@ -238,12 +244,12 @@ Counts below collapse equivalent SPDX expressions (`MIT OR Apache-2.0` ≡ `Apac
 <!-- BEGIN GENERATED:summary -->
 | License | Count |
 |---------|-------|
-| MIT OR Apache-2.0 | 84 |
-| MIT | 70 |
+| MIT OR Apache-2.0 | 88 |
+| MIT | 71 |
 | Apache-2.0 | 8 |
 | Unlicense OR MIT | 7 |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 4 |
-| BSD-3-Clause | 3 |
+| BSD-3-Clause | 4 |
 | MIT OR Apache-2.0 OR Zlib | 2 |
 | Apache-2.0 AND ISC | 1 |
 | Apache-2.0 OR ISC OR MIT | 1 |

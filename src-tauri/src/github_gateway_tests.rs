@@ -586,6 +586,7 @@ async fn rest(
     method: reqwest::Method,
     url: String,
 ) -> tuic_gateway::model::GatewayResponse {
+    let effect = gateway::method_effect(&method);
     gateway::execute(
         state,
         account,
@@ -594,6 +595,7 @@ async fn rest(
         url.parse().unwrap(),
         reqwest::header::HeaderMap::new(),
         None,
+        effect,
     )
     .await
     .expect("the mock answers")
@@ -706,4 +708,55 @@ async fn rate_limit_error_carries_a_typed_payload_after_the_prefix() {
     assert_eq!(payload["bucket"], "core");
     assert!(payload["retry_at"].as_u64().is_some(), "{payload}");
     assert!(payload["message"].as_str().unwrap().contains("GitHub"));
+}
+
+/// Catches: every GraphQL query counted as a write, so each poll raised a
+/// write signal that dropped the account's cached searches (and would wait
+/// for the write slot); and the reverse, a mutation read as a query.
+#[tokio::test]
+async fn a_graphql_query_keeps_cached_searches_and_a_mutation_drops_them() {
+    let mut server = mockito::Server::new_async().await;
+    let search = server
+        .mock("GET", "/search/issues")
+        .with_status(200)
+        .with_body("{}")
+        .expect(2)
+        .create_async()
+        .await;
+    server
+        .mock("POST", "/graphql")
+        .with_status(200)
+        .with_body(r#"{"data":{}}"#)
+        .create_async()
+        .await;
+    let state = crate::state::tests_support::make_test_app_state();
+    let account = github_com_account(&state);
+    let search_url = format!("{}/search/issues", server.url());
+    let gql = |query: &'static str| {
+        let (state, account, url) = (&state, &account, format!("{}/graphql", server.url()));
+        async move {
+            graphql_request(
+                state,
+                account,
+                Origin::background("test"),
+                "token",
+                &url,
+                query,
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        }
+    };
+
+    rest(&state, &account, reqwest::Method::GET, search_url.clone()).await;
+    gql("query Poll { viewer { login } }").await;
+    gql("{ viewer { login } }").await;
+    let kept = rest(&state, &account, reqwest::Method::GET, search_url.clone()).await;
+    assert_eq!(kept.source, tuic_gateway::model::Source::Cache);
+
+    gql("mutation Close($id:ID!) { closeIssue(input:{issueId:$id}) { clientMutationId } }").await;
+    let refetched = rest(&state, &account, reqwest::Method::GET, search_url).await;
+    assert_eq!(refetched.source, tuic_gateway::model::Source::Network);
+    search.assert_async().await;
 }

@@ -1,6 +1,6 @@
 import { appLogger } from "../../stores/appLogger";
 import { isTauri, rpc } from "../../transport";
-import { getRemoteBaseUrl, withRemoteToken } from "../../transportRuntime";
+import { getRemoteBaseUrl, onRemoteConnectionChange, withRemoteToken } from "../../transportRuntime";
 import { isPerfDebug } from "../../utils/perfDebug";
 import { canDecodeDeflate, DEFLATE_SUBPROTOCOL, decodeTaggedFrame } from "./wsFrameCodec";
 
@@ -230,6 +230,8 @@ export class WsTransport implements TerminalTransport {
 	private reconnectingHandler?: (attempt: number, maxAttempts: number) => void;
 	private recoveredHandler?: () => void;
 	private exhaustedHandler?: (maxAttempts: number) => void;
+	/** Abandons a pending wait for the remote connection, or null when none waits. */
+	private stopWaitingForRemote: (() => void) | null = null;
 
 	constructor(sessionId: string, connectionId?: string) {
 		this.sessionId = sessionId;
@@ -259,6 +261,7 @@ export class WsTransport implements TerminalTransport {
 	}
 
 	private clearTimers(): void {
+		this.stopWaitingForRemote?.();
 		this.clearInitialFrameTimer();
 		if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
 		this.reconnectTimer = null;
@@ -340,22 +343,51 @@ export class WsTransport implements TerminalTransport {
 		ws.close();
 	}
 
+	/**
+	 * Resolve with the base URL once the connection reports connected, or with
+	 * undefined when the transport abandons the wait (unsubscribe, resubscribe).
+	 * The status push triggers the check, so the wait never polls the daemon.
+	 */
+	private waitForRemote(connectionId: string): Promise<string | undefined> {
+		this.stopWaitingForRemote?.();
+		return new Promise((resolve) => {
+			const finish = (baseUrl: string | undefined) => {
+				stopListening();
+				if (this.stopWaitingForRemote === abandon) this.stopWaitingForRemote = null;
+				resolve(baseUrl);
+			};
+			const abandon = () => finish(undefined);
+			const stopListening = onRemoteConnectionChange((changed) => {
+				if (changed !== connectionId) return;
+				const baseUrl = getRemoteBaseUrl(connectionId);
+				if (baseUrl) finish(baseUrl);
+			});
+			this.stopWaitingForRemote = abandon;
+		});
+	}
+
 	private async connect(): Promise<void> {
 		let url: string;
-		const remoteBaseUrl = this.connectionId ? getRemoteBaseUrl(this.connectionId) : undefined;
+		let remoteBaseUrl = this.connectionId ? getRemoteBaseUrl(this.connectionId) : undefined;
+		if (this.connectionId && !remoteBaseUrl) {
+			// Not connected, or connected but unauthenticated: there is no URL to
+			// open yet. At boot a remote tab mounts before the first status push,
+			// so wait for the push that brings the URL. Opening blindly would spin
+			// against a daemon that answers 401 to the upgrade.
+			appLogger.info("terminal", "Terminal stream waits for its remote connection", {
+				sessionId: this.sessionId,
+				connectionId: this.connectionId,
+			});
+			remoteBaseUrl = await this.waitForRemote(this.connectionId);
+			if (!remoteBaseUrl || this.closed) return;
+		}
 		// Only a remote connection has a link worth compressing, and only a
 		// runtime with the platform inflate can read the answer. Asking for an
 		// encoding we cannot decode would break the terminal rather than slow
 		// it down, so both have to hold.
 		const asksForCompression = Boolean(this.connectionId) && canDecodeDeflate();
 		const query = asksForCompression ? "format=grid&compress=deflate" : "format=grid";
-		if (this.connectionId) {
-			if (!remoteBaseUrl) {
-				// Not connected, or connected but unauthenticated: there is no URL to
-				// open. Reconnecting blindly would spin against a daemon that answers
-				// 401 to the upgrade, so give up and let connect() surface the reason.
-				throw new Error(`Remote connection ${this.connectionId} not connected`);
-			}
+		if (this.connectionId && remoteBaseUrl) {
 			// Remote: convert http(s) baseUrl to ws(s). The upgrade request cannot
 			// carry an Authorization header, so the token rides in the query string.
 			const wsBase = remoteBaseUrl.replace(/^http/, "ws");

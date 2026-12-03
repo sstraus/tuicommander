@@ -134,6 +134,8 @@ A button in the sidebar footer shows all parked repos with a count badge. Click 
 
 Click **Unpark** on any repo in the parked repos popover. It returns to the main sidebar list.
 
+Click **×** on a repo in the popover to remove it from TUICommander, after the same confirmation as **Remove Repository**. Nothing is deleted on disk.
+
 ## Compact and rich layout
 
 The **layout button** in the toolbar (left of the filter icon) cycles the sidebar through three modes and prints the current one on itself: **R** (rich), **C** (compact), **H** (harness-only, with rich rows). R and C restore at startup. A saved H opens as R, because harness sessions are not live yet at startup.
@@ -143,6 +145,8 @@ The **layout button** in the toolbar (left of the filter icon) cycles the sideba
 - **Branch:** the full branch name, with the path prefix muted; the name wraps instead of truncating. The unmerged `↑` mark and the last-commit age follow the name. The facts sit at the right of the same line, or on a second right-aligned line when they do not fit: ahead/behind of the upstream (`↑2 ↓1`), diff stats, a yellow `● N` dirty badge (click opens Changes), `Stale` (no commit for 30 days, not merged), `Unknown` (removal blocked, status could not be read) and the PR badge. The PR title follows on its own line. Each fact explains itself in a tooltip, with the same removal-safety text compact shows. A main checkout never shows stale, merged, dirty or unknown.
 - **Agent:** a Working, Needs input or Error pill beside the title, the intent line below while it works, and the robot icon on subagent rows; its in-session subagents, one line each with state, title, tool calls and age (more than three fold into "N subagents", click to expand); a vertical guide connects nested TUIC child sessions to their parent agent on the same branch.
 - **Repository:** current branch, positive open-PR and worktree counts, and the age of the last remote poll.
+
+In rich layout, the branch's last-commit age and its agents' last-activity ages share the same right edge.
 
 Compact carries the same facts in tooltips: the branch name's tooltip has the commit age, ahead/behind and the stale rule; an agent row's tooltip has its state and line. Subagents and nesting exist only in rich.
 
@@ -192,7 +196,7 @@ Swipe right, tap the row, or tap elsewhere to close the actions. Opening another
 row closes the previous one. Vertical swipes continue to scroll the sidebar.
 Mouse and trackpad actions appear over the right edge of the row on hover or keyboard focus. Crowded facts do not push the actions outside the sidebar or scroll row names left.
 
-In rich mode, sessions idle for more than two hours fold into an expandable count. Backend activity timestamps determine age; busy sessions, awaiting input, unread output, selected rows and parents of visible children stay visible. Expanding preserves row order. Compact mode does not fold idle sessions.
+Sessions are never folded by idle age: every session row stays visible in its own order.
 
 Rich working agent rows show their intent on at most two lines, with no reserved blank space when there is none. Idle, awaiting-input and error rows stay on one line with a state pill; their full intent, task or prompt remains in the tooltip. Compact rows keep their one-line layout.
 
@@ -202,10 +206,15 @@ In rich mode, ungrouped repositories with open terminals appear first, followed 
 
 Rich active/idle sections also apply independently inside each existing repository group. Group membership and group ordering remain intact; active-only filtering hides idle-only groups and empty Idle headings.
 
-Rich merged linked worktrees with no sessions and verified lifecycle facts use a one-line summary: the name, the dirty badge and a **Merged** pill. When the worktree can be removed, the pill turns into **Clean** on hover or keyboard focus; there is no separate Clean up button. Live, unmerged, or unknown worktrees retain full rows. Clean enters the existing lifecycle preflight and confirmation workflow; cancellation preserves the worktree. Branches show **⎇**; merged branches show a purple **⌥**; the main checkout shows **✳**. A lock in the Merged pill marks a worktree that cleanup must keep (dirty files, unsafe removal or a sweep refusal); the tooltip gives the reason. Done subagents fold into **› N done** and long-idle sessions into **› N idle**. Repository header counts (working, needs you) are small chips.
+Rich merged linked worktrees with no sessions and verified lifecycle facts use a one-line summary: the name, the dirty badge and a **Merged** pill. Live, unmerged, or unknown worktrees retain full rows. When the worktree has a **Remove worktree** action, the **Merged** pill turns into **Clean** on hover or keyboard focus, even when the facts wrap to a second line. Clean enters the existing lifecycle preflight and confirmation workflow; cancellation preserves the worktree. Branches show **⎇**; merged branches show a purple **⌥**; the main checkout shows **✳**. A lock in the Merged pill marks a worktree that cleanup must keep (dirty files, unsafe removal or a sweep refusal); the tooltip gives the reason. Done subagents fold into **› N done**. Repository header counts (working, needs you) are small chips.
 
 Rich parent terminal rows show N agents in each other repository containing live children. Clicking reveals the child group, repository and workspace, then selects a child through existing terminal navigation. Session placement and same-branch nesting stay intact; closed children disappear from summaries.
 
 ### Detached worktrees
 
-Detached checkouts have non-selectable rows with their directory name, short SHA and **detached**. Hover shows the full path and HEAD SHA. The repository header retains a detached count while folded. These rows do not change branch selection, terminal placement or rich-mode idle-session folding.
+Detached checkouts have non-selectable rows with their directory name, short SHA and **detached**. Hover shows the full path and HEAD SHA. The repository header retains a detached count while folded. Clicking a row does not change branch selection or terminal placement.
+
+Hover a row to show two actions:
+
+- **Branch** creates a branch at the checkout's commit and checks it out in that same folder. The row becomes a normal worktree.
+- **×** removes the checkout folder (`git worktree remove`). Click it twice to confirm. Git refuses a checkout with modified or untracked files. If no branch, remote branch or tag contains the commit, nothing is removed and the row asks: **Branch & remove** saves the commit in a new branch first; **Remove anyway** leaves the commit only in the reflog.

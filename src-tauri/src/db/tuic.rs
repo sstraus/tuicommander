@@ -20,5 +20,6 @@ pub(crate) const TUIC_SCHEMA: Schema = Schema {
             crate::mcp_http::mcp_usage_rollup::SCHEMA,
         ],
         &[crate::work_item_visits::SCHEMA],
+        &[crate::mcp_http::launch_transaction::WORKER_REPORT_SCHEMA],
     ],
 };

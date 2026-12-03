@@ -1,6 +1,5 @@
 import { type Component, createMemo, createSignal, For, lazy, Match, Show, Suspense, Switch } from "solid-js";
 import { initMouseDrag } from "../../hooks/useMouseDrag";
-import { invoke } from "../../invoke";
 import { diffTabsStore } from "../../stores/diffTabs";
 import { findPaneGroupAtPoint } from "../../stores/dragDrop";
 import { editorTabsStore } from "../../stores/editorTabs";
@@ -21,6 +20,7 @@ import { uiStore } from "../../stores/ui";
 import { markdownDocumentPanelId } from "../../utils/markdownDocumentPanelId";
 import { pathBasename } from "../../utils/pathUtils";
 import { getRepoColor } from "../../utils/repoColor";
+import { CodeEditorTabHost } from "../CodeEditorPanel/CodeEditorTabHost";
 import { ContextMenu, type ContextMenuItem, createContextMenu } from "../ContextMenu/ContextMenu";
 import { GlobeIcon } from "../GlobeIcon";
 import { MdTabContent } from "../shared/MdTabContent";
@@ -28,9 +28,6 @@ import { Terminal } from "../Terminal";
 import { applyEdgeDrop, edgeDropTargetAt, hideEdgeDropPreview, showEdgeDropPreview } from "./paneEdgeDrop";
 import "./PaneTree.css";
 
-const CodeEditorTab = lazy(() =>
-	import("../CodeEditorPanel/CodeEditorTab").then((module) => ({ default: module.CodeEditorTab })),
-);
 const DiffTab = lazy(() => import("../DiffTab/DiffTab").then((module) => ({ default: module.DiffTab })));
 
 // ---- PaneNodeView: recursive tree renderer ----
@@ -245,12 +242,6 @@ const PaneGroupView: Component<{
 				{
 					label: isGlobal ? "Remove from Global Workspace" : "Promote to Global Workspace",
 					action: () => globalWorkspaceStore.togglePromote(id),
-				},
-				{
-					label: "Toggle AI Suggestions",
-					action: () => {
-						invoke("toggle_ai_suggestions", { sessionId: id });
-					},
 				},
 			);
 		}
@@ -506,17 +497,16 @@ const EditorPane: Component<{ tabId: string; onClose: (id: string) => void }> = 
 	return (
 		<Show when={tab()}>
 			{(editTab) => (
-				<Suspense>
-					<CodeEditorTab
-						id={props.tabId}
-						repoPath={editTab().repoPath}
-						filePath={editTab().filePath}
-						initialLine={editTab().initialLine}
-						initialCol={editTab().initialCol}
-						externalEditable={editTab().externalEditable}
-						onClose={() => props.onClose(props.tabId)}
-					/>
-				</Suspense>
+				<CodeEditorTabHost
+					id={props.tabId}
+					repoPath={editTab().repoPath}
+					fsRoot={editTab().fsRoot}
+					filePath={editTab().filePath}
+					initialLine={editTab().initialLine}
+					initialCol={editTab().initialCol}
+					externalEditable={editTab().externalEditable}
+					onClose={() => props.onClose(props.tabId)}
+				/>
 			)}
 		</Show>
 	);

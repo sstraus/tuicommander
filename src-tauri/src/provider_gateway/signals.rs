@@ -93,13 +93,13 @@ pub(crate) fn on_account_cleared(cleared: &ClearedAccount) -> Option<Signal> {
 pub(crate) async fn run<T: Transport>(
     gateway: Arc<Gateway<T>>,
     mut adapter: SignalAdapter,
-    mut events: Receiver<AppEvent>,
+    mut events: crate::app_event_bus::SharedAppEventReceiver,
     mut cleared: Receiver<ClearedAccount>,
 ) {
     loop {
         let signal = tokio::select! {
             event = events.recv() => match event {
-                Ok(event) => adapter.on_event(&event),
+                Ok(event) => adapter.on_event(&event.event),
                 // A lagged receiver missed events whose repos are unknown now.
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => return,
@@ -148,7 +148,7 @@ fn resolve_repo(state: &AppState, repo_path: &str) -> Option<RepoRef> {
 
 pub(crate) fn spawn(state: Arc<AppState>) {
     let gateway = state.gateway.gateway.clone();
-    let events = state.event_bus.subscribe();
+    let events = state.event_bus.subscribe_shared();
     let cleared = crate::accounts::subscribe_cleared();
     let resolver_state = state;
     let resolve: Resolver = Arc::new(move |path| resolve_repo(&resolver_state, path));

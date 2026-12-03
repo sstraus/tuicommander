@@ -18,9 +18,8 @@ pub(crate) async fn read_snapshot(
         GithubResource::Issue => "issues",
         GithubResource::PullRequest => "pulls",
     };
-    let value = api
-        .rest("GET", &format!("{endpoint}/{number}"), Value::Null)
-        .await?;
+    // A run starts pinned to this head: it must be GitHub's, not a cached one.
+    let value = api.read_current(&format!("{endpoint}/{number}")).await?;
     let snapshot = from_rest(repository, kind, &value)?;
     if snapshot.number != number {
         return Err("GitHub response number differs from requested resource".into());

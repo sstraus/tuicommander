@@ -1458,6 +1458,7 @@ pub(crate) async fn spawn_agent(
             // Build agent command
             let mut cmd = CommandBuilder::new(crate::windows_launch::resolve_launch_program(
                 &spawn_binary_path,
+                std::env::var_os("PATH").as_deref(),
             ));
             crate::pty::sanitize_pty_parent_env(&mut cmd);
 

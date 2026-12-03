@@ -315,10 +315,30 @@ const KNOWN_CAPABILITIES: &[&str] = &[
     "ui:file-preview",
 ];
 
+/// One plain directory name: no separator, no `.`/`..`, no root or drive prefix.
+fn is_single_path_segment(id: &str) -> bool {
+    if id.contains(['/', '\\']) {
+        return false;
+    }
+    let mut components = std::path::Path::new(id).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
 /// Validate a parsed manifest for required fields and sanity.
 fn validate_manifest(manifest: &PluginManifest, dir_name: &str) -> Result<(), String> {
     if manifest.id.is_empty() {
         return Err("id is empty".into());
+    }
+    // The id names the plugin directory on every install path, and the zip path passes
+    // the id itself as `dir_name`, so the equality below proves nothing there.
+    if !is_single_path_segment(&manifest.id) {
+        return Err(format!(
+            "id \"{}\" is not a single path segment",
+            manifest.id
+        ));
     }
     if manifest.id != dir_name {
         return Err(format!(
@@ -1077,6 +1097,23 @@ impl Drop for PreparedTarget {
     }
 }
 
+/// Refuse to install a folder over itself: `prepare_plugin_target` deletes the target
+/// before the copy reads the source.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+fn ensure_source_is_not_target(src_dir: &Path, manifest: &PluginManifest) -> Result<(), String> {
+    let target = plugins_dir().join(&manifest.id);
+    match (
+        std::fs::canonicalize(src_dir),
+        std::fs::canonicalize(&target),
+    ) {
+        (Ok(src), Ok(dst)) if src == dst => Err(format!(
+            "\"{}\" is already installed from this folder; choose a different source",
+            manifest.id
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Prepare the target plugin directory: backup data/, clean, create fresh dir.
 fn prepare_plugin_target(manifest: &PluginManifest) -> Result<PreparedTarget, String> {
     let root = plugins_dir();
@@ -1194,6 +1231,7 @@ pub async fn install_plugin_from_folder(
         .and_then(|n| n.to_str())
         .unwrap_or(&manifest.id);
     validate_manifest(&manifest, dir_name)?;
+    ensure_source_is_not_target(&src_dir, &manifest)?;
 
     let target = prepare_plugin_target(&manifest)?;
     copy_dir_recursive(&src_dir, &target.path)?;
@@ -1928,6 +1966,35 @@ mod tests {
         let mut m = valid_manifest("test");
         m.id = String::new();
         assert!(validate_manifest(&m, "test").is_err());
+    }
+
+    // Catches: a zip manifest id such as `.` or `../../x` reaching `remove_dir_all`
+    // outside plugins/ because `validate_manifest(m, &m.id)` is vacuous on that path.
+    #[test]
+    fn validate_rejects_an_id_that_is_not_one_path_segment() {
+        for id in [".", "..", "../../x", "a/b", "a\\b", "/etc/passwd", "C:\\x"] {
+            let m = valid_manifest(id);
+            assert!(
+                validate_manifest(&m, id).is_err(),
+                "id {id:?} must be rejected even when dir_name equals it"
+            );
+        }
+    }
+
+    // Catches: choosing the installed plugin directory as the install source, which
+    // `prepare_plugin_target` then deletes before the copy can read it.
+    #[test]
+    fn install_from_the_installed_plugin_directory_is_rejected() {
+        let home = tempfile::TempDir::new().unwrap();
+        let _guard = crate::config::set_config_dir_override(home.path().to_path_buf());
+        let installed = plugins_dir().join("test-plugin");
+        std::fs::create_dir_all(&installed).unwrap();
+        let elsewhere = home.path().join("src-copy");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let manifest = valid_manifest("test-plugin");
+
+        assert!(ensure_source_is_not_target(&installed, &manifest).is_err());
+        assert!(ensure_source_is_not_target(&elsewhere, &manifest).is_ok());
     }
 
     #[test]

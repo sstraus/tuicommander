@@ -3,7 +3,12 @@ use parking_lot::Mutex;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-const WINDOW: Duration = Duration::from_millis(100);
+/// How long after a keystroke the ticker treats output as its echo. The load
+/// floor in the ticker stays armed for the same window, so the two must agree.
+pub(super) const INPUT_WINDOW_MS: u64 = 150;
+const INPUT_WINDOW: Duration = Duration::from_millis(INPUT_WINDOW_MS);
+/// Rolling window of the off-tick wake quota.
+const QUOTA_WINDOW: Duration = Duration::from_millis(100);
 const BYPASS_SENDS: usize = 4;
 const MIN_SPACING: Duration = Duration::from_millis(8);
 
@@ -26,12 +31,22 @@ struct PriorityState {
 #[derive(Clone, Copy)]
 pub(super) struct PriorityRequest {
     output: u64,
+    /// Earliest off-tick wake that spacing and the rolling quota allow.
     pub(super) ready_at: Instant,
+    expires: Instant,
+}
+
+impl PriorityRequest {
+    /// The off-tick wake, if the quota admits one before the echo expires.
+    pub(super) fn wake_at(&self) -> Option<Instant> {
+        (self.ready_at < self.expires).then_some(self.ready_at)
+    }
 }
 
 impl PriorityState {
     fn request(&self, now: Instant, last_sent: Option<Instant>) -> Option<PriorityRequest> {
-        if !self.pending || now >= self.expires? {
+        let expires = self.expires?;
+        if !self.pending || now >= expires {
             return None;
         }
         let mut ready_at = now;
@@ -39,11 +54,12 @@ impl PriorityState {
             ready_at = ready_at.max(last + MIN_SPACING);
         }
         if let Some(oldest) = self.sent[0] {
-            ready_at = ready_at.max(oldest + WINDOW);
+            ready_at = ready_at.max(oldest + QUOTA_WINDOW);
         }
-        (ready_at < self.expires?).then_some(PriorityRequest {
+        Some(PriorityRequest {
             output: self.output,
             ready_at,
+            expires,
         })
     }
 }
@@ -56,8 +72,12 @@ impl InputFramePriority {
     pub(super) fn arm(&self, now: Instant) {
         let mut state = self.inner.lock();
         state.generation = state.generation.wrapping_add(1).max(1);
-        state.expires = Some(now + WINDOW);
-        state.pending = false;
+        // An earlier echo that is not sent yet keeps its exemption: only
+        // output left over from an expired window is dropped.
+        if state.expires.is_none_or(|end| now >= end) {
+            state.pending = false;
+        }
+        state.expires = Some(now + INPUT_WINDOW);
     }
 
     pub(super) fn generation(&self) -> u64 {
@@ -116,7 +136,43 @@ impl InputFramePriority {
         // Newer reader work can arrive while the old request is pending, so
         // applied() deliberately coalesces its wake. Keep its bounded retry on
         // the existing ticker rather than stranding it until a periodic tick.
-        state.request(now, Some(now)).map(|next| next.ready_at)
+        state
+            .request(now, Some(now))
+            .and_then(|next| next.wake_at())
+    }
+}
+
+/// What the ticker does with a dirty frame once the gate let it through.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FrameSend {
+    Wait,
+    /// `bypass` spends one off-cadence send from the rolling input quota.
+    Send {
+        bypass: bool,
+    },
+}
+
+/// The ticker's rate policy, separate from OS thread scheduling.
+///
+/// A periodic tick always carries a pending echo (output applied after input),
+/// so the rate floors never delay it by more than one tick. The rolling quota
+/// bounds only off-tick wakes, which a ready echo may take between ticks.
+/// Synchronized-update expiry is a protocol deadline and never waits either.
+pub(super) fn frame_send(
+    sync_timeout_flush: bool,
+    floor_pending: bool,
+    periodic_tick: bool,
+    echo: Option<PriorityRequest>,
+    now: Instant,
+) -> FrameSend {
+    let off_cadence = floor_pending || !periodic_tick;
+    if sync_timeout_flush || !off_cadence || (periodic_tick && echo.is_some()) {
+        return FrameSend::Send { bypass: false };
+    }
+    if echo.is_some_and(|request| request.ready_at <= now) {
+        FrameSend::Send { bypass: true }
+    } else {
+        FrameSend::Wait
     }
 }
 
@@ -217,7 +273,10 @@ mod tests {
         let at = now + Duration::from_millis(32);
         priority.arm(at);
         priority.applied(priority.generation(), at);
-        assert_eq!(priority.request(at, None).unwrap().ready_at, now + WINDOW);
+        assert_eq!(
+            priority.request(at, None).unwrap().ready_at,
+            now + QUOTA_WINDOW
+        );
     }
 
     #[test]
@@ -226,7 +285,7 @@ mod tests {
         let now = Instant::now();
         priority.arm(now);
         priority.applied(priority.generation(), now);
-        assert!(priority.request(now + WINDOW, None).is_none());
+        assert!(priority.request(now + INPUT_WINDOW, None).is_none());
     }
 
     /// Catches: a retained retry bypassing spacing, replenishing spent credits,
@@ -237,7 +296,7 @@ mod tests {
         for (spent, at_ms, expected_ms) in [
             (false, 32, Some(40)),
             (true, 32, Some(100)),
-            (false, 99, None),
+            (false, 145, None),
         ] {
             let priority = InputFramePriority::default();
             let start = Instant::now();
@@ -289,5 +348,92 @@ mod tests {
         let newer = priority.request(now, None).unwrap();
         assert_eq!(priority.sent(newer, now + MIN_SPACING, true), None);
         assert!(priority.request(now + MIN_SPACING, None).is_none());
+    }
+
+    fn ms(start: Instant, ms: u64) -> Instant {
+        start + Duration::from_millis(ms)
+    }
+
+    /// Spends the rolling quota with off-tick sends of output read after input.
+    fn spend_quota_with_output(priority: &InputFramePriority, start: Instant) {
+        for at in [0, 8, 16, 24].map(|t| ms(start, t)) {
+            priority.applied(priority.generation(), at);
+            let request = priority.request(at, None);
+            assert_eq!(
+                frame_send(false, false, false, request, at),
+                FrameSend::Send { bypass: true }
+            );
+            priority.sent(request.unwrap(), at, true);
+        }
+    }
+
+    /// Catches: agent output that arrives after the key spends the four
+    /// bypasses, so the echo then pays the 50 ms load floor.
+    #[test]
+    fn echo_frame_is_not_floored_after_output_spent_the_bypass_quota() {
+        let priority = InputFramePriority::default();
+        let start = Instant::now();
+        priority.arm(start);
+        spend_quota_with_output(&priority, start);
+        priority.applied(priority.generation(), ms(start, 45));
+        let tick = ms(start, 48);
+        // The last frame went out at +24 ms: a 50 ms floor is still pending.
+        let request = priority.request(tick, Some(ms(start, 24)));
+        assert_eq!(
+            frame_send(false, true, true, request, tick),
+            FrameSend::Send { bypass: false }
+        );
+    }
+
+    /// Catches: the exemption expiring at 100 ms while the 150 ms load floor
+    /// stays armed, so a late echo gets no priority at all.
+    #[test]
+    fn echo_late_in_the_throttle_window_is_not_floored() {
+        let priority = InputFramePriority::default();
+        let start = Instant::now();
+        priority.arm(start);
+        priority.applied(priority.generation(), ms(start, 120));
+        let tick = ms(start, 125);
+        let request = priority.request(tick, Some(ms(start, 100)));
+        assert_eq!(
+            frame_send(false, true, true, request, tick),
+            FrameSend::Send { bypass: false }
+        );
+    }
+
+    /// Catches: arm() clearing `pending`, so a second key cancels the
+    /// priority of the first key's echo that is not sent yet.
+    #[test]
+    fn second_key_keeps_the_first_echo_exempt() {
+        let priority = InputFramePriority::default();
+        let start = Instant::now();
+        priority.arm(start);
+        priority.applied(priority.generation(), ms(start, 10));
+        priority.arm(ms(start, 12));
+        let tick = ms(start, 16);
+        let request = priority.request(tick, Some(start));
+        assert_eq!(
+            frame_send(false, true, true, request, tick),
+            FrameSend::Send { bypass: false }
+        );
+    }
+
+    /// Catches: the echo exemption opening an unbounded off-tick frame burst.
+    #[test]
+    fn off_tick_wakes_stay_bounded_to_four_per_window() {
+        let priority = InputFramePriority::default();
+        let start = Instant::now();
+        priority.arm(start);
+        spend_quota_with_output(&priority, start);
+        let at = ms(start, 32);
+        // A new key must not replenish the quota either.
+        priority.arm(at);
+        priority.applied(priority.generation(), at);
+        let request = priority.request(at, Some(ms(start, 24)));
+        assert_eq!(frame_send(false, true, false, request, at), FrameSend::Wait);
+        assert_eq!(
+            frame_send(false, false, false, request, at),
+            FrameSend::Wait
+        );
     }
 }

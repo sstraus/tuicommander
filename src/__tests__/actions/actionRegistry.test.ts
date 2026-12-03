@@ -85,6 +85,7 @@ function createMockHandlers(): ShortcutHandlers {
 		openSecondaryWindow: vi.fn(),
 		toggleCommandOverview: vi.fn(),
 		openTasks: vi.fn(),
+		openBrowser: vi.fn(),
 		toggleComposePanel: vi.fn(),
 		detachActivityDashboard: vi.fn(),
 		toggleProcessManager: vi.fn(),

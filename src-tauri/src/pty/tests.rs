@@ -39,3 +39,6 @@ include!("claude_interrupt_tests.rs");
 include!("tool_readout_tests.rs");
 
 include!("ego_events_tests.rs");
+include!("session_inputs_tests.rs");
+include!("codex_stop_hook_tests.rs");
+include!("program_status_tests.rs");

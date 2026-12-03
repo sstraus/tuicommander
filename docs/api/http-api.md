@@ -468,6 +468,22 @@ resend the data. WebSocket input uses the same bound and closes the connection
 on a write error. Session close bypasses the writer and can terminate a blocked
 session.
 
+### Forward MCP Session Input
+
+```
+POST /sessions/:id/mcp-input
+Content-Type: application/json
+
+{ "input": "echo $HOME", "special_key": "enter", "wait_ms": 5000 }
+```
+
+The owning host runs MCP `session action=input` for a desktop that routes a
+remote session to it. The body holds the MCP arguments; the host sets `action`
+and `session_id` itself. It returns the native result: `{ "ok": true }`, the `wait_ms`
+read (`output`, `settled`, `truncated`), or `{ "error": ... }`. Unlike raw
+`/write`, the special key, agent input framing and `pty_description` keep their
+MCP meaning.
+
 ### Submit One Managed-Agent Reply
 
 ```
@@ -604,14 +620,6 @@ move history rows back onto the screen and make that concatenation overlap.
 `total_written` is the snapshot's total grid-row count for this format.
 
 `total_lines` in the response is a monotonically increasing counter — it never decreases when old lines are evicted from the buffer. Use it as a stable cursor for paginated reads. The `offset` parameter operates in the same coordinate space.
-
-### Kitty Protocol Flags
-
-```
-GET /sessions/:id/kitty-flags
-```
-
-Returns the current Kitty keyboard protocol flags (integer) for a session.
 
 ### Foreground Process
 
@@ -788,6 +796,26 @@ rename from subsequent OSC/intent titles; spawn-assigned and dynamic titles use
 ```
 DELETE /sessions/:id?cleanup_worktree=false
 ```
+
+## Browser tab: Chrome for Testing download
+
+`POST /browser/tabs/{id}/design` (IPC `browser_design`, body `{command}`) is Design Mode on the
+embedded tab: `{op:"state"}`, `{op:"arm", on}` (the next canvas click picks one element, then
+disarms), `{op:"comment", id, comment}`, `{op:"remove", id}`, `{op:"agents"}` (live agents of the
+tab's repository) and `{op:"send", sessionId}` (cards go through the `/design-mode/extension`
+`send` path: same scope check and Markdown idle gate). It answers `{armed, cards:[{id, tag,
+selector, url, comment}]}`; the same state is pushed as a `design` event on `browser-tab`.
+
+`POST /browser/chrome-download` (IPC `browser_chrome_download`) starts the consented
+download of Chrome for Testing and answers `null` at once; a second call while one runs
+does nothing. A platform without a build (linux arm64) answers an error string instead.
+The browser is used only when no installed Chrome, Edge or Chromium and no
+`TUIC_DESIGN_CHROME` override exists. Progress is a `browser-tab` event on tab id `"0"`
+(desktop `listen` and `/events` SSE): `{ type: "chrome_download", state, received, total, message? }`,
+`state` being `downloading`, `extracting`, `completed` or `failed` (`message` on failure).
+The list and the archive go through the provider gateway (`browser_cft.manifest`,
+`browser_cft.download`, `Provider::Generic`). Builds live under
+`<config>/browser/chrome-for-testing/<version>/`; older versions are pruned.
 
 ## Design Mode Endpoints
 
@@ -1013,7 +1041,7 @@ GET /events?types=repo-changed,pty-parsed&stream_id=<uuid>
 
 Browser clients share one reference-counted stream per backend URL per page across `listen()` and `subscribeEvents()`. Consumer-specific filtering and cleanup do not create extra connections. Reconnect and late filter installation finish before consumer snapshot resync. Two mobile tabs use two SSE connections, leaving ordinary HTTP/1.1 capacity; an unlimited number of tabs is not guaranteed.
 
-Broadcasts server-side events to all browser/mobile clients. Supports optional `?types=` query parameter for comma-separated event name filtering. Omitting `types` asks for every event; sending it empty is an empty allowlist and delivers none. Uses monotonic event IDs and 15-second keep-alive pings.
+Broadcasts server-side events to all browser/mobile clients. Supports optional `?types=` query parameter for comma-separated event name filtering. Omitting `types` asks for every event; sending it empty is an empty allowlist and delivers none. Uses monotonic event IDs and 15-second keep-alive pings. For each emitted event, the first SSE stream whose filter accepts it encodes the JSON. Other matching streams reuse that JSON. Events excluded by every stream are not encoded.
 
 `stream_id` is a client-chosen id for the connection. With one, `types` is only the
 *initial* filter and the client can widen it later on the same connection:
@@ -1081,7 +1109,8 @@ header on legacy initialize. For 2026-07-28 requests, `server/discover` and
 `tools/list` return `resultType: "complete"`, `ttlMs: 0`, and
 `cacheScope: "private"`; completed `tools/call` results, including tool-level
 errors, return `resultType: "complete"` without cache fields. Legacy result
-shapes are unchanged.
+shapes are unchanged. A `notifications/cancelled` notification receives
+`202 Accepted` with an empty body. This does not stop or retry an upstream tool.
 
 The native `session` tool includes `action=submit` for a managed-agent command
 and bounded terminal-movement receipt in that same JSON-RPC response. It is
@@ -1333,7 +1362,7 @@ normal server authentication; the local Unix socket remains trusted local IPC.
 | POST | `/repo/github-poller/set-issue-filter` | `{ "filter": "all" }` |
 | GET / POST | `/repo/github-poller/api-debug` | POST: `{ "enabled": false }` |
 
-Start cold-starts the poller without a WebView. An automation executor also starts polling its registered issue-intake allowlist without a client. Client path/filter changes do not replace this subscription; stop releases only client paths while intake is enabled. Intake paths use issue filter `all`, while other paths retain the client filter. Control delivery returns
+Start cold-starts the poller without a WebView. Start also sends the last successful PR and issue lists of its `paths` at once (`github-pr-update`, `github-issues-update`), so a client that subscribes while poll rounds fail is not blank. An automation executor also starts polling its registered issue-intake allowlist without a client. Client path/filter changes do not replace this subscription; stop releases only client paths while intake is enabled. Intake paths use issue filter `all`, while other paths retain the client filter. Control delivery returns
 `{"ok":true}` or an error when no poller accepts the command. API-debug reads
 return `{"enabled":false}` (or true); writes also return `ok`. Repository status
 is read through `/repo/github?path=...`; there is no separate poller-status route.
@@ -1424,6 +1453,17 @@ Content-Type: application/json
 ```
 
 `action` is `repair` (run `git worktree repair <path>` from the main checkout; the checkout folder must exist) or `prune` (drop the registration of a deleted folder; no files are deleted). The path must be a current `missing` worktree diagnostic of the repo, otherwise 400. Same operation as the `resolve_worktree_diagnostic_cmd` command.
+
+### Reattach or remove a detached checkout
+
+```
+POST /repo/detached-worktree/resolve
+Content-Type: application/json
+
+{ "repoPath": "/path/to/repo", "worktreePath": "/path/to/checkout", "action": "remove", "branch": "saved-work", "allowUnreferencedHead": false }
+```
+
+`action` is `reattach` (requires `branch`; runs `git checkout -b <branch>` in the checkout) or `remove` (`git worktree remove` without force). For `remove`, an optional `branch` first saves HEAD in that branch. Without it, when no branch, remote branch or tag contains HEAD, the response is `{"outcome":"head_not_on_any_ref","head":"<sha>"}` and nothing is removed, unless `allowUnreferencedHead` is true. Success returns `{"outcome":"reattached"}` or `{"outcome":"removed"}`. The path must be a current detached checkout of the repo, otherwise 400. Same operation as the `resolve_detached_worktree_cmd` command.
 
 ### Merge PR via GitHub
 
@@ -1555,6 +1595,15 @@ under `/repo/`.
 
 `GET /config/agents/{agent}/native-status-signals` returns `{ "enabled": boolean }`. `PUT` accepts the same boolean field for Claude or Codex and changes launch behavior for new sessions only. The existing `/hook-instrumentation` route remains the explicit global installer. Codex installation attempts exact native trust and preserves successful file installation if normal review remains necessary. Hook-state GET returns `{ "state": "reviewRequired" }` when canonical Codex files lack verified current native trust; `installed` requires CLI readback. Status reads never grant trust.
 
+### List Agent Run Configurations
+
+`GET /agent/run-configs` returns this host's saved profiles for known agent types,
+sorted by profile name. Each array entry contains `agent`, `name`, `model`,
+`is_default` and `when_to_use`. An unset model or note is `null`. Profiles
+for agents hidden in the sidebar are included. The desktop server and
+`tuic-remote` serve this route, and Tauri IPC `list_agent_run_configs` returns
+the same array.
+
 ### No provider keyring routes
 
 `/config/provider-key*`, `/config/slot-test` and `/config/ollama-models` were
@@ -1670,11 +1719,14 @@ Different repository/group IDs and independent order membership changes
 compose; incompatible changes to the same record return `409 Conflict` and a
 malformed or unversioned delta returns `400 Bad Request`.
 
-A `PUT` that actually moves the document broadcasts a payload-free
-`repositories-changed` SSE event (subscribe with `GET /events?types=repositories-changed`)
-so the other clients re-read the document instead of saving over it from a stale
-baseline. A delta that was already applied changes nothing on disk and is not
-announced. See `docs/backend/config.md` for what a receiving client is allowed to
+A successful `PUT` returns `{ "generation": <n> | null }`, the same reply as
+desktop `save_repositories`. A `PUT` that actually moves the document broadcasts
+`repositories-changed` `{ "generation": <n> }` and the `repositories_registration`
+`settings-changed` notice with the same generation (subscribe with
+`GET /events?types=repositories-changed`), so the other clients re-read the
+document once instead of saving over it from a stale baseline, and the writer
+skips the echo of its own save. A delta that was already applied changes nothing
+on disk, is not announced, and returns `"generation": null`. See `docs/backend/config.md` for what a receiving client is allowed to
 adopt.
 
 ### Stale-temp Repository Repair (#763-d219)
@@ -1955,10 +2007,11 @@ GET  /fs/read-external?path=/absolute/path/to/file
 POST /fs/write         { "repoPath": "...", "file": "...", "content": "..." }
 POST /fs/markdown-review-lines { "path": "/abs/review.md", "baseline": "...", "expected": "..." } -> "3, 7-9" | null
 POST /fs/write-if-unchanged { "repoPath": "...", "file": "...", "expected": "...", "content": "..." } -> true | false (false: disk text differs from `expected`, nothing written)
+POST /fs/create-file   { "repoPath": "...", "file": "..." }   (create_file; 500 when the path exists)
 POST /fs/mkdir         { "repoPath": "...", "dir": "..." }
 POST /fs/delete        { "repoPath": "...", "path": "..." } # removes final symlink itself, even when dangling
 POST /fs/rename        { "repoPath": "...", "from": "...", "to": "..." }
-POST /fs/copy          { "repoPath": "...", "from": "...", "to": "..." }
+POST /fs/copy          { "repoPath": "...", "from": "...", "to": "..." }   # /fs/rename, /fs/copy, /fs/copy-abs, /fs/move-abs answer 500 "Destination already exists: <path>" and change nothing when the destination exists
 POST /fs/gitignore     { "repoPath": "...", "pattern": "..." }
 GET  /fs/resolve-terminal-path?cwd=/repo&candidate=src/x.ts   -> ResolvedFilePath | null
 POST /fs/resolve-terminal-paths { "cwd": "/repo", "candidates": [...] } -> (ResolvedFilePath | null)[]
@@ -2769,8 +2822,11 @@ Returns list of managed worktrees.
 POST /worktrees
 Content-Type: application/json
 
-{ "base_repo": "/path", "branch_name": "feature-x", "base_ref": "main" }
+{ "base_repo": "/path", "branch_name": "feature-x", "base_ref": "main", "create_branch": true }
 ```
+
+`create_branch` is optional and defaults to `true`. `false` checks out an existing
+local branch instead of creating one; `base_ref` is then ignored.
 
 `base_repo` must be an absolute, normalized path. The route rejects invalid paths
 before invoking git, matching MCP `repo action=worktree_create` validation.
@@ -2846,10 +2902,11 @@ placement on restart; an inactive caller does not change the current selection.
 ### Worktrees Base Directory
 
 ```
-GET /worktrees/dir
+GET /worktrees/dir?repoPath=/path/to/repo
 ```
 
-Returns the base directory where worktrees are created.
+Returns `{ "dir": "<path>" }`, the base directory where worktrees are created.
+`repoPath` is optional; with it, the repository's own worktree storage setting applies.
 
 ### Get Worktree Paths
 
@@ -2879,7 +2936,7 @@ for commits absent from its remote-tracking branches. `commit_status` is
 satisfies the same ancestry check as `merged` while having merged nothing.
 `removal_safety` is `safe`, `requires_force`, or `unknown`. An inspection
 failure is returned as an `unknown` verdict and must never be treated as zero or
-safe. A missing registered checkout returns `missing_checkout: true`, `dirty_files: null`, no fingerprint, and `requires_force`; unknown ids remain `unknown`. The response also includes `archive_checklist` (`checks: [{ passed, label }]`, `can_delete`, `archive_explanation`, `delete_explanation`), `untracked_files`, `copied_files` (path and classification; legacy untracked paths use `uncertain-no-copy-proof`), `live_sessions` with names, and `warnings` for removal review. This is the HTTP twin of `get_workspace_lifecycle`.
+safe. A missing registered checkout returns `missing_checkout: true`, `dirty_files: null`, no fingerprint, and `requires_force`; unknown ids remain `unknown`. The response also includes `archive_checklist` (`checks: [{ passed, label }]`, `can_delete`, `archive_explanation`, `delete_explanation`), `untracked_files`, `copied_files` (path and classification; legacy untracked paths use `uncertain-no-copy-proof`), `live_sessions` with names, and `warnings` for removal review. The preview can offer Delete for active PTYs that must be closed before the removal request; the removal endpoint still rejects any remaining live session. This is the HTTP twin of `get_workspace_lifecycle`.
 
 ### Generate Worktree Name
 
@@ -3044,18 +3101,21 @@ POST   /acp/connections/{connection_id}/kill                                    
 POST   /acp/connections/{connection_id}/reconnect                {root}                    -> AcpConnectionSnapshot
 GET    /acp/connections/{connection_id}/sessions?cwd=&cursor=                              -> ListSessionsResponse
 POST   /acp/connections/{connection_id}/sessions                 {authority}               -> AcpAttachmentSnapshot
-POST   /acp/connections/{cid}/sessions/{session_id}/load         {authority}               -> AcpAttachmentSnapshot
+POST   /acp/connections/{cid}/sessions/{session_id}/load         {authority}               -> AcpAttachmentSnapshot (v2: session/resume with replayFrom start; a failed replay sets replayTruncated)
 POST   /acp/connections/{cid}/sessions/{session_id}/resume       {authority}               -> AcpAttachmentSnapshot
 POST   /acp/connections/{cid}/sessions/{session_id}/fork         {authority}               -> AcpAttachmentSnapshot
 DELETE /acp/connections/{cid}/sessions/{session_id}                                        -> null
 POST   /acp/connections/{cid}/sessions/{session_id}/close                                  -> null
 POST   /acp/connections/{cid}/sessions/{session_id}/viewed-repo  {viewedRepo: string|null} -> null (live speech context; no prompt)
-POST   /acp/connections/{cid}/sessions/{session_id}/prompt       {prompt:[ContentBlock], viewedRepo?}   -> AcpTurnId
+POST   /acp/connections/{cid}/sessions/{session_id}/prompt       {prompt:[ContentBlock], viewedRepo?, idempotencyKey?}   -> AcpTurnId (a prompt during a turn joins it; resend idempotencyKey to retry one submission)
 POST   /acp/connections/{cid}/sessions/{session_id}/cancel                                 -> null
-DELETE /acp/connections/{cid}/sessions/{session_id}/queue/{turn_id}                       -> null
-POST   /acp/connections/{cid}/sessions/{session_id}/queue/{turn_id}/recall                -> string (full text, text-only prompts; refusal leaves queue unchanged)
+DELETE /acp/connections/{cid}/sessions/{session_id}/queue/{turn_id}                       -> invalid_input (ACP v2 keeps no client prompt queue)
+POST   /acp/connections/{cid}/sessions/{session_id}/tool-calls/{tool_call_id}/cancel      -> null (ACP v2 tool_call/cancel; the turn goes on)
+POST   /acp/connections/{cid}/sessions/{session_id}/queue/{turn_id}/recall                -> invalid_input (ACP v2 keeps no client prompt queue)
+POST   /acp/connections/{cid}/sessions/{session_id}/queue/{turn_id}/steer                 -> invalid_input (ACP v2 keeps no client prompt queue)
 POST   /acp/connections/{cid}/sessions/{session_id}/config       {configId, value}         -> [SessionConfigOption]
 POST   /acp/connections/{cid}/sessions/{session_id}/pause        {requestId}               -> EgoHoldResponse
+POST   /acp/connections/{cid}/sessions/{session_id}/retry-provider (no body)               -> EgoRetryResponse
 POST   /acp/connections/{cid}/sessions/{session_id}/resume-turn  {requestId}               -> EgoHoldResponse
 POST   /acp/connections/{cid}/sessions/{session_id}/compact      {requestId}               -> EgoCompactResponse
 GET    /acp/connections/{connection_id}/interactions                                       -> [AcpPendingInteraction]
@@ -3178,7 +3238,7 @@ session and request it is about.
 
 ## ego Command Line (`mcp_http/ego_routes.rs`)
 
-`EgoProviders` from `/ego/providers` and `/ego/providers/model` can include an optional `diagnostic` string. Health failures do not turn successful config/model reads into HTTP errors; valid doctor exit-1 JSON is still consumed. Without usable credential evidence, provider credentials are `unknown`.
+`EgoProviders` from `/ego/providers` and `/ego/providers/model` can include an optional `diagnostic` string. Health failures do not turn successful config/model reads into HTTP errors; valid doctor exit-1 JSON is still consumed. Without usable credential evidence, provider credentials are `unknown`. If ego rejects the full catalogue because multiple accounts match, the host retries with the configured default model’s provider and reports the limited catalogue in `diagnostic`.
 
 The browser half of the dedicated ego configuration commands — what the Settings →
 AI Chat page reads and writes. Same field names, same response body, same error
@@ -3326,9 +3386,11 @@ OSC 133 event `line` and hook-generated `UserInput.line` are eviction-stable all
 
 `GET /config/telegram` mirrors `telegram_settings`. Its `pairing_pending` flag indicates whether the one-use pairing file still exists; the frontend clears its local pairing hint when this is false. `recent_events` is a memory-only newest-first list of at most 20 events in this process: `{id,time,direction,kind,outcome,preview}`. Time is epoch milliseconds; previews are redacted before truncation to 60 Unicode characters. This list is not persisted or shared with another process. `PUT /config/telegram` accepts `{ "change": { "action": "..." } }` and mirrors `telegram_setup`, including token replacement/check, one-use pairing, typed chat IDs and enable/target updates. Both routes require local access or the existing authenticated remote session. The read response contains only `token_set`, never the token. Chat IDs are decimal strings. `polling_owner` is `this_app`, `tuic_remote`, `desktop`, `another_process` (an older owner), or null when disconnected; the name is relative to the process serving the snapshot.
 
-The ACP session fork route accepts optional `atMessageId` beside `authority`. It is forwarded as `_meta.ego.atMessageId` only when ego advertises `sessionCapabilities.fork._meta.ego.atMessage`; unsupported agents are refused. For a busy source without an explicit cutoff, the actor selects the last successful completed turn observed on that connection. No verified cutoff returns an error without sending a tip fork. Failed and cancelled turns do not replace the saved boundary. Ego validates every explicit cutoff against durable successful-turn history.
+The prompt response identifies the host turn at dispatch, not successful admission of the submission. If a caller supplied an `idempotencyKey`, the ACP stream includes it on that request’s `promptAccepted`, `promptRefused`, or pre-admission `turnFailed` event. Match it with the event’s connection and session; multiple submissions can share one turn ID.
 
-The host ACP session list gathers all ego pages before ordering ancestry. Each row retains `_meta.ego.lineage` and adds `_meta.tuicommander.lineageDepth`; placeholder rows for deleted parents add `_meta.tuicommander.deleted=true`. The response has no continuation cursor after collecting the pages.
+The ACP session fork route accepts optional `atMessageId` beside `authority`. It is forwarded as `_meta["it.straus.ego/atMessageId"]` only when ego advertises `sessionCapabilities.fork._meta["it.straus.ego/atMessage"]`; unsupported agents are refused. For a busy source without an explicit cutoff, the actor selects the last successful completed turn observed on that connection. No verified cutoff returns an error without sending a tip fork. Failed and cancelled turns do not replace the saved boundary. Ego validates every explicit cutoff against durable successful-turn history.
+
+The host ACP session list gathers all ego pages before ordering ancestry. Each row retains `_meta["it.straus.ego/lineage"]` and adds `_meta.tuicommander.lineageDepth`; placeholder rows for deleted parents add `_meta.tuicommander.deleted=true`. The response has no continuation cursor after collecting the pages.
 
 ### Provider gateway diagnostics
 
@@ -3701,6 +3763,8 @@ Both the desktop HTTP server and headless `tuic-remote` register this route thro
 
 POST `/settings/action` accepts the Rust-generated settings envelope directly, identical to IPC `settings_action` request and MCP settings arguments. It requires local or authenticated access. Describe is bounded to 128 fields per page. Owner edits require explicit target and expectedRevision; structured errors contain no input values. The owner inventory is complete; the same gate rejects future unresolved gaps. Typed workflows use `{action:"perform",target:{kind:"machine"},store,operation}`. The store selects the Rust operation DTO: github_accounts, ego (also expectedRevision), upstreams, connections, circleci, telegram, and voice in dictation builds. Dynamic-choice describe/refresh uses target, store and paths; catalogue describe uses bounded filters instead.
 
+A revision-checked `patch` to the machine `agents` store can `create` the first record at `/agents/<known-agent>/run_configs`. The host initializes missing agent settings in the same transaction; unknown agent types are not initialized.
+
 Gated HTTP and IPC edits return `confirmation_required` with `proposalId` and do not write.
 Confirmation applies only when a change adds authority: enabling or widening a listener, loosening authentication, replacing TLS material or weakening TLS, enabling the relay or changing its destination, adding or replacing an executable, launcher argument or stdio upstream command, and adding a tunnel forward or auto-connect. Narrowing, disabling, lowering a timeout and no-op edits apply directly. The owner's own Settings window (the native `settings_action` command) applies every edit directly; HTTP, MCP and other native callers get the proposal flow. No request field can claim owner-window intent.
 Replay the exact original edit with `approval: "<proposalId>"` and `confirm: true`.
@@ -4014,7 +4078,7 @@ API-equivalent estimates. `observed_at_ms` for ego is report creation, not lates
 settlement. Remote sessions are forwarded to their owning daemon or are unavailable.
 The request is bounded to 30 seconds locally; ego stdout is capped at 4 MiB.
 
-Worktree discovery diagnostics (#2157): `/repo/structure` and `/repo/summary` also return `worktree_diagnostics: Array<{path: string, branch: string | null, state: "missing" | "duplicate_branch", guidance: string}>`. These records have no workspace ID and cannot select a branch workspace. `/worktrees/paths` remains a branch map with the same deterministic primary path used by lifecycle resolution. Discovery failures return errors and are not cached as empty inventories. MCP repository list entries expose discovery failures as `worktree_error`; ACP workspace resource entries use `worktreeError`.
+Worktree discovery diagnostics (#2157): `/repo/structure` and `/repo/summary` also return `worktree_diagnostics: Array<{path: string, branch: string | null, state: "missing" | "duplicate_branch", guidance: string}>`. These records have no workspace ID and cannot select a branch workspace. `/worktrees/paths` remains a branch map with the same deterministic primary path used by lifecycle resolution. Discovery failures return errors and are not cached as empty inventories. MCP repository list entries expose discovery failures as `worktree_error`; ACP workspace resource entries use `worktreeError`. For a repository registered under a remote connection, MCP `repo action=list` reads `branch`, `status`, `is_git_repo` and `worktrees` from the owning daemon (`GET /repo/info`, `GET /worktrees/paths`), never from local git. A disconnected or failing daemon gives `status: "unavailable"` with `remote_error`. Remote rows carry no `ahead`/`behind`.
 
 Unavailable detached registrations are excluded from automatic orphan cleanup in both Ask and On modes, including the Ask countdown. They remain repair diagnostics until restored or explicitly removed. Safe-only removal rechecks availability, so a directory moved after assessment cannot be pruned automatically. Explicit user-confirmed removal remains available.
 
@@ -4075,7 +4139,9 @@ resolved, and incomplete trailing prefixes are discarded at teardown. See
 
 ## Archive retention cleanup
 
-`POST /worktrees/archive-retention` accepts `{ "repoPath": "/absolute/repository" }` and returns `{ "deleted": ["archive-name"], "kept": ["archive-name: reason"] }`. The host resolves retention from its repository settings; no threshold is accepted from the caller. Desktop IPC uses the identical result via `sweep_archive_retention`. It deletes only recorded eligible completed archives under `__archived/`, with live-session checks and non-force Git removal; commit archive refs remain.
+`POST /worktrees/archive-retention` accepts `{ "repoPath": "/absolute/repository" }` and returns `{ "deleted": ["archive-name"], "kept": ["archive-name: reason"] }`. The host resolves retention from its repository settings; no threshold is accepted from the caller. Desktop IPC uses the identical result via `sweep_archive_retention`. It deletes only recorded eligible completed archives under `__archived/`, with live-session checks and non-force Git removal; commit archive refs remain. Ignored files do not keep an archive.
+
+`GET /worktrees/archived?repoPath=/absolute/repository` lists every checkout under `__archived/` as `{ path, name, branch, size_bytes, status, changed_entries, ignored_entries, non_build_ignored, non_build_ignored_entries, cow_clone_ignored, cow_clone_ignored_entries, identical_to_main_ignored, identical_to_main_ignored_entries, blocked }` (`non_build_ignored` names up to 20 ignored paths outside `target`, `node_modules`, `dist`, `build` and `.tmp` directories that hold data of their own; `cow_clone_ignored` names up to 20 such paths that are unmodified copy-on-write clones and share every block; `identical_to_main_ignored` names up to 20 such paths that own their blocks but are byte for byte the same path in the main checkout) (`blocked` is null when removal would proceed). `POST /worktrees/archived/remove` accepts `{ "repoPath": "/absolute/repository", "paths": ["…/__archived/name"] }`, rechecks each path (changes, locks, live sessions, index flags, detached commits on no ref), removes it without force and returns `{ "removed": [...], "failed": [{ "path": "...", "error": "..." }] }`. Branches and archive refs are kept. Desktop IPC: `list_archived_worktrees`, `remove_archived_worktrees`.
 
 ### AI Chat voice targets
 
@@ -4106,6 +4172,15 @@ interrupted and `needs_you` runs do not trigger this option. Idle is not complet
 The option never removes a worktree or branch and never closes sibling sessions
 in an existing checkout. Worktree removal remains a separate explicit
 `cleanup_worktree` action with its existing safety checks.
+
+When the run session still parents a live managed child at completion, the close
+waits: a child must be able to report its RESULT to the run. TUIC closes the run
+session later, through the same session-close path, once it has no live child,
+its agent is idle or completed, and its inbox has no unread peer mail (TUIC
+lifecycle notices do not count). A line submitted to the run session after
+completion, by a human or a coordinator, means the session was taken over: the
+deferred close is cancelled and the session stays open. The pending close lives
+in memory only; after a restart nothing closes the session.
 
 ### AI Chat message actions
 
@@ -4141,6 +4216,8 @@ and current Operator. Exact retries preserve the original binding. Published
 constant verification requests select installed check names; start JSON does not.
 
 `POST /workflows/neutral/action?path=<project>` accepts the same `NeutralAction` as desktop IPC; the JSON body is the action itself. Local/authenticated guard, closed request fields, snake_case `{type,value}` replies, cursor-based inspection and lifecycle SSE are shared. See [neutral transport](../backend/workflows.md#neutral-workflow-transport-015).
+
+For `save_script` (immutable script-source capture), see the [shared action contract](../backend/workflows.md#register-a-script-source).
 
 Status codes of `POST /workflows/neutral/action`. The error body is always `{"error": "<text>"}`, and MCP returns the same text:
 
@@ -4184,7 +4261,7 @@ See [trigger admission](../backend/workflow-trigger-admission.md#scheduled-neutr
 
 ### Provider quota registry
 
-- `GET /provider-quotas` returns the current registry views without a network read.
+- `GET /provider-quotas` returns the current registry views, including host-default CLI accounts and named ego accounts observed by the scheduler, without a network read.
 - `GET /sessions/{session_id}/quota-binding` returns the subscription key for the session, or `null`.
 - `POST /provider-quotas/refresh` accepts `{ "key": { "owner": "…", "provider": "…", "credential": "…" } }` and returns the updated view. An ego named-account key also includes `"connection": "<stable account ID>"`; `provider` stays the vendor. Missing/null connection identifies a legacy credential. Preserve this field in refresh requests and cache keys, as in binding and quota events. The registry limits forced refresh to once per minute per key; an early request returns an error with the retry time.
 - Each quota view includes `session_ids`, the initial client binding inventory for its key.

@@ -88,7 +88,7 @@ const graph = () => screen.getByRole("region", { name: "Neutral control graph" }
 it("registers a published workflow through the backend and places it on the graph", async () => {
 	render(() => <NeutralDesigner project="/repo" />);
 	fireEvent.click(await screen.findByRole("button", { name: "Add as subflow: Lint & test · revision 2" }));
-	await waitFor(() => expect(within(graph()).getByText("lint-test-r2 1")).toBeInTheDocument());
+	await waitFor(() => expect(within(graph()).getByText("lint-test-r2")).toBeInTheDocument());
 	const save = calls.filter((action) => action.action === "save_subflow");
 	// One registration naming the exact publication; no hash is sent from the client.
 	expect(save).toEqual([
@@ -105,6 +105,6 @@ it("reuses the operation already pinned to that revision instead of registering 
 	activities = [registered(1)];
 	render(() => <NeutralDesigner project="/repo" />);
 	fireEvent.click(await screen.findByRole("button", { name: "Add as subflow: Lint & test · revision 2" }));
-	await waitFor(() => expect(within(graph()).getByText("lint-test-r2 1")).toBeInTheDocument());
+	await waitFor(() => expect(within(graph()).getByText("lint-test-r2")).toBeInTheDocument());
 	expect(calls.some((action) => action.action === "save_subflow")).toBe(false);
 });

@@ -3,6 +3,7 @@ import { neutralClient } from "../components/WorkflowDesigner/neutralClient";
 import type { Approval, Inspection } from "../components/WorkflowDesigner/neutralInspectionTypes";
 import { invoke } from "../invoke";
 import { subscribeEvents, type Unsubscribe } from "../transport";
+import { randomUuid } from "../utils/randomId";
 import { activityStore } from "./activityStore";
 import { appLogger } from "./appLogger";
 import { notificationsStore } from "./notifications";
@@ -25,7 +26,8 @@ export const workflowApprovals = {
 	open: setSelected,
 };
 let subscriptionEpoch = 0;
-const generations = new Map<string, number>();
+/** One inspect per run at a time; events that arrive meanwhile ask for one more. */
+const refreshes = new Map<string, { again: boolean; done: Promise<void> }>();
 
 function report(cause: unknown) {
 	appLogger.warn("app", "Could not refresh workflow approvals", cause);
@@ -88,32 +90,87 @@ function apply(project: string, run: string, inspection: Inspection) {
 		if (!selected()) open();
 	}
 }
-export async function refreshWorkflowApproval(project: string, run: string) {
+/** Remove every approval, activity item and toast whose id `matches`. */
+function clearApprovals(matches: (id: string) => boolean) {
+	const ids = new Set([...activityStore.getActive().map((item) => item.id), ...pending().map((q) => q.id)]);
+	for (const id of ids)
+		if (matches(id)) {
+			activityStore.removeItem(id);
+			toastsStore.removeGroup(id);
+		}
+	setPending((all) => all.filter((q) => !matches(q.id)));
+	if (selected() && !pending().some((q) => q.id === selected())) setSelected(pending()[0]?.id);
+}
+export function refreshWorkflowApproval(project: string, run: string): Promise<void> {
 	const key = `${project}:${run}`;
-	const generation = (generations.get(key) ?? 0) + 1;
-	generations.set(key, generation);
-	const epoch = subscriptionEpoch;
-	const result = await neutralClient(() => project)(
-		{ action: "inspect", run_id: run, after_sequence: 0, limit: 1 },
-		"inspection",
-	);
-	if (epoch === subscriptionEpoch && generations.get(key) === generation) apply(project, run, result);
+	const running = refreshes.get(key);
+	if (running) {
+		running.again = true;
+		return running.done;
+	}
+	const entry = { again: false, done: Promise.resolve() };
+	entry.done = (async () => {
+		try {
+			let failure: { cause: unknown } | undefined;
+			do {
+				entry.again = false;
+				const epoch = subscriptionEpoch;
+				try {
+					const result = await neutralClient(() => project)(
+						{ action: "inspect", run_id: run, after_sequence: 0, limit: 1 },
+						"inspection",
+					);
+					failure = undefined;
+					if (epoch === subscriptionEpoch) apply(project, run, result);
+				} catch (cause) {
+					// A queued refresh still runs: only the outcome of the last inspect counts.
+					failure = { cause };
+				}
+			} while (entry.again);
+			if (failure) throw failure.cause;
+		} finally {
+			refreshes.delete(key);
+		}
+	})();
+	refreshes.set(key, entry);
+	return entry.done;
 }
 async function restore(epoch: number) {
 	await activityStore.hydrate();
 	if (epoch !== subscriptionEpoch) return;
 	const document = await invoke<{ repos?: Record<string, { path?: string }> }>("load_repositories");
-	for (const project of Object.keys(document?.repos ?? {})) {
+	if (epoch !== subscriptionEpoch) return;
+	const projects = Object.keys(document?.repos ?? {});
+	// A persisted approval of a project no longer registered is never inspected again.
+	// A document without a repository map says nothing about which projects exist.
+	if (document?.repos)
+		clearApprovals(
+			(id) => id.startsWith("workflow-approval:") && !projects.some((p) => id.startsWith(`workflow-approval:${p}:`)),
+		);
+	for (const project of projects) {
 		if (epoch !== subscriptionEpoch) return;
 		try {
 			const runs = await neutralClient(() => project)({ action: "list_runs" }, "runs");
 			if (epoch !== subscriptionEpoch) return;
 			const waiting = new Set(runs.filter((r) => r.waiting_on_approval).map((r) => r.id));
-			for (const old of pending().filter((q) => q.project === project)) waiting.add(old.run);
+			const remembered = new Set<string>();
+			for (const old of pending().filter((q) => q.project === project)) remembered.add(old.run);
 			const prefix = `workflow-approval:${project}:`;
 			for (const item of activityStore.getActive())
-				if (item.id.startsWith(prefix)) waiting.add(item.id.slice(prefix.length).split(":")[0]);
-			await Promise.all([...waiting].map((id) => refreshWorkflowApproval(project, id)));
+				if (item.id.startsWith(prefix)) remembered.add(item.id.slice(prefix.length).split(":")[0]);
+			await Promise.all([
+				...[...waiting].map((id) => refreshWorkflowApproval(project, id)),
+				// A remembered run the backend no longer reports waiting and cannot inspect
+				// was purged: nothing else would ever clear its non-dismissible item.
+				...[...remembered]
+					.filter((id) => !waiting.has(id))
+					.map((id) =>
+						refreshWorkflowApproval(project, id).catch((cause) => {
+							if (epoch === subscriptionEpoch) clearApprovals((itemId) => itemId.startsWith(`${prefix}${id}:`));
+							report(cause);
+						}),
+					),
+			]);
 		} catch (cause) {
 			report(cause);
 		}
@@ -146,7 +203,11 @@ export async function subscribeWorkflowApprovals(): Promise<Unsubscribe> {
 		stop();
 	};
 }
-export async function answerWorkflowApproval(question: WorkflowApproval, accept: boolean): Promise<void> {
+export async function answerWorkflowApproval(
+	question: WorkflowApproval,
+	accept: boolean,
+	reason?: string,
+): Promise<void> {
 	const { approval, project, run, sequence } = question;
 	const call = neutralClient(() => project);
 	try {
@@ -155,20 +216,20 @@ export async function answerWorkflowApproval(question: WorkflowApproval, accept:
 				? {
 						action: "operator_answer",
 						run_id: run,
-						command_id: crypto.randomUUID(),
+						command_id: randomUuid(),
 						expected_sequence: sequence,
 						key: approval.key,
 						revision: approval.question.revision,
 						answer: {
 							request: approval.operator_request,
 							accept,
-							reason: accept ? "Approved by user" : "Declined by user",
+							reason: reason ?? (accept ? "Approved by user" : "Declined by user"),
 						},
 					}
 				: {
 						action: "answer",
 						run_id: run,
-						command_id: crypto.randomUUID(),
+						command_id: randomUuid(),
 						expected_sequence: sequence,
 						key: approval.key,
 						revision: approval.question.revision,

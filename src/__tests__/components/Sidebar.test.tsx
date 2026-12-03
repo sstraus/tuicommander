@@ -145,7 +145,11 @@ vi.mock("../../stores/userActivity", () => ({
 // Mock PrDetailPopover to avoid cascading store dependencies
 vi.mock("../../components/PrDetailPopover/PrDetailPopover", () => ({
 	PrDetailPopover: (props: { repoPath: string; branch: string; onClose: () => void }) => (
-		<div data-testid="pr-detail-popover" data-branch={props.branch} data-repo={props.repoPath} />
+		<div data-testid="pr-detail-popover" data-branch={props.branch} data-repo={props.repoPath}>
+			<button type="button" onClick={() => props.onClose()}>
+				Close PR details
+			</button>
+		</div>
 	),
 }));
 
@@ -447,8 +451,8 @@ describe("Sidebar", () => {
 		});
 	});
 
-	// Catches detached metadata being omitted, made selectable, or hidden without a folded count.
-	it("renders detached checkouts without branch actions and keeps a folded indicator", () => {
+	// Catches detached metadata being omitted, a row click opening a branch, or the row hidden without a folded count.
+	it("renders detached checkouts that never open a branch on click and keeps a folded indicator", () => {
 		const detached = {
 			path: "/external/detached-checkout",
 			head: "abcdef0123456789",
@@ -462,10 +466,9 @@ describe("Sidebar", () => {
 		const row = view.getByTestId("detached-worktree");
 		expect(row).toHaveTextContent("detached-checkout");
 		expect(row).toHaveTextContent("abcdef0 detached");
-		expect(row.getAttribute("data-tooltip")).toContain(detached.path);
-		expect(row.querySelector("button")).toBeNull();
+		expect(row.querySelector("[data-tooltip]")?.getAttribute("data-tooltip")).toContain(detached.path);
 		expect(row.getAttribute("tabindex")).toBeNull();
-		fireEvent.click(row);
+		fireEvent.click(row.querySelector("[data-tooltip]") as HTMLElement);
 		expect(onBranchSelect).not.toHaveBeenCalled();
 		view.unmount();
 		setRepos({ "/repo1": makeRepo({ expanded: false, detachedWorktrees: [detached] }) });
@@ -784,6 +787,27 @@ describe("Sidebar", () => {
 			fireEvent.click(summaries[0].querySelector("[data-testid='merged-clean']")!);
 			expect(onRemoveBranch).toHaveBeenCalledExactlyOnceWith("/repo1", "feat");
 		});
+		// Catches: the Merged pill in the wrapping facts row being display-only or selecting the branch.
+		it("starts removal from the Merged pill in a full rich row", () => {
+			const lifecycleStatus = { dirtyFiles: 2, commitStatus: "merged", removalSafety: "destructive" };
+			const merged = richBranch({ branchName: "fix/a-long-merged-branch-with-a-live-session", lifecycleStatus });
+			const main = richBranch({ workspaceId: "main", branchName: "main", isMain: true, worktreePath: "/repo1" });
+			setRepos({ "/repo1": makeRepo({ workspaces: { main, feat: merged } }) });
+			const onRemoveBranch = vi.fn();
+			const onBranchSelect = vi.fn();
+			const { container } = render(() => <Sidebar {...defaultProps({ onRemoveBranch, onBranchSelect })} />);
+			const pill = container.querySelector<HTMLElement>(".branchRichMeta [data-testid='merged-clean']")!;
+			expect(pill.textContent).toBe("Merged");
+			fireEvent.focus(pill);
+			expect(pill.textContent).toBe("Clean");
+			fireEvent.keyDown(pill, { key: "Enter" });
+			expect(onRemoveBranch).toHaveBeenCalledExactlyOnceWith("/repo1", "feat");
+			onRemoveBranch.mockClear();
+			fireEvent.click(pill);
+			expect(onRemoveBranch).toHaveBeenCalledExactlyOnceWith("/repo1", "feat");
+			expect(onBranchSelect).not.toHaveBeenCalled();
+		});
+
 		// Catches: a merged worktree offering a second Clean up button, or a pill that never becomes the action.
 		it("turns the Merged pill into the Clean action on hover and focus", () => {
 			const merged = richBranch({
@@ -948,6 +972,42 @@ describe("Sidebar", () => {
 			} finally {
 				uiStore.cycleSidebarDensityMode();
 				uiStore.cycleSidebarDensityMode();
+				vi.mocked(terminalsStore.isBusy).mockImplementation(() => false);
+			}
+		});
+
+		// Catches: surfaces that disagree about working (#3159-eee1): the header counting a
+		// stalled agent, or the pill calling an agent with running descendants idle.
+		it("header, pill and dot classify each agent from one projection", () => {
+			const terms: Record<string, Record<string, unknown>> = {
+				stalled: { agentState: "working", shellState: "busy", stalled: true },
+				background: { agentState: "working", shellState: "idle", backgroundWork: true },
+			};
+			mockTerminalsGet.mockImplementation((id: string) => ({
+				id,
+				name: id,
+				agentType: "claude",
+				awaitingInput: null,
+				unseen: false,
+				agentIntent: null,
+				currentTask: null,
+				lastPrompt: null,
+				...terms[id],
+			}));
+			// A debounced raw busy on both must not decide an agent row.
+			vi.mocked(terminalsStore.isBusy).mockImplementation(() => true);
+			settingsStore.setTabTreeEnabled(true);
+			withBranch(richBranch({ terminals: ["stalled", "background"] }));
+			try {
+				const { container } = render(() => <Sidebar {...defaultProps()} />);
+				const rows = [...container.querySelectorAll(".branchTabItem")];
+				const pill = (row: Element) => row.querySelector(".agentStatePill")?.textContent;
+				const dot = (row: Element) => row.querySelector(".branchTabDot")?.className;
+				expect(rows.map(pill)).toEqual(["Stalled", "Working"]);
+				expect(dot(rows[0])).toContain("branchTabDotStalled");
+				expect(dot(rows[1])).toContain("branchTabDotBackground");
+				expect(container.querySelector("[data-testid='working-agent-count']")?.textContent).toBe("1 working");
+			} finally {
 				vi.mocked(terminalsStore.isBusy).mockImplementation(() => false);
 			}
 		});
@@ -1275,53 +1335,17 @@ describe("Sidebar", () => {
 					Object.assign(terminalsStore, savedTerms);
 				}
 			});
-			// Catches: folding at the threshold, hiding attention/selection, or reordering restored rows.
-			it("idle_fold_preserves_attention_and_order", () => {
-				const old = Date.now() - 2 * 3600_000 - 1;
-				const [terms, setTerms] = createSignal({
-					old: term("old", { shellState: "idle", lastActivityAt: old }),
-					exact: term("exact", { shellState: "idle", lastActivityAt: old + 1 }),
-					question: term("question", { shellState: "idle", lastActivityAt: old, awaitingInput: "question" }),
-					unread: term("unread", { shellState: "idle", lastActivityAt: old, unseen: true }),
-					working: term("working", { shellState: "idle", lastActivityAt: old, agentState: "working" }),
-					unknown: term("unknown", { shellState: "idle", lastActivityAt: null }),
-				});
+			// Catches: hiding long-idle sessions behind a fold or reordering them.
+			it("long_idle_sessions_stay_visible_in_order", () => {
+				const old = Date.now() - 3 * 3600_000;
+				const terms = {
+					first: term("first", { shellState: "idle", lastActivityAt: old }),
+					busy: term("busy", { shellState: "busy" }),
+					last: term("last", { shellState: "idle", lastActivityAt: old }),
+				};
 				const { container } = setup(terms, []);
-				const labels = () =>
-					[...container.querySelectorAll(".branchTabItem .branchAgentActivity")].map((e) => e.textContent);
-				expect(labels()).toEqual(["exact", "question", "unread", "working", "unknown"]);
-				const fold = () => container.querySelector<HTMLButtonElement>("[data-testid='idle-session-fold']")!;
-				expect(fold().textContent).toBe("1 idle");
-				fireEvent.click(fold());
-				expect(labels()).toEqual(Object.keys(terms()));
-				fireEvent.click(fold());
-				setTerms({
-					...terms(),
-					old: term("old", { shellState: "idle", lastActivityAt: old, awaitingInput: "question" }),
-				});
-				expect(labels()).toEqual(Object.keys(terms()));
-				expect(fold()).toBeNull();
-			});
-
-			// Catches: hiding a live child by folding its old parent or changing compact rows.
-			it("idle_fold_keeps_parents_of_live_children_and_compact_rows", () => {
-				const { container } = setup(
-					{
-						parent: term("parent", { shellState: "idle", lastActivityAt: Date.now() - 3 * 3600_000 }),
-						child: term("child", { parentSession: "tuic-parent", shellState: "busy" }),
-						old: term("old", { shellState: "idle", lastActivityAt: Date.now() - 3 * 3600_000 }),
-					},
-					[],
-				);
-				expect(container.querySelectorAll(".branchTabItem")).toHaveLength(2);
-				uiStore.cycleSidebarDensityMode();
-				try {
-					expect(container.querySelectorAll(".branchTabItem")).toHaveLength(3);
-					expect(container.querySelector("[data-testid='idle-session-fold']")).toBeNull();
-				} finally {
-					uiStore.cycleSidebarDensityMode();
-					uiStore.cycleSidebarDensityMode();
-				}
+				const labels = [...container.querySelectorAll(".branchTabItem .branchAgentActivity")].map((e) => e.textContent);
+				expect(labels).toEqual(["first", "busy", "last"]);
 			});
 
 			// Catches: returned history filling the sidebar or being folded together with active work.
@@ -3231,18 +3255,22 @@ describe("Sidebar", () => {
 			expect(mockNavigateToTerminal).toHaveBeenCalledWith("t2");
 		});
 
-		it("shows an idle session row when the tab is finished despite stale working agent state", () => {
-			mockTerminalsGet.mockReturnValue({
+		// Catches: the session dot disagreeing with the backend snapshot (story 1108 aligned it
+		// with the tab; #3159-eee1 makes both read the normalized snapshot).
+		it("shows the session dot from the backend snapshot, not the debounced shell", () => {
+			const [agentState, setAgentState] = createSignal("completed");
+			mockTerminalsGet.mockImplementation(() => ({
 				name: "tuic-backlog",
 				agentType: "codex",
 				sessionId: "089ffa34",
 				shellState: "idle",
-				agentState: "working",
+				agentState: agentState(),
 				backgroundWork: false,
 				awaitingInput: null,
 				unseen: false,
 				lastActivityAt: Date.now() - 70 * 60_000,
-			});
+			}));
+			vi.mocked(terminalsStore.isBusy).mockImplementation(() => true);
 			setRepos({
 				"/repo1": makeRepo({
 					workspaces: {
@@ -3259,10 +3287,16 @@ describe("Sidebar", () => {
 				}),
 			});
 
-			const { container } = render(() => <Sidebar {...defaultProps()} />);
-			const dot = container.querySelector(".branchTabItem .branchTabDot");
-			expect(dot?.classList.contains("branchTabDotIdle")).toBe(true);
-			expect(dot?.classList.contains("branchTabDotBusy")).toBe(false);
+			try {
+				const { container } = render(() => <Sidebar {...defaultProps()} />);
+				const dot = () => container.querySelector(".branchTabItem .branchTabDot");
+				expect(dot()?.classList.contains("branchTabDotIdle")).toBe(true);
+				expect(dot()?.classList.contains("branchTabDotBusy")).toBe(false);
+				setAgentState("working");
+				expect(dot()?.classList.contains("branchTabDotBusy")).toBe(true);
+			} finally {
+				vi.mocked(terminalsStore.isBusy).mockImplementation(() => false);
+			}
 		});
 
 		it("tags a sub-agent row with its parent and leaves other rows untagged", () => {
@@ -4503,6 +4537,34 @@ describe("Sidebar", () => {
 			expect(popover).not.toBeNull();
 			expect(popover!.getAttribute("data-branch")).toBe("main");
 			expect(popover!.getAttribute("data-repo")).toBe("/repo1");
+		});
+
+		it("keeps PR details dismissed after a manual close and refresh until the branch changes", async () => {
+			const [branch, setBranch] = createSignal("main");
+			const [title, setTitle] = createSignal("Active PR");
+			mockGetActive.mockImplementation(() => ({ path: "/repo1", activeWorkspaceId: branch() }));
+			mockGetPrStatus.mockImplementation(() => ({
+				state: "OPEN",
+				number: 7,
+				title: title(),
+				url: "https://example.com",
+			}));
+			setRepos({ "/repo1": makeRepo() });
+
+			const { getByRole, getByTestId, queryByTestId } = render(() => <Sidebar {...defaultProps()} />);
+			await Promise.resolve();
+			fireEvent.click(getByRole("button", { name: "Close PR details" }));
+			setTitle("Refreshed PR");
+			await Promise.resolve();
+			expect(queryByTestId("pr-detail-popover")).toBeNull();
+
+			setBranch("develop");
+			await Promise.resolve();
+			expect(getByTestId("pr-detail-popover")).toHaveAttribute("data-branch", "develop");
+
+			setBranch("main");
+			await Promise.resolve();
+			expect(getByTestId("pr-detail-popover")).toHaveAttribute("data-branch", "main");
 		});
 
 		it("manual popover stays open during branch switch (closed only via explicit close)", async () => {

@@ -1,4 +1,14 @@
-import { type Accessor, type Component, createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import {
+	type Accessor,
+	batch,
+	type Component,
+	createEffect,
+	createMemo,
+	createSignal,
+	For,
+	onCleanup,
+	Show,
+} from "solid-js";
 import { t } from "../../i18n";
 import { togglePanel } from "../../panelRouter";
 import { githubStore } from "../../stores/github";
@@ -159,10 +169,21 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 	const [staleTempPopoverVisible, setStaleTempPopoverVisible] = createSignal(false);
 	const parkedCount = createMemo(() => repositoriesStore.getParkedRepos().length);
 
-	// Reset manual flag whenever target is cleared (prevents orphaned flag)
-	createEffect(() => {
-		if (!prDetailTarget()) setPrDetailIsManual(false);
+	const activePrWorkspaceKey = createMemo(() => {
+		const active = repositoriesStore.getActive();
+		return active?.activeWorkspaceId ? JSON.stringify([active.path, active.activeWorkspaceId]) : null;
 	});
+	// A new visit starts only when the selected repo or workspace changes.
+	const activePrVisit = createMemo(() => ({ workspace: activePrWorkspaceKey() }));
+	const [dismissedPrVisit, setDismissedPrVisit] = createSignal<ReturnType<typeof activePrVisit>>();
+
+	const dismissPrDetail = () => {
+		batch(() => {
+			setDismissedPrVisit(activePrVisit());
+			setPrDetailTarget(null);
+			setPrDetailIsManual(false);
+		});
+	};
 
 	// Auto-show PR popover when active branch has PR data.
 	// The decision logic reads reactive signals synchronously (for SolidJS tracking),
@@ -171,10 +192,19 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 	createEffect(() => {
 		if (!settingsStore.state.autoShowPrPopover) return;
 		// Don't override manually-triggered popovers (e.g. badge click on non-active repo)
-		if (prDetailIsManual()) return;
+		if (prDetailIsManual() || dismissedPrVisit() === activePrVisit()) return;
+		let cancelled = false;
+		onCleanup(() => {
+			cancelled = true;
+		});
+		const showLater = (target: ReturnType<typeof prDetailTarget>) => {
+			queueMicrotask(() => {
+				if (!cancelled) setPrDetailTarget(target);
+			});
+		};
 		const active = repositoriesStore.getActive();
 		if (!active?.activeWorkspaceId) {
-			queueMicrotask(() => setPrDetailTarget(null));
+			showLater(null);
 			return;
 		}
 		const prStatus = githubStore.getPrStatus(active.path, active.activeWorkspaceId);
@@ -185,7 +215,7 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 		// `prStatus.is_draft === false` then.
 		if (prStatus && prState !== "CLOSED" && prState !== "MERGED" && !prStatus.is_draft) {
 			const target = { repoPath: active.path, branch: active.activeWorkspaceId };
-			queueMicrotask(() => setPrDetailTarget(target));
+			showLater(target);
 		} else {
 			const current = prDetailTarget();
 			if (!current) return; // nothing to close
@@ -194,7 +224,7 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 			// may be mid-merge or interacting with the cleanup dialog. Destroying the
 			// popover kills cleanupCtx and aborts post-merge operations.
 			if (current.branch !== active.activeWorkspaceId) {
-				queueMicrotask(() => setPrDetailTarget(null));
+				showLater(null);
 			}
 		}
 	});
@@ -735,6 +765,7 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 				<Show when={parkedPopoverVisible()}>
 					<ParkedReposPopover
 						onClose={() => setParkedPopoverVisible(false)}
+						onRemove={(repoPath) => props.onRemoveRepo(repoPath)}
 						onUnpark={(repoPath) => {
 							repositoriesStore.setPark(repoPath, false);
 							setParkedPopoverVisible(false);
@@ -757,10 +788,7 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 						<PrDetailPopover
 							repoPath={target().repoPath}
 							branch={target().branch}
-							onClose={() => {
-								setPrDetailTarget(null);
-								setPrDetailIsManual(false);
-							}}
+							onClose={dismissPrDetail}
 							onReview={props.onReviewPr}
 						/>
 					)}

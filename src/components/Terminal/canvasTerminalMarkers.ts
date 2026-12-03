@@ -90,6 +90,24 @@ export async function readMarkerPromptBoundary(
 	return { end: stop, resolved: false };
 }
 
+/**
+ * What a landed prompt-boundary read does. `raced`: history was committed while it
+ * was in flight, so its rows are stale. A raced read is retried by the next marker
+ * plan; it must not force a repaint, or a streaming turn repaints the whole grid at
+ * IPC rate. Only a stored boundary that covers the viewport (`needEnd`) can change
+ * the plan, so only that repaints.
+ */
+export function markerPromptReadAction(
+	result: PromptBoundary | null,
+	raced: boolean,
+	needEnd: number,
+): "drop" | "retry" | "continue" | "repaint" {
+	if (!result) return "drop";
+	if (raced) return "retry";
+	if (!result.resolved && result.end < needEnd) return "continue";
+	return "repaint";
+}
+
 /** Where a plan's viewport-relative rows sit: the absolute top row and the row-cache generation. */
 export interface MarkerPlanAnchor {
 	base: number;

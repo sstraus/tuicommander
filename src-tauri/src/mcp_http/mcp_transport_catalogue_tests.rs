@@ -145,7 +145,12 @@ fn native_tool_catalog_summaries_are_short_and_not_description_prefixes() {
         serde_json::from_str(include_str!("fixtures/native-guidance-2069.json")).unwrap();
     assert_ne!(tools.as_slice(), [] as [serde_json::Value; 0]);
     assert_eq!(catalog.len(), tools.len());
-    assert_eq!(NATIVE_TOOL_SUMMARIES.len(), tools.len());
+    // The Settings copy table also holds the desktop-only browser summary.
+    let summary_count = NATIVE_TOOL_SUMMARIES
+        .iter()
+        .filter(|(name, _)| cfg!(feature = "desktop") || *name != "browser")
+        .count();
+    assert_eq!(summary_count, tools.len());
     for (tool, entry) in tools.iter().zip(&catalog) {
         let name = tool["name"].as_str().unwrap();
         let description = tool["description"].as_str().unwrap();
@@ -391,6 +396,8 @@ async fn native_tool_definitions_are_the_one_surviving_family() {
             "plugin_dev_guide",
             "settings",
             "debug",
+            #[cfg(feature = "desktop")]
+            "browser",
             "batch",
         ],
         "native_tool_definitions must return exactly the one family, in order"
@@ -728,6 +735,8 @@ fn merged_tools_collapse_false_returns_all_native_tools() {
             "plugin_dev_guide",
             "settings",
             "debug",
+            #[cfg(feature = "desktop")]
+            "browser",
             "batch",
         ],
         "expanded discovery must return exactly the tools available to this unconfigured caller"
@@ -1888,6 +1897,8 @@ fn rebuild_tool_search_index_populates_all_native_tools() {
             "plugin_dev_guide",
             "settings",
             "debug",
+            #[cfg(feature = "desktop")]
+            "browser",
         ],
         "index rebuild must contain exactly the tools available with unconfigured owners"
     );
@@ -2731,7 +2742,13 @@ async fn launch_flat_discovery_keeps_predispatch_validation() {
             "query":"agent", "schema_byte_budget":65536
         }),
     );
-    assert_eq!(discovery["top_schema"], definition);
+    // An orchestrator never sees the filter reserved for managed workflow mail.
+    let mut expected = definition.clone();
+    expected["inputSchema"]["properties"]["filter"]["enum"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|filter| filter != crate::mail_subscriptions::WORKFLOW_FILTER);
+    assert_eq!(discovery["top_schema"], expected);
     let validator = jsonschema::validator_for(&discovery["top_schema"]["inputSchema"]).unwrap();
     let creation = serde_json::json!({
         "action":"launch", "idempotency_key":"stable-key", "parent_session_id":"parent",
@@ -3264,6 +3281,52 @@ async fn workflow_type_notes_move_from_the_schema_to_help() {
         "{notes:?}"
     );
     assert!(help["description"].is_string());
+}
+
+// Catches the first-run guide being gated on workflow inventory, or advertised
+// only as private type notes rather than actionable help.
+#[tokio::test]
+async fn workflow_first_run_guide_is_discoverable_without_workflow_usage() {
+    let state = test_state();
+    state.config.write().mcp_capabilities.denied.clear();
+    *state.mcp.tool_usage.write() = Default::default();
+    let schema = handle_get_tool_schema_for_session(
+        &state,
+        &serde_json::json!({"tool_name":"workflow"}),
+        None,
+    );
+    assert!(schema.get("error").is_some(), "{schema}");
+
+    for collapse in [false, true] {
+        let instructions = build_mcp_instructions_for_mode(&state, None, collapse);
+        assert!(
+            instructions.contains("issue-to-plan.html"),
+            "{instructions}"
+        );
+    }
+    let help = handle_mcp_tool_call(
+        &state,
+        loopback_addr(),
+        "call_tool",
+        &serde_json::json!({"tool_name":"workflow","arguments":{"action":"help"}}),
+        None,
+    )
+    .await;
+    let guide = help["creationGuide"].as_str().expect("first-run guide");
+    for step in [
+        "github-issue-to-plan",
+        "create_draft",
+        "update_draft",
+        "validate",
+        "preview",
+        "publish",
+        "request_id",
+        "git write-tree",
+        "operator_answer",
+        "subscription_id",
+    ] {
+        assert!(guide.contains(step), "guide missing {step}");
+    }
 }
 
 /// WF16D adds a field to the workflow node language, which the `workflow` tool schema carries.

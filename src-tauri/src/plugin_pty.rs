@@ -60,15 +60,19 @@ pub(crate) async fn plugin_read_session_output_impl(
         let offset = total.saturating_sub(limit);
         let (log_lines, _) = buf.lines_since_owned(offset, limit);
 
-        let screen: Vec<String> = buf
-            .screen_rows()
-            .into_iter()
-            .filter(|r| !r.is_empty())
-            .collect();
-
-        let mut all: Vec<String> = log_lines.iter().map(|ll| ll.text()).collect();
-        all.extend(screen);
-        all.join("\n")
+        let history: Vec<String> = log_lines.iter().map(|line| line.text()).collect();
+        let mut output = history.join("\n");
+        let mut needs_separator = !history.is_empty();
+        buf.with_screen_rows(|rows| {
+            for row in rows.iter().filter(|row| !row.is_empty()) {
+                if needs_separator {
+                    output.push('\n');
+                }
+                output.push_str(row);
+                needs_separator = true;
+            }
+        });
+        output
     })
     .await?
     .ok_or_else(|| format!("Session not found: {session_id}"))
@@ -130,6 +134,19 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, "Session not found: nope");
+    }
+
+    // Catches inserting a blank screen row or an extra newline at the history boundary.
+    #[tokio::test]
+    async fn read_skips_blank_screen_rows_without_extra_separators() {
+        let st = state();
+        grant(&st, "reader", &["pty:read"]);
+        insert_session(&st, "s", b"history\r\n\r\nscreen");
+
+        let output = plugin_read_session_output_impl(&st, "s".into(), None, "reader".into())
+            .await
+            .unwrap();
+        assert_eq!(output, "history\nscreen");
     }
 
     #[tokio::test]

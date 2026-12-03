@@ -169,5 +169,10 @@ pub(crate) async fn observe(
             polled.snapshots.clone(),
         )?;
     }
+    state.workflow_runtime.prune_github_sources(
+        &repository,
+        kind,
+        &projects.iter().cloned().collect::<Vec<_>>(),
+    )?;
     Ok(())
 }

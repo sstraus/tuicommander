@@ -29,9 +29,12 @@ pub(crate) fn shim_exe_target(shim_text: &str, shim_dir: &Path) -> Option<PathBu
     })
 }
 
-/// Return the program to execute for `path`: the real `.exe` behind a `.cmd`
-/// or `.bat` shim when it can be resolved, otherwise `path` unchanged.
-pub(crate) fn resolve_launch_program(path: &str) -> String {
+/// Return the program a structured agent launch executes for `path`: the real
+/// binary behind a TUIC agent shim (found on `search_path`, see
+/// `shell_integration::past_agent_shim`), the real `.exe` behind a `.cmd` or
+/// `.bat` shim when it can be resolved, otherwise `path` unchanged.
+pub(crate) fn resolve_launch_program(path: &str, search_path: Option<&std::ffi::OsStr>) -> String {
+    let path = &crate::shell_integration::past_agent_shim(path, search_path);
     let given = Path::new(path);
     let is_shim = given
         .extension()
@@ -114,20 +117,23 @@ mod tests {
         std::fs::write(&shim, NPM_SHIM).unwrap();
         let shim = shim.to_string_lossy().to_string();
         // Real exe missing: keep the shim (nothing better to launch).
-        assert_eq!(resolve_launch_program(&shim), shim);
+        assert_eq!(resolve_launch_program(&shim, None), shim);
         let exe = dir
             .path()
             .join(r"node_modules/@anthropic-ai/claude-code/bin/claude.exe");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"").unwrap();
-        let resolved = resolve_launch_program(&shim);
+        let resolved = resolve_launch_program(&shim, None);
         assert!(resolved.ends_with("claude.exe"), "{resolved}");
         assert!(Path::new(&resolved).is_file(), "{resolved}");
     }
 
     #[test]
     fn resolve_leaves_a_plain_executable_alone() {
-        assert_eq!(resolve_launch_program("/usr/bin/true"), "/usr/bin/true");
+        assert_eq!(
+            resolve_launch_program("/usr/bin/true", None),
+            "/usr/bin/true"
+        );
     }
 
     #[test]

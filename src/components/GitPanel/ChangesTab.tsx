@@ -179,6 +179,8 @@ export const ChangesTab: Component<ChangesTabProps> = (props) => {
 		window.removeEventListener("smart-prompt:commit-message", handleCommitMsg);
 	});
 
+	const [statusError, setStatusError] = createSignal<string | null>(null);
+
 	// Fetch working tree status on mount and revision changes
 	createEffect(() => {
 		const repoPath = props.repoPath;
@@ -190,6 +192,7 @@ export const ChangesTab: Component<ChangesTabProps> = (props) => {
 
 		// Subscribe to revision changes
 		void repositoriesStore.getRevision(storeKey() || repoPath);
+		setStatusError(null);
 
 		// Plain directories have no git index — asking would fail on every revision bump.
 		if (!repositoriesStore.isGitRepo(storeKey() || repoPath)) {
@@ -232,6 +235,7 @@ export const ChangesTab: Component<ChangesTabProps> = (props) => {
 				appLogger.error("git", "Failed to get working tree status", err);
 				setStaged([]);
 				setUnstaged([]);
+				setStatusError(String(err));
 			});
 	});
 
@@ -577,7 +581,8 @@ export const ChangesTab: Component<ChangesTabProps> = (props) => {
 						count: 1,
 					});
 					if (log.length > 0) {
-						setCommitMsg(log[0].subject);
+						// Amend replaces the whole message: pre-fill the body too, or it is lost.
+						setCommitMsg(log[0].body ? `${log[0].subject}\n\n${log[0].body}` : log[0].subject);
 					}
 				} catch (err) {
 					appLogger.error("git", "Failed to fetch last commit for amend", err);
@@ -862,7 +867,9 @@ export const ChangesTab: Component<ChangesTabProps> = (props) => {
 			</Show>
 
 			<Show when={props.repoPath && staged().length === 0 && unstaged().length === 0}>
-				<div class={s.empty}>No changes</div>
+				<div class={s.empty} role={statusError() ? "alert" : undefined}>
+					{statusError() ? `Failed to read changes: ${statusError()}` : "No changes"}
+				</div>
 			</Show>
 
 			{/* Filter input */}

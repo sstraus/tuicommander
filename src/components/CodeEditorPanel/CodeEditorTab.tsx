@@ -30,6 +30,7 @@ import { isScratchpadPath } from "../../services/scratchpad";
 import { appLogger } from "../../stores/appLogger";
 import { diffTabsStore } from "../../stores/diffTabs";
 import { editorTabsStore } from "../../stores/editorTabs";
+import { mdTabsStore } from "../../stores/mdTabs";
 import { referencesStore } from "../../stores/references";
 import { locateFile, repositoriesStore } from "../../stores/repositories";
 import { settingsStore } from "../../stores/settings";
@@ -37,7 +38,7 @@ import { toastsStore } from "../../stores/toasts";
 import { uiStore } from "../../stores/ui";
 import { isTauri } from "../../transport";
 import { copyPathToClipboard } from "../../utils/clipboard";
-import { openFileAction } from "../../utils/filePreview";
+import { classifyFile, openFileAction } from "../../utils/filePreview";
 import { handleOpenUrl } from "../../utils/openUrl";
 import { type FilePage, PagedReadCancelled, readTextInPages } from "../../utils/pagedTextRead";
 import { isAbsolutePath, joinPath, pathDirname } from "../../utils/pathUtils";
@@ -234,11 +235,14 @@ export const CodeEditorTab: Component<CodeEditorTabProps> = (props) => {
 	let currentCode = initialDraft?.text ?? "";
 	/** Last seen on-disk (mtime, size) — lets checkDiskContent skip the full read when unchanged */
 	let lastStat: DiskStat | null = null;
+	let loaded = false; // true once the current file was read: an empty file is loaded too
 	const [savedContent, setSavedContent] = createSignal("");
 	/** Plain-text mode for the loaded document (see LARGE_FILE_BYTES). */
 	const largeDoc = createMemo(() => isLargeDocument(savedContent().length));
 	const [loading, setLoading] = createSignal(true);
 	const [error, setError] = createSignal<string | null>(null);
+	/** A failed save: shown in a banner, never in place of the editor (its text is unsaved). */
+	const [saveError, setSaveError] = createSignal<string | null>(null);
 	/** True when the read failed because the file isn't valid UTF-8 text (binary/non-text file) */
 	const [notDisplayable, setNotDisplayable] = createSignal(false);
 	/** True when the backend refused the read because the file exceeds the editor size limit.
@@ -351,8 +355,10 @@ export const CodeEditorTab: Component<CodeEditorTabProps> = (props) => {
 		pagedMode = paged;
 		// Drop the previous file's baseline until the new one is read below.
 		lastStat = null;
+		loaded = false;
 		setLoading(true);
 		setError(null);
+		setSaveError(null);
 		setNotDisplayable(false);
 		setTooLarge(false);
 		setPagesOffered(false);
@@ -367,6 +373,7 @@ export const CodeEditorTab: Component<CodeEditorTabProps> = (props) => {
 			lastStat = await readStat();
 			const content = paged ? await readContentInPages(generation) : await readContent();
 			if (generation !== loadGeneration) return;
+			loaded = true;
 			markPerf("editor.load", { file: filePath, length: content.length });
 			currentCode = draft?.text ?? content;
 			setCode(currentCode);
@@ -447,7 +454,7 @@ export const CodeEditorTab: Component<CodeEditorTabProps> = (props) => {
 
 	/** Check disk content and reload or show conflict banner */
 	const checkDiskContent = async () => {
-		if (!savedContent()) return;
+		if (!loaded) return;
 		try {
 			// Cheap metadata probe first: if (mtime,size) is unchanged since the last
 			// check there's nothing to do — avoids re-reading the whole file over IPC
@@ -480,7 +487,7 @@ export const CodeEditorTab: Component<CodeEditorTabProps> = (props) => {
 		const repoPath = props.repoPath;
 		if (!repoPath || isExternal()) return;
 		const rev = repositoriesStore.getRevision(repoPath);
-		if (rev === 0 || !savedContent()) return;
+		if (rev === 0 || !loaded) return;
 		void checkDiskContent();
 	});
 
@@ -857,21 +864,24 @@ export const CodeEditorTab: Component<CodeEditorTabProps> = (props) => {
 	// Save handler
 	const handleSave = async () => {
 		if (!dirty() || isReadOnly()) return;
+		// Snapshot: text typed while the write is in flight was not written.
+		const content = currentCode;
 		try {
 			if (isExternal()) {
-				await invoke("write_external_file", { path: props.filePath, content: currentCode });
+				await invoke("write_external_file", { path: props.filePath, content });
 			} else {
-				await fb.writeFile(fsRoot(), props.filePath, currentCode);
+				await fb.writeFile(fsRoot(), props.filePath, content);
 			}
-			setSavedContent(currentCode);
-			setDirty(false);
+			setSavedContent(content);
+			setDirty(currentCode !== content);
+			setSaveError(null);
 			// Notify revision-subscribed panels (e.g. MarkdownTab) that a file changed on disk
 			if (props.repoPath) {
 				repositoriesStore.bumpRevision(props.repoPath);
 			}
 		} catch (err) {
 			appLogger.error("app", "Failed to save file", err);
-			setError(String(err));
+			setSaveError(String(err));
 		}
 	};
 
@@ -913,6 +923,26 @@ export const CodeEditorTab: Component<CodeEditorTabProps> = (props) => {
 				</Show>
 				<Show when={dirty()}>
 					<span class={e.dirtyDot} title={t("codeEditor.unsaved", "Unsaved changes")} />
+				</Show>
+				<Show when={classifyFile(props.filePath) === "markdown"}>
+					<Button
+						class={e.btn}
+						disabled={loading() || dirty()}
+						onClick={() =>
+							mdTabsStore.add(
+								props.repoPath || editorTabsStore.get(props.id)?.openingRepoPath || "",
+								props.filePath,
+								fsRoot(),
+							)
+						}
+						title={
+							dirty()
+								? t("codeEditor.saveBeforeMarkdown", "Save changes before opening the Markdown view")
+								: t("codeEditor.openMarkdown", "Open rendered Markdown")
+						}
+					>
+						{t("codeEditor.markdown", "Markdown")}
+					</Button>
 				</Show>
 				<Button
 					class={e.btn}
@@ -1004,6 +1034,17 @@ export const CodeEditorTab: Component<CodeEditorTabProps> = (props) => {
 					</Button>
 					<Button class={e.btn} onClick={handleKeepLocal}>
 						{t("codeEditor.keepMine", "Keep mine")}
+					</Button>
+				</div>
+			</Show>
+
+			<Show when={saveError()}>
+				<div class={s.conflictBanner} role="alert">
+					<span>
+						{t("codeEditor.saveFailed", "Save failed:")} {saveError()}
+					</span>
+					<Button class={e.btn} onClick={() => setSaveError(null)}>
+						{t("codeEditor.dismiss", "Dismiss")}
 					</Button>
 				</div>
 			</Show>

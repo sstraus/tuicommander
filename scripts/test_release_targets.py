@@ -99,17 +99,73 @@ class ReleaseTargets(unittest.TestCase):
 
     # Catches: release tags private HEAD before the public PR is integrated.
     def test_release_tags_only_the_integrated_snapshot(self):
-        self.make('github-release')
-        commit = self.remote_ref('refs/heads/release/2.0.1')
-        self.assert_snapshot(commit, self.public)
+        commit = self.candidate()['commit']
+        self.assertNotEqual(self.make('github-release', 'RELEASE_PHASE=tag',
+                                      f'RELEASE_COMMIT={commit}', ok=False).returncode, 0)
         self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/v2.0.1'), '')
-        self.assertNotEqual(self.make('github-release', f'RELEASE_COMMIT={commit}', ok=False).returncode, 0)
-        self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/v2.0.1'), '')
+        # Seed the integrated state, not the release-branch publication prerequisite.
         self.git('push', 'origin', f'{commit}:refs/heads/main')
-        self.make('github-release', f'RELEASE_COMMIT={commit}')
+        self.make('github-release', 'RELEASE_PHASE=tag', f'RELEASE_COMMIT={commit}')
         self.assertEqual(self.remote_ref('refs/tags/v2.0.1'), commit)
         self.assertEqual(self.git('show', '-s', '--format=%B', commit),
                          'release: tuicommander 2.0.1\n\nFixes: Preserve saved preferences')
+
+    def candidate(self):
+        output = self.make('github-release', 'RELEASE_PHASE=prepare').stdout
+        return json.loads(output)
+
+    # Catches: candidate preparation publishes before review, or publication
+    # without CI evidence changes public refs.
+    def test_prepare_is_local_and_publish_requires_ci_proof(self):
+        before = self.git('ls-remote', 'origin')
+        candidate = self.candidate()
+        self.assert_snapshot(candidate['commit'], self.public)
+        self.assertEqual(candidate['tree'], self.git('rev-parse', f"{candidate['commit']}^{{tree}}"))
+        self.assertEqual(candidate['source'], self.private)
+        self.assertEqual(self.git('ls-remote', 'origin'), before)
+        wrong_version = self.make('github-release', 'RELEASE_PHASE=prepare', 'V=2.0.2', ok=False)
+        self.assertNotEqual(wrong_version.returncode, 0)
+        self.assertIn('source manifest', wrong_version.stderr)
+        # The fixture has no CI workflow, so the real precheck must stop before
+        # contacting the sandbox. This also checks dispatch and ref preservation.
+        precheck = self.make('github-release', 'RELEASE_PHASE=precheck',
+                             f"RELEASE_COMMIT={candidate['commit']}", ok=False)
+        self.assertNotEqual(precheck.returncode, 0)
+        self.assertIn('private CI requires .github/workflows/ci.yml', precheck.stderr)
+        result = self.make('github-release', 'RELEASE_PHASE=publish',
+                           f"RELEASE_COMMIT={candidate['commit']}", ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('RELEASE_CI_COMMIT', result.stderr)
+        self.assertEqual(self.git('ls-remote', 'origin'), before)
+
+    # Catches: phase dispatch drops the CI commit, regenerates the reviewed
+    # candidate from a new HEAD, or verifies by actually pushing a public ref.
+    def test_publish_and_verify_forward_the_same_candidate_and_proof(self):
+        commit = self.candidate()['commit']
+        self.git('commit', '--allow-empty', '-m', 'later private development')
+        proof = self.git('rev-parse', 'HEAD')
+        adapter = self.base / 'proof-fixture.py'
+        # Replace only the shared tool's hosted CI check. Git guard, dry-run,
+        # and push still run against the disposable bare remote.
+        adapter.write_text(
+            'import sys\n'
+            f'sys.path.insert(0, {str(TOOL.parent)!r})\n'
+            'import snapshot\n'
+            'def check_ci(args, git, commit):\n'
+            f' assert commit == {commit!r}, commit\n'
+            f' assert args.ci_commit == {proof!r}, args.ci_commit\n'
+            ' return 42\n'
+            'snapshot.check_ci = check_ci\n'
+            'sys.exit(snapshot.main())\n')
+        args = (f'RELEASE_COMMIT={commit}', f'RELEASE_CI_COMMIT={proof}', f'SNAPSHOT_TOOL={adapter}')
+        before = self.git('ls-remote', 'origin')
+        receipt = json.loads(self.make('github-release', 'RELEASE_PHASE=verify', *args).stdout)
+        self.assertTrue(receipt['dry_run'])
+        self.assertEqual(receipt['ci_run'], 42)
+        self.assertEqual(self.git('ls-remote', 'origin'), before)
+        self.make('github-release', 'RELEASE_PHASE=publish', *args)
+        self.assertEqual(self.remote_ref('refs/heads/release/2.0.1'), commit)
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/v2.0.1'), '')
 
     # Catches: a target trusts snapshot creation and transmits private ancestors.
     def test_both_targets_guard_creation_output_before_sending_private_ancestry(self):
@@ -128,7 +184,8 @@ class ReleaseTargets(unittest.TestCase):
                     'else:\n'
                     f' sys.exit(subprocess.call([sys.executable, {str(TOOL)!r}, *sys.argv[1:]]))\n')
                 before = self.git('ls-remote', 'origin')
-                result = self.make(target, f'SNAPSHOT_TOOL={adapter}', ok=False)
+                phase = ('RELEASE_PHASE=prepare',) if target == 'github-release' else ()
+                result = self.make(target, f'SNAPSHOT_TOOL={adapter}', *phase, ok=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('sole parent', result.stderr)
                 self.assertEqual(self.git('ls-remote', 'origin'), before)
@@ -141,7 +198,8 @@ class ReleaseTargets(unittest.TestCase):
         before = self.git('ls-remote', 'origin')
         for target in ('nightly', 'github-release'):
             with self.subTest(target=target):
-                result = self.make(target, ok=False)
+                phase = ('RELEASE_PHASE=prepare',) if target == 'github-release' else ()
+                result = self.make(target, *phase, ok=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('secret pattern', result.stderr)
                 self.assertEqual(self.git('ls-remote', 'origin'), before)

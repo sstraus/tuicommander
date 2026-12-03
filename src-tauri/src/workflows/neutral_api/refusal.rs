@@ -29,6 +29,8 @@ pub(crate) const PRESET_NOT_FOUND: &str = "activity preset not found";
 /// every other `read neutral run identity:` error stays a fault.
 pub(crate) const RUN_NOT_FOUND: &str = "read neutral run identity: Query returned no rows";
 
+pub(crate) const NATIVE_CALLER_UNBOUND: &str = "native caller has no backend capability binding";
+
 pub(crate) const ANSWER_BINDING_NOT_FOUND: &str = "native trusted caller/run binding unavailable";
 pub(crate) const OPERATOR_ANSWER_CONFLICT: &str =
     "operator answer differs from exact current wait/sequence/reason";
@@ -52,6 +54,9 @@ pub(crate) const MUTATION_RESOLUTION_EVIDENCE: &str =
 pub(crate) const MUTATION_RESOLUTION_IMMUTABLE: &str =
     "mutation reconciliation evidence is immutable";
 pub(crate) const OPERATION_VERSION_STALE: &str = "stale reusable operation version";
+pub(crate) const OPERATION_VERSION_INVALID: &str = "invalid reusable operation version";
+pub(crate) const SCRIPT_AUTHORING_INVALID: &str = "invalid script authoring:";
+pub(crate) const SCRIPT_POLICY_INVALID: &str = "invalid script policy:";
 
 pub(crate) const PROJECT_NOT_ABSOLUTE: &str = "project must be an absolute path";
 pub(crate) const INVALID_CURSOR: &str = "invalid neutral event cursor or limit";
@@ -60,6 +65,10 @@ pub(crate) const DRAFT_NAME_INVALID: &str = "neutral draft requires a bounded no
 pub(crate) const DRAFT_TOO_LARGE: &str = "neutral draft is too large";
 pub(crate) const STORY_ID_INVALID: &str = "story id must be nonempty and contain no ':'";
 pub(crate) const DELIVERY_KEY_INVALID: &str = "delivery key must be nonempty and at most 200 bytes";
+pub(crate) const DELIVERY_KEY_RESERVED: &str =
+    "request ID prefix story-delivery: is reserved for StartDelivery";
+pub(crate) const DELIVERY_LEGACY_PUBLICATION: &str =
+    "legacy delivery publication does not pin the current candidate scripts";
 pub(crate) const CHILD_CROSS_PROJECT: &str = "cross-project child dispatch is not supported";
 pub(crate) const OPERATOR_WAIT_TYPED: &str =
     "operator wait requires typed operator_answer, not effect approval";
@@ -107,6 +116,7 @@ const CONFLICT: &[&str] = &[
     RUN_TERMINAL,
     RUN_DEADLINE_ELAPSED,
     OPERATION_VERSION_STALE,
+    DELIVERY_LEGACY_PUBLICATION,
     PR_REVIEW_AMBIGUOUS,
     PR_NOT_OPEN,
 ];
@@ -119,10 +129,13 @@ const INVALID: &[&str] = &[
     DRAFT_TOO_LARGE,
     STORY_ID_INVALID,
     DELIVERY_KEY_INVALID,
+    DELIVERY_KEY_RESERVED,
     CHILD_CROSS_PROJECT,
     OPERATOR_WAIT_TYPED,
     PR_URL_INVALID,
     PR_REPOSITORY_MISMATCH,
+    OPERATION_VERSION_INVALID,
+    SCRIPT_AUTHORING_INVALID,
 ];
 const FORBIDDEN: &[&str] = &[
     RUN_FOREIGN_PROJECT,
@@ -133,6 +146,13 @@ const FORBIDDEN: &[&str] = &[
 
 /// `None` means a fault: the caller did nothing wrong that this action can name.
 pub(crate) fn classify(error: &str) -> Option<Refusal> {
+    // Only the script contract's tagged validation errors are caller refusals.
+    if error
+        .strip_prefix("host handler host.script@1 refused: ")
+        .is_some_and(|reason| reason.starts_with(SCRIPT_POLICY_INVALID))
+    {
+        return Some(Refusal::Invalid);
+    }
     [
         (Refusal::NotFound, NOT_FOUND),
         (Refusal::Conflict, CONFLICT),
@@ -183,6 +203,15 @@ mod tests {
             (RUN_TERMINAL, Refusal::Conflict),
             (RUN_DEADLINE_ELAPSED, Refusal::Conflict),
             (OPERATION_VERSION_STALE, Refusal::Conflict),
+            (DELIVERY_LEGACY_PUBLICATION, Refusal::Conflict),
+            (
+                "invalid reusable operation version: expected_version=2, descriptor version=5",
+                Refusal::Invalid,
+            ),
+            (
+                "host handler host.script@1 refused: invalid script policy: mutating script requires resource ownership and reconciliation procedure",
+                Refusal::Invalid,
+            ),
             (PROJECT_NOT_ABSOLUTE, Refusal::Invalid),
             (INVALID_CURSOR, Refusal::Invalid),
             (COMMAND_NEEDS_IDENTITY, Refusal::Invalid),
@@ -190,6 +219,7 @@ mod tests {
             (DRAFT_TOO_LARGE, Refusal::Invalid),
             (STORY_ID_INVALID, Refusal::Invalid),
             (DELIVERY_KEY_INVALID, Refusal::Invalid),
+            (DELIVERY_KEY_RESERVED, Refusal::Invalid),
             (CHILD_CROSS_PROJECT, Refusal::Invalid),
             (OPERATOR_WAIT_TYPED, Refusal::Invalid),
             (
@@ -222,6 +252,8 @@ mod tests {
             "callback identity or invocation digest mismatch",
             "save neutral decision: disk full",
             "decode neutral publication p@1: eof",
+            "host handler host.script@1 refused: disk full",
+            "host handler host.model@1 refused: invalid script policy: inconsistent adapter state",
         ] {
             assert_eq!(classify(fault), None, "{fault}");
         }

@@ -18,7 +18,15 @@ pub(crate) struct EffectPreparation {
     pub approval: Option<EffectQuestion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_tools: Option<ModelToolPolicy>,
+    /// A mutation's claim outlives the effect: the run keeps its resources
+    /// from the first claim until the run ends, so no other run's mutation
+    /// interleaves between this run's steps (one workspace, several edits).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_resources_for_run: bool,
 }
+
+/// The `effect_id` of a claim the run keeps between its effects.
+const RUN_HOLD: &str = "run-hold";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,6 +131,9 @@ impl NeutralEffect {
         if preparation.mutation && preparation.resources.is_empty() {
             return Err("neutral mutation requires resolved resource ownership".into());
         }
+        if preparation.hold_resources_for_run && !preparation.mutation {
+            return Err("only a neutral mutation holds resources for its run".into());
+        }
         if preparation
             .resources
             .iter()
@@ -178,18 +189,25 @@ impl NeutralEffect {
         self.settled() || self.mutation_resolution.is_some()
     }
 
-    /// A read-only script whose output is lost has nothing to roll back, so the
-    /// operator may run the original again. Any mutating effect keeps its
+    /// A read-only script or a tool-less model request whose result is lost has
+    /// nothing to roll back, so the operator may run the original again. Any
+    /// mutating effect, and a model that may have called tools, keeps its
     /// uncertainty and its reconciliation procedure.
     pub fn rerun_candidate(&self) -> bool {
+        let read_only_target = matches!(
+            self.invocation.descriptor.target,
+            Some(crate::workflows::catalog::ReusableTarget::Script { .. })
+        ) || (self.invocation.descriptor.handler.name == "host.model"
+            && self
+                .preparation
+                .model_tools
+                .as_ref()
+                .is_some_and(|policy| policy.tools.is_empty()));
         self.tool.is_none()
             && self.dispatched
             && !self.preparation.mutation
             && !self.cancel_started
-            && matches!(
-                self.invocation.descriptor.target,
-                Some(crate::workflows::catalog::ReusableTarget::Script { .. })
-            )
+            && read_only_target
             && matches!(
                 &self.observation,
                 Some(EffectObservation {
@@ -659,7 +677,9 @@ impl NeutralExecution {
                         // A callback may beat the pending acknowledgment. Never
                         // replace a result or uncertainty with that older ack.
                         if effect.observation.as_ref().is_some_and(|old| {
-                            !matches!(old.outcome, EffectOutcome::Pending { .. })
+                            !(matches!(old.outcome, EffectOutcome::Pending { .. })
+                                || (super::native_worker::owns(effect)
+                                    && matches!(old.outcome, EffectOutcome::Uncertain { .. })))
                         }) {
                             return Ok(None);
                         }
@@ -712,6 +732,17 @@ impl NeutralExecution {
                         outcome: EffectOutcome::Completed { result },
                         stopped: true,
                     } if !effect.settled() => self.callback_decision(key, result, at_ms)?,
+                    EffectObservation {
+                        outcome: EffectOutcome::Completed { result },
+                        ..
+                    } if super::native_worker::owns(effect)
+                        && !matches!(
+                            effect.observation.as_ref().map(|o| &o.outcome),
+                            Some(EffectOutcome::Completed { .. })
+                        ) =>
+                    {
+                        self.callback_decision(key, result, at_ms)?
+                    }
                     _ => {
                         match super::native_issue_publication::uncertainty(effect, &observation)? {
                             Some(disposition) => {
@@ -810,7 +841,7 @@ impl NeutralExecution {
                     None
                 } else {
                     let diagnostic = if effect.dispatched || effect.reruns > 0 {
-                        "script output was lost and the operator abandoned the activity"
+                        "the activity result was lost and the operator abandoned the activity"
                     } else {
                         "neutral effect approval declined"
                     };
@@ -944,6 +975,8 @@ impl NeutralExecution {
                     effect.dispatched = false;
                     effect.observation = None;
                     effect.handle = None;
+                    // A rerun model request binds a fresh session.
+                    effect.model_session = None;
                     effect.reruns += 1;
                     self.attempt_mut(&key.fence)?.dispatched = false;
                 }
@@ -996,7 +1029,8 @@ pub(super) fn project_resources(
             let effect = execution.effect(key)?;
             if effect.preparation.mutation {
                 for resource in &effect.preparation.resources {
-                    conn.execute("INSERT OR IGNORE INTO neutral_effect_resources(resource,run_id,effect_id) VALUES (?1,?2,?3)", params![resource, key.fence.run, key.digest])
+                    // A run hold of this run passes to the effect in flight.
+                    conn.execute("INSERT INTO neutral_effect_resources(resource,run_id,effect_id) VALUES (?1,?2,?3) ON CONFLICT(resource) DO UPDATE SET effect_id=excluded.effect_id WHERE run_id=excluded.run_id AND effect_id=?4", params![resource, key.fence.run, key.digest, RUN_HOLD])
                         .map_err(|e| format!("claim neutral resource: {e}"))?;
                 }
             }
@@ -1004,15 +1038,43 @@ pub(super) fn project_resources(
         EffectDecision::Observe { key, .. } | EffectDecision::ResolveMutation { key, .. }
             if execution.effect(key)?.resources_released() =>
         {
-            conn.execute(
-                "DELETE FROM neutral_effect_resources WHERE run_id=?1 AND effect_id=?2",
-                params![key.fence.run, key.digest],
-            )
-            .map_err(|e| format!("release neutral resource: {e}"))?;
+            if execution.effect(key)?.preparation.hold_resources_for_run
+                && execution.status == NeutralStatus::Running
+            {
+                conn.execute(
+                    "UPDATE neutral_effect_resources SET effect_id=?3 WHERE run_id=?1 AND effect_id=?2",
+                    params![key.fence.run, key.digest, RUN_HOLD],
+                )
+                .map_err(|e| format!("hold neutral resource: {e}"))?;
+            } else {
+                conn.execute(
+                    "DELETE FROM neutral_effect_resources WHERE run_id=?1 AND effect_id=?2",
+                    params![key.fence.run, key.digest],
+                )
+                .map_err(|e| format!("release neutral resource: {e}"))?;
+            }
         }
         _ => {}
     }
     Ok(())
+}
+
+/// An ended run gives back what it held between effects. A claim still named
+/// by an unsettled effect stays until that effect settles. Returns whether a
+/// hold was released, so waiting runs are woken.
+pub(super) fn release_run_holds(
+    conn: &Connection,
+    execution: &NeutralExecution,
+) -> Result<bool, String> {
+    if execution.status == NeutralStatus::Running {
+        return Ok(false);
+    }
+    conn.execute(
+        "DELETE FROM neutral_effect_resources WHERE run_id=?1 AND effect_id=?2",
+        params![execution.run.id, RUN_HOLD],
+    )
+    .map(|released| released > 0)
+    .map_err(|e| format!("release neutral run hold: {e}"))
 }
 
 /// Read under the command's IMMEDIATE transaction, before any claim or event.
@@ -1036,7 +1098,8 @@ pub(super) fn resource_conflict(
             .optional()
             .map_err(|e| format!("read neutral resource: {e}"))?;
         if let Some((owner_run, owner_effect)) = owner
-            && (owner_run != key.fence.run || owner_effect != key.digest)
+            && (owner_run != key.fence.run
+                || (owner_effect != key.digest && owner_effect != RUN_HOLD))
             && !super::native_issue_publication::shares_unknown(
                 execution,
                 effect,

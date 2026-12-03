@@ -436,6 +436,19 @@ pub(crate) fn locate_bridge_binary() -> Option<PathBuf> {
     (resolved.is_absolute() && usable_executable(&resolved)).then_some(resolved)
 }
 
+/// The installed copy of the bundled bridge, for an AI Chat session's stdio
+/// `tuicommander` server: the same content-addressed copy agent configs name,
+/// so it outlives a target cleanup and an app upgrade. `None` when this
+/// machine has no usable bridge.
+pub(crate) fn installed_bridge_for_sessions() -> Option<PathBuf> {
+    let source = locate_bridge_binary()?;
+    install_bridge_binary(&source)
+        .inspect_err(|error| {
+            tracing::warn!(source = "mcp", "{error}: AI Chat gets no stdio MCP server")
+        })
+        .ok()
+}
+
 /// Inspect installed copies without creating files, including when a target
 /// cleanup has removed the adjacent source. Settings reads must stay read-only.
 fn locate_installed_bridge(source: Option<&std::path::Path>) -> Option<PathBuf> {
@@ -1927,9 +1940,7 @@ pub(crate) fn install_agent_mcp(
     install_spec(&spec, &bridge_path, &agent_type)?;
 
     // Remove from disabled list so ensure_mcp_configs won't undo this
-    update_disabled_mcp_agents(state.inner(), |list| list.retain(|a| a != &agent_type));
-
-    Ok(())
+    update_disabled_mcp_agents(state.inner(), |list| list.retain(|a| a != &agent_type))
 }
 
 fn install_spec(spec: &McpConfigSpec, bridge_path: &str, agent_label: &str) -> Result<(), String> {
@@ -1999,9 +2010,7 @@ pub(crate) fn remove_agent_mcp(
         if !list.contains(&agent_type) {
             list.push(agent_type.clone());
         }
-    });
-
-    Ok(())
+    })
 }
 
 /// Drop the bridge entry from one target's config, dispatching on its format.
@@ -2024,7 +2033,10 @@ fn remove_spec_entry(spec: &McpConfigSpec, agent_label: &str) -> Result<(), Stri
                 .ok_or_else(|| format!("Cannot read {}", spec.config_path.display()))?;
             let edited = crate::jsonc_edit::remove_member(&text, &spec.key_path, TUIC_MCP_KEY)
                 .map_err(|e| format!("{e} in {} — not modified", spec.config_path.display()))?;
-            commit_json_edit(&spec.config_path, agent_label, &text, &edited);
+            // `commit_json_edit` is also false for "nothing to change", which is success here.
+            if edited != text && !commit_json_edit(&spec.config_path, agent_label, &text, &edited) {
+                return Err(format!("Cannot write {}", spec.config_path.display()));
+            }
             Ok(())
         }
     }
@@ -2076,13 +2088,15 @@ pub(crate) fn remove_all_mcp_integrations(
     }
 
     let disable: Vec<String> = removed.clone();
-    update_disabled_mcp_agents(state.inner(), |list| {
+    if let Err(e) = update_disabled_mcp_agents(state.inner(), |list| {
         for agent in disable {
             if !list.contains(&agent) {
                 list.push(agent);
             }
         }
-    });
+    }) {
+        failures.push(format!("disabled agents list: {e}"));
+    }
 
     if failures.is_empty() {
         Ok(removed)
@@ -2104,15 +2118,15 @@ pub(crate) fn remove_all_mcp_integrations(
 fn update_disabled_mcp_agents(
     state: &std::sync::Arc<crate::state::AppState>,
     mutator: impl FnOnce(&mut Vec<String>),
-) {
+) -> Result<(), String> {
     let result = crate::config::commit_config_change(state, |current| {
         let mut next = current.clone();
         mutator(&mut next.disabled_mcp_agents);
         Ok(next)
     });
-    if let Err(e) = result {
+    result.map(|_| ()).inspect_err(|e| {
         tracing::error!(source = "mcp", "Failed to save disabled_mcp_agents: {e}");
-    }
+    })
 }
 
 /// Get the path to an agent's own configuration file
@@ -2507,6 +2521,62 @@ mod tests {
         assert!(root["amp"]["mcpServers"][TUIC_MCP_KEY].is_object());
     }
 
+    // Catches: a failed config write reported as a successful removal while the entry stays.
+    #[cfg(unix)]
+    #[test]
+    fn remove_fails_when_the_json_config_cannot_be_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            format!(r#"{{"mcpServers": {{"{TUIC_MCP_KEY}": {{"command": "x"}}}}}}"#),
+        )
+        .unwrap();
+        // The write goes through a temp file beside the target, so a read-only directory refuses it.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = remove_spec_entry(&spec_at(config_path.clone()), "test");
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err(), "the entry is still in the file");
+        assert!(
+            std::fs::read_to_string(&config_path)
+                .unwrap()
+                .contains(TUIC_MCP_KEY)
+        );
+    }
+
+    // Catches: removing an entry that is already absent being reported as a failure.
+    #[test]
+    fn remove_of_an_absent_json_entry_is_ok() {
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"mcpServers": {"other": {"command": "x"}}}"#,
+        )
+        .unwrap();
+
+        remove_spec_entry(&spec_at(config_path), "test").unwrap();
+    }
+
+    // Catches: a disabled_mcp_agents save failure only logged, so the UI reports a change that
+    // reverts on restart.
+    #[cfg(unix)]
+    #[test]
+    fn update_disabled_mcp_agents_reports_a_failed_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_guard, dir) = with_temp_config_dir();
+        let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = update_disabled_mcp_agents(&state, |list| list.push("claude".into()));
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+    }
+
     #[test]
     fn remove_from_nonexistent_file_is_ok() {
         // Removing from a file that doesn't exist should succeed (no-op)
@@ -2796,6 +2866,7 @@ mod tests {
     /// Otherwise a `put_config` PUT carrying a stale snapshot silently reverts.
     #[test]
     fn update_disabled_mcp_agents_mutates_in_memory_state() {
+        let (_guard, _dir) = with_temp_config_dir();
         let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
         assert!(
             state.config.read().disabled_mcp_agents.is_empty(),
@@ -2807,7 +2878,8 @@ mod tests {
             if !list.contains(&"claude".to_string()) {
                 list.push("claude".to_string());
             }
-        });
+        })
+        .expect("adding the agent should save");
 
         assert!(
             state
@@ -2820,7 +2892,8 @@ mod tests {
         );
 
         // Simulate install_agent_mcp's branch: remove the agent.
-        update_disabled_mcp_agents(&state, |list| list.retain(|a| a != "claude"));
+        update_disabled_mcp_agents(&state, |list| list.retain(|a| a != "claude"))
+            .expect("removing the agent should save");
 
         assert!(
             !state

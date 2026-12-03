@@ -60,6 +60,43 @@ async fn ghe_log_redirect_strips_authorization_and_retains_only_the_utf8_tail() 
     storage.assert_async().await;
 }
 
+// Catches: a CI log kept in the gateway cache, so the second fetch of a running
+// job's log returns the first, stale copy and the raw text stays stored.
+#[tokio::test]
+async fn ci_log_is_fetched_again_and_never_cached() {
+    let mut server = Server::new_async().await;
+    let path = "/repos/team/project/actions/jobs/9/logs";
+    let first = server
+        .mock("GET", path)
+        .with_body("step 1\n")
+        .expect(1)
+        .create_async()
+        .await;
+    let state = crate::state::tests_support::make_test_app_state();
+    let account = GitHubAccount::ghe_pat(GitHubHost::new("ghe.acme.com").unwrap(), None);
+    let url = format!("{}{path}", server.url());
+    let fetch = || {
+        download_text_tail(
+            &state,
+            &account,
+            Origin::interactive("test"),
+            state.http_client.get(&url),
+            64,
+        )
+    };
+    assert_eq!(fetch().await.unwrap(), "step 1\n");
+    first.assert_async().await;
+    first.remove_async().await;
+    let second = server
+        .mock("GET", path)
+        .with_body("step 1\nstep 2\n")
+        .expect(1)
+        .create_async()
+        .await;
+    assert_eq!(fetch().await.unwrap(), "step 1\nstep 2\n");
+    second.assert_async().await;
+}
+
 // Catches: log download buffers the error prefix instead of preserving bounded diagnostics.
 #[tokio::test]
 async fn text_download_error_keeps_status_and_sanitized_bounded_tail() {
@@ -97,7 +134,7 @@ async fn rest_json_error(status: usize, headers: &[(&str, &str)], body: &str) ->
         .await
         .unwrap_err();
     mock.assert_async().await;
-    error
+    error.into()
 }
 
 // Catches: REST paths keep their own "GitHub API failed" wording, so the same
@@ -126,7 +163,7 @@ async fn rest_errors_use_the_graphql_layer_wording() {
             "GitHub API error (502 Bad Gateway): <html> Bad gateway </html>",
         ),
     ] {
-        assert_eq!(rest_json_error(status, &[], body).await, expected);
+        assert_eq!(Box::pin(rest_json_error(status, &[], body)).await, expected);
     }
 }
 
@@ -134,16 +171,16 @@ async fn rest_errors_use_the_graphql_layer_wording() {
 // "rate-limit:" classification the UI and breaker key on.
 #[tokio::test]
 async fn rest_rate_limits_keep_the_shared_rate_limit_classification() {
-    let limited = rest_json_error(429, &[("retry-after", "30")], "{}").await;
+    let limited = Box::pin(rest_json_error(429, &[("retry-after", "30")], "{}")).await;
     assert!(limited.starts_with("rate-limit:"), "{limited}");
-    let exhausted = rest_json_error(
+    let exhausted = Box::pin(rest_json_error(
         403,
         &[
             ("x-ratelimit-remaining", "0"),
             ("x-ratelimit-reset", "99999999999"),
         ],
         r#"{"message":"API rate limit exceeded"}"#,
-    )
+    ))
     .await;
     assert!(exhausted.starts_with("rate-limit:"), "{exhausted}");
 }

@@ -340,11 +340,11 @@ release-notes:
 	@if [ -z "$(V)" ]; then echo "ERROR: specify version with V=x.y.z" && exit 1; fi; \
 	./scripts/generate-release-notes.sh $(V)
 
-# Submit a public release snapshot for a PR; tag it only after public main advances.
-# Usage: make github-release RELEASE_NOTES=/path/to/reviewed-groups.json
-# After CI and a fast-forward merge: make github-release RELEASE_COMMIT=<snapshot-sha>
+# Prepare, check, publish, or tag an exact public snapshot (docs/release-checklist.md).
 github-release:
-	@python3 scripts/publish-snapshot.py release --tool "$(SNAPSHOT_TOOL)" --notes "$(RELEASE_NOTES)" --commit "$(RELEASE_COMMIT)"
+	@python3 scripts/publish-snapshot.py release --tool "$(SNAPSHOT_TOOL)" \
+		--phase "$(RELEASE_PHASE)" --notes "$(RELEASE_NOTES)" --commit "$(RELEASE_COMMIT)" \
+		--ci-commit "$(RELEASE_CI_COMMIT)" --version "$(V)"
 
 # Build a debug preview with a different app name to avoid conflicts with the real app.
 # The resulting .app is named "TUIC-preview" with a separate bundle ID, so macOS and

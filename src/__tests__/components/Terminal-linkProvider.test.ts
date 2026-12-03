@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CODING_EXT, filePathRegex, fileUrlRegex, matchWebUrls } from "../../components/Terminal/linkProvider";
+import { filePathRegex, fileUrlRegex, matchWebUrls } from "../../components/Terminal/linkProvider";
 
 describe("linkProvider regexes", () => {
 	describe("filePathRegex", () => {
@@ -80,9 +80,21 @@ describe("linkProvider regexes", () => {
 		});
 
 		it("matches bare filenames with known extensions", () => {
-			expect(matchAll("main.rs")).toEqual(["main.rs"]);
-			expect(matchAll("README.md")).toEqual(["README.md"]);
-			expect(matchAll("package.json")).toEqual(["package.json"]);
+			for (const name of [
+				"main.rs",
+				"index.ts",
+				"App.tsx",
+				"index.js",
+				"main.py",
+				"main.go",
+				"README.md",
+				"package.json",
+				"config.yaml",
+				"style.css",
+				"index.html",
+			]) {
+				expect(matchAll(name), name).toEqual([name]);
+			}
 		});
 
 		it("matches bare filenames inside parens (Claude Code output)", () => {
@@ -124,14 +136,6 @@ describe("linkProvider regexes", () => {
 
 		it("stops at whitespace", () => {
 			expect(matchAll("file:///a/b.txt next")).toEqual(["/a/b.txt"]);
-		});
-	});
-
-	describe("CODING_EXT", () => {
-		it("includes common extensions", () => {
-			for (const ext of ["rs", "ts", "tsx", "js", "py", "go", "md", "json", "yaml", "css", "html"]) {
-				expect(CODING_EXT).toContain(ext);
-			}
 		});
 	});
 });

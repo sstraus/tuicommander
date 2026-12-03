@@ -2,13 +2,14 @@
 //! when present; local token buckets cover the limits headers do not show
 //! (GHES, search per-minute caps). Admission reserves in-flight units so
 //! concurrent callers never all see the same remaining. Write spacing hands
-//! out FIFO send slots. Time comes only from the `Clock` port.
+//! out FIFO send slots per account, to writes only. Time comes only from the
+//! `Clock` port.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::model::{AccountKey, BucketId};
+use crate::model::{AccountKey, BucketId, Effect, Provider};
 use crate::ports::Clock;
 
 /// Token bucket: `capacity` tokens, refilled evenly over `per`.
@@ -22,8 +23,53 @@ pub struct LocalLimit {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BucketConfig {
     pub local: Option<LocalLimit>,
-    /// Minimum spacing between consecutive sends (writes are FIFO).
+    /// Minimum spacing between consecutive writes of the account (FIFO).
     pub write_gap: Option<Duration>,
+}
+
+/// How long a bucket that reports no remaining units and no reset stays closed.
+const EMPTY_BUCKET_WAIT: Duration = Duration::from_secs(60);
+
+const fn per(capacity: u32, secs: u64) -> Option<LocalLimit> {
+    Some(LocalLimit {
+        capacity,
+        per: Duration::from_secs(secs),
+    })
+}
+
+impl BucketConfig {
+    /// The limits a provider enforces on `bucket` that its headers do not
+    /// show (design "Buckets per provider"): GitHub search 30/min, code search
+    /// 10/min and writes at least 1 s apart; GitLab search 100/min on
+    /// gitlab.com, 30/min self-managed; Jira burst reads 100/s and per-issue
+    /// writes 20 per 2 s.
+    // Not implemented (coordinator decision 2026-11-23, story 3156-85be): in-flight
+    // caps per host, the per-route points window, content-creation caps and the
+    // Jira DC FillRate bucket need limiter kinds `BucketConfig` does not have.
+    #[must_use]
+    pub fn for_bucket(provider: Provider, account: &AccountKey, bucket: &BucketId) -> Self {
+        let b = bucket.0.as_str();
+        let local = match provider {
+            Provider::GitHub => match b {
+                "search" => per(30, 60),
+                "code_search" => per(10, 60),
+                _ => None,
+            },
+            Provider::GitLab if b == "search" => {
+                if account.api_base.host_str() == Some("gitlab.com") {
+                    per(100, 60)
+                } else {
+                    per(30, 60)
+                }
+            }
+            Provider::Jira if b.starts_with("burst:") => per(100, 1),
+            Provider::Jira if b.starts_with("per-issue:") => per(20, 2),
+            _ => None,
+        };
+        let write_gap = (provider == Provider::GitHub && matches!(b, "core" | "graphql"))
+            .then_some(Duration::from_secs(1));
+        Self { local, write_gap }
+    }
 }
 
 /// Admission refused. `retry_after` is `None` when no reset is known.
@@ -78,7 +124,6 @@ struct Bucket {
     reset: Option<SystemTime>,
     tokens: Option<Tokens>,
     write_gap: Option<Duration>,
-    next_write: Option<Instant>,
     in_flight: u32,
 }
 
@@ -93,6 +138,9 @@ impl Bucket {
 pub struct BudgetBook {
     clock: Arc<dyn Clock>,
     buckets: Mutex<HashMap<Key, Bucket>>,
+    /// Next free write slot per account: GitHub asks for spacing per user,
+    /// across REST and GraphQL. Locked only while `buckets` is held.
+    next_write: Mutex<HashMap<AccountKey, Instant>>,
 }
 
 impl BudgetBook {
@@ -100,13 +148,19 @@ impl BudgetBook {
         Self {
             clock,
             buckets: Mutex::new(HashMap::new()),
+            next_write: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Set the local limits of a bucket. Repeating the current configuration
+    /// keeps the tokens already spent, so a caller may configure on every send.
     pub fn configure(&self, account: &AccountKey, bucket: &BucketId, cfg: BucketConfig) {
         let now = self.clock.now();
         let mut map = self.buckets.lock().unwrap();
         let b = map.entry((account.clone(), bucket.clone())).or_default();
+        if b.write_gap == cfg.write_gap && b.tokens.as_ref().map(|t| t.cfg) == cfg.local {
+            return;
+        }
         b.write_gap = cfg.write_gap;
         b.tokens = cfg.local.map(|cfg| Tokens {
             cfg,
@@ -129,15 +183,23 @@ impl BudgetBook {
         let b = map.entry((account.clone(), bucket.clone())).or_default();
         b.limit = limit.or(b.limit);
         b.header_remaining = remaining;
-        b.reset = reset;
+        // A provider with no reset header (Jira Data Center) must not leave an
+        // empty bucket closed forever: reopen it after the default wait.
+        b.reset = match (remaining, reset) {
+            (Some(0), None) => Some(self.clock.wall() + EMPTY_BUCKET_WAIT),
+            _ => reset,
+        };
     }
 
-    /// Admit `units` or say when to retry. Admission reserves the units.
+    /// Admit `units` or say when to retry. Admission reserves the units. A
+    /// `Write` on a bucket with a write gap also takes the account's next
+    /// FIFO write slot; a read never waits.
     pub fn reserve(
         &self,
         account: &AccountKey,
         bucket: &BucketId,
         units: u32,
+        effect: Effect,
     ) -> Result<Reservation, Denied> {
         let (now, wall) = (self.clock.now(), self.clock.wall());
         let key = (account.clone(), bucket.clone());
@@ -162,9 +224,11 @@ impl BudgetBook {
         }
         b.in_flight += units;
         let mut delay = Duration::ZERO;
-        if let Some(gap) = b.write_gap {
-            let slot = b.next_write.map_or(now, |n| n.max(now));
-            b.next_write = Some(slot + gap);
+        if let (Effect::Write, Some(gap)) = (effect, b.write_gap) {
+            let mut writes = self.next_write.lock().unwrap();
+            let next = writes.entry(account.clone()).or_insert(now);
+            let slot = (*next).max(now);
+            *next = slot + gap;
             delay = slot - now;
         }
         Ok(Reservation { key, units, delay })

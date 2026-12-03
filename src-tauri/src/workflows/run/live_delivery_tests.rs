@@ -97,6 +97,12 @@ async fn live_c_plan_delivery_commits_the_bytes_a_real_agent_wrote() {
         &registry,
         context.as_ref(),
         &commands,
+        || {
+            Ok(super::plan_delivery::ScriptSource::Packaged(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("resources/workflow-scripts/plan-delivery"),
+            ))
+        },
     )
     .unwrap();
     let backend = StoryStore::open().unwrap();

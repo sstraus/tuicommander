@@ -207,6 +207,11 @@
 }
 
 @media (hover: hover) {
+  /* Trim the outer gutter, not the close button's hit area. */
+  .tab:has(> .tabClose) {
+    padding-inline-end: var(--tab-close-end-gutter);
+  }
+
   .tab:hover .tabClose {
     opacity: 1;
   }
@@ -374,6 +379,17 @@
 
 .tab[style*="--repo-color"].active::after {
   background: linear-gradient(to top, color-mix(in srgb, var(--repo-color) 18%, transparent), transparent 60%);
+}
+
+/* Tabs with a 2px bottom border: balance it on top so their label stays on the
+   same line as a borderless terminal tab. */
+.tab.diffTab,
+.tab.editTab,
+.tab.mdTab,
+.tab.panelTab,
+.tab.remoteTab,
+.tab.detached {
+  border-top: 2px solid transparent;
 }
 
 /* Diff tabs */
@@ -567,10 +583,11 @@
   white-space: nowrap;
 }
 
-/* Progress indicator */
+/* Progress indicator. On the top edge: the bottom edge belongs to the active
+   accent, and a full-width bar there makes a busy tab look active. */
 .progress {
   position: absolute;
-  bottom: 0;
+  top: 0;
   left: 0;
   height: 2px;
   background: linear-gradient(90deg, var(--success) 0%, color-mix(in srgb, var(--success) 70%, white) 50%, var(--success) 100%);
@@ -579,7 +596,6 @@
   transform-origin: left;
   animation: progressShimmer 1.5s ease-in-out infinite;
   transition: transform 0.3s ease;
-  /* Above .tab.active::before (z-index:1) so the accent bar doesn't hide it */
   z-index: 2;
 }
 

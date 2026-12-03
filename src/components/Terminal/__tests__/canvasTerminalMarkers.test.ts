@@ -3,6 +3,7 @@ import { buildAnswersTurn } from "../answersTurn";
 import {
 	cachedMarkerSnapshot,
 	createCanvasMarkerPlanner,
+	markerPromptReadAction,
 	planCanvasMarkers,
 	readMarkerPromptBoundary,
 } from "../canvasTerminalMarkers";
@@ -285,5 +286,33 @@ describe("CanvasTerminal marker plan while a prompt-boundary read is pending", (
 		const during = planner(ROWS, cachedFrom(34), [-34], undefined, { base: 34, generation: 2 });
 		expect(during.pendingPrompt).toBe(-34);
 		expect([...during.answerMarkers]).toEqual([]);
+	});
+});
+
+describe("what a landed prompt-boundary read does", () => {
+	const needEnd = 200;
+
+	// Catches: a read that raced a history commit is discarded but still forces a full
+	// repaint, and the next paint restarts it, so a streaming agent turn repaints the
+	// whole grid at IPC rate.
+	it("retries a raced read without storing or repainting", () => {
+		expect(markerPromptReadAction({ end: 150, resolved: true }, true, needEnd)).toBe("retry");
+		expect(markerPromptReadAction({ end: 100, resolved: false }, true, needEnd)).toBe("retry");
+	});
+
+	// Catches: a stored boundary that changes which rows hold markers never reaches the screen.
+	it("repaints once a boundary is stored", () => {
+		expect(markerPromptReadAction({ end: 150, resolved: true }, false, needEnd)).toBe("repaint");
+		expect(markerPromptReadAction({ end: needEnd, resolved: false }, false, needEnd)).toBe("repaint");
+	});
+
+	// Catches: an unresolved prefix short of the viewport paints a plan from a partial read.
+	it("continues reading an unresolved prefix that stops above the viewport", () => {
+		expect(markerPromptReadAction({ end: 100, resolved: false }, false, needEnd)).toBe("continue");
+	});
+
+	// Catches: a failed read forcing a repaint that cannot change the plan.
+	it("drops a failed read", () => {
+		expect(markerPromptReadAction(null, false, needEnd)).toBe("drop");
 	});
 });

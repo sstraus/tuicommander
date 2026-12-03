@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
 import type { JsonValue } from "./catalogTypes";
+import { NodeIcon } from "./NodeIcon";
 import type { NeutralDefinition } from "./neutralClient";
 import s from "./WorkflowDesigner.module.css";
 
@@ -58,7 +59,7 @@ export function NeutralScopeGraph(props: {
 								return (
 									<g>
 										<path
-											d={`M ${width() / 2} 42 L ${x()} 100 M ${x()} 184 L ${width() / 2} 248`}
+											d={`M ${width() / 2} 42 L ${x()} 100 M ${x()} 156 L ${width() / 2} 248`}
 											fill="none"
 											stroke="currentColor"
 											stroke-width="1.5"
@@ -92,7 +93,7 @@ export function NeutralScopeGraph(props: {
 					</div>
 					<For each={bodies()}>
 						{(body, index) => (
-							<div class={s.graphNodeSlot} style={{ left: `${46 + index() * 240}px`, top: "100px" }}>
+							<div class={s.graphNodeSlot} style={{ left: `${34 + index() * 240}px`, top: "100px" }}>
 								<button
 									type="button"
 									data-control-layout="card"
@@ -101,13 +102,16 @@ export function NeutralScopeGraph(props: {
 									disabled={!props.definition.instances[body.ordinal]}
 									onClick={() => props.onInspectBody(body.ordinal)}
 								>
-									<strong>
-										{body.name} · {bodyTitle(body.ordinal)}
-									</strong>
-									<small>
-										activity {Number.isInteger(body.ordinal) ? body.ordinal : "missing"}
-										{kind() === "fork" ? (body.required ? " · required success" : " · optional success") : ""}
-									</small>
+									<NodeIcon type="activity" />
+									<span>
+										<strong>
+											{body.name} · {bodyTitle(body.ordinal)}
+										</strong>
+										<small>
+											{Number.isInteger(body.ordinal) ? "Activity" : "Missing activity"}
+											{kind() === "fork" ? (body.required ? " · required success" : " · optional success") : ""}
+										</small>
+									</span>
 								</button>
 							</div>
 						)}

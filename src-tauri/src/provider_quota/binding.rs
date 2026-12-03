@@ -3,6 +3,33 @@ use super::SubscriptionKey;
 use std::path::Path;
 use std::sync::Arc;
 
+/// Include host-default CLI accounts even when their agents are not running.
+pub(super) fn host_keys() -> Vec<SubscriptionKey> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let home = home.to_string_lossy();
+    let overrides = [
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "GROK_HOME",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+    ];
+    let values = overrides.map(|name| std::env::var(name).ok());
+    let mut env = vec![("HOME", home.as_ref())];
+    env.extend(
+        overrides
+            .into_iter()
+            .zip(values.iter())
+            .filter_map(|(name, value)| value.as_deref().map(|value| (name, value))),
+    );
+    ["claude", "codex", "grok"]
+        .into_iter()
+        .filter_map(|agent| resolve(agent, &env, None, None))
+        .collect()
+}
+
 pub(super) fn resolve(
     agent: &str,
     env: &[(&str, &str)],
@@ -239,7 +266,7 @@ fn log_binding_failure(session_id: &str, agent: &str, reason: &str) {
 /// Reconcile only live PTY agents. A missing process/environment is not a
 /// license to substitute the host's credentials.
 pub(super) async fn reconcile(state: Arc<crate::AppState>) {
-    let snapshot: Vec<(String, Option<String>)> = state
+    let snapshot: Vec<_> = state
         .session_maps
         .session_states
         .iter()

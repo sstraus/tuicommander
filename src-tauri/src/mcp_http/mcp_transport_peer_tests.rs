@@ -535,7 +535,7 @@ async fn an_acp_peer_receives_mail_without_a_terminal() {
 
 #[tokio::test]
 async fn send_to_connected_acp_peer_reports_the_inbox_resource_route() {
-    use crate::acp::McpOverAcpHost;
+    use crate::acp::McpBridgeHost;
 
     let state = test_state();
     let peer = "550e8400-e29b-41d4-a716-446655440a01";
@@ -923,7 +923,7 @@ async fn mail_identity_two_addresses_on_one_pty_share_inbox() {
     state.session_maps.session_states.insert(
         TEST_UUID_B.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("ego".into()),
             ..Default::default()
         },
     );
@@ -2331,7 +2331,7 @@ fn send_reaches_a_repaired_peer_through_its_terminal() {
     state.session_maps.session_states.insert(
         "pty-addressable".to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("ego".into()),
             ..Default::default()
         },
     );
@@ -3435,7 +3435,7 @@ fn mcp_send_accepts_new_mail_after_busy_recipient_reads_full_queued_inbox() {
     state.session_maps.session_states.insert(
         TEST_UUID_B.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("ego".into()),
             ..Default::default()
         },
     );
@@ -3512,7 +3512,7 @@ fn mcp_inbox_keeps_wake_for_older_unread_mail_after_explicit_cursor_skip() {
     state.session_maps.session_states.insert(
         TEST_UUID_B.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("ego".into()),
             ..Default::default()
         },
     );
@@ -3597,7 +3597,7 @@ fn idle_orchestrator_receives_only_generic_mail_wake() {
     register_peer(&state, TEST_UUID_A, "sender", "mcp-sender");
     register_peer(&state, TEST_UUID_B, "orchestrator", "mcp-recipient");
     state.orchestrator_peers.insert(TEST_UUID_B.to_string());
-    let submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "codex");
+    let submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "ego");
 
     let result = handle_messaging(
         &state,
@@ -3747,7 +3747,7 @@ fn ready_orchestrator_with_background_work_receives_generic_mail_wake() {
     register_peer(&state, TEST_UUID_A, "sender", "mcp-sender");
     register_peer(&state, TEST_UUID_B, "orchestrator", "mcp-recipient");
     state.orchestrator_peers.insert(TEST_UUID_B.to_string());
-    let submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "codex");
+    let submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "claude");
     state
         .session_maps
         .session_states
@@ -3797,7 +3797,7 @@ fn background_work_does_not_override_a_nonquiescent_composer() {
     register_peer(&state, TEST_UUID_A, "sender", "mcp-sender");
     register_peer(&state, TEST_UUID_B, "orchestrator", "mcp-recipient");
     state.orchestrator_peers.insert(TEST_UUID_B.to_string());
-    let _submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "codex");
+    let _submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "claude");
     state
         .session_maps
         .session_states
@@ -4535,7 +4535,7 @@ fn mcp_delivery_regression_inbox_only_preserves_completed_lifecycle() {
     state.session_maps.session_states.insert(
         TEST_UUID_B.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             suggested_actions: Some(vec!["old completion".to_string()]),
             ..Default::default()
         },
@@ -4573,9 +4573,38 @@ fn mcp_delivery_regression_inbox_only_preserves_completed_lifecycle() {
     );
 }
 
+// Catches a live Codex orchestrator advertising a PTY wake it cannot receive.
 #[cfg(unix)]
 #[test]
-fn mcp_delivery_regression_codex_live_sse_submits_through_pty_before_working() {
+fn codex_orchestrator_registration_has_terminal_but_no_mail_wake() {
+    let state = test_state();
+    crate::test_support::agent_session(&state, TEST_UUID_B, crate::pty::SHELL_IDLE);
+    let _bytes = crate::test_support::insert_recording_session(&state, TEST_UUID_B);
+    register_peer(&state, TEST_UUID_B, "recipient", "mcp-recipient");
+    let register = || {
+        handle_messaging(
+            &state,
+            &serde_json::json!({"action":"register", "tuic_session":TEST_UUID_B, "orchestrator":true}),
+            Some("mcp-recipient"),
+        )
+    };
+    let claude = register();
+    assert_eq!(claude["terminal"], true, "{claude}");
+    assert_eq!(claude["mail_wake"], "managed_pty_lifecycle", "{claude}");
+    state
+        .session_maps
+        .session_states
+        .get_mut(TEST_UUID_B)
+        .unwrap()
+        .agent_type = Some("codex".into());
+    let codex = register();
+    assert_eq!(codex["terminal"], true, "{codex}");
+    assert_eq!(codex["mail_wake"], "none", "{codex}");
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_automatic_mail_stays_in_inbox_without_pty_writes() {
     let state = test_state();
     register_peer(&state, TEST_UUID_A, "sender", "mcp-sender");
     register_peer(&state, TEST_UUID_B, "recipient", "mcp-recipient");
@@ -4600,43 +4629,61 @@ fn mcp_delivery_regression_codex_live_sse_submits_through_pty_before_working() {
         .session_maps
         .messaging_channels
         .insert("mcp-recipient".to_string(), channel);
-    let submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "codex");
+    crate::test_support::agent_session(&state, TEST_UUID_B, crate::pty::SHELL_IDLE);
+    state
+        .session_maps
+        .session_states
+        .get_mut(TEST_UUID_B)
+        .unwrap()
+        .agent_type = Some("codex".into());
+    let bytes = crate::test_support::insert_recording_session(&state, TEST_UUID_B);
 
-    let result = handle_messaging(
-        &state,
-        &serde_json::json!({
-            "action": "send",
-            "to": TEST_UUID_B,
-            "message": "start the next task",
-        }),
-        Some("mcp-sender"),
-    );
-
-    assert!(result.get("error").is_none(), "send must succeed: {result}");
-    assert_eq!(result["delivery_path"], "wake_notification_and_inbox");
-    assert!(
-        matches!(
-            channel_receiver.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ),
-        "Codex must not receive the Claude-only channel notification"
-    );
-    let output = submitted_output
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .expect("probe exits only after the separately written Enter submits the line");
-    assert!(
-        output.contains(&format!("SUBMITTED:{}", crate::pty::PEER_MAIL_WAKE)),
-        "the managed Codex PTY must observe a complete submitted line: {output:?}"
-    );
-    assert!(
-        !output.contains("start the next task"),
-        "Codex rendered peer payloads as literal prompt text — the composer gets a pointer only: {output:?}"
-    );
-    let snapshot = state.session_state_with_shell(TEST_UUID_B).unwrap();
-    assert_eq!(snapshot.shell_state.as_deref(), Some("busy"));
-    assert_eq!(snapshot.agent_state.as_deref(), Some("working"));
-    assert!(snapshot.suggested_actions.is_none());
-    assert_eq!(snapshot.turn_epoch, 1);
+    for urgency in ["normal", "urgent", "interrupt"] {
+        if urgency != "normal" {
+            state
+                .session_maps
+                .session_states
+                .get_mut(TEST_UUID_B)
+                .unwrap()
+                .agent_state = Some("working".into());
+            state
+                .session_maps
+                .shell_states
+                .get(TEST_UUID_B)
+                .unwrap()
+                .store(crate::pty::SHELL_BUSY, std::sync::atomic::Ordering::Release);
+        }
+        let payload = format!("recoverable {urgency} payload");
+        let result = handle_messaging(
+            &state,
+            &serde_json::json!({"action":"send", "to":TEST_UUID_B, "message":payload, "urgency":urgency}),
+            Some("mcp-sender"),
+        );
+        assert!(
+            bytes.lock().unwrap().is_empty(),
+            "{urgency} wrote to the Codex PTY"
+        );
+        assert_eq!(result["delivery_path"], "inbox_only", "{result}");
+        assert_eq!(result["delivered"], false, "{result}");
+        if urgency != "normal" {
+            assert_eq!(
+                result["urgent_fallback_reason"], "codex_verified_thread_unavailable",
+                "{result}"
+            );
+        }
+        assert!(
+            state
+                .agent_inbox
+                .get(TEST_UUID_B)
+                .unwrap()
+                .iter()
+                .any(|message| message.content == payload)
+        );
+    }
+    assert!(matches!(
+        channel_receiver.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
 }
 
 #[test]
@@ -6481,7 +6528,7 @@ fn actionable_subscription_filtered_ack_keeps_unobserved_wake_gap() {
     );
     assert!(ack.get("error").is_none(), "{ack}");
     state.orchestrator_peers.insert(TEST_UUID_A.to_owned());
-    let output = install_completed_agent_submission_probe(&state, TEST_UUID_A, "codex");
+    let output = install_completed_agent_submission_probe(&state, TEST_UUID_A, "ego");
     crate::pty::route_registered_orchestrator_mail(&state, TEST_UUID_A, "unmatched-mail", 1);
     let notice = output
         .recv_timeout(std::time::Duration::from_secs(2))
@@ -6513,7 +6560,7 @@ impl std::io::Write for InterruptProbeWriter {
 #[cfg(unix)]
 #[test]
 fn interrupt_mail_sends_escape_before_payload_and_waits_for_idle() {
-    for (agent_type, urgency) in ["claude", "codex", "ego"]
+    for (agent_type, urgency) in ["claude", "ego"]
         .into_iter()
         .flat_map(|agent| ["urgent", "interrupt"].map(|urgency| (agent, urgency)))
     {

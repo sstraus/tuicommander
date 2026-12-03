@@ -42,7 +42,7 @@ const definition = (): NeutralDefinition => ({
 		},
 		edges: { start: { next: "lint" }, lint: { ok: "test" }, test: { ok: "end" } },
 	},
-	inputs: { fields: { repo: field("string") } },
+	inputs: { fields: { repo: field("string"), issue_text: field("string") } },
 	outputs: { fields: { tests_passed: field("boolean") } },
 	outcomes: ["completed"],
 	subject: null,
@@ -127,17 +127,19 @@ beforeEach(() => {
 
 async function openDraft() {
 	render(() => <NeutralDesigner project="/repo" />);
+	fireEvent.click(screen.getByRole("button", { name: "Drafts" }));
 	fireEvent.click(await screen.findByRole("button", { name: "Pipeline · revision 2" }));
 }
 const savedDefinition = async () => {
-	fireEvent.click(screen.getByRole("button", { name: "Save neutral draft" }));
+	fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
 	await waitFor(() => expect(calls.map((action) => action.action)).toContain("update_draft"));
 	// The save ends with a catalog refresh; the form stays disabled until it settles.
-	await waitFor(() => expect(screen.getByRole("button", { name: "Save neutral draft" })).toBeEnabled());
+	await waitFor(() => expect(screen.getByRole("button", { name: "Save draft" })).toBeEnabled());
 	return calls.find((action) => action.action === "update_draft")?.definition as NeutralDefinition;
 };
 
-it("starts the published revision, not the newer draft revision, and reads the run back as rows", async () => {
+// A single-line input silently strips line breaks before the start request is built.
+it("starts the published revision with the full multiline issue text and reads the run back as rows", async () => {
 	const original = crypto.randomUUID;
 	// A plain-http remote client has no crypto.randomUUID.
 	Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
@@ -146,17 +148,22 @@ it("starts the published revision, not the newer draft revision, and reads the r
 	});
 	await openDraft();
 	fireEvent.click(screen.getByRole("tab", { name: "Preview & runs" }));
-	expect(screen.getByText(/Starts published revision 1\./)).toHaveTextContent("not part of the run");
+	fireEvent.click(screen.getByRole("button", { name: "Start run…" }));
+	expect(screen.getByText("published revision 1")).toBeInTheDocument();
+	expect(screen.getByText(/Edits made after revision 1/)).toHaveTextContent("not part of the run");
+	const issueText =
+		"# Bug report\n\nSteps to reproduce:\n  - Open the project\n  - Start a run\n\nExpected: newlines stay.  \n";
+	fireEvent.input(screen.getByRole("textbox", { name: "issue_text" }), { target: { value: issueText } });
 	fireEvent.input(screen.getByRole("textbox", { name: "repo" }), { target: { value: "/workspace/repo" } });
 	fireEvent.click(screen.getByRole("button", { name: "Start run" }));
 	const run = await screen.findByLabelText("Run summary");
 	const start = calls.find((action) => action.action === "start") as { request: Record<string, unknown> };
 	expect(start.request).toMatchObject({
 		publication: { project: "/repo", id: "pipeline", revision: 1 },
-		inputs: { repo: "/workspace/repo" },
 		subject: null,
 		limits: { max_activations: 100, max_concurrency: 4, max_duration_ms: 600_000 },
 	});
+	expect(start.request.inputs).toEqual({ repo: "/workspace/repo", issue_text: issueText });
 	expect(start.request.request_id).toEqual(expect.any(String));
 	expect(within(run).getByText("completed")).toBeInTheDocument();
 	expect(within(run).getByText("Return tests_passed").nextElementSibling).toHaveTextContent("true");
@@ -171,7 +178,7 @@ it("renaming a return field carries its mapping and removing it drops the mappin
 	const name = screen.getByRole("textbox", { name: "Returns field tests_passed name" });
 	fireEvent.input(name, { target: { value: "green" } });
 	fireEvent.blur(name);
-	expect(screen.getByRole("heading", { name: "Return mappings" })).toBeInTheDocument();
+	expect(screen.getByRole("combobox", { name: "green activity" })).toBeInTheDocument();
 	let saved = await savedDefinition();
 	expect(Object.keys(saved.outputs.fields)).toEqual(["green"]);
 	expect(saved.output_bindings).toEqual({ green: { source: "activity_output", activity: 1, field: "passed" } });
@@ -186,7 +193,7 @@ it("offers the draft's activities and their declared outputs instead of an ordin
 	await openDraft();
 	fireEvent.click(screen.getByRole("tab", { name: "Inputs & returns" }));
 	const activity = screen.getByRole("combobox", { name: "tests_passed activity" }) as HTMLSelectElement;
-	expect([...activity.options].map((option) => option.textContent)).toEqual(["lint 1", "unittest 2"]);
+	expect([...activity.options].map((option) => option.textContent)).toEqual(["lint", "unittest"]);
 	expect(activity.value).toBe("1");
 	const field = screen.getByRole("combobox", { name: "tests_passed source field" }) as HTMLSelectElement;
 	expect([...field.options].map((option) => option.value)).toEqual(["", "passed", "log"]);

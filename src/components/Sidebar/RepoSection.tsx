@@ -23,7 +23,6 @@ import { invoke } from "../../invoke";
 import { contextMenuActionsStore } from "../../stores/contextMenuActionsStore";
 import { keptCheckoutsStore } from "../../stores/keptCheckouts";
 import { progressStore } from "../../stores/progress";
-import { rateLimitStore } from "../../stores/ratelimit";
 import { remoteConnectionsStore } from "../../stores/remoteConnections";
 import { repoSettingsStore } from "../../stores/repoSettings";
 import { settingsStore } from "../../stores/settings";
@@ -52,7 +51,8 @@ import {
 	splitBranchPath,
 	subagentRows,
 } from "../../utils/sidebarRich";
-import { showsBackgroundWork, terminalVisualState } from "../../utils/terminalVisualState";
+import { terminalActivityOf } from "../../utils/terminalActivityOf";
+import { isWorkingActivity, terminalVisualState } from "../../utils/terminalVisualState";
 import type { ContextMenuItem } from "../ContextMenu";
 import { ContextMenu, createContextMenu } from "../ContextMenu";
 import { createAgentLaunchMenu } from "../ContextMenu/createAgentLaunchMenu";
@@ -63,6 +63,7 @@ import { AgentIcon } from "../ui/AgentIcon";
 import { ChevronIcon } from "../ui/ChevronIcon";
 import { SubAgentIcon } from "../ui/SubAgentIcon";
 import { BranchItemBadge } from "./BranchItemBadge";
+import { DetachedWorktreeRow } from "./DetachedWorktreeRow";
 import { hasLiveHarness, isLiveHarness } from "./liveHarness";
 import { PR_STATE_LABELS, PrStateBadge, prBadgeKind } from "./PrStateBadge";
 import s from "./Sidebar.module.css";
@@ -329,6 +330,7 @@ function lifecycleTooltip(status: LifecycleStatus, part?: "dirty" | "commit", is
 
 const AGENT_STATE_LABEL = {
 	working: () => t("sidebar.agentWorking", "Working"),
+	stalled: () => t("sidebar.agentStalled", "Stalled"),
 	idle: () => t("sidebar.agentIdle", "Idle"),
 	input: () => t("sidebar.agentNeedsInput", "Needs input"),
 	error: () => t("sidebar.agentError", "Error"),
@@ -336,10 +338,12 @@ const AGENT_STATE_LABEL = {
 
 /** The facts a rich agent row prints, read from the live terminal. */
 function agentRow(term: TerminalState) {
+	const activity = terminalActivityOf(term.id);
 	return agentFacts(
 		{
-			awaitingInput: term.awaitingInput,
-			busy: (term.sessionId != null && rateLimitStore.isRateLimited(term.sessionId)) || terminalsStore.isBusy(term.id),
+			awaitingInput: activity === "error" || activity === "question" ? activity : null,
+			busy: isWorkingActivity(activity),
+			stalled: activity === "stalled",
 			agentIntent: term.agentIntent,
 			currentTask: term.currentTask,
 			lastPrompt: term.lastPrompt,
@@ -565,26 +569,6 @@ const BranchTabList: Component<{ terminalIds: string[]; repoPath: string }> = (p
 	// are on this branch. A child whose parent is elsewhere stays a top-level row.
 	const topLevel = () => (rich() ? props.terminalIds.filter((id) => parentOf(id) === null) : props.terminalIds);
 	const childrenOf = (id: string) => (rich() ? props.terminalIds.filter((other) => parentOf(other) === id) : []);
-	const [idleExpanded, setIdleExpanded] = createSignal(false);
-	const oldIdle = (id: string): boolean => {
-		const term = terminalsStore.get(id);
-		return (
-			!!term &&
-			term.shellState === "idle" &&
-			!terminalsStore.isBusy(id) &&
-			!term.backgroundWork &&
-			!term.awaitingInput &&
-			!term.unseen &&
-			term.agentState !== "working" &&
-			term.agentState !== "starting" &&
-			term.agentState !== "awaiting_input" &&
-			terminalsStore.state.activeId !== id &&
-			term.lastActivityAt != null &&
-			clock() - term.lastActivityAt > 2 * 60 * 60_000 &&
-			childrenOf(id).every(oldIdle)
-		);
-	};
-	const idleIds = createMemo(() => (rich() ? props.terminalIds.filter(oldIdle) : []));
 
 	onCleanup(progressStore.holdSidebarFlow(props.repoPath));
 	// Subagents come from the project flow: ask for it while rich shows an agent,
@@ -623,17 +607,15 @@ const BranchTabList: Component<{ terminalIds: string[]; repoPath: string }> = (p
 		const dotState = () => {
 			const t = term();
 			if (!t) return "default";
-			const background = showsBackgroundWork(t.shellState, t.backgroundWork);
+			const activity = terminalActivityOf(id);
 			return terminalVisualState({
-				error: t.awaitingInput === "error",
-				question: t.awaitingInput === "question",
-				stalled: t.stalled === true,
-				busy:
-					(t.sessionId != null && rateLimitStore.isRateLimited(t.sessionId)) ||
-					(!background && terminalsStore.isBusy(id)),
-				background,
+				error: activity === "error",
+				question: activity === "question",
+				stalled: activity === "stalled",
+				busy: activity === "busy",
+				background: activity === "background",
 				unseen: t.unseen,
-				idle: t.shellState === "idle",
+				idle: activity === "idle",
 			});
 		};
 		const dotClass = () => {
@@ -651,7 +633,7 @@ const BranchTabList: Component<{ terminalIds: string[]; repoPath: string }> = (p
 		};
 
 		return (
-			<Show when={(!idleIds().includes(id) || idleExpanded()) && term()}>
+			<Show when={term()}>
 				{(t) => (
 					<div class={s.branchTabNode}>
 						<div class={s.branchTabHead}>
@@ -748,21 +730,6 @@ const BranchTabList: Component<{ terminalIds: string[]; repoPath: string }> = (p
 				onClose={sessionMenu.close}
 			/>
 			<For each={topLevel()}>{(id) => renderTab(id)}</For>
-			<Show when={idleIds().length > 0}>
-				<Button
-					size="compact"
-					variant="ghost"
-					class={cx(s.subagentFold, s.idleFold)}
-					data-testid="idle-session-fold"
-					aria-expanded={idleExpanded()}
-					onClick={() => setIdleExpanded((open) => !open)}
-				>
-					<span class={cx(s.sectionChevron, idleExpanded() && s.expanded)}>
-						<ChevronIcon />
-					</span>
-					{t("sidebar.idleSessionCount", "{count} idle", { count: String(idleIds().length) })}
-				</Button>
-			</Show>
 		</div>
 	);
 };
@@ -923,6 +890,53 @@ export const BranchItem: Component<{
 		e.stopPropagation();
 		if (!props.isRemoving) props.onRemove();
 	};
+	const canRemoveWorktree = () =>
+		!props.branch.isMain &&
+		!!props.branch.worktreePath &&
+		props.branch.worktreePath !== props.repoPath &&
+		props.canRemove;
+	const MergedPill = () => (
+		<Show
+			when={canRemoveWorktree()}
+			fallback={
+				<span
+					class={cx(s.richPill, s.richPillMerged)}
+					data-tooltip={mergedTip()}
+					data-tooltip-pos="bottom"
+					data-tooltip-align="right"
+				>
+					<Show when={mergedHold()}>
+						<MergedLock />
+					</Show>
+					{t("sidebar.merged", "Merged")}
+				</span>
+			}
+		>
+			<span
+				class={cx(s.richPill, s.richPillMerged, pillHot() && s.richPillClean)}
+				role="button"
+				tabIndex={0}
+				aria-disabled={props.isRemoving || undefined}
+				data-testid="merged-clean"
+				data-tooltip={mergedTip()}
+				data-tooltip-pos="bottom"
+				data-tooltip-align="right"
+				style={{ cursor: "pointer" }}
+				onMouseEnter={() => setPillHot(true)}
+				onMouseLeave={() => setPillHot(false)}
+				onFocus={() => setPillHot(true)}
+				onBlur={() => setPillHot(false)}
+				onClick={clean}
+				onKeyDown={onClickKeyDown(clean)}
+			>
+				{props.isRemoving
+					? t("sidebar.removingWorktree", "Removing…")
+					: pillHot()
+						? t("sidebar.clean", "Clean")
+						: [mergedHold() && <MergedLock />, t("sidebar.merged", "Merged")]}
+			</span>
+		</Show>
+	);
 	const shortcutHint = () => (props.shortcutIndex !== undefined ? keyFor(`switch-branch-${props.shortcutIndex}`) : "");
 	const prBadge = () => (
 		<Show when={pr()}>
@@ -978,13 +992,9 @@ export const BranchItem: Component<{
 
 	const hasQuestion = () => props.branch.terminals.some((id) => terminalsStore.get(id)?.awaitingInput === "question");
 
-	// Debounced busy — centralized in terminalsStore with 2s hold
-	const isBackground = (id: string) => {
-		const term = terminalsStore.get(id);
-		return showsBackgroundWork(term?.shellState, term?.backgroundWork);
-	};
-	const hasBusy = () => props.branch.terminals.some((id) => !isBackground(id) && terminalsStore.isBusy(id));
-	const hasBackground = () => props.branch.terminals.some(isBackground);
+	// The shared terminal projection, as the rows and the dots read it.
+	const hasBusy = () => props.branch.terminals.some((id) => terminalActivityOf(id) === "busy");
+	const hasBackground = () => props.branch.terminals.some((id) => terminalActivityOf(id) === "background");
 
 	const hasUnseen = () => props.branch.terminals.some((id) => terminalsStore.get(id)?.unseen);
 
@@ -1216,14 +1226,7 @@ export const BranchItem: Component<{
 					    develop) so it misses a main checkout sitting on a differently-named
 					    branch; the worktreePath !== repoPath test is the reliable signal and
 					    mirrors the context-menu `isLinkedWorktree` predicate. */}
-			<Show
-				when={
-					!props.branch.isMain &&
-					props.branch.worktreePath &&
-					props.branch.worktreePath !== props.repoPath &&
-					props.canRemove
-				}
-			>
+			<Show when={canRemoveWorktree()}>
 				<Button
 					size="compact"
 					variant="danger"
@@ -1460,47 +1463,7 @@ export const BranchItem: Component<{
 					<Show when={mergedSummary()}>
 						<span class={s.mergedSummary} data-testid="merged-worktree-summary">
 							{dirtyBadge()}
-							<Show
-								when={props.canRemove}
-								fallback={
-									<span
-										class={cx(s.richPill, s.richPillMerged)}
-										data-tooltip={mergedTip()}
-										data-tooltip-pos="bottom"
-										data-tooltip-align="right"
-									>
-										<Show when={mergedHold()}>
-											<MergedLock />
-										</Show>
-										{t("sidebar.merged", "Merged")}
-									</span>
-								}
-							>
-								{/* A span, not the Button primitive: its padding would pull the pill off the right edge. */}
-								<span
-									class={cx(s.richPill, s.richPillMerged, pillHot() && s.richPillClean)}
-									role="button"
-									tabIndex={0}
-									aria-disabled={props.isRemoving || undefined}
-									data-testid="merged-clean"
-									data-tooltip={mergedTip()}
-									data-tooltip-pos="bottom"
-									data-tooltip-align="right"
-									style={{ cursor: "pointer" }}
-									onMouseEnter={() => setPillHot(true)}
-									onMouseLeave={() => setPillHot(false)}
-									onFocus={() => setPillHot(true)}
-									onBlur={() => setPillHot(false)}
-									onClick={clean}
-									onKeyDown={onClickKeyDown(clean)}
-								>
-									{props.isRemoving
-										? t("sidebar.removingWorktree", "Removing…")
-										: pillHot()
-											? t("sidebar.clean", "Clean")
-											: [mergedHold() && <MergedLock />, t("sidebar.merged", "Merged")]}
-								</span>
-							</Show>
+							<MergedPill />
 						</span>
 					</Show>
 					{/* Rich facts sit right of the name and drop to their own right-aligned
@@ -1526,23 +1489,21 @@ export const BranchItem: Component<{
 							/>
 							{dirtyBadge()}
 							<Show when={facts().state}>
-								{(state) => {
-									return (
+								{(state) => (
+									<Show when={state() !== "merged"} fallback={<MergedPill />}>
 										<span
-											class={cx(s.richPill, state() === "merged" ? s.richPillMerged : s.richPillState)}
+											class={cx(s.richPill, s.richPillState)}
 											data-tooltip={state() === "stale" ? staleTooltip() : mergedTip()}
 											data-tooltip-pos="bottom"
 										>
 											{state() === "unknown"
 												? unknownLifecycleLabel(lifecycle())
-												: state() === "merged"
-													? [mergedHold() && <MergedLock />, t("sidebar.merged", "Merged")]
-													: state() === "unrelated_history"
-														? t("sidebar.unrelatedHistory", "Unrelated history")
-														: t("sidebar.stale", "Stale")}
+												: state() === "unrelated_history"
+													? t("sidebar.unrelatedHistory", "Unrelated history")
+													: t("sidebar.stale", "Stale")}
 										</span>
-									);
-								}}
+									</Show>
+								)}
 							</Show>
 							<BranchItemBadge repoPath={props.repoPath} branch={props.branch.branchName} />
 							{prBadge()}
@@ -1653,7 +1614,7 @@ export const RepoSection: Component<{
 		const ids = new Set(Object.values(props.repo.workspaces).flatMap((workspace) => workspace.terminals));
 		return [...ids].filter((id) => {
 			const term = terminalsStore.get(id);
-			return term?.agentType && term.agentState === "working";
+			return term?.agentType && isWorkingActivity(terminalActivityOf(id));
 		}).length;
 	});
 
@@ -2177,19 +2138,7 @@ export const RepoSection: Component<{
 						</Show>
 					</Show>
 					<For each={harnessOnly() ? [] : (props.repo.detachedWorktrees ?? [])}>
-						{(checkout) => (
-							<div
-								class={s.detachedWorktree}
-								data-testid="detached-worktree"
-								data-tooltip={`${checkout.path}
-${checkout.head}`}
-							>
-								<span class={s.detachedName}>{checkout.directory_name}</span>
-								<span class={s.detachedState}>
-									{checkout.short_head} {t("sidebar.detached", "detached")}
-								</span>
-							</div>
-						)}
+						{(checkout) => <DetachedWorktreeRow repoPath={props.repo.path} checkout={checkout} />}
 					</For>
 					<For each={harnessOnly() ? [] : (props.repo.worktreeDiagnostics ?? [])}>
 						{(checkout) => <WorktreeDiagnosticRow repoPath={props.repo.path} diagnostic={checkout} />}

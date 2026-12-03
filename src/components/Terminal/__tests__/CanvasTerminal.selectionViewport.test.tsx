@@ -26,7 +26,7 @@ vi.mock("../canvasTerminalTransport", async (original) => ({
 			return command === "terminal_get_styled_rows"
 				? new ArrayBuffer(0)
 				: command === "terminal_search"
-					? harness.searchMatches
+					? { matches: harness.searchMatches, truncated: false }
 					: null;
 		},
 	}),
@@ -272,7 +272,7 @@ it.each([
 				: navigation === "next"
 					? ref!.searchNext()
 					: ref!.searchPrev();
-		expect(result).toEqual({ index, count: 3 });
+		expect(result).toMatchObject({ index, count: 3 });
 		await Promise.resolve();
 		flushFrame();
 		await Promise.resolve();

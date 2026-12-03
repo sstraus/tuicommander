@@ -117,7 +117,16 @@ fn script_policy_checks_limits_references_and_mutation_requirements() {
             config: BTreeMap::new(),
             execution_policy: "local".into(),
         };
-        assert!(ScriptPolicy::resolve(&d, &instance).is_err(), "{field}");
+        let error = ScriptPolicy::resolve(&d, &instance).unwrap_err();
+        let refusal = crate::workflows::neutral_api::refusal::classify(&format!(
+            "host handler {}@{} refused: {error}",
+            d.handler.name, d.handler.version
+        ));
+        assert_eq!(
+            refusal,
+            Some(crate::workflows::neutral_api::refusal::Refusal::Invalid),
+            "{field}: {error}"
+        );
     }
 }
 
@@ -168,6 +177,7 @@ async fn custom_descriptor_publishes_renderer_data_and_executes_through_neutral_
         adapter: ScriptAdapter {
             runs_db: dir.path().join("runs.sqlite3"),
             input_directory: dir.path().join("inputs"),
+            instance_socket: None,
         },
         workspace: dir.path().into(),
     }));

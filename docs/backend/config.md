@@ -475,6 +475,7 @@ cleartext copy does not survive on disk.
 | `auto_show_pr_popover` | `bool` | `true` | Auto-show PR popover when switching to a branch with a PR |
 | `update_channel` | `String` | `"stable"` (`"beta"` in beta builds) | Update channel: "stable", "beta" or "nightly"; legacy stable choices migrate once on beta builds |
 | `inline_blame_enabled` | `bool` | `true` | Show GitLens-style inline git blame on the code editor's active line |
+| `github_use_gh_cli` | `bool` | `true` | Use the gh CLI login (`gh auth token --hostname github.com`) as a github.com token source after `GH_TOKEN`/`GITHUB_TOKEN` and before OAuth |
 | `show_block_timestamps` | `bool` | `true` | Label each command block with its elapsed time while Ctrl+Cmd is held. Frontend-gated (painted by the renderer); stored here for persistence |
 | `show_scrollbar_marks` | `bool` | `true` | Draw command-block marks on the terminal scrollbar. Frontend-gated, toggled from Settings > Terminal |
 | `block_folding_enabled` | `bool` | `true` | Let the `block-fold-toggle` shortcut collapse a command block's output. Frontend-gated. Blocks already folded stay folded when this is off |
@@ -524,6 +525,18 @@ Content-index repository events share a 60-second cooldown after a build, an
 incremental update, or a completed unchanged-content validation. A no-op validation
 does not rebuild the search corpus. Snapshot restoration still reconciles disk
 state before publication.
+
+A linked worktree does not get its own full content index. The main checkout is
+indexed once; the worktree holds an overlay of only the files whose content can
+differ from what the main index read: `git diff --name-only <main HEAD>` and
+untracked files in the worktree, plus the main checkout's own uncommitted and
+untracked files. Deleted files hide the main index's copy. A query scores both as
+one BM25 corpus with the main index's average document length. Overlays count
+only their own bytes against `index_memory_budget_mb`; evicting or releasing a
+main index also drops its worktrees' overlays. Overlays write no snapshot, and a
+full snapshot left from before for that worktree is deleted. A rebuild of the main
+index refreshes the overlays that depend on it without the cooldown. Details:
+`src-tauri/src/content_index/overlay.rs`.
 
 **Commands:** `load_app_config()`, `save_app_config(base, config)`
 
@@ -915,15 +928,21 @@ once, and each keeps its own `before` baseline. Until this event existed, a save
 told the other clients nothing: their baseline stayed stale until a conflict
 taught them otherwise, which is late — by then the two documents have already
 diverged. Both save paths (`save_repositories` over IPC, `PUT
-/config/repositories` over HTTP) now call `AppState::notify_repositories_changed()`,
-which dual-emits the payload-free `repositories-changed` event to the desktop
-window and onto the `/events` SSE bus.
+/config/repositories` over HTTP) call `save_and_announce_repositories`, and every
+writer of the document calls `AppState::notify_repositories_changed()`. It takes
+one settings generation, dual-emits `repositories-changed {generation}` to the
+desktop window and onto the `/events` SSE bus, publishes the
+`repositories_registration` `settings-changed` notice with the same generation,
+and returns it. Both save paths reply `{ "generation": <n> | null }`
+(`RepositorySaveReply`; `null` when nothing changed), so the writer recognises
+the echo of its own save and skips the read.
 
 It fires **only when the document actually moved**:
 `save_repositories_request` returns `Ok(true)` for a write and `Ok(false)` for a
-delta already applied, so a no-op save does not wake every client. The payload is
-empty by design — a receiver only needs "disk moved, re-read it", and shipping
-the document would copy the whole repository set to everyone on every save.
+delta already applied, so a no-op save does not wake every client. The payload
+holds only the generation by design — a receiver only needs "disk moved, re-read
+it", and shipping the document would copy the whole repository set to everyone on
+every save.
 
 On the receiving side `repositoriesStore` re-reads `repositories.json` and adopts
 a key **only when it has no unsaved intent for it** — when its live value still
@@ -1105,7 +1124,9 @@ Claude, Codex and ego entries may contain `skip_trust_dialog: boolean`. An absen
 
 **Type:** `AgentsConfig`
 
-Per-agent run configurations (custom commands, arguments, model, environment variables).
+Per-agent run configurations store custom commands, arguments, model, environment variables, and optional `when_to_use` text that describes when to select the profile. An older file does not need this field. A profile with no note is saved without the key.
+
+A revision-checked `patch` to the machine `agents` store can `create` the first record at `/agents/<known-agent>/run_configs`. The host initializes missing agent settings in the same transaction; unknown agent types are not initialized.
 
 Loading `agents.json` performs a locked, one-time Codex migration. A missing
 Codex configuration gains an explicit default; an existing direct Codex default
@@ -1123,6 +1144,7 @@ struct AgentRunConfig {
     command: String,
     args: Vec<String>,
     model: Option<String>, // MCP spawn default; the spawn parameter overrides it
+    when_to_use: Option<String>, // optional note for profile discovery
     env: HashMap<String, String>,
     is_default: bool,
 }
@@ -1140,7 +1162,11 @@ struct AgentsConfig {
 }
 ```
 
-**Commands:** `load_agents_config()`, `save_agents_config(base, config)`
+**Commands:** `load_agents_config()`, `save_agents_config(base, config)`,
+`list_agent_run_configs()`
+
+Discovery reads saved profiles and returns the five fields documented by
+[the run config endpoint](../api/http-api.md#list-agent-run-configurations).
 
 The optional `model` field adds `--model <value>` when MCP `agent spawn`
 selects the run config. A model passed on the spawn call overrides it. Existing
@@ -1852,6 +1878,15 @@ event stream conservatively protects all sessions until that stream disconnects.
 An observer that attaches after SIGSTOP wakes the terminal immediately.
 Show restores the desktop visibility flags and wakes only terminals that become
 visible; it does not resume every inactive tab.
+
+### AI Chat MCP transport
+
+`ai_chat_mcp_http` in `config.json` defaults to `false`, including when the field
+is absent in an older file. Off, AI Chat sessions get `tuicommander` over stdio
+through the installed `tuic-bridge` and no listener is started. On, the next
+service start runs the loopback `/mcp` listener (`mcp_http/mcp_bridge_listener.rs`)
+and sessions get an `http` entry with a per-connection bearer token instead.
+Security change confirmed by Boss on 2026-11-29 (story 3236-3918).
 
 ### MCP work-item writes
 

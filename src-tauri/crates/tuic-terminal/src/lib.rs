@@ -5,6 +5,7 @@ pub mod grid_gate;
 pub mod input_line_buffer;
 pub mod output_parser;
 pub mod output_watchers;
+mod program_status;
 pub mod terminal_grid;
 
 pub mod vt_log;

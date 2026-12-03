@@ -207,7 +207,6 @@ impl<'a> Direct<'a> {
                 channel: self.origin.channel,
                 freshness: Freshness::Default,
                 caller: self.origin.caller,
-                graphql: None,
             },
             failure,
         ))
@@ -245,7 +244,7 @@ pub(crate) fn declared_length(response: &reqwest::Response) -> Option<u64> {
 
 /// A `reqwest::Response` over the unread body, so a caller keeps reading it
 /// the way it did before the gateway.
-fn streamed(opened: StreamResponse) -> reqwest::Response {
+pub(crate) fn streamed(opened: StreamResponse) -> reqwest::Response {
     let body = reqwest::Body::wrap_stream(
         opened
             .body

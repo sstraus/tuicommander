@@ -1,7 +1,7 @@
 use crate::{AppState, MAX_CONCURRENT_SESSIONS};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -301,14 +301,8 @@ pub(super) async fn put_repositories(
     if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
         return resp;
     }
-    match crate::config::save_repositories_request(config) {
-        Ok(changed) => {
-            if changed {
-                state.notify_repositories_changed();
-                crate::settings::api::publish_change(&state, "repositories_registration", true);
-            }
-            (StatusCode::OK, Json(serde_json::json!({"ok": true})))
-        }
+    match crate::config::save_and_announce_repositories(&state, config) {
+        Ok(reply) => (StatusCode::OK, Json(serde_json::json!(reply))),
         Err(e) => {
             let status = match &e {
                 crate::config::RepositorySaveError::Conflict(_) => StatusCode::CONFLICT,
@@ -549,6 +543,17 @@ pub(super) async fn put_keybindings(
 }
 
 // --- Agents Config ---
+
+pub(super) async fn list_agent_run_configs_http() -> Response {
+    match crate::config::list_agent_run_configs().await {
+        Ok(configs) => Json(configs).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": error})),
+        )
+            .into_response(),
+    }
+}
 
 pub(super) async fn get_agents_config() -> impl IntoResponse {
     Json(crate::config::load_agents_config())
@@ -1295,14 +1300,30 @@ mod tests {
         .await
         .into_response();
 
+        // Catches: the paired notices of one write taking two generations (two reads
+        // per client), or the reply naming a generation the bus never announced, so
+        // the writer cannot recognise the echo of its own save. The reply is the
+        // same `RepositorySaveReply` the IPC command returns.
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(
-            matches!(
-                events.try_recv(),
-                Ok(crate::state::AppEvent::RepositoriesChanged)
-            ),
-            "an accepted delta must announce itself on the event bus"
-        );
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let generation = body["generation"].as_u64().expect("reply generation");
+        assert_eq!(body, serde_json::json!({ "generation": generation }));
+        let announced: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert_eq!(announced.len(), 2, "one write, one notice per channel");
+        assert!(matches!(
+            announced[0],
+            crate::state::AppEvent::RepositoriesChanged { generation: g } if g == generation
+        ));
+        assert!(matches!(
+            &announced[1],
+            crate::state::AppEvent::SettingsChanged(notice)
+                if notice.generation == generation && notice.section == "repositories_registration"
+        ));
     }
 
     #[tokio::test]
@@ -1335,6 +1356,13 @@ mod tests {
         .into_response();
 
         assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body, serde_json::json!({ "generation": null }));
         assert!(
             events.try_recv().is_err(),
             "a no-op delta must not announce a change"

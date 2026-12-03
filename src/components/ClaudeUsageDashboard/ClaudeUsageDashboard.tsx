@@ -467,9 +467,11 @@ export const ClaudeUsageDashboard: Component<{ sessionId?: string | (() => strin
 	const fetchStats = async (scopeValue: string) => {
 		try {
 			const data = await invoke<SessionStats>("get_claude_session_stats", { scope: scopeValue });
+			if (scopeValue !== scope()) return; // the user selected another scope meanwhile
 			setSessionStats(data);
 			setSessionError(null);
 		} catch (err) {
+			if (scopeValue !== scope()) return;
 			setSessionError(String(err));
 		}
 	};
@@ -478,6 +480,7 @@ export const ClaudeUsageDashboard: Component<{ sessionId?: string | (() => strin
 	const fetchTimeline = async (scopeValue: string) => {
 		try {
 			const data = await invoke<TimelinePoint[]>("get_claude_usage_timeline", { scope: scopeValue, days: 7 });
+			if (scopeValue !== scope()) return;
 			setTimeline(data);
 		} catch (err) {
 			appLogger.warn("app", "Failed to fetch timeline", err);
@@ -516,7 +519,9 @@ export const ClaudeUsageDashboard: Component<{ sessionId?: string | (() => strin
 	createEffect(() => {
 		const currentScope = scope();
 		setLoading(true);
-		void refreshStatsAndTimeline(currentScope).finally(() => setLoading(false));
+		void refreshStatsAndTimeline(currentScope).finally(() => {
+			if (currentScope === scope()) setLoading(false);
+		});
 	});
 
 	// Auto-refresh every 5 minutes

@@ -120,6 +120,32 @@ export interface NeutralReplies {
 	trigger_preview: TriggerPreview;
 	trigger_admission: TriggerAdmission[];
 }
+export interface ScriptRegistration {
+	id: DescriptorId;
+	purpose: string;
+	program: string;
+	source: { type: "text"; text: string } | { type: "file"; path: string };
+	inputs: ObjectSchema;
+	outputs: ObjectSchema;
+	outcomes: string[];
+	// The Designer authors the bounded, structured, read-only policy only.
+	policy: {
+		version: 1;
+		timeout_secs: number;
+		input_bytes: number;
+		stdout_bytes: number;
+		stderr_bytes: number;
+		artifact_limit: 0;
+		resources: [];
+		environment_refs: Record<string, never>;
+		secret_refs: Record<string, never>;
+		mutation: false;
+		retry: "never";
+		reconciliation: { type: "read_only" };
+		output: { type: "structured" };
+	};
+}
+
 export type NeutralAction =
 	| { action: "correction_region"; region: CorrectionRegion }
 	| { action: "trigger_schema"; source: TriggerSource; kind: string }
@@ -133,7 +159,7 @@ export type NeutralAction =
 			acknowledged_overlaps: Record<string, number>;
 	  }
 	| { action: "preview_trigger_mapping"; draft: TriggerBindingDraft; snapshot: TriggerEvent }
-	| { action: "replay_trigger"; binding_id: string; resource: string; generation: string; replay_id: string }
+	| { action: "replay_trigger"; binding_id: string; resource: string; generation?: string; replay_id: string }
 	| { action: "catalog" | "list_drafts" | "templates" }
 	| { action: "get_draft"; id: string }
 	| { action: "create_draft"; name: string; definition: NeutralDefinition; editor?: EditorMetadata }
@@ -177,6 +203,7 @@ export type NeutralAction =
 			revision: number;
 			answer: { request: JsonValue; accept: boolean; reason: string };
 	  }
+	| { action: "save_script"; expected_version: number; script: ScriptRegistration }
 	/** The backend reads the publication and pins its digest; the caller never sends one. */
 	| { action: "save_subflow"; expected_version: number; id: DescriptorId; publication: PublicationRef }
 	| {

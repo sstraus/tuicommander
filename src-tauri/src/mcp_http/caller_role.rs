@@ -36,7 +36,7 @@ impl CallerRole {
 }
 
 /// `agent` actions an agent keeps: mail, `register` (the binding repair path),
-/// `spawn` and the task actions of its spawn.
+/// `spawn`, saved profile discovery and the task actions of its spawn.
 const AGENT_ROLE_ACTIONS: &[&str] = &[
     "register",
     "list_peers",
@@ -45,6 +45,7 @@ const AGENT_ROLE_ACTIONS: &[&str] = &[
     "wait",
     "help",
     "spawn",
+    "list_run_configs",
     "task_get",
     "task_cancel",
 ];
@@ -58,7 +59,7 @@ fn role_actions(role: CallerRole) -> Option<&'static [&'static str]> {
 }
 
 /// The one line the instructions keep for an agent.
-pub(super) const AGENT_MISSING_LINE: &str = "- Agent: `agent` has no launch or subscribe/ack/unsubscribe; they belong to the orchestrator. When your task needs one, report BLOCKED to your parent or orchestrator with `agent action=send`.\n";
+pub(super) const AGENT_MISSING_LINE: &str = "- Agent: `agent` has no launch or general subscriptions; they belong to the orchestrator. A live managed agent can use subscribe with filter=workflow, subscription inbox, ack and unsubscribe for its own workflow notifications. When your task needs one, report BLOCKED to your parent or orchestrator with `agent action=send`.\n";
 
 pub(super) fn resolve(state: &Arc<AppState>, mcp_session_id: Option<&str>) -> CallerRole {
     let Some(caller) =
@@ -66,15 +67,39 @@ pub(super) fn resolve(state: &Arc<AppState>, mcp_session_id: Option<&str>) -> Ca
     else {
         return CallerRole::Orchestrator;
     };
+    role_for_peer(state, &caller)
+}
+
+fn role_for_peer(state: &AppState, caller: &str) -> CallerRole {
     // A spawned child stays an agent even if it registers `orchestrator=true`:
     // the parent link is checked first.
-    if state.session_maps.session_parent.contains_key(&caller) {
+    if state.session_maps.session_parent.contains_key(caller) {
         return CallerRole::Agent;
     }
-    if state.orchestrator_peers.contains(&caller) {
+    if state.orchestrator_peers.contains(caller) {
         CallerRole::Orchestrator
     } else {
         CallerRole::Agent
+    }
+}
+
+/// The same live PTY binding used by native workflow initiation. A plain
+/// registration, an unbound fallback role, or a display name cannot grant it.
+pub(super) fn workflow_mail_peer(state: &Arc<AppState>, sid: Option<&str>) -> Option<String> {
+    let peer = super::mcp_transport_ancillary::resolve_mcp_origin_session(state, sid)?;
+    if role_for_peer(state, &peer) != CallerRole::Agent || !state.peer_agents.contains_key(&peer) {
+        return None;
+    }
+    let pty = state.live_pty_for_peer(&peer)?;
+    crate::progress::project_for_session(state, &pty)?;
+    Some(peer)
+}
+
+pub(super) fn is_workflow_mail_candidate(args: &Value) -> bool {
+    match args["action"].as_str() {
+        Some("subscribe") => args["filter"] == crate::mail_subscriptions::WORKFLOW_FILTER,
+        Some("inbox" | "ack" | "unsubscribe") => args.get("subscription_id").is_some(),
+        _ => false,
     }
 }
 
@@ -162,6 +187,7 @@ pub(super) const AGENT_ACTION_FIELDS: &[(&str, &[&str])] = &[
             "capabilities",
         ],
     ),
+    ("list_run_configs", &[]),
     (
         "register",
         &["tuic_session", "replaces", "name", "path", "orchestrator"],
@@ -178,7 +204,16 @@ pub(super) const AGENT_ACTION_FIELDS: &[(&str, &[&str])] = &[
             "connection_id",
         ],
     ),
-    ("inbox", &["byte_budget", "continuation", "limit", "since"]),
+    (
+        "inbox",
+        &[
+            "byte_budget",
+            "continuation",
+            "limit",
+            "since",
+            "subscription_id",
+        ],
+    ),
     ("wait", &["timeout_ms", "since"]),
     ("subscribe", &["subscription_id", "filter", "limit"]),
     ("ack", &["subscription_id", "cursor"]),
@@ -199,7 +234,11 @@ pub(super) const AGENT_GUIDE: &[(&str, &str)] = &[
     ),
     (
         "spawn",
-        "spawn: loopback or authenticated PTY, named before prompt; returns task_id.",
+        "spawn: loopback or authenticated PTY, named before prompt; returns task_id. Read list_run_configs before selecting agent_type.",
+    ),
+    (
+        "list_run_configs",
+        "list_run_configs: saved run profiles (agent, name, model, is_default, when_to_use).",
     ),
     (
         "task_get",
@@ -211,7 +250,7 @@ pub(super) const AGENT_GUIDE: &[(&str, &str)] = &[
     ),
     (
         "register",
-        "register: optional stable UUID (default MCP-scoped); reconnect with a NEW UUID must pass replaces or strand mail. Live-PTY identity cannot be superseded: check mail_stranded/identity_warning. Without a terminal use wait/inbox (subscribed ACP can wake idle ego). orchestrator=true/false sets/removes role; omission preserves it, spawning a child never infers it. mail_wake=managed_pty_lifecycle identifies reachable PTY wake.",
+        "register: optional stable UUID (default MCP-scoped); reconnect with a NEW UUID must pass replaces or strand mail. Live-PTY identity cannot be superseded: check mail_stranded/identity_warning. Without a terminal use wait/inbox (subscribed ACP can wake idle ego). orchestrator=true/false sets/removes role; omission preserves it, spawning a child never infers it. mail_wake=managed_pty_lifecycle identifies reachable PTY wake; Codex reports mail_wake=none even with a terminal.",
     ),
     (
         "list_peers",
@@ -219,7 +258,7 @@ pub(super) const AGENT_GUIDE: &[(&str, &str)] = &[
     ),
     (
         "send",
-        "send: optional report={state:ready|waiting|blocked|failed|dropped|progress,wait_for?:boss|review|dependency,question?:{id,text,options?:[{id,label}],recommended_option_id?}}. waiting requires wait_for; question only waiting/boss. ready means waiting_on_review; progress alone has no stage override. Session rows expose stage, stage_reason, report, report_at, report_message_id. to/message required; orchestrator (parent chain, else unique role in your path; missing/ambiguous errors), UUID, PTY, alias/name or connection/peer_id. Unsure of the exact name? Send anyway: an unknown recipient is refused with `candidates` to retry, so no list_peers is needed first. Normal is the default; urgent when the recipient must change course before its next step. Normal mail keeps the payload in the inbox and may submit a payload-free idle wake. urgency=urgent and urgency=interrupt share forced steering: send Esc to a safe working Claude/Codex/ego, waits up to 5 s for idle, then submits the full message as one input; an idle recipient skips Esc. Dialogs/approvals and drafts block it; unsupported agents or timeout stay inbox-only without a queued fallback. Inspect urgent_delivered, urgent_fallback_reason, interrupt_delivered, interrupt_fallback_reason and delivery_path; interrupt_payload_and_inbox proves input written, not model action. Interrupted tools may leave partial work or running children. Active waiters own delivery.",
+        "send: optional report={state:ready|waiting|blocked|failed|dropped|progress,wait_for?:boss|review|dependency,question?:{id,text,options?:[{id,label}],recommended_option_id?}}. waiting requires wait_for; question only waiting/boss. ready means waiting_on_review; progress alone has no stage override. to/message required; orchestrator (parent chain, else unique role in your path; missing/ambiguous errors), UUID, PTY, alias/name or connection/peer_id. Unknown recipients return `candidates`; retry with one. Normal is the default; urgent when the recipient must change course before its next step. Normal mail keeps the payload in the inbox and may submit a payload-free idle wake. urgency=urgent and urgency=interrupt share forced steering: send Esc to a safe working Claude/ego, waits up to 5 s for idle, then submits the full message as one input; an idle recipient skips Esc. Dialogs/approvals and drafts block it. Codex mail stays inbox-only unless an active reader takes it; it never wakes or steers the PTY. Unsupported agents or timeout stay inbox-only without a queued fallback. Inspect urgent_delivered, urgent_fallback_reason, interrupt_delivered, interrupt_fallback_reason and delivery_path; interrupt_payload_and_inbox proves input written, not model action. Interrupts may leave partial work or children running. Active waiters own delivery.",
     ),
     (
         "inbox",
@@ -257,15 +296,26 @@ pub(super) static AGENT_DESCRIPTION: LazyLock<String> = LazyLock::new(|| guide_f
 
 /// Narrow the generated `agent` definition to a role. Runs on the private
 /// validation definition, before the advertised schema is derived from it.
-pub(super) fn restrict_agent_tool(tool: &mut Value, role: CallerRole) {
+pub(super) fn restrict_agent_tool(tool: &mut Value, role: CallerRole, workflow_mail: bool) {
     let Some(actions) = role_actions(role) else {
         return;
     };
     if tool["name"] != "agent" {
         return;
     }
-    let allowed = |action: &str| actions.contains(&action);
-    tool["description"] = json!(guide_for(allowed));
+    let allowed = |action: &str| {
+        actions.contains(&action)
+            || workflow_mail && matches!(action, "subscribe" | "ack" | "unsubscribe")
+    };
+    let guide = if workflow_mail {
+        format!(
+            "{}\nManaged workflow mail only: subscribe with filter=workflow, then inbox and ack with that subscription_id. No general subscription access.",
+            guide_for(|action| actions.contains(&action))
+        )
+    } else {
+        guide_for(allowed)
+    };
+    tool["description"] = json!(guide);
     let schema = &mut tool["inputSchema"];
     let action = &mut schema["properties"]["action"];
     if let Some(actions) = action["enum"].as_array_mut() {
@@ -280,6 +330,15 @@ pub(super) fn restrict_agent_tool(tool: &mut Value, role: CallerRole) {
         .collect();
     if let Some(properties) = schema["properties"].as_object_mut() {
         properties.retain(|name, _| name == "action" || fields.contains(&name.as_str()));
+    }
+    if workflow_mail {
+        schema["properties"]["filter"]["enum"] =
+            json!([crate::mail_subscriptions::WORKFLOW_FILTER]);
+        schema["properties"]["filter"]["description"] = json!(
+            "Required for subscribe: workflow notifications for runs initiated by this exact session."
+        );
+    } else if let Some(properties) = schema["properties"].as_object_mut() {
+        properties.remove("subscription_id");
     }
     if let Some(conditions) = schema["allOf"].as_array_mut() {
         conditions.retain_mut(|condition| {

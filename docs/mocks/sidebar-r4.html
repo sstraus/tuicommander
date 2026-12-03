@@ -1,0 +1,130 @@
+<!doctype html><html lang="it"><head><meta charset="utf-8"><title>Sidebar mocks — round 4</title><style>
+:root{--bg2:#252526;--bg3:#2d2d30;--bd:#3a3a3a;--fg:#e6e6e6;--mu:#9a9a9a;--red:#f14c4c;--grn:#3fb950;--acc:#3b82f6;--pur:#a371f7;--org:#f0a03c;--ln:#6a6a6a;--hov:#303033}
+*{box-sizing:border-box}body{margin:0;background:#141414;color:var(--fg);font:13px -apple-system,system-ui,sans-serif;padding:18px}
+h1{font-size:18px;margin:0 0 4px}.lead{color:var(--mu);margin-bottom:16px;max-width:1200px;line-height:1.5}
+.grid{display:flex;gap:18px;align-items:flex-start}
+.lbl{font-weight:700;min-height:62px;display:flex;gap:8px;align-items:flex-start}.lbl span{color:var(--mu);font-weight:400;font-size:11.5px;line-height:1.4}
+.lbl .mode{color:#fff;font-size:12px}.mode{background:var(--acc);border-radius:4px;padding:1px 7px;flex:none}
+.p{background:var(--bg2);border:1px solid var(--bd);border-radius:8px;padding:6px 0 8px;overflow:hidden}
+.grp{display:flex;align-items:center;gap:6px;padding:4px 10px;color:var(--mu);font-size:11px;letter-spacing:.12em}.grp:before{content:"";width:6px;height:6px;border-radius:50%;background:#3fb8af}.grp hr{flex:1;border:0;border-top:1px solid var(--bd)}
+.repo{display:flex;align-items:center;gap:6px;padding:5px 10px 0;color:#f0616d;font-weight:600;letter-spacing:.04em;font-size:12.5px}
+.repo{white-space:nowrap}.repo>*{flex:none}.repo.o{color:#e8a23c}.repo>span{color:var(--mu);font-weight:400;letter-spacing:0;font-size:11.5px}.repo .sp{flex:1}.repo .gh{color:#ccc;display:inline-flex;align-items:center;gap:3px;font-size:12px;font-weight:600}.repo .gh i{font-style:normal;color:#777;font-size:9px}
+.rchip{background:#333;border-radius:4px;padding:0 5px;font-size:11px;color:#bbb!important}.rchip.n{background:#4a2f12;color:var(--org)!important}
+.gb{border-radius:4px;padding:0 5px;color:#bbb;font-size:13px;line-height:17px;flex:none}.gb.h{background:#3a3a3d}.gb.pri{background:var(--acc);color:#fff}.gb.dng{background:#5a2424;color:#ffb3b3}
+.rmeta{padding:1px 10px 4px;color:var(--mu);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* branch row: diff and badges drop to a second line before the name wraps */
+.r{display:flex;flex-wrap:wrap;align-items:flex-start;gap:2px 6px;padding:4px 10px;position:relative}.r.sel{background:#2b3a52}.r.hov{background:var(--hov)}
+.id{display:flex;gap:6px;flex:1 1 auto;min-width:0}.id .nm{flex:1}.id .age{line-height:17px}.id .age:empty{display:none}
+.fx{display:flex;gap:6px;align-items:center;margin-left:auto;flex:none;min-height:17px}.fx:empty{display:none}
+.act{position:absolute;right:8px;top:4px;display:flex;gap:3px;padding-left:22px;background:linear-gradient(90deg,transparent,var(--hov) 16px)}
+.kbd{position:absolute;right:8px;top:4px;padding-left:22px;background:linear-gradient(90deg,transparent,var(--bg2) 16px);color:var(--mu);font-size:11.5px;line-height:17px}
+.ic{color:var(--mu);width:12px;flex:none;text-align:center;font-size:11px;line-height:17px}.ic.live{color:var(--grn)}.ic.mg{color:var(--pur)}.ic.q{color:var(--org);font-weight:700}
+.cv{color:var(--mu);font-size:10px;line-height:17px;flex:none}
+.nm{min-width:0;overflow-wrap:anywhere;line-height:17px}.nm i{font-style:normal;color:#8d8d8d}.nm small{display:block;color:var(--mu);font-size:11px}
+.r.mrow{flex-wrap:nowrap}.mn{display:flex;white-space:nowrap}.mn i{flex:0 100 auto;overflow:hidden;text-overflow:ellipsis;min-width:0}.mn b{font-weight:400;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis}.mrow .pill{padding:0 5px}.mrow .fx{gap:4px}
+.C .r,.C .a{flex-wrap:nowrap;white-space:nowrap}.C .nm{overflow:hidden;text-overflow:ellipsis}
+.f{flex:none;font-size:11.5px;color:var(--mu)}.age{flex:none;width:26px;text-align:right;font-size:11.5px;color:var(--mu)}
+.df{background:#1e2a22;border-radius:4px;padding:0 4px}.df b{color:var(--grn);font-weight:400}.df i{color:var(--red);font-style:normal}
+.um{width:7px;height:7px;border:1px solid #888;flex:none;margin-top:5px}
+.prb{font-size:11px;color:#bbb;flex:none;display:flex;align-items:center;gap:3px}.prb:before{content:"";width:7px;height:7px;background:var(--grn)}
+.prl{flex:0 0 100%;padding-left:18px;font-size:11.5px;color:var(--mu);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.prl b{color:var(--grn);font-weight:400}
+.pill{font-size:11px;padding:0 7px;border-radius:9px;flex:none;line-height:16px}
+.pd{background:#4a3a12;color:#f0c14b}.pm{background:#2e2340;color:var(--pur)}.pn{background:#4a2f12;color:var(--org)}.pw{background:#16304a;color:#7cc0f5}.pg{background:#333;color:#bbb}
+.b{border:1px solid var(--bd);background:var(--bg3);color:var(--fg);border-radius:5px;padding:0 7px;font-size:11px;flex:none;line-height:16px}
+/* agents and the parent → child guide */
+.agw{position:relative}.agw.hk:before{content:"";position:absolute;left:23px;top:17px;bottom:0;border-left:1px solid var(--ln)}
+.a{display:flex;align-items:flex-start;gap:6px;padding:3px 10px 3px 20px;font-size:12.5px;color:#cfcfcf}.a em{font-style:normal;color:#777;font-size:11px;line-height:17px}.a .nm{flex:1}
+.dot{width:6px;height:6px;border-radius:50%;flex:none;background:#5b88b0;margin-top:5.5px;position:relative;z-index:1}.dot.i{background:var(--grn)}.dot.u{background:var(--pur)}.dot.n{background:var(--org)}
+.in{padding:0 10px 4px 50px;font-size:11.5px;color:var(--mu);line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.kids{margin-left:23px}.kid{position:relative}
+.kid:before{content:"";position:absolute;left:0;top:0;height:12px;width:10px;border-left:1px solid var(--ln);border-bottom:1px solid var(--ln);border-bottom-left-radius:5px}
+.kid:last-child:after{content:"";position:absolute;left:-1px;top:12px;bottom:0;width:3px;background:var(--bg2)}.kid:last-child:before{z-index:1}
+.kid .a{padding-left:13px}.kid .in{padding-left:43px}
+.kid.sa .a{font-size:11.5px;color:#aaa}.kid.sa .dot{background:var(--bg2);border:1px solid #5b88b0}.kid.sa .dot.i{border-color:var(--grn)}.kid u{text-decoration:none;color:#777}
+.lk{padding:1px 10px 3px 13px;font-size:11.5px;color:var(--mu)}
+.sh{display:flex;justify-content:space-between;padding:7px 10px 4px;font-size:10.5px;letter-spacing:.06em;color:var(--mu);text-transform:uppercase}.sh span{letter-spacing:0;text-transform:none;font-size:11px}
+.fold{padding:3px 10px 3px 28px;color:var(--mu);font-size:12px}
+.tip{margin:2px 10px 4px 28px;background:#3a3a3d;border-radius:5px;padding:3px 8px;font-size:11.5px;color:#ddd;width:max-content;max-width:230px}
+.legend{margin-top:22px;max-width:1200px;background:var(--bg2);border:1px solid var(--bd);border-radius:8px;padding:12px 16px;line-height:1.55;font-size:12.5px}
+.legend table{border-collapse:collapse;width:100%}.legend td,.legend th{padding:4px 14px 4px 0;vertical-align:top;text-align:left;border-top:1px solid #333}.legend th{color:var(--mu);font-weight:400;border:0}
+.legend td:first-child{white-space:nowrap}.k{color:var(--grn)}.mv{color:#7cc0f5}.nw{color:var(--org)}
+</style></head><body>
+<h1>Sidebar — round 4: B2 con tutte le funzioni di oggi</h1>
+<div class="lead">Stessa proposta del round 3 più: label <b>Working</b>, azioni al passaggio del mouse, badge PR e riga del titolo PR, ahead/behind, marker "unmerged", stati Stale/Unknown, label personalizzata, link agli agenti in altri repo, subagenti rientrati. La seconda colonna mostra gli stati <i>hover</i> e la scorciatoia. In fondo l'inventario delle funzioni attuali, letto da <code>RepoSection.tsx</code> e dalla guida utente. Glifi segnaposto per SVG monocromatici; dati di esempio.</div>
+<div class="grid" id="out"></div>
+<div class="legend"><b>Inventario: ogni funzione attuale e dove finisce</b> — <span class="k">= invariata</span> · <span class="mv">↔ stessa funzione, forma diversa</span> · <span class="nw">+ nuova</span>
+<table><tr><th>Dove</th><th>Funzione di oggi</th><th>Nella proposta</th></tr>
+<tr><td>Repo header</td><td>Click apre/chiude, secondo click = solo iniziali; tasto destro = menu repo</td><td class="k">= invariato</td></tr>
+<tr><td></td><td>Hover: <b>⋯</b> Repository options (Repo Settings, Create Worktree, Move to Group, Open in GitHub, Park, Remove) e <b>+</b> Add worktree</td><td class="k">= invariato, stessa posizione prima del badge GitHub</td></tr>
+<tr><td></td><td>Badge GitHub <i>miei ◈ altri</i> sempre visibile, apre il pannello PR e issue</td><td class="k">= invariato</td></tr>
+<tr><td></td><td>Chip: N need you (chiuso), N detached, N diagnostics, badge remoto, N working</td><td class="k">= invariati</td></tr>
+<tr><td></td><td>Meta riga rich: branch corrente, N open PRs, N worktrees, synced</td><td class="mv">↔ stessi fatti, separati da "·", su una riga con ellissi</td></tr>
+<tr><td>Riga branch</td><td>Click seleziona; chevron separato mostra/nasconde gli agenti, con conteggio da chiuso</td><td class="k">= invariato</td></tr>
+<tr><td></td><td>Icona di stato: errore, domanda, busy, background, non letto, idle, main, worktree</td><td class="mv">↔ invariata; in più viola per merged</td></tr>
+<tr><td></td><td>Doppio click rinomina; tooltip sul nome; label personalizzata con branch sotto</td><td class="k">= invariato</td></tr>
+<tr><td></td><td>Hover o focus: <b>⋯</b> Branch options, <b>+</b> Add terminal (tenuto premuto: scelta agente), <b>×</b> Remove worktree sui linked. Coprono il bordo destro</td><td class="k">= invariato, sulla prima riga</td></tr>
+<tr><td></td><td>Tasto destro: Copy Path, Open in GitHub, Add Terminal, agenti, Switch Branch, Branch ›, azioni plugin, Set/Clear Label</td><td class="k">= invariato</td></tr>
+<tr><td></td><td>Cmd+Ctrl: scorciatoia ⌘^N al posto delle azioni</td><td class="k">= invariato</td></tr>
+<tr><td></td><td>Badge PR (quadrato colorato + numero, click = dettaglio) e anello CI</td><td class="k">= invariato, in coda ai fatti</td></tr>
+<tr><td></td><td>Rich: stato PR + titolo PR sotto il nome</td><td class="k">= invariato</td></tr>
+<tr><td></td><td>Età ultimo commit, ahead/behind (↑2 ↓1), ognuno con tooltip</td><td class="mv">↔ età accanto al nome; ahead/behind tra i fatti</td></tr>
+<tr><td></td><td>Chip diff: click apre Changes, tooltip con conteggi esatti e file non committati</td><td class="k">= invariato</td></tr>
+<tr><td></td><td>"N dirty": click apre Changes, tooltip sulla sicurezza della rimozione</td><td class="mv">↔ badge giallo ● N, stesso click e tooltip</td></tr>
+<tr><td></td><td>Chip di stato: Merged, Merged · kept, Stale, Unknown, No base branch, Unrelated history</td><td class="k">= invariati, come pill</td></tr>
+<tr><td></td><td>Chip "unmerged" (rich)</td><td class="mv">↔ quadratino vuoto, lo stesso marker che C usa già, stesso tooltip, accanto all'età</td></tr>
+<tr><td></td><td>Riga merged a una linea: Merged, N uncommitted, Clean up; bottone Reset Keep</td><td class="mv">↔ Merged + ● N + Clean up; Reset Keep invariato</td></tr>
+<tr><td></td><td>Riga "in preparazione", worktree detached, righe diagnostiche, swipe su touch</td><td class="k">= invariati (non disegnati)</td></tr>
+<tr><td>Riga agente</td><td>Click va alla sessione; tasto destro: Copy session ID / process ID / alias, Global Workspace</td><td class="k">= invariato</td></tr>
+<tr><td></td><td>Pallino di stato, icona agente o shell, titolo, tag sub-agente, Abandoned, età</td><td class="mv">↔ invariati; il titolo va a capo invece di troncarsi</td></tr>
+<tr><td></td><td>Rich, agente al lavoro: "Working" + intento su due righe</td><td class="mv">↔ "Working" diventa pill a destra del titolo; intento sotto, due righe</td></tr>
+<tr><td></td><td>Needs input / Error: una riga col solo pallino</td><td class="mv">↔ in più la pill con lo stato a parole</td></tr>
+<tr><td></td><td>Link "N agents in {repo} ›" verso i figli in altri repo</td><td class="k">= invariato</td></tr>
+<tr><td></td><td>Subagenti: fino a 3 righe, poi "N subagents"; "N returned"; Interrupted</td><td class="mv">↔ invariati, collegati dalla guida</td></tr>
+<tr><td></td><td>Sessioni figlie annidate con guida verticale; "N idle sessions" oltre 2 ore</td><td class="k">= invariati</td></tr>
+<tr><td>Sezioni</td><td>Rich: repo attivi, poi sezione Idle (anche dentro ogni gruppo)</td><td class="mv">↔ stessa sezione, intestazione con riassunto invece dell'etichetta a filo</td></tr>
+<tr><td></td><td>—</td><td class="nw">+ sezione Quiet per i branch senza agenti, modifiche, PR o stato: l'unico controllo nuovo</td></tr>
+<tr><td>Fuori dalle righe</td><td>Banner "need you", banner filtro, gruppi (drag, menu), repo parcheggiati, azioni git rapide, sezioni plugin</td><td class="k">= non toccati</td></tr>
+</table></div>
+<script>
+const GH='<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" style="vertical-align:-1px"><path fill-rule="evenodd" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>';
+const W='working',I='idle',U='unread',N='needs';
+const tuic=[
+{n:'master',main:1,sel:1,age:'1h',d:['1.6k','1.1k'],k:1,ag:[['N new comments',W,'<1m','Building the N new comments feature with a seen-comment table',[{sub:1,t:'Explore PrSection',st:W,tools:12,age:'40s'},{sub:1,t:'tdd-reviewer',st:W,tools:31,age:'3m'},{ret:3}]],['Worktree cleanup',U,'<1m'],['3084-a4ba Ship native Linux ARM64 desktop packages in 2.1.2',W,'<1m','Proponendo un layout sidebar in stile UI v3',[{link:'4 agents in other branches'},{t:'mock-critic',st:W,age:'2m',bot:1,intent:'Checking the three row variants against UI v3'},{t:'docs-sync',st:N,age:'5m',bot:1}]]]},
+{n:'autofix/issue-161',age:'4h',d:['127','18'],dirty:3,k:2,pr:[161,'Open','Close the automation tab when its run ends'],ag:[['Automation tab close',I,'30m']]},
+{n:'chore/release-2.1.2',merged:2},
+{n:'feat/linux-arm64-desktop',age:'21h'},
+{n:'feat/pgw-3119-prefs-echo',age:'2h',un:1},
+{n:'feat/pgw-3127-policy',age:'2h',d:['1','1'],dirty:1,un:1,sync:'↑2 ↓1'},
+{n:'feat/pgw-3129-routes',age:'2h',dirty:1,un:1},
+{n:'feat/pgw-3130-cache',age:'2h',un:1},
+{n:'feat/pgw-3137-callers',age:'4m',d:['3','0'],dirty:2,un:1,k:3,hov:1,ag:[['pgw-3137',W,'1m','Naming caller and channel at every GitHub call site',0,1]]},
+{n:'feat/pgw-3138-caches',label:'Gateway cache',age:'4m',un:1,k:4,q:1,ag:[['pgw-3138',N,'2m',0,0,1]]},
+{n:'feat/pgw-3141-plugin-egress-admission',age:'12m',d:['89','35'],dirty:3,un:1,k:5,ag:[['pgw-3141',W,'1m','Moving plugin egress admission into the gateway',0,1]]},
+{n:'feat/pr-review-launch-from-panel',age:'3h',un:1,fold:1,live:1,k:6},
+{n:'fix/pr162-ci',age:'31d',un:1,state:'Stale'}];
+const mdkb=[{n:'master',main:1,age:'2h',d:['3','3'],ag:[['Storia reranker vs Granite',I,'1h',0,[{t:'recall-levers',st:I,age:'59m',bot:1}]]],fold:1}];
+const e=(c,h)=>`<div class="${c}">${h}</div>`, s=(c,h)=>`<span class="${c}">${h}</span>`;
+const live=b=>b.ag||b.live, quiet=b=>!live(b)&&!b.dirty&&!b.merged&&!b.state&&!b.pr;
+const df=b=>b.d?s('f df',`<b>+${b.d[0]}</b> <i>−${b.d[1]}</i>`):'';
+const bad=n=>n?s('pill pd','● '+n):'';
+const ic=b=>s('ic'+(b.q?' q':b.merged?' mg':b.ag?' live':''),b.q?'?':b.main?'✳':b.merged?'⌥':'⎇')+(live(b)?s('cv','⌄'):'');
+const dot=st=>s('dot'+({idle:' i',unread:' u',needs:' n'}[st]||''),'');
+const nm=(b,m)=>{const i=b.n.lastIndexOf('/')+1,full=`<i>${b.n.slice(0,i)}</i>${m=='C'?'':'<wbr>'}${b.n.slice(i)}`;if(b.merged&&m!='C')return s('nm mn',`<i>${b.n.slice(0,i)}</i><b>${b.n.slice(i)}</b>`);return s('nm',b.label?b.label+(m=='C'?'':`<small>${b.n}</small>`):full)};
+const fold=b=>b.fold?e('fold','› 1 idle sessions'):'';
+const arow=(t,st,age,x={},m)=>e('a',dot(st)+(x.sub?'':'<em>✳</em>')+s('nm',t+(x.tools?` <u>· ${x.tools} tools</u>`:''))+(m!='C'&&!x.sub&&st==W?s('pill pw','Working'):'')+(m!='C'&&st==N?s('pill pn','Needs input'):'')+(x.bot?'<em>⊡</em>':'')+s('age',age));
+const kids=k=>k?e('kids',k.map(x=>x.link?e('kid',e('lk',x.link+' ›')):x.ret?e('kid',e('lk','› '+x.ret+' returned')):e('kid'+(x.sub?' sa':''),arow(x.t,x.st,x.age,x)+(x.intent?e('in',x.intent):''))).join('')):'';
+const agR=b=>(b.ag||[]).map(a=>e('agw'+(a[4]?' hk':''),arow(a[0],a[1],a[2],{bot:a[5]})+(a[3]?e('in',a[3]):'')+kids(a[4]))).join('')+fold(b);
+const agC=b=>(b.ag||[]).map(a=>arow(a[0],a[1],a[2],{bot:a[5]},'C')).join('');
+const facts=(b,m)=>m=='C'?(b.un?s('um',''):'')+(b.pr?s('prb',b.pr[0]):'')+df(b)+(b.dirty&&!b.d?s('pill pd',b.dirty+' dirty'):''):
+ b.merged?s('pill pm','Merged')+bad(b.merged)+s('b','Clean up'):(b.sync?s('f',b.sync):'')+df(b)+bad(b.dirty)+(b.state?s('pill pg',b.state):'')+(b.pr?s('prb',b.pr[0]):'');
+const row=(m,h)=>b=>e('r'+(b.sel?' sel':'')+(b.merged?' mrow':'')+(h&&b.hov?' hov':''),e('id',ic(b)+nm(b,m)+(m!='C'&&b.un?s('um',''):'')+(m=='C'?'':s('age',b.age||'')))+e('fx',facts(b,m))
+ +(m!='C'&&b.pr?s('prl',`<b>${b.pr[1]}</b> · ${b.pr[2]}`):'')
+ +(h&&b.hov?e('act',s('gb h','⋯')+s('gb pri','+')+s('gb dng','×')):h&&b.k&&!b.hov?e('kbd','⌘^'+b.k):''))
+ +(h&&b.hov?e('tip','Branch options · Add terminal · Remove worktree'):'')+(m=='C'?agC(b):agR(b));
+function repo(name,meta,list,m,c='',h){
+ let l=m=='H'?list.filter(live):list, q=[];
+ if(m!='H'){q=l.filter(quiet);l=l.filter(b=>!quiet(b))}
+ return e('repo '+c,name+(m!='C'&&c!=''?s('rchip','1 working'):'')+s('sp','')+(h?s('gb h','⋯')+s('gb','+'):'')+(c==''?s('gh',GH+' 1 <i>◈</i> 7'):'')+s('','⌄'))+(m!='C'?e('rmeta','⎇ '+meta):'')+l.map(row(m,h)).join('')+(q.length?e('sh',`▸ Quiet<span>${q.length} branches · oldest 21h</span>`):'')}
+const cols=[['R',0,'tutti i branch, righe ricche — a riposo'],['R',1,'la stessa R con hover: azioni repo (⋯ +), azioni branch (⋯ + ×) e scorciatoie ⌘^N'],['H',0,'solo branch con harness vivo, stesse righe di R'],['C',0,'tutti i branch, una riga: come oggi, più prefisso muted e Quiet']];
+document.getElementById('out').innerHTML=cols.map(([m,h,d])=>`<div style="width:272px">${e('lbl',s('mode',m)+s('',d))}<div class="p ${m}">`+(m=='R'?e('grp','SSTRAUS<hr>5 ⌄')+e('sh','▸ Idle<span>4 repositories</span>'):'')+repo('TUICOMMANDER','master · 5 open PRs · 26 worktrees · synced 16m',tuic,m,'',h)+(m=='H'?repo('MDKB','master · 1 worktree · synced 17m',mdkb,m,'o'):'')+'</div></div>').join('');
+</script></body></html>

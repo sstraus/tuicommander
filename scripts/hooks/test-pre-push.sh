@@ -12,7 +12,7 @@ cat > "$scratch/bin/gh" <<'EOF'
 #!/bin/sh
 case "$1" in
   auth) exit 0 ;;
-  issue) echo OPEN ;;
+  issue) [ "${GH_OFFLINE:-0}" = 1 ] && exit 1; [ "$2" = list ] && printf '123\n456\n' ;;
   *) exit 1 ;;
 esac
 EOF
@@ -37,10 +37,10 @@ git -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.com
 closed="$(git rev-parse HEAD)"
 failures=0
 run_case() {
-  local name="$1" sha="$2" target="$3" previous="$4" expected="$5" diagnostic="$6" status=0
+  local name="$1" sha="$2" target="$3" previous="$4" expected="$5" diagnostic="$6" url="${7:-git@github.com:owner/repo.git}" status=0
   case "$target" in refs/*) ;; *) target="refs/heads/$target" ;; esac
   printf 'refs/heads/main %s %s %s\n' "$sha" "$target" "$previous" > "$scratch/input"
-  bash "$hook" private < "$scratch/input" > "$scratch/out" 2> "$scratch/err" || status=$?
+  bash "$hook" private "$url" < "$scratch/input" > "$scratch/out" 2> "$scratch/err" || status=$?
   if [ "$status" -ne "$expected" ] || { [ -n "$diagnostic" ] && ! grep -qF "$diagnostic" "$scratch/err"; }; then
     printf 'FAIL %s: expected exit=%s reason=%s; got exit=%s stderr=%s\n' "$name" "$expected" "$diagnostic" "$status" "$(cat "$scratch/err")" >&2
     failures=$((failures + 1))
@@ -56,6 +56,18 @@ run_case missing_remote_head_checks_main "$bare" main "$base" 1 'open issue(s) r
 run_case missing_remote_head_allows_closing_keyword "$closed" main "$bare" 0 ''
 # Catches: fallback enforcement leaks onto non-default branches.
 run_case missing_remote_head_ignores_feature "$bare" feature "$base" 0 ''
+# Catches: the GitHub issue rule blocks a push to a non-GitHub mirror.
+run_case gitea_remote_is_not_checked "$bare" main "$base" 0 '' http://gitea.example/owner/repo.git
+# Catches: an offline issue lookup blocks the push instead of allowing it.
+GH_OFFLINE=1 run_case offline_issue_lookup_allows "$bare" main "$base" 0 ''
+git -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.com commit -q --allow-empty -m 'fix: repair (review #789)'
+unknown="$(git rev-parse HEAD)"
+# Catches: a number that is no open issue fails a lookup and prints the ERR trap.
+run_case unknown_number_allows_quietly "$unknown" main "$closed" 0 ''
+if [ -s "$scratch/err" ]; then
+  printf 'FAIL unknown_number_allows_quietly: stderr=%s\n' "$(cat "$scratch/err")" >&2
+  failures=$((failures + 1))
+fi
 git update-ref refs/remotes/private/trunk "$base"
 git symbolic-ref refs/remotes/private/HEAD refs/remotes/private/trunk
 # Catches: main fallback replaces a valid remote default branch.

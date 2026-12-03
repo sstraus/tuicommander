@@ -65,21 +65,28 @@ export function SubflowPalette(props: {
 		<div class={s.palette}>
 			<For each={props.state.catalog().metanodes}>
 				{(item) => (
-					<>
-						<Button title={`Inspect ${item.id} · revision ${item.revision}`} onClick={() => props.onInspect(item)}>
-							<span class={s.catalogName}>
-								Inspect {label(item)} · revision {item.revision}
-							</span>
+					<div class={s.subflowRow}>
+						<span>
+							<strong>{label(item)}</strong>
+							<small>revision {item.revision}</small>
+						</span>
+						<Button
+							size="compact"
+							aria-label={`Inspect ${label(item)} · revision ${item.revision}`}
+							title={`Inspect ${item.id} · revision ${item.revision}`}
+							onClick={() => props.onInspect(item)}
+						>
+							Inspect
 						</Button>
 						<Button
+							size="compact"
+							aria-label={`Add as subflow: ${label(item)} · revision ${item.revision}`}
 							title={`Add ${label(item)} revision ${item.revision} as a subflow activity`}
 							onClick={() => void props.state.perform(() => addAsSubflow(item))}
 						>
-							<span class={s.catalogName}>
-								Add as subflow: {label(item)} · revision {item.revision}
-							</span>
+							Add
 						</Button>
-					</>
+					</div>
 				)}
 			</For>
 		</div>

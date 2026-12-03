@@ -1,5 +1,6 @@
 import { type Component, createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { registerModal } from "../../stores/modalStack";
+import { isOnActivatableControl } from "../../utils/enterKey";
 import d from "../shared/dialog.module.css";
 import { Button } from "../ui/Button";
 
@@ -78,7 +79,7 @@ export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
 		registerModal(close);
 
 		const handleKeydown = (e: KeyboardEvent) => {
-			if (e.key === "Enter") {
+			if (e.key === "Enter" && !isOnActivatableControl(e)) {
 				e.preventDefault();
 				// Enter activates the configured default button. Destructive dialogs
 				// point it at Cancel so an accidental Enter takes the safe path.
@@ -143,6 +144,11 @@ export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
 											<strong>{checklist().can_delete ? "Delete" : "Delete is off"}</strong>:{" "}
 											{checklist().delete_explanation}
 										</div>
+										<Show when={checklist().can_remove_keeping_branch}>
+											<div>
+												<strong>Remove, keep branch</strong>: {checklist().remove_explanation}
+											</div>
+										</Show>
 									</div>
 								</>
 							)}

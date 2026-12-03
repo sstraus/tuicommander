@@ -46,7 +46,7 @@ fn text(update: &Value) -> &str {
 
 /// A notice the projection draws as a card ("Model changed"), not prose.
 fn is_notice(update: &Value) -> bool {
-    !update["_meta"]["ego"]["salience"].is_null()
+    !update["_meta"]["it.straus.ego/salience"].is_null()
 }
 
 fn is_question(text: &str) -> bool {
@@ -56,19 +56,25 @@ fn is_question(text: &str) -> bool {
 /// The last user message and the agent's final message after it. `None` while
 /// the turn still runs (a tool call follows the last agent text), after a
 /// non-question, or when the turn produced no text.
-pub(crate) fn last_exchange(updates: &[Value]) -> Option<Exchange> {
+pub(crate) fn last_exchange(updates: &[impl std::borrow::Borrow<Value>]) -> Option<Exchange> {
     let user = updates
         .iter()
+        .map(|u| u.borrow())
         .rposition(|u| kind(u) == Some("user_message_chunk"))?;
-    let message_id = updates[user]["messageId"].as_str()?;
+    let message_id = updates[user].borrow()["messageId"].as_str()?;
     // A long prompt can arrive in several chunks of one message.
     let first = updates[..user]
         .iter()
+        .map(|u| u.borrow())
         .rposition(|u| {
             kind(u) != Some("user_message_chunk") || u["messageId"].as_str() != Some(message_id)
         })
         .map_or(0, |i| i + 1);
-    let question: String = updates[first..=user].iter().map(text).collect();
+    let question: String = updates[first..=user]
+        .iter()
+        .map(|u| u.borrow())
+        .map(text)
+        .collect();
     let question = question.trim();
     if question.starts_with('<') || !is_question(question) {
         return None;
@@ -76,13 +82,15 @@ pub(crate) fn last_exchange(updates: &[Value]) -> Option<Exchange> {
     let turn = &updates[user + 1..];
     let last = turn
         .iter()
+        .map(|u| u.borrow())
         .rposition(|u| kind(u) != Some("agent_thought_chunk") && !is_notice(u))?;
-    if kind(&turn[last]) != Some("agent_message_chunk") {
+    if kind(turn[last].borrow()) != Some("agent_message_chunk") {
         return None;
     }
-    let final_id = &turn[last]["messageId"];
+    let final_id = &turn[last].borrow()["messageId"];
     let answer: String = turn
         .iter()
+        .map(|u| u.borrow())
         .filter(|u| {
             kind(u) == Some("agent_message_chunk") && !is_notice(u) && &u["messageId"] == final_id
         })
@@ -142,7 +150,7 @@ fn capture(state: &Arc<AppState>, session_id: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-fn agent_type(state: &AppState, session_id: &str) -> Option<String> {
+fn agent_type(state: &AppState, session_id: &str) -> Option<Arc<str>> {
     state
         .session_maps
         .session_states
@@ -171,7 +179,7 @@ fn idle_agent_session<'a>(state: &AppState, event: &'a AppEvent) -> Option<&'a s
     }
     let agent = agent_type(state, session_id)?;
     AGENTS
-        .contains(&agent.as_str())
+        .contains(&agent.as_ref())
         .then_some(session_id.as_str())
 }
 
@@ -205,11 +213,12 @@ pub(crate) fn start(state: Arc<AppState>) {
     };
     runtime.spawn(async move {
         use tokio::sync::broadcast::error::RecvError;
-        let mut events = state.event_bus.subscribe();
+        let mut events = state.event_bus.subscribe_shared();
         loop {
             match events.recv().await {
                 Ok(event) => {
-                    let Some(session_id) = idle_agent_session(&state, &event).map(str::to_owned)
+                    let Some(session_id) =
+                        idle_agent_session(&state, &event.event).map(str::to_owned)
                     else {
                         continue;
                     };

@@ -26,7 +26,9 @@ pub(super) fn pending(effect: &NeutralEffect, snapshot: &NeutralExecution, now: 
         && snapshot.deadline_ms > now
         && !effect.cancel_started
         && effect.answer.is_none()
-        && effect.observation.is_none()
+        // An approval asks before dispatch; a run-again question asks after an
+        // uncertain observation. Both wait on the operator.
+        && (effect.observation.is_none() || effect.rerun_candidate())
         && effect
             .question
             .as_ref()
@@ -40,7 +42,7 @@ impl RunStore {
         after: i64,
         limit: usize,
     ) -> Result<Value, String> {
-        if after < 0 || limit == 0 || limit > 500 {
+        if after < 0 || limit == 0 || limit > crate::workflows::neutral_api::model::MAX_EVENT_PAGE {
             return Err(crate::workflows::neutral_api::refusal::INVALID_CURSOR.into());
         }
         let mut conn = self.connect()?;

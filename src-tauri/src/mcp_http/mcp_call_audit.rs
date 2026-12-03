@@ -95,7 +95,10 @@ fn read_only(name: &str, action: &str) -> bool {
     matches!(
         (name, action),
         ("session", "list" | "output" | "status" | "wait" | "help")
-            | ("agent", "list_peers" | "task_get" | "help")
+            | (
+                "agent",
+                "list_peers" | "list_run_configs" | "task_get" | "help"
+            )
             | (
                 "repo",
                 "list"
@@ -105,6 +108,7 @@ fn read_only(name: &str, action: &str) -> bool {
                     | "branch_integration"
                     | "worktree_list"
                     | "worktree_lifecycle"
+                    | "archived_list"
                     | "progress_list"
                     | "get_settings"
                     | "work_item"
@@ -175,15 +179,11 @@ pub(super) struct Call<'a> {
 }
 
 /// The tool name and arguments of a call, unwrapping the `call_tool` envelope.
-pub(super) fn call_target(params: &Value) -> (&str, &Value) {
-    let name = params["name"].as_str().unwrap_or("");
+pub(super) fn call_target<'a>(name: &'a str, args: &'a Value) -> (&'a str, &'a Value) {
     if name == "call_tool" {
-        (
-            params["arguments"]["tool_name"].as_str().unwrap_or(""),
-            &params["arguments"]["arguments"],
-        )
+        (args["tool_name"].as_str().unwrap_or(""), &args["arguments"])
     } else {
-        (name, &params["arguments"])
+        (name, args)
     }
 }
 
@@ -256,7 +256,7 @@ impl<'a> Call<'a> {
                 row: None,
             };
         }
-        let (name, args) = call_target(params);
+        let (name, args) = call_target(params["name"].as_str().unwrap_or(""), &params["arguments"]);
         let operation = operation_of(state, name, args);
         let target_digest = ["to", "session_id", "path", "worktree_path", "id"]
             .into_iter()
@@ -290,7 +290,20 @@ impl<'a> Call<'a> {
         }
     }
 
-    pub(super) fn finish(mut self, raw: &Value, formatted: &Value) {
+    pub(super) fn result_effect(&self, raw: &Value) -> Option<&'static str> {
+        self.row.as_ref()?;
+        match raw["effect"].as_str() {
+            Some("not_started") => Some("not_started"),
+            Some("completed") => Some("completed"),
+            Some("unknown") => Some("unknown"),
+            _ if self.upstream && super::mcp_transport::upstream_tool_result(raw).is_none() => {
+                Some("unknown")
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn finish(mut self, explicit_effect: Option<&'static str>, formatted: &Value) {
         let Some(mut row) = self.row.take() else {
             return;
         };
@@ -306,17 +319,15 @@ impl<'a> Call<'a> {
         // or completion of a queued external effect. An untyped upstream error can
         // still be a lost reply after send, so it must not imply rollback.
         row.transport_error = "unobserved_after_reply_construction";
-        row.effect = match raw["effect"].as_str() {
-            Some("not_started") => "not_started",
-            Some("completed") => "completed",
-            Some("unknown") => "unknown",
-            _ if self.upstream && super::mcp_transport::upstream_tool_result(raw).is_none() => {
-                "unknown"
+        row.effect = explicit_effect.unwrap_or({
+            if application_error {
+                "failed"
+            } else if self.read_only {
+                "read_only"
+            } else {
+                "completed"
             }
-            _ if application_error => "failed",
-            _ if self.read_only => "read_only",
-            _ => "completed",
-        };
+        });
         if let Some(target) = row.target.as_mut() {
             target.name = if target.kind == "agent" {
                 self.state

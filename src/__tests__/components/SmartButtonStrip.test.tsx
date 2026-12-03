@@ -65,6 +65,17 @@ describe("SmartButtonStrip shared controls preserve actions", () => {
 		expect(execute).toHaveBeenCalledWith(expect.objectContaining({ id: selected.id }), { branch: "feature" });
 	});
 
+	it("runs the prompt its fixed label names, not the last one used", async () => {
+		// catches: a "Fix CI" button that sends whatever prompt was run last
+		const fixCi = prompt("Fix CI prompt", true, "pr-popover");
+		const review = prompt("Review prompt", true, "pr-popover");
+		promptLibraryStore.markAsUsed(review.id);
+		const { getByRole } = mount({ placement: "pr-popover", label: "Fix CI", defaultPromptId: fixCi.id });
+		fireEvent.click(getByRole("button", { name: "Fix CI" }));
+		await Promise.resolve();
+		expect(execute).toHaveBeenCalledWith(expect.objectContaining({ id: fixCi.id }), undefined);
+	});
+
 	it("runs the chosen menu item and makes it the next main action", async () => {
 		prompt("First");
 		const chosen = prompt("Second");

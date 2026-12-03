@@ -224,6 +224,8 @@ transcript projection settles unfinished calls when their turn ends, so a
 missing final tool update cannot leave an old dot animating.
 AI Chat context-overflow recovery reuses the manual compact action, opens the continuation and resubmits the original prompt once. Progress uses existing informational notices; publication, load and repeated-overflow failures remain visible.
 
+The agent badge opens a read-only quota overview. The overview uses the shared registry and marks the active account without filtering out inactive accounts.
+
 The status-bar AI Chat toggle uses the shared `CountBadge` to show pending ACP
 questions while the panel is hidden.
 The composer stages pasted images in its shared draft and sends ACP image
@@ -322,7 +324,7 @@ without a pending count or accepted local enqueue leaves the optional queue view
 hidden, so older hosts do not add an error to every empty session. Other read
 failures, and 404 responses with known pending work, remain visible and retryable.
 
-`FilesScreen` receives the existing mobile session list and the originating session ID from `MobileApp`. Its Markdown review controls prefer the document opener from published desktop metadata, resolve the stable TUIC identity to a live repository agent, and preserve an explicit user choice. Without an opener, the originating mobile session remains the default; an unavailable opener falls back to the first eligible repository agent. The controls call `enqueue_agent_command` over HTTP. Desktop and mobile use `buildMarkdownReviewPrompt` for the same path, checkbox, and tweak-comment contract. Both views retain the pre-save review baseline across local saves and invalidate it on external reload. Before sending, `markdown_review_changed_lines` checks the captured content against disk and computes current-file ranges in Rust; the shared one-sentence prompt requests those ranges with their enclosing sections. Missing, unchanged, or stale snapshots retain whole-file reading. Successful sends acknowledge only the captured review window; failed sends retain it and later edits remain sendable.
+`FilesScreen` receives the existing mobile session list and the originating session ID from `MobileApp`. Its Markdown review controls prefer the document opener from published desktop metadata, resolve the stable TUIC identity to a live repository agent, and preserve an explicit user choice. Without an opener, the originating mobile session remains the default; an unavailable opener falls back to the first eligible repository agent. The controls call `enqueue_agent_command` over HTTP. Desktop and mobile use `buildMarkdownReviewPrompt` for the same path, checkbox, and tweak-comment contract. Both views retain the pre-save review baseline across local saves and invalidate it on external reload. Before sending, `markdown_review_changed_lines` checks the captured content against disk and computes current-file ranges in Rust; the shared one-sentence prompt requests those ranges with their enclosing sections. Without tweak comments, a short change that removes no line travels in the prompt as numbered current lines, and the agent is told not to re-read the file. Missing, unchanged, or stale snapshots retain whole-file reading. Successful sends acknowledge only the captured review window; failed sends retain it and later edits remain sendable.
 
 The embedded Progress list clamps long messages to four lines until More is
 pressed. Activity presents local 24-hour times, minute durations, and singular
@@ -387,7 +389,7 @@ actions in a full-height tray after a horizontal left swipe. A Sidebar-owned
 row identity permits one open tray across repositories; vertical scrolling and
 mouse interactions keep their existing behavior.
 
-Branch rows keep the status icon separate from the always-visible agents disclosure button. Clicking status selects the workspace; the chevron toggles its agents.
+Branch rows keep the status icon separate from the always-visible agents disclosure button. Clicking status selects the workspace; the chevron toggles its agents. The rich Merged pill shares the row’s Remove worktree eligibility and opens the same removal workflow without selecting the workspace.
 
 The Command Palette uses `revealRepoInSidebar` to expand and scroll to the selected repository. The reveal path uses the same repository filter as the sidebar and clears it only when the filter excludes the target.
 
@@ -408,8 +410,8 @@ The Command Palette uses `revealRepoInSidebar` to expand and scroll to the selec
 - Keyboard redirect to active terminal
 
 Shared PR presentation (`PrStateBadge`) and merge eligibility are leaf modules
-below the sidebar views. `RepoSection`, `GitHubPanel`, `PrSection`, and
-`RemoteOnlyPrPopover` do not import back through one another.
+below the sidebar views. `RepoSection`, `GitHubPanel`, and `PrSection`
+do not import back through one another.
 
 ### TabBar (`TabBar/`)
 
@@ -421,6 +423,7 @@ Terminal tab management.
 - Tab rename (double-click)
 - Close button per tab
 - Activity indicator (dot) for background terminals
+- Progress bar for reported percentages only
 - Awaiting input indicator (question/error icons)
 - Context menu: Close, Close Others, Close to Right
 - Context menu, debug builds only (`isPerfDebug()`): **Capture Session** — arms the raw PTY
@@ -666,7 +669,7 @@ QA stories have a separate status label, QA-only filter and Kanban column. Crite
 
 Story details show the persisted origin, plan step, revision and claiming session. A live terminal name appears beside the stable session ID; closed or unavailable terminals retain the ID. Transition history shows committed commands, revisions and actors in backend order, with Refresh history and explicit loading, error and empty states. New story offers Native or Plan step origin; a plan-step story requires a step label.
 
-The project-scoped plan and story dialog creates manual plans and stories, presents criteria and dependency status, and sends revision-checked actions through the shared IPC/HTTP transport. It uses wire status types generated from Rust with `python3 scripts/generate-story-types.py` (`--check` detects drift). The selected plan state stays visible beside cancellation counts while a story is selected. It renders the Rust `plan_view` projection, including transitive abandoned dependency labels and the WontFix count or all-cancelled label. Only a direct WontFix dependency on a Backlog story offers the human Remove action; the backend decides whether the dependent becomes Ready. Visible labels use `t()` and English catalog entries, the controls use style-guide tokens and button variants, and the close button takes focus when the dialog opens.
+The project-scoped plan and story dialog creates manual plans and stories, presents criteria and dependency status, and sends revision-checked actions through the shared IPC/HTTP transport. It uses wire status types generated from Rust with `python3 scripts/generate-story-types.py` (`--check` detects drift). The body is a fixed three-column grid (plans, stories, inspector) under a single Stories bar for filters and the List/Kanban switch. The inspector shows the selected story or, without one, the selected plan; a plan strip at its top keeps the plan state, cancellation counts and Edit/Archive plan actions visible in both cases. Empty Kanban statuses collapse to drop-target rails. It renders the Rust `plan_view` projection, including transitive abandoned dependency labels and the WontFix count or all-cancelled label. Only a direct WontFix dependency on a Backlog story offers the human Remove action; the backend decides whether the dependent becomes Ready. Visible labels use `t()` and English catalog entries, the controls use style-guide tokens and button variants, and the close button takes focus when the dialog opens.
 
 The Plans and Stories toolbar button (`StoriesButton.tsx`) widens into a pill while the project has an active plan: active plans, stories in progress and a done/total bar, with the breakdown in its tooltip and `aria-label`. Counts come from the Rust `summary` story action. Nothing signals story changes, so it re-reads on repo change, window focus or visibility, dialog close, and every 60 s while the window is visible; a failed call leaves the plain icon.
 
@@ -828,7 +831,7 @@ Browser HTML and Markdown previews load local images only from open repositories
 
 Rich `RepoSection` metadata shows PR and worktree count chips only for positive counts, with reactive store updates.
 
-In rich mode, sessions idle for more than two hours fold into an expandable count. Backend activity timestamps determine age; busy sessions, awaiting input, unread output, selected rows and parents of visible children stay visible. Expanding preserves row order. Compact mode does not fold idle sessions.
+Sessions are never folded by idle age: every session row stays visible in its own order.
 
 Rich working agent rows reserve two clamped intent lines. Idle, awaiting-input and error rows stay on one line with status dots; their full intent, task or prompt remains in the tooltip. Compact rows keep their one-line layout.
 
@@ -979,7 +982,7 @@ Shell-folder rows offer the same available-agent menu as Git workspace rows.
 Launching an agent uses the folder as its working directory, without creating a
 branch or worktree. The Add Terminal button also offers agents on a long press.
 
-Detached worktree inventory is rendered by `RepoSection` as informational rows, outside the selectable branch-workspace list. The header retains a detached count while folded; no branch or terminal actions are attached to detached rows.
+Detached worktree inventory is rendered by `DetachedWorktreeRow`, outside the selectable branch-workspace list. A row click never selects a branch. Hover actions reattach the checkout to a new branch or remove it through `resolve_detached_worktree_cmd`; a `head_not_on_any_ref` outcome shows Branch & remove / Remove anyway. The header retains a detached count while folded.
 
 FileBrowserPanel and TreeNode render the backend link target and target kind with a link icon instead of a file-size badge. Delete refreshes the listing after success and shows a persistent error notification after failure. Navigation stays unchanged. The code editor shows the backend target-specific refusal when an outside-repository link is opened.
 

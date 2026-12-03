@@ -256,6 +256,7 @@ async fn launch_transaction_interrupted_side_effect_blocks_without_retry() {
             prompt_handoff: false,
             reason: None,
             revision: 0,
+            worker: None,
         };
         let journal = Journal(state.data_dir.join(crate::db::TUIC_DB));
         journal.reserve(&key, record.clone()).unwrap();

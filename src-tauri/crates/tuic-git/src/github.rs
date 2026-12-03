@@ -191,6 +191,8 @@ pub struct BranchPrStatus {
     pub labels: Vec<PrLabel>,
     pub is_draft: bool,
     pub base_ref_name: String,
+    /// The head branch lives in a fork. `origin/<head branch>` then names an unrelated base-repo branch.
+    pub is_cross_repository: bool,
     pub head_ref_oid: String,
     pub created_at: String,
     pub updated_at: String,
@@ -437,6 +439,7 @@ pub fn parse_pr_node(v: &serde_json::Value) -> Option<BranchPrStatus> {
         .unwrap_or_default();
 
     let base_ref_name = v["baseRefName"].as_str().unwrap_or("").to_string();
+    let is_cross_repository = v["isCrossRepository"].as_bool().unwrap_or(false);
     let head_ref_oid = v["headRefOid"].as_str().unwrap_or("").to_string();
     let created_at = v["createdAt"].as_str().unwrap_or("").to_string();
     let updated_at = v["updatedAt"].as_str().unwrap_or("").to_string();
@@ -474,6 +477,7 @@ pub fn parse_pr_node(v: &serde_json::Value) -> Option<BranchPrStatus> {
         labels,
         is_draft,
         base_ref_name,
+        is_cross_repository,
         head_ref_oid,
         created_at,
         updated_at,
@@ -703,10 +707,15 @@ pub fn intake_issues_section(label: &str, after: Option<&str>) -> String {
         )
     };
     let after = serde_json::to_string(&after).expect("a cursor is a JSON string or null");
+    // A hundred labels per node, so the label paging loop almost never runs.
+    let fields = ISSUE_NODE_FIELDS.replace("labels(first: 10)", "labels(first: 100)");
     format!(
-        "intakeIssues: issues(first: 100, states: [OPEN]{label}, after: {after}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{\n      nodes {{ {ISSUE_NODE_FIELDS} body }}\n      pageInfo {{ hasNextPage endCursor }}\n    }}"
+        "intakeIssues: issues(first: 100, states: [OPEN]{label}, after: {after}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{\n      nodes {{ {fields} body }}\n      pageInfo {{ hasNextPage endCursor }}\n    }}"
     )
 }
+
+/// Pages of 100 open issues the poller reads before it refuses the sweep.
+pub const INTAKE_ISSUE_MAX_PAGES: usize = 10;
 
 /// Pages of 100 open PRs the poller reads before it calls a list incomplete.
 pub const INTAKE_PR_MAX_PAGES: usize = 10;
@@ -820,7 +829,7 @@ pub fn build_unified_batch_query_with_intake(
     // Fetch more items when drafts are hidden so filtering leaves enough valid PRs.
     let pr_first = if hide_drafts { 40 } else { 20 };
     let pr_node_fields = format!(
-        r#"number title state url headRefName headRefOid baseRefName isDraft
+        r#"number title state url headRefName headRefOid baseRefName isCrossRepository isDraft
         additions deletions mergeable mergeStateStatus reviewDecision
         viewerLatestReview {{ state }}
         createdAt updatedAt
@@ -1072,6 +1081,25 @@ pub fn failed_jobs_from_run_json(value: &serde_json::Value) -> Vec<(u64, String)
 mod tests {
     use super::*;
 
+    // Catches review #167: a fork PR indistinguishable from a same-repository one, so
+    // post-merge cleanup deletes `origin/<headRefName>` of the base repository.
+    #[test]
+    fn pr_node_reports_a_fork_pull_request_and_its_query_asks_for_it() {
+        let node = |fork: Option<bool>| {
+            let mut v = serde_json::json!({"number": 7, "headRefName": "main", "state": "MERGED"});
+            if let Some(fork) = fork {
+                v["isCrossRepository"] = serde_json::json!(fork);
+            }
+            parse_pr_node(&v).unwrap()
+        };
+        assert!(node(Some(true)).is_cross_repository);
+        assert!(!node(Some(false)).is_cross_repository);
+        assert!(!node(None).is_cross_repository);
+        let repos = vec![("/repo".into(), "owner".into(), "repo".into())];
+        let (query, _) = build_unified_batch_query(&repos, true, "disabled", "", false);
+        assert!(query.contains("isCrossRepository"), "{query}");
+    }
+
     // Catches: a closed unmerged PR disappears from the poll before its transition can fire.
     #[test]
     fn poll_query_includes_closed_prs_for_terminal_transition() {
@@ -1147,6 +1175,9 @@ mod tests {
             query.contains("next-page") && query.contains("hasNextPage"),
             "{query}"
         );
+        // Catches one extra label query per issue with more than ten labels: the
+        // intake page must carry up to a hundred labels itself.
+        assert!(query.contains("labels(first: 100)"), "{query}");
         let labelled = intake_issues_section("tuic-run", None);
         assert!(labelled.contains("labels: [\"tuic-run\"]"), "{labelled}");
     }

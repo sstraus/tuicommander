@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Design Mode side panel — TUIC restyle mockup</title>
+<style>
+/* TUIC startup tokens (docs/frontend/STYLE_GUIDE.md) */
+:root{color-scheme:dark;
+--bg-primary:#1e1e1e;--bg-secondary:#252526;--bg-tertiary:#2d2d30;--bg-highlight:#37373d;
+--fg-primary:#d4d4d4;--fg-secondary:#b5b5b5;--fg-muted:#a6a6a6;
+--accent:#59a8dd;--accent-hover:#7abde5;--activity:#59a8dd;--success:#4ec9b0;--warning:#dcdcaa;--attention:#e8984c;--error:#f48771;
+--border:#3e3e42;--text-on-accent:#000;
+--font-ui:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans","Liberation Sans",sans-serif;
+--font-mono:"JetBrains Mono","Fira Code",Hack,"Cascadia Code",Menlo,monospace;
+--font-2xs:10px;--font-xs:11px;--font-sm:12px;--font-md:13px;--font-lg:15px;
+--radius-sm:3px;--radius-md:4px;--radius-lg:6px;--radius-xl:8px;--radius-pill:12px;
+--shadow-dropdown:0 4px 16px rgba(0,0,0,.3);}
+*{box-sizing:border-box}
+html{-webkit-font-smoothing:antialiased;letter-spacing:.01em}
+body{margin:0;padding:24px;background:#111;font:var(--font-md)/1.45 var(--font-ui);color:var(--fg-primary);display:flex;gap:24px;align-items:flex-start}
+.caption{font-size:var(--font-xs);color:var(--fg-muted);margin:0 0 6px;text-transform:uppercase;letter-spacing:.06em}
+.frame{width:380px;height:760px;display:flex;flex-direction:column;background:var(--bg-primary);border:1px solid var(--border);border-radius:var(--radius-xl);overflow:hidden}
+svg{width:14px;height:14px;fill:currentColor;flex-shrink:0}
+
+/* Header: like TUIC toolbar/panel header */
+.hdr{display:flex;align-items:center;gap:8px;height:38px;padding:0 8px 0 12px;background:var(--bg-secondary);border-bottom:1px solid var(--border)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--success);flex-shrink:0}
+.dot.busy{background:var(--activity);animation:pulse 1.5s ease infinite}
+.dot.await{background:var(--attention);animation:pulse 1.5s ease infinite}
+@keyframes pulse{0%,100%{opacity:.4}50%{opacity:1}}
+.repo{font-weight:600;white-space:nowrap}
+.branch{font:var(--font-xs) var(--font-mono);color:var(--fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.spacer{flex:1}
+.iconbtn{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border:0;border-radius:var(--radius-md);background:transparent;color:var(--fg-secondary);cursor:pointer}
+.iconbtn:hover{background:var(--bg-highlight);color:var(--fg-primary)}
+
+/* Segmented tabs */
+.tabs{display:flex;gap:2px;padding:6px 8px;background:var(--bg-secondary);border-bottom:1px solid var(--border)}
+.seg{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;height:26px;border:0;border-radius:var(--radius-sm);background:var(--bg-tertiary);color:var(--fg-secondary);font:500 var(--font-sm) var(--font-ui);cursor:pointer;position:relative}
+.seg.on{color:var(--fg-primary);background:var(--bg-highlight)}
+.seg.on::after{content:"";position:absolute;inset:auto 0 0;height:2px;background:var(--accent);border-radius:0 0 var(--radius-sm) var(--radius-sm)}
+.count{font:600 var(--font-2xs) var(--font-ui);background:var(--bg-primary);color:var(--fg-secondary);border-radius:var(--radius-pill);padding:0 6px}
+.count.attn{background:var(--attention);color:var(--text-on-accent)}
+
+/* Buttons and inputs: TUIC primitives look */
+.btn{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--bg-tertiary);color:var(--fg-primary);font:var(--font-sm) var(--font-ui);cursor:pointer;white-space:nowrap}
+.btn:hover{background:var(--bg-highlight)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--text-on-accent);font-weight:600}
+.btn.ghost{background:transparent;border-color:transparent;color:var(--fg-secondary)}
+.btn.ghost:hover{background:var(--bg-highlight);color:var(--fg-primary)}
+.btn.on{border-color:var(--accent);color:var(--accent)}
+.select{display:flex;align-items:center;gap:6px;height:26px;padding:0 8px;border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--bg-tertiary);font-size:var(--font-sm);min-width:0;flex:1}
+.select .name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+.textarea{width:100%;border:0;background:transparent;color:var(--fg-primary);font:var(--font-md)/1.45 var(--font-ui);resize:none;outline:none;padding:4px 2px}
+.textarea::placeholder{color:var(--fg-muted)}
+
+/* Toolbar row under tabs */
+.bar{display:flex;align-items:center;gap:6px;padding:8px 12px;border-bottom:1px solid var(--border)}
+.section{font:600 var(--font-xs) var(--font-ui);color:var(--fg-muted);text-transform:uppercase;letter-spacing:.06em;padding:12px 12px 4px;display:flex;align-items:center;gap:6px}
+.body{flex:1;overflow:auto;min-height:0}
+
+/* Picks */
+.server{display:flex;align-items:center;gap:8px;margin:0 8px;padding:6px 8px;border-radius:var(--radius-md);font-size:var(--font-sm)}
+.server:hover{background:var(--bg-highlight)}
+.server code{font:var(--font-xs) var(--font-mono);color:var(--fg-primary)}
+.server .meta{color:var(--fg-muted);font-size:var(--font-xs)}
+.cards{display:flex;flex-direction:column;gap:8px;padding:4px 12px 12px}
+.card{border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--bg-secondary);overflow:hidden}
+.card-h{display:flex;align-items:center;gap:8px;padding:6px 8px;background:var(--bg-tertiary)}
+.n{font:600 var(--font-2xs) var(--font-ui);width:18px;height:18px;border-radius:50%;background:var(--accent);color:var(--text-on-accent);display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.card-t{font-weight:600;font-size:var(--font-sm);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+.card-b{padding:8px;display:flex;flex-direction:column;gap:6px}
+.loc{display:flex;gap:6px;font:var(--font-xs) var(--font-mono);color:var(--fg-muted);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.loc b{color:var(--success);font-weight:400}
+.thumb{height:64px;border-radius:var(--radius-md);border:1px solid var(--border);background:linear-gradient(135deg,#2a3340,#22262c);display:flex;align-items:center;justify-content:center;color:var(--fg-muted);font-size:var(--font-xs)}
+.comment{border:1px solid var(--border);border-radius:var(--radius-md);background:var(--bg-primary);padding:4px 6px}
+.comment:focus-within{border-color:var(--accent)}
+.raw{font-size:var(--font-xs);color:var(--fg-muted);cursor:pointer;display:flex;align-items:center;gap:4px}
+.footer{padding:8px;border-top:1px solid var(--border);background:var(--bg-secondary);display:flex;flex-direction:column;gap:6px}
+.row{display:flex;gap:6px;align-items:center}
+.status{font-size:var(--font-xs);color:var(--fg-muted);display:flex;align-items:center;gap:6px}
+.status.ok{color:var(--success)}
+
+/* Chat: AI Chat transcript */
+.msgs{display:flex;flex-direction:column;gap:10px;padding:12px}
+.user{align-self:flex-end;max-width:85%;background:var(--bg-tertiary);border:1px solid var(--border);border-radius:var(--radius-lg);padding:6px 10px}
+.user .ctx{display:flex;gap:4px;flex-wrap:wrap;margin-top:6px}
+.chip{display:inline-flex;align-items:center;gap:4px;font-size:var(--font-2xs);color:var(--fg-secondary);background:var(--bg-primary);border:1px solid var(--border);border-radius:var(--radius-pill);padding:1px 8px}
+.agent{font-size:var(--font-md)}
+.agent p{margin:0 0 6px}
+.agent code{font:var(--font-xs) var(--font-mono);background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:1px 4px}
+.reason{font-size:var(--font-sm);color:var(--fg-secondary);display:flex;align-items:center;gap:4px;cursor:pointer}
+.tool{border:1px solid var(--border);border-radius:var(--radius-md);font-size:var(--font-sm);overflow:hidden}
+.tool-h{display:flex;align-items:center;gap:6px;padding:4px 8px;background:var(--bg-tertiary)}
+.tool-h .sd{width:6px;height:6px;border-radius:50%;background:var(--success)}
+.tool-h .sd.run{background:var(--activity);animation:pulse 1.5s ease infinite}
+.tool-h .nm{font-weight:600}
+.tool-h .path{font:var(--font-xs) var(--font-mono);color:var(--fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+.tool-h .dur{font-size:var(--font-2xs);color:var(--fg-muted)}
+pre.code{margin:4px 0 0;position:relative;font:var(--font-xs)/1.5 var(--font-mono);background:var(--bg-secondary);border:1px solid var(--border);border-radius:var(--radius-md);padding:8px;white-space:pre-wrap;color:var(--fg-primary)}
+pre.code .cp{position:absolute;top:4px;right:4px}
+.working{display:flex;align-items:center;gap:8px;font-size:var(--font-sm);color:var(--fg-secondary)}
+.question{border:1px solid var(--attention);border-radius:var(--radius-lg);background:var(--bg-secondary);padding:8px;display:flex;flex-direction:column;gap:8px}
+.question .q{display:flex;gap:6px;align-items:flex-start;font-weight:600}
+.question .q svg{color:var(--attention);margin-top:2px}
+.opts{display:flex;flex-direction:column;gap:4px}
+.opt{justify-content:flex-start;height:auto;min-height:26px;padding:4px 10px;text-align:left;white-space:normal}
+.opt kbd{font:var(--font-2xs) var(--font-mono);color:var(--fg-muted);border:1px solid var(--border);border-radius:var(--radius-sm);padding:0 4px}
+.composer{margin:0 8px 8px;padding:6px;border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--bg-secondary);display:flex;flex-direction:column;gap:6px}
+.composer:focus-within{border-color:var(--accent)}
+.hint{font-size:var(--font-2xs);color:var(--fg-muted)}
+.banner{display:flex;align-items:center;gap:8px;margin:8px 12px 0;padding:6px 8px;border-radius:var(--radius-md);background:rgba(232,152,76,.12);border:1px solid rgba(232,152,76,.4);color:var(--attention);font-size:var(--font-sm)}
+.queued{font-size:var(--font-2xs);color:var(--fg-muted);text-align:right;margin-top:-6px}
+</style>
+</head>
+<body>
+
+<!-- Inline monochrome icon set (currentColor) -->
+<svg style="display:none" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-pick" viewBox="0 0 16 16"><path d="M2 2h5v1.5H3.5V7H2zm12 0v5h-1.5V3.5H9V2zM2 14V9h1.5v3.5H7V14zm7.2-6.8 5.3 2.1-2.2.9 2 2-1.1 1.1-2-2-.9 2.2z"/></symbol>
+  <symbol id="i-multi" viewBox="0 0 16 16"><path d="M1 3h9v1.5H1zm0 4h9v1.5H1zm0 4h6v1.5H1zm11-6h1.5v2.5H16V9h-2.5v2.5H12V9H9.5V7.5H12z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 16 16"><path d="M4 4h8v8H4z"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 16 16"><path d="M8 5.5A2.5 2.5 0 1 0 8 10.5 2.5 2.5 0 0 0 8 5.5zm6 3.3V7.2l-1.7-.4a4.7 4.7 0 0 0-.5-1.2l.9-1.5-1.1-1.1-1.5.9a4.7 4.7 0 0 0-1.2-.5L8.8 2H7.2l-.4 1.7a4.7 4.7 0 0 0-1.2.5l-1.5-.9L3 4.4l.9 1.5a4.7 4.7 0 0 0-.5 1.2L2 7.2v1.6l1.7.4c.1.4.3.8.5 1.2l-.9 1.5 1.1 1.1 1.5-.9c.4.2.8.4 1.2.5l.4 1.7h1.6l.4-1.7c.4-.1.8-.3 1.2-.5l1.5.9 1.1-1.1-.9-1.5c.2-.4.4-.8.5-1.2z"/></symbol>
+  <symbol id="i-server" viewBox="0 0 16 16"><path d="M2 3h12v4H2zm0 6h12v4H2zm2-4.5v1h1v-1zm0 6v1h1v-1z"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4-1-1 3-3-3-3z"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 16 16"><path d="M6 2h4v1h3v1.5H3V3h3zm-2 4h8l-.6 8H4.6z"/></symbol>
+  <symbol id="i-send" viewBox="0 0 16 16"><path d="M1.5 2 15 8 1.5 14l1-5 6-1-6-1z"/></symbol>
+  <symbol id="i-page" viewBox="0 0 16 16"><path d="M3 1h7l3 3v11H3zm6.5 1.5V5H12z"/></symbol>
+  <symbol id="i-shot" viewBox="0 0 16 16"><path d="M2 4h3l1-2h4l1 2h3v10H2zm6 2.5a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 16 16"><path d="M5 1h9v10h-3v3H2V4h3zm1.5 1.5v7h6v-7zM3.5 5.5v7h6V11H5V5.5z"/></symbol>
+  <symbol id="i-q" viewBox="0 0 16 16"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm.8 11H7.2v-1.5h1.6zm1.3-5.2c-.4.6-1.3 1-1.3 1.8v.4H7.2v-.6c0-1.3 1.6-1.7 1.6-2.6 0-.5-.4-.9-.9-.9s-1 .4-1 1H5.4c0-1.5 1.2-2.5 2.6-2.5 1.5 0 2.5.9 2.5 2.1 0 .5-.2.9-.4 1.3z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 16 16"><path d="M6.5 11.5 3 8l1-1 2.5 2.5L12 4l1 1z"/></symbol>
+  <symbol id="i-think" viewBox="0 0 16 16"><path d="M8 2a5 5 0 0 0-2.5 9.3V13h5v-1.7A5 5 0 0 0 8 2zM6 14h4v1H6z"/></symbol>
+</svg>
+
+<!-- ============ 1. PICKS ============ -->
+<div>
+<p class="caption">1 · Picks</p>
+<div class="frame">
+  <div class="hdr"><span class="dot"></span><span class="repo">tuicommander</span><span class="branch">feat/settings-restyle</span><span class="spacer"></span><button class="iconbtn" title="Settings"><svg><use href="#i-gear"/></svg></button></div>
+  <div class="tabs"><button class="seg on">Picks <span class="count">2</span></button><button class="seg">Chat</button></div>
+  <div class="bar"><button class="btn primary"><svg><use href="#i-pick"/></svg>Pick element</button><button class="btn"><svg><use href="#i-multi"/></svg>Multi</button><span class="spacer"></span><button class="btn ghost" title="Stop"><svg><use href="#i-stop"/></svg></button></div>
+  <div class="body">
+    <div class="section"><svg><use href="#i-chev"/></svg>Dev servers</div>
+    <div class="server"><span class="dot"></span><code>localhost:5173</code><span class="meta">vite · pid 4121</span><span class="spacer"></span><span class="meta">configured</span></div>
+    <div class="section">Picks</div>
+    <div class="cards">
+      <div class="card">
+        <div class="card-h"><span class="n">1</span><span class="card-t">button.save-settings</span><button class="iconbtn" title="Delete"><svg><use href="#i-trash"/></svg></button></div>
+        <div class="card-b">
+          <div class="loc"><b>SettingsFooter.tsx:42</b><span>main › form › footer › button</span></div>
+          <div class="thumb">[ cropped screenshot ]</div>
+          <div class="comment"><textarea class="textarea" rows="2">Same height as the Cancel button, accent colour only on hover</textarea></div>
+          <div class="raw"><svg><use href="#i-chev"/></svg>Raw data · styles · tokens</div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-h"><span class="n">2</span><span class="card-t">h2.section-title</span><button class="iconbtn" title="Delete"><svg><use href="#i-trash"/></svg></button></div>
+        <div class="card-b">
+          <div class="loc"><b>SettingsSection.tsx:18</b><span>main › section › h2</span></div>
+          <div class="comment"><textarea class="textarea" rows="2" placeholder="What should change?"></textarea></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="footer">
+    <div class="row"><div class="select"><span class="dot"></span><span class="name">Claude · feat/settings-restyle</span><svg><use href="#i-chev"/></svg></div><button class="btn primary"><svg><use href="#i-send"/></svg>Send 2</button></div>
+    <div class="status ok"><svg><use href="#i-check"/></svg>Delivered now · page reloads when the agent is done</div>
+  </div>
+</div>
+</div>
+
+<!-- ============ 2. CHAT ============ -->
+<div>
+<p class="caption">2 · Chat — agent working</p>
+<div class="frame">
+  <div class="hdr"><span class="dot busy"></span><span class="repo">tuicommander</span><span class="branch">feat/settings-restyle</span><span class="spacer"></span><button class="iconbtn" title="Settings"><svg><use href="#i-gear"/></svg></button></div>
+  <div class="tabs"><button class="seg">Picks <span class="count">2</span></button><button class="seg on">Chat</button></div>
+  <div class="bar"><div class="select"><span class="dot busy"></span><span class="name">Claude · feat/settings-restyle</span><svg><use href="#i-chev"/></svg></div></div>
+  <div class="body"><div class="msgs">
+    <div class="user">Book a table for 4 at the first free slot tomorrow evening on this page<div class="ctx"><span class="chip"><svg><use href="#i-page"/></svg>restaurant.example/trattoria</span></div></div>
+    <div class="agent">
+      <div class="reason"><svg><use href="#i-think"/></svg>Thought for 3s</div>
+      <div class="tool"><div class="tool-h"><span class="sd"></span><span class="nm">browser snapshot</span><span class="path">interactive</span><span class="dur">0.4s</span></div></div>
+      <div class="tool"><div class="tool-h"><span class="sd"></span><span class="nm">browser click</span><span class="path">@e14 “Tomorrow”</span><span class="dur">0.2s</span></div></div>
+      <p style="margin-top:8px">Tomorrow evening the first free slot for 4 is <b>20:15</b>. The form also asks for a phone number:</p>
+      <pre class="code"><button class="iconbtn cp" title="Copy"><svg><use href="#i-copy"/></svg></button>Party size: 4
+Date: Mon 30 Nov, 20:15
+Name: Stefano S.</pre>
+    </div>
+    <div class="user">Yes, use my mobile number</div>
+    <div class="queued">Queued for the next idle window</div>
+    <div class="agent">
+      <div class="tool"><div class="tool-h"><span class="sd run"></span><span class="nm">browser fill</span><span class="path">@e22 phone · secret</span></div></div>
+      <div class="working"><span class="dot busy"></span>Working…</div>
+    </div>
+  </div></div>
+  <div class="composer">
+    <textarea class="textarea" rows="2" placeholder="Message Claude…"></textarea>
+    <div class="row"><button class="btn ghost on" title="Attach page URL and selection"><svg><use href="#i-page"/></svg>Page</button><button class="btn ghost" title="Attach screenshot"><svg><use href="#i-shot"/></svg>Screenshot</button><span class="spacer"></span><span class="hint">⏎ send · ⇧⏎ new line</span><button class="btn primary" title="Send"><svg><use href="#i-send"/></svg></button></div>
+  </div>
+</div>
+</div>
+
+<!-- ============ 3. CHAT — QUESTION ============ -->
+<div>
+<p class="caption">3 · Chat — agent waiting for you</p>
+<div class="frame">
+  <div class="hdr"><span class="dot await"></span><span class="repo">tuicommander</span><span class="branch">feat/settings-restyle</span><span class="spacer"></span><button class="iconbtn" title="Settings"><svg><use href="#i-gear"/></svg></button></div>
+  <div class="tabs"><button class="seg">Picks <span class="count">2</span></button><button class="seg on">Chat <span class="count attn">1</span></button></div>
+  <div class="bar"><div class="select"><span class="dot await"></span><span class="name">Claude · feat/settings-restyle</span><svg><use href="#i-chev"/></svg></div></div>
+  <div class="banner"><svg><use href="#i-q"/></svg>The agent is waiting for you</div>
+  <div class="body"><div class="msgs">
+    <div class="agent">
+      <div class="tool"><div class="tool-h"><span class="sd"></span><span class="nm">browser screenshot</span><span class="path">webp · 1440×900</span><span class="dur">0.3s</span></div></div>
+      <p style="margin-top:8px">The site offers two rooms for 20:15.</p>
+    </div>
+    <div class="question">
+      <div class="q"><svg><use href="#i-q"/></svg>Which room should I book?</div>
+      <div class="opts">
+        <button class="btn opt"><kbd>1</kbd>Indoor, window table</button>
+        <button class="btn opt"><kbd>2</kbd>Garden terrace (heated)</button>
+        <button class="btn opt"><kbd>3</kbd>Let me choose on the page</button>
+      </div>
+    </div>
+  </div></div>
+  <div class="composer">
+    <textarea class="textarea" rows="2" placeholder="Answer or type a message…"></textarea>
+    <div class="row"><button class="btn ghost" title="Attach page URL and selection"><svg><use href="#i-page"/></svg>Page</button><button class="btn ghost" title="Attach screenshot"><svg><use href="#i-shot"/></svg>Screenshot</button><span class="spacer"></span><button class="btn primary" title="Send"><svg><use href="#i-send"/></svg></button></div>
+  </div>
+</div>
+</div>
+
+</body>
+</html>

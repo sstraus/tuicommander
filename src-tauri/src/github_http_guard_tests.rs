@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     // Catches: new runtime GitHub access bypasses account auth by spawning gh.
+    // The one allowed site is `run_gh_auth_token`, the opt-in gh CLI token source
+    // (#3165-147e); `gh_cli_off_spawns_no_gh` proves the chain reaches it only when on.
     #[test]
     fn production_code_spawns_no_gh() {
         use std::collections::BTreeMap;
@@ -45,9 +47,10 @@ mod tests {
                 scan(&src, root, &mut actual);
             }
         }
-        assert!(
-            actual.is_empty(),
-            "production code spawns gh; use the HTTP layer: {actual:?}"
+        assert_eq!(
+            actual,
+            BTreeMap::from([("src/github_auth.rs".to_string(), 1)]),
+            "production code spawns gh outside the opt-in token source; use the HTTP layer"
         );
     }
 }

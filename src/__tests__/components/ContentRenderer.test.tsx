@@ -243,6 +243,29 @@ describe("ContentRenderer", () => {
 		expect(onLinkClick).toHaveBeenCalledWith("docs/README.md");
 	});
 
+	// Catches: a file handler that declines a #fragment makes the renderer remove the
+	// anchor as a dead file link instead of scrolling to the heading in this document.
+	it("scrolls to the heading when the file handler declines a fragment link", async () => {
+		const scrolled: string[] = [];
+		const original = Element.prototype.scrollIntoView;
+		Element.prototype.scrollIntoView = function (this: Element) {
+			scrolled.push(`${this.tagName}:${this.textContent?.trim()}`);
+		};
+		try {
+			const onLinkClick = vi.fn(async () => false);
+			const { container } = render(() => (
+				<ContentRenderer content={"See [the details](#details).\n\n## Details\n\nBody."} onLinkClick={onLinkClick} />
+			));
+			fireEvent.click(container.querySelector('a[href="#details"]')!);
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(onLinkClick).toHaveBeenCalledWith("#details");
+			expect(scrolled).toEqual(["H2:Details"]);
+			expect(container.querySelector('a[href="#details"]')).not.toBeNull();
+		} finally {
+			Element.prototype.scrollIntoView = original;
+		}
+	});
+
 	it("does not call onLinkClick for non-.md links", () => {
 		const onLinkClick = vi.fn();
 		const { container } = render(() => (
@@ -539,12 +562,42 @@ describe("ContentRenderer", () => {
 			expect(onToggle).toHaveBeenCalledWith(2, "~", 8);
 		});
 
-		it("leaves [x] inside prose alone — only a whole cell becomes a checkbox", () => {
+		it("leaves [x] in the middle of a sentence alone", () => {
 			const md = ["| Sel | Note |", "| --- | --- |", "| [x] | change [ ] to [x] here |"].join("\n");
 			const { container } = render(() => <ContentRenderer content={md} />);
 			const checkboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
 			expect(checkboxes.length).toBe(1);
 			expect(checkboxes[0].dataset.sourceCol).toBe("2");
+		});
+
+		it("turns a checkbox that leads a cell's text into a checkbox and keeps the text", () => {
+			const md = ["| Decision |", "| --- |", "| [x] fix — in progress (`fix/a`) |"].join("\n");
+			const { container } = render(() => <ContentRenderer content={md} />);
+			const checkboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+			expect(checkboxes.length).toBe(1);
+			expect(checkboxes[0].checked).toBe(true);
+			expect(checkboxes[0].dataset.sourceCol).toBe("2");
+			const cell = container.querySelector("td");
+			expect(cell?.textContent).toBe(" fix — in progress (fix/a)");
+		});
+
+		it("addresses each option of a separator-delimited cell by its own column", () => {
+			const onToggle = vi.fn();
+			const md = ["| Decision |", "| --- |", "| [ ] fix · [ ] story · [x] skip |"].join("\n");
+			const { container } = render(() => <ContentRenderer content={md} onCheckboxToggle={onToggle} />);
+			const checkboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+			expect(checkboxes.length).toBe(3);
+			expect([...checkboxes].map((cb) => cb.checked)).toEqual([false, false, true]);
+			expect([...checkboxes].map((cb) => cb.dataset.sourceCol)).toEqual(["2", "12", "24"]);
+			expect(container.querySelector("td")?.textContent).toBe(" fix ·  story ·  skip");
+			fireEvent.click(checkboxes[1]);
+			expect(onToggle).toHaveBeenCalledWith(2, "x", 12);
+		});
+
+		it("leaves a checkbox inside a code span or a link label alone", () => {
+			const md = ["| Note |", "| --- |", "| `[x]` · [x](https://e.x) · \\[x\\] |"].join("\n");
+			const { container } = render(() => <ContentRenderer content={md} />);
+			expect(container.querySelectorAll('input[type="checkbox"]').length).toBe(0);
 		});
 
 		it("renders a [~] table cell as indeterminate", () => {

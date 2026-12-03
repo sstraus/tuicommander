@@ -25,6 +25,8 @@ export function createBoardPages() {
 	let boardId = "";
 	let generation = 0;
 	let controller: AbortController | undefined;
+	/** Pages shown so far: a refresh re-reads that many, so it drops removed cards without hiding later pages. */
+	let loadedPages = 0;
 	function cancel() {
 		generation++;
 		controller?.abort();
@@ -61,9 +63,18 @@ export function createBoardPages() {
 		setError("");
 		setLimit(null);
 		try {
-			const next = await provider.board(id, { ...query, cursor }, abort.signal);
+			let next = await provider.board(id, { ...query, cursor }, abort.signal);
 			if (attempt !== generation || abort.signal.aborted) return;
-			setPage(merge(page(), next));
+			let merged = merge(append ? page() : undefined, next);
+			let walked = 1;
+			while (!append && walked < loadedPages && next.nextCursor) {
+				next = await provider.board(id, { ...query, cursor: next.nextCursor }, abort.signal);
+				if (attempt !== generation || abort.signal.aborted) return;
+				merged = merge(merged, next);
+				walked++;
+			}
+			loadedPages = append ? loadedPages + 1 : walked;
+			setPage(merged);
 			setCachedAt(Date.now());
 		} catch (cause) {
 			if (attempt !== generation || abort.signal.aborted) return;
@@ -86,6 +97,7 @@ export function createBoardPages() {
 			source = provider;
 			boardId = id;
 			setPage(undefined);
+			loadedPages = 0;
 			setError("");
 			if (id) void request(false);
 		},

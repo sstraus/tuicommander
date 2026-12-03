@@ -139,6 +139,8 @@ impl Inner {
 impl Cache {
     /// Drops every entry the signal covers. Idempotent.
     pub async fn apply(&self, signal: &Signal) {
+        // An in-flight read is not indexed yet, so no key names it.
+        self.bump_generation();
         for key in self.index.take(signal) {
             self.drop_key(&key).await;
         }

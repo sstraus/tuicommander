@@ -3,9 +3,9 @@ import { Composer } from "../../components/AIChatPanel/Composer";
 import { chatErrorView } from "../../components/AIChatPanel/chatError";
 import { aiChatDraft } from "../../components/AIChatPanel/draft";
 import { Interactions } from "../../components/AIChatPanel/Interactions";
-import { conversationLabel } from "../../components/AIChatPanel/SessionControls";
+import { conversationLabel, SessionSettingsDialog } from "../../components/AIChatPanel/SessionControls";
 import { Transcript } from "../../components/AIChatPanel/Transcript";
-import { createAcpChat } from "../../components/AIChatPanel/useAcpChat";
+import { type AcpChat, createAcpChat } from "../../components/AIChatPanel/useAcpChat";
 import { Button } from "../../components/ui";
 import { ContentRenderer } from "../../components/ui/ContentRenderer";
 import { Select } from "../../components/ui/Select";
@@ -19,6 +19,7 @@ import { mobileChatReadingStyle } from "../mobileFontSize";
 import styles from "./MobileChatScreen.module.css";
 
 export function MobileChatScreen(props: {
+	retainChat?: (create: (active: () => boolean) => AcpChat) => AcpChat;
 	recoveryRevision?: number;
 	onOpenFile?: (candidate: string, cwd: string) => void;
 }) {
@@ -28,10 +29,9 @@ export function MobileChatScreen(props: {
 	const [sharedFileError, setSharedFileError] = createSignal<string | null>(null);
 	const [linkError, setLinkError] = createSignal<string | null>(null);
 	const [sharedFile, setSharedFile] = createSignal<File | null>(null);
-	const chat = createAcpChat(
-		() => linkedRepository,
-		() => true,
-	);
+	const [sessionSettingsOpen, setSessionSettingsOpen] = createSignal(false);
+	const createChat = (active: () => boolean) => createAcpChat(() => linkedRepository, active);
+	const chat = props.retainChat ? props.retainChat(createChat) : createChat(() => true);
 	const answering = new Set<AcpHostRequestId>();
 	let linkHandled = false;
 	const [settingsReady, setSettingsReady] = createSignal(false);
@@ -191,6 +191,7 @@ export function MobileChatScreen(props: {
 					muteIntermediate={settingsStore.state.chatMuteIntermediateText}
 					busy={chat.busy}
 					working={chat.working}
+					busyLabel={chat.workingLabel?.()}
 					retry={chat.retry}
 					onOpenFile={openFile}
 					observeToolDuration={false}
@@ -232,7 +233,11 @@ export function MobileChatScreen(props: {
 					mobileAttachments
 					sharedFile={sharedFile()}
 					onSharedFileConsumed={() => setSharedFile(null)}
+					onSessionSettings={() => setSessionSettingsOpen(true)}
 				/>
+			</Show>
+			<Show when={sessionSettingsOpen()}>
+				<SessionSettingsDialog chat={chat} onClose={() => setSessionSettingsOpen(false)} />
 			</Show>
 			<Show when={tableDocument()}>
 				{(source) => {

@@ -32,6 +32,7 @@ pub(super) struct RuntimeOwner {
         parking_lot::Mutex<Option<Arc<dyn super::neutral_runtime::NeutralHost>>>,
     pub(super) neutral_effect_calls: parking_lot::Mutex<std::collections::BTreeSet<String>>,
     pub(super) neutral_effect_updates: Notify,
+    pub(super) neutral_mail_updates: Arc<Notify>,
     pub(super) neutral_trigger_lock: parking_lot::Mutex<()>,
     pub(super) neutral_start_lock: parking_lot::Mutex<()>,
 }
@@ -81,6 +82,7 @@ impl RuntimeOwner {
             neutral_host: Default::default(),
             neutral_effect_calls: Default::default(),
             neutral_effect_updates: Notify::new(),
+            neutral_mail_updates: Arc::new(Notify::new()),
             neutral_trigger_lock: Default::default(),
             neutral_start_lock: Default::default(),
         })))
@@ -89,6 +91,7 @@ impl RuntimeOwner {
 
 impl Drop for RuntimeOwner {
     fn drop(&mut self) {
+        self.neutral_mail_updates.notify_one();
         for notify in self.actors.get_mut().values() {
             notify.notify_one();
         }
@@ -162,8 +165,9 @@ impl WorkflowRuntime {
                     .lock()
                     .clone()
                     .map(|host| host as Arc<dyn super::neutral_runtime::NeutralHost>);
-                *slot = Some(owner);
+                *slot = Some(owner.clone());
             }
+            super::neutral_mail::spawn(&owner);
             if let Err(error) = crate::workflows::github_poll::refresh(&state) {
                 tracing::warn!(source="workflows",%error,"Neutral GitHub polling subscription refused");
             }

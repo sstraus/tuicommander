@@ -14,7 +14,8 @@ use crate::failure::{self, FailureMemory, Jitter};
 use crate::invalidate::Signal;
 use crate::metrics::{BucketReport, MetricKey, Metrics, Outcome, Record};
 use crate::model::{
-    AccountKey, Freshness, GatewayError, GatewayRequest, GatewayResponse, LimitReason, Source,
+    AccountKey, Channel, Freshness, GatewayError, GatewayRequest, GatewayResponse, LimitReason,
+    Pressure, Source,
 };
 use crate::policy::{self, Admission, CacheView};
 use crate::ports::{Clock, SignalSink, Transport};
@@ -117,6 +118,15 @@ impl<T: Transport> Gateway<T> {
         result
     }
 
+    /// A handle on the same gateway for a task that outlives the call.
+    fn handle(&self) -> Self {
+        Self {
+            core: Arc::clone(&self.core),
+            flights: self.flights.clone(),
+            metrics: Arc::clone(&self.metrics),
+        }
+    }
+
     async fn run(
         &self,
         req: &GatewayRequest,
@@ -124,17 +134,27 @@ impl<T: Transport> Gateway<T> {
     ) -> Result<GatewayResponse, GatewayError> {
         let core = &self.core;
         let cached = core.cache.peek(req, route).await;
-        let view = cache_view(cached.as_deref(), core.clock.now());
         let state = core.bucket_state(req, route);
+        let level = policy::pressure(&state);
+        let channel = if req.freshness != Freshness::Default {
+            Channel::Interactive
+        } else {
+            req.channel
+        };
+        let mult = policy::ttl_multiplier(level, channel);
+        let view = cache_view(cached.as_deref(), core.clock.now(), mult);
         let bucket = route.bucket.clone();
         match policy::admit(&state, req.channel, req.freshness, view) {
             Admission::ServeCache => {
-                let source = if view.fresh || req.freshness == Freshness::CacheOnly {
+                let source = if view.fresh {
                     Source::Cache
                 } else {
                     Source::Stale
                 };
                 let hit = cached.ok_or_else(|| GatewayError::Transport("cache miss".into()))?;
+                if source == Source::Stale && level == Pressure::Watch {
+                    self.revalidate_later(req, route, view);
+                }
                 Ok(core.respond(req, route, served(&hit, source, false)))
             }
             Admission::Shed(retry_at) => {
@@ -182,6 +202,33 @@ impl<T: Transport> Gateway<T> {
         }
     }
 
+    /// Stale-while-revalidate at `Watch`: the caller already has the stale
+    /// entry; a spawned task refreshes it through a `Background` admission,
+    /// so it is shed as soon as the bucket gets tighter. Counted as its own
+    /// call on the `Background` channel.
+    fn revalidate_later(&self, req: &GatewayRequest, route: &Route, view: CacheView) {
+        let gw = self.handle();
+        let (mut req, route) = (req.clone(), route.clone());
+        req.channel = Channel::Background;
+        tokio::spawn(async move {
+            let start = gw.core.clock.now();
+            let state = gw.core.bucket_state(&req, &route);
+            let send = matches!(
+                policy::admit(&state, req.channel, req.freshness, view),
+                Admission::Network | Admission::Conditional
+            );
+            let host = req.url.host_str().unwrap_or_default();
+            if !send || gw.core.failures.host_wait(host).is_some() {
+                return;
+            }
+            let result = gw
+                .fly(&req, &route)
+                .await
+                .map(|f| gw.core.respond(&req, &route, f));
+            gw.record(&req, &route, &result, start);
+        });
+    }
+
     /// A short `Retry-After` on an interactive read is waited out and sent
     /// once more, skipping admission: the limit it just recorded is the wait
     /// being served. A second refusal surfaces.
@@ -200,12 +247,14 @@ impl<T: Transport> Gateway<T> {
         }
     }
 
-    /// Reads share one flight per key; writes never do.
+    /// Reads share one flight per key; writes never do. Nor does a `Current`
+    /// read: a flight it joined may have started before it, or answer a
+    /// `Default` read from the cache.
     async fn fly(&self, req: &GatewayRequest, route: &Route) -> Flight {
         let core = Arc::clone(&self.core);
         let (r, rt) = (req.clone(), route.clone());
         let work = move || async move { core.send(&r, &rt).await };
-        if !req.identified_read() {
+        if !req.identified_read() || req.freshness == Freshness::Current {
             return work().await;
         }
         self.flights
@@ -215,7 +264,8 @@ impl<T: Transport> Gateway<T> {
     }
 
     /// Stale-if-error: a transport failure, a 5xx, a limit or a shed serves
-    /// the cached entry when it is at most 24 h old.
+    /// the cached entry when it is at most 24 h old. A `Current` read gets the
+    /// failure: a write must not decide on a stored copy.
     fn fallback(
         &self,
         req: &GatewayRequest,
@@ -223,12 +273,13 @@ impl<T: Transport> Gateway<T> {
         cached: Option<&Entry>,
         err: GatewayError,
     ) -> Result<GatewayResponse, GatewayError> {
-        let recoverable = matches!(
-            err,
-            GatewayError::Transport(_)
-                | GatewayError::RateLimited { .. }
-                | GatewayError::Shed { .. }
-        );
+        let recoverable = req.freshness != Freshness::Current
+            && matches!(
+                err,
+                GatewayError::Transport(_)
+                    | GatewayError::RateLimited { .. }
+                    | GatewayError::Shed { .. }
+            );
         let age_ok = |e: &Entry| {
             self.core
                 .clock
@@ -296,7 +347,9 @@ pub(crate) fn metric_key(req: &GatewayRequest, route: &Route) -> MetricKey {
     }
 }
 
-fn cache_view(entry: Option<&Entry>, now: Instant) -> CacheView {
+/// `mult` is the pressure TTL multiplier: under quota pressure an entry stays
+/// fresh for longer.
+fn cache_view(entry: Option<&Entry>, now: Instant, mult: u32) -> CacheView {
     let Some(e) = entry else {
         return CacheView {
             fresh: false,
@@ -304,7 +357,7 @@ fn cache_view(entry: Option<&Entry>, now: Instant) -> CacheView {
             validator: false,
         };
     };
-    let fresh = e.is_fresh(now);
+    let fresh = e.is_fresh_scaled(now, mult);
     CacheView {
         fresh,
         stale: !fresh && now.saturating_duration_since(e.fetched_at) <= STALE_MAX,

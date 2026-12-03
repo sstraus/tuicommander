@@ -105,6 +105,18 @@ pub(crate) fn hold_open(path: &Path) {
     }
 }
 
+/// Release holders for one test-owned directory before its files are removed.
+#[cfg(test)]
+pub(crate) fn release_test_holders(root: &Path) {
+    let released: Vec<_> = HOLDERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extract_if(|path, _| path.starts_with(root))
+        .collect();
+    // Closing a WAL connection can do I/O. Do not hold the map lock for that.
+    drop(released);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

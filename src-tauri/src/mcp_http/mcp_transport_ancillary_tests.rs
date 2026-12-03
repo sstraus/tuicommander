@@ -2675,6 +2675,43 @@ async fn repo_status_with_registered_path_returns_that_repo_only() {
     assert_eq!(rows[0]["path"], first);
 }
 
+// Catches counting each failed check as a PR, or sharing counts with a cache miss.
+#[tokio::test]
+async fn repo_status_counts_cached_prs_not_failed_checks() {
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(root.path().join("config"));
+    let cached_path = register_git_repo(root.path(), "cached");
+    let uncached_path = register_git_repo(root.path(), "uncached");
+    let state = test_state();
+    let prs = [("failing", 4), ("passing", 0)]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (branch, failed))| {
+            let mut pr = tuic_git::github::parse_pr_node(
+                &serde_json::json!({"headRefName": branch, "number": index + 1}),
+            )
+            .unwrap();
+            pr.checks.failed = failed;
+            pr
+        })
+        .collect::<Vec<_>>();
+    state
+        .git_cache
+        .github_status
+        .insert(cached_path.clone(), Arc::new(prs));
+
+    let result = handle_github(&state, &serde_json::json!({"action": "status"})).await;
+    let rows = result.as_array().expect("repo status list");
+    for (path, open_prs, failing_ci) in [(cached_path, 2, 1), (uncached_path, 0, 0)] {
+        let row = rows
+            .iter()
+            .find(|row| row["path"].as_str() == Some(path.as_str()))
+            .expect("registered repo row");
+        assert_eq!(row["open_prs"], open_prs, "{row}");
+        assert_eq!(row["failing_ci"], failing_ci, "{row}");
+    }
+}
+
 // Catches: omitting `path` stops returning the cross-repo aggregate.
 #[tokio::test]
 async fn repo_status_without_path_returns_every_repo() {
@@ -2953,4 +2990,70 @@ async fn progress_type_errors_name_the_allowed_values() {
         let message = reply["error"].as_str().expect("refused");
         assert!(message.contains("'done' or 'blocked'"), "{args}: {message}");
     }
+}
+
+// Catches: `repo action=list` running local git on a path registered under a
+// remote connection, so a remote repo reads as "not-git" (or as whatever local
+// checkout shares the path) instead of the owning daemon's answer.
+#[tokio::test]
+async fn repo_list_reads_remote_rows_from_their_daemon_never_local_git() {
+    let (_temp, repo, _) = branch_delete_fixture();
+    let repo = repo.to_string_lossy().into_owned();
+    let hub = test_state();
+    let daemon = test_state();
+    *daemon.session_token.write() = "daemon-token".to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    hub.remote
+        .force_connected_for_test("box", &url, Some("daemon-token"));
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            crate::mcp_http::build_remote_router(daemon)
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let missing = "/nonexistent/only-on-the-daemon".to_string();
+    let mut repos = serde_json::Map::new();
+    repos.insert(repo.clone(), serde_json::json!({"connectionId": "box"}));
+    repos.insert(
+        missing.clone(),
+        serde_json::json!({"connectionId": "box", "displayName": "Gone"}),
+    );
+    // Local git could answer for this path: the offline owner must still win.
+    repos.insert(
+        format!("{repo}/."),
+        serde_json::json!({"connectionId": "offline"}),
+    );
+    let document = serde_json::json!({
+        "repoOrder": [repo, missing, format!("{repo}/.")],
+        "repos": repos,
+        "groups": {"g": {"name": "Trading", "repoOrder": [repo]}},
+    });
+
+    let rows = crate::mcp_http::mcp_transport_ancillary::repo_list_rows(&hub, &document).await;
+    server.abort();
+
+    assert_eq!(rows.len(), 3);
+    let served = &rows[0];
+    assert_eq!(served["connection_id"], "box");
+    assert_eq!(served["group"], "Trading");
+    assert_eq!(served["is_git_repo"], true, "{served}");
+    assert_eq!(served["branch"], "integration");
+    assert_eq!(served["name"], "repo");
+    assert!(
+        served["worktrees"]["integration"].is_object(),
+        "daemon worktree inventory: {served}"
+    );
+    assert_eq!(rows[1]["name"], "Gone");
+    assert_eq!(rows[1]["is_git_repo"], false, "{}", rows[1]);
+    let offline = &rows[2];
+    assert_eq!(offline["status"], "unavailable");
+    assert_eq!(
+        offline["remote_error"],
+        "remote connection is not connected"
+    );
+    assert!(offline.get("branch").is_none() && offline.get("is_git_repo").is_none());
 }

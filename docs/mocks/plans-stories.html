@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Plans and stories redesign mock</title>
+<style>
+:root { color-scheme:dark; --bg0:#1b1b1c; --bg1:#232324; --bg2:#2c2c2e; --hl:#33363d; --border:#3a3a3d; --fg:#e4e4e6; --fg2:#b4b4b8; --muted:#85858a; --accent:#4a9eff; --ok:#4cc38a; --warn:#e0a84a; --err:#e5534b; --violet:#a58bf0; --teal:#3fb8b0; --r:6px; }
+* { box-sizing: border-box; }
+body { margin:0; background:#111; color:var(--fg); font:13px/1.4 -apple-system, "Segoe UI", sans-serif; }
+svg { width:14px; height:14px; fill:currentColor; flex:none; }
+button, input, select { font:inherit; color:inherit; }
+.btn { display:inline-flex; align-items:center; gap:6px; height:28px; padding:0 10px; border:1px solid var(--border); border-radius:var(--r); background:var(--bg2); cursor:pointer; white-space:nowrap; }
+.btn:hover { background:var(--hl); }
+.btn.primary { background:var(--accent); border-color:var(--accent); color:#0b1622; font-weight:600; }
+.btn.ghost { background:transparent; border-color:transparent; color:var(--fg2); }
+.btn.icon { width:28px; padding:0; justify-content:center; }
+.muted { color:var(--muted); font-size:12px; }
+h2.frame { margin:28px 16px 8px; font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.06em; }
+
+.app { display:flex; flex-direction:column; height:640px; margin:16px; border:1px solid var(--border); border-radius:10px; overflow:hidden; background:var(--bg1); }
+.bar { display:flex; align-items:center; gap:10px; padding:0 12px; border-bottom:1px solid var(--border); flex:none; }
+.bar.top { height:48px; }
+.bar.sub { height:40px; }
+.bar .title { font-size:14px; font-weight:600; }
+.spacer { flex:1; }
+.sep { width:1px; height:20px; background:var(--border); }
+.status { display:inline-flex; align-items:center; gap:6px; color:var(--fg2); font-size:12px; }
+.dot { width:7px; height:7px; border-radius:50%; background:var(--ok); flex:none; }
+.tabs { display:flex; gap:2px; height:100%; }
+.tab { display:flex; align-items:center; gap:6px; padding:0 12px; border:0; border-bottom:2px solid transparent; background:none; color:var(--fg2); cursor:pointer; }
+.tab[aria-selected="true"] { color:var(--fg); border-bottom-color:var(--accent); }
+.field { width:100%; height:28px; padding:0 8px; border:1px solid var(--border); border-radius:var(--r); background:var(--bg0); outline:none; }
+.field:focus { border-color:var(--accent); }
+.bar .field { width:auto; }
+.check { display:inline-flex; align-items:center; gap:6px; color:var(--fg2); font-size:12px; cursor:pointer; }
+.seg { display:inline-flex; padding:2px; border:1px solid var(--border); border-radius:var(--r); background:var(--bg0); }
+.seg button { height:22px; padding:0 10px; border:0; border-radius:4px; background:none; color:var(--fg2); cursor:pointer; }
+.seg button[aria-pressed="true"] { background:var(--hl); color:var(--fg); }
+.badge { padding:1px 7px; border-radius:10px; background:var(--bg2); color:var(--fg2); font-size:11px; font-weight:400; white-space:nowrap; }
+.pill { display:inline-flex; align-items:center; gap:5px; padding:1px 8px; border:1px solid var(--border); border-radius:10px; color:var(--fg2); font-size:11px; white-space:nowrap; }
+.pill::before, .sdot { content:""; width:7px; height:7px; border-radius:50%; background:var(--c); flex:none; }
+
+.body { display:grid; grid-template-columns:240px minmax(0,1fr) 320px; flex:1; min-height:0; }
+.side { display:flex; flex-direction:column; min-height:0; padding:12px; border-right:1px solid var(--border); }
+.insp { overflow:auto; padding:14px; border-left:1px solid var(--border); }
+.h { display:flex; align-items:center; justify-content:space-between; margin:16px 0 8px; color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.06em; }
+.h:first-child { margin-top:0; }
+.plans { flex:1; min-height:0; overflow:auto; margin:8px -4px 0; }
+.row { display:flex; align-items:flex-start; gap:8px; width:100%; padding:7px 8px; border:0; border-radius:var(--r); background:none; text-align:left; cursor:pointer; }
+.row:hover { background:var(--hl); }
+.row[aria-current="true"] { background:var(--hl); box-shadow:inset 2px 0 var(--accent); }
+.row .t { min-width:0; flex:1; }
+.row b { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; font-weight:600; }
+.row small { display:block; color:var(--muted); }
+.meter { display:block; height:3px; margin-top:6px; border-radius:2px; background:var(--bg0); overflow:hidden; }
+.meter i { display:block; height:100%; background:var(--ok); }
+.side .check { padding:10px 4px 0; border-top:1px solid var(--border); }
+
+.main { min-width:0; overflow:auto; background:var(--bg0); }
+.list { padding:8px; }
+.story { display:flex; align-items:center; gap:10px; padding:8px 10px; border:1px solid transparent; border-radius:var(--r); cursor:pointer; }
+.story:hover { background:var(--bg1); }
+.story[aria-pressed="true"] { background:var(--hl); border-color:var(--accent); }
+.story .t { min-width:0; flex:1; }
+.story b { display:block; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.story small { color:var(--muted); }
+.story .field { width:120px; height:24px; font-size:12px; }
+.prio { width:24px; color:var(--muted); font:11px ui-monospace, Menlo, monospace; }
+.prio[data-p="1"] { color:var(--err); }
+.prio[data-p="2"] { color:var(--warn); }
+
+.board { display:flex; gap:8px; height:100%; padding:12px; }
+.col { display:flex; flex-direction:column; flex:1 0 150px; min-height:0; border:1px solid var(--border); border-top:2px solid var(--c); border-radius:var(--r); background:var(--bg1); }
+.col header { display:flex; justify-content:space-between; padding:8px 10px; color:var(--fg2); font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.06em; }
+.col .cards { flex:1; overflow:auto; padding:0 6px 6px; }
+.col.empty { flex:0 0 34px; align-items:center; gap:8px; padding:8px 0; color:var(--muted); font-size:11px; }
+.col.empty span.v { writing-mode:vertical-rl; text-transform:uppercase; letter-spacing:.06em; }
+.card { display:block; width:100%; margin-bottom:6px; padding:8px 10px; border:1px solid var(--border); border-radius:var(--r); background:var(--bg2); text-align:left; cursor:pointer; }
+.card:hover { background:var(--hl); }
+.card[aria-pressed="true"] { border-color:var(--accent); }
+.card b { display:block; font-weight:600; }
+.card small { display:flex; gap:8px; margin-top:4px; color:var(--muted); }
+
+.empty-state { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; height:100%; padding:24px; text-align:center; }
+.empty-state svg { width:28px; height:28px; color:var(--muted); }
+.empty-state b { font-size:14px; }
+.empty-state p { max-width:340px; margin:0 0 8px; color:var(--muted); }
+.empty-state div { display:flex; gap:8px; }
+
+.insp .back { margin:-4px 0 8px -8px; max-width:100%; overflow:hidden; }
+.insp .back span { overflow:hidden; text-overflow:ellipsis; }
+.insp .title { font-size:15px; font-weight:600; line-height:1.3; }
+.insp .meta { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:8px; }
+.insp label.l { display:block; margin:14px 0 4px; color:var(--fg2); font-size:12px; }
+.pair { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px; }
+.actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:14px; }
+.src { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:6px; }
+.src code { padding:5px 8px; border:1px solid var(--border); border-radius:var(--r); background:var(--bg0); color:var(--fg2); font:11px ui-monospace, Menlo, monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.kv { display:flex; align-items:center; gap:8px; padding:3px 0; color:var(--fg2); }
+.kv span:last-child { margin-left:auto; color:var(--muted); font-variant-numeric:tabular-nums; }
+.crit { display:flex; align-items:flex-start; gap:8px; padding:4px 0; color:var(--fg2); cursor:pointer; }
+.crit input { margin:2px 0 0; }
+details { border-top:1px solid var(--border); margin-top:14px; padding-top:10px; }
+summary { cursor:pointer; color:var(--fg2); font-size:12px; }
+.notes { margin:8px 16px 32px; padding:0 0 0 18px; color:var(--fg2); max-width:900px; }
+.notes li { margin:4px 0; }
+</style>
+</head>
+<body>
+<svg style="display:none">
+  <symbol id="i-plus" viewBox="0 0 16 16"><path d="M7.2 3h1.6v4.2H13v1.6H8.8V13H7.2V8.8H3V7.2h4.2z"/></symbol>
+  <symbol id="i-close" viewBox="0 0 16 16"><path d="M4.1 3L8 6.9 11.9 3l1.1 1.1L9.1 8l3.9 3.9-1.1 1.1L8 9.1 4.1 13 3 11.9 6.9 8 3 4.1z"/></symbol>
+  <symbol id="i-back" viewBox="0 0 16 16"><path d="M14 7.3H4.8L8 4.1l-1-1L2 8l5 4.9 1-1-3.2-3.2H14z"/></symbol>
+  <symbol id="i-detach" viewBox="0 0 16 16"><path d="M9 2h5v5h-1.5V4.6L8.6 8.5l-1.1-1.1 3.9-3.9H9zM3 4h4v1.5H4.5v6h6V9H12v4H3z"/></symbol>
+  <symbol id="i-repo" viewBox="0 0 16 16"><path d="M2 3h4.5l1.5 1.5H14V13H2zm1.5 3v5.5h9V6z"/></symbol>
+  <symbol id="i-stories" viewBox="0 0 16 16"><path d="M3 2h10v12H3zm1.5 1.5v9h7v-9zM6 5.5h4V7H6zm0 3h4V10H6z"/></symbol>
+</svg>
+
+<h2 class="frame">1 · List view, a story selected (the right panel shows the story)</h2>
+<div class="app" data-plan="gw" data-view="list" data-story="3190"></div>
+
+<h2 class="frame">2 · Kanban view, no story selected (the right panel shows the plan; empty phases collapse)</h2>
+<div class="app" data-plan="gw" data-view="kanban"></div>
+
+<h2 class="frame">3 · Plan without stories (the case in the screenshots)</h2>
+<div class="app" data-plan="dict" data-view="kanban"></div>
+
+<h2 class="frame">What changes</h2>
+<ol class="notes">
+  <li>The panel on the right is one inspector with a fixed place in both views. It shows the selected story, or the plan when no story is selected. Kanban no longer pushes the plan detail below the board.</li>
+  <li>Two header rows, 88 px in total. Status, Story type, Archived and List / Kanban sit on the second row; the labelled two-row filter block is gone.</li>
+  <li>Edit plan and Archive plan move from the top of the plan list to the plan inspector, beside the state and the source they change.</li>
+  <li>Each plan row shows its state, its story count and a progress line. A long title wraps to two lines.</li>
+  <li>A plan without stories shows one empty state with its two actions, not eight "No stories" columns plus a message.</li>
+  <li>An empty phase collapses to a 34 px rail that stays a drop target. Populated columns share the width and scroll sideways below 150 px each.</li>
+  <li>The header shows the repository name (full path on hover) and the backend state as a status line, not as a button.</li>
+  <li>New story is the one primary action. New plan is the "+" of the Plans heading.</li>
+</ol>
+
+<script>
+const STATUS = [["backlog","Backlog","--muted"],["ready","Ready","--accent"],["progress","In progress","--warn"],["review","Review","--violet"],["qa","QA","--teal"],["blocked","Blocked","--err"],["wontfix","Won't fix","--muted"],["done","Done","--ok"]];
+const CLOSED = ["done", "wontfix"];
+const story = (id, title, status, prio, type, checked, total, extra = {}) => ({ id, title, status, prio, type, checked, total, ...extra });
+const PLANS = [
+  { id: "gw", title: "Provider gateway", state: "Active", src: "plans/provider-gateway.md", stories: [
+    story("3190", "Pre-write freshness probes are served from the gateway cache", "progress", 1, "fix", 2, 5, { claim: "claude · pty 3fc4", criteria: ["RED: probe after a remote push returns the cached head", "PR review head bypasses the cache", "Issue effect bypasses the cache", "Budget still counts the bypassed request", "Changelog entry"] }),
+    story("3188", "Jira adapter sends every request through the gateway", "review", 2, "feature", 4, 4),
+    story("3193", "Plugin requests carry a caller id", "ready", 2, "feature", 0, 3),
+    story("3197", "Bypass test covers the GitLab adapter", "ready", 3, "chore", 0, 2),
+    story("3201", "Quota panel reads the gateway counters", "backlog", 2, "feature", 0, 4, { deps: ["3190"] }),
+    story("3186", "Rate-limit banner shows the reset time", "qa", 3, "task", 1, 2),
+    story("3170", "GitHub polling goes through the gateway", "done", 1, "feature", 4, 4),
+    story("3172", "Budget and cache per caller id", "done", 1, "feature", 3, 3),
+  ] },
+  { id: "dict", title: "Dictation voice conversation — Kokoro, continuous listening, and MCP", state: "Draft", src: "plans/dictation-voice-conversation.md", stories: [] },
+  { id: "orch", title: "Orchestrator as workflow", state: "Active", src: "plans/orchestrator-as-workflow-implementation.md", stories: [
+    story("3098", "Windows agent spawn drops a multi-line prompt", "progress", 2, "fix", 1, 4),
+    story("3113", "Discussion: Grok adapter", "blocked", 3, "task", 0, 2),
+  ] },
+];
+const icon = (name) => `<svg><use href="#i-${name}"/></svg>`;
+const status = (key) => STATUS.find((item) => item[0] === key);
+const pct = (list) => list.length ? Math.round(100 * list.filter((item) => item.status === "done").length / list.length) : 0;
+const count = (n) => n === 0 ? "no stories" : n === 1 ? "1 story" : `${n} stories`;
+
+function mount(root) {
+  const state = { plan: root.dataset.plan, view: root.dataset.view, story: root.dataset.story || null, status: "open", type: "all" };
+
+  function render() {
+    const plan = PLANS.find((item) => item.id === state.plan);
+    const all = plan ? plan.stories : PLANS.flatMap((item) => item.stories);
+    const shown = all.filter((item) =>
+      (state.status === "all" || (state.status === "closed") === CLOSED.includes(item.status)) &&
+      (state.type === "all" || item.type === state.type));
+    const picked = all.find((item) => item.id === state.story);
+    const title = plan ? plan.title : "All plans";
+
+    const planRow = (id, name, sub, list) =>
+      `<button class="row" data-act="plan" data-id="${id}" aria-current="${id === (state.plan || "")}"><span class="t"><b>${name}</b><small>${sub}</small>${list.length ? `<i class="meter"><i style="width:${pct(list)}%"></i></i>` : ""}</span></button>`;
+    const select = (field, options) =>
+      `<select class="field" data-f="${field}">${options.map(([value, label]) => `<option value="${value}"${state[field] === value ? " selected" : ""}>${label}</option>`).join("")}</select>`;
+    const meta = (item) => `#${item.id} · ${item.type} · ${item.checked}/${item.total} criteria`;
+
+    let main;
+    if (!all.length) {
+      main = `<div class="empty-state">${icon("stories")}<b>This plan has no stories</b><p>Add a story with acceptance criteria, or draft one from a request.</p><div><button class="btn primary">${icon("plus")}New story</button><button class="btn">Draft from a request</button></div></div>`;
+    } else if (!shown.length) {
+      main = `<div class="empty-state"><b>No story matches these filters</b><div><button class="btn" data-act="clear">Clear filters</button></div></div>`;
+    } else if (state.view === "list") {
+      main = `<div class="list">${shown.map((item) =>
+        `<div class="story" data-act="story" data-id="${item.id}" aria-pressed="${item.id === state.story}"><span class="prio" data-p="${item.prio}">P${item.prio}</span><span class="t"><b>${item.title}</b><small>${meta(item)}${item.claim ? ` · ${item.claim}` : ""}</small></span><select class="field" aria-label="Phase">${STATUS.map(([key, label]) => `<option${key === item.status ? " selected" : ""}>${label}</option>`).join("")}</select></div>`).join("")}</div>`;
+    } else {
+      main = `<div class="board">${STATUS.map(([key, label, color]) => {
+        const cards = shown.filter((item) => item.status === key);
+        if (!cards.length) return `<section class="col empty" style="--c:var(${color})" title="${label} · drop a card here"><span>0</span><span class="v">${label}</span></section>`;
+        return `<section class="col" style="--c:var(${color})"><header>${label}<span>${cards.length}</span></header><div class="cards">${cards.map((item) =>
+          `<button class="card" data-act="story" data-id="${item.id}" aria-pressed="${item.id === state.story}"><b>${item.title}</b><small><span class="prio" data-p="${item.prio}">P${item.prio}</span>${item.type}<span>${item.checked}/${item.total}</span></small></button>`).join("")}</div></section>`;
+      }).join("")}</div>`;
+    }
+
+    let insp;
+    if (picked) {
+      const [, label, color] = status(picked.status);
+      const criteria = picked.criteria || Array.from({ length: picked.total }, (_, i) => `Acceptance criterion ${i + 1}`);
+      insp = `<button class="btn ghost back" data-act="unsel">${icon("back")}<span>${title}</span></button>
+        <div class="title">${picked.title}</div>
+        <div class="meta"><span class="pill" style="--c:var(${color})">${label}</span><span class="badge">#${picked.id}</span><span class="badge">P${picked.prio}</span><span class="badge">${picked.type}</span></div>
+        <label class="l">Phase</label>
+        <div class="pair"><select class="field">${STATUS.map(([key, name]) => `<option${key === picked.status ? " selected" : ""}>${name}</option>`).join("")}</select><button class="btn">Edit</button></div>
+        ${picked.status === "ready" ? `<div class="actions"><button class="btn primary">Start work</button><button class="btn">Start story workflow</button></div>` : ""}
+        ${picked.claim ? `<div class="status" style="margin-top:12px"><i class="dot" style="background:var(--warn)"></i>Claimed by ${picked.claim}</div>` : ""}
+        <div class="h" style="margin-top:18px">Acceptance criteria <span>${picked.checked}/${picked.total}</span></div>
+        ${criteria.map((text, i) => `<label class="crit"><input type="checkbox"${i < picked.checked ? " checked" : ""}>${text}</label>`).join("")}
+        <div class="h">Dependencies</div>
+        ${(picked.deps || []).map((id) => `<div class="kv"><span class="badge">#${id}</span><span>${all.find((item) => item.id === id).title}</span></div>`).join("") || `<span class="muted">None</span>`}
+        <details><summary>Notes and evidence · 2</summary></details>`;
+    } else {
+      const done = all.filter((item) => item.status === "done").length;
+      insp = `<div class="title">${title}</div>
+        <div class="meta">${plan ? `<span class="badge">${plan.state}</span>` : ""}<span class="muted">${all.length ? `${done} of ${all.length} done` : "No stories"}</span></div>
+        ${all.length ? `<i class="meter" style="margin-top:10px"><i style="width:${pct(all)}%"></i></i>` : ""}
+        ${plan ? `<div class="h" style="margin-top:18px">Source</div><div class="src"><code title="${plan.src}">${plan.src}</code><button class="btn">Open</button></div>` : ""}
+        ${all.length ? `<div class="h">Stories by phase</div>${STATUS.filter(([key]) => all.some((item) => item.status === key)).map(([key, label, color]) => `<div class="kv"><i class="sdot" style="--c:var(${color})"></i><span>${label}</span><span>${all.filter((item) => item.status === key).length}</span></div>`).join("")}` : ""}
+        ${plan ? `<div class="actions"><button class="btn">Edit plan</button><button class="btn">Archive plan</button></div>` : ""}`;
+    }
+
+    root.innerHTML = `
+      <div class="bar top">
+        <span class="title">Plans and stories</span>
+        <span class="status" title="/Users/stefano.straus/Gits/personal/tuicommander">${icon("repo")}tuicommander</span>
+        <span class="status"><i class="dot"></i>Native stories available</span>
+        <span class="spacer"></span>
+        <button class="btn primary">${icon("plus")}New story</button>
+        <span class="sep"></span>
+        <button class="btn ghost">Workflows</button>
+        <button class="btn ghost icon" aria-label="Detach">${icon("detach")}</button>
+        <button class="btn ghost icon" aria-label="Close">${icon("close")}</button>
+      </div>
+      <div class="bar sub">
+        <div class="tabs"><button class="tab" aria-selected="true">Stories<span class="badge">${shown.length}</span></button>${plan ? `<button class="tab">Run history</button>` : ""}</div>
+        <span class="spacer"></span>
+        ${select("status", [["open", "Open"], ["closed", "Closed"], ["all", "All statuses"]])}
+        ${select("type", [["all", "All types"], ["feature", "Feature"], ["fix", "Fix"], ["refactor", "Refactor"], ["chore", "Chore"], ["task", "Task"]])}
+        <label class="check"><input type="checkbox">Archived</label>
+        <span class="sep"></span>
+        <div class="seg"><button data-act="view" data-id="list" aria-pressed="${state.view === "list"}">List</button><button data-act="view" data-id="kanban" aria-pressed="${state.view === "kanban"}">Kanban</button></div>
+      </div>
+      <div class="body">
+        <aside class="side">
+          <div class="h">Plans <button class="btn ghost icon" title="New plan">${icon("plus")}</button></div>
+          <input class="field" type="search" placeholder="Search plans">
+          <div class="plans">
+            ${planRow("", "All plans", count(PLANS.flatMap((item) => item.stories).length), [])}
+            ${PLANS.map((item) => planRow(item.id, item.title, `${item.state} · ${count(item.stories.length)}`, item.stories)).join("")}
+          </div>
+          <label class="check"><input type="checkbox">Show archived plans</label>
+        </aside>
+        <section class="main">${main}</section>
+        <aside class="insp">${insp}</aside>
+      </div>`;
+  }
+
+  root.addEventListener("click", (event) => {
+    if (event.target.closest("select, input, label")) return;
+    const target = event.target.closest("[data-act]");
+    if (!target) return;
+    const { act, id } = target.dataset;
+    if (act === "plan") { state.plan = id || null; state.story = null; }
+    if (act === "story") state.story = state.story === id ? null : id;
+    if (act === "unsel") state.story = null;
+    if (act === "view") state.view = id;
+    if (act === "clear") { state.status = "all"; state.type = "all"; }
+    render();
+  });
+  root.addEventListener("change", (event) => {
+    const field = event.target.dataset.f;
+    if (field) { state[field] = event.target.value; render(); }
+  });
+  render();
+}
+document.querySelectorAll(".app").forEach(mount);
+</script>
+</body>
+</html>

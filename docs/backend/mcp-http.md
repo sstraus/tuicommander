@@ -551,6 +551,8 @@ When sessions are created or closed (via HTTP, MCP, or PTY exit), the server bro
 
 These events are available on the SSE `/events` stream used by the mobile PWA and any connected WebSocket clients.
 
+The app bus (`app_event_bus.rs`) allocates each event once and broadcasts an `Arc`. Production subscribers use `subscribe_shared()` and filter on a borrow, so delivery is one pointer clone per subscriber whatever the payload size. The owned `subscribe()` receiver is test-only: it deep-copies the event while another subscriber still holds it.
+
 `stories-changed` `{repo_path,payload:{rescan,ids,error?}}` reports the `changes` answer of a project's external story adapter after the repo watcher saw a change under its `watch_paths` (`docs/backend/story-backend-protocol.md`). `rescan: true` means reread every story.
 
 ### ACP stream (`/acp/connections/:id/stream`)
@@ -589,6 +591,12 @@ that names no version. A missing `MCP-Protocol-Version` request header remains
 accepted for older clients; `tuic-bridge` supplies the version carried by each
 proxied stdio request and falls back to `2025-11-25` when the request carries
 none.
+
+A JSON-RPC 2.0 `notifications/cancelled` message with no `id` receives
+HTTP `202 Accepted` with an empty body. The stdio bridge forwards it to the
+connected local server without writing a response to stdout. This only
+acknowledges the notification: it does not cancel or retry an upstream call,
+and the original request retains its own response.
 
 **Modern (2026-07-28, SEP-2549) — `server/discover`.** One stateless request,
 no `initialize`, no `mcp-session-id` minted or required. The result carries
@@ -761,7 +769,7 @@ does not add another blanket wrapper.
 ### Native argument repair contract (#2007-59f6)
 
 Native argument contracts are enforced before dispatch, both for direct tools
-and `call_tool`, on HTTP and MCP-over-ACP. The server keeps the complete private
+and `call_tool`, on HTTP and the ego bridge. The server keeps the complete private
 JSON Schema, including action-dependent requirements (for example `ui tab` needs
 `id`, `title`, and exactly one of `html`/`url`). Validation cannot fetch external
 schema references.
@@ -819,7 +827,7 @@ after loading this backend build to obtain the updated catalogue.
 
 `batch` runs an ordered list of tool calls in one request: `calls=[{tool, arguments}, …]`, at most 32. The calls can mix any tools — native tools, `<tool>_<action>` slice names and upstream `{upstream}__{tool}` tools — but not `search_tools`, `get_tool_schema`, `call_tool` or `batch` itself. It is listed in both the direct and the collapsed catalogue. Like `call_tool` it is a meta-tool: it has no Settings switch, because it grants nothing that its elements do not already pass.
 
-Each element is dispatched exactly as `call_tool(tool_name=tool, arguments)`, so it passes every gate a separate call passes: capability configuration, caller role, caller address, the private-form inspection guard and the per-repo upstream allowlist. A batch grants no authority of its own. The reply is `{results, errors}`: `results` holds, in call order, the value each tool returns alone, and `errors` counts the failed elements. A failure does not stop the batch unless `stop_on_error=true`; then the batch ends at the first failure and reports its index in `stopped_at`. Elements run one after another and cannot read an earlier element's result.
+Eligible items are dispatched as `call_tool(tool_name=tool, arguments)`, so they pass the same gates as separate calls: capability configuration, caller role, caller address, the private-form inspection guard and the per-repo upstream allowlist. Meta-tool items are rejected before dispatch, including read-only discovery. Call discovery tools directly. A batch grants no authority of its own. The reply is `{results, errors}`: `results` holds, in call order, the value each tool returns alone, and `errors` counts the failed elements. A failure does not stop the batch unless `stop_on_error=true`; then the batch ends at the first failure and reports its index in `stopped_at`. Elements run one after another and cannot read an earlier element's result.
 
 The MCP call audit records one `batch` operation per request, not one row per element. Code: `src-tauri/src/mcp_http/mcp_batch.rs`.
 
@@ -833,7 +841,7 @@ When `collapse_tools: true` in `config.json` (or via Settings > MCP > TUIC Tools
 | `get_tool_schema` | Returns the full `{name, description, inputSchema}` for a specific tool |
 | `call_tool` | Dispatches to the named tool — routes to the native handler or `proxy_tool_call` for `{upstream}__{tool}` names |
 
-Search grammar is server-owned. Plain words rank names and descriptions with BM25. Each `+term` is a required, case-insensitive substring of the tool name (including any upstream or server alias prefix); several required terms use AND. Remaining plain words rank the matching names but do not exclude them. Filtering happens before the result limit, and a required term with no name match returns no results. `select:<name>` selects one exact catalogue name without ranked fallback.
+Search grammar is server-owned. Plain words rank names and descriptions with BM25. An upstream tool `{upstream}__{tool}` is also indexed under its separate server and tool words, and a plain word equal to the upstream's name selects all of its tools, ahead of description matches. Each `+term` is a required, case-insensitive substring of the tool name (including any upstream or server alias prefix); several required terms use AND. Remaining plain words rank the matching names but do not exclude them. Filtering happens before the result limit, and a required term with no name match returns no results. `select:<name>` selects one exact catalogue name without ranked fallback.
 
 Rationale, measured 2026-09-13 on the running desktop instance with 190 tools connected (see [Measuring the surfaces](#measuring-the-surfaces) for the method): the full list is 154,117 bytes / 35,104 tokens in every agent turn, against 2,810 bytes / 615 tokens for the collapsed surface — which does not grow with the upstream count, because the upstream tools are no longer in the list. The agent fetches other schemas on demand. `progress` stays direct so routine reporting needs no search/schema preflight. Toggling `collapse_tools` fires `notifications/tools/list_changed` so connected clients refresh their tool cache.
 
@@ -918,7 +926,7 @@ A client can admit `top_schema` directly and call the tool without a second
 schema-fetch hop. Reuse an admitted definition until `notifications/tools/list_changed`
 or a different `catalogue_generation`. The generation is a content digest of the
 search corpus, not an authorization token. An unchanged rebuild keeps it stable.
-HTTP SSE and MCP-over-ACP refresh the index before forwarding invalidation, including
+HTTP SSE and the ego bridge refresh the index before forwarding invalidation, including
 lag recovery. Dispatch still checks live permissions and visibility; a cached schema
 never grants access. Clients must implement admission and invalidation themselves;
 server tests are not evidence of a real ego client's hop reduction.
@@ -1130,7 +1138,7 @@ say what was measured, not what the list costs today.
 | Tool | Actions | Default |
 |------|---------|---------|
 | `session` | list, create, submit, input, output, status, wait, resize, rename, close, kill, pause, resume | Enabled |
-| `agent` | spawn, wait, register, list_peers, send, inbox, subscribe, ack, unsubscribe, task_get, task_cancel | Enabled |
+| `agent` | spawn, list_run_configs, wait, register, list_peers, send, inbox, subscribe, ack, unsubscribe, task_get, task_cancel | Enabled |
 | `remote` | preview, update | Only with a connected remote server |
 | `repo` | list, active, status, branch_integrations, branch_integration, worktree_list, worktree_lifecycle, worktree_create, worktree_remove, orphan_cleanup_answer, branch_delete, progress_list, get_settings, set_settings | Enabled |
 | `progress` | *(no actions — appends one `done` or `blocked` entry)* | Enabled, unless `progress_tracking` is off |
@@ -1143,6 +1151,15 @@ say what was measured, not what the list costs today.
 | `telegram` | register, unregister, begin, activity, finish, send | Only with Telegram configured |
 | `settings` | describe, get, set, reset, patch, perform, refresh | Disabled; trusted UI opt-in required |
 | `debug` | agent_detection, logs, sessions, invoke_js, help | Disabled |
+
+### Saved run configurations
+
+Call `agent action=list_run_configs` before choosing `agent_type` for a spawn.
+With lazy discovery, use `call_tool tool_name=agent_list_run_configs arguments={}`.
+The listing returns profiles for known agent types on the host serving the call,
+including agents hidden in the sidebar. Each row contains only `agent`, `name`,
+`model`, `is_default` and `when_to_use`. Unset models and notes are `null`.
+Pass the chosen profile's `name` as `agent_type`.
 
 ### Ego spawn prompt fallback
 
@@ -1160,9 +1177,10 @@ explicit prompt arguments or a configured profile.
 
 `tools/list`, `get_tool_schema` and the initialize instructions give each caller
 one of two `agent` tools. An **agent** has `register`, `list_peers`, `send`,
-`inbox`, `wait`, `help`, `spawn` and the `task_get`/`task_cancel` of its own
-spawns. The **orchestrator** keeps every action, including `launch` and
-`subscribe`/`ack`/`unsubscribe`. The mail-only managed-child role was removed
+`inbox`, `wait`, `help`, `spawn`, `list_run_configs` and the
+`task_get`/`task_cancel` of its own spawns. The **orchestrator** keeps every
+action, including `launch` and `subscribe`/`ack`/`unsubscribe`. The mail-only
+managed-child role was removed
 with the `children` capability on 2026-11-20: a spawned child is an agent.
 
 - **Role source.** A bound caller with a `session_parent` entry is an agent. Any
@@ -1572,8 +1590,9 @@ text it treats as a paste and then refuses the Enter. The existing
 An ego empty composer painted after the last edit and quiet for 1.5 seconds
 supersedes stale tracked input. Retained drafts and pre-edit screens still block.
 Full local `session action=list` rows include `queued_commands` when entries
-are parked, including server wakes, and `queue_blocker` when a current composer
-gate prevents delivery. Ready observations retry existing queues and mail wakes;
+are parked, including server wakes. `queue_blocker` reports a current composer
+gate for input eligible to drain. If only held Codex completions remain, it reports
+`codex_verified_thread_unavailable` instead. Ready observations retry eligible queues and mail wakes;
 rejected submits are never silently added to a queue.
 
 `session action=suspend session_id=<id>` asks the UI to end a tab's PTY and agent
@@ -2189,7 +2208,9 @@ re-arm cannot take it.
 
 `register` also returns `mail_wake`. Its only current non-`none`
 value is `managed_pty_lifecycle`, derived from a live TUIC-managed PTY rather than
-claimed by the caller. Headerless/external orchestrators have a mailbox and MCP/SSE
+claimed by the caller. Managed Codex reports `terminal: true` and
+`mail_wake: "none"`; mail stays in its inbox unless an active reader takes it.
+Headerless/external orchestrators have a mailbox and MCP/SSE
 transport but no authoritative model lifecycle or host wake adapter capable of
 starting a turn, so they honestly report `mail_wake: "none"` and must use
 `agent wait`/`inbox`. MCP activity and SSE presence are not treated as idle proof.
@@ -2323,9 +2344,9 @@ bar also keeps repo-scoped tabs visible when a repository has no active workspac
    real managed PTY, `recipient_state` contains only its current `shell_state` and `agent_state`;
    external generated peers omit `recipient_state`.
 4. **Receive** — the following paths surface buffered mail:
-   - **Forced steer**: `agent action=send urgency="urgent"` (`interrupt` is an alias) buffers the body first, then uses the same flow as Chat Send now and Compose Steer. A safe working Claude Code, Codex or ego receives Escape; TUIC reserves the next ready composer against FIFO drains and mail wakes, waits up to **10 seconds** for independently confirmed idle, then submits the full body. An idle session skips Escape. This applies to registered orchestrators and running Stop hooks. Dialogs, drafts, an unknown owner or uncertain prior input block delivery; a dialog or draft appearing during cancellation aborts it. Refused forcing stays inbox-only, never ordinary busy Enter or a queued wake. `urgent_delivered` and `interrupt_delivered` report a written input, not model action; failure includes both fallback reasons. `delivery_path=interrupt_payload_and_inbox` identifies full-text delivery. An active waiter can own the body without interruption. Ambiguous payload writes never replay. Interrupted tools can leave partial work or running children; this is not a process-tree kill.
+   - **Forced steer**: `agent action=send urgency="urgent"` (`interrupt` is an alias) buffers the body first, then uses the same flow as Chat Send now and Compose Steer. A safe working Claude Code or ego receives Escape; TUIC reserves the next ready composer against FIFO drains and mail wakes, waits up to **10 seconds** for independently confirmed idle, then submits the full body. An idle session skips Escape. This applies to registered orchestrators and running Stop hooks. Dialogs, drafts, an unknown owner or uncertain prior input block delivery; a dialog or draft appearing during cancellation aborts it. Refused forcing stays inbox-only, never ordinary busy Enter or a queued wake. `urgent_delivered` and `interrupt_delivered` report a written input, not model action; failure includes both fallback reasons. `delivery_path=interrupt_payload_and_inbox` identifies full-text delivery. An active waiter can own the body without interruption. Ambiguous payload writes never replay. Interrupted tools can leave partial work or running children; this is not a process-tree kill.
    - **Channel push**: `notifications/claude/channel` is available to external Claude Code clients with an active SSE stream and no managed PTY. It is a best-effort notification; the inbox remains authoritative.
-   - **ACP inbox resource**: a terminal-less peer with a live MCP-over-ACP connection subscribed to `tuic://inbox` receives `notifications/resources/updated` and can read its mail. Normal and urgent `agent send` report `delivered=true` and `delivery_path=acp_inbox_resource` when no waiter or other route owns the message; urgent send also reports `urgent_delivered=true`. This includes peers registered as orchestrators. After disconnect or without the subscription, the response reports `inbox_only` unless another route owns the message. An idle ego may also be woken by the ACP host.
+   - **ACP inbox resource**: a terminal-less peer with a live ego bridge connection subscribed to `tuic://inbox` receives `notifications/resources/updated` and can read its mail. Normal and urgent `agent send` report `delivered=true` and `delivery_path=acp_inbox_resource` when no waiter or other route owns the message; urgent send also reports `urgent_delivered=true`. This includes peers registered as orchestrators. After disconnect or without the subscription, the response reports `inbox_only` unless another route owns the message. An idle ego may also be woken by the ACP host.
    - **Normal PTY notice**: an ordinary managed agent receives a payload-free `agent action=inbox` notice when its composer is safe, or on its next safe idle transition. A busy turn, question, or partial draft is left untouched. Managed Claude peers use this path even with an active SSE stream, because a channel push during one turn cannot start a later turn for unread mail. An idle/completed orchestrator receives the coalesced inbox wake described above; so does a confirmed-ready, empty composer whose task state remains working only because of background work. A busy, questioning, or partially typed orchestrator is never queued or steered by normal mail.
    - **Inbox poll**: `agent action=inbox` — always the authoritative store.
 5. **Wait** *(prefer over polling)*: `agent action=wait` blocks until new mail;
@@ -2420,7 +2441,7 @@ is reserved for diagnosing the anomaly where that result message never arrived.
 
 ### Channel Push Delivery
 
-An external Claude Code client with an active SSE stream (`GET /mcp`) receives `notifications/claude/channel` JSON-RPC notifications. A managed peer with a PTY uses the payload-free terminal wake, including when it is working. Registered orchestrators also keep peer payloads in the inbox. For messages over 200 bytes, the SSE `params.content` is a pointer under 300 bytes: the same inbox wake line as a PTY peer, followed by the validated sender UUID, message ID, byte count, and up to 80 UTF-8 bytes from the first line with control characters removed. The full body remains in the inbox. Messages of 200 bytes or less may be sent inline. The peer-controlled display name is never used in SSE notice text:
+An external Claude Code client with an active SSE stream (`GET /mcp`) receives `notifications/claude/channel` JSON-RPC notifications. A managed peer with a PTY uses the payload-free terminal wake, including when it is working. Registered orchestrators also keep peer payloads in the inbox. For messages over 200 bytes, the SSE `params.content` is a pointer under 300 bytes: the same inbox wake line as a PTY peer, followed by the validated sender UUID, message ID, byte count, and up to 80 UTF-8 bytes from the first line with control characters removed. The full body remains in the inbox. Messages of 200 bytes or less may be sent inline. The peer-controlled display name is never used in SSE notice text. Managed Codex receives no terminal wake or interrupt: normal, lifecycle and urgent mail stay in the inbox unless an active reader takes them.
 
 A channel notification is transport delivery, not proof that the recipient read the message. It stays unowned in the delivery lease, so the recipient's next `agent action=wait` still returns it. Managed peers instead reserve a terminal wake until the inbox read cursor passes the message; the notice never contains peer payload text.
 
@@ -2771,6 +2792,16 @@ an explicit create action. These actions match across HTTP, IPC, MCP and CLI.
 
 The `ui` tool exposes `design_start`, `design_stop`, `design_status`, `design_reload`, `design_navigate`, `design_screenshot`, `design_errors` and `design_eval`. These actions delegate to the existing Design Mode owner: the caller must own the armed repository for browser commands, remote hosts and JavaScript require the sidebar host consent. A saved `design_mode` denial migrates to the `design` capability and still blocks these actions; disabling `ui` blocks all UI actions. The separate `design_mode` tool is removed without an alias. Start accepts `session_id`, optional `browser` (`chrome` or `edge`) and optional absolute HTTP(S) `url`. Session references resolve like the session tool. Stop accepts `repo_path` from start/status. Reload takes the same `repo_path` and bumps a per-repository reload sequence; the extension reloads the reviewed tab once on its next heartbeat. Navigate takes `repo_path` and `url` (HTTP(S) on `localhost`, `127.0.0.1` or `[::1]`, no credentials); the heartbeat reply then carries `navigate: {seq, url}` and the extension opens the URL in the reviewed tab once per sequence. The sequence survives a re-arm but the URL does not, so a new Start never replays an old navigation. Reload and navigate answer "Design Mode is not running for this repository" when nothing is armed. The extension posts `heartbeat` to `/design-mode/extension` every 5 s (reply `{armed, reloadSeq, navigate?}`); an armed mode is stopped 60 s after the last heartbeat, or 10 min after Start when none arrived. The adapter uses the same lifecycle core as HTTP and IPC; headless builds return an explicit desktop-host-required error. URL-aware start is the default coordinator path for layout work.
 
+### Browser tool
+
+The `browser` tool (desktop host only; absent from `tuic-remote`) drives the embedded Browser tab of the caller's repository. Tabs belong to the repository that opened them (`browser_open repoPath`); an agent sees only its own repository's tabs, and a tab id of another repository answers `browser_tab_not_found`. Target resolution: explicit `tab`, else the repository's current embedded tab (last opened or selected), else a browser bound through Design Mode, else `browser_no_tab`.
+
+Actions: `tabs current open select close navigate back forward reload snapshot read text screenshot click fill type press hover focus check select_option drag upload scroll mouse insert_text wait console errors network viewport dialog annotations eval`. `annotations` returns the cards the user picked on the tab with Design Mode (`{count, cards:[{id, comment, evidence}]}`; comment and evidence are fenced and bounded exactly as in the feedback prompt; embedded tabs only). The `ui` Design Mode actions `reload navigate screenshot errors eval` run on the repository's embedded tab through the same driver when one exists (the embedded tab's consent applies); without one they take the extension path unchanged. `read` returns the page as Markdown (headings, links, lists, tables, code; hidden and script text dropped), paged like `snapshot`. `network {limit}` lists recent requests (method, url, status, mime, bytes, ms). `viewport {width, height, scale?, mobile?}` emulates a device (mobile adds touch and `pointer: coarse`); **the agent's override wins over the user's canvas size** until `viewport {reset:true}` (resizing the canvas then only rescales the frame; the user's size is restored on reset). `open` shows the new page as a Browser tab in the background (event `browser-tab-opened`, never takes focus); tabs the user opens carry the active repository, so an agent of that repository sees the tab the user is looking at. `snapshot` returns the accessibility tree as text lines with refs `e1..eN` (`interactive`, `delta`, `selector`, `depth`, `urls`; 16 KiB pages with `next_offset`). A node keeps its ref across snapshots of the same page; navigation clears them and a ref whose node left the DOM is `browser_stale_ref`. Every act waits until the element is visible, enabled and stable (`browser_timeout` / `browser_not_interactable {reason}`), then returns `effects`: `url`/`title` change, `new_tabs` (popups, with `opener`), `downloads`, `console_errors`, `page` (`"unchanged"` or the changed lines and the number removed), `settled`, `loading`. A JavaScript dialog opened by the action is `browser_dialog_opened {dialog}` (answer with `dialog`); a file chooser is closed and reported as `browser_file_chooser_opened` (use `upload`). `expect_url` refuses the action on another page (`browser_expected_url_mismatch {expected, actual, may_have_started}`).
+
+Guards: `upload` paths must be absolute and, with symlinks resolved, inside the caller's repository. `fill {secret}` reads the TUIC secret store inside Rust; the value is never in arguments, results or logs, and stored secrets are masked from every result. Agent keyboard actions (`fill type press insert_text`) are refused with `browser_user_typing` while the user typed in the last 2 s or an IME composition is open. Agent actions emit `agent_action` events so the tab shows the pill, the highlighted target and the ghost pointer. Consent follows the Design Mode rule: `localhost`, `127.0.0.1` and `[::1]` pages may be inspected and navigated to; `eval` and every other host need the owner's Agent control choice for the tab (a native-window-only grant, never reachable over HTTP), otherwise `browser_denied`. Page text is fenced and paged like Design Mode `eval` evidence. `screenshot` reuses the Design Mode encoding (`format`, `quality`, `full_page`) and returns an image content block.
+
+A repository bound only to the Design Mode extension serves `navigate`, `reload`, `screenshot`, `eval` and `errors` through the same channel; every other action answers `unsupported_on_external_browser`.
+
 The GitHub settings owner adapter supplies typed device-login, Enterprise account,
 credential, label and binding actions for the later settings transport cutover.
 It is an internal service boundary; this adapter step registers no new MCP tool,
@@ -2895,6 +2926,8 @@ No live write or desktop-load verification is implied by recorded-fixture tests.
 `settings` replaces the removed MCP `config` tool without an alias. Its schema is generated from Rust action DTOs. `settings_action(request)` and `POST /settings/action` use the same envelope and owner services. Describe has optional area/store/id filters and cursor pagination (1–128 fields). Reads and edits use an explicit target; edits require expectedRevision. Prompts remain available through the stable-ID `prompts` store; get `/prompts` lists id/label/text/pinned records, while keyed leaf reads and create/remove patches retain stable identities. Typed workflows use perform with an explicit machine target and a store-selected operation DTO for github_accounts, ego (also expectedRevision), upstreams, connections, circleci, telegram and voice in dictation builds. Targeted describe/refresh uses target/store/paths through the registered owner resolver. Connection credential reads use /{id}/credential and return separate password/pairingToken/relayPairing presence; the `set_relay_pairing` action stores the bundle printed by `tuic-remote --relay-pair` after parsing it (an unparsable bundle is `out_of_range`). Credential writes retire only that runtime and reconnect it only when it was active; an explicit later disconnect retires the queued reconnect. Explicit refresh for ego refreshes the configured owner's provider catalogue; describe never performs a network refresh.
 
 MCP access requires settings_mcp_enabled, enabled only by trusted UI; legacy config enablement grants no settings authority. MCP, like HTTP, accepts local or authenticated callers: the TCP listener always runs Basic Auth, and the Unix socket and named pipe serve only local clients. IPC retains native host trust. Exposure proposals use ui confirm proposalId and an exact replay with approval; the proposal is one-use and bound to the MCP connection, the edit fingerprint and its expiry. `ui confirm` also accepts authenticated remote callers. Secrets remain write-only. Owner transactions and perform remain unavailable while the native inventory gap ledger is nonempty; describe reports inventoryComplete.
+
+A revision-checked `patch` to the machine `agents` store can `create` the first record at `/agents/<known-agent>/run_configs`. The host initializes missing agent settings in the same transaction; unknown agent types are not initialized.
 
 Gated HTTP and IPC edits return `confirmation_required` with `proposalId` and do not write.
 Confirmation applies only when a change adds authority: enabling or widening a listener, loosening authentication, replacing TLS material or weakening TLS, enabling the relay or changing its destination, adding or replacing an executable, launcher argument or stdio upstream command, and adding a tunnel forward or auto-connect. Narrowing, disabling, lowering a timeout and no-op edits apply directly. The owner's own Settings window (the native `settings_action` command) applies every edit directly; HTTP, MCP and other native callers get the proposal flow. No request field can claim owner-window intent.
@@ -3208,6 +3241,17 @@ retirement. Legacy calls without `subscription_id` retain their existing
 subscription. No new Tauri command is needed: peer actions still require the
 MCP identity binding, including calls through the IPC MCP bridge.
 
+### Managed workflow notifications
+
+A verified ordinary agent bound to a live managed session can use
+`agent action=subscribe subscription_id=workflow filter=workflow`, then
+`inbox`, `ack`, or `unsubscribe` with the same `subscription_id`. The persisted
+filter, not the ID, restricts the reader to workflow notifications for runs
+initiated by that exact session. This exception applies to MCP inbox reads,
+not subscription `wait`, HTTP/SSE or ACP readers, or general subscription
+access. It does not grant workflow answer or approval authority. The PTY wake
+is a pointer to durable mail, not the message itself.
+
 ### Continuous HTTP and ACP notifications
 
 - `POST /agent/subscriptions/action`: accepts the same `subscribe`, `inbox`,
@@ -3220,7 +3264,7 @@ MCP identity binding, including calls through the IPC MCP bridge.
   `event: error` and close. Both endpoints require a loopback or credential-verified caller, an enabled `agent`
   tool, and `Mcp-Session-Id` bound to the reader's peer. Body fields cannot select
   another peer. They use the same service and validation as MCP tools.
-- On MCP over ACP, subscribe/read resource
+- On the ego bridge, subscribe/read resource
   `tuic://inbox/subscriptions/<id>` after creating the reader. It sends
   `notifications/resources/updated` only for a new actionable batch cursor or a
   journal error. It also filters the idle-ego wake; routine traffic sends neither
@@ -3353,7 +3397,7 @@ registry gate/backup/restore and read-only Test Janitor comparison share one
 backend. See the backend workflow guide, Post-land proof cohorts, for payloads,
 defaults, target requirements, receipt validation and restore limits.
 
-Typed agent reports use the shared Rust mail owner: `agent send` accepts an optional report object, while inbox/wait/subscriptions preserve it. Shared HTTP/IPC session rows and MCP inventories expose derived stage, reason and report acceptance time. See [the contract and ordered table](../user-guide/agent-teams.md#typed-reports-and-agent-stages).
+Typed agent reports use the shared Rust mail owner: `agent send` accepts an optional report object, while inbox/wait/subscriptions preserve it. Shared HTTP/IPC session rows and MCP inventories expose derived stage, reason and report acceptance time. See [the contract and ordered table](../user-guide/agent-teams.md#typed-reports-and-agent-stages). For visible workflow workers, the brief supplies a daemon-owned `workflow-worker:<attempt>` address. The bound worker must send a terminal typed report there; success means the report was committed to the launch journal, not delivered to a peer inbox. Optional `report.artifacts` are string references.
 
 The managed `workflow` tool accepts the full `WorkflowAction` under `{action:"definition",input:{action:...}}`, including draft lifecycle, publication, agent-policy preview/import and run-pin inspection. Its private validation schema is derived from the Rust service enum. Definition actions require a bound live managed session and resolve its project before calling the shared service; file actions keep the same envelope.
 
@@ -3386,7 +3430,10 @@ creator. The `worktree-created` event keeps its separate live-PTY routing identi
 Automation definition create/update accepts optional boolean `close_on_finish`
 (default `false`) on MCP and the shared `/automations/action` API. Confirmed
 completion reuses explicit session close and its desktop/SSE notification; it
-never requests worktree cleanup or closes sibling sessions.
+never requests worktree cleanup or closes sibling sessions. While the run session
+parents a live managed child, the close is deferred to the automation reconcile
+loop and happens once no child is live, the agent is idle or completed and no peer
+mail is unread; a submitted line after completion cancels it.
 
 AI Chat message actions use `acp_message_actions` behind matching IPC and HTTP adapters.
 The shared module builds conversational prompts, submits them to the original ACP queue, then
@@ -3402,6 +3449,8 @@ The existing story action route carries `backend_status` without first requiring
 Heap diagnostics share the HTTP control plane on both entry points: GET/POST `/diagnostics/heap` verifies status, toggles sampling and writes dumps on a blocking worker. `/diagnostics/memory` reports allocator provenance separately from native malloc zones and physical footprint. See [Heap profiling](heap-profiling.md).
 
 ## Neutral workflow parity
+
+Use the neutral `save_script` action to register a script from exact text or a repository file without executing it; see the [shared request and response contract](workflows.md#register-a-script-source).
 
 `workflow {action:"neutral",input:<NeutralAction>}` uses the same backend action and `{type,value}` reply as IPC and `/workflows/neutral/action`. Project selection uses the live managed PTY/ACP binding; local/authenticated transport access does not replace native service admission. With a native catalog installed, bound projects discover the workflow tool even before creating a draft. See [the neutral contract](workflows.md#neutral-workflow-transport-015).
 

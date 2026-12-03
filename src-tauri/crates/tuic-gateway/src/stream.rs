@@ -115,17 +115,7 @@ impl<T: Transport> Gateway<T> {
         if core.failures.host_wait(host).is_some() {
             return Err(GatewayError::Transport("host is backing off".into()));
         }
-        let reservation = core
-            .budgets
-            .reserve(&req.account, &route.bucket, 1)
-            .map_err(|d| GatewayError::RateLimited {
-                bucket: route.bucket.clone(),
-                retry_at: core.clock.wall() + d.retry_after.unwrap_or(policy::LIMITED_RETRY),
-                reason: LimitReason::Unknown,
-            })?;
-        if !reservation.delay.is_zero() {
-            tokio::time::sleep(reservation.delay).await;
-        }
+        let reservation = core.reserve(req, route).await?;
         let wire = WireRequest {
             method: req.method.clone(),
             url: req.url.clone(),
@@ -135,12 +125,12 @@ impl<T: Transport> Gateway<T> {
         let opened = match core.transport.send_stream(wire).await {
             Ok(opened) => opened,
             Err(error) => {
-                core.budgets.cancel(reservation);
+                reservation.cancel();
                 core.failures.record_transport_failure(host);
                 return Err(error.into());
             }
         };
-        core.budgets.complete(reservation);
+        reservation.complete();
         core.learn(req, route, opened.status, &opened.headers, &[])?;
         Ok((opened.status, opened.headers, opened.body))
     }

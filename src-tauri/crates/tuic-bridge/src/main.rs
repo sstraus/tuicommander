@@ -144,6 +144,17 @@ fn response_timeout(body: &str) -> std::time::Duration {
     {
         return timeout;
     }
+    // MacControl bounds a do batch at 20 s; allow the upstream proxy's 30 s
+    // deadline plus transport overhead so its result or timeout reaches the caller.
+    if name == Some("maccontrol__do")
+        || (name == Some("call_tool")
+            && arguments
+                .and_then(|args| args.get("tool_name"))
+                .and_then(Value::as_str)
+                == Some("maccontrol__do"))
+    {
+        return std::time::Duration::from_secs(35);
+    }
     if is_long_workspace_operation(&request) {
         return WORKSPACE_OPERATION_RESPONSE_TIMEOUT;
     }
@@ -914,6 +925,18 @@ async fn dispatch_loop(
         match method.as_str() {
             "initialize" => handle_initialize(&state, line, id).await,
             "notifications/initialized" => {} // Acknowledgment, no response
+            "notifications/cancelled"
+                if request["jsonrpc"] == "2.0" && request.get("id").is_none() =>
+            {
+                // A notification neither starts a connection nor writes to stdout,
+                // even if an older server returns a JSON-RPC error for it.
+                if state.connected.load(Ordering::Acquire) {
+                    let sid = state.session_id.lock().unwrap().clone();
+                    inflight.spawn(async move {
+                        let _ = post_mcp(&line, sid.as_deref()).await;
+                    });
+                }
+            }
             _ => {
                 inflight.spawn(proxy_request(Arc::clone(&state), line, method, id));
             }
@@ -1663,6 +1686,36 @@ mod tests {
                     "{action}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn maccontrol_do_deadline_does_not_apply_to_other_tools() {
+        for (params, seconds) in [
+            (
+                serde_json::json!({"name":"maccontrol__do","arguments":{}}),
+                35,
+            ),
+            (
+                serde_json::json!({"name":"call_tool","arguments":{"tool_name":"maccontrol__do","arguments":{}}}),
+                35,
+            ),
+            (
+                serde_json::json!({"name":"maccontrol__capture_screen","arguments":{}}),
+                10,
+            ),
+            (
+                serde_json::json!({"name":"call_tool","arguments":{"tool_name":"other__do","arguments":{}}}),
+                10,
+            ),
+        ] {
+            assert_eq!(
+                response_timeout(
+                    &serde_json::json!({"method":"tools/call","params":params}).to_string()
+                )
+                .as_secs(),
+                seconds
+            );
         }
     }
 

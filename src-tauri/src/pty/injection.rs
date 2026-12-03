@@ -33,6 +33,7 @@ pub(super) struct ParentLifecycleDispatch {
     pub(super) message_id: String,
     message_timestamp: u64,
     pub(super) framed: String,
+    child: crate::state::NoticeChild,
 }
 
 /// Render one lifecycle payload as a single human-facing line, without the
@@ -219,6 +220,10 @@ pub(super) fn enqueue_state_change_to_parent(
         message_id: message_id.clone(),
         message_timestamp,
         framed,
+        child: crate::state::NoticeChild {
+            session: session_id.to_string(),
+            ends: matches!(payload["state"].as_str(), Some("closed" | "exited")),
+        },
     };
     // Role selection and ownership are deliberately deferred together until
     // after the child lifecycle lock is released. Splitting those decisions
@@ -240,15 +245,22 @@ pub(super) fn dispatch_parent_lifecycle(state: &AppState, dispatch: ParentLifecy
     {
         return;
     }
+    let live_pty = state.live_pty_for_peer(&dispatch.parent_id);
     if state.assign_agent_delivery(
         &dispatch.parent_id,
         &dispatch.message_id,
-        state.live_pty_for_peer(&dispatch.parent_id).is_some(),
+        live_pty.is_some(),
     ) != crate::state::AgentDeliveryAssignment::Terminal
     {
         return;
     }
-    let outcome = deliver_notice_to_managed_pty(state, &dispatch.parent_id, &dispatch.framed);
+    // The identity may differ from its PTY key (respawned or resumed tab).
+    let target = live_pty.as_deref().unwrap_or(&dispatch.parent_id);
+    let outcome = deliver_entry_to_managed_pty(
+        state,
+        target,
+        crate::state::PendingInjection::child_notice(dispatch.framed, dispatch.child),
+    );
     settle_terminal_delivery(state, &dispatch.parent_id, &dispatch.message_id, outcome);
 }
 
@@ -404,14 +416,13 @@ pub(crate) fn notify_initial_prompt_timeout_if_pending(
     {
         return true;
     }
-    if state.assign_agent_delivery(
-        &parent_id,
-        &message_id,
-        state.session_maps.sessions.contains_key(&parent_id),
-    ) != crate::state::AgentDeliveryAssignment::Terminal
+    let live_pty = state.live_pty_for_peer(&parent_id);
+    if state.assign_agent_delivery(&parent_id, &message_id, live_pty.is_some())
+        != crate::state::AgentDeliveryAssignment::Terminal
     {
         return true;
     }
+    let target_pty = live_pty.unwrap_or_else(|| parent_id.clone());
     // Fired from a tokio watchdog task, so the wake goes to the injection worker.
     let framed = format!(
         "[TUIC] {}",
@@ -419,7 +430,7 @@ pub(crate) fn notify_initial_prompt_timeout_if_pending(
     );
     let state = Arc::clone(state);
     spawn_injection_job(move || {
-        let outcome = deliver_notice_to_managed_pty(&state, &parent_id, &framed);
+        let outcome = deliver_notice_to_managed_pty(&state, &target_pty, &framed);
         settle_terminal_delivery(&state, &parent_id, &message_id, outcome);
     });
     true
@@ -502,6 +513,37 @@ pub(super) fn idle_is_confirmed(state: &AppState, session_id: &str) -> bool {
 /// Whether an agent owns this session's composer. Injection is agent-only: in a
 /// plain shell the idle atom says nothing about what holds stdin, so typed text
 /// would reach whatever program is running rather than the shell.
+const CODEX_AUTOMATIC_PENDING: &str = "codex_verified_thread_unavailable";
+
+fn is_codex_session(state: &AppState, session_id: &str) -> bool {
+    state
+        .session_maps
+        .session_states
+        .get(session_id)
+        .is_some_and(|session| session.agent_type.as_deref() == Some("codex"))
+}
+
+/// The inbox owns notices; the existing queue and runner receipt own completions.
+/// Neither is permission to type into an unverified Codex composer.
+fn is_codex_automatic_entry(codex: bool, entry: &crate::state::PendingInjection) -> bool {
+    entry.held_for_codex()
+        || (codex
+            && (entry.automatic_origin().is_some()
+                || matches!(entry, crate::state::PendingInjection::Notice { .. })))
+}
+
+fn has_drainable_queued_input(state: &AppState, session_id: &str) -> bool {
+    let codex = is_codex_session(state, session_id);
+    state
+        .pending_injections
+        .get(session_id)
+        .is_some_and(|queue| {
+            queue
+                .iter()
+                .any(|entry| !is_codex_automatic_entry(codex, entry))
+        })
+}
+
 fn session_is_agent(state: &AppState, session_id: &str) -> bool {
     state
         .session_maps
@@ -727,11 +769,10 @@ fn ego_has_fresh_empty_composer(state: &AppState, session_id: &str) -> bool {
         // a child-painted composer row after input authorizes it.
         vt.last_composer_paint_at()
             .is_some_and(|output_at| output_at > input_at)
-            && detect_agent_screen_activity_at(
-                Some("ego"),
-                &vt.screen_rows(),
-                Some(vt.grid_columns()),
-            ) == AgentScreenActivity::Ready
+            && vt.with_screen_rows(|rows| {
+                detect_agent_screen_activity_at(Some("ego"), rows, Some(vt.grid_columns()))
+                    == AgentScreenActivity::Ready
+            })
     })
 }
 
@@ -948,11 +989,16 @@ pub(crate) fn queued_submission_blocker(
     state: &AppState,
     session_id: &str,
 ) -> Option<&'static str> {
-    let user_command = state.pending_injections.get(session_id).and_then(|queue| {
-        queue
-            .front()
-            .map(|head| matches!(head, crate::state::PendingInjection::UserCommand { .. }))
-    })?;
+    let codex = is_codex_session(state, session_id);
+    let queue = state.pending_injections.get(session_id)?;
+    let Some(head) = queue
+        .iter()
+        .find(|entry| !is_codex_automatic_entry(codex, entry))
+    else {
+        return (!queue.is_empty()).then_some(CODEX_AUTOMATIC_PENDING);
+    };
+    let user_command = matches!(head, crate::state::PendingInjection::UserCommand { .. });
+    drop(queue);
     agent_composer_rejection(state, session_id, false, user_command).map(|(reason, _)| reason)
 }
 
@@ -1080,6 +1126,9 @@ pub(crate) fn agent_submission_rejection_detail(
 
 /// Describe why a terminal could not receive an inbox wake; never drains a queue.
 pub(crate) fn agent_mail_wake_detail(state: &AppState, session_id: &str) -> String {
+    if is_codex_session(state, session_id) {
+        return "Pending in the Codex inbox: no verified thread delivery. Read with agent action=inbox or wait.".into();
+    }
     let reason = agent_composer_rejection(state, session_id, false, false)
         .map(|(reason, _)| agent_submission_rejection_detail(state, session_id, reason))
         .unwrap_or_else(|| "The terminal wake path is unavailable. Inspect the recipient's lifecycle before retrying.".into());
@@ -1122,18 +1171,10 @@ pub(super) fn agent_submission_rejection(
         // Level-triggered: the BUSY→IDLE edge that normally drains this queue may
         // already have passed, and nothing else would fire it. Draining here is the
         // same write the transition would have made, one item per idle window.
-        if state
-            .pending_injections
-            .get(session_id)
-            .is_some_and(|queue| !queue.is_empty())
-        {
+        if has_drainable_queued_input(state, session_id) {
             flush_pending_injections_blocking(state, session_id);
         }
-        if state
-            .pending_injections
-            .get(session_id)
-            .is_some_and(|queue| !queue.is_empty())
-        {
+        if has_drainable_queued_input(state, session_id) {
             return Some(("queued_commands_pending", "empty"));
         }
     }
@@ -1623,6 +1664,12 @@ fn write_command_with_origin(
     // splicing bytes into the command while the child is allowed to consume the
     // payload as a separate read.
     let mut writer = writer.lock();
+    if origin.is_some() && is_codex_session(state, session_id) {
+        return (
+            InjectionOutcome::NotStarted(CODEX_AUTOMATIC_PENDING.into()),
+            0,
+        );
+    }
     if origin.is_some_and(|origin| !automatic_completion_is_current(state, session_id, origin)) {
         return (
             InjectionOutcome::NotStarted("Automatic completion retained after stop".into()),
@@ -1839,6 +1886,10 @@ pub(crate) fn deliver_interrupting_mail(
     let transaction = state.input_transaction(session_id);
     let reservation = {
         let _input = transaction.lock();
+        if is_codex_session(state, session_id) {
+            interrupt_mail_safety(state, session_id)?;
+            return Err(CODEX_AUTOMATIC_PENDING);
+        }
         reserve_steer(state, session_id)?
     };
     deliver_reserved_steer(&reservation, text, false)
@@ -1924,7 +1975,7 @@ fn claude_restored_prompt_on_screen(state: &AppState, session_id: &str) -> bool 
             .grid
             .vt_log_buffers
             .get(session_id)
-            .is_some_and(|vt| claude_composer_holds_text(&vt.lock().screen_rows()))
+            .is_some_and(|vt| vt.lock().with_screen_rows(claude_composer_holds_text))
 }
 
 /// Write Esc into a working CLI under a composer claim. The caller holds the
@@ -1996,7 +2047,8 @@ const ORCHESTRATOR_SUMMARY_MAX_CHARS: usize = 240;
 ///   2. A partial summary would be worse than none: the recipient, satisfied
 ///      by what it read, would never call `inbox` and would silently lose the
 ///      messages the summary omitted. So a single non-lifecycle message in the
-///      window disqualifies the whole group rather than being skipped.
+///      window disqualifies the whole group rather than being skipped. A child
+///      report also needs an inbox read: its summary omits the task and evidence.
 pub(super) fn summarize_lifecycle_group(
     state: &AppState,
     recipient: &str,
@@ -2015,6 +2067,9 @@ pub(super) fn summarize_lifecycle_group(
                 return None;
             }
             let payload = serde_json::from_str::<serde_json::Value>(&message.content).ok()?;
+            if payload["type"] == "child_report" {
+                return None;
+            }
             parts.push(describe_lifecycle_payload(
                 &message.from_tuic_session,
                 &payload,
@@ -2042,6 +2097,9 @@ pub(crate) fn managed_mail_wake_allowed(state: &AppState, session_id: &str) -> b
     let Some(session) = state.session_state_with_shell(session_id) else {
         return false;
     };
+    if session.agent_type.as_deref() == Some("codex") {
+        return false;
+    }
     let lifecycle_allows = match session.agent_state.as_deref() {
         Some("idle" | "completed") => true,
         Some("working") => {
@@ -2062,10 +2120,50 @@ fn owner_command_at_queue_head(state: &AppState, session_id: &str) -> bool {
         .get(session_id)
         .is_some_and(|queue| {
             matches!(
-                queue.front(),
+                queue.iter().find(|entry| !entry.held_for_codex()),
                 Some(crate::state::PendingInjection::UserCommand { .. })
             )
         })
+}
+
+/// One shot for durable-only workflow mail. Do not use the legacy inbox
+/// delivery gate, enqueue a notice, or resubmit after an ambiguous write.
+pub(crate) fn wake_workflow_mail(
+    state: &AppState,
+    recipient: &str,
+) -> crate::mail_subscriptions::WorkflowMailWake {
+    use crate::mail_subscriptions::WorkflowMailWake;
+
+    fn exact_pty(state: &AppState, recipient: &str) -> Option<String> {
+        // Never look up a display name, alias, or another peer on this PTY.
+        state
+            .peer_agents
+            .contains_key(recipient)
+            .then(|| state.live_pty_for_peer(recipient))
+            .flatten()
+    }
+
+    let Some(pty) = exact_pty(state, recipient) else {
+        return WorkflowMailWake::InboxOnly;
+    };
+    if !managed_mail_wake_allowed(state, &pty) {
+        return WorkflowMailWake::InboxOnly;
+    }
+    let Some(claim) = claim_idle_for_injection(state, &pty) else {
+        return WorkflowMailWake::InboxOnly;
+    };
+    // Recheck after taking the composer claim. Never follow a changed binding:
+    // this attempt is pinned to a PTY instance, whose key is not reused.
+    if exact_pty(state, recipient).as_deref() != Some(pty.as_str()) {
+        rollback_injection_claim(state, &pty, claim);
+        return WorkflowMailWake::InboxOnly;
+    }
+    const NOTICE: &str = "[TUIC] workflow update — read with agent action=inbox subscription_id=workflow. If needed, first use agent action=subscribe subscription_id=workflow filter=workflow for a managed agent, or the existing actionable filter for an orchestrator.";
+    match run_claimed_injection(state, &pty, NOTICE, claim, ClaimedInjectionKind::Message) {
+        InjectionOutcome::Submitted => WorkflowMailWake::WakeRouted,
+        InjectionOutcome::NotStarted(_) => WorkflowMailWake::InboxOnly,
+        InjectionOutcome::Uncertain(_) => WorkflowMailWake::WakeUnknown,
+    }
 }
 
 /// Submit one notification only when the registered parent's lifecycle or
@@ -2304,15 +2402,64 @@ pub(crate) enum PtyDelivery {
 /// `framed` is a notice, never a peer payload: the payload-free `PEER_MAIL_WAKE`
 /// or a child lifecycle summary. Peer `send` content stays in the inbox — see
 /// `PendingInjection`.
+#[cfg(test)]
 pub(crate) fn deliver_notice_to_pty(
     state: &AppState,
     session_id: &str,
     framed: &str,
 ) -> PtyDelivery {
+    deliver_entry_to_pty(
+        state,
+        session_id,
+        crate::state::PendingInjection::notice(framed),
+    )
+}
+
+/// A child's lifecycle notice describes a live child. Once TUIC records the
+/// child's close or exit, only the notice of that end may still reach the
+/// parent: the authoritative copies stay in the parent's inbox (story 3240).
+fn child_notice_is_current(state: &AppState, entry: &crate::state::PendingInjection) -> bool {
+    entry.notice_child().is_none_or(|child| {
+        child.ends
+            || (state.session_maps.sessions.contains_key(&child.session)
+                && !state.session_maps.exit_codes.contains_key(&child.session)
+                && !state.session_maps.exit_reasons.contains_key(&child.session))
+    })
+}
+
+/// Park a notice behind a busy recipient. A parked notice of the same child
+/// with the same text already owes that wake, and an end notice supersedes
+/// every earlier notice of its child, so one child never queues a run of
+/// parent turns (story 3240).
+fn park_notice(state: &AppState, session_id: &str, entry: crate::state::PendingInjection) {
+    let mut queue = state
+        .pending_injections
+        .entry(session_id.to_string())
+        .or_default();
+    if let Some(child) = entry.notice_child() {
+        queue.retain(|queued| {
+            queued.notice_child().is_none_or(|parked| {
+                parked.session != child.session || !(child.ends || queued.text() == entry.text())
+            })
+        });
+    }
+    queue.push_back(entry);
+}
+
+fn deliver_entry_to_pty(
+    state: &AppState,
+    session_id: &str,
+    entry: crate::state::PendingInjection,
+) -> PtyDelivery {
     // Never queue for a non-agent — shells and dead sessions have no wake path.
-    if !session_is_agent(state, session_id) {
+    if !session_is_agent(state, session_id) || !child_notice_is_current(state, &entry) {
         return PtyDelivery::Unavailable;
     }
+    if is_codex_automatic_entry(is_codex_session(state, session_id), &entry) {
+        return PtyDelivery::Unavailable;
+    }
+    let framed = entry.text().to_owned();
+    let framed = framed.as_str();
     // Inbox observation can win after terminal assignment but before this
     // handoff. Do not recreate a wake that the read already cancelled.
     if framed == PEER_MAIL_WAKE && state.mail_wake_is_obsolete(session_id) {
@@ -2329,11 +2476,7 @@ pub(crate) fn deliver_notice_to_pty(
             ),
             InjectionOutcome::NotStarted(_)
         ) {
-            requeue_injection_front(
-                state,
-                session_id,
-                crate::state::PendingInjection::notice(framed),
-            );
+            requeue_injection_front(state, session_id, entry);
             return PtyDelivery::Queued;
         }
         // Submitted, or Uncertain — an ambiguous write must not be retried, so the
@@ -2350,11 +2493,7 @@ pub(crate) fn deliver_notice_to_pty(
                 .get(session_id)
                 .is_some_and(|queue| queue.iter().any(|entry| entry.text() == PEER_MAIL_WAKE));
         if !already_parked {
-            state
-                .pending_injections
-                .entry(session_id.to_string())
-                .or_default()
-                .push_back(crate::state::PendingInjection::notice(framed));
+            park_notice(state, session_id, entry);
         }
         // CONC-A (story 101-20e3): the should_inject_now read above and this push are
         // not atomic vs a concurrent BUSY→IDLE flush. If the silence timer transitions
@@ -2414,6 +2553,18 @@ pub(crate) fn deliver_notice_to_managed_pty(
     session_id: &str,
     framed: &str,
 ) -> PtyDelivery {
+    deliver_entry_to_managed_pty(
+        state,
+        session_id,
+        crate::state::PendingInjection::notice(framed),
+    )
+}
+
+fn deliver_entry_to_managed_pty(
+    state: &AppState,
+    session_id: &str,
+    entry: crate::state::PendingInjection,
+) -> PtyDelivery {
     let available = state.session_maps.sessions.contains_key(session_id)
         && state
             .session_maps
@@ -2423,7 +2574,7 @@ pub(crate) fn deliver_notice_to_managed_pty(
     if !available {
         return PtyDelivery::Unavailable;
     }
-    let outcome = deliver_notice_to_pty(state, session_id, framed);
+    let outcome = deliver_entry_to_pty(state, session_id, entry);
     // Teardown can still win between the check above and the write.
     if state.session_maps.sessions.contains_key(session_id) {
         outcome
@@ -2500,6 +2651,7 @@ pub(crate) fn composer_retains_text(state: &AppState, session_id: &str, text: &s
         return false;
     }
     state.grid.vt_log_buffers.get(session_id).is_some_and(|vt| {
+        // Copy the rows so composer matching and normalization run without the VT lock.
         let rows = vt.lock().screen_rows();
         squash(&composer_rows(&rows).join("\n")).contains(&tail)
             || composer_holds_paste_placeholder(&rows)
@@ -2758,11 +2910,13 @@ pub(crate) fn flush_pending_injections_blocking(state: &AppState, session_id: &s
     }
     // Recheck under the existing input transaction: arrival-time admission
     // cannot authorize delivery after Escape or a later explicit turn.
+    // A notice parked while its child lived is stale once the child ended.
     if let Some(mut queue) = state.pending_injections.get_mut(session_id) {
         queue.retain(|entry| {
-            entry
-                .automatic_origin()
-                .is_none_or(|origin| automatic_completion_is_current(state, session_id, origin))
+            child_notice_is_current(state, entry)
+                && entry
+                    .automatic_origin()
+                    .is_none_or(|origin| automatic_completion_is_current(state, session_id, origin))
         });
     }
     let queued_before = queued_command_count(state, session_id);
@@ -2780,15 +2934,26 @@ pub(crate) fn flush_pending_injections_blocking(state: &AppState, session_id: &s
     // While the agent refused its turn, automated entries cannot drain, so the
     // first user command goes ahead of them instead of waiting behind them.
     let refused = agent_refused_turn(state, session_id);
+    let codex = is_codex_session(state, session_id);
+    if codex && let Some(mut queue) = state.pending_injections.get_mut(session_id) {
+        for entry in queue.iter_mut() {
+            entry.hold_completion_for_codex();
+        }
+    }
     let Some((head_id, queued_user_command)) =
         state.pending_injections.get(session_id).and_then(|queue| {
             let is_user = |entry: &&crate::state::PendingInjection| {
                 matches!(entry, crate::state::PendingInjection::UserCommand { .. })
             };
+            let eligible = || {
+                queue
+                    .iter()
+                    .filter(|entry| !is_codex_automatic_entry(codex, entry))
+            };
             let head = if refused {
-                queue.iter().find(is_user).or_else(|| queue.front())
+                eligible().find(is_user).or_else(|| eligible().next())
             } else {
-                queue.front()
+                eligible().next()
             };
             head.map(|head| (head.id(), is_user(&head)))
         })
@@ -2826,16 +2991,22 @@ pub(crate) fn flush_pending_injections_blocking(state: &AppState, session_id: &s
             return;
         }
     };
+    let codex = is_codex_session(state, session_id);
     let pending = state
         .pending_injections
         .get_mut(session_id)
         .and_then(|mut queue| {
             let index = queue.iter().position(|entry| entry.id() == head_id)?;
-            (refused || index == 0)
-                .then(|| queue.remove(index))
-                .flatten()
+            (!is_codex_automatic_entry(codex, &queue[index])
+                && (refused
+                    || queue
+                        .iter()
+                        .take(index)
+                        .all(|entry| is_codex_automatic_entry(codex, entry))))
+            .then(|| queue.remove(index))
+            .flatten()
         });
-    let Some(injection) = pending else {
+    let Some(mut injection) = pending else {
         rollback_injection_claim(state, session_id, claim);
         tracing::info!(
             session_id,
@@ -2857,6 +3028,10 @@ pub(crate) fn flush_pending_injections_blocking(state: &AppState, session_id: &s
         injection.text(),
         injection.automatic_origin(),
     );
+    if matches!(&outcome, InjectionOutcome::NotStarted(reason) if reason == CODEX_AUTOMATIC_PENDING)
+    {
+        injection.hold_completion_for_codex();
+    }
     let outcome = apply_claimed_injection_outcome(
         state,
         session_id,
@@ -2931,6 +3106,9 @@ pub(crate) struct QueuedCommand {
     /// What Send now does for this harness; absent when it has no Send now.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub send_now: Option<SendNowMode>,
+    /// A deliberate hold, not an idle gate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_reason: Option<&'static str>,
 }
 
 /// Supported steer actions all interrupt; no harness may use plain busy Enter.
@@ -2957,17 +3135,26 @@ pub(crate) fn list_queued_commands(state: &AppState, session_id: &str) -> Vec<Qu
             .and_then(|session| session.agent_type.clone())
             .as_deref(),
     );
+    let codex = is_codex_session(state, session_id);
     state
         .pending_injections
         .get(session_id)
         .map(|queue| {
             queue
                 .iter()
-                .map(|entry| QueuedCommand {
-                    id: entry.id(),
-                    text: entry.text().to_string(),
-                    kind: entry.kind(),
-                    send_now,
+                .map(|entry| {
+                    let held = is_codex_automatic_entry(codex, entry);
+                    QueuedCommand {
+                        id: entry.id(),
+                        text: entry.text().to_string(),
+                        kind: if held && entry.automatic_origin().is_some() {
+                            "notice"
+                        } else {
+                            entry.kind()
+                        },
+                        send_now: if held { None } else { send_now },
+                        held_reason: held.then_some(CODEX_AUTOMATIC_PENDING),
+                    }
                 })
                 .collect()
         })
@@ -3000,12 +3187,17 @@ pub(crate) fn send_queued_command_now(
     let transaction = state.input_transaction(session_id);
     let (reservation, entry) = {
         let _input = transaction.lock();
-        if !state
-            .pending_injections
-            .get(session_id)
-            .is_some_and(|queue| queue.iter().any(|entry| entry.id() == id))
-        {
-            return Ok(false);
+        let codex = is_codex_session(state, session_id);
+        let held = state.pending_injections.get(session_id).and_then(|queue| {
+            queue
+                .iter()
+                .find(|entry| entry.id() == id)
+                .map(|entry| is_codex_automatic_entry(codex, entry))
+        });
+        match held {
+            None => return Ok(false),
+            Some(true) => return Err(CODEX_AUTOMATIC_PENDING.into()),
+            Some(false) => {}
         }
         let reservation = reserve_steer(state, session_id).map_err(str::to_string)?;
         let Some(entry) = take_queued_command(state, session_id, id) else {
@@ -3119,6 +3311,13 @@ fn enqueue_command_with_origin(
     if !session_is_agent(state, session_id) {
         return Err("Session is not running an agent".to_string());
     }
+    let mut command = match origin {
+        Some(origin) => crate::state::PendingInjection::automatic_completion(text, origin),
+        None => crate::state::PendingInjection::user_command(text),
+    };
+    if origin.is_some() && is_codex_session(state, session_id) {
+        command.hold_completion_for_codex();
+    }
     let (typed, queued) = if let Some(key) = idempotency_key {
         // Hold this per-session entry only through append, never through the
         // blocking flush. Concurrent retries cannot both reserve the same key.
@@ -3134,10 +3333,6 @@ fn enqueue_command_with_origin(
                 queued: queued_command_count(state, session_id),
             });
         }
-        let command = match origin {
-            Some(origin) => crate::state::PendingInjection::automatic_completion(text, origin),
-            None => crate::state::PendingInjection::user_command(text),
-        };
         let id = command.id();
         state
             .pending_injections
@@ -3157,16 +3352,11 @@ fn enqueue_command_with_origin(
             .is_some_and(|queue| queue.iter().any(|entry| entry.id() == id));
         (!still_parked, queued_command_count(state, session_id))
     } else {
-        let (_, typed, queued) = append_and_flush(
-            state,
-            session_id,
-            match origin {
-                Some(origin) => crate::state::PendingInjection::automatic_completion(text, origin),
-                None => crate::state::PendingInjection::user_command(text),
-            },
-        );
+        let (_, typed, queued) = append_and_flush(state, session_id, command);
         (typed, queued)
     };
+    // Publish from the post-flush queue, even if the PTY stays silent.
+    state.touch_session_inputs(session_id);
     // Read per entry: a refused agent types this command ahead of a parked
     // automated wake, so a non-empty queue does not mean it is still parked.
     // A stop that rotated the origin before delivery drops the parked entry.
@@ -3375,19 +3565,6 @@ fn write_pty_parts_blocking(
     // into it, so an unrestored bump would promote the pool the terminal is
     // trying to out-schedule.
     let _qos = interactive_io_boost();
-    // Restore cursor if hidden — Ink-based agents send DECTCEM hide for
-    // spinners but may not send CNORM when returning to the prompt.
-    // Best-effort try_lock: this is cosmetic (touches the local grid, not the PTY)
-    // and MUST NOT block input delivery. Under an output flood the ticker
-    // (serialize_dirty_rows) and reader thrash this same vt lock; a blocking lock
-    // here would starve input. If contended, skip — the next frame restores the
-    // cursor anyway.
-    if let Some(vt) = state.grid.vt_log_buffers.get(session_id)
-        && let Some(mut vt) = vt.try_lock()
-        && !vt.is_cursor_visible()
-    {
-        vt.process_local(b"\x1b[?25h");
-    }
 
     let data_len: usize = parts.iter().map(String::len).sum();
     tracing::trace!(session_id = %session_id, data_len, part_count = parts.len(), "write_pty");

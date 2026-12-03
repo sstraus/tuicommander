@@ -235,6 +235,7 @@ export function NeutralScopeInspector(props: {
 						</Show>
 						<Show when={scopeKind() === "collections"}>
 							<MappingFields
+								title="Collection source"
 								schema={{ fields: { collection: field("array") } }}
 								bindings={contract().collection ? { collection: contract().collection as unknown as DataSource } : {}}
 								onChange={(bindings) => patch("collection", bindings.collection as unknown as JsonValue | undefined)}

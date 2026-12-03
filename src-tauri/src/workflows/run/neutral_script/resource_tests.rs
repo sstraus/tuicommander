@@ -161,6 +161,83 @@ fn mutation_resolution_api_refuses_live_original_process_and_keeps_claim() {
     );
 }
 
+// Catches: a mutating script that leaves no process-group record, so after the
+// in-memory registry is lost resolve_mutation reports it gone and releases the
+// claim while it still runs, letting a second mutation start concurrently.
+#[cfg(unix)]
+#[test]
+fn mutation_resolution_keeps_claim_of_running_mutation_after_registry_loss() {
+    let script = "import os,time; from pathlib import Path; Path('started').write_text(str(os.getpgrp())); time.sleep(30)";
+    let (dir, owner, effect, adapter) = prepared(script, &policy(true));
+    let running = {
+        let (adapter, effect, workspace) = (adapter.clone(), effect.clone(), dir.path().to_owned());
+        std::thread::spawn(move || adapter.invoke(&effect, &workspace))
+    };
+    let marker = dir.path().join("started");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let pgid = loop {
+        if let Ok(text) = std::fs::read_to_string(&marker)
+            && let Ok(pgid) = text.trim().parse::<libc::pid_t>()
+        {
+            break pgid;
+        }
+        assert!(std::time::Instant::now() < deadline, "script never started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    super::super::check::drop_registry_entry(&adapter.runs_db, &super::owner(&effect));
+    let run = owner
+        .store
+        .neutral_execution(&effect.key.fence.run)
+        .unwrap();
+    let expired = owner
+        .neutral_command_at(
+            &run.run.id,
+            "expire",
+            run.sequence,
+            super::super::neutral_execution::NeutralExecutionCommand::Step,
+            run.deadline_ms,
+        )
+        .unwrap();
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    state.workflow_runtime.attach_owner(owner.clone());
+    state
+        .workflow_runtime
+        .install_neutral_catalog_host(Arc::new(Host {
+            adapter,
+            workspace: dir.path().into(),
+        }));
+    let action = serde_json::from_value(json!({"action":"resolve_mutation", "run_id":run.run.id,
+        "command_id":"after-crash", "expected_sequence":expired.sequence, "key":effect.key,
+        "evidence":"operator believes the original mutation ended"}))
+    .unwrap();
+    // A wrongful release wakes waiting actors, which needs a runtime.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let result = super::super::neutral_api::run_action(
+        &state,
+        &run.run.request.publication.project,
+        action,
+        Some(crate::workflows::NativeCaller::Owner),
+    );
+    let claims: i64 = owner
+        .store
+        .connect()
+        .unwrap()
+        .query_row("SELECT count(*) FROM neutral_effect_resources", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    // SAFETY: the group was created for this test's script, which is still running.
+    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    running.join().unwrap();
+    let refusal = result.unwrap_err();
+    assert!(refusal.contains("may still be running"), "{refusal}");
+    assert_eq!(claims, 1);
+}
+
 // Catches: after a restart the production host refusing reconciliation with a
 // bare "binding unavailable" that never names the rebind recovery, or the hint
 // changing the refusal class away from not-found.

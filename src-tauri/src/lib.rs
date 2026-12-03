@@ -29,6 +29,7 @@ pub(crate) mod agent_stage;
 pub(crate) mod agent_tool_readout;
 pub(crate) mod ai_agent;
 pub(crate) mod api_retry;
+pub(crate) mod archived_worktrees;
 pub(crate) mod attachments;
 #[cfg(feature = "desktop")]
 pub(crate) mod audio_enumeration;
@@ -49,10 +50,12 @@ pub(crate) mod session_resume;
 pub(crate) mod session_wake;
 pub(crate) mod sqlite_once;
 pub(crate) mod suspended_sessions;
+pub(crate) mod tracked_delegation;
 pub(crate) mod windows_launch;
 pub mod work_items;
 pub use tuic_core::app_instance;
 mod agent_test;
+mod app_event_bus;
 pub(crate) mod app_logger;
 pub(crate) mod changelog;
 mod frame_workload;
@@ -80,6 +83,12 @@ pub mod settings;
 pub(crate) use tuic_git::cow;
 pub(crate) mod cpu_watchdog;
 pub(crate) use tuic_core::credentials;
+#[cfg(feature = "desktop")]
+#[expect(
+    dead_code,
+    reason = "Browser tab API; callers land in steps 3-4 (#3244-6102)"
+)]
+mod browser;
 #[cfg(feature = "desktop")]
 mod default_app;
 pub(crate) mod design_mode;
@@ -132,6 +141,8 @@ pub(crate) use tuic_terminal::input_line_buffer;
 #[cfg(feature = "desktop")]
 pub(crate) mod ego_install;
 mod exec_probe;
+#[cfg(feature = "desktop")]
+mod exit_signals;
 pub(crate) mod mcp_http;
 #[allow(dead_code)] // Incremental build: wired in story 1196+ (OAuth flow/token/registry)
 pub(crate) mod mcp_oauth;
@@ -1024,10 +1035,17 @@ pub(crate) fn list_markdown_files_impl(path: String) -> Result<Vec<MarkdownFileE
 
     // Walk the filesystem to find all .md files (fast, skips heavy dirs).
     // We avoid `git ls-files --others` which is extremely slow on large repos.
-    fn walk_dir(dir: &Path, base: &Path, md_paths: &mut Vec<(String, u64)>) -> std::io::Result<()> {
+    fn walk_dir(dir: &Path, base: &Path, md_paths: &mut Vec<(String, u64)>) {
         if dir.is_dir() {
-            for entry in std::fs::read_dir(dir)? {
-                let entry = entry?;
+            // One unreadable directory must not blank the whole panel: log and move on.
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    tracing::warn!(source = "markdown", dir = %dir.display(), "Skipping unreadable directory: {e}");
+                    return;
+                }
+            };
+            for entry in entries.filter_map(Result::ok) {
                 let path = entry.path();
 
                 // Skip hidden directories and common ignore patterns
@@ -1037,8 +1055,9 @@ pub(crate) fn list_markdown_files_impl(path: String) -> Result<Vec<MarkdownFileE
                     continue;
                 }
 
-                if path.is_dir() {
-                    walk_dir(&path, base, md_paths)?;
+                // `file_type` does not follow symlinks: a link to an ancestor must not loop.
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    walk_dir(&path, base, md_paths);
                 } else if path.extension().and_then(|s| s.to_str()) == Some("md")
                     && let Ok(relative) = path.strip_prefix(base)
                 {
@@ -1053,12 +1072,10 @@ pub(crate) fn list_markdown_files_impl(path: String) -> Result<Vec<MarkdownFileE
                 }
             }
         }
-        Ok(())
     }
 
     let mut md_paths = Vec::new();
-    walk_dir(&repo_path, &repo_path, &mut md_paths)
-        .map_err(|e| format!("Failed to walk directory: {e}"))?;
+    walk_dir(&repo_path, &repo_path, &mut md_paths);
 
     // Get git statuses for .md files only (reuses the same logic as FileBrowser)
     // Passing "" scans whole repo but parse_git_status is fast (single git status call)
@@ -1574,8 +1591,10 @@ where
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticks.tick().await;
-        let detected = detect_tailscale_bounded(detect()).await;
-        apply_tailscale_status(&state, detected);
+        // A timed-out probe says nothing about the daemon: keep the last known state.
+        if let Some(detected) = detect_tailscale_timed(detect()).await {
+            apply_tailscale_status(&state, detected);
+        }
     }
 }
 
@@ -1655,15 +1674,26 @@ async fn detect_tailscale_bounded<F>(detection: F) -> tailscale::TailscaleState
 where
     F: std::future::Future<Output = tailscale::TailscaleState>,
 {
+    detect_tailscale_timed(detection)
+        .await
+        .unwrap_or(tailscale::TailscaleState::NotInstalled)
+}
+
+/// `None` when detection did not answer in time. Boot treats that as "no TLS"; the
+/// refresh loop keeps the state it already has instead.
+async fn detect_tailscale_timed<F>(detection: F) -> Option<tailscale::TailscaleState>
+where
+    F: std::future::Future<Output = tailscale::TailscaleState>,
+{
     match tokio::time::timeout(TAILSCALE_DETECTION_TIMEOUT, detection).await {
-        Ok(state) => state,
+        Ok(state) => Some(state),
         Err(_) => {
             tracing::warn!(
                 source = "tailscale",
                 timeout_ms = TAILSCALE_DETECTION_TIMEOUT.as_millis(),
-                "Tailscale detection timed out; starting the local server without TLS"
+                "Tailscale detection timed out"
             );
-            tailscale::TailscaleState::NotInstalled
+            None
         }
     }
 }
@@ -2137,6 +2167,7 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
 
     builder
         .setup(move |app| {
+            exit_signals::install(app.handle().clone());
             #[cfg(desktop)]
             if !agent_test::active() {
                 app.handle()
@@ -2370,7 +2401,6 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             pty::set_ansi_colors,
             pty::pause_pty,
             pty::resume_pty,
-            pty::get_kitty_flags,
             pty::get_last_prompt,
             prompt_receipt::get_prompt_receipt,
             pty::get_shell_state,
@@ -2570,6 +2600,8 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             worktree::merge_and_archive_worktree,
             worktree::finalize_merged_worktree,
             worktree::sweep_archive_retention,
+            archived_worktrees::list_archived_worktrees,
+            archived_worktrees::remove_archived_worktrees,
             worktree::list_local_branches,
             worktree::list_base_ref_options,
             worktree::switch_branch,
@@ -2581,6 +2613,7 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             worktree::clear_orphan_cleanup,
             worktree::remove_orphan_worktree,
             worktree::resolve_worktree_diagnostic_cmd,
+            worktree::resolve_detached_worktree_cmd,
             worktree::run_setup_script,
             clear_caches,
             clear_repo_caches,
@@ -2729,6 +2762,7 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             boot_commands::load_keybindings_async,
             settings::legacy::save_keybindings,
             boot_commands::load_agents_config_async,
+            config::list_agent_run_configs,
             settings::legacy::save_agents_config,
             config::get_config_defaults,
             agent_hook_commands::set_agent_hook_instrumentation,
@@ -2773,6 +2807,7 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             fs::write_file,
             fs::write_file_if_unchanged,
             markdown_review::markdown_review_changed_lines,
+            fs::create_file,
             fs::create_directory,
             fs::delete_path,
             fs::rename_path,
@@ -2868,6 +2903,18 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             design_mode::tauri_commands::navigate_design_mode,
             design_mode::tauri_commands::design_mode_browser_command,
             design_mode::tauri_commands::get_design_mode_status,
+            browser::tauri_commands::browser_open,
+            browser::tauri_commands::browser_close,
+            browser::tauri_commands::browser_chrome_download,
+            browser::tauri_commands::browser_resize,
+            browser::tauri_commands::browser_input,
+            browser::tauri_commands::browser_design,
+            browser::tauri_commands::browser_drawn,
+            browser::tauri_commands::browser_navigate,
+            browser::tauri_commands::browser_stream,
+            browser::tauri_commands::browser_unsubscribe,
+            browser::tauri_commands::browser_file_chooser_reply,
+            browser::tauri_commands::browser_set_agent_control,
             acp_commands::acp_workspace_root,
             acp_commands::acp_connect,
             acp_chat::acp_chat_open,
@@ -2889,10 +2936,13 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             acp_commands::acp_session_set_viewed_repo,
             acp_commands::acp_session_cancel,
             acp_commands::acp_queued_prompt_cancel,
+            acp_commands::acp_tool_call_cancel,
             acp_commands::acp_queued_prompt_recall,
+            acp_commands::acp_queued_prompt_steer,
             acp_commands::acp_session_set_config_option,
             acp_commands::acp_turn_pause,
             acp_commands::acp_turn_resume,
+            acp_commands::acp_turn_retry_provider,
             acp_commands::acp_session_compact,
             acp_commands::acp_pending_interactions,
             acp_commands::acp_respond_permission,
@@ -2989,6 +3039,7 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
                         if let Some(manager) = state.design_mode.get() {
                             tauri::async_runtime::block_on(manager.stop_all());
                         }
+                        tauri::async_runtime::block_on(browser::shutdown_shared_bounded());
                         // End every ego AI Chat started: `std::process::exit`
                         // skips the destructors that would kill them.
                         tauri::async_runtime::block_on(state.acp.shutdown_all());
@@ -3607,6 +3658,35 @@ mod github_http_guard_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Catches: one unreadable directory or a symlink loop failing the whole Markdown
+    // listing instead of skipping what it cannot walk.
+    #[cfg(unix)]
+    #[test]
+    fn list_markdown_files_skips_unreadable_dirs_and_symlink_loops() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.md"), "# a").unwrap();
+        std::fs::create_dir(root.join("locked")).unwrap();
+        std::fs::write(root.join("locked/hidden.md"), "# h").unwrap();
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/b.md"), "# b").unwrap();
+        symlink(root, root.join("sub/loop")).unwrap();
+
+        let listed = list_markdown_files_impl(root.to_string_lossy().into_owned());
+
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let paths: Vec<String> = listed
+            .expect("one bad entry must not fail the listing")
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(paths, ["a.md", "sub/b.md"]);
+    }
 
     #[cfg(feature = "desktop")]
     fn register_document_grid(state: &AppState, session_id: &str, webview_label: &str) -> u64 {
@@ -4272,6 +4352,26 @@ mod tests {
             "the runtime owner must remain parked after start_server returns"
         );
         owner.abort();
+    }
+
+    // Catches: a 500 ms detection timeout in the 30 s refresh overwriting a Running
+    // tailnet state with NotInstalled, so the tailnet Host is rejected until the next tick.
+    #[tokio::test(start_paused = true)]
+    async fn tailscale_refresh_timeout_keeps_the_previous_state() {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let running = tailscale::TailscaleState::Running {
+            fqdn: "host.tail.example".into(),
+            https_enabled: false,
+        };
+        *state.tailscale_state.write() = running.clone();
+        let task = tokio::spawn(maintain_tailscale_status(state.clone(), || {
+            std::future::pending::<tailscale::TailscaleState>()
+        }));
+
+        tokio::time::sleep(TAILSCALE_REFRESH_INTERVAL + std::time::Duration::from_secs(1)).await;
+
+        assert_eq!(*state.tailscale_state.read(), running);
+        task.abort();
     }
 
     // Catches: an enumerated bridge winning over a later usable Tailscale HTTPS address.

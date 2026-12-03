@@ -86,7 +86,7 @@ impl GrokAdapter {
                 .unwrap_or(Value::Null);
             self.known_tools.insert(id.to_owned());
             out.push(json!({
-                "sessionUpdate": "tool_call",
+                "sessionUpdate": "tool_call_update",
                 "toolCallId": id,
                 "title": tool_title(name, &input),
                 "kind": tool_kind(name),
@@ -132,7 +132,7 @@ impl GrokAdapter {
             .unwrap_or_default();
         self.backend_calls += 1;
         Some(json!({
-            "sessionUpdate": "tool_call",
+            "sessionUpdate": "tool_call_update",
             "toolCallId": format!("grok-backend-{}", self.backend_calls),
             "title": titled(tool, query),
             "kind": "fetch",

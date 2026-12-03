@@ -1,0 +1,2 @@
+{"path":"src-tauri/crates/tuic-ansi/src/lib.rs","blob_sha256":"d342fc3ef5c18a37532522998c510273964dc36a428468f507b08061bd42d73e","declarations":[["tabs_survive_only_outside_terminal_control_strings",42,[]],["ansi_strip_preserves_text_and_linefeeds_without_terminal_controls",51,[]]]}
+{"path":"src-tauri/crates/tuic-ansi/tests/log_critic.rs","blob_sha256":"99c94a7d610b8f7ef6d943e6bcc75b326752d091e54ebf87b6a6b8dff2e9be3a","declarations":[["ci_log_progress_and_lone_escape_keep_legacy_visible_bytes",4,[]]]}

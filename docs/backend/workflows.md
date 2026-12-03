@@ -1,5 +1,7 @@
 # Workflow definitions
 
+Agents: read [Engaging TUIC workflows from an agent](../guides/workflow-engagement.md) first.
+
 ## Graph-first neutral Designer
 
 The production Designer renders `NeutralDefinition.control` as a layered 2D graph.
@@ -31,11 +33,12 @@ The Jira, GitLab and HTTP connectors send through the plugin egress path of the
 `Declared::workflow(read, caller)` with the caller id `neutral_jira.request`,
 `neutral_gitlab.fetch` or `neutral_http.execute`.
 
-- `Declared::workflow` sets `Freshness::Force`. A connector read decides what an effect does next, and reconcile observes a write that just landed, so a read never takes a cached answer. A workflow gets no cache benefit from the gateway.
-- The gateway still applies the account budget and the failure memory, counts the call in the per-caller metrics and coalesces identical reads that run at the same time. A read with a body (a Jira `POST` search) is not coalesced.
+- `Declared::workflow` sets `Freshness::Current`. A connector read decides what an effect does next, and reconcile observes a write that just landed, so a read never takes a cached answer: a held bucket or a failed send gives the refusal, not a stored body. A workflow gets no cache benefit from the gateway.
+- The gateway still applies the account budget and the failure memory and counts the call in the per-caller metrics. Connector reads are not coalesced.
 - A `429`, from the provider or from the gateway, is reported in the activity diagnostic with the retry hint. No automatic retry runs and a write is not repeated.
 - The HTTP connector accepts a `304` answer to a read as "not changed".
 - Native GitHub workflow code uses the GitHub client with `Origin::background("workflow.<module>.<fn>")`. It is the first traffic that the gateway sheds when the quota is low.
+- A GitHub read that decides or verifies a write (the PR head before a review, the issue before a comment or label, the review list in reconciliation, the PR read that pins a started run) uses `PrApi::read_current`, which sends with `Freshness::Current`. The gateway cache never answers it, so a head or body that changed after an earlier read is seen before the write.
 
 ## Trusted public native starts and answers
 
@@ -110,6 +113,30 @@ The request id is `pr-review:<binding>@<binding revision>:<repo>#<n>:<head>:<bas
 so a repeated request for the same head returns the existing run instead of a
 second review. The sidebar PR popover and the Tasks PR detail show this as
 **Review with workflow**; **Open run** opens the Designer on that run.
+A direct MCP start without a live managed project origin, or from a session
+with no backend capability binding, returns `pr_review_caller_unbound` with
+`effect: not_started`. Ask the project owner to use **Review with workflow** in
+the PR details. Listing the review targets does not grant start authority.
+
+Before the workflow submits a review for a same-repository PR, it reads the
+published head branch as well as the PR. If the branch has advanced but the PR
+still reports the previous commit, the run ends as superseded without posting
+a review. A later trigger can review the new commit once the PR reports it.
+
+GitHub source events use an outbox. `neutral_github_sources` keeps, per resource,
+the events of its current generation and the projects that admitted them
+(`admitted`). A poll tick writes a source row only when the observation changed
+it, and admits only the events its project has not admitted; the marker is
+written after the admission, which is idempotent per receipt. A crash between
+the two retries the event and starts no second run. A repeated poll of an
+unchanged resource therefore admits nothing and returns no admissions. A new
+binding still baselines every retained resource (`trigger_baseline_ready`),
+admitted or not. An event a binding could not map is not retried on later ticks.
+A source the poll no longer sees is marked unavailable and keeps its first
+`unavailable_since`. Each poll deletes the sources unavailable for more than 7
+days that have no unadmitted event for an enabled project and no waiting intent
+or running run (`prune_github_sources`); an issue that reopens afterwards is
+seen as opened (new).
 
 ### Plan and story delivery workflow
 
@@ -120,6 +147,17 @@ installs it in the project: four saved script operations (`delivery/implement`,
 subflow `delivery-attempt` (implement, verify, review) and the root draft
 "Plan and story delivery", which it publishes. The Designer edits that draft
 like any other; an installed and published draft is never overwritten.
+A new delivery request is refused if the selected publication does not pin the
+current candidate verification and delivery scripts. The check does not modify
+that publication. Retrying an existing request key still uses its retained
+publication and execution closure.
+
+The desktop bundle configuration lists the four byte-for-byte version-1 Python
+sources under `resources/workflow-scripts/plan-delivery/`. See the
+[packaging and migration notes](../../src-tauri/resources/workflow-scripts/plan-delivery/README.md).
+This stages the source files; the installer still uses its inline copy until
+headless releases can ship the same files. Saved operations and publications
+already pin script content, not a file path.
 
 The root runs the attempt in a bounded loop (`correction`, three attempts).
 The loop repeats while the pair `{passed, approved}` from the verification exit
@@ -132,12 +170,38 @@ reviewer get the prompt on stdin of the instance `command` (default
 approves with `APPROVE` on its first line). The default verification command
 is only `git diff --check HEAD`: set the project check command in the Designer.
 Each implement step records the paths whose Git status or content changed
-during its agent call; the loop carries their union. The deliver step stages
-only those paths, so an untracked file that was there before the run stays out
-of the commit.
+during its agent call; the loop carries their union. When the story has a
+`file_scope`, a new untracked path outside it (a tool directory such as
+`.mdkb/`, a sandbox probe) is not part of the change set. Verification runs in
+an isolated checkout of `HEAD` plus the change set. It cannot use files left
+only in the original workspace. The verification command must not write
+tracked candidate files. Verification fails if any tracked file has a different
+inode, change time, modification time, size or mode after the command, so a
+write restored before exit also fails. The failure names the changed paths.
+Write build output and temporary files to untracked paths or outside the
+checkout. A failed check enters the correction loop and returns no deliverable
+candidate. The delivery step refuses a missing candidate,
+a changed base, or a staged tree that differs from the verified candidate. The review step shows
+the reviewer only those paths and records their state (`reviewed`). The deliver
+step commits the verified tree only if `HEAD` still matches its verified parent.
+It refuses repositories with commit hooks instead of bypassing those hooks or
+allowing them to change the tree. An untracked file that was there before the
+run stays out of the commit. Deliver ends `refused`, and the run `blocked`
+without a commit, when a path changed after the review, when the index holds a
+staged path outside the change set, or when nothing is left to commit; the
+`diagnostic` output names the paths.
+
+The implement and deliver steps claim `plan-delivery:workspace:<project>` with
+`hold_resources_for_run`: the run keeps the claim from its first edit until it
+ends, so the deliveries of one project run one after another on the shared
+working tree and never interleave. A waiting run shows a resource wait.
+Parallel delivery needs an isolated checkout per run (deferred). An earlier
+installation keeps its saved operations; reinstall it to get this behaviour.
 
 The run input `story` is a backend snapshot of the story (id, title, problem,
-criteria, plan). The request id is `story-delivery:<story>:<key>`;
+criteria, file scope, plan). The request id is `story-delivery:<story>:<key>`.
+Only `StartDelivery` can create a run with this prefix. Generic `Start` can
+replay an exact retained request but cannot create a new run with this prefix.
 `delivery_runs {story}` lists the story's runs newest first with `run_id`,
 `key`, `status` and `bound`. Plans and Stories shows them under the story.
 
@@ -197,7 +261,7 @@ no dispatch authority. A displayed unbound approval deadline is only intent;
 runtime preparation retains the bound run's actual deadline.
 
 Start takes the exact `NeutralStartRequest` (publication, request_id, inputs,
-subject and limits). Inspect takes run_id/after_sequence/limit (1..500), returning
+subject and limits). Inspect takes run_id and an optional after_sequence (default 0) and limit (1..500, default 500), returning
 `{snapshot,events}` from one retained read snapshot. Status is tagged `type`:
 running, completed (outcome), cancelled, expired, limited (reason), failed
 (diagnostic). Outputs, waits, failures, uncertainty, effect questions and nested
@@ -270,9 +334,13 @@ corrupt-history isolation, contract-read error recovery, nested collection/subfl
 execution and refused SQLite-write retry. This internal integration does **not**
 enable a public neutral start or operational cutover. Preparation is not admission or a dispatch permit. A persisted dispatch
 claim is never automatically invoked again after restart. The only exception is an
-operator answer: a read-only script whose output was lost asks "run again or
-abandon" and, when approved, dispatches the same effect key once more (see
-`workflow-script-interface.md`). Full effect correlation,
+operator answer: a read-only script, or a `host.model` request with no tools,
+whose result was lost asks "run again or abandon" and, when approved, dispatches
+the same effect key once more (see `workflow-script-interface.md`). The question
+names the activity and the uncertainty diagnostic, and is raised once the
+effect's own reconciliation settled, not at the run deadline. A model rerun binds
+a fresh session; a model that never bound a session keeps its original diagnostic
+on reconciliation. Full effect correlation,
 approval, uncertainty resolution and native stop/resource observation belong to
 005; real native service adapters and freshness evidence remain required by 008.
 
@@ -300,6 +368,10 @@ activation/attempt fences, durable scopes and restart-safe scheduling. Current
 authority and handler availability are checked at each actual host-port dispatch;
 retained bodies are never permits. No new IPC/HTTP/MCP start surface is exposed
 by this internal integration.
+
+### Initiating-session workflow mail
+
+See [Initiating-session workflow mail](workflow-mail.md).
 
 ## Legacy engine removed (3034-365e)
 
@@ -333,11 +405,15 @@ policies. Instance configuration is data, not a second schema language.
 
 `WorkflowStore::save_reusable_operation` appends immutable versions in the existing
 workflow database. Creation expects version 0; updates name the current version
-and insert its successor. Exact-version reads verify row/document identity,
-content, target interface and current handler availability. Native descriptors
+and insert its successor. A descriptor version other than `expected_version + 1`
+is an HTTP 400 refusal that names both versions. Exact-version reads verify
+row/document identity, content, target interface and current handler availability. Native descriptors
 cannot be saved through this user-operation seam. Save also refuses an ID already
 present in the supplied catalog; exact verified reads may reuse an identical
 existing operation but reject a conflicting body.
+
+Publishing a workflow with an invalid script policy also returns HTTP 400.
+Other script handler errors are not treated as caller errors by default.
 
 The backend-owned `HostRegistry` binds exact handler versions to Script or Subflow
 through `register_reusable_handler`. A descriptor cannot select an available
@@ -677,7 +753,11 @@ commit with dispatch. A conflict commits a `resource_wait` effect event and snap
 field with `resource`, `owner_run` and `owner_effect`; inspection and run cursor
 notifications expose the wait. An unchanged conflict does not append more events.
 Claims release after a validated known result AND proven stop, or explicit terminal
-mutation reconciliation. Cancellation and run expiry can request stop but cannot
+mutation reconciliation. A preparation with `hold_resources_for_run` instead passes
+its claim to the run (`effect_id` `run-hold`): the run's own later mutations take
+it back without a conflict, other runs wait, and the run releases it in the
+transaction of the event that ends the run, which also wakes waiting runs. A claim
+still named by an unsettled effect stays until that effect settles. Cancellation and run expiry can request stop but cannot
 prove rollback or release. Late stop/result observations remain inspectable on an ended run and
 cannot reopen its graph. Existing domain-shaped questions and the Git-specific
 command journal are not called as generic neutral services.
@@ -743,8 +823,11 @@ per-connection MCP host and fixed `--no-tools --no-hooks --bare` launch flags.
 Its strict request accepts an exact profile, model and effort, literal instructions
 and context, the catalogue's shallow object output schema, bounded context/output
 bytes and a whole-request deadline. The only unavailable-model policy is `fail`;
-unknown settings and policies refuse. Model and effort must both be acknowledged
-after configuration before the kernel binds the session and sends one prompt.
+unknown settings and policies refuse. The adapter waits for each session config
+option to appear, model first and then effort. An advertised option that does
+not offer the requested value fails immediately and reports the option,
+requested value and offered values. Both settings must be acknowledged before
+the kernel binds the session and sends one prompt.
 Complete JSON output must satisfy the declared schema; fences, prefixes, malformed
 or oversized output fail without another prompt. The adapter awaits owned ACP
 shutdown but does not call transport settlement proof of OS/workspace termination.
@@ -1015,10 +1098,15 @@ Publish and the trigger binding are the normal draft actions. The
 `github-issue-triage` template reads the admitted issue (`native.issue.read`),
 gives `model.request` the receipt `text` (the issue as JSON: repository, number,
 title, body and label names), asks for `post_comment` and `comment`, and on true
-posts the comment and adds the `triaged` label (`native.issue.effect`, each after
-its exact approval). On false the run ends `skipped` and does not change the
-issue. Each `native.issue.effect` approval names its action, the issue and the
-content: the comment text or the label name. Bind it with event `labeled` and filter `label` for one label, or
+posts the comment, adds the `triaged` label and removes the trigger label
+`needs triage` (`native.issue.effect`, each after its exact approval). The model
+sets `post_comment` only when the reporter must add information; it never
+confirms a clear issue, promises a decision or names implementation details. On
+false the run ends `skipped` and does not change the issue, so a person still
+triages it. Each `native.issue.effect` approval names its action, the issue and
+the content: the comment text or the label name. `remove_label` deletes one label
+(case-insensitive); when the fresh issue read shows the label absent, it succeeds
+without a write instead of failing on GitHub's 404. Bind it with event `labeled` and filter `label` for one label, or
 events `opened`+`labeled` and filter `labels` for issues that carry the label.
 The run's own label write is a self event and starts no second run.
 The `github-pr-review` template is described in
@@ -1111,11 +1199,10 @@ The installed configured catalog adds `agent.role@1` (`host.agent.role@1`). It u
 
 The host returns `report: {effect, publication, role, source, observed_artifact, identity, report}`. The effect contains run/execution/activation/attempt; identity comes from the observed ACP connection/session/generation. The payload is checked against the pinned report schema. `native.agent.report.read@1` accepts `{report: EffectKey, source}` and resolves the stopped original effect in the same run, refusing foreign/stale sources, changed artifacts and incomplete/uncertain results. Current native authority remains mandatory for every tool. Model output cannot choose an ownership envelope or turn a report into publication consent.
 
-`save_subflow` accepts `expected_version`, an operation `id` and a `publication: PublicationRef` of the same project. The backend loads that exact publication and builds the reusable operation itself: handler `host.subflow@1`, a `PublicationPin` whose `sha256` is the backend `content_digest` of the stored publication, and the child's inputs, subject, outputs and outcomes. Callers never supply a digest; a foreign project is refused with the publication-project refusal, and the save goes through the same immutable-version and interface checks as `save_operation`. The Designer's **Published workflows** palette uses it for **Add as subflow** and reuses an operation already pinned to the same revision.
+### Script sources, script tests and subflows
 
-`save_child_dispatch` accepts `expected_version`, an operation `id`, an exact `publication: PublicationPin`, and `cohort: {plan, plan_revision, source, stories: [{id, revision}]}`. It creates an immutable reusable operation through the existing save/catalog path, using the registered `host.story.subflow@1` handler. The child interface must require the cohort and workspace and return `receipt` from `native.story.cohort.observe@1`, routing its `completed`/`blocked` outcomes directly. Admission checks the selected project's real story backend, exact plan/source and each existing story revision. The input cohort must equal the saved snapshot; cross-project references cannot widen inherited scope.
+See [Workflow script and subflow authoring](workflow-script-authoring.md).
 
-Children run as pinned frames in the same run owner, retaining their transitive publications and typed mappings. They do not launch terminals or a second scheduler. The native observation retains its effect identity, ordered cohort and observed stories. It reports completed only when every selected story is Done; otherwise it reports blocked. Lost replies, cancellation, uncertain effects and resource retention use the existing effect ledger and frame joins. No new write is inferred from missing evidence. Ordered cohorts retain order as data; `integration_barrier: not_attested` and individually blocked `integration_obligations` (combined artifact, independent batch review and FIX re-entry) explicitly block any claim of combined-artifact critic, independent batch approval or FIX re-entry parity. Those obligations require their own configured graph and evidence.
 ### Controlled implementer writes (2960-d562)
 
 `native.workspace.stage@1` is the only write path of a mediated implementer (Boss Q7=A). It is an installed, target-less native operation, so an `agent.role` binds it as an exact host tool in its `ModelToolPolicy`. The model gets no shell, PTY, process or broad filesystem privilege.
@@ -1197,13 +1284,16 @@ contains the admission receipt, account, repository, issue number, generation an
 requirements digest. Each write rechecks the run-owned admission, current retained
 generation and live open issue requirements, then exact effect approval and current
 Push authority under the captured caller ceiling. Issue resources serialize writes
-across workspaces sharing an account/repository/number. A lost or malformed write
+across workspaces sharing an account/repository/number. A 4xx answer to the write is
+a definite failure. A lost or malformed write
 reply remains uncertain; reconciliation never posts it again. This operation does
 not install an intake trigger or transfer ownership from the old scheduler.
 
 `native.issue.triage` validates a stopped, scoped accepted/rejected/needs-input
-report against the same source and exact profile/model/effort/instructions. It
-re-reads requirements after evaluation. Policy labels and the NeedsInput comment
+report against the same source and exact profile/model/effort/instructions. A refusal before the model turn
+(for example a profile that is not the configured ego profile) is a definite
+failure that ends the activity; a turn that started and then failed is
+uncertain. It re-reads requirements after evaluation. Policy labels and the NeedsInput comment
 choice are retained with that verdict. Semantic `issue.effect` variants cover
 rejection/question comments, accepted/rejected labels and original-child
 evidence/status comments. These variants consume actual settled triage or child
@@ -1318,3 +1408,31 @@ cursor events do not repeat that push.
 Inspection includes `server_now_ms`; clients schedule expiry using the remaining server lifetime with a one-second retry floor, so clock skew cannot cause zero-delay request loops. Timer waits have their own `timer_wait` node state.
 
 Run progress also projects optional resource-owner waits as `resource_waits` with resource, owning run and effect; the UI distinguishes these waits from approval and execution.
+
+### Visible worker activity
+
+`native/agent.worker@1` runs a saved `run_config` in a normal TUIC tab. Supply
+`workspace` as `{ "reference": "workspace", "id": "/absolute/checkout" }`, a
+`prompt`, an optional `name`, and positive `idle_ms` and `overall_ms`
+deadlines (up to 24 hours each). The checkout must already exist in the run's
+repository. The activity never allocates or deletes a checkout. Unlike `agent/role`,
+this activity uses a managed PTY, not a headless model session.
+
+The brief instructs the worker to `agent send` to `workflow-worker:<attempt>` with
+its message and `report.state` (`ready`, `blocked`, or `failed`). Optional
+`report.artifacts` are opaque string references, not verified files or authority.
+Only the bound worker can report. The first accepted message is durable and a
+repeated send returns its original `message_id`. The `receipt` output includes the
+attempt, both session IDs and the typed report, or a null report for the distinct
+`idle_without_report`, `exit_without_report` and `overall_timeout` ports. Idle
+means observed agent idle with no background work, not merely a quiet terminal.
+
+A worker that exits without a report takes `exit_without_report` on the first
+observation. On recovery, the host looks up the attempt in the managed launch
+journal and never launches a replacement: it adopts the matching live session, or
+fails the activity as a lost worker when no receipt or live session exists. A
+worker absent from live inventory counts as stopped. Run cancellation uses the managed stop path. Result
+and stop are separate observations: receiving a report does not prove the worker
+stopped. An ended run stops any remaining owned worker. There is no separate
+workflow operator steering action; an operator can interact with the visible tab.
+The existing catalog, workflow run and MCP mail transports carry this contract.

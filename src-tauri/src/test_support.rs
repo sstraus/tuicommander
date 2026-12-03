@@ -17,6 +17,26 @@ pub(crate) use tuic_test_support::{
     print_var_script, replay_file_command, slashed, sleep_script, test_temp_root,
 };
 
+/// Owns an isolated test directory with SQLite databases. Close its idle WAL
+/// holders before TempDir removes the files so repeated fixtures release their FDs.
+pub(crate) struct SqliteTestDir(tempfile::TempDir);
+
+impl SqliteTestDir {
+    pub(crate) fn new(dir: tempfile::TempDir) -> Self {
+        Self(dir)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+impl Drop for SqliteTestDir {
+    fn drop(&mut self) {
+        crate::sqlite_once::release_test_holders(self.path());
+    }
+}
+
 /// A listening owner that resets every connection instead of serving a protocol.
 pub(crate) struct ResettingTcpPeer {
     listener: std::sync::Arc<tokio::net::TcpListener>,
@@ -294,7 +314,7 @@ pub(crate) fn agent_session(state: &crate::state::AppState, sid: &str, shell: u8
     state.session_maps.session_states.insert(
         sid.to_string(),
         crate::state::SessionState {
-            agent_type: Some("claude".to_string()),
+            agent_type: Some("claude".into()),
             spawn_root_role: crate::state::SpawnRootRole::DirectProgram,
             ..Default::default()
         },

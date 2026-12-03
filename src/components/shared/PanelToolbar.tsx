@@ -1,4 +1,5 @@
 import { createSignal, For, type JSX, Show } from "solid-js";
+import { registerOutsideDismissOwner } from "../../hooks/useOutsideDismiss";
 import { Button } from "../ui/Button";
 import { Dropdown } from "../ui/Dropdown";
 import s from "./PanelToolbar.module.css";
@@ -65,6 +66,9 @@ export function PanelToolbar(props: {
 					visible={open()}
 					aria-label={props.menuLabel}
 					anchor={() => trigger?.getBoundingClientRect()}
+					ref={(menu) => {
+						if (trigger) registerOutsideDismissOwner(menu, trigger);
+					}}
 					items={props.menu.flatMap(({ id, label, disabled, divider }, index) => [
 						...(divider && index > 0 ? [{ id: `${id}-divider`, label: "", divider: true }] : []),
 						{ id, label, disabled },

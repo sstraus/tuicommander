@@ -31,6 +31,7 @@ const story: EditableStory & {
 	id: "s1",
 	planId: "p1",
 	title: "Build API",
+	problem: "Clients lose unsaved work.\nPreserve drafts across reconnects.",
 	criteria: ["Works"],
 	checked: [false],
 	dependencies: [],
@@ -71,6 +72,18 @@ beforeEach(() => {
 		throw new Error(`unexpected action ${action.action}`);
 	});
 });
+it("shows the saved description before acceptance criteria and history without opening Edit", async () => {
+	render(() => <StoriesDialog project="/repo" onClose={() => {}} />);
+	const description = await screen.findByRole("region", { name: "Description" });
+	expect(description).toHaveTextContent("Clients lose unsaved work. Preserve drafts across reconnects.");
+	for (const heading of ["Acceptance criteria", "Transition history"]) {
+		expect(
+			description.compareDocumentPosition(screen.getByRole("heading", { name: heading })) &
+				Node.DOCUMENT_POSITION_FOLLOWING,
+		).toBeTruthy();
+	}
+});
+
 it("story_detail_shows_claim_session_and_history — catches: detail that drops fields the API returns", async () => {
 	render(() => <StoriesDialog project="/repo" onClose={() => {}} />);
 	await screen.findByRole("heading", { name: "Build API" });

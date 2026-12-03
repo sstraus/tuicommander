@@ -2,8 +2,8 @@
 //! bucket, TTL class, invalidation tags and effect. Anything the table does
 //! not list is a `Generic` route (design "Buckets per provider").
 //!
-//! A GraphQL POST is classified as a `Write` so it is never cached by default;
-//! the facade overrides the effect when the request carries a `GraphqlRead`.
+//! A GraphQL POST is classified as a `Write` route: it has no tags and is
+//! never cached. The caller states whether the document reads or writes.
 
 use std::time::Duration;
 
@@ -97,6 +97,9 @@ pub struct Route {
     pub ttl: TtlClass,
     pub tags: Vec<Tag>,
     pub effect: Effect,
+    /// False for a read whose body must never be kept (a CI log): the cache
+    /// neither stores nor serves it, in memory or on disk.
+    pub cacheable: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,6 +136,7 @@ fn route(
         ttl,
         tags,
         effect,
+        cacheable: true,
     }
 }
 
@@ -211,6 +215,11 @@ impl Route {
         self.ttl = ttl;
         self
     }
+
+    fn uncached(mut self) -> Self {
+        self.cacheable = false;
+        self
+    }
 }
 
 fn github_repo(acct: &str, verb: Verb, owner: &str, repo: &str, rest: &[&str]) -> Option<Route> {
@@ -248,6 +257,11 @@ fn github_repo(acct: &str, verb: Verb, owner: &str, repo: &str, rest: &[&str]) -
         ),
         (Post, ["issues", n, "comments"]) => write(
             "/repos/{owner}/{repo}/issues/{number}/comments",
+            "core",
+            issue_write(n)?,
+        ),
+        (Post, ["issues", n, "labels"]) => write(
+            "/repos/{owner}/{repo}/issues/{number}/labels",
             "core",
             issue_write(n)?,
         ),
@@ -290,12 +304,14 @@ fn github_repo(acct: &str, verb: Verb, owner: &str, repo: &str, rest: &[&str]) -
             Volatile,
             r,
         ),
+        // A CI log is raw, unsanitized text that grows while its job runs.
         (Get, ["actions", "jobs", id, "logs"]) if number(id).is_some() => read(
             "/repos/{owner}/{repo}/actions/jobs/{id}/logs",
             "core",
             Item,
             r,
-        ),
+        )
+        .uncached(),
         (Get, ["labels"]) => read("/repos/{owner}/{repo}/labels", "core", Meta, r),
         (Get, ["milestones"]) => read("/repos/{owner}/{repo}/milestones", "core", Meta, r),
         (Get, ["assignees"]) => read("/repos/{owner}/{repo}/assignees", "core", Meta, r),

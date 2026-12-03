@@ -60,5 +60,7 @@ it("shows Active in the detail pane and cancellation counts while a recorded sto
 	const detail = within(screen.getByRole("region", { name: "Story details" }));
 	expect(detail.getByText(/State: Active/)).toBeVisible();
 	expect(plans.queryByText(/State: Active/)).toBeNull();
-	expect(plans.getByText("1 won't fix")).toBeTruthy();
+	// The cancellation count sits beside the plan state in the inspector, not in the plan list.
+	expect(detail.getByText("1 won't fix")).toBeTruthy();
+	expect(plans.queryByText("1 won't fix")).toBeNull();
 });

@@ -4,7 +4,9 @@ import { scenarios as core } from "./scenarios.mjs";
 import { devScenarios } from "./scenarios-dev.mjs";
 import { http, SOCKET } from "./lib.mjs";
 
-const scenarios = { ...core, ...devScenarios };
+import { releaseScenarios } from './release.mjs';
+
+const scenarios = { ...core, ...devScenarios, ...releaseScenarios };
 
 const only = process.argv.slice(2);
 const health = await http("GET", "/health").catch((e) => ({ status: 0, body: String(e) }));

@@ -6,6 +6,13 @@ These rules moved here from `AGENTS.md` to keep that file inside the
 
 ## Agent Session Management
 
+### Automatic delivery to managed Codex terminals
+
+The terminal is not an automatic delivery transport. Normal mail and lifecycle events stay in the inbox if an active reader does not take them. Urgent mail falls back to the same inbox, without sending Escape or typing the message. An `inbox_only` reply reports storage, not turn acceptance. Compose labels background completions as held for Codex. They remain readable and cancellable, but cannot drain or be steered after an idle transition or a foreground agent change in the same PTY. Deliberate holds do not trigger the overdue-wake probe. The runner receipt retains the original completion independently of the live session. Held entries do not block explicit submits.
+
+<!-- DEFERRED (2026-12-01) — deliver through an exact app-server/thread/generation binding only after verifying ownership and distinguishing queue acceptance from turn acceptance. -->
+
+
 TUIC tracks each agent's session ID for resume-after-restart. Two strategies coexist:
 
 **Discovery-based (Claude, agy, Codex, Grok).** TUIC does NOT inject `--session-id` at launch — the agent creates its own ID. TUIC discovers the active session and re-checks it on every idle↔busy transition and every 30s poll, so an agent that starts a replacement session is picked up. Resume uses `agentSessionId` (disk-discovered), not `tuicSession`.

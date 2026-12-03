@@ -240,7 +240,7 @@ where
         .map_err(|_| QuotaError::Contract("Invalid Claude login".into()))?;
     let oauth = &value["claudeAiOauth"];
     if expired(oauth.get("expiresAt").and_then(Value::as_i64)) {
-        return Err(QuotaError::Auth("Claude login expired".into()));
+        return Err(QuotaError::CredentialExpired);
     }
     let token = string(oauth, "accessToken")
         .ok_or_else(|| QuotaError::Auth("Claude token missing".into()))?;
@@ -260,6 +260,16 @@ where
         });
     }
     Ok(result)
+}
+
+// Match ego's subscription fingerprint: the ChatGPT account header, not the
+// bearer token, so reauthentication does not split a subscription into two rows.
+fn codex_account_fingerprint(account: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"chatgpt-account-id\0");
+    digest.update(account.as_bytes());
+    digest.update([0]);
+    format!("sha256:{}", hex::encode(digest.finalize()))
 }
 
 struct CodexCli;
@@ -305,7 +315,11 @@ impl QuotaOwner for CodexCli {
                 &[("ChatGPT-Account-Id", &account)],
             )
             .await?;
-            parse_codex_usage(&body, now_ms())
+            let mut value = parse_codex_usage(&body, now_ms())?;
+            if !account.is_empty() {
+                value.account = Some(codex_account_fingerprint(&account));
+            }
+            Ok(value)
         })
     }
 }
@@ -450,6 +464,15 @@ fn rollout_snapshot(path: &Path) -> Option<QuotaSnapshot> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Catches identity drift from ego's ChatGPT account-header fingerprint.
+    #[test]
+    fn codex_overview_account_fingerprint_matches_ego_contract() {
+        assert_eq!(
+            codex_account_fingerprint("fixture-account"),
+            "sha256:57042bf671688b138f98d18a130e1509c9b1f004912e6857102f131ec2ee4982"
+        );
+    }
 
     // Catches the direct Claude response losing its weekly utilization.
     // Catches: a missing CLI hides a recorded Codex quota or a missing login
@@ -627,6 +650,8 @@ mod tests {
         assert_eq!(observed.windows[0].used_percent, 59.0);
     }
 
+    /// Catches: an idle agent's expired access token shown as "auth invalid"
+    /// although the agent renews it on its next request (2026-11-24 rustia badge).
     #[tokio::test]
     async fn expired_token_is_reported_without_a_request() {
         let calls = AtomicUsize::new(0);
@@ -636,7 +661,7 @@ mod tests {
             Err(QuotaError::Network("request made".into()))
         })
         .await;
-        assert!(matches!(result, Err(QuotaError::Auth(_))));
+        assert_eq!(result, Err(QuotaError::CredentialExpired));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

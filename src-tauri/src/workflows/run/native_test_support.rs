@@ -19,15 +19,17 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 pub(super) struct Fixture {
-    pub dir: tempfile::TempDir,
     pub state: Arc<AppState>,
     pub host: Arc<NativeHost>,
     pub context: NativeContext,
     pub owner: Arc<RuntimeOwner>,
+    pub dir: crate::test_support::SqliteTestDir,
 }
 impl Fixture {
     pub fn new() -> Self {
-        let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let dir = crate::test_support::SqliteTestDir::new(
+            tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap(),
+        );
         let repo = dir.path().join("checkout");
         std::fs::create_dir(&repo).unwrap();
         for args in [
@@ -71,11 +73,11 @@ impl Fixture {
         let owner = RuntimeOwner::acquire(&dir.path().join("runs.sqlite3")).unwrap();
         owner.neutral_host(host.clone());
         Self {
-            dir,
             state,
             host,
             context,
             owner,
+            dir,
         }
     }
     pub fn start(&self, operation: &str, request: Value) -> NeutralExecution {
@@ -87,10 +89,20 @@ impl Fixture {
         request: Value,
         customize: impl FnOnce(&mut crate::workflows::neutral_publication::NeutralDefinition),
     ) -> NeutralExecution {
+        self.start_custom_for_caller(operation, request, None, customize)
+    }
+    pub fn start_custom_for_caller(
+        &self,
+        operation: &str,
+        request: Value,
+        caller: Option<&super::NativeCaller>,
+        customize: impl FnOnce(&mut crate::workflows::neutral_publication::NeutralDefinition),
+    ) -> NeutralExecution {
         self.start_identified(
             operation,
             request,
             uuid::Uuid::new_v4().to_string(),
+            caller,
             customize,
         )
     }
@@ -100,13 +112,20 @@ impl Fixture {
         request: Value,
         receipt: &str,
     ) -> NeutralExecution {
-        self.start_identified(operation, request, format!("trigger:{receipt}"), |_| {})
+        self.start_identified(
+            operation,
+            request,
+            format!("trigger:{receipt}"),
+            None,
+            |_| {},
+        )
     }
     fn start_identified(
         &self,
         operation: &str,
         request: Value,
         request_id: String,
+        caller: Option<&super::NativeCaller>,
         customize: impl FnOnce(&mut crate::workflows::neutral_publication::NeutralDefinition),
     ) -> NeutralExecution {
         let (_dir, _owner, template, _) = super::neutral_execution_tests::fixture(20, false);
@@ -182,7 +201,7 @@ impl Fixture {
             .unwrap();
         let run = self
             .owner
-            .start_neutral(
+            .start_neutral_for_caller(
                 &workflows,
                 &NeutralStartRequest {
                     publication: PublicationRef {
@@ -204,6 +223,7 @@ impl Fixture {
                 },
                 &catalog,
                 &handlers,
+                caller,
             )
             .unwrap();
         self.host

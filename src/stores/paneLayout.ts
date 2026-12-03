@@ -538,6 +538,17 @@ function createPaneLayoutStore() {
 			scheduleSave();
 		},
 
+		/** Take a tab out of the split without closing the tab or its session. */
+		removeTabFromSplit(tabId: string): void {
+			if (!this.isSplit()) return;
+			const groupId = this.getGroupForTab(tabId);
+			if (!groupId) return;
+			batch(() => {
+				this.removeTab(groupId, tabId);
+				this.closePaneIfEmpty(groupId);
+			});
+		},
+
 		/** Remove a tab from a group */
 		removeTab(groupId: string, tabId: string): void {
 			setState(

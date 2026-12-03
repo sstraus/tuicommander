@@ -64,13 +64,14 @@ async function setup(mode: "CLI" | "Chat") {
 		mode === "CLI" ? view.container.firstElementChild?.firstElementChild : view.getByLabelText("Chat transcript")
 	) as HTMLDivElement;
 	let top = 0;
+	let height = 2000;
 	Object.defineProperties(viewport, {
 		clientHeight: { value: 400 },
-		scrollHeight: { value: 2000 },
+		scrollHeight: { get: () => height },
 		scrollTop: {
 			get: () => top,
 			set: (value: number) => {
-				top = Math.max(0, Math.min(1600, value));
+				top = Math.max(0, Math.min(height - 400, value));
 			},
 		},
 	});
@@ -85,7 +86,11 @@ async function setup(mode: "CLI" | "Chat") {
 		fireEvent.scroll(viewport);
 	};
 	scroll(1600);
-	return { ...view, viewport, paint, scroll };
+	// Streamed output grows the content without moving scrollTop.
+	const grow = (by: number) => {
+		height += by;
+	};
+	return { ...view, viewport, paint, scroll, grow };
 }
 
 describe.each(["CLI", "Chat"] as const)("mobile %s jump to bottom", (mode) => {
@@ -114,5 +119,18 @@ describe.each(["CLI", "Chat"] as const)("mobile %s jump to bottom", (mode) => {
 		expect(view.queryByRole("button", { name: "Scroll to bottom" })).toBeNull();
 		expect(keys()).toEqual(before);
 		expect(rpc).not.toHaveBeenCalled();
+	});
+
+	it("stays unmounted while following streamed output, catching a jump button that flickers in under a tap", async () => {
+		const view = await setup(mode);
+		// A chunk lands after the follow scroll; that scroll's event is measured
+		// against the taller content before the next frame follows again.
+		view.grow(100);
+		fireEvent.scroll(view.viewport);
+		// Each mount inserts an actionable button in the viewport, which iOS
+		// WebKit treats as hover content and so cancels the concurrent tap's click.
+		expect(view.queryByRole("button", { name: "Scroll to bottom" })).toBeNull();
+		view.paint();
+		expect(view.queryByRole("button", { name: "Scroll to bottom" })).toBeNull();
 	});
 });

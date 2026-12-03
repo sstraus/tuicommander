@@ -66,6 +66,7 @@ fn definition() -> NeutralDefinition {
         collections: BTreeMap::new(),
         loops: BTreeMap::new(),
         forks: BTreeMap::new(),
+        end_output_bindings: BTreeMap::new(),
         output_bindings: BTreeMap::from([(
             "text".into(),
             super::data_binding::DataSource::WorkflowInput {
@@ -259,6 +260,13 @@ fn reusable_save_rejects_stale_writers_native_targets_and_invalid_scripts() {
         b.save_reusable_operation("/project", 0, script(), &catalog, &registry())
             .unwrap_err()
             .contains("stale")
+    );
+    let mut skipped = script();
+    skipped.id.version = 3;
+    assert_eq!(
+        b.save_reusable_operation("/project", 1, skipped, &catalog, &registry())
+            .unwrap_err(),
+        "invalid reusable operation version: expected_version=1, descriptor version=3"
     );
     let mut native = script();
     native.target = None;

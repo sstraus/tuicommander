@@ -372,6 +372,7 @@ export interface AgentRunConfig {
 	command: string;
 	args: string[];
 	model?: string;
+	when_to_use?: string;
 	env: Record<string, string>;
 	is_default: boolean;
 }

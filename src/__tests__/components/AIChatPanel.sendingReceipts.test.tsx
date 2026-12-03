@@ -109,7 +109,7 @@ function snapshot(connectionId: string, attachments: AcpAttachmentSnapshot[] = [
 			mcpStdio: false,
 			mcpHttp: true,
 			mcpSse: false,
-			mcpAcp: true,
+			mcpAcp: false,
 			clientFormElicitation: true,
 			clientBooleanConfig: false,
 			egoHoldVersion: null,
@@ -197,7 +197,15 @@ it("keeps a failed send retryable on its session after the connection is replace
 		]);
 		client.prompt.mockResolvedValueOnce("turn-retried");
 		await chat.retrySending(failed[0].localId);
-		expect(client.prompt).toHaveBeenLastCalledWith(REPLACEMENT, SESSION, "Original payload", [], ROOT, [file]);
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			REPLACEMENT,
+			SESSION,
+			"Original payload",
+			[],
+			ROOT,
+			[file],
+			expect.any(String),
+		);
 	} finally {
 		dispose();
 	}
@@ -242,6 +250,8 @@ it.each(["send", "retry"])("uses the attached connection after failed replay on 
 			action === "retry" ? "Original payload" : "New payload",
 			[],
 			ROOT,
+			[],
+			expect.any(String),
 		);
 		expect(client.prompt).toHaveBeenCalledTimes(2);
 	} finally {
@@ -275,7 +285,8 @@ it("rebinds a failed receipt to the missing-session successor before explicit re
 		client.loadSession.mockRejectedValueOnce({
 			code: "agent_error",
 			operation: "load",
-			message: 'Resource not found: "session not found"',
+			message: "Resource not found",
+			agentCode: -32002,
 		});
 		client.newSession.mockImplementationOnce(async (id: string) => {
 			acpStore.applySnapshot(snapshot(id, [attachment(SUCCESSOR)]));
@@ -285,15 +296,23 @@ it("rebinds a failed receipt to the missing-session successor before explicit re
 		await chat.retrySending(chat.sendingPrompts()[0].localId);
 		expect(chat.sessionId()).toBe(SUCCESSOR);
 		expect(aiChatTabs.ids("global")).toEqual([SUCCESSOR]);
-		expect(client.prompt).toHaveBeenLastCalledWith(REPLACEMENT, SUCCESSOR, "Keep my payload", [], ROOT, [file]);
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			REPLACEMENT,
+			SUCCESSOR,
+			"Keep my payload",
+			[],
+			ROOT,
+			[file],
+			expect.any(String),
+		);
 		expect(chat.sendingPrompts().map((p) => [p.text, p.failed, p.files])).toEqual([["Keep my payload", true, [file]]]);
 	} finally {
 		dispose();
 	}
 });
 
-// Catches: compaction dropping the source tab and stranding its failed receipt.
-it("keeps failed receipts reachable after compaction without automatically sending them", async () => {
+// Catches: compaction dropping the failed receipt, or sending it on its own, or retrying outside the kept session.
+it("keeps failed receipts reachable after compaction in the same session without automatically sending them", async () => {
 	let dispose = () => {};
 	const [repo, setRepo] = createSignal(ROOT);
 	const chat = createRoot((cleanup) => {
@@ -306,28 +325,35 @@ it("keeps failed receipts reachable after compaction without automatically sendi
 		source.capabilities!.egoCompactVersion = 1;
 		acpStore.applySnapshot(source);
 		const file = { name: "source.md", path: "/repo/source.md" };
-		source.attachments[0].activeTurn = { turnId: "stale-source-turn", state: "running", stopReason: null, usage: null };
-		acpStore.applySnapshot(source);
 		client.prompt.mockRejectedValueOnce(new Error("send refused"));
 		await chat.send("Unsent source payload", [], [file]);
 		await settle();
+		const firstKey = client.prompt.mock.calls[0][6];
 		client.compact.mockResolvedValueOnce({
-			sourceSessionId: SESSION,
-			targetSessionId: SUCCESSOR,
+			sessionId: SESSION,
+			compactionId: "compaction-1",
+			sourceSeq: 4,
 			publication: { kind: "published_durably", diagnostic: null },
 		});
-		client.loadSession.mockImplementation(async (id: string, session: string) => {
-			acpStore.applySnapshot(snapshot(id, [attachment(session)]));
-		});
 		await chat.compact();
-		expect(aiChatTabs.ids("global")).toEqual([SUCCESSOR]);
+		expect(chat.sessionId()).toBe(SESSION);
+		expect(aiChatTabs.ids("global")).toEqual([SESSION]);
+		expect(client.loadSession).not.toHaveBeenCalled();
 		expect(client.prompt).toHaveBeenCalledTimes(1);
 		const receipt = chat.sendingPrompts()[0];
 		expect(receipt).toMatchObject({ text: "Unsent source payload", failed: true, files: [file] });
 		setRepo("/repo/other");
 		client.prompt.mockResolvedValueOnce("retry-turn");
 		await chat.retrySending(receipt.localId);
-		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SUCCESSOR, "Unsent source payload", [], ROOT, [file]);
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			CONNECTION,
+			SESSION,
+			"Unsent source payload",
+			[],
+			ROOT,
+			[file],
+			firstKey,
+		);
 	} finally {
 		dispose();
 	}
@@ -360,7 +386,15 @@ it.each(["send", "retry"])("reattaches after a complete snapshot drops the attac
 		if (action === "retry") await chat.retrySending(chat.sendingPrompts()[0].localId);
 		else await chat.send("Original payload");
 		expect(client.loadSession).toHaveBeenLastCalledWith(CONNECTION, SESSION, CHAT_ROOT);
-		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "Original payload", [], ROOT);
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			CONNECTION,
+			SESSION,
+			"Original payload",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 	} finally {
 		dispose();
 	}
@@ -391,7 +425,15 @@ it.each(["recover", "new"])("keeps a pre-session failure reachable after %s with
 		expect(receipt).toMatchObject({ text: "Keep first payload", failed: true, files: [file] });
 		client.prompt.mockResolvedValueOnce("first-retry-turn");
 		await chat.retrySending(receipt.localId);
-		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "Keep first payload", [], ROOT, [file]);
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			CONNECTION,
+			SESSION,
+			"Keep first payload",
+			[],
+			ROOT,
+			[file],
+			expect.any(String),
+		);
 	} finally {
 		dispose();
 	}
@@ -457,6 +499,7 @@ it.each(["new", "recover", "custom"])(
 				[],
 				ROOT,
 				[file],
+				expect.any(String),
 			);
 		} finally {
 			dispose();
@@ -547,7 +590,15 @@ it.each(["delete-last", "host-empty", "host-with-tabs"])(
 			expect(immediate).toEqual([["First payload", false]]);
 			expect(callsBeforeSession).toBe(0);
 			expect(chat.sessionId()).toBe(SUCCESSOR);
-			expect(client.prompt).toHaveBeenCalledExactlyOnceWith(CONNECTION, SUCCESSOR, "First payload", [], ROOT);
+			expect(client.prompt).toHaveBeenCalledExactlyOnceWith(
+				CONNECTION,
+				SUCCESSOR,
+				"First payload",
+				[],
+				ROOT,
+				[],
+				expect.any(String),
+			);
 			expect(chat.sendingPrompts()[0]).toMatchObject({ text: "First payload", failed: false });
 		} finally {
 			dispose();

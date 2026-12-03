@@ -1,6 +1,7 @@
 use super::model::*;
 use super::ownership::resolve_owning_project;
 use super::store::ProgressStore;
+use std::sync::Arc;
 
 /// Is Progress collecting for this agent?
 ///
@@ -161,7 +162,7 @@ pub fn record_hand_off(
 pub(crate) fn session_identity(
     state: &crate::state::AppState,
     session_id: &str,
-) -> (Option<String>, Option<String>) {
+) -> (Option<Arc<str>>, Option<String>) {
     let agent_type = state
         .session_maps
         .session_states

@@ -56,6 +56,7 @@ fn neutral_run_views_present_pending_approval_and_retract_it_after_an_answer() {
             mutation: false,
             resources: Default::default(),
             model_tools: None,
+            hold_resources_for_run: false,
             approval: Some(EffectQuestion {
                 revision: 7,
                 title: "Approve the exact work?".into(),
@@ -131,7 +132,8 @@ fn neutral_run_views_isolate_bad_history_bound_recent_runs_and_read_cached_summa
     for index in 0..55 {
         let id = format!("broken-{index}");
         conn.execute(
-            "INSERT INTO neutral_workflow_runs VALUES (?1,'/project',?1,'broken',1)",
+            "INSERT INTO neutral_workflow_runs(id,project,request_id,request_hash,contract_version)
+             VALUES (?1,'/project',?1,'broken',1)",
             [&id],
         )
         .unwrap();

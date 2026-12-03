@@ -19,6 +19,19 @@ fn journal() -> Journal {
     }
 }
 
+/// No per-terminal limit unless a test sets one.
+fn ask(store: &ProgressStore, q: &NewQuestion) -> Result<(ProgressEntry, i64), String> {
+    super::ask(store, q, usize::MAX)
+}
+
+fn follow_up(
+    store: &ProgressStore,
+    thread_id: i64,
+    question: &str,
+) -> Result<(ProgressEntry, i64, String), String> {
+    super::follow_up(store, thread_id, question, usize::MAX)
+}
+
 fn q<'a>(pty: &'a str, text: &'a str) -> NewQuestion<'a> {
     NewQuestion {
         project: "/p",
@@ -144,6 +157,76 @@ fn follow_up_needs_a_finished_thread_with_a_fork() {
     assert_eq!(thread.thread_id, second.id);
     assert_eq!(thread.turns.len(), 2);
     assert!(thread.running);
+}
+
+// Catches: the running check read outside the inserting transaction, so two
+// concurrent follow-ups both resume one fork and the first loses its cancel handle.
+#[test]
+fn concurrent_follow_ups_start_one_turn() {
+    let j = journal();
+    let (first, turn) = ask(&j.store, &q("t1", "Why?")).unwrap();
+    finish(
+        &j.store,
+        turn,
+        &answer("fork-1", Category::Answer, "Because"),
+    )
+    .unwrap();
+    for round in 0..10 {
+        let barrier = std::sync::Barrier::new(6);
+        let started: Vec<i64> = std::thread::scope(|scope| {
+            let racers: Vec<_> = (0..6)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        follow_up(&j.store, first.id, "And?")
+                            .ok()
+                            .map(|(_, t, _)| t)
+                    })
+                })
+                .collect();
+            racers
+                .into_iter()
+                .filter_map(|r| r.join().unwrap())
+                .collect()
+        });
+        assert_eq!(started.len(), 1, "round {round}: one fork resume at a time");
+        finish(
+            &j.store,
+            started[0],
+            &answer("fork-1", Category::Answer, "x"),
+        )
+        .unwrap();
+    }
+}
+
+// Catches: the per-terminal limit read outside the inserting transaction, so
+// concurrent questions run more forks than the limit allows.
+#[test]
+fn concurrent_questions_respect_the_terminal_limit() {
+    let j = journal();
+    let barrier = std::sync::Barrier::new(6);
+    let started = std::thread::scope(|scope| {
+        let racers: Vec<_> = (0..6)
+            .map(|i| {
+                let barrier = &barrier;
+                let store = &j.store;
+                scope.spawn(move || {
+                    let text = format!("q{i}");
+                    barrier.wait();
+                    super::ask(store, &q("t1", &text), 2).is_ok()
+                })
+            })
+            .collect();
+        racers
+            .into_iter()
+            .map(|r| r.join().unwrap())
+            .filter(|ok| *ok)
+            .count()
+    });
+    assert_eq!(started, 2);
+    assert_eq!(running_count(&j.store, "t1").unwrap(), 2);
+    let refused = super::ask(&j.store, &q("t1", "one more"), 2).unwrap_err();
+    assert!(refused.contains("already running"), "{refused}");
 }
 
 #[test]

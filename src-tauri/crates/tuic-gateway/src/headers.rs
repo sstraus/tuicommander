@@ -57,10 +57,11 @@ fn github(status: u16, h: &HeaderMap, body: &[u8]) -> BudgetObservation {
         ..Default::default()
     };
     let empty = o.remaining == Some(0);
-    // GitHub names secondary limits only in the body (or by `retry-after`).
+    // GitHub names secondary limits only in the body (or by `retry-after`) of a
+    // refusal. A 200 body is content: a PR title may quote the phrase.
     let secondary = contains_ci(body, b"secondary rate limit");
     o.limited = match status {
-        429 | 403 | 200 if secondary => Some(LimitReason::Secondary),
+        429 | 403 if secondary => Some(LimitReason::Secondary),
         // A 200 (GraphQL, or the last REST unit) with nothing left is exhaustion.
         _ if empty && matches!(status, 200..=299 | 403 | 429) => Some(LimitReason::Primary),
         429 => Some(LimitReason::Secondary),
@@ -124,7 +125,7 @@ fn number(h: &HeaderMap, name: &str) -> Option<u32> {
 
 fn epoch(h: &HeaderMap, name: &str) -> Option<SystemTime> {
     let secs: u64 = text(h, name)?.trim().parse().ok()?;
-    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
 fn retry_after(h: &HeaderMap) -> Option<Duration> {

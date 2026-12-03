@@ -123,6 +123,13 @@ impl ToolSearchIndex {
                     action.replace('_', " "),
                     doc.text.as_deref().unwrap_or(&desc)
                 ),
+                // An upstream tool `<server>__<tool_name>` is one word to the
+                // tokenizer (`_` joins words), so its server and tool words are
+                // added separately: otherwise `maccontrol` or `list windows`
+                // never reach `maccontrol__list_windows`.
+                (None, true) if name.contains("__") => {
+                    format!("{} {} {}", name, name.replace('_', " "), desc)
+                }
                 (None, true) => format!("{} {}", name, desc),
             });
 
@@ -216,7 +223,12 @@ impl ToolSearchIndex {
                     .and_then(|action| e.name.strip_suffix(&format!("_{action}")))
                     .unwrap_or(&e.name)
                     .to_lowercase();
-                let tool = usize::from(words.contains(&tool_name));
+                // An upstream tool `<server>__<tool>` answers to its server's name.
+                let server = tool_name.split_once("__").map(|(server, _)| server);
+                let tool = usize::from(
+                    words.contains(&tool_name)
+                        || server.is_some_and(|server| words.iter().any(|w| w == server)),
+                );
                 let action = e.action.as_deref().map_or(0, |action| {
                     let parts: Vec<String> = action.split('_').map(str::to_lowercase).collect();
                     if parts.iter().all(|part| words.contains(part)) {
@@ -394,6 +406,47 @@ mod tests {
         let results = index.search("plugin authoring", 3);
         assert!(!results.is_empty());
         assert_eq!(results[0].name, "plugin_dev_guide");
+    }
+
+    // Catches `search_tools query=<upstream server>` returning nothing: the
+    // tokenizer kept `maccontrol__list_windows` as one word, so neither the
+    // server name nor the tool's own words reached the upstream tools.
+    #[test]
+    fn upstream_server_name_and_tool_words_find_its_tools() {
+        let mut tools = sample_tools();
+        for name in [
+            "maccontrol__do",
+            "maccontrol__help",
+            "maccontrol__list_windows",
+        ] {
+            tools.push(json!({
+                "name": name,
+                "description": "Test tool.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }));
+        }
+        let index = ToolSearchIndex::build(&tools);
+        for query in ["maccontrol", "MacControl"] {
+            let mut names: Vec<_> = index
+                .search(query, 3)
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect();
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                [
+                    "maccontrol__do",
+                    "maccontrol__help",
+                    "maccontrol__list_windows"
+                ],
+                "query: {query}"
+            );
+        }
+        let results = index.search("list windows", 3);
+        assert_eq!(results[0].name, "maccontrol__list_windows");
+        let results = index.search("maccontrol__list_windows", 3);
+        assert_eq!(results[0].name, "maccontrol__list_windows");
     }
 
     #[test]

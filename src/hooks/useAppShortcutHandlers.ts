@@ -235,6 +235,7 @@ export function useAppShortcutHandlers(options: AppShortcutHandlerOptions): Shor
 		},
 		toggleCommandOverview: mdTabsStore.addCommandOverview,
 		openTasks: mdTabsStore.addTasks,
+		openBrowser: () => mdTabsStore.addBrowser("", repositoriesStore.state.activeRepoPath ?? undefined),
 		toggleComposePanel: () => terminalsStore.getActive()?.ref?.toggleCompose(),
 		detachActivityDashboard: () => {
 			if (!isTauri()) return;

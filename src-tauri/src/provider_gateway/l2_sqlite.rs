@@ -51,21 +51,18 @@ fn from_ms(ms: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64)
 }
 
+/// `gql_hash` and `gql_vars` stay in the layout, always empty: GraphQL reads
+/// are not cached, and dropping columns from the UNIQUE key would need a new
+/// layout for no gain.
 fn key_params(k: &CacheKey) -> [String; 7] {
-    let (hash, vars) = k
-        .graphql
-        .as_ref()
-        .map_or((String::new(), String::new()), |g| {
-            (g.query_hash.clone(), g.variables.clone())
-        });
     [
         k.account.account_id.clone(),
         k.account.api_base.to_string(),
         k.method.clone(),
         k.url.clone(),
         k.accept.clone(),
-        hash,
-        vars,
+        String::new(),
+        String::new(),
     ]
 }
 

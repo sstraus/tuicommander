@@ -183,6 +183,33 @@ describe("AgentsTab expert controls", () => {
 		expect(agentConfigsStore.getRunConfigs("claude").some((config) => config.name === "Canceled draft")).toBe(false);
 	});
 
+	// Catches dropping a multiline draft, failing to load it on edit, or failing to remove it.
+	it("saves and clears a run configuration usage note", async () => {
+		await setup();
+		const view = renderExpanded("claude");
+		fireEvent.click(view.getByRole("button", { name: "Add Configuration..." }));
+		fireEvent.input(view.getByRole("textbox", { name: "Configuration name" }), { target: { value: "Review" } });
+		const note = "Independent review\nCheck edge cases";
+		fireEvent.input(view.getByRole("textbox", { name: "When to use (optional)" }), { target: { value: note } });
+		fireEvent.click(view.getByRole("button", { name: "Save" }));
+		const savedProfiles = () => (agentsConfig as AgentsConfig["agents"]).claude?.run_configs;
+		await waitFor(() => {
+			expect(savedProfiles()?.[0]?.when_to_use).toBe(note);
+			expect(view.queryByRole("group", { name: "New run configuration" })).toBeNull();
+		});
+		fireEvent.click(view.getByTitle("More actions"));
+		fireEvent.click(view.getByRole("button", { name: /^Edit$/ }));
+		const editor = view.getByRole("textbox", { name: "When to use (optional)" });
+		expect(editor).toHaveValue(note);
+		fireEvent.input(editor, { target: { value: "" } });
+		fireEvent.click(view.getByRole("button", { name: "Save" }));
+		await waitFor(() => {
+			const profile = savedProfiles()?.[0];
+			expect(profile?.name).toBe("Review");
+			expect(profile).not.toHaveProperty("when_to_use");
+		});
+	});
+
 	// Catches: installed-action migration losing owner state or calling install when pressed.
 	it("keeps installed MCP action pressed and routes its click to removal", async () => {
 		await setup();

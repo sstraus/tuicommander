@@ -269,6 +269,7 @@ mod tests {
             labels: vec![],
             is_draft: false,
             base_ref_name: "main".to_string(),
+            is_cross_repository: false,
             head_ref_oid: String::new(),
             created_at: String::new(),
             updated_at: String::new(),

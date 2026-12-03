@@ -784,7 +784,7 @@ DELETE /worktrees/{branch}?repoPath=/path/to/repo&deleteBranch=true
 ### Getting the configured worktree directory
 
 ```
-GET /worktrees/dir?repo_path=/path/to/repo
+GET /worktrees/dir?repoPath=/path/to/repo
 ```
 
 Returns the directory where worktrees for this repo will be created (based on user config).

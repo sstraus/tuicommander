@@ -92,7 +92,7 @@ fn the_answer_is_filed_without_protocol_markers() {
 #[test]
 fn a_notice_card_is_neither_answer_nor_a_running_turn() {
     let card = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Model changed"},
-        "_meta": {"ego": {"salience": "card"}}});
+        "_meta": {"it.straus.ego/salience": "card"}});
     let updates = vec![user("u1", "Which model?"), agent("m1", "Opus."), card];
     assert_eq!(
         last_exchange(&updates).map(|e| e.answer),

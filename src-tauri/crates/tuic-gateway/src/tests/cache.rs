@@ -30,7 +30,6 @@ fn request(acct: &str, method: Method, effect: Effect) -> GatewayRequest {
         channel: Channel::Visible,
         freshness: Freshness::Default,
         caller: CallerId("test"),
-        graphql: None,
     }
 }
 

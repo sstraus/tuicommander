@@ -31,7 +31,7 @@ import {
 } from "../components/Terminal/canvasTerminalTransport";
 import { DEFLATE_SUBPROTOCOL, FRAME_TAG } from "../components/Terminal/wsFrameCodec";
 import { isTauri } from "../transport";
-import { setRemoteBaseUrlLookup, setRemoteTokenLookup } from "../transportRuntime";
+import { notifyRemoteConnectionChange, setRemoteBaseUrlLookup, setRemoteTokenLookup } from "../transportRuntime";
 
 /**
  * Build the bytes `mcp_http::ws_compression` puts on a negotiated socket: one
@@ -738,11 +738,50 @@ describe("canvasTerminalTransport", () => {
 				expect(rpc).toHaveBeenCalledWith("write_to_pty", { sessionId: "sess-9", data: "ls\r" }, "conn-1");
 			});
 
-			// Not connected, or connected but unauthenticated: there is no URL to
-			// open, and retrying would spin against a daemon answering 401.
-			it("refuses to open a socket for a connection that is not connected", async () => {
-				const transport = new WsTransport("sess-9", "conn-gone");
-				await expect(transport.subscribe(vi.fn())).rejects.toThrow("not connected");
+			// At boot a remote tab mounts before the first status push. The stream
+			// must open when the push brings the URL, not fail for good; before it,
+			// no socket opens, because a daemon without a token answers 401.
+			// Catches: connect() refusing permanently when it runs before the push (#3166-6e11).
+			it("waits for the connected push before it opens the remote socket", async () => {
+				let late: string | undefined;
+				setRemoteBaseUrlLookup((id) => (id === "conn-late" ? late : undefined));
+				const transport = new WsTransport("sess-9", "conn-late");
+				let settled = false;
+				const subscribed = transport.subscribe(vi.fn()).then(() => {
+					settled = true;
+				});
+				await vi.advanceTimersByTimeAsync(60_000);
+				notifyRemoteConnectionChange("conn-late");
+				notifyRemoteConnectionChange("conn-other");
+				await Promise.resolve();
+				expect(wsInstances).toHaveLength(0);
+				expect(settled).toBe(false);
+
+				late = "http://late.test:9877";
+				notifyRemoteConnectionChange("conn-late");
+				await vi.waitFor(() => expect(wsInstances).toHaveLength(1));
+				wsInstances[0].onopen!();
+				await subscribed;
+				expect(MockWebSocket.lastUrl).toContain("ws://late.test:9877/sessions/sess-9/stream?format=grid");
+
+				// One wait, one socket: a later push opens nothing more.
+				notifyRemoteConnectionChange("conn-late");
+				await Promise.resolve();
+				expect(wsInstances).toHaveLength(1);
+			});
+
+			// Catches: a closed tab still opening a socket when its connection comes up.
+			it("opens no socket after unsubscribe while it waits for the connection", async () => {
+				let late: string | undefined;
+				setRemoteBaseUrlLookup((id) => (id === "conn-late" ? late : undefined));
+				const transport = new WsTransport("sess-9", "conn-late");
+				const subscribed = transport.subscribe(vi.fn());
+				transport.unsubscribe();
+				await subscribed;
+
+				late = "http://late.test:9877";
+				notifyRemoteConnectionChange("conn-late");
+				await Promise.resolve();
 				expect(wsInstances).toHaveLength(0);
 			});
 

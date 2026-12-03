@@ -23,6 +23,7 @@ fn intent(
         },
         EffectPreparation {
             model_tools: None,
+            hold_resources_for_run: false,
             mutation: true,
             resources: BTreeSet::from(["owned-test-file".into()]),
             approval: deadline.map(|deadline_ms| EffectQuestion {

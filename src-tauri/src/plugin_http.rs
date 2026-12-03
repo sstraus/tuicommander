@@ -203,6 +203,7 @@ pub async fn plugin_http_fetch(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn plugin_http_fetch_impl(
     state: &std::sync::Arc<crate::AppState>,
     url: String,

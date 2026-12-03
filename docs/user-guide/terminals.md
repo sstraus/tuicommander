@@ -156,7 +156,7 @@ Drag tabs to reorder them. Visual drop indicators show where the tab will land.
 | Orange pulsing dot | Question — agent needs user input |
 | Red pulsing dot | Error — API error or agent stuck |
 | Question icon | Agent is asking a question |
-| Progress bar | Operation in progress (OSC 9;4). An indeterminate report (state 3) fills the tab width |
+| Progress bar | Reported operation percentage (OSC 9;4). Indeterminate reports do not show a bar; the activity dot shows whether the agent is working |
 | Amber gradient | Session created via HTTP/MCP (remote session) |
 
 Final API failures keep the red Error dot even when the agent prints a completion summary or returns to idle. Optional auto-retry (run by the backend, so it also works for mobile and headless sessions) sends up to three `continue` commands (after 5, 15 and 30 seconds); an idle agent that does not resume stays red. A retry that falls due while the session still reads busy waits and rechecks every 5 seconds instead of being dropped. Native provider retry countdowns do not count as final failures. Actual resumed work clears the error, and the next successful idle turn returns to Done.
@@ -261,6 +261,8 @@ Drag a tab from the tab bar, or from the tab strip of a pane, into the terminal 
 
 Without a split, the whole terminal area is one pane: drop on an edge to create the first split next to the tab on screen. When a pane cannot split again, its edges act as its center. A pane that loses its last tab closes.
 
+To take one terminal out of a split, right-click inside it or on its tab in the top bar and choose **Remove from Split**. The session stays open as a separate tab, and any other split panes stay in place.
+
 ### Navigating Split Panes
 
 - **Alt+←/→** — Switch between vertical panes
@@ -328,7 +330,7 @@ Also accessible via the "Search Terminals" command in the palette.
 
 - **Copy:** Select text in the terminal, then `Cmd+C`. A "Copied to clipboard" confirmation appears in the status bar. Multi-line Claude messages paste as clean text: the repeated `▎` visual gutter is removed while bullets, numbering, and indentation are preserved. Inside such a quote, rows that Claude broke only to fit the terminal width are joined back into one paragraph, so pasting into Slack or an email keeps whole sentences. Blank rows, list items and deeper indents keep their own line, and a quote that never reaches the terminal edge is copied exactly as shown.
   Claude prompt selections also remove the first `❯ ` marker and the two-column continuation margin. Width-supported wraps join, while short typed lines and additional content indentation remain. A glyph pasted inside the prompt remains part of the text. Composer cleanup applies only when the selection starts at column zero of the first composer row. Selecting body text or a VT soft-wrap continuation preserves literal markers and indentation.
-- **Paste:** `Cmd+V` writes clipboard content to the active terminal. Text takes priority when a copied Chat selection or other rich content also includes an image. Screenshot-only pastes and copied image filenames from Finder still send Ctrl+V so terminal agents can attach the image. A paste with no text and no image, such as a file copied in Finder, also sends Ctrl+V, so the agent reads the file from the clipboard itself.
+- **Paste:** `Cmd+V` writes clipboard content to the active terminal. Text takes priority when a copied Chat selection or other rich content also includes an image. Screenshot-only pastes and copied image filenames from Finder still send Ctrl+V so terminal agents can attach the image. A paste with no text and no image, such as a file copied in Finder, also sends Ctrl+V, so the agent reads the file from the clipboard itself. In a session that runs on a remote machine, the agent cannot read this machine's clipboard: a PNG, JPEG, WebP or GIF paste is uploaded to the session's attachments folder on that host, and its path is pasted instead, so every agent can read it. If the upload fails, a toast shows the error and nothing is pasted.
 
 ### Copy on Select
 
@@ -357,6 +359,7 @@ File paths appearing in terminal output are automatically detected and become cl
 Paths are validated against the filesystem before becoming clickable — existing files and directories show as links. Directory links open the File Browser at that directory; file links open the usual viewer or editor. Tilde paths expand to the home directory, and relative paths resolve from the terminal working directory. A path removed before opening shows a short notification instead of an empty tab.
 Sentence periods after a printed path are not part of the link. Dots inside file and directory names remain part of the path.
 Absolute paths can point outside a registered repository, including files in hidden directories.
+An editor tab opened for one of these files stays in the repository where you opened it.
 
 Recognized extensions include: `.rs`, `.ts`, `.tsx`, `.js`, `.jsx`, `.py`, `.go`, `.java`, `.css`, `.html`, `.json`, `.yaml`, `.toml`, `.sql`, and many more.
 
@@ -427,7 +430,7 @@ The Compose panel can leave work for an agent without steering its current turn:
   or use **Clear all** to discard all waiting entries, including TUIC notices.
   Removing a mail notice does not delete the peer message from its inbox.
 
-The Compose **N queued** list has a labelled **Cancel** action for each item and keeps **Clear all**. Supported items also show **Steer**, which uses the same backend delivery as Session Chat Send now. Claude, Codex and ego all interrupt the current request before submitting the selected text. There is no busy-queue fallback. Steer is hidden while a native question waits.
+The Compose **N queued** list has a labelled **Cancel** action for each item and keeps **Clear all**. Supported items also show **Steer**, which uses the same backend delivery as Session Chat Send now. Claude, Codex and ego all interrupt the current request before submitting the selected text. There is no busy-queue fallback. Steer is hidden while a native question waits. Background completions held for Codex remain readable and cancellable, but cannot steer or send on idle, even if a different agent takes over the terminal.
 
 Queueing is available only for detected agent sessions, not plain shells.
 
@@ -514,7 +517,7 @@ returns to the shell prompt. This terminal protocol is separate from ACP retry.
 
 ### Copying marked answers
 
-Terminal selection copy, AI Chat answer buttons (desktop and mobile), and the Answers view omit the leading `💬` protocol marker. List prefixes and emoji inside prose or fenced examples stay in the copied text.
+CLI selection copy and the Answers view omit leading `💬` protocol markers but leave inline emoji literal. Terminal Chat shows its green answer rail for a marker anywhere in an assistant prose line or list item. Chat hides the marker in the reply and omits it from copied assistant messages, while keeping markers in code and Markdown blockquotes.
 
 ### Spaces at terminal wrap points
 
@@ -534,7 +537,7 @@ Mobile dictation edits the visible composer. On its first edit, the composer rec
 
 In session Chat, a Claude slash-command user message shows its command name and arguments. Complete command envelopes are presentation metadata; quoted or incomplete XML remains literal text. The Copy action retains the original transcript text.
 
-Terminal Chat removes a pending prompt bubble when the native transcript records its receipt, including prompts that the view truncates or redacts. The view keeps pending prompts in send order.
+Terminal Chat removes a pending prompt bubble when the native transcript records its receipt, including prompts that the view truncates or redacts. If an older host joined a child-idle notice to the start of the submitted prompt, Chat keeps the original transcript entry and removes the duplicate Pending bubble. A separate notice does not acknowledge the prompt. The view keeps pending prompts in send order.
 
 ### Recall a host-owned pending prompt
 

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use http::HeaderMap;
 
-use crate::budget::BudgetBook;
+use crate::budget::{BucketConfig, BudgetBook, Reservation};
 use crate::cache::{Cache, CachePolicy, Fetched};
 use crate::failure::{FailureMemory, LimitHit, LimitKey};
 use crate::headers;
@@ -19,9 +19,37 @@ use crate::ports::{Clock, SignalSink, Transport};
 use crate::routes::Route;
 
 /// Bytes of a response body that header parsing may read (secondary-limit text).
-const BODY_PREFIX: usize = 512;
+pub(crate) const BODY_PREFIX: usize = 512;
 
 pub(crate) type Flight = Result<Fetched, GatewayError>;
+
+/// A reservation that returns its units when the call is dropped before it
+/// settles (a cancelled write waiting for its slot or for the wire), so a
+/// dropped caller never holds quota in flight forever.
+pub(crate) struct Held<'a> {
+    budgets: &'a BudgetBook,
+    reservation: Option<Reservation>,
+}
+
+impl Held<'_> {
+    /// The request was sent and billed.
+    pub(crate) fn complete(mut self) {
+        if let Some(r) = self.reservation.take() {
+            self.budgets.complete(r);
+        }
+    }
+
+    /// The request spent nothing.
+    pub(crate) fn cancel(self) {}
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if let Some(r) = self.reservation.take() {
+            self.budgets.cancel(r);
+        }
+    }
+}
 
 pub(crate) struct Core<T> {
     pub(crate) clock: Arc<dyn Clock>,
@@ -38,8 +66,43 @@ impl<T: Transport> Core<T> {
         (req.account.clone(), route.bucket.clone())
     }
 
+    /// The bucket's state, its local limits configured first so admission
+    /// and the snapshot see them from the bucket's first request.
     pub(crate) fn bucket_state(&self, req: &GatewayRequest, route: &Route) -> BucketState {
+        let cfg = BucketConfig::for_bucket(req.provider, &req.account, &route.bucket);
+        self.budgets.configure(&req.account, &route.bucket, cfg);
         self.state_of(&Self::limit_key(req, route))
+    }
+
+    /// Reserve one unit, waiting out the account's write slot. Only a write
+    /// on a write route is spaced, the same test that raises a write signal.
+    pub(crate) async fn reserve(
+        &self,
+        req: &GatewayRequest,
+        route: &Route,
+    ) -> Result<Held<'_>, GatewayError> {
+        let effect = if req.effect == Effect::Write && route.effect == Effect::Write {
+            Effect::Write
+        } else {
+            Effect::Read
+        };
+        let reservation = self
+            .budgets
+            .reserve(&req.account, &route.bucket, 1, effect)
+            .map_err(|d| GatewayError::RateLimited {
+                bucket: route.bucket.clone(),
+                retry_at: self.clock.wall() + d.retry_after.unwrap_or(policy::LIMITED_RETRY),
+                reason: LimitReason::Unknown,
+            })?;
+        let delay = reservation.delay;
+        let held = Held {
+            budgets: &self.budgets,
+            reservation: Some(reservation),
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        Ok(held)
     }
 
     pub(crate) fn state_of(&self, key: &LimitKey) -> BucketState {
@@ -130,20 +193,10 @@ impl<T: Transport> Core<T> {
     /// One wire exchange: reserve a unit, fetch, then teach budget and
     /// failure memory what the response said.
     pub(crate) async fn send(&self, req: &GatewayRequest, route: &Route) -> Flight {
-        let reservation = self
-            .budgets
-            .reserve(&req.account, &route.bucket, 1)
-            .map_err(|d| GatewayError::RateLimited {
-                bucket: route.bucket.clone(),
-                retry_at: self.clock.wall() + d.retry_after.unwrap_or(policy::LIMITED_RETRY),
-                reason: LimitReason::Unknown,
-            })?;
-        if !reservation.delay.is_zero() {
-            tokio::time::sleep(reservation.delay).await;
-        }
+        let reservation = self.reserve(req, route).await?;
         let policy = CachePolicy {
             ttl_base: route.ttl.base_ttl(),
-            cacheable: req.identified_read(),
+            cacheable: req.identified_read() && route.cacheable,
         };
         let host = req.url.host_str().unwrap_or_default();
         let fetched = match self
@@ -153,27 +206,28 @@ impl<T: Transport> Core<T> {
         {
             Ok(f) if f.billable => f,
             Ok(f) => {
-                self.budgets.cancel(reservation); // a 304 or a cache hit spends nothing
+                reservation.cancel(); // a 304 or a cache hit spends nothing
                 return Ok(f);
             }
             Err(e) => {
-                self.budgets.cancel(reservation);
+                reservation.cancel();
                 if matches!(e, GatewayError::Transport(_)) {
                     self.failures.record_transport_failure(host);
                 }
                 return Err(e);
             }
         };
-        self.budgets.complete(reservation);
+        reservation.complete();
         let prefix = &fetched.body[..fetched.body.len().min(BODY_PREFIX)];
         self.learn(req, route, fetched.status, &fetched.headers, prefix)?;
-        if (200..300).contains(&fetched.status) {
-            if req.effect == Effect::Write && route.effect == Effect::Write {
-                let signal = Signal::from_write(req.account.clone(), route);
-                self.cache.apply(&signal).await;
-                if let Some(sink) = self.sink.get() {
-                    sink.on_signal(&signal);
-                }
+        if (200..300).contains(&fetched.status)
+            && req.effect == Effect::Write
+            && route.effect == Effect::Write
+        {
+            let signal = Signal::from_write(req.account.clone(), route);
+            self.cache.apply(&signal).await;
+            if let Some(sink) = self.sink.get() {
+                sink.on_signal(&signal);
             }
         }
         Ok(fetched)

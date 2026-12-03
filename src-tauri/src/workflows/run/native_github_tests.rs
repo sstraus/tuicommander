@@ -315,3 +315,263 @@ fn github_literal_remote_overrides_host_rewrites_for_fetch_and_push() {
         "Competing exact Git URL rewrite refuses native publication"
     );
 }
+
+// Catches a local gateway refusal being persisted as an uncertain write.
+#[tokio::test]
+async fn native_publication_persists_pre_http_shed_as_definite_failure() {
+    use super::neutral_execution::NeutralStatus;
+    use axum::{Json, Router, routing::any};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let f = Fixture::new();
+    let path = f.context.workspace_path();
+    let (commit, tree) = super::check::staged_artifact(path).unwrap();
+    git_output(
+        path,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/fixture/shed.git",
+        ],
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    *f.state.github.token.write() = Some(format!(
+        "test-native-shed-loopback:{}",
+        listener.local_addr().unwrap().port()
+    ));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    let reset = (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 60)
+        .to_string();
+    let router = Router::new().fallback(any(
+        move |method: axum::http::Method, uri: axum::http::Uri| {
+            let record = Arc::clone(&record);
+            let reset = reset.clone();
+            let sha = commit.clone();
+            async move {
+                record
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), uri.path().to_owned()));
+                (
+                    [
+                        ("x-ratelimit-limit", "100".to_owned()),
+                        ("x-ratelimit-remaining", "10".to_owned()),
+                        ("x-ratelimit-reset", reset),
+                    ],
+                    Json(json!({"head":{"sha":sha,"repo":{"full_name":"fixture/shed"}}})),
+                )
+            }
+        },
+    ));
+    let run = f.start(
+        "publication.github",
+        json!(GitHubRequest {
+            account: crate::github::github_com_account(&f.state).id,
+            repository: "fixture/shed".into(),
+            commit: git_output(path, &["rev-parse", "HEAD"]).unwrap(),
+            tree,
+            source_intent: None,
+            action: GitHubAction::ClosePr { number: 9 },
+        }),
+    );
+    let test = async {
+        let waiting = f.dispatch(&run).await;
+        let key = waiting
+            .effects
+            .values()
+            .next()
+            .expect("native approval")
+            .key
+            .clone();
+        assert!(!waiting.effect(&key).unwrap().dispatched);
+        let approved = f.approve(&waiting);
+        f.dispatch(&approved).await;
+        let recorded = f.owner.store.neutral_execution(&run.run.id).unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("GET".into(), "/repos/fixture/shed/pulls/9".into())],
+            "the prerequisite read reached HTTP but the write did not"
+        );
+        let observed = recorded
+            .effect(&key)
+            .unwrap()
+            .observation
+            .as_ref()
+            .expect("durable effect observation");
+        let EffectObservation {
+            stopped: true,
+            outcome:
+                EffectOutcome::Completed {
+                    result: NeutralResult::Failed { diagnostic },
+                },
+        } = observed
+        else {
+            panic!("expected stopped and definitively failed effect: {observed:?}");
+        };
+        let payload: Value = serde_json::from_str(
+            diagnostic
+                .strip_prefix("rate-limit:")
+                .expect("gateway diagnostic"),
+        )
+        .unwrap();
+        assert_eq!(payload["kind"], "shed");
+        assert!(payload["message"].as_str().unwrap().contains("Tight"));
+        let now = super::store::now_ms();
+        assert!(now < recorded.deadline_ms);
+        assert!(
+            matches!(recorded.status, NeutralStatus::Failed { .. }),
+            "workflow did not fail before its deadline: {:?}",
+            recorded.status
+        );
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(10), test) => result.expect("native publication fixture timed out"),
+        result = axum::serve(listener, router) => panic!("loopback fixture stopped: {result:?}"),
+    }
+}
+
+// Catches a sent ClosePr write (lost reply, failed read-back) recorded as a
+// definite refusal, or repeated on redispatch.
+#[derive(Clone, Copy, Debug)]
+enum ClosePrFailure {
+    LostPatchReply,
+    ReadBackNotFound,
+}
+
+#[tokio::test]
+async fn close_pr_lost_patch_reply_stays_uncertain_without_repeating_patch() {
+    exercise_close_pr_uncertainty(ClosePrFailure::LostPatchReply).await;
+}
+
+#[tokio::test]
+async fn close_pr_failed_readback_stays_uncertain_without_repeating_patch() {
+    exercise_close_pr_uncertainty(ClosePrFailure::ReadBackNotFound).await;
+}
+
+async fn exercise_close_pr_uncertainty(failure: ClosePrFailure) {
+    use super::neutral_runtime::NeutralHost;
+    use axum::{
+        Json, Router,
+        body::Body,
+        http::{Method, StatusCode, Uri},
+        response::IntoResponse,
+        routing::any,
+    };
+    use serde_json::json;
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    let f = Fixture::new();
+    let path = f.context.workspace_path();
+    let (commit, tree) = super::check::staged_artifact(path).unwrap();
+    git_output(
+        path,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/fixture/uncertainty.git",
+        ],
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Use a separate loopback marker: these PATCHes must stay Interactive.
+    *f.state.github.token.write() = Some(format!(
+        "test-native-uncertain-loopback:{}",
+        listener.local_addr().unwrap().port()
+    ));
+    let seen = Arc::new(Mutex::new((Vec::new(), false)));
+    let router = Router::new().fallback(any({
+        let seen = Arc::clone(&seen);
+        let sha = commit.clone();
+        move |method: Method, uri: Uri, body: bytes::Bytes| {
+            let seen = Arc::clone(&seen);
+            let sha = sha.clone();
+            async move {
+                assert_eq!(uri.path(), "/repos/fixture/uncertainty/pulls/9");
+                let mut record = seen.lock().unwrap();
+                record.0.push(method.clone());
+                if method == Method::PATCH {
+                    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"state":"closed"}));
+                    record.1 = true; // Commit the simulated provider mutation before replying.
+                    return match failure {
+                        ClosePrFailure::LostPatchReply => {
+                            let chunks = [Ok(bytes::Bytes::from_static(b"{")), Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "fixture cut PATCH response"))];
+                            (StatusCode::OK, Body::from_stream(futures_util::stream::iter(chunks))).into_response()
+                        }
+                        ClosePrFailure::ReadBackNotFound => Json(json!({"state":"closed"})).into_response(),
+                    };
+                }
+                assert_eq!(method, Method::GET);
+                if record.1 {
+                    return (StatusCode::NOT_FOUND, Json(json!({"message":"fixture read-back unavailable"}))).into_response();
+                }
+                Json(json!({"state":"open","head":{"sha":sha,"repo":{"full_name":"fixture/uncertainty"}}})).into_response()
+            }
+        }
+    }));
+    let run = f.start(
+        "publication.github",
+        json!(GitHubRequest {
+            account: crate::github::github_com_account(&f.state).id,
+            repository: "fixture/uncertainty".into(),
+            commit,
+            tree,
+            source_intent: None,
+            action: GitHubAction::ClosePr { number: 9 },
+        }),
+    );
+    let test = async {
+        let waiting = f.dispatch(&run).await;
+        let effect = waiting.effects.values().next().expect("native approval");
+        assert!(!effect.dispatched && effect.question.is_some());
+        let key = effect.key.clone();
+        f.dispatch(&f.approve(&waiting)).await;
+        let recorded = f.owner.store.neutral_execution(&run.run.id).unwrap();
+        let effect = recorded.effect(&key).unwrap();
+        let observation = effect.observation.as_ref().expect("persisted observation");
+        let EffectObservation {
+            stopped: true,
+            outcome: EffectOutcome::Uncertain { diagnostic },
+        } = observation
+        else {
+            panic!("expected persisted uncertainty after PATCH: {observation:?}");
+        };
+        match failure {
+            ClosePrFailure::LostPatchReply => assert_ne!(diagnostic, ""),
+            ClosePrFailure::ReadBackNotFound => assert!(
+                diagnostic.contains("fixture read-back unavailable"),
+                "{diagnostic}"
+            ),
+        }
+        let expected = match failure {
+            ClosePrFailure::LostPatchReply => vec![Method::GET, Method::PATCH],
+            ClosePrFailure::ReadBackNotFound => vec![Method::GET, Method::PATCH, Method::GET],
+        };
+        assert_eq!(*seen.lock().unwrap(), (expected.clone(), true));
+        f.dispatch(&recorded).await;
+        let reconciled = f.host.reconcile(effect.clone()).await.unwrap_err();
+        assert!(reconciled.contains("no operation repeated"), "{reconciled}");
+        let again = f.owner.store.neutral_execution(&run.run.id).unwrap();
+        assert_eq!(
+            again.effect(&key).unwrap().observation.as_ref(),
+            Some(observation)
+        );
+        assert_eq!(*seen.lock().unwrap(), (expected, true));
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(10), test) => result.expect("ClosePr fixture timed out"),
+        result = axum::serve(listener, router) => panic!("loopback fixture stopped: {result:?}"),
+    }
+}

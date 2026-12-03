@@ -1,0 +1,1 @@
+{"path":"src/secretForm.test.tsx","blob_sha256":"696236dc75fa358baceaa4d6ec5ef603e20125675db7e9a609b50b8abad4ebde","cases":[["loads and submits the nonce form through the authenticated browser router",17,1,null],["copies and opens only the backend-issued native form URL",68,1,null]]}

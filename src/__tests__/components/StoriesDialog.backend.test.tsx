@@ -59,7 +59,7 @@ it("keeps Wiz provenance visible and refuses native reads when the connector is 
 	expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "story_action_command")).toHaveLength(1);
 });
 
-it("approves the displayed global installation only after an explicit click", async () => {
+it("approves the displayed installation only after an explicit click and dismisses its popover on success", async () => {
 	vi.mocked(invoke).mockImplementation(async (_command, args) => {
 		if (!args || _command !== "story_action_command") return null;
 		const action = (args as { action: { action: string } }).action;
@@ -86,6 +86,8 @@ it("approves the displayed global installation only after an explicit click", as
 			},
 		}),
 	);
+	await waitFor(() => expect(screen.queryByRole("region", { name: "Story backend details" })).toBeNull());
+	expect(screen.getByRole("button", { name: "Story backend details" })).toHaveFocus();
 });
 
 it("refreshes backend identity and capabilities when the project changes", async () => {
@@ -225,6 +227,23 @@ it("keeps backend details collapsed beside Workflows and restores focus on Escap
 	expect(screen.queryByRole("region", { name: "Story backend details" })).toBeNull();
 	expect(toggle).toHaveAttribute("aria-expanded", "false");
 	expect(toggle).toHaveFocus();
+});
+
+it("dismisses backend details on an outside click without closing Stories", async () => {
+	vi.mocked(invoke).mockImplementation(async (_command, args) => {
+		if ((args as { action?: { action: string } } | undefined)?.action?.action === "backend_status")
+			return { type: "backend_status", value: wiz };
+		return null;
+	});
+	const close = vi.fn();
+	render(() => <StoriesDialog project="/repo" onClose={close} />);
+	const toggle = await screen.findByRole("button", { name: "Story backend details" });
+	fireEvent.click(toggle);
+	fireEvent.pointerDown(screen.getByRole("region", { name: "Story backend details" }));
+	expect(toggle).toHaveAttribute("aria-expanded", "true");
+	fireEvent.pointerDown(screen.getByRole("button", { name: "Workflows" }));
+	expect(toggle).toHaveAttribute("aria-expanded", "false");
+	expect(close).not.toHaveBeenCalled();
 });
 
 // Catches: the central modal Escape handler closing the dialog instead of just its disclosure.

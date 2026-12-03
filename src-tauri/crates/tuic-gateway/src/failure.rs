@@ -7,7 +7,7 @@
 //! every decision is deterministic in tests.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::model::{AccountKey, BucketId, Channel, Effect, LimitReason};
@@ -26,6 +26,9 @@ pub const TRANSPORT_MULTIPLIER: f64 = 2.0;
 pub const LIMIT_DEFAULT_WAIT: Duration = Duration::from_secs(60);
 /// Cap on the repeated-hit back-off.
 pub const LIMIT_MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
+/// Cap on a provider-stated wait (`retry-after`, reset): a hostile or buggy
+/// value must not overflow the clock arithmetic.
+pub const LIMIT_MAX_STATED: Duration = Duration::from_secs(24 * 60 * 60);
 /// Jitter factor range applied to repeated hits.
 pub const JITTER_MIN: f64 = 0.7;
 pub const JITTER_MAX: f64 = 1.3;
@@ -121,9 +124,10 @@ impl FailureMemory {
             .retry_after
             .or_else(|| hit.reset.and_then(|r| r.duration_since(wall).ok()))
             .filter(|d| !d.is_zero())
-            .unwrap_or(LIMIT_DEFAULT_WAIT);
+            .unwrap_or(LIMIT_DEFAULT_WAIT)
+            .min(LIMIT_MAX_STATED);
 
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = st.limits.entry(key.clone()).or_default();
         entry.hits = entry.hits.saturating_add(1);
         let wait = if entry.hits == 1 {

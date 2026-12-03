@@ -92,23 +92,73 @@
 }
 
 .chatTab {
+  position: relative;
   display: flex;
   align-items: center;
-  min-width: 0;
+  flex: 0 1 auto;
+  min-width: 6rem;
+  max-width: 100%;
   border-radius: var(--radius-sm);
   background: var(--bg-tertiary);
 }
 
-.chatTabActive {
-  background: var(--bg-highlight);
-  box-shadow: inset 0 -2px var(--accent);
+@media (hover: hover) {
+  .chatTab {
+    padding-inline-end: var(--tab-close-end-gutter);
+  }
 }
 
+.chatTabActive {
+  background: var(--bg-highlight);
+}
 
-.chatTab button:first-child {
+.chatTabActive::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 2px;
+  z-index: 1;
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.chatTab .chatTabButton,
+.chatTab .chatTabInput {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.chatTab .chatTabButton {
+  justify-content: flex-start;
+}
+
+.chatTabTitle {
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 150px;
+}
+
+.chatTabIndicator {
+  box-sizing: border-box;
+  flex: 0 0 8px;
+  height: 8px;
+  border: 1px solid var(--fg-muted);
+  border-radius: 50%;
+}
+
+.chatTabIndicator[data-activity="idle"] {
+  border-color: var(--success);
+  background: var(--success);
+}
+
+.chatTabIndicator[data-activity="awaiting"] {
+  border-color: var(--warning);
+  border-radius: 2px;
+  background: var(--warning);
+}
+
+.chatTabIndicator[data-activity="busy"] {
+  border: 2px dotted var(--accent);
 }
 
 .newChatTab {
@@ -150,6 +200,16 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+/* Keep a visible thumb in the detached WebView even with macOS overlay scrollbars. */
+:global(.panel-ai-chat) .messageList::-webkit-scrollbar {
+  width: 8px;
+}
+
+:global(.panel-ai-chat) .messageList::-webkit-scrollbar-thumb {
+  background: var(--fg-muted);
+  border-radius: var(--radius-md);
 }
 
 .messageList, .messageList * {
@@ -250,7 +310,15 @@
   opacity: 1;
 }
 
-.messageList > * {
+.transcriptContent {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  gap: inherit;
+  min-width: 0;
+}
+
+.transcriptContent > * {
   flex-shrink: 0;
 }
 
@@ -293,10 +361,10 @@
 
 .assistantMsg.intermediateMsg {
   color: var(--fg-primary);
-  font-size: var(--font-sm, 0.875em);
+  font-size: var(--font-base);
 }
 
-/* Keep the intermediate size preference without reducing prose contrast. */
+/* A later tool call must not shrink prose that is already on screen. */
 .assistantMsg.intermediateMsg :global(#markdown-content) {
   color: inherit;
   font-size: inherit;
@@ -726,6 +794,16 @@
   animation: pulse 1s ease-in-out infinite;
 }
 
+/* Paused waits for the user: the warning colour without the running pulse. */
+.toolCallPaused {
+  background: var(--warning);
+}
+
+/* Cancelled is neither success nor failure. */
+.toolCallCancelled {
+  background: var(--fg-muted);
+}
+
 @keyframes pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.4; }
@@ -804,6 +882,28 @@
   font-size: var(--font-sm);
   color: var(--fg-primary);
   margin-bottom: 6px;
+}
+
+.approvalDescription {
+  font-size: var(--font-sm);
+  color: var(--fg-secondary);
+  margin-bottom: 6px;
+}
+
+.approvalSubject {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: baseline;
+  font-family: var(--font-mono);
+  font-size: var(--font-sm);
+  color: var(--fg-primary);
+  margin-bottom: 6px;
+  overflow-wrap: anywhere;
+}
+
+.approvalSubjectCwd {
+  color: var(--fg-muted);
 }
 
 .approvalActions {
@@ -996,15 +1096,7 @@
 }
 
 
-/* Public reasoning while the active ACP turn waits for its answer. */
-.transientReasoning {
-  color: var(--fg-muted);
-  font-size: var(--font-sm);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-/* Retained thought disclosure for PTY transcripts. */
+/* Retained thought disclosure. */
 .reasoningDisclosure {
   margin: 4px 0;
   border-left: 2px solid var(--border);
@@ -1186,6 +1278,10 @@
 
 /* ── Provider retry status ─────────────────────────────── */
 .providerRetry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
   padding: 4px 8px;
   border-left: 2px solid var(--warning);
   color: var(--warning);
@@ -1254,6 +1350,13 @@
 
 .messageList[data-terminal-chat] [data-answer-card] {
   padding: 12px 16px;
+}
+
+/* Hover-only actions must not reserve a blank row under every one-line status message. */
+.messageList[data-terminal-chat]:not(.mobileTranscript) .assistantMsg > .replyActions {
+  position: absolute;
+  top: 0;
+  right: 0;
 }
 
 .messageList[data-terminal-chat]:not(.mobileTranscript) [data-answer-card] .replyActions {
@@ -1360,7 +1463,30 @@
 .repoContext { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--fg-secondary); font-size: var(--font-xs); }
 .repoContext > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .repoContext strong { color: var(--fg-primary); font-weight: 600; }
-.contextUsage { min-width: 0; }
+.contextDisclosure { position: relative; }
+.contextDisclosure > summary { cursor: pointer; list-style: none; }
+.contextDisclosure > summary::-webkit-details-marker { display: none; }
+.contextPopup {
+  position: absolute;
+  inset-inline-start: 0;
+  bottom: calc(100% + 4px);
+  z-index: 3;
+  display: grid;
+  gap: 8px;
+  box-sizing: border-box;
+  width: min(250px, 62vw);
+  padding: 12px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--fg-primary);
+}
+.contextFigures { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.contextPopup progress { width: 100%; accent-color: var(--accent); }
+.contextActions { display: grid; padding-top: 6px; border-top: 1px solid var(--border); }
+.contextActions button { justify-content: flex-start; }
+.goalBanner { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; text-align: start; }
+.goalDetails { min-width: 0; overflow-wrap: anywhere; max-height: 7em; overflow-y: auto; }
 
 /* The header contains shared desktop/touch targets without clipping. */
 .tidyHeader {
@@ -1422,6 +1548,30 @@
 .editDiffNew { background: color-mix(in srgb, var(--success) 12%, var(--bg-primary)); }
 .editDiffOld > span, .editDiffNew > span { display: block; padding: 4px 8px 0; font-size: var(--font-xs); font-weight: 600; }
 .editDiff pre { margin: 0; padding: 4px 8px 8px; white-space: pre; tab-size: 4; font: var(--font-sm)/1.5 var(--font-mono); color: var(--fg-primary); }
+
+/* ACP v2 diff: the changed files, then the optional patch. */
+.diffChanges { margin: 0; padding: 6px 8px; list-style: none; font-size: var(--font-xs); }
+.diffChanges li { display: flex; gap: 8px; min-width: 0; line-height: 1.6; }
+.diffChangeOperation { flex-shrink: 0; color: var(--fg-muted); }
+.diffChangeOperation[data-operation="add"] { color: var(--success); }
+.diffChangeOperation[data-operation="delete"] { color: var(--error); }
+.diffChangePath { min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); color: var(--fg-primary); }
+.diffChanges + .editDiffScroll { border-top: 1px solid var(--border); }
+
+/* ACP v2 agent-owned terminal: command, state and bounded live output. */
+.toolTerminal {
+  margin: 8px 0;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+.toolTerminal figcaption { display: flex; gap: 8px; padding: 6px 8px; font-size: var(--font-xs); }
+.toolTerminal figcaption code { min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); color: var(--fg-primary); }
+.toolTerminalState { margin-left: auto; flex-shrink: 0; color: var(--fg-muted); }
+.toolTerminalNote { padding: 2px 8px; font-size: var(--font-xs); color: var(--fg-muted); border-top: 1px solid var(--border); }
+.toolTerminalScroll { max-height: 300px; overflow: auto; border-top: 1px solid var(--border); background: var(--bg-primary); }
+.toolTerminal pre { margin: 0; padding: 6px 8px; white-space: pre; tab-size: 4; font: var(--font-sm)/1.5 var(--font-mono); color: var(--fg-secondary); }
 
 /* Native pickers keep platform activation over the shared-height visible frame. */
 .conversationSwitcher > select[data-control-layout="overlay-picker"] {
@@ -1502,9 +1652,21 @@ button[data-control-layout="row"].slashCommand:hover {
 }
 
 /* Pending receipts and host-owned queued prompts share the muted palette. */
-.userMsg[data-pending] {
+.userMsg[data-pending],
+.userMsg[data-delivery]:not([data-delivery="confirmed"]) {
   color: var(--fg-muted);
   background: var(--bg-tertiary);
+}
+
+.deliveryReceipt {
+  align-self: flex-end;
+  max-width: 85%;
+  overflow-wrap: anywhere;
+}
+
+.deliveryStatus {
+  margin-top: 2px;
+  white-space: normal;
 }
 
 .pendingLabel {
@@ -1555,3 +1717,25 @@ button[data-control-layout="row"].slashCommand:hover {
   flex-basis: 100%;
 }
 .messageComment textarea, .messageComment small { flex-basis: 100%; }
+
+.freshStartBoundary {
+  display: grid;
+  gap: 8px;
+  padding: 10px 0;
+  color: var(--fg-muted);
+  font-size: var(--font-xs);
+  text-align: center;
+}
+
+.freshStartBoundary [role="separator"] {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.freshStartBoundary [role="separator"]::before,
+.freshStartBoundary [role="separator"]::after {
+  content: "";
+  flex: 1 0 12px;
+  border-top: 1px solid var(--border);
+}

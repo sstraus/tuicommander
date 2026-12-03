@@ -73,12 +73,14 @@ beforeEach(() => {
 it("opens a listed run and maps live backend node states onto its pinned graph", async () => {
 	render(() => <NeutralDesigner project="/repo" />);
 	fireEvent.click(screen.getByRole("tab", { name: "Preview & runs" }));
+	// No draft is open in this fixture, so the retained run belongs to the project scope.
+	fireEvent.click(screen.getByRole("tab", { name: "All in project" }));
 	const row = await screen.findByRole("button", { name: /Deploy · revision 3/ });
 	expect(row).toHaveTextContent("Waiting for approval");
 	fireEvent.click(row);
 	const graph = await screen.findByRole("img", { name: "Live run node states" });
-	expect(within(graph).getByText("Start").parentElement).toHaveAttribute("data-state", "completed");
-	expect(within(graph).getByText("Release").parentElement).toHaveAttribute("data-state", "waiting");
+	expect(within(graph).getByText("Start").closest("g")).toHaveAttribute("data-state", "completed");
+	expect(within(graph).getByText("Release").closest("g")).toHaveAttribute("data-state", "waiting");
 	expect(screen.queryByRole("textbox", { name: "Run ID" })).not.toBeInTheDocument();
 	fireEvent.click(screen.getByRole("tab", { name: "Design" }));
 	fireEvent.click(screen.getByRole("tab", { name: "Preview & runs" }));
@@ -91,11 +93,11 @@ it("opens a listed run and maps live backend node states onto its pinned graph",
 	handlers["workflow-run-changed"]({ repo_path: "/repo", payload: { runId: "run-retained" } });
 	await screen.findByText("Waiting on resource repo:/repo, held by run run-owner");
 	await waitFor(() =>
-		expect(within(graph).getByText("Release").parentElement).toHaveAttribute("data-state", "resource_wait"),
+		expect(within(graph).getByText("Release").closest("g")).toHaveAttribute("data-state", "resource_wait"),
 	);
 	inspection.progress.node_states.end = "failed";
 	handlers["workflow-run-changed"]({ repo_path: "/other", payload: { runId: "run-retained" } });
-	expect(within(graph).getByText("Release").parentElement).toHaveAttribute("data-state", "resource_wait");
+	expect(within(graph).getByText("Release").closest("g")).toHaveAttribute("data-state", "resource_wait");
 	handlers["workflow-run-changed"]({ repo_path: "/repo", payload: { runId: "run-retained" } });
-	await waitFor(() => expect(within(graph).getByText("Release").parentElement).toHaveAttribute("data-state", "failed"));
+	await waitFor(() => expect(within(graph).getByText("Release").closest("g")).toHaveAttribute("data-state", "failed"));
 });

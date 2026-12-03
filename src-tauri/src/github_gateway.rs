@@ -26,6 +26,7 @@ const POLLER_BUCKETS: [&str; 2] = ["graphql", "core"];
 pub(crate) struct Origin {
     pub caller: CallerId,
     pub channel: Channel,
+    pub freshness: Freshness,
 }
 
 impl Origin {
@@ -34,6 +35,7 @@ impl Origin {
         Self {
             caller: CallerId(caller),
             channel: Channel::Interactive,
+            freshness: Freshness::Default,
         }
     }
 
@@ -42,6 +44,7 @@ impl Origin {
         Self {
             caller: CallerId(caller),
             channel: Channel::Visible,
+            freshness: Freshness::Default,
         }
     }
 
@@ -50,6 +53,16 @@ impl Origin {
         Self {
             caller: CallerId(caller),
             channel: Channel::Background,
+            freshness: Freshness::Default,
+        }
+    }
+
+    /// The same caller for a read that a write decides on: only the provider
+    /// answers it, never the cache (`Freshness::Current`).
+    pub(crate) const fn current(self) -> Self {
+        Self {
+            freshness: Freshness::Current,
+            ..self
         }
     }
 }
@@ -63,8 +76,36 @@ pub(super) fn account_key(account: &GitHubAccount) -> Result<AccountKey, String>
     })
 }
 
-/// One request through the gateway. A GET or HEAD is a cacheable read; every
-/// other method, and every GraphQL POST, is a write that never caches.
+/// A GET or HEAD reads; every other REST method writes.
+pub(super) fn method_effect(method: &reqwest::Method) -> Effect {
+    if matches!(*method, reqwest::Method::GET | reqwest::Method::HEAD) {
+        Effect::Read
+    } else {
+        Effect::Write
+    }
+}
+
+/// A GraphQL document reads only when it is plainly a query (`query ...` or
+/// the `{ ... }` shorthand); anything else counts as a write, so a mutation is
+/// never retried, always spaced and always raises its write signal. A read is
+/// still not cached: it carries a body (the /graphql route has no
+/// invalidation tags, so a cached read would survive a REST write).
+pub(super) fn graphql_effect(query: &str) -> Effect {
+    let doc = query.trim_start();
+    let keyword = doc
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or_default();
+    if doc.starts_with('{') || keyword == "query" {
+        Effect::Read
+    } else {
+        Effect::Write
+    }
+}
+
+/// One request through the gateway. The caller states its effect; a read
+/// without a body is cacheable, a write never caches.
+#[allow(clippy::too_many_arguments)] // The request fields plus its caller and effect.
 pub(super) async fn execute(
     state: &AppState,
     account: &GitHubAccount,
@@ -73,12 +114,8 @@ pub(super) async fn execute(
     url: Url,
     headers: HeaderMap,
     body: Option<Bytes>,
+    effect: Effect,
 ) -> Result<GatewayResponse, GatewayError> {
-    let effect = if matches!(method, reqwest::Method::GET | reqwest::Method::HEAD) {
-        Effect::Read
-    } else {
-        Effect::Write
-    };
     let account = account_key(account).map_err(GatewayError::Transport)?;
     state
         .gateway
@@ -92,11 +129,40 @@ pub(super) async fn execute(
             body,
             effect,
             channel: origin.channel,
-            freshness: Freshness::Default,
+            freshness: origin.freshness,
             caller: origin.caller,
-            graphql: None,
         })
         .await
+}
+
+/// One GET whose body the caller reads as it arrives: never buffered whole and
+/// never cached, in memory or on disk. The account's budget, failure memory
+/// and metrics still see it.
+pub(super) async fn execute_stream(
+    state: &AppState,
+    account: &GitHubAccount,
+    origin: Origin,
+    request: reqwest::Request,
+) -> Result<reqwest::Response, String> {
+    let account = account_key(account)?;
+    let opened = state
+        .gateway
+        .gateway
+        .execute_stream(GatewayRequest {
+            provider: Provider::GitHub,
+            account,
+            method: request.method().clone(),
+            url: request.url().clone(),
+            headers: request.headers().clone(),
+            body: None,
+            effect: Effect::Read,
+            channel: origin.channel,
+            freshness: origin.freshness,
+            caller: origin.caller,
+        })
+        .await
+        .map_err(|e| error_message(&e))?;
+    Ok(crate::provider_gateway::direct::streamed(opened))
 }
 
 /// The typed refusal the UI reads, identical over IPC and HTTP: `rate-limit:`
@@ -233,7 +299,7 @@ pub(crate) fn cache_status(
     owner: &str,
     repo: &str,
     path: &str,
-    statuses: Vec<BranchPrStatus>,
+    statuses: impl Into<std::sync::Arc<Vec<BranchPrStatus>>>,
 ) {
     let tag = Tag::repo(&account.id, owner, repo);
     state
@@ -243,7 +309,7 @@ pub(crate) fn cache_status(
     state
         .git_cache
         .github_status
-        .insert(path.to_string(), std::sync::Arc::new(statuses));
+        .insert(path.to_string(), statuses.into());
 }
 
 /// `github_status` is the poller's parsed view of PRs, not an HTTP response, so

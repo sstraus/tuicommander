@@ -1,4 +1,5 @@
 import { fireEvent, render } from "@solidjs/testing-library";
+import { createSignal, Show } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../mocks/tauri";
 import type { BranchPrStatus, GitHubIssue } from "../../types";
@@ -46,8 +47,14 @@ vi.mock("../../stores/repoDefaults", () => ({ repoDefaultsStore: { state: { prMe
 vi.mock("../../stores/mdTabs", () => ({ mdTabsStore: { addGithubOps: vi.fn(), addPrDiff: vi.fn() } }));
 
 // Heavy leaf components — not under test here
+// The stub keeps a textarea in place of the real inline reply box.
 vi.mock("../../components/IssueDetailPopover/IssueDetailContent", () => ({
-	IssueDetailContent: (p: { children?: unknown }) => p.children,
+	IssueDetailContent: (p: { children?: unknown }) => (
+		<>
+			<textarea aria-label="Reply" />
+			{p.children}
+		</>
+	),
 }));
 vi.mock("../../components/PrDetailPopover/PrDetailContent", () => ({
 	PrDetailContent: (p: { children?: unknown }) => p.children,
@@ -108,6 +115,23 @@ describe("GitHubPanel keyboard navigation", () => {
 		const show = Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.trim() === "Show 1");
 		fireEvent.click(show as HTMLElement);
 		expect(rows().some((row) => rowText(row).includes("Second issue"))).toBe(true);
+	});
+
+	// Catches: the PR menu is outside the sidebar panel physically, so the first press can swallow its action.
+	it("runs the expanded PR menu action without dismissing the sidebar panel", () => {
+		const [open, setOpen] = createSignal(true);
+		const onCreateWorktree = vi.fn();
+		render(() => (
+			<Show when={open()}>
+				<GitHubPanel {...baseProps} onClose={() => setOpen(false)} onCreateWorktree={onCreateWorktree} />
+			</Show>
+		));
+		fireEvent.click(rows()[0]);
+		selectMenuItem(panel(), "Create worktree from this branch");
+		expect(onCreateWorktree).toHaveBeenCalledExactlyOnceWith("feat/one");
+		expect(panel()).not.toBeNull();
+		fireEvent.pointerDown(document.body);
+		expect(panel()).toBeNull();
 	});
 
 	it("walks from the last PR into the issues section", () => {
@@ -179,6 +203,56 @@ describe("GitHubPanel keyboard navigation", () => {
 
 		fireEvent.keyDown(panel(), { key: "Escape" });
 		expect(onClose).toHaveBeenCalledOnce();
+	});
+});
+
+describe("GitHubPanel keys typed into a reply field", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		resetCollapse();
+	});
+
+	afterEach(() => {
+		document.body.innerHTML = "";
+		uiStore._testCancelPendingSave();
+	});
+
+	/** Expand the first issue through the keyboard and type a draft into its reply box. */
+	function openDraft(): HTMLTextAreaElement {
+		for (let i = 0; i < 3; i++) fireEvent.keyDown(panel(), { key: "ArrowDown" });
+		fireEvent.keyDown(panel(), { key: "Enter" });
+		const reply = document.querySelector("textarea[aria-label='Reply']") as HTMLTextAreaElement;
+		reply.value = "draft reply";
+		fireEvent.input(reply);
+		return reply;
+	}
+
+	// Catches: ArrowUp in the reply moves the row highlight, then Enter activates that row and unmounts the draft.
+	it("leaves ArrowUp and Enter to the textarea and keeps the draft", () => {
+		render(() => <GitHubPanel {...baseProps} />);
+		const reply = openDraft();
+		const highlighted = rowText(activeRow());
+
+		const up = fireEvent.keyDown(reply, { key: "ArrowUp" });
+		expect(up).toBe(true); // not default-prevented: the caret still moves
+		expect(rowText(activeRow())).toBe(highlighted);
+
+		fireEvent.keyDown(reply, { key: "Enter" });
+		const kept = document.querySelector("textarea[aria-label='Reply']") as HTMLTextAreaElement | null;
+		expect(kept?.value).toBe("draft reply");
+	});
+
+	// Catches: Escape in the reply collapses the issue or closes the panel and discards the draft.
+	it("leaves Escape to the textarea and keeps the draft", () => {
+		const onClose = vi.fn();
+		render(() => <GitHubPanel {...baseProps} onClose={onClose} />);
+		const reply = openDraft();
+
+		fireEvent.keyDown(reply, { key: "Escape" });
+		expect(onClose).not.toHaveBeenCalled();
+		expect((document.querySelector("textarea[aria-label='Reply']") as HTMLTextAreaElement | null)?.value).toBe(
+			"draft reply",
+		);
 	});
 });
 

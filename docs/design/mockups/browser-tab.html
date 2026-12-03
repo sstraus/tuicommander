@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Browser tab — mockup</title>
+<style>
+:root{color-scheme:dark;
+--bg-primary:#1e1e1e;--bg-secondary:#252526;--bg-tertiary:#2d2d30;--bg-highlight:#37373d;
+--fg-primary:#d4d4d4;--fg-secondary:#b5b5b5;--fg-muted:#a6a6a6;
+--accent:#59a8dd;--activity:#59a8dd;--success:#4ec9b0;--attention:#e8984c;--error:#f48771;--border:#3e3e42;--text-on-accent:#000;
+--font-ui:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;--font-mono:"JetBrains Mono",Menlo,monospace;
+--font-2xs:10px;--font-xs:11px;--font-sm:12px;--font-md:13px;
+--radius-sm:3px;--radius-md:4px;--radius-lg:6px;--radius-xl:8px;--radius-pill:12px;
+--shadow-dropdown:0 4px 16px rgba(0,0,0,.3);--shadow-popup:0 8px 32px rgba(0,0,0,.4)}
+*{box-sizing:border-box}html{-webkit-font-smoothing:antialiased;letter-spacing:.01em}
+body{margin:0;padding:24px;background:#111;font:var(--font-md)/1.45 var(--font-ui);color:var(--fg-primary);display:grid;grid-template-columns:900px 520px;gap:24px;align-items:start}
+.caption{font-size:var(--font-xs);color:var(--fg-muted);margin:0 0 6px;text-transform:uppercase;letter-spacing:.06em}
+svg{width:14px;height:14px;fill:currentColor;flex-shrink:0}
+.win{border:1px solid var(--border);border-radius:var(--radius-xl);overflow:hidden;background:var(--bg-primary)}
+/* TUIC tab bar */
+.tabbar{display:flex;height:32px;background:var(--bg-secondary);border-bottom:1px solid var(--border)}
+.tab{display:flex;align-items:center;gap:6px;padding:0 12px;font-size:var(--font-md);color:var(--fg-secondary);border-right:1px solid var(--border)}
+.tab .sd{width:7px;height:7px;border-radius:50%;background:var(--fg-muted);opacity:.3}
+.tab.on{color:var(--fg-primary);background:linear-gradient(to bottom,rgba(45,212,191,.0),rgba(56,189,248,.10));border-bottom:2px solid #38bdf8}
+.tab.on .sd{background:var(--activity);opacity:1;animation:pulse 1.5s ease infinite}
+@keyframes pulse{0%,100%{opacity:.4}50%{opacity:1}}
+/* browser toolbar */
+.tb{display:flex;align-items:center;gap:4px;height:36px;padding:0 6px;background:var(--bg-secondary);border-bottom:1px solid var(--border)}
+.ib{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border:0;border-radius:var(--radius-md);background:transparent;color:var(--fg-secondary)}
+.ib:hover{background:var(--bg-highlight);color:var(--fg-primary)}
+.ib.dim{opacity:.4}
+.addr{flex:1;display:flex;align-items:center;gap:6px;height:26px;padding:0 8px;border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--bg-tertiary);font:var(--font-sm) var(--font-mono);color:var(--fg-primary);min-width:0}
+.addr .host{color:var(--fg-primary)}.addr .path{color:var(--fg-muted)}
+.addr .lock{color:var(--fg-muted)}
+.pill{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 10px;border-radius:var(--radius-pill);font-size:var(--font-xs);font-weight:600;white-space:nowrap}
+.pill.agent{background:rgba(89,168,221,.15);color:var(--accent);border:1px solid rgba(89,168,221,.45)}
+.pill.agent .d{width:6px;height:6px;border-radius:50%;background:var(--activity);animation:pulse 1.5s ease infinite}
+.toggle{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 8px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--bg-tertiary);font-size:var(--font-sm);color:var(--fg-secondary)}
+.sw{width:24px;height:14px;border-radius:9999px;background:var(--accent);position:relative}.sw::after{content:"";position:absolute;right:2px;top:2px;width:10px;height:10px;border-radius:50%;background:#fff}
+/* page canvas */
+.canvas{position:relative;height:520px;background:#f6f7f9;overflow:hidden;color:#1f2328;font-family:var(--font-ui)}
+.page-h{height:56px;background:#fff;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;padding:0 24px;gap:24px;font-weight:600}
+.page-h span{font-weight:400;color:#57606a}
+.page-b{padding:28px 40px;display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.pcard{background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:16px}
+.pcard h3{margin:0 0 8px;font-size:15px}.pcard p{margin:0;color:#57606a;font-size:13px}
+.field{margin-top:10px;display:flex;flex-direction:column;gap:4px;font-size:12px;color:#57606a}
+.field .in{height:32px;border:1px solid #d0d7de;border-radius:6px;background:#fff;display:flex;align-items:center;padding:0 10px;color:#1f2328;font-size:13px}
+.field .in.focus{border-color:#0969da;box-shadow:0 0 0 3px rgba(9,105,218,.25)}
+.pbtn{margin-top:12px;display:inline-block;background:#1f883d;color:#fff;border-radius:6px;padding:6px 14px;font-size:13px;font-weight:600}
+/* agent ghost pointer + highlight */
+.hl{position:absolute;left:452px;top:236px;width:210px;height:34px;border:2px solid var(--accent);border-radius:7px;background:rgba(89,168,221,.12)}
+.hl-l{position:absolute;left:452px;top:214px;font:600 var(--font-2xs) var(--font-ui);background:var(--accent);color:#000;border-radius:3px;padding:1px 6px}
+.target{position:relative;display:inline-block;margin-top:12px;outline:2px solid var(--accent);outline-offset:3px;border-radius:7px}.target .pbtn{margin-top:0}.tl{position:absolute;left:-5px;top:-24px;font:600 var(--font-2xs) var(--font-ui);background:var(--accent);color:#000;border-radius:3px;padding:1px 6px;white-space:nowrap}.ghost{position:absolute;left:70%;top:55%;width:18px;height:18px;color:var(--accent);filter:drop-shadow(0 1px 2px rgba(0,0,0,.4))}
+.ghost svg{width:18px;height:18px}
+/* TUIC-drawn select list */
+.sel{position:absolute;left:62px;top:300px;width:220px;background:var(--bg-secondary);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:var(--shadow-dropdown);padding:4px;color:var(--fg-primary);font-size:var(--font-md)}
+.sel div{padding:5px 8px;border-radius:var(--radius-sm)}.sel div.on{background:var(--bg-highlight)}.sel div.ck{color:var(--accent)}
+/* context menu */
+.menu{position:absolute;left:700px;top:250px;width:190px;background:var(--bg-secondary);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:var(--shadow-dropdown);padding:4px;font-size:var(--font-md);color:var(--fg-primary)}
+.menu div{display:flex;justify-content:space-between;padding:5px 8px;border-radius:var(--radius-sm)}.menu div:hover,.menu div.on{background:var(--bg-highlight)}
+.menu kbd{font:var(--font-xs) var(--font-ui);color:var(--fg-muted)}.menu hr{border:0;border-top:1px solid var(--border);margin:4px 0}
+/* status strip */
+.strip{display:flex;align-items:center;gap:12px;height:24px;padding:0 10px;background:var(--bg-secondary);border-top:1px solid var(--border);font-size:var(--font-xs);color:var(--fg-muted)}
+.strip .ok{color:var(--success)}
+/* dialogs / empty states */
+.small{display:flex;flex-direction:column;gap:24px}
+.state{height:250px;display:flex;align-items:center;justify-content:center;background:var(--bg-primary)}
+.box{width:360px;background:var(--bg-secondary);border:1px solid var(--border);border-radius:var(--radius-xl);box-shadow:var(--shadow-popup);padding:20px;display:flex;flex-direction:column;gap:10px}
+.box h4{margin:0;font-size:15px;display:flex;align-items:center;gap:8px}
+.box p{margin:0;color:var(--fg-secondary);font-size:var(--font-sm)}
+.box code{font:var(--font-xs) var(--font-mono);background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:1px 4px}
+.row{display:flex;gap:6px;justify-content:flex-end}
+.btn{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--bg-tertiary);color:var(--fg-primary);font-size:var(--font-sm)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#000;font-weight:600}
+</style>
+</head>
+<body>
+<svg style="display:none" xmlns="http://www.w3.org/2000/svg">
+<symbol id="back" viewBox="0 0 16 16"><path d="M10 3 5 8l5 5 1-1-4-4 4-4z"/></symbol>
+<symbol id="fwd" viewBox="0 0 16 16"><path d="m6 3 5 5-5 5-1-1 4-4-4-4z"/></symbol>
+<symbol id="reload" viewBox="0 0 16 16"><path d="M8 2a6 6 0 1 0 6 6h-1.5A4.5 4.5 0 1 1 8 3.5c1.2 0 2.3.5 3.2 1.3L9 7h5V2l-1.7 1.7A6 6 0 0 0 8 2z"/></symbol>
+<symbol id="lock" viewBox="0 0 16 16"><path d="M5 7V5a3 3 0 0 1 6 0v2h1v7H4V7zm1.5 0h3V5a1.5 1.5 0 0 0-3 0z"/></symbol>
+<symbol id="ext" viewBox="0 0 16 16"><path d="M9 2h5v5h-1.5V4.6L8 9.1 6.9 8l4.5-4.5H9zM3 4h4v1.5H4.5v6h6V9H12v4H3z"/></symbol>
+<symbol id="mobile" viewBox="0 0 16 16"><path d="M5 1h6v14H5zm1.5 1.5v9h3v-9z"/></symbol>
+<symbol id="dots" viewBox="0 0 16 16"><path d="M3 7h2v2H3zm4 0h2v2H7zm4 0h2v2h-2z"/></symbol>
+<symbol id="ptr" viewBox="0 0 16 16"><path d="M3 1l10 6-4.5 1L11 13l-2 1-2.5-5L3 12z"/></symbol>
+<symbol id="globe" viewBox="0 0 16 16"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm4.9 6.2h-2.2a11 11 0 0 0-.9-4 5.5 5.5 0 0 1 3.1 4zM8 2.6c.6.8 1.1 2.4 1.2 4.6H6.8C6.9 5 7.4 3.4 8 2.6zM6.2 3.2a11 11 0 0 0-.9 4H3.1a5.5 5.5 0 0 1 3.1-4zM3.1 8.8h2.2c.1 1.5.4 2.9.9 4a5.5 5.5 0 0 1-3.1-4zM8 13.4c-.6-.8-1.1-2.4-1.2-4.6h2.4c-.1 2.2-.6 3.8-1.2 4.6zm1.8-.6c.5-1.1.8-2.5.9-4h2.2a5.5 5.5 0 0 1-3.1 4z"/></symbol>
+<symbol id="alert" viewBox="0 0 16 16"><path d="M8 1 15 14H1zm-.8 4.5v4h1.6v-4zm0 5.5v1.5h1.6V11z"/></symbol>
+</svg>
+
+<div>
+<p class="caption">1 · Browser tab — user browsing while the agent acts on the same page</p>
+<div class="win">
+  <div class="tabbar"><div class="tab"><span class="sd"></span>claude · feat/settings</div><div class="tab on"><span class="sd"></span><svg><use href="#globe"/></svg>localhost:5173 — Settings</div><div class="tab"><span class="sd"></span>README.md</div></div>
+  <div class="tb">
+    <button class="ib"><svg><use href="#back"/></svg></button><button class="ib dim"><svg><use href="#fwd"/></svg></button><button class="ib"><svg><use href="#reload"/></svg></button>
+    <div class="addr"><svg class="lock"><use href="#lock"/></svg><span class="host">localhost:5173</span><span class="path">/settings/profile</span></div>
+    <span class="pill agent"><span class="d"></span>Claude is clicking “Save changes”</span>
+    <span class="toggle">Agent control <span class="sw"></span></span>
+    <button class="ib" title="Device size"><svg><use href="#mobile"/></svg></button>
+    <button class="ib" title="Open in external browser"><svg><use href="#ext"/></svg></button>
+    <button class="ib"><svg><use href="#dots"/></svg></button>
+  </div>
+  <div class="canvas">
+    <div class="page-h">Acme Settings <span>Profile</span><span>Billing</span><span>Team</span></div>
+    <div class="page-b">
+      <div class="pcard"><h3>Profile</h3><p>Shown on invoices and in the team list.</p>
+        <div class="field">Display name<div class="in focus">Stefano S.|</div></div>
+        <div class="field">Language<div class="in">English ▾</div></div>
+      </div>
+      <div class="pcard"><h3>Notifications</h3><p>Choose how you hear from us.</p>
+        <div class="field">Email digest<div class="in">Weekly</div></div>
+        <span class="target"><span class="tl">agent · @e22</span><span class="pbtn">Save changes</span><span class="ghost"><svg><use href="#ptr"/></svg></span></span>
+      </div>
+    </div>
+    <div class="sel"><div class="ck">✓ English</div><div class="on">Italiano</div><div>Deutsch</div><div>Français</div></div>
+        <div class="menu"><div class="on">Copy <kbd>⌘C</kbd></div><div>Paste <kbd>⌘V</kbd></div><hr><div>Back <kbd>⌘[</kbd></div><div>Reload <kbd>⌘R</kbd></div><hr><div>Open in external browser</div><div>Copy page URL</div></div>
+  </div>
+  <div class="strip"><span class="ok">● Edge 158 headless</span><span>1440 × 900 @2x</span><span>36 fps while scrolling · paused when hidden</span><span style="margin-left:auto">Downloads → ~/Downloads</span></div>
+</div>
+<p class="caption" style="margin-top:8px">Language select: TUIC-drawn list (native popups are not in the screencast) · right click: TUIC context menu · blue box + pointer: agent action</p>
+</div>
+
+<div class="small">
+<div>
+<p class="caption">2 · No browser installed</p>
+<div class="win"><div class="state"><div class="box">
+  <h4><svg><use href="#globe"/></svg>A Chromium browser is needed</h4>
+  <p>The Browser tab uses an installed Chrome, Edge or Chromium. None was found.</p>
+  <p>Install one, or set <code>TUIC_DESIGN_CHROME</code> to its executable.</p>
+  <div class="row"><button class="btn">Check again</button><button class="btn primary">Open download page</button></div>
+</div></div></div>
+</div>
+<div>
+<p class="caption">3 · Page dialog (alert / confirm / prompt)</p>
+<div class="win"><div class="state"><div class="box">
+  <h4><svg style="color:var(--attention)"><use href="#alert"/></svg>localhost:5173 says</h4>
+  <p>Discard unsaved changes?</p>
+  <div class="row"><button class="btn">Cancel</button><button class="btn primary">OK</button></div>
+</div></div></div>
+</div>
+</div>
+</body>
+</html>

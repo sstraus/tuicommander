@@ -1,11 +1,5 @@
 //! One local external activity, using the existing owned-process boundary.
 //! The enclosing installed host supplies current authority and workspace binding.
-// DEFERRED (2026-11-11) — production host installation is owned by 008/015;
-// this adapter does not install itself or grant script execution authority.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "007 adapter before host installation")
-)]
 mod contract;
 mod descriptor;
 pub(crate) use descriptor::script_descriptor;
@@ -50,6 +44,10 @@ pub(crate) fn register<'a>(
 pub(crate) struct ScriptAdapter {
     pub runs_db: PathBuf,
     pub input_directory: PathBuf,
+    /// The IPC socket this TUIC process bound, given to the script child as `TUIC_SOCKET`.
+    /// The child starts from a cleared environment, so without it `tuic` in a script
+    /// resolves the default instance socket and drives another TUIC instance.
+    pub instance_socket: Option<PathBuf>,
 }
 
 impl ScriptAdapter {
@@ -69,6 +67,7 @@ impl ScriptAdapter {
             resources: policy.resources,
             approval: None,
             model_tools: None,
+            hold_resources_for_run: policy.hold_resources_for_run,
         })
     }
 
@@ -118,6 +117,10 @@ fn owner(effect: &NeutralEffect) -> String {
 
 pub(crate) struct ScriptObservation {
     pub effect: EffectObservation,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the effect outcome carries the outputs")
+    )]
     pub result: Option<ScriptResult>,
     /// Redacted stderr is diagnostic-only and never parsed as result data.
     pub stderr: String,

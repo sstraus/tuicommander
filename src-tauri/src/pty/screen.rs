@@ -22,20 +22,47 @@ pub(crate) struct ProcessTreeEntry {
 
 #[derive(Default)]
 struct ProcessSnapshotState {
+    /// Token of the enumeration that produced `current`.
     generation: u64,
+    /// Token of the latest enumeration that started, published or still running.
+    begun: u64,
     pub(super) current: Option<Arc<Vec<ProcessTreeEntry>>>,
 }
 
+/// The latest process snapshot, numbered by when its enumeration STARTED.
+///
+/// A probe armed while an enumeration is in flight must not be satisfied by
+/// that snapshot: it may predate what the probe waits to observe. The probe
+/// boundary is the latest started token, and only a later token passes it.
 #[derive(Default)]
 pub(crate) struct ProcessSnapshotCache {
     state: parking_lot::RwLock<ProcessSnapshotState>,
 }
 
 impl ProcessSnapshotCache {
-    pub(super) fn store(&self, snapshot: Option<Vec<ProcessTreeEntry>>) {
+    /// Number an enumeration that is about to start.
+    pub(super) fn begin_enumeration(&self) -> u64 {
         let mut state = self.state.write();
-        state.generation = state.generation.wrapping_add(1);
+        state.begun = state.begun.wrapping_add(1);
+        state.begun
+    }
+
+    /// Publish the result of the enumeration numbered `token`; an older result
+    /// never replaces a newer one.
+    pub(super) fn publish(&self, token: u64, snapshot: Option<Vec<ProcessTreeEntry>>) {
+        let mut state = self.state.write();
+        if token <= state.generation {
+            return;
+        }
+        state.generation = token;
         state.current = snapshot.map(Arc::new);
+    }
+
+    /// Start and publish in one step, for a snapshot that is already in hand.
+    #[cfg(test)]
+    pub(super) fn store(&self, snapshot: Option<Vec<ProcessTreeEntry>>) {
+        let token = self.begin_enumeration();
+        self.publish(token, snapshot);
     }
 
     pub(super) fn load(&self) -> Option<(u64, Arc<Vec<ProcessTreeEntry>>)> {
@@ -43,8 +70,9 @@ impl ProcessSnapshotCache {
         Some((state.generation, Arc::clone(state.current.as_ref()?)))
     }
 
-    fn generation(&self) -> u64 {
-        self.state.read().generation
+    /// Boundary for arming a probe: the latest enumeration that has started.
+    fn latest_started_token(&self) -> u64 {
+        self.state.read().begun
     }
 }
 
@@ -723,6 +751,9 @@ pub(super) fn set_background_work_for_epoch_with_hook<F: FnOnce()>(
         }
     }
     drop(silence_state);
+    // The process-snapshot verdict and its probe are snapshot inputs written
+    // off-lane: without this pulse a quiet agent keeps its stale working state.
+    state.touch_session_inputs(session_id);
     if let Some(dispatch) = parent_dispatch {
         dispatch_parent_lifecycle(state, dispatch);
     }
@@ -786,9 +817,15 @@ pub(super) fn foreground_probe(
             ForegroundProbe::Quiet
         };
     }
-    if !session.has_pending_background_probe() {
+    let arming = !session.has_pending_background_probe();
+    if arming {
         session.background_probe_turn_epoch = Some(turn_epoch);
-        session.background_probe_after_generation = Some(state.process_snapshot_cache.generation());
+        session.background_probe_after_generation =
+            Some(state.process_snapshot_cache.latest_started_token());
+    }
+    drop(session);
+    if arming {
+        state.touch_session_inputs(session_id);
     }
     ForegroundProbe::Pending
 }
@@ -799,9 +836,14 @@ pub(super) fn invalidate_background_probe_boundary_locked(state: &AppState, sess
     let Some(mut session) = state.session_maps.session_states.get_mut(session_id) else {
         return;
     };
+    let was_pending = session.has_pending_background_probe();
     session.background_probe_turn_epoch = None;
     session.background_probe_after_generation = None;
     session.background_probe_satisfied_turn_epoch = None;
+    drop(session);
+    if was_pending {
+        state.touch_session_inputs(session_id);
+    }
 }
 
 pub(super) fn arm_explicit_idle_background_probe(
@@ -816,8 +858,11 @@ pub(super) fn arm_explicit_idle_background_probe(
         return;
     }
     session.background_probe_turn_epoch = Some(turn_epoch);
-    session.background_probe_after_generation = Some(state.process_snapshot_cache.generation());
+    session.background_probe_after_generation =
+        Some(state.process_snapshot_cache.latest_started_token());
     session.background_probe_satisfied_turn_epoch = None;
+    drop(session);
+    state.touch_session_inputs(session_id);
 }
 
 pub(super) fn refresh_background_work(state: &AppState, session_id: &str) {
@@ -906,7 +951,8 @@ where
     if !process_snapshot_is_demanded(state) {
         return false;
     }
-    state.process_snapshot_cache.store(enumerate());
+    let token = state.process_snapshot_cache.begin_enumeration();
+    state.process_snapshot_cache.publish(token, enumerate());
     reconcile_process_snapshot_demand(state);
     true
 }
@@ -1048,8 +1094,7 @@ where
     if content_end == 0 {
         return None;
     }
-    let refs: Vec<&str> = rows[..content_end].iter().map(String::as_str).collect();
-    if let Some(prompt) = crate::chrome::find_input_box_prompt_row(&refs)
+    if let Some(prompt) = crate::chrome::find_input_box_prompt_row(&rows[..content_end])
         && is_prompt(&rows[prompt])
     {
         return Some(prompt);
@@ -1154,8 +1199,7 @@ fn is_agy_rule_row(row: &str) -> bool {
 /// four rows below it (a draft can wrap). The echo of a submitted prompt in the
 /// transcript has a rule above it only. Returns the prompt row and the lower rule.
 fn find_agy_composer(rows: &[String], content_end: usize) -> Option<(usize, usize)> {
-    let refs: Vec<&str> = rows[..content_end].iter().map(String::as_str).collect();
-    let prompt = crate::chrome::find_input_box_prompt_row(&refs)?;
+    let prompt = crate::chrome::find_input_box_prompt_row(&rows[..content_end])?;
     let text = rows[prompt].trim_end();
     if !(text == ">" || text.starts_with("> "))
         || prompt == 0
@@ -1558,11 +1602,13 @@ pub(crate) fn agent_submission_ack_kind(state: &AppState, session_id: &str) -> &
         .get(session_id)
         .map(|vt| {
             let vt = vt.lock();
-            detect_agent_screen_activity_at(
-                agent_type.as_deref(),
-                &vt.screen_rows(),
-                Some(vt.grid_columns()),
-            )
+            vt.with_screen_rows(|rows| {
+                detect_agent_screen_activity_at(
+                    agent_type.as_deref(),
+                    rows,
+                    Some(vt.grid_columns()),
+                )
+            })
         })
         .unwrap_or(AgentScreenActivity::Unknown);
     match activity {
@@ -1824,19 +1870,20 @@ pub(super) fn apply_foreground_agent_observation(
         .get(session_id)
         .map(|entry| Arc::clone(entry.value()));
     let mut native_owner = lifecycle.as_ref().map(|silence| silence.lock());
-    let (effective, identity_changed) = {
+    let (effective, identity_changed, blocked_changed) = {
         let mut entry = state.session_maps.session_states.get_mut(session_id)?;
         if generation <= entry.foreground_probe_generation {
             return entry.foreground_probe_result.clone();
         }
         entry.foreground_probe_generation = generation;
+        let blocked_changed = entry.foreground_input_blocked != input_blocked;
         entry.foreground_input_blocked = input_blocked;
         // Non-shell helpers do not prove that the agent exited.
         let effective = detected.clone().or_else(|| {
             if fg_is_shell {
                 None
             } else {
-                entry.agent_type.clone()
+                entry.agent_type.as_deref().map(str::to_owned)
             }
         });
         entry.foreground_probe_result = effective.clone();
@@ -1849,7 +1896,7 @@ pub(super) fn apply_foreground_agent_observation(
             tracing::warn!(session_id, foreground_process = %fg_name, "Unrecognized non-shell foreground process; if this is an agent, Enter uses the safe gap");
         }
         if let Some(agent) = detected.as_ref() {
-            if entry.agent_type.as_ref() != Some(agent) {
+            if entry.agent_type.as_deref() != Some(agent.as_str()) {
                 entry.agent_type_from_run_config = false;
             }
             entry.agent_foreground_observed = true;
@@ -1861,16 +1908,17 @@ pub(super) fn apply_foreground_agent_observation(
         }
         let next = if fg_is_shell {
             if entry.agent_type_from_run_config && !entry.agent_foreground_observed {
-                entry.agent_type.clone()
+                entry.agent_type.as_deref()
             } else {
                 entry.agent_type_from_run_config = false;
                 None
             }
         } else {
-            effective.clone()
+            effective.as_deref()
         };
-        let changed = entry.agent_type != next;
+        let changed = entry.agent_type.as_deref() != next;
         if changed {
+            let next: Option<Arc<str>> = next.map(Arc::from);
             // Initial discovery may follow the first native frame. Only a
             // known identity changing retires its delivered native authority.
             if entry.agent_type.is_some()
@@ -1885,6 +1933,15 @@ pub(super) fn apply_foreground_agent_observation(
             if next.is_none() {
                 entry.agent_intent = None;
                 entry.current_task = None;
+                // Agent-owned state must not outlive the agent: the plain shell
+                // would never enter standby or idle-close, and the next agent in
+                // this PTY would start red (review #101, #102).
+                entry.background_work = false;
+                entry.background_probe_turn_epoch = None;
+                entry.background_probe_after_generation = None;
+                entry.background_probe_satisfied_turn_epoch = None;
+                entry.agent_error = false;
+                entry.last_error = None;
                 // A confirmed shell return ends the agent's question lifetime,
                 // including confident dialogs that screen absence cannot clear.
                 // Queue under the observation lock, through the shared reducer.
@@ -1904,9 +1961,13 @@ pub(super) fn apply_foreground_agent_observation(
                 entry.agent_type.as_deref(),
             );
         }
-        (effective, changed)
+        (effective, changed, blocked_changed)
     };
     drop(native_owner);
+    // Identity and the blocked foreground are snapshot inputs written off-lane.
+    if identity_changed || blocked_changed {
+        state.touch_session_inputs(session_id);
+    }
 
     // The screen may already be quiet when the process is discovered. Its
     // cached shell-era verdict is not evidence about the newly known agent.
@@ -1923,21 +1984,31 @@ pub(super) fn apply_foreground_agent_observation(
             {
                 return entry.foreground_probe_result.clone();
             }
-            if entry.agent_type.is_none() && vt.is_alternate_screen() {
+            // The agent that hid the cursor is gone, so its DECTCEM hide no
+            // longer has an owner: a main-screen agent that crashed or exited
+            // without CSI ?25h would leave the shell prompt cursorless.
+            let recovery: &[u8] = if entry.agent_type.is_some() {
+                b""
+            } else if vt.is_alternate_screen() {
+                b"\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[?25h\x1b[0m"
+            } else if !vt.is_cursor_visible() {
+                b"\x1b[?25h"
+            } else {
+                b""
+            };
+            if !recovery.is_empty() {
                 // Display-only recovery: never send these sequences to shell
                 // stdin. This must not depend on a mounted desktop terminal.
                 vt.force_stop_sync_if_buffered();
-                vt.process_local(b"\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[?25h\x1b[0m");
+                vt.process_local(recovery);
                 if let Some(dirty) = state.grid.frame_dirty.get(session_id) {
                     dirty.store(true, Ordering::Relaxed);
                 }
             }
         }
-        let activity = detect_agent_screen_activity_at(
-            effective.as_deref(),
-            &vt.screen_rows(),
-            Some(vt.grid_columns()),
-        );
+        let activity = vt.with_screen_rows(|rows| {
+            detect_agent_screen_activity_at(effective.as_deref(), rows, Some(vt.grid_columns()))
+        });
         let offset = state
             .session_maps
             .output_buffers

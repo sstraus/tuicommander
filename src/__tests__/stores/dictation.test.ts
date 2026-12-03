@@ -384,6 +384,31 @@ describe("dictationStore", () => {
 		});
 	});
 
+	describe("setModel() when the save fails", () => {
+		// Catches: the dropdown showing a model the backend config never stored.
+		it.each([
+			[
+				"set_dictation_config rejects",
+				(c: string) => (c === "set_dictation_config" ? Promise.reject(new Error("disk full")) : Promise.resolve({})),
+			],
+			[
+				"the stored config cannot be read",
+				(c: string) => (c === "get_dictation_config" ? Promise.resolve(null) : Promise.resolve(undefined)),
+			],
+		])("keeps the previous selectedModel when %s", async (_label, impl) => {
+			const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+			await testInScopeAsync(async () => {
+				const before = store.state.selectedModel;
+				mockInvoke.mockReset();
+				mockInvoke.mockImplementation(impl);
+				await store.setModel("small");
+				expect(store.state.selectedModel).toBe(before);
+				expect(before).not.toBe("small");
+			});
+			consoleSpy.mockRestore();
+		});
+	});
+
 	describe("deleteModel()", () => {
 		it("calls delete_whisper_model and refreshes models", async () => {
 			const mockModels = [

@@ -16,6 +16,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", 
 dirs = "7"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["process"] }
 tempfile = "3"
 tuic-test-support = { path = "../tuic-test-support" }
 

@@ -46,7 +46,7 @@ export interface PrSectionProps {
 	onCreateWorktree?: (branchName: string) => void;
 	onConflictAssist?: (prNumber: number) => void;
 	onPushBranch?: (worktreePath: string) => void;
-	onMerged: (branchName: string, baseBranch: string, hasDirtyFiles: boolean) => void;
+	onMerged: (branchName: string, baseBranch: string, hasDirtyFiles: boolean, isCrossRepository: boolean) => void;
 }
 
 /** Text of a failed action; an empty rejection must not render an empty line. */
@@ -159,7 +159,7 @@ export const PrSection: Component<PrSectionProps> = (props) => {
 			} catch {
 				/* ignore */
 			}
-			props.onMerged(pr.branch, baseBranch, hasDirtyFiles);
+			props.onMerged(pr.branch, baseBranch, hasDirtyFiles, pr.is_cross_repository);
 		} catch (e) {
 			const msg = failureMessage(e, "Merge");
 			setRowError(pr.number, msg);

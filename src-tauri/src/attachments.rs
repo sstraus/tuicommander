@@ -84,8 +84,7 @@ fn session_directory(state: &AppState, query: &UploadQuery) -> Result<PathBuf, U
         .session_maps
         .session_states
         .get(&query.id)
-        .and_then(|row| row.agent_type.clone())
-        .is_some_and(|agent| ["claude", "agy"].contains(&agent.as_str()));
+        .is_some_and(|row| matches!(row.agent_type.as_deref(), Some("claude" | "agy")));
     if needs_grant
         && !state
             .session_maps

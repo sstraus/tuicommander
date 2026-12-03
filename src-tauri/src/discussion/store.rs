@@ -96,24 +96,47 @@ fn insert_turn(
     Ok(tx.last_insert_rowid())
 }
 
-/// A new side question: its entry starts the thread. Returns `(entry, turn_id)`.
-pub(crate) fn ask(store: &ProgressStore, q: &NewQuestion) -> Result<(ProgressEntry, i64), String> {
+/// Refuse a turn when its terminal already runs `max_running`. Read inside the
+/// inserting transaction, so two concurrent questions cannot both pass.
+fn check_capacity(tx: &Transaction<'_>, pty_id: &str, max_running: usize) -> Result<(), String> {
+    if open_turns(tx, pty_id)? >= max_running {
+        return Err(format!(
+            "{max_running} questions are already running for this terminal; wait for one or cancel it"
+        ));
+    }
+    Ok(())
+}
+
+/// A new side question: its entry starts the thread. Refused when the terminal
+/// already runs `max_running` turns. Returns `(entry, turn_id)`.
+pub(crate) fn ask(
+    store: &ProgressStore,
+    q: &NewQuestion,
+    max_running: usize,
+) -> Result<(ProgressEntry, i64), String> {
     store.record_exchange(
         q.project,
         &question_entry(q, SOURCE_SIDE),
         Some(q.pty_id),
-        |tx, entry| insert_turn(tx, entry.id, None, SOURCE_SIDE, q.question, None),
+        |tx, entry| {
+            check_capacity(tx, q.pty_id, max_running)?;
+            insert_turn(tx, entry.id, None, SOURCE_SIDE, q.question, None)
+        },
     )
 }
 
-/// A follow-up in a thread. Refused while the thread answers, or before its
-/// fork exists. Returns `(entry, turn_id, fork_session_id)`.
+/// A follow-up in a thread. Refused while the thread answers, when its
+/// terminal already runs `max_running` turns, or before its fork exists.
+/// Returns `(entry, turn_id, fork_session_id)`.
 pub(crate) fn follow_up(
     store: &ProgressStore,
     thread_id: i64,
     question: &str,
+    max_running: usize,
 ) -> Result<(ProgressEntry, i64, String), String> {
     let thread = get(store, thread_id)?;
+    // A first, unanswered turn has no fork yet: say why it is refused. The
+    // inserting transaction checks again.
     if thread.running {
         return Err("this thread is still answering".to_owned());
     }
@@ -133,6 +156,19 @@ pub(crate) fn follow_up(
         &question_entry(&q, SOURCE_SIDE),
         Some(&pty_id),
         |tx, entry| {
+            // Checked in the inserting transaction: two concurrent follow-ups
+            // must not both resume the one fork.
+            let answering: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM discussion_turns WHERE thread_id = ?1 AND finished_ms IS NULL)",
+                    [thread.thread_id],
+                    |r| r.get(0),
+                )
+                .map_err(sql)?;
+            if answering {
+                return Err("this thread is still answering".to_owned());
+            }
+            check_capacity(tx, &pty_id, max_running)?;
             insert_turn(
                 tx,
                 entry.id,
@@ -371,9 +407,13 @@ pub(crate) fn get(store: &ProgressStore, entry_id: i64) -> Result<ThreadDetail, 
 }
 
 /// Turns still answering in one terminal.
+#[cfg(test)]
 pub(crate) fn running_count(store: &ProgressStore, pty_id: &str) -> Result<usize, String> {
-    let n: i64 = store
-        .connection()?
+    open_turns(&store.connection()?, pty_id)
+}
+
+fn open_turns(conn: &rusqlite::Connection, pty_id: &str) -> Result<usize, String> {
+    let n: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM discussion_turns t JOIN entries e ON e.id = t.question_entry_id
               WHERE e.pty_id = ?1 AND t.finished_ms IS NULL",

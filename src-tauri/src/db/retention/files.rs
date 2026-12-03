@@ -103,7 +103,20 @@ pub(super) fn captures(root: &Path, cutoff_ms: i64) -> usize {
     sweep(root, CAPTURES, cutoff_ms, |_| false)
 }
 
+/// Touched in the current revision on every run, so an old revision's age
+/// counts from when it stopped being current, not from its installation: an
+/// agent started on it just before an update keeps its bridge for the window.
+const LAST_CURRENT: &str = "last-current";
+
 /// Every bridge revision except `current`, once untouched since the cutoff.
 pub(super) fn bridge_revisions(root: &Path, cutoff_ms: i64, current: Option<&str>) -> usize {
+    if let Some(current) = current {
+        let dir = root.join(MCP_BRIDGE).join(current);
+        if dir.is_dir()
+            && let Err(error) = std::fs::write(dir.join(LAST_CURRENT), b"")
+        {
+            tracing::warn!(source = "db", %error, "Cannot mark the current bridge revision");
+        }
+    }
     sweep(root, MCP_BRIDGE, cutoff_ms, |name| Some(name) == current)
 }

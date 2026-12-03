@@ -1,0 +1,1 @@
+{"path":"src-tauri/patches/webrtc-audio-processing-sys/src/lib.rs","blob_sha256":"1a423f81b75a806355102fe66fc0d6e2477deda7b85b309b9f09902abdb0e29e","declarations":[["test_create_delete",112,[]],["test_config",123,[]],["test_process",141,[]],["test_empty_stats",163,[]],["test_some_stats",187,[]]]}

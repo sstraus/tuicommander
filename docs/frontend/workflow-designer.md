@@ -5,44 +5,64 @@ runtime and does not infer execution authority from subjects, references or labe
 
 ## Workspaces
 
-- **Design:** the left palette lists installed catalog descriptors, built-in
-  templates, drafts, neutral controls and the project's published workflows.
+- **Header:** one row holds the **Drafts** menu (drafts with revision and
+  publication state, a blank draft and the built-in templates), the workflow name, the save state and **Validate**, **Save draft** and
+  **Publish**. The Workflows dialog appends **Plans and stories** and Close.
+- **Design:** the left **Add step** palette lists neutral controls, installed
+  catalog descriptors and the project's published workflows; the refresh icon
+  reloads the catalog.
   **Add as subflow** places a published revision on the graph as one activity:
   the backend `save_subflow` action registers it with its exact content pin and
   interface, or the existing operation for that revision is reused. The Designer
-  never computes a digest. Search filters catalog activities by
-  namespace, name or purpose. The central canvas draws actual named control
-  routes. Select a node to edit it in the right inspector.
-- **Inputs & returns:** add, rename and remove typed root fields, edit their
-  type/requiredness, map return sources and declare the optional or required
-  subject. Renaming or removing a return field moves or drops its return mapping.
+  never computes a digest. Search filters controls by name and catalog
+  activities by namespace, name or purpose. The central canvas draws actual named control
+  routes. Select a node to edit it in the right inspector. The inspector shows
+  the node title, kind and catalog purpose once, then the label, then
+  collapsible sections: Configuration and Inputs open, Outputs, Contract
+  (catalog id, named outcomes, capabilities, raw descriptor) and Presets closed.
+- **Inputs & returns:** three tables (Inputs, Returns, Subject), each with
+  Name, Type and Presence columns and an add row at the bottom. Add, rename and
+  remove typed root fields and edit their type/requiredness. A return row picks
+  its source in the same row ("Value from"); there is no separate mapping block.
+  Subject uses a None / Optional / Required switch. Renaming or removing a return
+  field moves or drops its return mapping.
   A mapping picks the activity by its node title and the field from the
   descriptor's declared outputs (or the declared workflow inputs); free text
   remains only where nothing is declared. Existing defaults remain intact;
   advanced editing can change them.
-- **Preview & runs:** supply sample inputs/subject for the backend's pure intent
-  preparation, start a run, or read a retained run. Preview neither starts a run
-  nor persists a draft. Unknown values and unavailable preparation are not
-  simulated success. **Start run** always starts the latest published revision,
-  with typed inputs and explicit limits; edits made after that publication are
-  not part of the run. The run summary shows status, current node and returned
-  values; the exact snapshot and events stay in a disclosure.
-- **Advanced definition:** the complete backend definition editor, pinned
-  publication inspection/cloning, trigger bindings and correction-region tools.
-  JSON is validated by the same backend before replacing the current definition.
+- **Preview & runs:** runs on the left, the selected item on the right.
+  **Start run…** and **Dry run…** open their forms in the right pane. Dry run
+  sends sample inputs/subject to the backend's pure intent preparation; it
+  neither starts a run nor persists a draft. Unknown values and unavailable
+  preparation are not simulated success. **Start run** always starts the latest
+  published revision, with typed inputs and explicit limits (folded behind their
+  summary); edits made after that publication are not part of the run. The run
+  summary shows status, current node and returned values; the exact snapshot and
+  events stay in a disclosure.
+- **Advanced:** a section nav shows one section at a time: Trigger bindings,
+  Correction region and Definition JSON. A pinned publication (inspection and
+  cloning) shows above the section. The full-height JSON editor applies only on
+  **Apply**; the backend validates it before it replaces the current definition.
+  **Revert** restores the current definition.
+
+The whole Designer, palette and inspector forms included, uses toolbar control
+density (22px; 44px at touch widths), so header, canvas and panels share one
+control size (Boss, 2026-11-25).
 
 ## Graph editing
 
-Select a source node, choose an outgoing route above the canvas, then click a
-destination node. The pending connection names the source and port. Cancel it
+Select a source node, click one of its route pills under its card, then click
+a destination node. The pending connection names the source and port. Cancel it
 with the button or Escape in the canvas. The inspector offers the same operation
 through named destination selectors; Unconnected removes only that port's edge.
 An invalid imported target remains visible as Missing destination for repair.
 Changing destinations preserves sibling routes, instance configuration, typed
 bindings, scopes and editor labels.
 
-Fit graph shows the topology; zoom controls and the scrollable canvas allow
-closer inspection. Nodes on a common control layer occupy separate lanes. A
+Fit graph scales the graph to the canvas width, between 60% and 100%; a long
+graph keeps its size and scrolls vertically. Zoom controls float over the canvas.
+A node shows its label, or its activity or control name, numbered only when
+another node shares that name; its kind is shown below. Nodes on a common control layer occupy separate lanes. A
 cyclic, disconnected or missing-target draft still renders for inspection;
 rendering does not certify validity. Layout, selection and viewport state are not
 saved as executable semantics. Opening another draft resets pending connections.
@@ -92,17 +112,26 @@ live execution test or an approval.
 
 ## Live runs and approvals
 
-**Preview & runs** lists the project's active and recent runs, newest first.
-Select a row to inspect it; no run ID entry is needed. Each row names the workflow,
-publication revision, current node, status and update time. Waiting for approval
+**Preview & runs** lists active and recent runs, newest first. The list shows
+the open workflow's runs by default (**This workflow**); **All in project** shows
+every run, because the backend list is project-wide. Select a row to inspect it;
+no run ID entry is needed. Each row has a status dot and names the workflow,
+publication revision, current node, status and update time (full timestamp and
+run ID in the tooltip). Waiting for approval
 is distinct from running. The read-only run graph uses the retained publication,
 including its labels, and marks current, completed, failed and waiting nodes with
-text and visual states. Node history comes from complete verified backend replay,
+text and visual states. The graph opens at full size and shows scrollbars on the axes that overflow.
+Drag the run graph with the mouse or one finger to pan. Use the mouse wheel
+or pinch with two fingers to zoom around the pointer or the pinch midpoint.
+Use **Fit to view** for an overview; select it again to return to full size.
+Dashed routes touch an unvisited node. A solid route does not prove the run took it.
+Node history comes from complete verified backend replay,
 so paging the raw events does not erase graph progress. `workflow-run-changed`
 refreshes the list and selected inspection; reconnect refreshes both.
 
-An unanswered workflow approval opens a real dialog even with the Designer
-closed. Its question and Markdown evidence accompany **Approve** and **Decline**.
+An unanswered workflow approval opens a dialog even with the Designer closed.
+The dialog is up to 640 px wide and keeps margins on narrow screens. Its question
+and Markdown evidence accompany **Approve** and **Decline**.
 **Later** leaves it in the attention inbox and the pending approval count.
 An attention toast opens the same dialog; sound follows notification settings.
 Desktop and mobile shells share this host. A closed mobile client receives the

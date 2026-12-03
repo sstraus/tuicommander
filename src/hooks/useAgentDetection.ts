@@ -34,6 +34,25 @@ const AGENT_BINARIES: Record<AgentType, string> = {
 	api: "", // Not a binary — LLM API is always "available"
 };
 
+async function detectAgentAvailability(connectionId?: string): Promise<AgentAvailability[]> {
+	const binaries = Object.values(AGENT_BINARIES).filter((binary) => binary.length > 0);
+	const results = await invoke<Record<string, AgentDetection>>("detect_all_agent_binaries", { binaries }, connectionId);
+	return Object.entries(AGENT_BINARIES).map(([agentType, binary]) => {
+		const det = binary ? results[binary] : undefined;
+		return {
+			type: agentType as AgentType,
+			available: det?.path !== null && det?.path !== undefined,
+			path: det?.path ?? null,
+			version: det?.version ?? null,
+		};
+	});
+}
+
+/** Query a daemon without changing the desktop detection state. */
+export async function detectAvailableAgentsOn(connectionId: string): Promise<AgentAvailability[]> {
+	return (await detectAgentAvailability(connectionId)).filter((entry) => entry.available);
+}
+
 /** Agent detection hook */
 export function useAgentDetection() {
 	const [detections, setDetections] = createSignal<Map<AgentType, AgentAvailability>>(new Map());
@@ -44,29 +63,8 @@ export function useAgentDetection() {
 		setLoading(true);
 
 		try {
-			const binaries = Object.values(AGENT_BINARIES).filter((binary) => binary.length > 0);
-			const results = await invoke<Record<string, AgentDetection>>("detect_all_agent_binaries", { binaries });
-
-			const newMap = new Map<AgentType, AgentAvailability>();
-			for (const [agentType, binary] of Object.entries(AGENT_BINARIES)) {
-				if (!binary) {
-					newMap.set(agentType as AgentType, {
-						type: agentType as AgentType,
-						available: false,
-						path: null,
-						version: null,
-					});
-					continue;
-				}
-				const det = results[binary];
-				newMap.set(agentType as AgentType, {
-					type: agentType as AgentType,
-					available: det?.path !== null && det?.path !== undefined,
-					path: det?.path ?? null,
-					version: det?.version ?? null,
-				});
-			}
-			setDetections(newMap);
+			const detected = await detectAgentAvailability();
+			setDetections(new Map(detected.map((entry) => [entry.type, entry])));
 		} catch (err) {
 			appLogger.error("app", "Failed to detect agents", err);
 		} finally {

@@ -43,6 +43,12 @@ export const CONTEXTUAL_TIPS = {
 
 export const TIPS: Tip[] = [
 	{
+		feature: "Quota overview",
+		description:
+			"Click the status-bar agent badge to compare remaining quota and reported credits across detected accounts.",
+		shortcut: null,
+	},
+	{
 		feature: "Discussion side questions",
 		description:
 			"Ask the agent a question without interrupting it. The answer comes from a read-only fork of its session and lands in Progress.",
@@ -69,7 +75,7 @@ export const TIPS: Tip[] = [
 	{
 		feature: "Catalog workflow authoring",
 		description:
-			"In Workflow Designer, select a node to configure it, choose a named route and click its destination. Fit graph shows the topology; Inputs & returns and Preview & runs have separate views. A compatible neutral backend remains required.",
+			"In Workflow Designer, select a node to configure it, click one of its route pills and then its destination. Fit graph keeps nodes readable and scrolls long graphs; Inputs & returns and Preview & runs have separate views. A compatible neutral backend remains required.",
 		shortcut: null,
 	},
 	{

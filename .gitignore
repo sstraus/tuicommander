@@ -50,8 +50,13 @@ benchmarks
 .mdkb
 scripts/*
 !scripts/workflow-e2e.sh
+!scripts/release-workflow.mjs
+!scripts/release-workflow-step.py
 !scripts/cleanup.sh
 !scripts/workflow-e2e/
+!scripts/acp-fixtures/
+!scripts/acp-hmr.mjs
+!scripts/acp-hmr.test.mjs
 !scripts/test-headless-github.py
 !scripts/backend-build-identity.mjs
 !scripts/backend-build-identity.test.mjs

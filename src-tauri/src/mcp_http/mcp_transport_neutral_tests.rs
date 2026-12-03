@@ -64,6 +64,9 @@ fn neutral_transport_schema_keeps_typed_definitions_and_private_effect_observati
         "catalog",
         "create_draft",
         "clone_publication",
+        "save_script",
+        "ScriptSource",
+        "ScriptPolicy",
         "preview",
         "expected_revision",
         "input_bindings",
@@ -91,4 +94,29 @@ fn neutral_transport_schema_keeps_typed_definitions_and_private_effect_observati
     );
     let grouped = super::super::mcp_transport_ancillary::workflow_action_schema().to_string();
     assert!(grouped.contains("NeutralAction"));
+}
+
+// Catches: a direct MCP caller without a managed origin being passed through
+// to the neutral start handler as an owner or as a guessed session.
+#[test]
+fn manual_review_start_provenance_rejects_direct_mcp_without_origin() {
+    let state = test_state();
+    let reply = super::super::mcp_transport_ancillary::handle_workflow(
+        &state,
+        loopback_addr().into(),
+        &serde_json::json!({"action":"neutral","input":{
+            "action":"start_pr_review", "pull_request":"https://github.com/octo-org/example/pull/1347",
+            "binding":"pr-review-binding"
+        }}),
+        Some("unregistered-mcp"),
+    );
+    assert_eq!(
+        reply,
+        serde_json::json!({
+            "error": "neutral workflow requires a bound live managed session with a project. Ask the project owner to use Review with workflow in the PR details.",
+            "code": "pr_review_caller_unbound",
+            "effect": "not_started",
+            "retryable": false,
+        })
+    );
 }

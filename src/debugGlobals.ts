@@ -1,4 +1,5 @@
 import { dumpFrameWorkload, frameWorkloadStatus, setFrameWorkloadEnabled } from "./components/Terminal/frameWorkload";
+
 /**
  * Debug globals for MCP eval_js introspection.
  *
@@ -13,6 +14,7 @@ import { dumpFrameWorkload, frameWorkloadStatus, setFrameWorkloadEnabled } from 
  * Initialised once from index.tsx — always available, dev or release.
  */
 
+import { frameDecodeStats, resetFrameDecodeStats } from "./components/BrowserTab/frameDecodeStats";
 import { activityStore } from "./stores/activityStore";
 import { appLogger } from "./stores/appLogger";
 import { getDebugSnapshot, listDebugSnapshots } from "./stores/debugRegistry";
@@ -148,6 +150,13 @@ export function initDebugGlobals(): void {
 			if (on) startFreezeDetector();
 			else stopFreezeDetector();
 			return isPerfDebug();
+		},
+
+		/** Browser tab screencast decode/draw p50/p95 (ms); samples only while perfDebug is on. */
+		browserFrameStats(reset = false) {
+			const stats = frameDecodeStats();
+			if (reset) resetFrameDecodeStats();
+			return stats;
 		},
 
 		/** App log entries (JS ring buffer, all levels) */

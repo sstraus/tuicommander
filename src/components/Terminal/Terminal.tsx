@@ -31,6 +31,7 @@ import { onClickKeyDown } from "../../utils/a11y";
 import { writeClipboard } from "../../utils/clipboard";
 import { keyFor } from "../../utils/hotkey";
 import { isPerfDebug } from "../../utils/perfDebug";
+import { randomUuid } from "../../utils/randomId";
 import { safeUnlisten } from "../../utils/safeUnlisten";
 import { isSuspendingOrSuspended, resumeTerminal } from "../../utils/suspendTerminal";
 import type { TranscriptSearchRef } from "../AIChatPanel/Transcript";
@@ -52,6 +53,7 @@ import { trackQuestionReminder } from "./questionReminder";
 import s from "./Terminal.module.css";
 import { ChatViewFallbackBanner, TerminalChatView, ViewModeToggle } from "./TerminalChatView";
 import { TerminalSearch } from "./TerminalSearch";
+import { queueTerminalScroll } from "./terminalScrollQueue";
 import {
 	isTerminalVisible,
 	REATTACH_PHASE_INITIAL,
@@ -219,6 +221,8 @@ export const Terminal: Component<TerminalProps> = (props) => {
 	const [canvasTerminalRef, setCanvasTerminalRef] = createSignal<CanvasTerminalRef | undefined>();
 	let pendingCanvasFocus = false;
 	let chatSearchRef: TranscriptSearchRef | undefined;
+	/** The transcript's own jump to the end, the same action as its "New text below" control. */
+	let chatScrollToBottom: (() => void) | undefined;
 
 	const {
 		visible: searchVisible,
@@ -269,10 +273,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 	// such so every teardown goes through `safeUnlisten` instead of a
 	// synchronous try/catch that cannot see the rejection.
 	let unlistenParsed: (() => unknown) | undefined;
-	let unlistenKitty: (() => unknown) | undefined;
 	let unlistenClipboardStore: (() => unknown) | undefined;
-
-	let kittyFlags = 0;
 
 	/** Stop listening to the current session; the three teardowns (reconnect failure,
 	 *  suspend, unmount) share it. */
@@ -281,8 +282,6 @@ export const Terminal: Component<TerminalProps> = (props) => {
 		unsubscribePty = undefined;
 		safeUnlisten(unlistenParsed);
 		unlistenParsed = undefined;
-		safeUnlisten(unlistenKitty);
-		unlistenKitty = undefined;
 		safeUnlisten(unlistenClipboardStore);
 		unlistenClipboardStore = undefined;
 	};
@@ -428,10 +427,10 @@ export const Terminal: Component<TerminalProps> = (props) => {
 			if (disposed) return;
 			switch (parsed.type) {
 				case "progress": {
+					// Ignore indeterminate progress: the tab already shows detected activity.
+					// Keep the bar for measured progress and honor explicit removal.
 					if (parsed.state === 0) {
 						terminalsStore.update(props.id, { progress: null });
-					} else if (parsed.state === 3) {
-						terminalsStore.update(props.id, { progress: "indeterminate" });
 					} else if (parsed.state === 1 || parsed.state === 2 || parsed.state === 4) {
 						terminalsStore.update(props.id, { progress: Math.min(100, Math.max(0, parsed.value)) });
 					}
@@ -502,7 +501,6 @@ export const Terminal: Component<TerminalProps> = (props) => {
 				case "usage-exhausted": {
 					setRetryHint(false);
 					appLogger.warn("terminal", `[UsageExhausted] ${props.id} reset_time=${parsed.reset_time ?? "unknown"}`);
-					terminalsStore.setAwaitingInput(props.id, "error");
 					break;
 				}
 				case "plan-file":
@@ -551,12 +549,12 @@ export const Terminal: Component<TerminalProps> = (props) => {
 					break;
 				}
 				case "tool-error":
+					// The backend snapshot owns the error state (last_error).
 					setRetryHint(false);
-					terminalsStore.setAwaitingInput(props.id, "error");
 					break;
 				case "agent-session-conflict": {
 					const oldUuid = terminalsStore.get(props.id)?.tuicSession;
-					const newUuid = crypto.randomUUID();
+					const newUuid = randomUuid();
 					terminalsStore.update(props.id, { tuicSession: newUuid });
 					appLogger.warn(
 						"terminal",
@@ -594,12 +592,17 @@ export const Terminal: Component<TerminalProps> = (props) => {
 					}
 					break;
 				case "shell-state": {
+					// This is the raw shell atom. An agent terminal takes its shellState
+					// only from the normalized `session-state-changed` snapshot, which
+					// this same event republishes (#3159-eee1); a plain terminal has no
+					// snapshot normalization, so the atom is its state.
+					const rawShell = terminalsStore.get(props.id)?.agentType ? {} : { shellState: parsed.state };
 					if (parsed.state !== "idle") {
 						// Shell goes busy: clear stale suggest from previous cycle and reset
 						// `suggestDismissed` so the next turn's suggestions (delivered by
 						// the backend once shell returns to idle) can show.
 						terminalsStore.update(props.id, {
-							shellState: parsed.state,
+							...rawShell,
 							suggestedActions: null,
 							suggestDismissed: false,
 						});
@@ -607,7 +610,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 					if (parsed.state === "idle") {
 						// Idle arrives first; any parked `suggest:` items follow on a later
 						// silence-timer tick (backend-gated). No promotion logic needed here.
-						terminalsStore.update(props.id, { shellState: parsed.state });
+						terminalsStore.update(props.id, rawShell);
 						// Idle: detect agent immediately — only idle can clear a detected agent
 						detectAgentForTerminal(props.id, "idle").catch((err) =>
 							appLogger.warn("terminal", "[AgentDetect] unexpected error", { error: String(err), termId: props.id }),
@@ -659,7 +662,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 		// The output bytes are ignored: browser mode still streams them over this
 		// socket for other consumers, desktop sends none, and neither is what this
 		// component needs — see handlePtyActivity.
-		unsubscribePty = await subscribePty(
+		const unsubscribeNew = await subscribePty(
 			targetSessionId,
 			() => {},
 			() => {
@@ -745,8 +748,15 @@ export const Terminal: Component<TerminalProps> = (props) => {
 				},
 			},
 		);
+		// The terminal was closed while the subscription was being set up: nothing
+		// else owns this handle (cleanup already ran), so release it here.
+		if (disposed) {
+			safeUnlisten(unsubscribeNew);
+			return;
+		}
+		unsubscribePty = unsubscribeNew;
 
-		// Tauri-only listeners (kitty keyboard, shell state sync)
+		// Tauri-only listeners (clipboard store, shell state sync)
 		if (isTauri() && !getSessionConnection(targetSessionId)) {
 			const { listen } = await import("@tauri-apps/api/event");
 			unlistenParsed = await listen<ParsedEvent>(`pty-parsed-${targetSessionId}`, (event) => {
@@ -755,16 +765,6 @@ export const Terminal: Component<TerminalProps> = (props) => {
 			if (disposed) {
 				safeUnlisten(unlistenParsed);
 				unlistenParsed = undefined;
-				return;
-			}
-
-			// Listen for kitty keyboard protocol flag changes from Rust
-			unlistenKitty = await listen<number>(`kitty-keyboard-${targetSessionId}`, (event) => {
-				kittyFlags = event.payload;
-			});
-			if (disposed) {
-				safeUnlisten(unlistenKitty);
-				unlistenKitty = undefined;
 				return;
 			}
 
@@ -793,19 +793,13 @@ export const Terminal: Component<TerminalProps> = (props) => {
 				return;
 			}
 
-			// Sync initial kitty flags — the push event may have fired before listener attached.
-			// Only apply if the listener hasn't already updated kittyFlags (race guard).
-			const preListenFlags = kittyFlags;
-			const flags = await pty.getKittyFlags(targetSessionId);
-			if (flags > 0 && kittyFlags === preListenFlags) {
-				kittyFlags = flags;
-			}
-
 			// Sync shell state from Rust — covers events missed while unsubscribed
 			// (e.g. tab switch, branch switch, component remount).
+			// The raw atom, so plain terminals only: an agent terminal already holds
+			// the normalized snapshot, which the atom must not override (#3159-eee1).
 			invoke<string | null>("get_shell_state", { sessionId: targetSessionId })
 				.then((rustState) => {
-					if (rustState) {
+					if (rustState && !terminalsStore.get(props.id)?.agentType) {
 						const current = terminalsStore.get(props.id)?.shellState;
 						if (current !== rustState) {
 							appLogger.debug("terminal", `[ShellState] ${props.id} sync from Rust: "${current}" → "${rustState}"`);
@@ -1033,7 +1027,6 @@ export const Terminal: Component<TerminalProps> = (props) => {
 				if (suspended) {
 					if (sessionId) pluginRegistry.removeSession(sessionId);
 					detachSessionListeners();
-					kittyFlags = 0;
 					sessionId = null;
 					setCurrentSessionId(null);
 					sessionInitialized = false;
@@ -1084,7 +1077,6 @@ export const Terminal: Component<TerminalProps> = (props) => {
 		clearTimeout(agentDetectTimer);
 		clearTimeout(questionDebounceTimer);
 		detachSessionListeners();
-		kittyFlags = 0;
 
 		if (sessionId) pluginRegistry.removeSession(sessionId);
 	});
@@ -1188,34 +1180,40 @@ export const Terminal: Component<TerminalProps> = (props) => {
 			if (sessionId) invoke("terminal_scroll_to", { sessionId, line: lineIndex }).catch(() => {});
 		},
 		scrollToTop: () => {
-			if (sessionId) {
-				invoke("terminal_scroll_info", { sessionId })
-					.then((info) => {
-						const [, total] = info as [number, number, number];
-						invoke("terminal_scroll", { sessionId, delta: total }).catch(() => {});
-					})
-					.catch(() => {});
+			const sid = sessionId;
+			if (sid) {
+				queueTerminalScroll(sid, async () => {
+					const [, total] = (await invoke("terminal_scroll_info", { sessionId: sid })) as [number, number, number];
+					await invoke("terminal_scroll", { sessionId: sid, delta: total });
+				}).catch(() => {});
 			}
 		},
 		scrollToBottom: () => {
-			if (sessionId) {
-				invoke("terminal_scroll_info", { sessionId })
-					.then((info) => {
-						const [offset] = info as [number, number, number];
-						if (offset > 0) invoke("terminal_scroll", { sessionId, delta: -offset }).catch(() => {});
-					})
-					.catch(() => {});
+			// Chat hides the grid: scrolling it would move nothing the user can see.
+			if (chatActive()) {
+				chatScrollToBottom?.();
+				return;
+			}
+			const sid = sessionId;
+			if (sid) {
+				queueTerminalScroll(sid, async () => {
+					const [offset] = (await invoke("terminal_scroll_info", { sessionId: sid })) as [number, number, number];
+					if (offset > 0) await invoke("terminal_scroll", { sessionId: sid, delta: -offset });
+				}).catch(() => {});
 			}
 		},
 		scrollPages: (pages: number) => {
-			if (sessionId) {
-				invoke("terminal_scroll_info", { sessionId })
-					.then((info) => {
-						const [, , screenLines] = info as [number, number, number];
-						const rows = screenLines || 24;
-						invoke("terminal_scroll", { sessionId, delta: -(pages * rows) }).catch(() => {});
-					})
-					.catch(() => {});
+			const sid = sessionId;
+			if (sid) {
+				queueTerminalScroll(sid, async () => {
+					const [, , screenLines] = (await invoke("terminal_scroll_info", { sessionId: sid })) as [
+						number,
+						number,
+						number,
+					];
+					const rows = screenLines || 24;
+					await invoke("terminal_scroll", { sessionId: sid, delta: -(pages * rows) });
+				}).catch(() => {});
 			}
 		},
 		getSelection: () => canvasTerminalRef()?.getSelectionText() ?? "",
@@ -1361,8 +1359,33 @@ export const Terminal: Component<TerminalProps> = (props) => {
 		event.stopPropagation();
 	};
 
+	// In Chat, PageDown goes to the end of the conversation, from the transcript
+	// and from Compose alike. Capture phase: the Compose editor would otherwise
+	// take the key first and move its caret. A scrollable dialog keeps its key.
+	const handleChatPageDown = (event: KeyboardEvent) => {
+		if (
+			!chatActive() ||
+			event.key !== "PageDown" ||
+			event.isComposing ||
+			event.shiftKey ||
+			event.metaKey ||
+			event.ctrlKey ||
+			event.altKey ||
+			(event.target instanceof Element && event.target.closest("[role='dialog']"))
+		)
+			return;
+		event.preventDefault();
+		event.stopPropagation();
+		refMethods.scrollToBottom();
+	};
+	const bindChatPageDown = (wrapper: HTMLDivElement) => {
+		wrapper.addEventListener("keydown", handleChatPageDown, true);
+		onCleanup(() => wrapper.removeEventListener("keydown", handleChatPageDown, true));
+	};
+
 	return (
 		<div
+			ref={bindChatPageDown}
 			class={s.wrapper}
 			data-terminal-id={props.id}
 			data-focus-target="terminal"
@@ -1546,6 +1569,9 @@ export const Terminal: Component<TerminalProps> = (props) => {
 						onSearchRef={(ref) => {
 							chatSearchRef = ref;
 						}}
+						onRegisterScrollToBottom={(jump) => {
+							chatScrollToBottom = jump;
+						}}
 					/>
 				)}
 			</Show>
@@ -1588,6 +1614,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 								terminalsStore.update(props.id, { queuedCommands: 0 });
 							} catch (err) {
 								appLogger.error("terminal", "ComposePanel clear queue failed", { sessionId, error: err });
+								toastsStore.add("Could not clear queued commands", String(err), "error", true);
 							}
 						}}
 						onLoadQueue={async () => {
@@ -1596,6 +1623,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 								return await pty.listQueuedCommands(sessionId);
 							} catch (err) {
 								appLogger.error("terminal", "ComposePanel list queue failed", { sessionId, error: err });
+								toastsStore.add("Could not load queued commands", String(err), "error", true);
 								return [];
 							}
 						}}
@@ -1654,6 +1682,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 							}
 						}}
 						onSend={async (text) => {
+							if (chatActive()) chatScrollToBottom?.();
 							if (
 								chatActive() &&
 								terminalsStore.get(props.id)?.shellState === "busy" &&

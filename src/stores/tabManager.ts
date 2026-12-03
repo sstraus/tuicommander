@@ -16,6 +16,8 @@ export interface BaseTab {
 	branchKey?: string;
 	/** Repo scope — when set, tab is only visible when the active branchKey belongs to this repo */
 	repoPath?: string;
+	/** Display scope for a file outside any registered repo. */
+	openingRepoPath?: string;
 	/** Per-tab font size override in pixels (used by zoom actions) */
 	fontSize?: number;
 }
@@ -337,9 +339,8 @@ export function createTabManager<T extends BaseTab>(storeName: string = "unknown
 				// tabs generally would leak every repo's tabs into every tab bar.
 				if (includeActive && id === state.activeId) return true;
 				if (tab.pinned && tab.pinAcrossRepos) return true;
-				if (tab.repoPath) {
-					if (!currentBranchKey?.startsWith(tab.repoPath + "|")) return false;
-				}
+				const repoScope = tab.repoPath || tab.openingRepoPath;
+				if (repoScope && !currentBranchKey?.startsWith(repoScope + "|")) return false;
 				if (tab.pinned) return true;
 				if (!tab.branchKey) return true;
 				return tab.branchKey === currentBranchKey;

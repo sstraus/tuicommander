@@ -127,7 +127,7 @@ function activate(execCli: (bin: string, argv: string[], cwd: string) => Promise
 const statsJson = JSON.stringify({ index: { document_count: 1 }, embedding: identity });
 
 async function runEmbed(embedOut: string) {
-	const { host, panel, onMessage } = activate(async (_b, argv) => (argv.includes("embed") ? embedOut : statsJson));
+	const { host, panel, onMessage } = activate(async (_b, argv) => (argv.includes("--reembed") ? embedOut : statsJson));
 	await host.registerDashboard.mock.calls[0][0].open();
 	await onMessage()({ action: "run", cmd: "embed" });
 	const html = String((panel.update.mock.calls.at(-1) as unknown[])[0]);
@@ -140,7 +140,14 @@ describe("mdkb dashboard re-embed action (plugin activation, mock host)", () => 
 	// Catches: the action drops --reembed, so a model change silently regenerates nothing.
 	it("invokes the explicit regeneration command", async () => {
 		const { host } = await runEmbed(JSON.stringify({ generated: 3, skipped: 1, errors: [] }));
-		expect(host.execCli).toHaveBeenCalledWith("mdkb", ["--format", "json", "embed", "--reembed"], "/repo");
+		expect(host.execCli).toHaveBeenCalledWith("mdkb", ["--format", "json", "update", "--reembed"], "/repo");
+	});
+
+	// Catches: the dashboard still reads the retired `stats` command, which mdkb 093-1e8d rejects.
+	it("reads the store report through `status`", async () => {
+		const { host } = await runEmbed(JSON.stringify({ generated: 0, skipped: 0, errors: [] }));
+		expect(host.execCli).toHaveBeenCalledWith("mdkb", ["--format", "json", "status"], "/repo");
+		expect(host.execCli.mock.calls.some(([, argv]) => argv.includes("stats"))).toBe(false);
 	});
 
 	// Catches: generated/skipped counts are dropped from the result banner.

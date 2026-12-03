@@ -43,24 +43,19 @@ pub enum Effect {
 }
 
 /// `Force` is the refresh button (R5); it never bypasses an exhausted bucket.
+/// `Current` is a read that a write decision depends on: only the provider
+/// answers it (a 304 revalidation counts), never a stored entry, so a refused
+/// or failed send is an error and never a cached body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Freshness {
     Default,
     Force,
-    CacheOnly,
+    Current,
 }
 
 /// Static label of the call site: `"tasks.list"`, `"plugin:github-work"`, ...
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CallerId(pub &'static str);
-
-/// Identity of a cacheable GraphQL read.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct GraphqlRead {
-    pub query_hash: String,
-    /// Canonical (key-sorted) JSON of the variables.
-    pub variables: String,
-}
 
 /// Quota pressure, ordered from free to exhausted (R4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -109,16 +104,15 @@ pub struct GatewayRequest {
     pub channel: Channel,
     pub freshness: Freshness,
     pub caller: CallerId,
-    pub graphql: Option<GraphqlRead>,
 }
 
 impl GatewayRequest {
-    /// A read whose cache key and flight identify it. The key covers no body
-    /// except a GraphQL read's identity, so any other read that carries a body
-    /// (a Jira `POST search`) is neither cached nor coalesced.
+    /// A read whose cache key and flight identify it. The key covers no body,
+    /// so a read that carries one (a GraphQL query, a Jira `POST search`) is
+    /// neither cached nor coalesced.
     #[must_use]
     pub fn identified_read(&self) -> bool {
-        self.effect == Effect::Read && (self.body.is_none() || self.graphql.is_some())
+        self.effect == Effect::Read && self.body.is_none()
     }
 }
 

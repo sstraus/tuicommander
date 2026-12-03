@@ -84,7 +84,7 @@ or pretend that unsupported operations are available.
 
 ## Mapping to the `StoryBackend` port
 
-- `revision` = a hash of `version`. A write compares the caller's revision
+- `revision` = a 53-bit hash of `version` (an opaque JSON safe integer that JavaScript can echo without rounding). A write compares the caller's revision
   with the current record, then sends that record's `version` as
   `expected_version`.
 - Status: `pending` = backlog, `ready`, `in_progress`, `blocked`,

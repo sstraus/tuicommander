@@ -54,7 +54,23 @@ impl RuntimeOwner {
             {
                 continue;
             }
-            let request = trigger_request(workflows, catalog, handlers, project, &binding, &event)?;
+            // One binding that cannot build its start request (retired publication,
+            // missing handler) must not starve the other bindings of the project.
+            let request = match trigger_request(
+                workflows, catalog, handlers, project, &binding, &event,
+            ) {
+                Ok(request) => request,
+                Err(error) => {
+                    tracing::warn!(
+                        source = "workflows",
+                        project,
+                        binding = %binding.draft.id,
+                        %error,
+                        "Trigger binding cannot build its start request; the event is not admitted for it and other bindings continue"
+                    );
+                    continue;
+                }
+            };
             let intent = self.store.reserve_trigger(
                 project,
                 &binding.draft.id,
@@ -97,6 +113,15 @@ impl RuntimeOwner {
         }
         let _serial = self.neutral_trigger_lock.lock();
         self.flush_trigger_intents(workflows, catalog, handlers, project, false)?;
+        let latest;
+        let generation = if generation.is_empty() {
+            latest = self
+                .store
+                .latest_trigger_generation(project, binding, resource)?;
+            latest.as_str()
+        } else {
+            generation
+        };
         let original = self
             .store
             .trigger_original(project, binding, resource, generation)?;
@@ -115,7 +140,7 @@ impl RuntimeOwner {
                 .admission,
         ])
     }
-    fn flush_trigger_intents(
+    pub(super) fn flush_trigger_intents(
         &self,
         workflows: &WorkflowStore,
         catalog: &WorkflowCatalog,
@@ -151,7 +176,21 @@ impl RuntimeOwner {
                     }
                 }
             }
-            let run = self.start_trigger(workflows, catalog, handlers, &intent.request)?;
+            // A start that fails (retired publication, refused capture) keeps its
+            // intent pending for the next pass and must not starve the other intents.
+            let run = match self.start_trigger(workflows, catalog, handlers, &intent.request) {
+                Ok(run) => run,
+                Err(error) => {
+                    tracing::warn!(
+                        source = "workflows",
+                        project,
+                        receipt = %intent.receipt,
+                        %error,
+                        "Pending trigger intent cannot start; it waits and other admissions continue"
+                    );
+                    continue;
+                }
+            };
             self.store.trigger_started(&intent, &run.id)?;
             started.push(run);
         }

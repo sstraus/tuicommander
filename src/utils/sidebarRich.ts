@@ -71,11 +71,13 @@ export function branchFacts(i: BranchFactsInput, nowMs: number): BranchFacts {
 	};
 }
 
-export type AgentRowState = "working" | "idle" | "input" | "error";
+export type AgentRowState = "working" | "stalled" | "idle" | "input" | "error";
 
 export interface AgentFactsInput {
 	awaitingInput: "question" | "error" | string | null;
 	busy: boolean;
+	/** Backend stall flag: a silent "working" agent is not shown as working. */
+	stalled?: boolean;
 	agentIntent: string | null;
 	currentTask: string | null;
 	lastPrompt: string | null;
@@ -90,7 +92,15 @@ export interface AgentFacts {
 /** `task` is the already-displayable current task (see `displayTask`). */
 export function agentFacts(i: AgentFactsInput, task: string | null): AgentFacts {
 	const state: AgentRowState =
-		i.awaitingInput === "error" ? "error" : i.awaitingInput === "question" ? "input" : i.busy ? "working" : "idle";
+		i.awaitingInput === "error"
+			? "error"
+			: i.awaitingInput === "question"
+				? "input"
+				: i.stalled
+					? "stalled"
+					: i.busy
+						? "working"
+						: "idle";
 	return {
 		state,
 		// Blank is absent: an empty intent must not hide the task or the prompt.

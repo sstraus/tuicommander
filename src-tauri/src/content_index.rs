@@ -35,6 +35,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
+mod overlay;
+pub(crate) use overlay::release_index;
+use overlay::{refresh_overlay, refresh_overlays};
+
 /// Maximum file size to index (1 MB).
 const MAX_FILE_SIZE: u64 = 1_048_576;
 
@@ -195,6 +199,10 @@ pub struct ContentIndex {
     /// holds. Taking the write lock instead would serialise every query against
     /// every other one, which is the opposite of what this index is for.
     last_used: AtomicU64,
+    /// Set for a linked worktree: this index then holds only the files that
+    /// differ from the main checkout, and searches merge them with the shared
+    /// base index (`overlay.rs`).
+    overlay: Option<overlay::Overlay>,
 }
 
 /// What a walk found that the index does not already hold.
@@ -232,11 +240,44 @@ pub struct RankedFile {
     pub score: f32,
 }
 
-type BuildTokenCache = HashMap<(usize, usize), Vec<String>>;
+/// Tokens of one build's corpus, one slot per document index. `index_of`
+/// resolves the `&str` the crate hands to `tokenize` to its document index; it is
+/// filled from the corpus before the first pass, so a slot is addressed by
+/// document and never by an address that could be reused.
+struct BuildTokenCache {
+    index_of: HashMap<(usize, usize), usize>,
+    tokens: Vec<Option<Arc<[String]>>>,
+}
 
-/// Shares tokens between the crate's avgdl-fitting and embedding passes. The
-/// pointer key is valid only while `EmbeddingIndex::build` owns the corpus; the
-/// cache is cleared before it returns, avoiding a second copy of each document.
+impl BuildTokenCache {
+    fn for_corpus(documents: &[&str]) -> Self {
+        let mut index_of = HashMap::with_capacity(documents.len());
+        for (index, document) in documents.iter().enumerate() {
+            index_of
+                .entry((document.as_ptr() as usize, document.len()))
+                .or_insert(index);
+        }
+        Self {
+            index_of,
+            tokens: vec![None; documents.len()],
+        }
+    }
+
+    fn get(&self, text: &str) -> Option<Arc<[String]>> {
+        let index = *self.index_of.get(&(text.as_ptr() as usize, text.len()))?;
+        self.tokens[index].clone()
+    }
+
+    fn insert(&mut self, text: &str, tokens: Arc<[String]>) {
+        if let Some(&index) = self.index_of.get(&(text.as_ptr() as usize, text.len())) {
+            self.tokens[index] = Some(tokens);
+        }
+    }
+}
+
+/// Shares tokens between the crate's avgdl-fitting and embedding passes. Slots
+/// are keyed by document index; the cache is cleared before
+/// `EmbeddingIndex::build` returns, avoiding a second copy of each document.
 struct BuildTokenizer {
     inner: DefaultTokenizer,
     cache: Arc<parking_lot::Mutex<Option<BuildTokenCache>>>,
@@ -261,21 +302,21 @@ impl Default for BuildTokenizer {
 
 impl Tokenizer for BuildTokenizer {
     fn tokenize(&self, input_text: &str) -> Vec<String> {
-        let key = (input_text.as_ptr() as usize, input_text.len());
+        // The trait returns an owned `Vec`, so a hit copies once out of the
+        // shared slice; the cache itself stores each document's tokens once.
         if let Some(tokens) = self
             .cache
             .lock()
             .as_ref()
-            .and_then(|cache| cache.get(&key))
-            .cloned()
+            .and_then(|cache| cache.get(input_text))
         {
-            return tokens;
+            return tokens.to_vec();
         }
 
         let tokens = self.inner.tokenize(input_text);
         let mut cache = self.cache.lock();
         if let Some(cache) = cache.as_mut() {
-            cache.insert(key, tokens.clone());
+            cache.insert(input_text, Arc::from(tokens.as_slice()));
             #[cfg(test)]
             self.tokenizations.fetch_add(1, Ordering::Relaxed);
         }
@@ -298,7 +339,9 @@ struct EmbeddingIndex {
 impl EmbeddingIndex {
     fn build(corpus: &[String]) -> Self {
         let documents: Vec<&str> = corpus.iter().map(String::as_str).collect();
-        let cache = Arc::new(parking_lot::Mutex::new(Some(HashMap::new())));
+        let cache = Arc::new(parking_lot::Mutex::new(Some(BuildTokenCache::for_corpus(
+            &documents,
+        ))));
         #[cfg(test)]
         let tokenizations = Arc::new(AtomicUsize::new(0));
         let tokenizer = BuildTokenizer {
@@ -353,6 +396,7 @@ impl ContentIndex {
             known_binaries: HashMap::new(),
             engine_bytes: 0,
             last_used: AtomicU64::new(next_access_tick()),
+            overlay: None,
         }
     }
 
@@ -364,6 +408,11 @@ impl ContentIndex {
     /// rebuilt on the next search.
     pub fn touch(&self) {
         self.last_used.store(next_access_tick(), Ordering::Relaxed);
+        // A worktree search reads the base too, so the base is never staler than
+        // the overlays that depend on it.
+        if let Some(overlay) = &self.overlay {
+            overlay.base.read().touch();
+        }
     }
 
     /// The tick of the most recent touch. Lower means less recently used.
@@ -391,7 +440,11 @@ impl ContentIndex {
             .keys()
             .map(|k| k.len() + std::mem::size_of::<FileStamp>())
             .sum();
-        self.engine_bytes + entries + paths + binaries
+        let shadowed = self
+            .overlay
+            .as_ref()
+            .map_or(0, overlay::Overlay::approx_bytes);
+        self.engine_bytes + entries + paths + binaries + shadowed
     }
 
     /// Build (or rebuild) the full index by walking the repo.
@@ -477,6 +530,7 @@ impl ContentIndex {
             known_binaries,
             engine_bytes,
             last_used: AtomicU64::new(next_access_tick()),
+            overlay: None,
         }
     }
 
@@ -733,9 +787,14 @@ impl ContentIndex {
         }
     }
 
-    /// Whether the index has been built at least once.
+    /// Whether the index can answer a search: built at least once and, for a
+    /// worktree overlay, its base built too.
     pub fn is_ready(&self) -> bool {
         self.ready
+            && self
+                .overlay
+                .as_ref()
+                .is_none_or(|overlay| overlay.base.read().ready)
     }
 
     /// Query the index, returning up to `limit` ranked file paths.
@@ -744,6 +803,9 @@ impl ContentIndex {
     pub fn search(&self, query: &str, limit: usize) -> Vec<RankedFile> {
         if !self.ready || query.trim().is_empty() {
             return Vec::new();
+        }
+        if let Some(overlay) = &self.overlay {
+            return overlay.search(self, query, limit);
         }
 
         self.engine
@@ -776,11 +838,15 @@ impl ContentIndex {
     /// store whose byte count could grow with the source corpus.
     #[cfg(test)]
     fn retained_document_text_bytes(&self) -> usize {
-        self.engine
-            .build_cache
-            .lock()
-            .as_ref()
-            .map_or(0, |cache| cache.values().flatten().map(String::len).sum())
+        self.engine.build_cache.lock().as_ref().map_or(0, |cache| {
+            cache
+                .tokens
+                .iter()
+                .flatten()
+                .flat_map(|tokens| tokens.iter())
+                .map(String::len)
+                .sum()
+        })
     }
 
     #[cfg(test)]
@@ -835,6 +901,9 @@ fn spawn_build<F>(
             set.remove(&repo);
         }
         enforce_memory_budget(&state, &repo);
+        // The worktrees of a main checkout that just moved recompute what they
+        // shadow. A no-op for an overlay, which has no dependents.
+        refresh_overlays(&state, &repo);
         // _permit drops here, releasing the semaphore for the next queued build
     });
 }
@@ -887,6 +956,7 @@ pub fn ensure_index(
     let in_flight = Arc::clone(&state.index_in_flight);
     let sem = Arc::clone(&state.index_build_sem);
     let repo_for_log = repo.clone();
+    let build_state = Arc::clone(state);
     #[cfg(feature = "desktop")]
     let rt = tauri::async_runtime::handle();
     #[cfg(not(feature = "desktop"))]
@@ -900,6 +970,15 @@ pub fn ensure_index(
         Arc::clone(state),
         repo_for_log,
         move || {
+            // A linked worktree indexes only what differs from its main checkout.
+            // A full snapshot left from before overlays existed is dead weight.
+            if let Some(built) = overlay::build_for(&build_state, &repo, None, Some(&throttle)) {
+                let files = built.live_len() + built.known_binaries.len();
+                *index_ref.write() = built;
+                let _ = std::fs::remove_file(snapshot_path(&data_dir, &repo));
+                tracing::info!(repo = %repo, files, "content index overlay built");
+                return;
+            }
             // A snapshot left by an earlier eviction is the cheap way in. It may
             // be behind the repo, so it goes through the same update path a live
             // index uses — which either applies the diff or rebuilds outright.
@@ -977,25 +1056,43 @@ pub(crate) fn enforce_memory_budget(state: &Arc<crate::state::AppState>, keep: &
         .saturating_mul(1024 * 1024);
 
     // Snapshot first: the map must not be borrowed while entries are removed.
+    // An overlay counts only its own bytes; its base is a resident of its own.
     let mut resident: Vec<(String, usize, u64)> = Vec::new();
+    let mut bytes_of: HashMap<String, usize> = HashMap::new();
+    let mut base_of: HashMap<String, String> = HashMap::new();
     let mut total: usize = 0;
     for entry in state.content_indices.iter() {
         let path = entry.key().clone();
+        let index = entry.value().read();
+        if let Some(overlay) = &index.overlay {
+            base_of.insert(path.clone(), overlay.base_key.clone());
+        }
         if state.index_in_flight.contains(&path) {
             continue;
         }
-        let index = entry.value().read();
         let bytes = index.approx_bytes();
         total += bytes;
-        if path != keep {
-            resident.push((path, bytes, index.last_used()));
-        }
+        bytes_of.insert(path.clone(), bytes);
+        resident.push((path, bytes, index.last_used()));
     }
     if total <= budget {
         return;
     }
+    // The base of the index that just built is kept with it: evicting the base
+    // takes its overlays along. So is the base of an overlay still building.
+    let protected: std::collections::HashSet<&str> = std::iter::once(keep)
+        .chain(base_of.get(keep).map(String::as_str))
+        .chain(
+            base_of
+                .iter()
+                .filter(|(overlay, _)| state.index_in_flight.contains(overlay.as_str()))
+                .map(|(_, base)| base.as_str()),
+        )
+        .collect();
+    resident.retain(|(path, _, _)| !protected.contains(path.as_str()));
 
-    // Least recently used first — the ones the user has moved on from.
+    // Least recently used first — the ones the user has moved on from. A base is
+    // touched by every search of its overlays, so it sorts after all of them.
     resident.sort_by_key(|(_, _, last_used)| *last_used);
     for (path, bytes, _) in resident {
         if total <= budget {
@@ -1003,9 +1100,16 @@ pub(crate) fn enforce_memory_budget(state: &Arc<crate::state::AppState>, keep: &
         }
         // Snapshot on the way out, so switching back to this repo reloads it
         // instead of walking and re-embedding the whole corpus again. This runs on
-        // the build task, never on a request path.
-        if let Some((_, index)) = state.content_indices.remove(&path) {
-            index.read().save_snapshot(&state.data_dir, &path);
+        // the build task, never on a request path. Overlays write none.
+        let Some((_, index)) = state.content_indices.remove(&path) else {
+            continue;
+        };
+        index.read().save_snapshot(&state.data_dir, &path);
+        let mut bytes = bytes;
+        for (overlay, base) in &base_of {
+            if base == &path && state.content_indices.remove(overlay).is_some() {
+                bytes += bytes_of.get(overlay).copied().unwrap_or(0);
+            }
         }
         total = total.saturating_sub(bytes);
         tracing::info!(
@@ -1023,6 +1127,12 @@ pub(crate) fn enforce_memory_budget(state: &Arc<crate::state::AppState>, keep: &
 /// for this repo (via `state.index_in_flight`) — the next `RepoChanged` will
 /// pick up any missed changes.
 pub fn rebuild_index(state: &Arc<crate::state::AppState>, repo_path: &str) {
+    schedule_rebuild(state, repo_path, true);
+}
+
+/// `rebuild_index`, optionally without the cooldown. An overlay refresh after
+/// its base moved skips it: the base build that asks for it already passed it.
+fn schedule_rebuild(state: &Arc<crate::state::AppState>, repo_path: &str, cooldown: bool) {
     let in_flight = &state.index_in_flight;
     let index = if let Some(existing) = state.content_indices.get(repo_path) {
         Arc::clone(existing.value())
@@ -1030,7 +1140,7 @@ pub fn rebuild_index(state: &Arc<crate::state::AppState>, repo_path: &str) {
         return;
     };
 
-    {
+    if cooldown {
         let idx = index.read();
         if idx.ready
             && (idx.built_at.elapsed() < REBUILD_COOLDOWN
@@ -1052,6 +1162,7 @@ pub fn rebuild_index(state: &Arc<crate::state::AppState>, repo_path: &str) {
     let throttle = Arc::clone(&state.indexer_throttle);
     let sem = Arc::clone(&state.index_build_sem);
     let repo_for_log = repo.clone();
+    let build_state = Arc::clone(state);
     #[cfg(feature = "desktop")]
     let rt = tauri::async_runtime::handle();
     #[cfg(not(feature = "desktop"))]
@@ -1064,7 +1175,13 @@ pub fn rebuild_index(state: &Arc<crate::state::AppState>, repo_path: &str) {
         &rt,
         Arc::clone(state),
         repo_for_log,
-        move || rebuild_in_place(&index, &repo, Some(&throttle)),
+        move || {
+            if index.read().overlay.is_some() {
+                refresh_overlay(&build_state, &index, &repo, Some(&throttle));
+            } else {
+                rebuild_in_place(&index, &repo, Some(&throttle));
+            }
+        },
         Some(Arc::clone(in_flight)),
         sem,
     );
@@ -1141,21 +1258,21 @@ fn rebuild_in_place(
 /// Spawn a background task that listens to the event bus and rebuilds
 /// content indices when repos change. Should be called once at startup.
 pub fn spawn_content_index_updater(state: Arc<crate::state::AppState>) {
-    let mut rx = state.event_bus.subscribe();
+    let mut rx = state.event_bus.subscribe_shared();
     tokio::spawn(async move {
         loop {
-            match rx.recv().await {
+            match rx.recv().await.as_ref().map(|shared| &shared.event) {
                 // Both kinds, deliberately: a `git checkout` is git-state and
                 // rewrites indexable files wholesale, so narrowing this to
                 // working-tree would leave the index describing the old branch.
                 Ok(crate::state::AppEvent::RepoChanged { repo_path, .. }) => {
-                    crate::fs::invalidate_filename_inventory(&repo_path);
+                    crate::fs::invalidate_filename_inventory(repo_path);
                     // The in-memory cache, NOT `load_app_config()`: that holds the
                     // config mutex and a cross-process *file* lock across the whole
                     // read, and this arm runs on every RepoChanged — hundreds an
                     // hour per repo. `state.config` is kept current by every save.
                     if state.config.read().index_strategy != "disabled" {
-                        rebuild_index(&state, &repo_path);
+                        rebuild_index(&state, repo_path);
                     }
                 }
                 Ok(other) => {
@@ -1406,6 +1523,7 @@ impl ContentIndex {
             known_binaries,
             engine_bytes,
             last_used: AtomicU64::new(next_access_tick()),
+            overlay: None,
         })
     }
 
@@ -1417,7 +1535,8 @@ impl ContentIndex {
     /// previous snapshot intact rather than a half-file that parses to a
     /// plausible-looking index.
     fn save_snapshot(&self, data_dir: &Path, repo: &str) {
-        if !self.ready {
+        // An overlay is rebuilt from its delta for less than reading a snapshot.
+        if !self.ready || self.overlay.is_some() {
             return;
         }
         let path = snapshot_path(data_dir, repo);
@@ -1543,6 +1662,34 @@ mod tests {
             index.len(),
             "fitting avgdl and creating embeddings must share the first tokenization"
         );
+    }
+
+    #[test]
+    fn same_length_documents_never_share_a_token_cache_entry() {
+        let corpus = [
+            "alpha beta".to_string(),
+            "gamma delta".to_string(),
+            "omega psi".to_string(),
+        ];
+        let documents: Vec<&str> = corpus.iter().map(String::as_str).collect();
+        let tokenizer = BuildTokenizer {
+            inner: DefaultTokenizer::new(Language::English),
+            cache: Arc::new(parking_lot::Mutex::new(Some(BuildTokenCache::for_corpus(
+                &documents,
+            )))),
+            tokenizations: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let first: Vec<Vec<String>> = documents.iter().map(|d| tokenizer.tokenize(d)).collect();
+        let second: Vec<Vec<String>> = documents.iter().map(|d| tokenizer.tokenize(d)).collect();
+
+        assert_eq!(first, second, "a hit returns that document's own tokens");
+        assert_ne!(first[0], first[1]);
+        assert_ne!(first[1], first[2]);
+        assert_eq!(tokenizer.tokenizations.load(Ordering::Relaxed), 3);
+        // A copy of a document at another address is not the build's document.
+        let copy = corpus[0].clone();
+        assert_eq!(tokenizer.tokenize(&copy), first[0]);
     }
 
     #[test]

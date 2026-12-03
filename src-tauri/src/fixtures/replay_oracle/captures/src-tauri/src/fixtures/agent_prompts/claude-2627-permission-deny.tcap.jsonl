@@ -4,8 +4,10 @@
 {"record":2,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":3,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":4,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":5,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
 {"record":5,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":6,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":7,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
 {"record":7,"event":{"type":"status-line","task_name":"Harmonizing","full_line":"· Harmonizing… (running SessionStart hook · 0s)","time_info":null,"token_info":null,"_turn_epoch":0}}
 {"record":7,"event":{"type":"shell-state","state":"busy","agent_type":"claude"}}
 {"record":7,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
@@ -48,9 +50,10 @@
 {"record":42,"event":{"type":"choice-prompt","title":"Do you want to proceed?","options":[{"key":"1","label":"Yes","highlighted":true,"destructive":false},{"key":"2","label":"Yes, and always allow access to /Users/stefano.straus/Gits/.tmp/claude-2627/deny/scratch from this project","highlighted":false,"destructive":false},{"key":"3","label":"Yes, and switch to auto mode · auto mode handles these prompts for you","highlighted":false,"destructive":false},{"key":"4","label":"No","highlighted":false,"destructive":true}],"dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
 {"record":42,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Do you want to proceed?","confident":true,"last_question":null,"choice_sig":"Do you want to proceed?|1,2,3,4","fullscreen":false}}
 {"record":44,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Do you want to proceed?","confident":true,"last_question":null,"choice_sig":"Do you want to proceed?|1,2,3,4","fullscreen":false}}
+{"record":45,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
 {"record":45,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Do you want to proceed?","confident":true,"last_question":null,"choice_sig":"Do you want to proceed?|1,2,3,4","fullscreen":false}}
 {"record":46,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Do you want to proceed?","confident":true,"last_question":null,"choice_sig":"Do you want to proceed?|1,2,3,4","fullscreen":false}}
 {"record":47,"event":{"type":"choice-cleared","_turn_epoch":0}}
 {"record":47,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":48,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
-{"ring_len":7151}
+{"ring_len":7173}

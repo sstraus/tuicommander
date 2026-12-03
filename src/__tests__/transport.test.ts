@@ -8,6 +8,22 @@ it("maps the Boss attention projection to its HTTP twin", () => {
 	expect(mapCommandToHttp("boss_attention", {})).toEqual({ method: "GET", path: "/agents/attention" });
 });
 
+// Catches: a remote (browser/tuic-remote) client dropping the save-branch choice when removing a detached checkout.
+it("maps the detached checkout action to its HTTP twin", () => {
+	expect(
+		mapCommandToHttp("resolve_detached_worktree_cmd", {
+			repoPath: "/r",
+			worktreePath: "/w",
+			action: "remove",
+			branch: "saved",
+		}),
+	).toEqual({
+		method: "POST",
+		path: "/repo/detached-worktree/resolve",
+		body: { repoPath: "/r", worktreePath: "/w", action: "remove", branch: "saved", allowUnreferencedHead: false },
+	});
+});
+
 // Catches: the outside request answer works over desktop IPC but has no browser route.
 it("maps the outside request answer to its HTTP twin", () => {
 	expect(mapCommandToHttp("answer_outside_request", { requestId: "d1", decision: "accept" })).toEqual({
@@ -483,6 +499,54 @@ describe("transport", () => {
 				path: "/design-mode",
 			});
 		});
+		it("maps the native Browser tab commands to the same names the IPC commands take", () => {
+			expect(mapCommandToHttp("browser_open", { url: "http://localhost:5173", repoPath: "/repo" })).toEqual({
+				method: "POST",
+				path: "/browser/tabs",
+				body: { url: "http://localhost:5173", repoPath: "/repo" },
+			});
+			expect(mapCommandToHttp("browser_file_chooser_reply", { tabId: 7, id: "f1", paths: ["/a.txt"] })).toEqual({
+				method: "POST",
+				path: "/browser/tabs/7/file-chooser",
+				body: { id: "f1", paths: ["/a.txt"] },
+			});
+			expect(mapCommandToHttp("browser_chrome_download", {})).toEqual({
+				method: "POST",
+				path: "/browser/chrome-download",
+			});
+			expect(mapCommandToHttp("browser_unsubscribe", { tabId: 7 })).toEqual({
+				method: "POST",
+				path: "/browser/tabs/7/unsubscribe",
+			});
+			expect(mapCommandToHttp("browser_close", { tabId: 7 })).toEqual({ method: "DELETE", path: "/browser/tabs/7" });
+			expect(mapCommandToHttp("browser_resize", { tabId: 7, width: 800, height: 600, dpr: 2 })).toEqual({
+				method: "POST",
+				path: "/browser/tabs/7/resize",
+				body: { width: 800, height: 600, dpr: 2 },
+			});
+			expect(mapCommandToHttp("browser_input", { tabId: 7, input: { type: "pointer" } })).toEqual({
+				method: "POST",
+				path: "/browser/tabs/7/input",
+				body: { input: { type: "pointer" } },
+			});
+			expect(mapCommandToHttp("browser_design", { tabId: 7, command: { op: "arm", on: true } })).toEqual({
+				method: "POST",
+				path: "/browser/tabs/7/design",
+				body: { command: { op: "arm", on: true } },
+			});
+			expect(mapCommandToHttp("browser_drawn", { tabId: 7, seq: 3 })).toEqual({
+				method: "POST",
+				path: "/browser/tabs/7/drawn",
+				body: { seq: 3 },
+			});
+			expect(mapCommandToHttp("browser_navigate", { tabId: 7, url: "https://a.test" }).body).toEqual({
+				url: "https://a.test",
+			});
+			expect(mapCommandToHttp("browser_navigate", { tabId: 7, action: "back" }).body).toEqual({ action: "back" });
+		});
+		it("sends the browser frame stream to its dedicated WebSocket instead of a request route", () => {
+			expect(() => mapCommandToHttp("browser_stream", { tabId: 7 })).toThrow("/browser/7/stream");
+		});
 		it("maps report_progress_event without reshaping its request", () => {
 			const report = { type: "milestone", summary: "HTTP parity works.", workstream: "Progress" };
 			const result = mapCommandToHttp("report_progress_event", { project: "/repo with space", report });
@@ -880,6 +944,22 @@ describe("transport", () => {
 		 * is asserted on the Rust side by
 		 * `mcp_http::tests::every_dictation_and_os_integration_path_has_a_route`.
 		 */
+		it("merge_pr_via_github carries expectedHeadSha so the backend does not 422", () => {
+			// Catches: mapper dropping the required reviewed-head field (every remote merge fails 422).
+			expect(
+				mapCommandToHttp("merge_pr_via_github", {
+					repoPath: "/r",
+					prNumber: 7,
+					mergeMethod: "squash",
+					expectedHeadSha: "abc123",
+				}),
+			).toEqual({
+				method: "POST",
+				path: "/repo/merge-pr",
+				body: { repoPath: "/r", prNumber: 7, mergeMethod: "squash", expectedHeadSha: "abc123" },
+			});
+		});
+
 		describe("dictation and OS-integration mappings", () => {
 			it.each([
 				["get_dictation_status", {}, "GET", "/dictation/status"],
@@ -1278,12 +1358,12 @@ describe("transport", () => {
 			expect(r.path).toBe("/sessions/s1/chat-view/messages/a%2Fb%20c/full-text");
 		});
 
-		it("maps terminal_search to POST with transform", () => {
+		it("maps terminal_search to POST with the IPC shape untouched", () => {
 			const result = mapCommandToHttp("terminal_search", { sessionId: "s1", query: "foo" });
 			expect(result.method).toBe("POST");
 			expect(result.path).toBe("/sessions/s1/terminal/search");
 			expect(result.body).toEqual({ query: "foo" });
-			expect(result.transform?.({ matches: [{ row: 0, col: 1 }] })).toEqual([{ row: 0, col: 1 }]);
+			expect(result.transform).toBeUndefined();
 		});
 
 		it("maps terminal_search_buffer to POST with transform", () => {
@@ -1333,6 +1413,14 @@ describe("transport", () => {
 			const result = mapCommandToHttp("terminal_request_frame", { sessionId: "s1" });
 			expect(result.method).toBe("POST");
 			expect(result.path).toBe("/sessions/s1/terminal/request-frame");
+		});
+
+		// Catches: a complete settings response or a write method used for summary discovery.
+		it("maps run config summaries to the dedicated read-only endpoint", () => {
+			expect(mapCommandToHttp("list_agent_run_configs", {})).toStrictEqual({
+				method: "GET",
+				path: "/agent/run-configs",
+			});
 		});
 
 		it("maps get_agent_hook_state to GET and unwraps {state}", () => {
@@ -1469,6 +1557,13 @@ describe("transport", () => {
 				path: "/fs/markdown-review-lines",
 				body: { path: "/repo/review.md", baseline: "- [ ] a", expected: "- [x] a" },
 			});
+		});
+
+		it("maps create_file to POST /fs/create-file", () => {
+			const result = mapCommandToHttp("create_file", { repoPath: "/repo", file: "a.md" });
+			expect(result.method).toBe("POST");
+			expect(result.path).toBe("/fs/create-file");
+			expect(result.body).toEqual({ repoPath: "/repo", file: "a.md" });
 		});
 
 		it("maps write_file_if_unchanged to POST /fs/write-if-unchanged with the expected text", () => {
@@ -1816,6 +1911,33 @@ describe("transport", () => {
 			expect(result.method).toBe("POST");
 			expect(result.path).toBe("/worktrees");
 			expect(result.body).toEqual({ base_repo: "/r", branch_name: "feat" });
+		});
+
+		it("maps create_worktree to carry createBranch so an existing branch can be checked out", () => {
+			const result = mapCommandToHttp("create_worktree", {
+				baseRepo: "/r",
+				branchName: "feat",
+				createBranch: false,
+				baseRef: "main",
+			});
+			expect(result.body).toEqual({
+				base_repo: "/r",
+				branch_name: "feat",
+				base_ref: "main",
+				create_branch: false,
+			});
+		});
+
+		it("maps get_worktrees_dir to the camelCase repoPath query the route reads", () => {
+			const result = mapCommandToHttp("get_worktrees_dir", { repoPath: "/r x" });
+			expect(result.path).toBe("/worktrees/dir?repoPath=%2Fr%20x");
+			expect(result.transform?.({ dir: "/wt" })).toBe("/wt");
+		});
+
+		it("maps get_remote_url to a bare string, and a 404 to null", () => {
+			const result = mapCommandToHttp("get_remote_url", { path: "/r" });
+			expect(result.notFoundAsNull).toBe(true);
+			expect(result.transform?.({ url: "git@github.com:a/b.git" })).toBe("git@github.com:a/b.git");
 		});
 
 		it("maps list_base_ref_options to GET", () => {
@@ -2674,10 +2796,15 @@ describe("transport", () => {
 					sessionId: SESSION,
 					prompt: [{ type: "text", text: "hi" }],
 					viewedRepo: "/repo/viewed",
+					idempotencyKey: "4f1b2c3d-0000-4000-8000-000000000001",
 				},
 				"POST",
 				`/acp/connections/${CONNECTION}/sessions/${SESSION}/prompt`,
-				{ prompt: [{ type: "text", text: "hi" }], viewedRepo: "/repo/viewed" },
+				{
+					prompt: [{ type: "text", text: "hi" }],
+					viewedRepo: "/repo/viewed",
+					idempotencyKey: "4f1b2c3d-0000-4000-8000-000000000001",
+				},
 			],
 			[
 				"acp_session_set_viewed_repo",
@@ -2701,10 +2828,24 @@ describe("transport", () => {
 				undefined,
 			],
 			[
+				"acp_tool_call_cancel",
+				{ connectionId: CONNECTION, sessionId: SESSION, toolCallId: "call/1" },
+				"POST",
+				`/acp/connections/${CONNECTION}/sessions/${SESSION}/tool-calls/call%2F1/cancel`,
+				undefined,
+			],
+			[
 				"acp_queued_prompt_recall",
 				{ connectionId: CONNECTION, sessionId: SESSION, turnId: "01932d5e-0000-7000-8000-0000000000b1" },
 				"POST",
 				`/acp/connections/${CONNECTION}/sessions/${SESSION}/queue/01932d5e-0000-7000-8000-0000000000b1/recall`,
+				undefined,
+			],
+			[
+				"acp_queued_prompt_steer",
+				{ connectionId: CONNECTION, sessionId: SESSION, turnId: "01932d5e-0000-7000-8000-0000000000b1" },
+				"POST",
+				`/acp/connections/${CONNECTION}/sessions/${SESSION}/queue/01932d5e-0000-7000-8000-0000000000b1/steer`,
 				undefined,
 			],
 			[
@@ -2727,6 +2868,13 @@ describe("transport", () => {
 				"POST",
 				`/acp/connections/${CONNECTION}/sessions/${SESSION}/resume-turn`,
 				{ requestId: REQUEST },
+			],
+			[
+				"acp_turn_retry_provider",
+				{ connectionId: CONNECTION, sessionId: SESSION },
+				"POST",
+				`/acp/connections/${CONNECTION}/sessions/${SESSION}/retry-provider`,
+				undefined,
 			],
 			[
 				"acp_session_compact",
@@ -4583,6 +4731,22 @@ it("maps archive retention to the owning repository with no caller threshold", (
 		method: "POST",
 		path: "/worktrees/archive-retention",
 		body: { repoPath: "/repo" },
+	});
+});
+
+// Catches: the browser archived-worktree listing or removal reaching no route, or
+// dropping the confirmed path list so the host removes a different set than IPC.
+it("maps archived worktree listing and removal to the owning repository", () => {
+	expect(mapCommandToHttp("list_archived_worktrees", { repoPath: "/repo a" })).toEqual({
+		method: "GET",
+		path: "/worktrees/archived?repoPath=%2Frepo%20a",
+	});
+	expect(
+		mapCommandToHttp("remove_archived_worktrees", { repoPath: "/repo", paths: ["/repo__wt/__archived/x"] }),
+	).toEqual({
+		method: "POST",
+		path: "/worktrees/archived/remove",
+		body: { repoPath: "/repo", paths: ["/repo__wt/__archived/x"] },
 	});
 });
 

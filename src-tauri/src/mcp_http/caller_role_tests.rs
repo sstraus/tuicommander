@@ -73,6 +73,7 @@ fn agent_catalogue_follows_the_caller_role() {
         agent_actions(&agent_definition(&state, ROLE_CHILD_MCP)),
         [
             "spawn",
+            "list_run_configs",
             "register",
             "list_peers",
             "send",
@@ -178,4 +179,121 @@ async fn agent_keeps_spawn_but_launch_and_subscribe_belong_to_the_orchestrator()
     // A spawned child that registers itself orchestrator stays an agent.
     state.orchestrator_peers.insert(ROLE_CHILD.into());
     assert_eq!(resolve(&state, Some(ROLE_CHILD_MCP)), CallerRole::Agent);
+}
+
+// Catches promotion by subscription name, leakage across recipients, and
+// fallthrough to a general reader if caller ownership or role changes.
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_workflow_mail_uses_verified_caller_and_persisted_filter() {
+    use serde_json::json;
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+    let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let path = project.path().canonicalize().unwrap();
+    let path = path.to_str().unwrap();
+    let state = role_state();
+    insert_managed_test_session(&state, ROLE_CHILD, path);
+    crate::repo_watcher::start_watching(path, &state).unwrap();
+    let call = |args, sid, addr| {
+        let state = state.clone();
+        async move { mcp_transport::handle_mcp_tool_call(&state, addr, "agent", &args, sid).await }
+    };
+    let sub = json!({"action":"subscribe","subscription_id":"workflow","filter":"workflow"});
+    let inbox = json!({"action":"inbox","subscription_id":"workflow"});
+    let child = Some(ROLE_CHILD_MCP);
+    let local = loopback_addr();
+    let external = "192.0.2.1:1234".parse().unwrap();
+    assert_eq!(
+        call(sub.clone(), child, external).await["code"],
+        "role_denied"
+    );
+    assert_eq!(
+        call(sub.clone(), Some(ROLE_PARENT_MCP), local).await["code"],
+        "role_denied"
+    );
+    assert!(call(sub.clone(), None, local).await.get("error").is_some());
+
+    // A general subscription with this same ID predates the role restriction.
+    let generic = |args| crate::mail_subscriptions::action(&state, ROLE_CHILD, &args);
+    assert_eq!(
+        generic(json!({"action":"subscribe","subscription_id":"workflow","filter":"all"}))["filter"],
+        "all"
+    );
+    let mut broad = sub.clone();
+    broad["filter"] = json!("all");
+    assert_eq!(call(broad, child, local).await["code"], "role_denied");
+    for request in [
+        sub.clone(),
+        inbox.clone(),
+        json!({"action":"ack","subscription_id":"workflow","cursor":0}),
+        json!({"action":"unsubscribe","subscription_id":"workflow"}),
+    ] {
+        assert!(call(request, child, local).await.get("error").is_some());
+    }
+    assert_eq!(
+        generic(json!({"action":"unsubscribe","subscription_id":"workflow"}))["removed"],
+        true
+    );
+
+    assert_eq!(call(sub.clone(), child, local).await["filter"], "workflow");
+    let stub = crate::state::AgentMessage {
+        id: "tuic-workflow-lookalike:1".into(),
+        from_tuic_session: "tuic".into(),
+        from_name: "tuic".into(),
+        content: "ordinary mail on the same session".into(),
+        timestamp: 1,
+        delivered_via_channel: false,
+        report: None,
+    };
+    state
+        .mail_subscriptions
+        .append(&state.data_dir, ROLE_CHILD, &stub);
+    for (run, recipient) in [("other", ROLE_PARENT), ("mine", ROLE_CHILD)] {
+        state
+            .mail_subscriptions
+            .accept_workflow_event(&state.data_dir, run, 1, recipient, run)
+            .unwrap();
+    }
+    assert_eq!(
+        call(inbox.clone(), child, external).await["code"],
+        "role_denied"
+    );
+    // A generic adapter cannot read, acknowledge, or delete a managed reader.
+    for request in [
+        inbox.clone(),
+        json!({"action":"ack","subscription_id":"workflow","cursor":2}),
+        json!({"action":"unsubscribe","subscription_id":"workflow"}),
+    ] {
+        assert!(generic(request).get("error").is_some());
+    }
+    let batch = call(inbox.clone(), child, local).await;
+    assert_eq!(batch["count"], 1, "{batch}");
+    assert_eq!(batch["messages"][0]["id"], "tuic-workflow-mine:1");
+    assert_eq!(
+        call(
+            json!({"action":"ack","subscription_id":"workflow","cursor":batch["cursor"]}),
+            child,
+            local
+        )
+        .await["acknowledged"],
+        true
+    );
+    assert_eq!(call(inbox.clone(), child, local).await["count"], 0);
+    let slice = crate::mcp_http::action_slices::action_slice(
+        &agent_definition(&state, ROLE_CHILD_MCP),
+        "subscribe",
+    )
+    .unwrap();
+    assert_eq!(
+        slice["inputSchema"]["properties"]["filter"]["enum"],
+        json!(["workflow"])
+    );
+
+    state.session_maps.session_parent.remove(ROLE_CHILD);
+    state.orchestrator_peers.insert(ROLE_CHILD.into());
+    assert!(
+        call(inbox, child, local).await.get("error").is_some(),
+        "role fallback reopened the restricted reader"
+    );
 }

@@ -663,7 +663,10 @@ The fresh removal preview includes `archive_checklist`: pass/fail labels, the
 Delete verdict and action explanations. It reuses lifecycle dirt, merge proof,
 submodule hazards and live-cwd ownership. A default-integration-ref `rev-list`
 adds the missing commit count. Unknown inspection never passes. Permanent Delete
-recomputes the same verdict before mutation. Explicit Archive uses the existing
+recomputes the verdict before mutation and also requires zero remaining live
+sessions. The dialog can offer Delete for an otherwise eligible checkout with
+active PTYs; the UI rechecks and closes only reviewed sessions before requesting
+deletion. Suspended or unknown users still block deletion. Explicit Archive uses the existing
 fingerprint-confirmed finalization path and retains dirty files and unmerged refs.
 
 ## Archived checkout retention

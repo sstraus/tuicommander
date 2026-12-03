@@ -61,6 +61,8 @@ struct Record {
     prompt_handoff: bool,
     reason: Option<String>,
     revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker: Option<WorkerEvidence>,
 }
 
 fn hash(text: &[u8]) -> String {
@@ -68,6 +70,10 @@ fn hash(text: &[u8]) -> String {
 }
 
 // Sort object keys recursively: JSON member ordering is not a contract change.
+fn launch_key(peer: bool, owner: &str, attempt: &str) -> String {
+    hash(&serde_json::to_vec(&(if peer { "peer" } else { "host" }, owner, attempt)).unwrap())
+}
+
 fn canonical(value: Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -104,6 +110,17 @@ impl Journal {
             })
             .map_err(|e| e.to_string())?;
         serde_json::from_str(&text).map_err(|e| e.to_string())
+    }
+    fn by_key(&self, key: &str) -> Result<Option<Record>, String> {
+        let text: Option<String> = self
+            .open()?
+            .query_row("SELECT record FROM launches WHERE key=?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|e| e.to_string())?;
+        text.map(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
+            .transpose()
     }
     fn get(&self, id: &str) -> Result<Option<Record>, String> {
         let text: Option<String> = self
@@ -162,7 +179,7 @@ async fn execute_inner(
     args: &Value,
     fault: Fault,
 ) -> Result<Value, String> {
-    execute_scoped(state, caller, args, fault, true).await
+    execute_scoped(state, caller, args, fault, true, false).await
 }
 
 /// Database-owned automation/workflow runs have an owner scope, not a fake peer.
@@ -172,7 +189,7 @@ pub(super) async fn execute_owned(
     caller: CallerAuthority,
     args: &Value,
 ) -> Value {
-    execute_scoped(state, caller, args, Fault::None, false)
+    execute_scoped(state, caller, args, Fault::None, false, false)
         .await
         .unwrap_or_else(|error| json!({"error":error}))
 }
@@ -183,6 +200,7 @@ async fn execute_scoped(
     args: &Value,
     fault: Fault,
     require_peer: bool,
+    worker: bool,
 ) -> Result<Value, String> {
     if !caller.is_owner() {
         return Err(
@@ -238,13 +256,10 @@ async fn execute_scoped(
     }
     let digest =
         hash(&serde_json::to_vec(&canonical(serde_json::to_value(&request).unwrap())).unwrap());
-    let key = hash(
-        &serde_json::to_vec(&(
-            if require_peer { "peer" } else { "host" },
-            &request.parent_session_id,
-            &request.idempotency_key,
-        ))
-        .unwrap(),
+    let key = launch_key(
+        require_peer,
+        &request.parent_session_id,
+        &request.idempotency_key,
     );
     let _guard = state.launch_transaction_lock.lock().await;
     let journal = Journal(state.data_dir.join(crate::db::TUIC_DB));
@@ -262,6 +277,7 @@ async fn execute_scoped(
             prompt_handoff: false,
             reason: None,
             revision: 0,
+            worker: worker.then(WorkerEvidence::new),
         },
     )?;
     if record.digest != digest {
@@ -316,12 +332,15 @@ async fn execute_scoped(
                 journal.save(&key, &mut record)?;
                 match super::worktree_routes::create_worktree_shared(
                     state,
-                    new.repo_path.clone(),
-                    new.branch.clone(),
-                    new.base_ref.clone(),
-                    Some(request.parent_session_id.clone()),
-                    true,
-                    Some(request.parent_session_id.clone()),
+                    super::worktree_routes::CreateWorktreeOptions {
+                        base_repo: new.repo_path.clone(),
+                        branch_name: new.branch.clone(),
+                        base_ref: new.base_ref.clone(),
+                        creator_session: Some(request.parent_session_id.clone()),
+                        spawn_session: true,
+                        creator_peer: Some(request.parent_session_id.clone()),
+                        create_branch: true,
+                    },
                 )
                 .await
                 {
@@ -519,3 +538,6 @@ pub(crate) async fn managed_agent_launch(
 #[cfg(test)]
 #[path = "launch_transaction_tests.rs"]
 mod tests;
+
+mod worker;
+pub(crate) use worker::*;

@@ -8,7 +8,9 @@ const OTHER = "01932d5e-0000-7000-8000-0000000000ab";
 
 let sequence = 0;
 
-function frame(event: AcpClientEvent, sessionId: string | null = SESSION): AcpStreamFrame {
+type EventFrame = Extract<AcpStreamFrame, { kind: "event" }>;
+
+function frame(event: AcpClientEvent, sessionId: string | null = SESSION): EventFrame {
 	sequence += 1;
 	return {
 		kind: "event",
@@ -22,7 +24,7 @@ function frame(event: AcpClientEvent, sessionId: string | null = SESSION): AcpSt
 }
 
 /** One `session/update`, in the shape the wire carries it. */
-function update(body: Record<string, unknown>, sessionId: string | null = SESSION): AcpStreamFrame {
+function update(body: Record<string, unknown>, sessionId: string | null = SESSION): EventFrame {
 	return frame({ kind: "sessionUpdate", update: body } as unknown as AcpClientEvent, sessionId);
 }
 
@@ -35,7 +37,73 @@ beforeEach(() => {
 	acpTranscript.reset();
 });
 
+describe("acpTranscript: ACP goals", () => {
+	// Captured from installed Ego 0.4.20 via the attended ACP loopback fixture.
+	const stoppedGoal = {
+		objective: "Verify the fixture artifact",
+		goalId: "01a22153-722b-7493-828f-0027690f3f5d",
+		goalState: "active",
+		goalStop: "goal check returned an invalid verdict",
+		goalContinuationTurns: 0,
+		goalStatus: "stopped",
+	};
+	const goalUpdate = {
+		sessionUpdate: "session_info_update",
+		_meta: Object.fromEntries(Object.entries(stoppedGoal).map(([key, value]) => [`it.straus.ego/${key}`, value])),
+	};
+
+	it("projects goal status separately from worklist and preserves it across unrelated updates", () => {
+		acpTranscript.applyFrame(update(goalUpdate));
+		acpTranscript.applyFrame(
+			update({ sessionUpdate: "plan_update", plan: { type: "items", planId: "p1", entries: [] } }),
+		);
+		acpTranscript.applyFrame(update({ sessionUpdate: "session_info_update", title: "Renamed" }));
+		expect(acpTranscript.goal(SESSION)).toEqual(stoppedGoal);
+		expect(acpTranscript.goal(OTHER)).toBeNull();
+	});
+
+	it("restores goal status when the same conversation replays it on a new connection", () => {
+		acpTranscript.applyFrame(update(goalUpdate));
+		acpTranscript.applyFrame(update(goalUpdate, OTHER));
+		acpTranscript.clear(SESSION);
+		expect(acpTranscript.goal(SESSION)).toBeNull();
+		expect(acpTranscript.goal(OTHER)).toEqual(stoppedGoal);
+		const replay = update(goalUpdate);
+		acpTranscript.applyFrame({ ...replay, connectionId: "01932d5e-0000-7000-8000-0000000000c2", generation: 2 });
+		expect(acpTranscript.goal(SESSION)).toEqual(stoppedGoal);
+		expect(acpTranscript.entries(SESSION)).toEqual([]);
+	});
+});
+
 describe("acpTranscript: messages", () => {
+	// Catches: an image-only prompt loses its user bubble. ego 0.4.x journals the
+	// prompt's joined text (empty for images alone) and echoes only that text block
+	// (ego-core public/mod.rs UserPrompt -> v2_projection UserMessage), never the image.
+	it("shows a user row for an image-only prompt echoed by ego as empty text", () => {
+		acpTranscript.applyFrame(frame({ kind: "promptSent", text: "Image" }));
+		acpTranscript.applyFrame(update({ sessionUpdate: "user_message", messageId: "m-img", content: [text("")] }));
+		const users = acpTranscript.entries(SESSION).filter((entry) => entry.kind === "user");
+		expect(users).toHaveLength(1);
+		expect(users[0]).toMatchObject({ messageId: "m-img" });
+	});
+
+	// Catches: the reducer keeps only text blocks, so a pasted image vanishes from the
+	// bubble; or a replayed echo of the same messageId adds a second bubble.
+	it("keeps the image blocks of a user message and replaces them on replay", () => {
+		const image = { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" };
+		const message = { sessionUpdate: "user_message", messageId: "m-pic", content: [image, text("dinner")] };
+		acpTranscript.applyFrame(update({ sessionUpdate: "user_message_chunk", content: text("before"), messageId: "m0" }));
+		acpTranscript.applyFrame(update(message));
+		acpTranscript.applyFrame(update(message));
+		const users = acpTranscript.entries(SESSION).filter((entry) => entry.kind === "user");
+		expect(users).toHaveLength(2);
+		expect(users[1]).toMatchObject({
+			messageId: "m-pic",
+			text: "dinner",
+			images: [{ mimeType: "image/png", data: "iVBORw0KGgo=" }],
+		});
+	});
+
 	// Catches: steering creates an optimistic bubble or merges its echo into the preceding reply.
 	it("shows mid-turn steering once at the echoed conversation position", () => {
 		acpTranscript.applyFrame(frame({ kind: "promptSent", text: "desktop" }));
@@ -57,24 +125,26 @@ describe("acpTranscript: messages", () => {
 		).toEqual(["desktop", "phone"]);
 	});
 
-	// Catches: appending an ACP echo to the promptSent bubble doubles the user's text.
-	it("shows a sent prompt once when ego echoes it in chunks", () => {
-		acpTranscript.applyFrame(frame({ kind: "promptSent", text: "Diagnose connection" }));
-		acpTranscript.applyFrame(update({ sessionUpdate: "user_message_chunk", content: text("Diagnose ") }));
-		acpTranscript.applyFrame(update({ sessionUpdate: "user_message_chunk", content: text("connection") }));
+	// The live journal records tool completion between queue admission and the echoed prompt.
+	it("does not duplicate a queued prompt echoed after a tool update", () => {
+		acpTranscript.applyFrame(update({ sessionUpdate: "tool_call_update", toolCallId: "work", status: "in_progress" }));
+		acpTranscript.applyFrame(frame({ kind: "promptSent", text: "Continue checking" }));
+		expect(acpTranscript.entries(SESSION).some((entry) => entry.kind === "user")).toBe(false);
+		acpTranscript.applyFrame(update({ sessionUpdate: "tool_call_update", toolCallId: "work", status: "completed" }));
+		acpTranscript.applyFrame(
+			update({ sessionUpdate: "user_message", messageId: "queued", content: [text("Continue checking")] }),
+		);
 		expect(acpTranscript.entries(SESSION).filter((entry) => entry.kind === "user")).toEqual([
-			{ id: "e1", kind: "user", text: "Diagnose connection" },
+			expect.objectContaining({ text: "Continue checking", messageId: "queued" }),
 		]);
 	});
 
-	// Catches: suppressing a changed echo just because it starts like the sent prompt.
-	it("shows a changed echo once when ego rewrites the sent prompt", () => {
-		acpTranscript.applyFrame(frame({ kind: "promptSent", text: "Diagnose connection" }));
-		acpTranscript.applyFrame(update({ sessionUpdate: "user_message_chunk", content: text("Diagnose ") }));
-		acpTranscript.applyFrame(update({ sessionUpdate: "user_message_chunk", content: text("network") }));
-		expect(acpTranscript.entries(SESSION).filter((entry) => entry.kind === "user")).toEqual([
-			{ id: "e1", kind: "user", text: "Diagnose network" },
-		]);
+	// Catches collapsing two deliberate identical sends or duplicating a repeated update.
+	it("uses message identity, not text, for accepted user messages", () => {
+		for (const messageId of ["a", "b", "a"]) {
+			acpTranscript.applyFrame(update({ sessionUpdate: "user_message", content: [text("same")], messageId }));
+		}
+		expect(acpTranscript.entries(SESSION).map((entry) => entry.messageId)).toEqual(["a", "b"]);
 	});
 
 	// A turn streams one chunk at a time. Kept apart they render as one bubble
@@ -129,7 +199,7 @@ describe("acpTranscript: tool calls", () => {
 	it("folds updates into the card the call opened", () => {
 		acpTranscript.applyFrame(
 			update({
-				sessionUpdate: "tool_call",
+				sessionUpdate: "tool_call_update",
 				toolCallId: "t1",
 				title: "Read AGENTS.md",
 				kind: "read",
@@ -148,7 +218,7 @@ describe("acpTranscript: tool calls", () => {
 	it("keeps what an update did not mention", () => {
 		acpTranscript.applyFrame(
 			update({
-				sessionUpdate: "tool_call",
+				sessionUpdate: "tool_call_update",
 				toolCallId: "t1",
 				title: "Edit src/main.rs",
 				locations: [{ path: "src/main.rs", line: 4 }],
@@ -172,25 +242,35 @@ describe("acpTranscript: tool calls", () => {
 });
 
 describe("acpTranscript: the plan", () => {
+	const plan = (planId: string, entries: unknown[]) =>
+		update({ sessionUpdate: "plan_update", plan: { type: "items", planId, entries } });
+
 	// The agent sends the whole plan every time and the client replaces its
 	// copy. Appending would show every intermediate version of the list.
 	it("replaces the plan rather than appending another one", () => {
+		acpTranscript.applyFrame(plan("p1", [{ content: "one", priority: "high", status: "pending" }]));
 		acpTranscript.applyFrame(
-			update({ sessionUpdate: "plan", entries: [{ content: "one", priority: "high", status: "pending" }] }),
-		);
-		acpTranscript.applyFrame(
-			update({
-				sessionUpdate: "plan",
-				entries: [
-					{ content: "one", priority: "high", status: "completed" },
-					{ content: "two", priority: "low", status: "pending" },
-				],
-			}),
+			plan("p1", [
+				{ content: "one", priority: "high", status: "completed" },
+				{ content: "two", priority: "low", status: "pending" },
+			]),
 		);
 
 		const plans = acpTranscript.entries(SESSION).filter((e) => e.kind === "plan");
 		expect(plans).toHaveLength(1);
 		expect(plans[0]).toMatchObject({ entries: [{ status: "completed" }, { content: "two" }] });
+	});
+
+	// Catches: every planId collapsing into one entry, so a second plan overwrites the first.
+	it("keeps one entry per planId and removes only the plan that plan_removed names", () => {
+		acpTranscript.applyFrame(plan("p1", [{ content: "one", priority: "high", status: "pending" }]));
+		acpTranscript.applyFrame(plan("p2", [{ content: "two", priority: "low", status: "pending" }]));
+		expect(acpTranscript.entries(SESSION).filter((e) => e.kind === "plan")).toHaveLength(2);
+
+		acpTranscript.applyFrame(update({ sessionUpdate: "plan_removed", planId: "p1" }));
+		const plans = acpTranscript.entries(SESSION).filter((e) => e.kind === "plan");
+		expect(plans).toHaveLength(1);
+		expect(plans[0]).toMatchObject({ planId: "p2" });
 	});
 });
 
@@ -199,7 +279,7 @@ describe("acpTranscript: how a turn ended", () => {
 		acpTranscript.applyFrame(frame({ kind: "promptSent", text: "first" }));
 		acpTranscript.applyFrame(update({ sessionUpdate: "agent_message_chunk", content: text("done") }));
 		acpTranscript.applyFrame(frame({ kind: "turnSettled", stopReason: "end_turn", usage: null }));
-		acpTranscript.applyFrame(frame({ kind: "promptSent", text: "second" }));
+		acpTranscript.applyFrame(frame({ kind: "turnStarted" }));
 		acpTranscript.applyFrame(frame({ kind: "turnSettled", stopReason: "end_turn", usage: null }));
 		expect(acpTranscript.entries(SESSION).at(-1)).toMatchObject({ kind: "settled", stopReason: "empty" });
 	});
@@ -218,6 +298,25 @@ describe("acpTranscript: how a turn ended", () => {
 		acpTranscript.applyFrame(frame({ kind: "turnSettled", stopReason: "cancelled", usage: null }));
 
 		expect(acpTranscript.entries(SESSION)).toEqual([{ id: "e1", kind: "settled", stopReason: "cancelled" }]);
+	});
+});
+
+describe("acpTranscript: a prompt sent into a running turn", () => {
+	// Catches: a message ego did not take into the running turn vanishing
+	// silently, or its refusal ending the turn the agent is still working on.
+	// The message is ego's recorded answer (-32800) to a prompt sent into a
+	// turn that was then cancelled (recording `viewed-repo`).
+	it("shows a refused message and leaves the turn running", () => {
+		acpTranscript.applyFrame(update({ sessionUpdate: "user_message", messageId: "first", content: [text("first")] }));
+		acpTranscript.applyFrame(update({ sessionUpdate: "agent_message_chunk", content: text("1\n2") }));
+		acpTranscript.applyFrame(frame({ kind: "promptSent", text: "second" }));
+		acpTranscript.applyFrame(frame({ kind: "promptRefused", message: "Request cancelled", code: -32800 }));
+		acpTranscript.applyFrame(update({ sessionUpdate: "agent_message_chunk", content: text("\n3") }));
+
+		expect(acpTranscript.entries(SESSION).map((entry) => entry.kind)).toEqual(["user", "agent", "failed", "agent"]);
+		expect(acpTranscript.entries(SESSION)[2]).toMatchObject({
+			message: "Request cancelled",
+		});
 	});
 });
 
@@ -241,39 +340,50 @@ describe("acpTranscript: starting over", () => {
 	});
 });
 
-describe("acpTranscript: ego notice cards", () => {
-	const card = (action: unknown, body = "Worker finished: RESULT") => ({
-		sessionUpdate: "agent_message_chunk",
-		messageId: "result-42",
-		content: text(body),
-		_meta: { ego: { salience: "card", action } },
+describe("acpTranscript: notice cards", () => {
+	// Shaped as ego 0.4.21 sends it: a standard `notice`, action in `_meta`.
+	const notice = (title: string, action?: unknown, inherited?: boolean) => ({
+		sessionUpdate: "notice",
+		severity: "warning",
+		title,
+		_meta: {
+			"it.straus.ego/noticeId": `n-${title}`,
+			...(action ? { "it.straus.ego/action": action } : {}),
+			...(inherited ? { "it.straus.ego/inherited": true } : {}),
+		},
 	});
 
 	// Catches: out-of-turn updates dropped, or a card glued onto the previous reply.
 	it("folds a notice that arrives after the turn settled as its own entry, in arrival order", () => {
 		acpTranscript.applyFrame(frame({ kind: "turnStarted" }));
-		acpTranscript.applyFrame(update({ sessionUpdate: "agent_message_chunk", content: text("Done.") }));
+		acpTranscript.applyFrame(update({ sessionUpdate: "agent_message_chunk", messageId: "m1", content: text("Done.") }));
 		acpTranscript.applyFrame(frame({ kind: "turnSettled", stopReason: "end_turn", usage: null }));
-		acpTranscript.applyFrame(update(card({ kind: "open_result", path: "/w/results/worker.md" })));
-		acpTranscript.applyFrame(update({ sessionUpdate: "agent_message_chunk", content: text("Next turn.") }));
+		acpTranscript.applyFrame(
+			update(notice("Worker finished: RESULT", { kind: "open_result", path: "/w/results/worker.md" })),
+		);
+		acpTranscript.applyFrame(
+			update({ sessionUpdate: "agent_message_chunk", messageId: "m2", content: text("Next turn.") }),
+		);
 		expect(acpTranscript.entries(SESSION)).toEqual([
-			{ id: "e1", kind: "agent", text: "Done." },
+			{ id: "e1", kind: "agent", text: "Done.", messageId: "m1" },
 			{
 				id: "e2",
 				kind: "notice",
 				text: "Worker finished: RESULT",
 				action: { kind: "open_result", path: "/w/results/worker.md" },
+				noticeId: "n-Worker finished: RESULT",
+				severity: "warning",
 			},
-			{ id: "e3", kind: "agent", text: "Next turn." },
+			{ id: "e3", kind: "agent", text: "Next turn.", messageId: "m2" },
 		]);
 	});
 
 	// Catches: answer/approve payloads lost, or an unknown action producing a dead button.
 	it("reads the answer and approve payloads and drops an action it does not know", () => {
-		acpTranscript.applyFrame(update(card({ kind: "answer", question_id: "q1" })));
-		acpTranscript.applyFrame(update(card({ kind: "approve", request_id: "r1" })));
-		acpTranscript.applyFrame(update(card({ kind: "teleport" })));
-		acpTranscript.applyFrame(update(card({ kind: "open_result" })));
+		acpTranscript.applyFrame(update(notice("a", { kind: "answer", question_id: "q1" })));
+		acpTranscript.applyFrame(update(notice("b", { kind: "approve", request_id: "r1" })));
+		acpTranscript.applyFrame(update(notice("c", { kind: "teleport" })));
+		acpTranscript.applyFrame(update(notice("d", { kind: "open_result" })));
 		expect(acpTranscript.entries(SESSION).map((entry) => (entry.kind === "notice" ? entry.action : "x"))).toEqual([
 			{ kind: "answer", questionId: "q1" },
 			{ kind: "approve", requestId: "r1" },
@@ -282,17 +392,114 @@ describe("acpTranscript: ego notice cards", () => {
 		]);
 	});
 
-	// Catches: breaking non-ego or older ego sessions by treating every message as a card.
-	it("renders an update without _meta, or with another salience, as ordinary agent text", () => {
-		acpTranscript.applyFrame(update({ sessionUpdate: "agent_message_chunk", content: text("plain ") }));
+	// Catches: the durable replayed card dropped, so every notice vanishes after a reopen.
+	// Shape recorded from ego 0.4.21 replaying a session with `cardReplay` declared.
+	it("shows a replayed _it.straus.ego/card as the same card a live notice produces", () => {
+		acpTranscript.applyFrame(
+			update({
+				sessionUpdate: "_it.straus.ego/card",
+				id: "cost-anomaly-1",
+				text: "Cost anomaly for anthropic/claude-opus-5-5: no usable price is available.",
+				severity: "warning",
+				action: { kind: "open_result", path: "/w/results/worker.md" },
+			}),
+		);
+		expect(acpTranscript.entries(SESSION)).toEqual([
+			{
+				id: "e1",
+				kind: "notice",
+				text: "Cost anomaly for anthropic/claude-opus-5-5: no usable price is available.",
+				action: { kind: "open_result", path: "/w/results/worker.md" },
+				noticeId: "cost-anomaly-1",
+				severity: "warning",
+			},
+		]);
+	});
+
+	// Catches: the removed v1 carriers still read: a card-salience chunk or a
+	// session_info_update notice must be ordinary text / no entry now.
+	it("no longer reads the v1 salience chunk or the session_info_update notice", () => {
 		acpTranscript.applyFrame(
 			update({
 				sessionUpdate: "agent_message_chunk",
-				content: text("text"),
-				_meta: { ego: { salience: "activity" } },
+				messageId: "m1",
+				content: text("plain"),
+				_meta: { "it.straus.ego/salience": "card" },
 			}),
 		);
-		expect(acpTranscript.entries(SESSION)).toEqual([{ id: "e1", kind: "agent", text: "plain text" }]);
+		acpTranscript.applyFrame(
+			update({
+				sessionUpdate: "session_info_update",
+				_meta: { "it.straus.ego/notice": { salience: "card", text: "old shape" } },
+			}),
+		);
+		expect(acpTranscript.entries(SESSION)).toEqual([{ id: "e1", kind: "agent", text: "plain", messageId: "m1" }]);
+	});
+
+	// Catches: every session_info_update (title, retry status) rendered as a blank card.
+	it("adds no entry for a title or a provider retry", () => {
+		acpTranscript.applyFrame(update({ sessionUpdate: "session_info_update", title: "Renamed" }));
+		acpTranscript.applyFrame(
+			update({
+				sessionUpdate: "session_info_update",
+				_meta: { "it.straus.ego/providerRetry": { text: "Retrying", delayMs: 1000 } },
+			}),
+		);
+		expect(acpTranscript.entries(SESSION)).toEqual([]);
+		expect(acpTranscript.title(SESSION)).toBe("Renamed");
+		expect(acpTranscript.retry(SESSION)?.text).toBe("Retrying");
+	});
+});
+
+describe("acpTranscript: whole-message updates and compaction", () => {
+	// Catches: the whole-message upsert appended after its own chunks, so every reply shows twice.
+	// Order recorded from ego 0.4.21: chunks, then agent_message with the full content.
+	it("replaces what the chunks of a message built when agent_message names the same id", () => {
+		acpTranscript.applyFrame(
+			update({ sessionUpdate: "agent_message_chunk", messageId: "m1", content: text("Hi! What") }),
+		);
+		acpTranscript.applyFrame(
+			update({ sessionUpdate: "agent_message_chunk", messageId: "m1", content: text(" can I help you with?") }),
+		);
+		acpTranscript.applyFrame(
+			update({ sessionUpdate: "agent_message", messageId: "m1", content: [text("Hi! What can I help you with?")] }),
+		);
+		expect(acpTranscript.entries(SESSION)).toEqual([
+			{ id: "e1", kind: "agent", text: "Hi! What can I help you with?", messageId: "m1" },
+		]);
+	});
+
+	// Catches: a replayed message with no chunks dropped, leaving a reopened tab empty.
+	it("creates an entry for an agent_message and a user_message it has not seen", () => {
+		acpTranscript.applyFrame(update({ sessionUpdate: "user_message", messageId: "u1", content: [text("hi")] }));
+		acpTranscript.applyFrame(update({ sessionUpdate: "agent_message", messageId: "a1", content: [text("hello")] }));
+		expect(acpTranscript.entries(SESSION)).toMatchObject([
+			{ kind: "user", text: "hi", messageId: "u1" },
+			{ kind: "agent", text: "hello", messageId: "a1" },
+		]);
+	});
+
+	// Catches: automatic compaction treated as a successor session, or announced once per update.
+	it("announces a completed compaction once, in the same session", () => {
+		acpTranscript.applyFrame(update({ sessionUpdate: "compaction_update", compactionId: "c1", status: "in_progress" }));
+		acpTranscript.applyFrame(update({ sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" }));
+		acpTranscript.applyFrame(update({ sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" }));
+		expect(acpTranscript.entries(SESSION)).toEqual([
+			{ id: "e1", kind: "notice", text: "Conversation compacted", noticeId: "compaction:c1", severity: "info" },
+		]);
+	});
+
+	// Catches: a replay that fails before its marker shown as a complete history.
+	it("marks a replay that ended without replay_complete as truncated", () => {
+		acpTranscript.applyFrame(update({ sessionUpdate: "user_message", messageId: "u1", content: [text("hi")] }));
+		acpTranscript.noteTruncatedReplay(SESSION);
+		expect(acpTranscript.entries(SESSION).at(-1)).toMatchObject({ kind: "notice" });
+
+		acpTranscript.reset();
+		acpTranscript.applyFrame(update({ sessionUpdate: "user_message", messageId: "u1", content: [text("hi")] }));
+		acpTranscript.applyFrame(update({ sessionUpdate: "replay_complete" }));
+		acpTranscript.noteTruncatedReplay(SESSION);
+		expect(acpTranscript.entries(SESSION)).toHaveLength(1);
 	});
 });
 
@@ -321,7 +528,7 @@ it("keeps inherited replay separate from the child's own reply", () => {
 			sessionUpdate: "agent_message_chunk",
 			messageId: "parent",
 			content: text("Inherited"),
-			_meta: { ego: { inherited: true } },
+			_meta: { "it.straus.ego/inherited": true },
 		}),
 	);
 	acpTranscript.applyFrame(

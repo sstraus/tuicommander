@@ -105,8 +105,8 @@ export const PanelOrchestrator: Component<PanelOrchestratorProps> = (props) => {
 					visible={uiStore.state.ideasPanelVisible}
 					repoPath={props.repoPath}
 					onClose={() => uiStore.toggleIdeasPanel()}
-					onSendToTerminal={(text) => void sendTextToActiveTerminal(text)}
-					onQueueToTerminal={canQueueToActiveTerminal() ? (text) => void queueTextToActiveTerminal(text) : undefined}
+					onSendToTerminal={(text) => sendTextToActiveTerminal(text)}
+					onQueueToTerminal={canQueueToActiveTerminal() ? (text) => queueTextToActiveTerminal(text) : undefined}
 				/>
 			</Show>
 

@@ -51,8 +51,21 @@ pub(crate) async fn list_tunnel_profiles(State(state): State<Arc<AppState>>) -> 
 /// POST /tunnels/profiles — create or update a profile.
 pub(crate) async fn save_tunnel_profile(
     State(state): State<Arc<AppState>>,
-    Json(mut profile): Json<TunnelProfile>,
+    Json(mut body): Json<serde_json::Value>,
 ) -> Response {
+    // Same contract as the IPC command: a profile without an id is a new one.
+    if body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .is_empty()
+    {
+        body["id"] = serde_json::Value::String(uuid::Uuid::new_v4().to_string());
+    }
+    let mut profile: TunnelProfile = match serde_json::from_value(body) {
+        Ok(profile) => profile,
+        Err(e) => return err_json(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()),
+    };
     if let Err(e) = profile.validate() {
         return err_json(StatusCode::BAD_REQUEST, &e);
     }
@@ -132,7 +145,13 @@ pub(crate) async fn list_active_tunnels(State(state): State<Arc<AppState>>) -> R
     let list = state.tunnel_manager.list();
     let entries: Vec<serde_json::Value> = list
         .into_iter()
-        .map(|(id, status)| serde_json::json!({"id": id, "status": status}))
+        .map(|(id, status)| {
+            serde_json::json!({
+                "id": id,
+                "status": status_to_frontend(&status),
+                "started_at": chrono::Utc::now().to_rfc3339(),
+            })
+        })
         .collect();
     (StatusCode::OK, Json(serde_json::json!(entries))).into_response()
 }
@@ -145,7 +164,11 @@ pub(crate) async fn get_tunnel_status(
     match state.tunnel_manager.get_status(&id) {
         Some(status) => (
             StatusCode::OK,
-            Json(serde_json::json!({"id": id, "status": status})),
+            Json(serde_json::json!({
+                "id": id,
+                "status": status_to_frontend(&status),
+                "started_at": chrono::Utc::now().to_rfc3339(),
+            })),
         )
             .into_response(),
         None => err_json(StatusCode::NOT_FOUND, "tunnel not found"),
@@ -153,6 +176,64 @@ pub(crate) async fn get_tunnel_status(
 }
 
 // ── Audit log ───────────────────────────────────────────────
+
+/// One audit event in the shape both transports answer with.
+pub(crate) fn audit_row(e: &super::audit::TunnelEvent) -> serde_json::Value {
+    serde_json::json!({
+        "tunnel_id": e.tunnel_id,
+        "timestamp": e.timestamp.to_rfc3339(),
+        "kind": e.kind,
+        "message": extract_audit_message(&e.detail),
+    })
+}
+
+fn extract_audit_message(detail: &serde_json::Value) -> Option<String> {
+    // Try structured fields first
+    if let Some(msg) = detail.get("message").and_then(|v| v.as_str()) {
+        return Some(msg.to_string());
+    }
+    if let Some(msg) = detail.get("reason").and_then(|v| v.as_str()) {
+        return Some(msg.to_string());
+    }
+    // The status callback stores Debug repr: {"status": "Error { message: \"...\" }"}
+    if let Some(status_str) = detail.get("status").and_then(|v| v.as_str()) {
+        if let Some(start) = status_str.find("message: \"") {
+            let rest = &status_str[start + 10..];
+            if let Some(end) = rest.find('"') {
+                return Some(rest[..end].to_string());
+            }
+        }
+        if let Some(start) = status_str.find("reason: \"") {
+            let rest = &status_str[start + 9..];
+            if let Some(end) = rest.find('"') {
+                return Some(rest[..end].to_string());
+            }
+        }
+        return Some(status_str.to_string());
+    }
+    // Fallback: stringify non-empty detail
+    if !detail.is_null() && detail != &serde_json::json!({}) {
+        return Some(detail.to_string());
+    }
+    None
+}
+
+pub(crate) fn status_to_frontend(status: &super::supervisor::TunnelStatus) -> serde_json::Value {
+    use super::supervisor::TunnelStatus;
+    match status {
+        TunnelStatus::Starting => serde_json::json!({"type": "starting"}),
+        TunnelStatus::Connected => serde_json::json!({"type": "connected"}),
+        TunnelStatus::Reconnecting { attempt, reason } => {
+            serde_json::json!({"type": "reconnecting", "attempt": attempt, "reason": reason})
+        }
+        TunnelStatus::Stopped { reason } => {
+            serde_json::json!({"type": "stopped", "reason": reason})
+        }
+        TunnelStatus::Error { message } => {
+            serde_json::json!({"type": "error", "message": message})
+        }
+    }
+}
 
 #[derive(Deserialize)]
 pub(crate) struct AuditQuery {
@@ -167,7 +248,10 @@ pub(crate) async fn get_tunnel_audit(
 ) -> Response {
     let limit = query.limit.unwrap_or(20);
     match state.tunnel_audit.lock().query_by_tunnel(&id, limit) {
-        Ok(events) => (StatusCode::OK, Json(serde_json::json!(events))).into_response(),
+        Ok(events) => {
+            let rows: Vec<_> = events.iter().map(audit_row).collect();
+            (StatusCode::OK, Json(serde_json::json!(rows))).into_response()
+        }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -570,55 +654,97 @@ fn classify_probe(success: bool, stdout: &str, stderr: &str) -> HostAuth {
 
 // ── SSH agent keys ──────────────────────────────────────────
 
-/// GET /tunnels/agent-keys — list loaded SSH agent key fingerprints.
-pub(crate) async fn list_agent_keys() -> Response {
-    let output = match tokio::process::Command::new("ssh-add")
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct AgentKey {
+    pub fingerprint: String,
+    pub comment: String,
+    pub key_type: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SshAgentInfo {
+    pub keys: Vec<AgentKey>,
+    pub agent_type: String,
+}
+
+fn detect_agent_type() -> String {
+    let sock = std::env::var("SSH_AUTH_SOCK").unwrap_or_default();
+
+    if sock.contains("1password") || sock.contains("2BUA8C4S2C") {
+        return "1Password".to_string();
+    }
+    if sock.contains("secretive") {
+        return "Secretive".to_string();
+    }
+    if sock.contains("gpg") || sock.contains("gnupg") {
+        return "GPG Agent".to_string();
+    }
+
+    // 1Password socket exists but isn't the active SSH_AUTH_SOCK
+    if let Some(home) = dirs::home_dir() {
+        let op_sock = home.join("Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock");
+        if op_sock.exists() {
+            return "SSH Agent (1Password available)".to_string();
+        }
+    }
+
+    if sock.is_empty() {
+        "Not available".to_string()
+    } else {
+        "SSH Agent".to_string()
+    }
+}
+
+pub(crate) async fn ssh_agent_info() -> Result<SshAgentInfo, String> {
+    let agent_type = detect_agent_type();
+
+    let output = tokio::process::Command::new("ssh-add")
         .arg("-l")
         .output()
         .await
-    {
-        Ok(o) => o,
-        Err(e) => {
-            return err_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("failed to run ssh-add: {e}"),
-            );
-        }
-    };
+        .map_err(|e| format!("failed to run ssh-add: {e}"))?;
 
-    // Exit code 1 means "no identities" — return empty list, not an error.
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("no identities") || output.status.code() == Some(1) {
-            return (StatusCode::OK, Json(serde_json::json!([]))).into_response();
+            return Ok(SshAgentInfo {
+                keys: Vec::new(),
+                agent_type,
+            });
         }
-        return err_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("ssh-add failed: {}", stderr.trim()),
-        );
+        return Err(format!("ssh-add failed: {}", stderr.trim()));
     }
 
-    // Each line: "256 SHA256:xxxxx user@host (ED25519)"
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let keys: Vec<serde_json::Value> = stdout
+    let keys = stdout
         .lines()
         .filter(|line| !line.is_empty())
-        .map(|line| {
+        .filter_map(|line| {
             let parts: Vec<&str> = line.splitn(4, ' ').collect();
             if parts.len() >= 3 {
-                serde_json::json!({
-                    "bits": parts[0],
-                    "fingerprint": parts[1],
-                    "comment": parts.get(2).unwrap_or(&""),
-                    "type": parts.get(3).map(|s| s.trim_matches(|c| c == '(' || c == ')')),
+                Some(AgentKey {
+                    fingerprint: parts[1].to_string(),
+                    comment: parts[2].to_string(),
+                    key_type: parts
+                        .get(3)
+                        .map(|s| s.trim_matches(|c| c == '(' || c == ')').to_string())
+                        .unwrap_or_default(),
                 })
             } else {
-                serde_json::json!({"raw": line})
+                None
             }
         })
         .collect();
 
-    (StatusCode::OK, Json(serde_json::json!(keys))).into_response()
+    Ok(SshAgentInfo { keys, agent_type })
+}
+
+/// GET /tunnels/agent-keys — same `SshAgentInfo` shape as the IPC command.
+pub(crate) async fn list_agent_keys() -> Response {
+    match ssh_agent_info().await {
+        Ok(info) => (StatusCode::OK, Json(serde_json::json!(info))).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
 }
 
 #[cfg(test)]
@@ -1275,7 +1401,8 @@ mod refresh_review_tests {
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
         let mut events = state.event_bus.subscribe();
         let profile = TunnelProfile::new("fixture", "not-contacted.example", "fixture");
-        let response = save_tunnel_profile(State(state.clone()), Json(profile.clone())).await;
+        let response =
+            save_tunnel_profile(State(state.clone()), Json(serde_json::json!(profile))).await;
         assert_eq!(response.status(), StatusCode::OK);
         let event = events.try_recv().expect("HTTP save must publish");
         assert!(
@@ -1289,5 +1416,80 @@ mod refresh_review_tests {
             matches!(event, crate::state::AppEvent::SettingsChanged(ref change) if change.section == "tunnels" && change.persisted)
         );
         assert!(events.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod tunnel_status_shape_tests {
+    use super::*;
+
+    async fn json_of(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Catches (review #72): the HTTP status handlers serializing the raw
+    /// `TunnelStatus` enum while IPC answers `{type: ...}`, so the browser UI's
+    /// `startTunnel` poll never sees `status.type` and polls forever.
+    #[tokio::test]
+    async fn http_tunnel_status_has_the_same_type_shape_as_ipc() {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let id = state
+            .tunnel_manager
+            .start_with_binary_for_test(
+                TunnelProfile::new("shape", "example.invalid", "boss"),
+                PathBuf::from("/nonexistent/ssh"),
+            )
+            .await
+            .unwrap();
+
+        let single = json_of(get_tunnel_status(State(state.clone()), Path(id.clone())).await).await;
+        assert!(single["status"]["type"].is_string(), "single: {single}");
+        let list = json_of(list_active_tunnels(State(state.clone())).await).await;
+        assert!(list[0]["status"]["type"].is_string(), "list: {list}");
+        state.tunnel_manager.shutdown_all_and_wait().await;
+    }
+
+    /// Catches (review #140): the HTTP save route requiring an id (422 in browser
+    /// mode) where IPC generates one for a new profile.
+    #[tokio::test]
+    async fn http_save_generates_an_id_for_a_new_profile() {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let mut body = serde_json::json!(TunnelProfile::new("n", "example.com", "u"));
+        body.as_object_mut().unwrap().remove("id");
+        let response = save_tunnel_profile(State(state.clone()), Json(body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved = json_of(response).await;
+        assert!(
+            saved["id"].as_str().is_some_and(|id| !id.is_empty()),
+            "{saved}"
+        );
+    }
+
+    /// Catches (review #140): HTTP audit rows keeping the raw stored shape while
+    /// IPC answers `{tunnel_id, timestamp, kind, message}`.
+    #[tokio::test]
+    async fn http_audit_rows_have_the_ipc_shape() {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        state
+            .tunnel_audit
+            .lock()
+            .insert(
+                "t1",
+                super::super::audit::EventKind::Error,
+                serde_json::json!({"message":"boom"}),
+            )
+            .unwrap();
+        let response = get_tunnel_audit(
+            State(state.clone()),
+            Path("t1".to_string()),
+            Query(AuditQuery { limit: None }),
+        )
+        .await;
+        let rows = json_of(response).await;
+        assert_eq!(rows[0]["message"], "boom", "{rows}");
+        assert!(rows[0]["timestamp"].is_string(), "{rows}");
     }
 }

@@ -221,6 +221,7 @@ fn poller_pr(branch: &str, state: &str, tip: &str) -> crate::github::BranchPrSta
         labels: vec![],
         is_draft: false,
         base_ref_name: "main".into(),
+        is_cross_repository: false,
         head_ref_oid: tip.into(),
         created_at: String::new(),
         updated_at: String::new(),

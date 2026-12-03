@@ -32,7 +32,7 @@ it("reconnects only the armed route, retaining sibling outcomes and the draft's 
 	initial.control.edges.start = { true: "work", false: "end", unknown: "work" };
 	const state = mount(initial);
 	fireEvent.click(screen.getByRole("button", { name: "Connect Begin true" }));
-	fireEvent.click(screen.getByRole("button", { name: "Finish end" }));
+	fireEvent.click(screen.getByRole("button", { name: "Finish" }));
 	expect(state.definition()).toEqual({
 		...initial,
 		control: {
@@ -51,7 +51,7 @@ it("selection, zoom, fit and cancellation cannot mutate or create routes", () =>
 	fireEvent.click(screen.getByRole("button", { name: "Fit graph" }));
 	fireEvent.click(screen.getByRole("button", { name: "Connect Begin next" }));
 	fireEvent.keyDown(screen.getByLabelText("Scrollable workflow canvas"), { key: "Escape" });
-	fireEvent.click(screen.getByRole("button", { name: "Finish end" }));
+	fireEvent.click(screen.getByRole("button", { name: "Finish" }));
 	expect(state.changed).not.toHaveBeenCalled();
 	expect(state.definition().control.edges).toEqual({ start: { next: "end" } });
 });
@@ -60,7 +60,7 @@ it("disarms a connection when opening another document with the same start and e
 	const state = mount();
 	fireEvent.click(screen.getByRole("button", { name: "Connect Begin next" }));
 	state.setDocumentKey(1);
-	fireEvent.click(screen.getByRole("button", { name: "Finish end" }));
+	fireEvent.click(screen.getByRole("button", { name: "Finish" }));
 	expect(state.changed).not.toHaveBeenCalled();
 	expect(screen.queryByRole("status")).not.toBeInTheDocument();
 });
@@ -70,9 +70,9 @@ it("keeps cyclic, disconnected and missing-target imports inspectable instead of
 	definition.control.nodes.orphan = { type: "wait", duration_ms: 1000 };
 	definition.control.edges = { start: { next: "start", unsupported: "missing" } };
 	const state = mount(definition);
-	expect(screen.getByRole("button", { name: "Begin start" })).toBeInTheDocument();
-	expect(screen.getByRole("button", { name: "Finish end" })).toBeInTheDocument();
-	expect(screen.getByRole("button", { name: "Wait 1 wait" })).toBeInTheDocument();
+	expect(screen.getByRole("button", { name: "Begin" })).toBeInTheDocument();
+	expect(screen.getByRole("button", { name: "Finish" })).toBeInTheDocument();
+	expect(screen.getByRole("button", { name: "Wait" })).toBeInTheDocument();
 	expect(screen.getByText(/Some routes reference missing nodes/)).toBeInTheDocument();
 	expect(state.changed).not.toHaveBeenCalled();
 });
@@ -114,4 +114,32 @@ it("keeps measuring the control canvas after a scope view replaces it", () => {
 	} finally {
 		vi.unstubAllGlobals();
 	}
+});
+
+// Catches: Fit shrinking a long chain by its height instead of letting it scroll at full size.
+it("fits a long narrow chain at 100% and scrolls the rest", () => {
+	const definition = blankDefinition();
+	let previous = "start";
+	for (let i = 0; i < 12; i++) {
+		const id = `wait${i}`;
+		definition.control.nodes[id] = { type: "wait", duration_ms: 1000 };
+		definition.control.edges[previous] = { next: id };
+		previous = id;
+	}
+	definition.control.edges[previous] = { next: "end" };
+	mount(definition);
+	fireEvent.click(screen.getByRole("button", { name: "Fit graph" }));
+	expect(screen.getByText("100%")).toBeInTheDocument();
+});
+
+// Catches: unique nodes carrying a meaningless ordinal, or duplicates left indistinguishable.
+it("numbers a node only when another node shares its name", () => {
+	const definition = blankDefinition();
+	definition.control.nodes.a = { type: "wait", duration_ms: 1000 };
+	definition.control.nodes.b = { type: "wait", duration_ms: 2000 };
+	definition.control.nodes.c = { type: "condition", condition: "ready" };
+	mount(definition);
+	expect(screen.getByRole("button", { name: "Wait 1" })).toBeInTheDocument();
+	expect(screen.getByRole("button", { name: "Wait 2" })).toBeInTheDocument();
+	expect(screen.getByRole("button", { name: "Condition" })).toBeInTheDocument();
 });

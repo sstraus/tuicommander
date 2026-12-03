@@ -107,6 +107,9 @@ jobs:
       - name: Remote daemon release workflow contracts
         run: python3 .github/workflows/tests/test-remote-daemon-release.py
 
+      - name: Nightly cleanup rerun workflow contracts
+        run: python3 .github/workflows/tests/test-nightly-release-cleanup.py
+
       - name: Linux desktop release workflow contracts
         run: |
           python3 .github/workflows/tests/test-linux-desktop-release.py
@@ -399,6 +402,17 @@ jobs:
             label: Windows-x64
 
     runs-on: ${{ matrix.platform }}
+    # Use the same compiler cache and native flags for the early checks,
+    # Clippy, and test builds. Feature and profile differences still apply.
+    env:
+      SCCACHE_GHA_ENABLED: 'true'
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: '0'
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+      # Git Bash converts /Z7 into a Windows path before native Cargo.
+      CMAKE_C_FLAGS: ${{ matrix.label == 'macOS-ARM' && '-march=armv8.4-a' || '-Z7' }}
+      CMAKE_CXX_FLAGS: ${{ matrix.label == 'macOS-ARM' && '-march=armv8.4-a' || '-Z7' }}
     steps:
       # Git for Windows defaults to core.autocrlf=true, which rewrites every
       # checked-out file to CRLF. The suite compares file bytes it wrote itself
@@ -525,15 +539,6 @@ jobs:
 
       - name: Clippy
         working-directory: src-tauri
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-          CARGO_INCREMENTAL: "0"
-          CMAKE_C_COMPILER_LAUNCHER: "sccache"
-          CMAKE_CXX_COMPILER_LAUNCHER: "sccache"
-          # Use -Z7: Git Bash converts /Z7 into a Windows path before native Cargo.
-          CMAKE_C_FLAGS: ${{ matrix.label == 'macOS-ARM' && '-march=armv8.4-a' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
-          CMAKE_CXX_FLAGS: ${{ matrix.label == 'macOS-ARM' && '-march=armv8.4-a' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
         # bm25 is a vendored third-party patch (patches/bm25): not ours to lint.
         run: cargo clippy --workspace --exclude bm25 --all-targets --features dictation -- -D warnings
 
@@ -542,18 +547,10 @@ jobs:
       - name: Tests
         working-directory: src-tauri
         env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-          CARGO_INCREMENTAL: "0"
           # Windows d27aa1739 spent 45m36s compiling tests before the fixture
           # setup rebuilt dev for 18m15s. As on macOS, skip optimizing workspace
           # harnesses; Cargo.toml keeps dependencies and tuic-terminal at O1.
           CARGO_PROFILE_TEST_OPT_LEVEL: "0"
           # The setup build must share nextest's profile and feature graph.
           TUIC_FIXTURE_FEATURES: dictation,test-fixtures
-          CMAKE_C_COMPILER_LAUNCHER: "sccache"
-          CMAKE_CXX_COMPILER_LAUNCHER: "sccache"
-          # Use -Z7: Git Bash converts /Z7 into a Windows path before native Cargo.
-          CMAKE_C_FLAGS: ${{ matrix.label == 'macOS-ARM' && '-march=armv8.4-a' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
-          CMAKE_CXX_FLAGS: ${{ matrix.label == 'macOS-ARM' && '-march=armv8.4-a' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
         run: bash ../scripts/with-test-tmp.sh cargo nextest run --workspace --features dictation,test-fixtures --profile ci

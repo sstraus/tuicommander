@@ -25,6 +25,7 @@ export interface DropdownProps {
 	class?: string;
 	/** Portals a viewport-clamped menu beside this trigger. */
 	anchor?: () => DOMRect | undefined;
+	ref?: (menu: HTMLDivElement) => void;
 	/** Names the menu for assistive technology. */
 	"aria-label"?: string;
 }
@@ -158,7 +159,10 @@ export const Dropdown: Component<DropdownProps> = (props) => {
 	const menu = () => (
 		<Show when={props.visible}>
 			<div
-				ref={dropdownRef}
+				ref={(el) => {
+					dropdownRef = el;
+					props.ref?.(el);
+				}}
 				style={props.anchor ? placement() : undefined}
 				class={cx(s.dropdown, props.anchor && s.anchored, props.position === "top" && s.top, props.class)}
 				role="menu"

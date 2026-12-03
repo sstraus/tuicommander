@@ -438,6 +438,70 @@ const SHIM_AGENTS: [&str; 8] = [
 #[cfg(unix)]
 const SHIM_FILE: &str = "tuic-agent-shim";
 
+/// The real binary a structured launch executes instead of a TUIC agent shim.
+///
+/// A structured launch (agent spawn, run config) builds the complete argv
+/// itself, grants and instructions included; the shim owns only agents started
+/// by name in a shell. A TUIC process started from a TUIC terminal inherits a
+/// shim dir first on `PATH`, so `which ego` names the shim, and running it would
+/// add the shim's grants a second time: ego refuses a repeated
+/// `--read-only-dir` and exits (3182-9bc0). So a program inside a shim dir, or
+/// a bare name whose first `search_path` match is one, becomes the first match
+/// outside every shim dir, found the way the shim itself finds it. Any other
+/// program is returned unchanged, and so is a shim with no real binary behind
+/// it: the shim then reports the missing agent itself.
+#[cfg(unix)]
+pub(crate) fn past_agent_shim(program: &str, search_path: Option<&std::ffi::OsStr>) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    let given = Path::new(program);
+    let Some(name) = given.file_name() else {
+        return program.to_string();
+    };
+    let is_shim_dir = |dir: &Path| dir.join(SHIM_FILE).exists();
+    let executable = |file: &Path| {
+        std::fs::metadata(file)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    let dirs: Vec<PathBuf> = search_path
+        .map(|path| {
+            std::env::split_paths(path)
+                .map(|dir| {
+                    if dir.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        dir
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let through_shim = match given.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        Some(dir) => is_shim_dir(dir),
+        None => dirs
+            .iter()
+            .find(|dir| executable(&dir.join(name)))
+            .is_some_and(|dir| is_shim_dir(dir)),
+    };
+    if !through_shim {
+        return program.to_string();
+    }
+    dirs.iter()
+        .filter(|dir| !is_shim_dir(dir))
+        .map(|dir| dir.join(name))
+        .find(|file| executable(file))
+        .map_or_else(
+            || program.to_string(),
+            |file| file.to_string_lossy().into_owned(),
+        )
+}
+
+/// No shim is installed off unix.
+#[cfg(not(unix))]
+pub(crate) fn past_agent_shim(program: &str, _search_path: Option<&std::ffi::OsStr>) -> String {
+    program.to_string()
+}
+
 const WINDOWS_CLAUDE_ZSH: &str = r#"  printf '%s\n' "$TUIC_CLAUDE_HELP" | awk '__TUIC_CLAUDE_HELP_USABLE__' || TUIC_CLAUDE_HELP=__TUIC_RECORDED_CLAUDE_HELP__
   claude() {
     case "$1" in
@@ -1692,16 +1756,69 @@ mod tests {
 
         // Executes the installed shim, not a model or an approximation of ego.
         // The downstream probe prints exactly what the real executable receives.
-        fn ego_context_probe(args: &[&str], hosted: bool, terminal: bool) -> String {
-            use std::io::Read;
+        /// An `ego` in `dir` that prints its argv and the TUIC context it got.
+        fn write_ego_probe(dir: &Path) {
             use std::os::unix::fs::PermissionsExt;
-            let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-            let probe = dir.path().join("ego");
+            let probe = dir.join("ego");
             std::fs::write(&probe, r#"#!/bin/sh
 for arg do printf 'ARG=%s\n' "$arg"; done
 printf 'SESSION=%s\nATTACHMENTS=%s\nINSTRUCTIONS=%s\nISOLATED=%s\nHOSTED=%s\n' "$TUIC_SESSION" "$TUIC_ATTACHMENTS_DIR" "$TUIC_AGENT_INSTRUCTIONS_DIR" "$TUIC_CONTEXT_ISOLATED" "$TUIC_EGO_HOSTED"
 "#).unwrap();
             std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        /// Run `program` in a real PTY and return what the ego probe printed.
+        fn ego_probe_in_pty(
+            program: &Path,
+            args: &[impl AsRef<std::ffi::OsStr>],
+            env: &[(&str, &str)],
+        ) -> String {
+            use std::io::Read;
+            let pair = portable_pty::native_pty_system()
+                .openpty(portable_pty::PtySize::default())
+                .unwrap();
+            let mut cmd = portable_pty::CommandBuilder::new(program);
+            cmd.args(args);
+            for (key, value) in env {
+                cmd.env(key, value);
+            }
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            // Read until the probe's last line, never to EOF: Linux ends a
+            // PTY read with EIO once the child exits, macOS keeps blocking
+            // (#2827-6819).
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 || sender.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut output = String::new();
+            while !output
+                .split_once("HOSTED=")
+                .is_some_and(|(_, tail)| tail.contains('\n'))
+            {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                match receiver.recv_timeout(left) {
+                    Ok(chunk) => output.push_str(&String::from_utf8_lossy(&chunk)),
+                    Err(error @ std::sync::mpsc::RecvTimeoutError::Timeout)
+                    | Err(error @ std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        panic!("the ego probe printed no HOSTED line ({error}): {output:?}")
+                    }
+                }
+            }
+            assert!(child.wait().unwrap().success());
+            output.replace("\r\n", "\n")
+        }
+
+        fn ego_context_probe(args: &[&str], hosted: bool, terminal: bool) -> String {
+            let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+            write_ego_probe(dir.path());
             let shim = shim_dir();
             let path = format!("{}:{}:/usr/bin:/bin", shim.display(), dir.path().display());
             let instructions = instructions_dir();
@@ -1718,46 +1835,7 @@ printf 'SESSION=%s\nATTACHMENTS=%s\nINSTRUCTIONS=%s\nISOLATED=%s\nHOSTED=%s\n' "
                 ("TUIC_SPAWNED_CHILD", ""),
             ];
             if terminal {
-                let pair = portable_pty::native_pty_system()
-                    .openpty(portable_pty::PtySize::default())
-                    .unwrap();
-                let mut cmd = portable_pty::CommandBuilder::new(shim.join("ego"));
-                cmd.args(args);
-                for (key, value) in env {
-                    cmd.env(key, value);
-                }
-                let mut child = pair.slave.spawn_command(cmd).unwrap();
-                drop(pair.slave);
-                let mut reader = pair.master.try_clone_reader().unwrap();
-                // Read until the probe's last line, never to EOF: Linux ends a
-                // PTY read with EIO once the child exits, macOS keeps blocking
-                // (#2827-6819).
-                let (sender, receiver) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let mut buf = [0u8; 4096];
-                    while let Ok(n) = reader.read(&mut buf) {
-                        if n == 0 || sender.send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                });
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                let mut output = String::new();
-                while !output
-                    .split_once("HOSTED=")
-                    .is_some_and(|(_, tail)| tail.contains('\n'))
-                {
-                    let left = deadline.saturating_duration_since(std::time::Instant::now());
-                    match receiver.recv_timeout(left) {
-                        Ok(chunk) => output.push_str(&String::from_utf8_lossy(&chunk)),
-                        Err(error @ std::sync::mpsc::RecvTimeoutError::Timeout)
-                        | Err(error @ std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            panic!("the ego probe printed no HOSTED line ({error}): {output:?}")
-                        }
-                    }
-                }
-                assert!(child.wait().unwrap().success());
-                output.replace("\r\n", "\n")
+                ego_probe_in_pty(&shim.join("ego"), args, &env)
             } else {
                 let output = Command::new(shim.join("ego"))
                     .args(args)
@@ -1878,6 +1956,94 @@ printf 'SESSION=%s\nATTACHMENTS=%s\nINSTRUCTIONS=%s\nISOLATED=%s\nHOSTED=%s\n' "
                     "{lines:?}"
                 );
             }
+        }
+
+        // Catches: TUIC adding the grant and the PATH shim adding it again on
+        // the same launch (3182-9bc0). A TUIC started from a TUIC terminal has a
+        // shim dir first on PATH, so the detected `ego` of a run config is the
+        // shim; the PTY makes the shim treat the launch as interactive.
+        #[test]
+        fn ego_run_config_launch_passes_one_read_only_dir() {
+            let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+            let _config = tuic_core::config_dir::set_override(dir.path().join("config"));
+            write_ego_probe(dir.path());
+            let shim = shim_dir();
+            let path = format!("{}:{}:/usr/bin:/bin", shim.display(), dir.path().display());
+            let attachments = dir.path().join("attachments");
+            let detected = shim.join("ego").to_string_lossy().into_owned();
+            let args = crate::agent_hook_launch::launch_args(
+                "ego",
+                &detected,
+                &["--profile".into(), "workflow".into()],
+                &dir.path().join("config"),
+                &attachments,
+            );
+            let program = crate::windows_launch::resolve_launch_program(
+                &detected,
+                Some(std::ffi::OsStr::new(&path)),
+            );
+            let instructions = instructions_dir();
+            let output = ego_probe_in_pty(
+                Path::new(&program),
+                &args,
+                &[
+                    ("PATH", path.as_str()),
+                    ("TUIC_SESSION", "550e8400-e29b-41d4-a716-4466554417e0"),
+                    ("TUIC_ATTACHMENTS_DIR", attachments.to_str().unwrap()),
+                    (
+                        "TUIC_AGENT_INSTRUCTIONS_DIR",
+                        instructions.to_str().unwrap(),
+                    ),
+                    ("TUIC_EGO_HOSTED", ""),
+                    ("TUIC_CONTEXT_ISOLATED", ""),
+                    ("TUIC_SPAWNED_CHILD", ""),
+                ],
+            );
+            let grants: Vec<&str> = output
+                .lines()
+                .filter(|line| line.starts_with("ARG=--read-only-dir"))
+                .collect();
+            assert_eq!(
+                grants,
+                [format!("ARG=--read-only-dir={}", attachments.display())],
+                "{output}"
+            );
+            // A name-based hop from inside the session still finds the grant.
+            assert!(
+                output.contains(&format!("ATTACHMENTS={}\n", attachments.display())),
+                "{output}"
+            );
+        }
+
+        // Catches: a configured custom binary rewritten to another one on PATH,
+        // a bare name that resolves to the shim kept as the shim, or a shim
+        // with nothing behind it replaced by an unrelated path.
+        #[test]
+        fn structured_launch_program_skips_only_the_shim() {
+            let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+            write_ego_probe(dir.path());
+            let real = dir.path().join("ego").to_string_lossy().into_owned();
+            let shim = shim_dir();
+            let shim_ego = shim.join("ego").to_string_lossy().into_owned();
+            let path = format!("{}:{}", shim.display(), dir.path().display());
+            let path = Some(std::ffi::OsStr::new(&path));
+            assert_eq!(super::super::past_agent_shim(&shim_ego, path), real);
+            assert_eq!(super::super::past_agent_shim("ego", path), real);
+            assert_eq!(
+                super::super::past_agent_shim("/usr/bin/true", path),
+                "/usr/bin/true"
+            );
+            let custom = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+            write_ego_probe(custom.path());
+            let custom = custom.path().join("ego").to_string_lossy().into_owned();
+            assert_eq!(super::super::past_agent_shim(&custom, path), custom);
+            let only_shim = shim.to_string_lossy().into_owned();
+            let only_shim = Some(std::ffi::OsStr::new(&only_shim));
+            assert_eq!(
+                super::super::past_agent_shim(&shim_ego, only_shim),
+                shim_ego
+            );
+            assert_eq!(super::super::past_agent_shim("ego", only_shim), "ego");
         }
 
         /// Catches: a typed agent launched without the marker flag (fresh or

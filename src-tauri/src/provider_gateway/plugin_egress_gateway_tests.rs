@@ -312,3 +312,42 @@ async fn freshness_force_header_bypasses_the_cache_and_never_leaves() {
         "the header is stripped before egress"
     );
 }
+
+// Catches: a workflow connector read answered from the cache when the account's
+// bucket is held, so an effect decides on, or reconciles against, a stale body.
+#[tokio::test]
+async fn workflow_read_never_gets_a_cached_answer_from_a_held_bucket() {
+    let s = setup().await;
+    get(&s, "/page", FetchOptions::default()).await.unwrap();
+    let limited = get(&s, "/limited", FetchOptions::default()).await.unwrap();
+    assert_eq!(limited.status, 429);
+    let hits = s.hits.load(Ordering::SeqCst);
+
+    let read = super::plugin_egress::fetch(
+        &s.state,
+        super::plugin_egress::EgressRequest {
+            url: format!("{}/page", s.base),
+            method: None,
+            headers: None,
+            body: None,
+            account: Some(s.account.clone()),
+            plugin_id: PLUGIN.into(),
+            options: FetchOptions::default(),
+            declared: super::plugin_egress::Declared::workflow(true, "test.workflow_read"),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(read.status, 429, "{read:?}");
+    assert_eq!(
+        read.headers.get("x-tuic-gateway").map(String::as_str),
+        Some("rate_limited")
+    );
+    assert!(!read.headers.contains_key("x-tuic-cache"), "{read:?}");
+    assert_eq!(
+        s.hits.load(Ordering::SeqCst),
+        hits,
+        "a held bucket never sends"
+    );
+}

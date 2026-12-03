@@ -224,7 +224,7 @@ fn tool_update(
     } else {
         format!("{name}: {arg}")
     };
-    let mut update = json!({"sessionUpdate": "tool_call", "toolCallId": id,
+    let mut update = json!({"sessionUpdate": "tool_call_update", "toolCallId": id,
         "title": title, "kind": kind, "status": status, "rawInput": cap_strings(&input)});
     if !output.is_empty() {
         update["content"] =

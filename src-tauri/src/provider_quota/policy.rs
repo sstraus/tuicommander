@@ -140,6 +140,12 @@ pub(crate) fn apply(
             entry.transient_failures = 0;
             entry.auth = fingerprint.map_or(AuthBlock::Blocked, AuthBlock::BlockedAt);
         }
+        // No request was made: keep the last value (it ages to stale) and read
+        // again once the agent has renewed its token.
+        Err(QuotaError::CredentialExpired) => {
+            entry.transient_failures = 0;
+            entry.unavailable = Some("waiting for the agent to renew its login".into());
+        }
         Err(QuotaError::Network(_)) => {
             entry.transient_failures = entry.transient_failures.saturating_add(1);
             entry.network_failures = entry.network_failures.saturating_add(1);

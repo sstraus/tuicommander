@@ -17,7 +17,7 @@ import { toastsStore } from "../../stores/toasts";
 import { uiStore } from "../../stores/ui";
 import { copyPathToClipboard } from "../../utils/clipboard";
 import { openFileAction } from "../../utils/filePreview";
-import { buildMarkdownReviewPrompt } from "../../utils/markdownReviewPrompt";
+import { buildMarkdownReviewPrompt, type MarkdownReviewChanges } from "../../utils/markdownReviewPrompt";
 import { openConfirmedLink } from "../../utils/openUrl";
 import { isAbsolutePath, joinPath, normalizeSep, pathDirname } from "../../utils/pathUtils";
 import { consumePendingHeading, setPendingHeading } from "../../utils/pendingHeadings";
@@ -529,7 +529,9 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 		const tab = props.tab;
 		if (tab.type === "file") {
 			const ft = tab as FileTab;
-			editorTabsStore.add(ft.fsRoot || ft.repoPath, ft.filePath);
+			// Same identity as the editor that opened this view (repoPath plus worktree
+			// fsRoot), so Edit returns to that tab instead of opening a second buffer.
+			editorTabsStore.add(ft.repoPath, ft.filePath, undefined, { fsRoot: ft.fsRoot || ft.repoPath });
 		}
 	};
 
@@ -619,7 +621,7 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 		const captured = reviewBaseline.capture();
 		setSendingChanges(true);
 		try {
-			const changedLines = await invoke<string | null>("markdown_review_changed_lines", {
+			const changedLines = await invoke<MarkdownReviewChanges | null>("markdown_review_changed_lines", {
 				path,
 				baseline: captured.baseline,
 				expected: sentContent,

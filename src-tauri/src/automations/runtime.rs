@@ -20,9 +20,46 @@ pub(crate) struct AutomationRuntime {
     started: AtomicBool,
     disabled: AtomicBool,
     owner: parking_lot::Mutex<Option<RunStore>>,
+    /// Completed `close_on_finish` run sessions that still parent a live managed
+    /// child: PTY session id → run id. In memory only: after a restart the run
+    /// session is gone anyway. Bounded by live sessions, because an entry leaves
+    /// when its session closes, closes here, or receives input.
+    deferred_closes: parking_lot::Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl AutomationRuntime {
+    /// The pending-close map. Its guard spans every close decision and the close
+    /// itself, and `note_submitted_input` takes the same guard, so a takeover is
+    /// either seen before the decision or waits until the close has finished.
+    pub(crate) fn pending_closes(
+        &self,
+    ) -> parking_lot::MutexGuard<'_, std::collections::HashMap<String, String>> {
+        self.deferred_closes.lock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_closes(&self) -> Vec<(String, String)> {
+        self.deferred_closes
+            .lock()
+            .iter()
+            .map(|(session, run)| (session.clone(), run.clone()))
+            .collect()
+    }
+
+    /// A line submitted to a run session after completion means a human or a
+    /// coordinator took the session over: its deferred close is cancelled for good.
+    /// TUIC lifecycle and mail-wake injections do not come through here.
+    pub(crate) fn note_submitted_input(&self, session: &str) {
+        let mut pending = self.deferred_closes.lock();
+        if !pending.is_empty() && pending.remove(session).is_some() {
+            tracing::info!(
+                source = "automations",
+                session_id = %session,
+                "Run session received input after completion; deferred close cancelled"
+            );
+        }
+    }
+
     /// Daemon option `--no-automations`: no schedule or event may start work.
     /// Must be called before `spawn`.
     pub(crate) fn disable(&self) {
@@ -73,7 +110,7 @@ impl AutomationRuntime {
                 return;
             }
             let Some(state) = weak.upgrade() else { return };
-            let mut events = state.event_bus.subscribe();
+            let mut events = state.event_bus.subscribe_shared();
             drop(state);
             let mut timer = tokio::time::interval(Duration::from_secs(TICK_INTERVAL_SECS));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -81,7 +118,7 @@ impl AutomationRuntime {
                 let scheduled_wake = tokio::select! {
                     _ = timer.tick() => true,
                     event = events.recv() => {
-                        match event {
+                        match event.as_ref().map(|shared| &shared.event) {
                             Ok(crate::state::AppEvent::AutomationRunChanged { .. }
                                 | crate::state::AppEvent::ProgressRecorded { .. }
                                 | crate::state::AppEvent::PtyExit { .. }

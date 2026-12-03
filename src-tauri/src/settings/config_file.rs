@@ -10,11 +10,37 @@ use serde_json::Value;
 pub(super) struct ConfigFileStore<T> {
     id: &'static str,
     file: ConfigFile<T>,
+    /// A file the user or git owns (a tracked `.tuic.json`) is never renamed on a
+    /// parse error: the transaction aborts and leaves it where it is.
+    preserve_invalid: bool,
 }
 
 impl<T: Serialize + DeserializeOwned + Default> ConfigFileStore<T> {
     pub(super) fn new(id: &'static str, file: ConfigFile<T>) -> Self {
-        Self { id, file }
+        Self {
+            id,
+            file,
+            preserve_invalid: false,
+        }
+    }
+
+    pub(super) fn new_preserving_invalid(id: &'static str, file: ConfigFile<T>) -> Self {
+        Self {
+            id,
+            file,
+            preserve_invalid: true,
+        }
+    }
+
+    fn update<R>(
+        &self,
+        mutate: impl FnOnce(&mut T) -> Result<(R, bool), String>,
+    ) -> Result<R, String> {
+        if self.preserve_invalid {
+            self.file.update_preserving_invalid(mutate)
+        } else {
+            self.file.update_with_strict(mutate)
+        }
     }
 
     fn to_value(&self, config: &T) -> Result<Value, Failure> {
@@ -28,12 +54,11 @@ impl<T: Serialize + DeserializeOwned + Default> ConfigFileStore<T> {
     pub(super) fn read_with(&self, migrate: impl FnOnce(&mut T) -> bool) -> Result<Value, Failure> {
         // Migrate before computing a revision, under the owner's file lock.
         // Missing files use defaults; corrupt files never silently become defaults.
-        self.file
-            .update_with_strict(|config| {
-                let changed = migrate(config);
-                Ok((self.to_value(config), changed))
-            })
-            .map_err(|_| Error::new(self.id, "store_failed"))?
+        self.update(|config| {
+            let changed = migrate(config);
+            Ok((self.to_value(config), changed))
+        })
+        .map_err(|_| Error::new(self.id, "store_failed"))?
     }
 
     pub(super) fn commit(
@@ -42,7 +67,7 @@ impl<T: Serialize + DeserializeOwned + Default> ConfigFileStore<T> {
         normalize: impl FnOnce(&T, &mut T),
     ) -> Result<CommitReply, Failure> {
         let mut failure = None;
-        let result = self.file.update_with_strict(|config| {
+        let result = self.update(|config| {
             // Preserve typed transaction failures across ConfigFile's string error boundary.
             let commit = || -> Result<(CommitReply, bool), Failure> {
                 let latest = self.to_value(config)?;

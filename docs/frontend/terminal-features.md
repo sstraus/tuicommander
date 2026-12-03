@@ -203,7 +203,7 @@ Clickable file paths in terminal output resolve against the terminal working dir
 
 ### Mobile queued prompt disclosure
 
-The mobile CLI/Chat queued panel shows only entries whose server origin is `user_command`; server notices and spawned initial prompts stay in the FIFO but do not appear or count here. Clear all removes only the listed user prompt IDs. Hide/Show folds the item list into one count control. It retains the existing server FIFO snapshot and count, with no second queue. Successful snapshots with no user prompts reset the local disclosure; newly queued work opens again. Cancel and Clear all remain available after reopening, and read/action errors remain visible while hidden.
+The mobile CLI queued panel shows only entries whose server origin is `user_command`; server notices and spawned initial prompts stay in the FIFO but do not appear or count here. Clear all removes only the listed user prompt IDs. Hide/Show folds the item list into one count control. It retains the existing server FIFO snapshot and count, with no second queue. Successful snapshots with no user prompts reset the local disclosure; newly queued work opens again. Cancel and Clear all remain available after reopening, and read/action errors remain visible while hidden. In a connected session without a native question, **Steer** stops the current request and sends only the selected prompt, if the host supports steering that entry and has not held it. A refused attempt shows an error and refreshes the list from the host.
 
 ### Collapsed Compose queue count
 

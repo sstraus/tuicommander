@@ -75,12 +75,12 @@ it("does not interpret private blocks, non-string text, inherited text or notice
 		{
 			sessionUpdate: "agent_thought_chunk",
 			content: { type: "text", text: "history" },
-			_meta: { ego: { inherited: true } },
+			_meta: { "it.straus.ego/inherited": true },
 		},
 		{
-			sessionUpdate: "agent_message_chunk",
-			content: { type: "text", text: "Notice" },
-			_meta: { ego: { salience: "card" } },
+			sessionUpdate: "notice",
+			severity: "info",
+			title: "Notice",
 		},
 	])
 		event({ kind: "sessionUpdate", update: update as AcpSessionUpdate });
@@ -143,4 +143,15 @@ it("clears only the disconnected owner and never rebuilds reasoning from retaine
 	chunk("replay", { turnId: null });
 	expect(reasoning()).toBeNull();
 	expect(acpTranscript.entries(SESSION).some((entry) => entry.kind === "thought")).toBe(true);
+});
+
+// Catches: a reply that was never chunked (v2 `agent_message` alone) leaves the thinking row up until the turn ends.
+it("hides public thoughts when the answer arrives as one whole agent_message", () => {
+	event({ kind: "promptSent", text: "accepted" });
+	chunk("public thought");
+	event({
+		kind: "sessionUpdate",
+		update: { sessionUpdate: "agent_message", messageId: "m-1", content: [{ type: "text", text: "answer" }] },
+	});
+	expect(reasoning()).toBeNull();
 });

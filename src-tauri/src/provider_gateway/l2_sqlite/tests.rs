@@ -31,7 +31,6 @@ fn key(acct: &str, path: &str) -> CacheKey {
         method: "GET".into(),
         url: format!("https://api.github.com{path}"),
         accept: String::new(),
-        graphql: None,
     }
 }
 
@@ -202,7 +201,6 @@ async fn l2_sqlite_no_token_or_authorization_header_is_ever_written() {
         channel: Channel::Visible,
         freshness: Freshness::Default,
         caller: CallerId("test"),
-        graphql: None,
     };
     let policy = CachePolicy {
         ttl_base: Duration::from_secs(60),

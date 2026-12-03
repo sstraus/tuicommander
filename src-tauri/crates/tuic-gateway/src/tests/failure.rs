@@ -166,3 +166,14 @@ fn transport_success_closes_the_host() {
     m.record_success(&key(), "h");
     assert_eq!(m.host_wait("h"), None);
 }
+
+#[test]
+fn oversized_retry_after_is_clamped_and_leaves_the_memory_usable() {
+    let clock = FakeClock::new();
+    let m = memory(&clock, 0.5);
+    m.record_limit(&key(), hit(Some(u64::MAX), None, LimitReason::Secondary));
+    assert_eq!(m.limit_wait(&key()), Some(crate::failure::LIMIT_MAX_STATED));
+    // A second hit and another bucket still work: the mutex is not poisoned.
+    m.record_limit(&key(), hit(Some(u64::MAX), None, LimitReason::Secondary));
+    assert!(m.limit_wait(&key()).unwrap() <= crate::failure::LIMIT_MAX_STATED);
+}

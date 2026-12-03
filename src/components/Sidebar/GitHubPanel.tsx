@@ -87,6 +87,7 @@ export const GitHubPanel: Component<{
 		branchName: string;
 		baseBranch: string;
 		hasDirtyFiles: boolean;
+		isCrossRepository: boolean;
 	} | null>(null);
 	const [cleanupExecuting, setCleanupExecuting] = createSignal(false);
 	const [cleanupStepStatuses, setCleanupStepStatuses] = createSignal<Partial<Record<StepId, StepStatus>>>({});
@@ -127,12 +128,13 @@ export const GitHubPanel: Component<{
 		setCleanupStepErrors({});
 		setCleanupStepNotes({});
 
-		await executeCleanup({
+		const cleaned = await executeCleanup({
 			repoPath: props.repoPath,
 			// A PR names its head branch, so the workspace is resolved through the
 			// single documented branch->id seam; the id addresses the row and the
 			// checkout, the branch stays the ref to delete.
 			workspaceId: repositoriesStore.workspaceIdOnBranch(props.repoPath, ctx.branchName) ?? ctx.branchName,
+			isCrossRepository: ctx.isCrossRepository,
 			branchName: ctx.branchName,
 			baseBranch: ctx.baseBranch,
 			steps: steps.map((st) => ({ id: st.id, checked: st.checked })),
@@ -149,6 +151,8 @@ export const GitHubPanel: Component<{
 		});
 
 		setCleanupExecuting(false);
+		// A failed step keeps the dialog open so its error stays visible; Skip dismisses it.
+		if (!cleaned) return;
 		setTimeout(() => {
 			setCleanupCtx(null);
 			props.onClose();
@@ -159,8 +163,8 @@ export const GitHubPanel: Component<{
 		setCleanupCtx(null);
 	};
 
-	const handleMerged = (branchName: string, baseBranch: string, hasDirtyFiles: boolean) => {
-		setCleanupCtx({ branchName, baseBranch, hasDirtyFiles });
+	const handleMerged = (branchName: string, baseBranch: string, hasDirtyFiles: boolean, isCrossRepository: boolean) => {
+		setCleanupCtx({ branchName, baseBranch, hasDirtyFiles, isCrossRepository });
 	};
 
 	const viewerLogin = () => githubStore.state.viewerLogin;
@@ -286,6 +290,10 @@ export const GitHubPanel: Component<{
 	});
 
 	const handleKeyDown = (e: KeyboardEvent) => {
+		// Keys typed into a reply field belong to the field. Row navigation would
+		// move the highlight, activate a row or collapse the issue and lose the draft.
+		const target = e.target as HTMLElement | null;
+		if (target?.isContentEditable || target?.closest("input, textarea, select")) return;
 		// Escape keeps its existing behaviour: collapse an expanded issue first,
 		// otherwise close the panel.
 		if (e.key === "Escape") {

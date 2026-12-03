@@ -163,9 +163,10 @@ fn retry_at(state: &BucketState, fallback: Duration) -> SystemTime {
     wait.unwrap_or(state.now + fallback)
 }
 
-/// Decide how one request may proceed. `Force` is treated as Interactive and
-/// skips freshness, but an exhausted bucket (or failure memory) never sends:
-/// it serves any cached entry, else `Limited`. `CacheOnly` never sends.
+/// Decide how one request may proceed. `Force` and `Current` are treated as
+/// Interactive and skip freshness, but an exhausted bucket (or failure memory)
+/// never sends: it serves any cached entry, else `Limited`. `Current` never
+/// takes a cached entry, so it is `Limited` there too.
 /// `ServeCache` on a stale entry at Watch means stale-while-revalidate: the
 /// cache layer revalidates through a Background admission.
 #[must_use]
@@ -175,11 +176,9 @@ pub fn admit(
     freshness: Freshness,
     cache: CacheView,
 ) -> Admission {
-    if freshness == Freshness::CacheOnly {
-        return Admission::ServeCache;
-    }
     let level = pressure(state);
-    let any = cache.fresh || cache.stale;
+    let current = freshness == Freshness::Current;
+    let any = (cache.fresh || cache.stale) && !current;
     if level == Pressure::Exhausted {
         return if any {
             Admission::ServeCache
@@ -187,7 +186,7 @@ pub fn admit(
             Admission::Limited(retry_at(state, LIMITED_RETRY))
         };
     }
-    let force = freshness == Freshness::Force;
+    let force = freshness != Freshness::Default;
     let channel = if force { Channel::Interactive } else { channel };
     if cache.fresh && !force {
         return Admission::ServeCache;

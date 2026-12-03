@@ -40,7 +40,7 @@ function startedRun(value: unknown): StartedRun | undefined {
 /** Starts the project's published PR review workflow for one pull request. The backend
  *  picks the workflow from the project's pull_request trigger binding and reads the head
  *  and base from GitHub when the user clicks. */
-export function PrReviewWorkflowAction(props: { project: string; pullRequestUrl: string }) {
+export function PrReviewWorkflowAction(props: { project: string; pullRequestUrl: string; compact?: boolean }) {
 	const call = (action: Record<string, unknown>) =>
 		invoke<Reply>("workflow_neutral_action", { project: props.project, action });
 	const [targets] = createResource(
@@ -106,6 +106,7 @@ export function PrReviewWorkflowAction(props: { project: string; pullRequestUrl:
 				</Show>
 				<Button
 					type="button"
+					size={props.compact ? "compact" : "default"}
 					disabled={busy() || targets.loading || !binding()}
 					title={reason() || undefined}
 					onClick={() => void start()}

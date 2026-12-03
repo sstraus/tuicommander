@@ -58,7 +58,6 @@ async fn plugin_request(
             channel: Channel::Interactive,
             freshness: Freshness::Default,
             caller: CallerId("plugin"),
-            graphql: None,
         })
         .await
 }

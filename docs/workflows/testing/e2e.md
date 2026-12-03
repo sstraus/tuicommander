@@ -10,6 +10,7 @@ orchestrator instance (`:9876`, `:14319`) or any real session.
 make agent-test                  # foreground; builds once, then serves
 make workflow-e2e                # in another shell; all scenarios
 make workflow-e2e WF_E2E_ARGS="2 5"   # scenarios whose name starts with 2 or 5
+make workflow-e2e WF_E2E_ARGS=release # guarded release graph, local remotes only
 make agent-test-stop             # at the end
 ```
 
@@ -95,8 +96,7 @@ loopback, then open `http://127.0.0.1:19890/` through the stealth wrapper
    usable; in the Designer, toasts sit at the bottom centre, over the canvas.
 3. Plans and Stories, then **Workflows**: add `calc` and `approval`; select each
    node, set its target, execution policy and a constant input; name it, then
-   **Save neutral draft**, **Validate links and inputs**, **Publish neutral
-   draft**.
+   **Save draft**, **Validate**, **Publish**.
 4. In **Preview & runs**, fill the typed inputs under **Start a run** and click
    **Start run**. It starts the latest published revision with a fresh request
    id, fills **Run ID** and shows the run summary (status, current node,

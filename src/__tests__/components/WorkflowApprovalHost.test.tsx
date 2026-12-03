@@ -66,7 +66,7 @@ beforeEach(async () => {
 			const action = args?.action as { action: string };
 			if (action.action === "list_runs")
 				return { type: "runs", value: listed ? [{ id: "run-1", waiting_on_approval: true }] : [] };
-			if (action.action === "answer") {
+			if (action.action === "answer" || action.action === "operator_answer") {
 				if (inspection.progress) inspection.progress.approvals = [];
 				return { type: "inspection", value: structuredClone(inspection) };
 			}
@@ -104,6 +104,47 @@ it("restores a real Markdown dialog and answers the exact retained question", as
 		},
 	});
 	expect(activityStore.getActive().some((item) => item.title === "Release needs approval")).toBe(false);
+});
+
+// Catches: a clarification is resumed with a generic approval instead of the operator's actual answer.
+it("submits the typed clarification with the exact retained request and fences", async () => {
+	const request = {
+		source_node: "clarify",
+		resume_to: "planned_with_clarification",
+		source_generation: null,
+		artifact: { commit: "fixture-commit", tree: "fixture-tree" },
+		decision: { kind: "resume" },
+		question: "Which format should the export use?",
+	};
+	const approval = inspection.progress?.approvals[0];
+	if (!approval) throw new Error("Missing approval fixture");
+	approval.operator_request = request;
+	approval.question.title = request.question;
+	render(() => <WorkflowApprovalHost />);
+	await screen.findByRole("dialog", { name: "Workflow approval" });
+	const input = screen.getByRole("textbox", { name: "Clarification" });
+	const submit = screen.getByRole("button", { name: "Submit clarification" });
+	expect(submit).toBeDisabled();
+	fireEvent.input(input, { target: { value: "é".repeat(1001) } });
+	expect(submit).toBeDisabled();
+	const answer = "CSV with an ISO date column, excluding archived reports.";
+	fireEvent.input(input, { target: { value: answer } });
+	fireEvent.click(submit);
+	await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+	expect(
+		vi
+			.mocked(invoke)
+			.mock.calls.find(([, args]) => (args?.action as { action?: string })?.action === "operator_answer")?.[1],
+	).toMatchObject({
+		project: "/repo",
+		action: {
+			run_id: "run-1",
+			expected_sequence: 12,
+			revision: 3,
+			key: { digest: "exact" },
+			answer: { request, accept: true, reason: answer },
+		},
+	});
 });
 
 // Catches: Later loses the pending request or another client's answer leaves a stale modal or badge.

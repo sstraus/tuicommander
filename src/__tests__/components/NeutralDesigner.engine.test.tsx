@@ -55,7 +55,7 @@ beforeEach(() => {
 });
 async function ready() {
 	render(() => <NeutralDesigner project={engine.project} />);
-	await waitFor(() => expect(screen.getByRole("button", { name: "Save neutral draft" })).not.toBeDisabled());
+	await waitFor(() => expect(screen.getByRole("button", { name: "Save draft" })).not.toBeDisabled());
 }
 
 // These envelopes are actual engine serialization, not hand-written DTO approximations.
@@ -63,7 +63,9 @@ it("renders the engine catalog descriptor schema and named ports through the sha
 	await ready();
 	fireEvent.click(screen.getByRole("button", { name: "Add increment · v1" }));
 	const inspector = within(screen.getByRole("region", { name: "Catalog activity inspector" }));
-	expect(inspector.getByText("Increment a typed value")).toBeInTheDocument();
+	expect(
+		within(screen.getByRole("region", { name: "Control node inspector" })).getByText("Increment a typed value"),
+	).toBeInTheDocument();
 	expect(JSON.parse(inspector.getByText(/"handler":/).textContent ?? "null")).toEqual(
 		engine.catalog.value.activities[0],
 	);
@@ -95,6 +97,8 @@ it("shows the retained engine path and output8 from its ledger without executing
 	const snapshot = engine.inspection.value.snapshot;
 	const runId = snapshot.run.id;
 	fireEvent.click(screen.getByRole("tab", { name: "Preview & runs" }));
+	fireEvent.click(screen.getByRole("button", { name: "Drafts" }));
+	fireEvent.click(screen.getByRole("tab", { name: "All in project" }));
 	fireEvent.click(await screen.findByRole("button", { name: /Retained workflow · revision 1/ }));
 	const retained = await screen.findByRole("region", { name: "Retained run" });
 	const blocks = retained.querySelectorAll("pre");

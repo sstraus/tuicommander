@@ -76,7 +76,7 @@ Key insight: Terminal.tsx handles parsed events, session lifecycle, banners, and
 
 ## Binary Frame Format
 
-Each frame: 26-byte header + variable row data. The header ends with a `historyBase: u32` (lines evicted from the history top so far); `historyBase + (historySize - displayOffset + screenRow)` is the eviction-stable absolute index the smooth-scroll row cache keys by, so a cached row never aliases onto a different line after the scrollback cap rotates. `keyboard_flags` bits 0–4 remain the public keyboard-mode mask; bit 5 carries the active primary/alternate-screen identity and is removed before exposing `keyboardFlags` to input code. Per cell: 4 bytes codepoint + 3 bytes fg RGB + 3 bytes bg RGB + 1 byte attrs bitmask = 11 bytes. Decoded in `decodeBinaryFrame` using struct-of-arrays (SoA) typed arrays — zero per-cell object allocation.
+Each frame: 26-byte header + variable row data. The header ends with a `historyBase: u32` (lines evicted from the history top so far); `historyBase + (historySize - displayOffset + screenRow)` is the eviction-stable absolute index the smooth-scroll row cache keys by, so a cached row never aliases onto a different line after the scrollback cap rotates. `keyboard_flags` bits 0–4 remain the public keyboard-mode mask; bit 5 carries the active primary/alternate-screen identity and is removed before exposing `keyboardFlags` to input code; bits 6–7 carry the xterm modifyOtherKeys level (`modifyOtherKeys`). The cursor byte carries visibility in bit 0 and DECCKM in bit 1 (`appCursorKeys`). Per cell: 4 bytes codepoint + 3 bytes fg RGB + 3 bytes bg RGB + 1 byte attrs bitmask = 11 bytes. Decoded in `decodeBinaryFrame` using struct-of-arrays (SoA) typed arrays — zero per-cell object allocation.
 
 Primary and alternate grids can reuse identical numeric row coordinates while representing unrelated content. A bit-5 transition therefore starts a new renderer generation: smooth-scroll animation, delayed row fetches, selection, search, link verification, reconciliation, and absolute-row caches are invalidated as one transaction. Partial transition frames wait for a full replacement instead of merging into the previous grid.
 
@@ -423,3 +423,11 @@ to resolve an arbitrarily long pasted prompt.
 The explicit Answers-only view still reads full retained turns to preserve its
 copy/selectable history contract. Its running-turn refresh is not viewport-bound;
 this change does not claim to fix that separate full-history consumer.
+
+### Canvas buffers on hidden tabs
+
+When a terminal becomes hidden, it cancels the smooth-scroll gesture and reduces
+its base, overlay, and overscan buffers to 1 × 1. Geometry updates cannot grow
+those buffers while the terminal is hidden. On show, geometry setup rebuilds the
+buffers and repaints the retained viewport while the full frame is in flight.
+The PTY and its session are unchanged.

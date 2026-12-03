@@ -48,7 +48,7 @@ pub(super) fn validate(request: &CreateRequest) -> Result<(), String> {
     {
         return Err("invalid native proposal scope or cap".into());
     }
-    Ok(())
+    crate::stories::validate_workflow_proposal(&request.story)
 }
 
 pub(super) fn create(

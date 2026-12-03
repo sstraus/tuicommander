@@ -117,6 +117,14 @@ pub(super) const REPO_GUIDE: Guide = &[
         "worktree_remove: path+branch, or path+worktree_path for detached checkout (must be clean, branch-reachable, no live sessions). ",
     ),
     (
+        &["archived_list"],
+        "archived_list: path required; __archived checkouts with size, status (!! = ignored build output) and blocker. ",
+    ),
+    (
+        &["archived_remove"],
+        "archived_remove: path required, optional worktree_path (else all); removes archived checkouts, keeps branches; changes/locks/sessions keep one; reports failed. ",
+    ),
+    (
         &["orphan_cleanup_answer"],
         "orphan_cleanup_answer: pending dialog for path, decision=remove|keep; remove rechecks uncommitted/untracked files and reachability. ",
     ),
@@ -288,6 +296,8 @@ const REPO_ACTION_FIELDS: Fields = &[
             "expected_fingerprint",
         ],
     ),
+    ("archived_list", &["path"]),
+    ("archived_remove", &["path", "worktree_path"]),
     ("orphan_cleanup_answer", &["path", "decision"]),
     ("branch_delete", &["path", "branch"]),
     ("progress_list", &["path", "input"]),
@@ -438,7 +448,8 @@ pub(super) fn action_tool_name(tool: &str, action: &str) -> String {
 pub(super) fn split_action_tool_name(name: &str) -> Option<(&'static str, &str)> {
     SLICED_TOOLS.iter().find_map(|tool| {
         let action = name.strip_prefix(tool)?.strip_prefix('_')?;
-        (!action.is_empty()).then_some((*tool, action))
+        // `repo__list_issues` is an upstream server's tool, not native `repo` + `_list_issues`.
+        (!action.is_empty() && !action.starts_with('_')).then_some((*tool, action))
     })
 }
 
@@ -456,12 +467,25 @@ pub(super) fn action_slice(definition: &Value, action: &str) -> Option<Value> {
     {
         return None;
     }
-    let description = guide
+    let workflow_mail = tool == "agent"
+        && schema["properties"]["filter"]["enum"]
+            == json!([crate::mail_subscriptions::WORKFLOW_FILTER]);
+    let description = if workflow_mail {
+        match action {
+            "subscribe" => Some("Create or resume a workflow-only reader for runs initiated by this exact managed session. Use filter=workflow."),
+            "inbox" => Some("Read your regular legacy inbox, or pass subscription_id to read a batch of your workflow notifications without acknowledging it."),
+            "ack" => Some("Acknowledge a processed batch of your workflow notifications using its returned cursor."),
+            "unsubscribe" => Some("Remove your workflow reader, not the retained notifications."),
+            _ => None,
+        }
+    } else {
+        None
+    }.map(str::to_owned).unwrap_or_else(|| guide
         .iter()
         .filter(|(actions, _)| actions.is_empty() || actions.contains(&action))
         .map(|(_, text)| text.trim())
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n"));
     // The name carries the action; `call_tool` supplies it to the handler.
     let mut properties = serde_json::Map::new();
 
@@ -482,6 +506,9 @@ pub(super) fn action_slice(definition: &Value, action: &str) -> Option<Value> {
                 .filter(|field| properties.contains_key(field.as_str()))
                 .map(|field| json!(field)),
         );
+    }
+    if workflow_mail && action == "subscribe" {
+        required.push(json!("filter"));
     }
     Some(json!({
         "name": action_tool_name(tool, action),

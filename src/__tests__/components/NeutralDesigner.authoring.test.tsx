@@ -61,11 +61,14 @@ beforeEach(() => {
 });
 async function ready(load = true) {
 	render(() => <NeutralDesigner project={authoring.project} />);
-	await waitFor(() => expect(screen.getByRole("button", { name: "Save neutral draft" })).not.toBeDisabled());
-	if (load) fireEvent.click(screen.getByRole("button", { name: "operation · revision 1" }));
+	await waitFor(() => expect(screen.getByRole("button", { name: "Save draft" })).not.toBeDisabled());
+	if (load) {
+		fireEvent.click(screen.getByRole("button", { name: "Drafts" }));
+		fireEvent.click(screen.getByRole("button", { name: "operation · revision 1" }));
+	}
 }
 function selectWork() {
-	fireEvent.click(screen.getByRole("button", { name: "Reviewer activity · activity 0" }));
+	fireEvent.click(screen.getByRole("button", { name: "Reviewer" }));
 }
 
 it("edits recorded draft label metadata and saves at the original revision without changing semantics", async () => {
@@ -73,8 +76,8 @@ it("edits recorded draft label metadata and saves at the original revision witho
 	selectWork();
 	expect(screen.getByLabelText("Activity label")).toHaveValue("Reviewer");
 	fireEvent.input(screen.getByLabelText("Activity label"), { target: { value: "Writer" } });
-	fireEvent.click(screen.getByRole("button", { name: "Save neutral draft" }));
-	await waitFor(() => expect(screen.getByRole("button", { name: "Save neutral draft" })).not.toBeDisabled());
+	fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+	await waitFor(() => expect(screen.getByRole("button", { name: "Save draft" })).not.toBeDisabled());
 	expect(requests.find((action) => action.action === "update_draft")).toEqual({
 		action: "update_draft",
 		id: authoring.draft.value.id,
@@ -83,7 +86,7 @@ it("edits recorded draft label metadata and saves at the original revision witho
 		definition: authoring.draft.value.definition,
 		editor: authoring.updated_draft.value.editor,
 	});
-	expect(screen.getByRole("button", { name: "Writer activity · activity 0" })).toBeInTheDocument();
+	expect(screen.getByRole("button", { name: "Writer" })).toBeInTheDocument();
 	expect(authoring.publication.value.editor.labels.work).toBe("Reviewer");
 });
 
@@ -116,18 +119,19 @@ it("shows the real invalid typed-link diagnostic before allowing publication", a
 	selectWork();
 	fireEvent.change(screen.getByRole("combobox", { name: "value source" }), { target: { value: "constant" } });
 	fireEvent.change(screen.getByRole("textbox", { name: "value" }), { target: { value: '"wrong"' } });
-	fireEvent.click(screen.getByRole("button", { name: "Validate links and inputs" }));
+	fireEvent.click(screen.getByRole("button", { name: "Validate" }));
 	await screen.findByText("/definition/input_bindings/0/value · binding.value: incompatible constant");
 	expect(requests.find((action) => action.action === "validate")).toMatchObject({
 		definition: { input_bindings: { "0": { value: { source: "constant", value: "wrong" } } } },
 	});
-	expect(screen.getByRole("button", { name: "Publish neutral draft" })).toBeDisabled();
+	expect(screen.getByRole("button", { name: "Publish" })).toBeDisabled();
 	expect(requests.some((action) => action.action === "publish")).toBe(false);
 });
 
 it("renders the actual pure preparation and present sample input without save, publication or dispatch", async () => {
 	await ready();
 	fireEvent.click(screen.getByRole("tab", { name: "Preview & runs" }));
+	fireEvent.click(screen.getByRole("button", { name: "Dry run…" }));
 	fireEvent.input(screen.getByLabelText("Sample inputs (JSON)"), { target: { value: '{"value":7}' } });
 	fireEvent.click(screen.getByRole("button", { name: "Preview sample IO and effect intents" }));
 	const preview = await screen.findByRole("region", { name: "Resolved preview" });
@@ -154,8 +158,9 @@ it("renders the actual pure preparation and present sample input without save, p
 // creates a draft without the built-in issue workflow graph and labels.
 it("opens the built-in issue template as a new draft and saves its exact definition", async () => {
 	await ready(false);
+	fireEvent.click(screen.getByRole("button", { name: "Drafts" }));
 	fireEvent.click(await screen.findByRole("button", { name: "New from template: GitHub issue triage" }));
-	fireEvent.click(screen.getByRole("button", { name: "Save neutral draft" }));
+	fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
 	await waitFor(() => expect(requests.some((action) => action.action === "create_draft")).toBe(true));
 	expect(requests.find((action) => action.action === "create_draft")).toEqual({
 		action: "create_draft",

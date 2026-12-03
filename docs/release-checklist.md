@@ -1,13 +1,209 @@
-# Release & Tag Checklist
+# TUICommander Release Runbook
 
-When Boss asks to tag a release:
+Use this runbook for stable and versioned beta releases. `master` remains private
+on Gitea; GitHub `main` contains only public snapshots. The shared publication
+policy (`~/Gits/PUBLIC-RELEASES.md`) and the snapshot tool own the exclusion rules.
+Keep public source, build and test inputs, user documentation, license and notices.
+Keep internal plans, stories, review evidence and agent instructions private.
 
-1. **Update version**: run `make bump V=x.y.z` (updates all manifests, CHANGELOG, SPEC.md, and generates AI release notes with contributor extraction via `scripts/generate-release-notes.sh`)
-2. **Review release notes** — the script shows AI-generated notes for approval (Y/edit/regenerate/quit). Ensure `### Community` section in CHANGELOG lists all external contributors with PR links
-3. **Commit** with message `chore: bump version to vX.Y.Z`
-4. **Prepare the public snapshot** — keep development `master` private (tracking `private/main` on Gitea). Create a reviewed JSON file with the groups `Breaking changes`, `New features`, and `Fixes` (arrays of public-facing sentences). Run `make github-release RELEASE_NOTES=/absolute/path/to/groups.json`. The target uses the shared orchestrator `tools/release/snapshot.py` tool, removes its configured private paths, refreshes public refs, and pushes only `release/<version>`. It prints the snapshot SHA. The existing generated `release-notes.json` is a different format; do not pass it as grouped notes.
-5. **Integrate and tag** — open a PR from `release/<version>` to public `main`, wait for CI, then fast-forward public `main` to the reviewed snapshot. Run `make github-release RELEASE_COMMIT=<snapshot-sha>`. It refuses tagging until public `main` equals that commit and its release version matches. The shared guard checks the public tag target before the push. The `Release` workflow builds the signed installers, remote daemon, and `latest.json`, then publishes the release. Verify its assets; do not create a second release.
-6. **Milestone** — close the matching milestone if one exists, create the next one
+## 1. Prepare and review on private master
+
+- [ ] Compare changes with the previous public release. Apply the [documentation
+  sync matrix](sync-matrix.md) to user-visible changes. Check affected README
+  sections, install and update instructions, guides, screenshots, commands,
+  defaults, platform claims, compatibility notes and migration steps.
+- [ ] Run `make bump V=x.y.z`. It updates version files, `CHANGELOG.md` and
+  `SPEC.md`, then generates release notes. Review the notes and the versioned
+  changelog; check breaking changes, fixes and `### Community` contributor PR
+  links. Remove internal-only references from new public prose.
+- [ ] Commit the reviewed source on `master` with a clean working tree. Prepare
+  a separate JSON object with the groups `Breaking changes`, `New features`,
+  and `Fixes`, each an array of public-facing sentences. The generated
+  `release-notes.json` is not the input for this step.
+
+## 2. Prepare and inspect the public candidate
+
+```sh
+make github-release RELEASE_PHASE=prepare V=x.y.z RELEASE_NOTES=/absolute/path/to/groups.json
+```
+
+This refreshes the local public `origin/main` tracking ref, creates a local
+snapshot and runs the shared guard. **It does not push.** Keep the returned JSON
+with `commit`, `tree`, `source`, `parent` and `ref`. In the examples below,
+`$candidate` is that full `commit` SHA. Use the same SHA throughout; running
+`prepare` again can create a different commit.
+
+- [ ] Inspect the diff and file inventory against the returned public parent.
+  Confirm build, test and docs inputs survived the filter and internal material
+  did not. The automated path and secret checks do not replace this review.
+- [ ] Build the public documentation from a disposable export of **that
+  snapshot**, not the private checkout. Run `make docs` in the export and
+  inspect the rendered book. Preview the website if it changed. Check changed
+  relative links and images against the export, including links from README and
+  the changelog; links to filtered private paths must not ship. Check examples
+  and platform instructions against the candidate. Record results with the SHA.
+
+## 3. Optional private CI precheck
+
+With authorization to use the private CI sandbox and its hosted runner budget:
+
+```sh
+make github-release RELEASE_PHASE=precheck V=x.y.z RELEASE_COMMIT="$candidate"
+```
+
+`precheck` pushes only to the shared **private** CI sandbox, not to the public
+repository. Coordinate its use. Save the returned `ci_commit` as `$ci_commit`
+and wait for the sandbox `ci.yml` push-to-main run to complete. The sandbox
+commit has different ancestry but the same tree as the candidate.
+
+```sh
+make github-release RELEASE_PHASE=verify V=x.y.z RELEASE_COMMIT="$candidate" RELEASE_CI_COMMIT="$ci_commit"
+```
+
+`verify` runs the shared push checks in dry-run mode. It requires successful
+private CI on the exact candidate tree and returns the CI run ID. It does not
+update public refs. Record the snapshot SHA, public diff, approved notes,
+documentation checks and CI run ID. A different tree needs new private CI
+when using this route. If public `main` moves, stop and verify a refreshed
+candidate.
+
+## 4. Publish, integrate, tag and verify
+
+The owner's request to publish a version covers its candidate push,
+integration, and tag. Do not request separate approvals or involve other
+people. A pull request is not part of the personal release flow unless the
+owner explicitly requests one.
+
+1. If using the private precheck route, run:
+
+   ```sh
+   make github-release RELEASE_PHASE=publish V=x.y.z RELEASE_COMMIT="$candidate" RELEASE_CI_COMMIT="$ci_commit"
+   ```
+
+   It rechecks CI and pushes only `release/<version>`; it never regenerates the
+   candidate from the current `HEAD`. For a public-CI-only release, push only
+   the guarded candidate ref, then use the workflow below.
+2. Wait for public push CI to pass on the exact snapshot. Fast-forward public
+   `main` to that commit. If an enabled rule prevents it, report the concrete
+   blocker; do not rewrite history or recruit a reviewer.
+3. Tag the verified snapshot:
+
+   ```sh
+   make github-release RELEASE_PHASE=tag V=x.y.z RELEASE_COMMIT="$candidate"
+   ```
+
+   The target refuses unless public `main` equals the candidate. The `Release`
+   workflow builds and publishes the release. Do not create a second release.
+4. Verify the workflow finished successfully and check the published version,
+   notes, platform installers, remote daemon assets, signatures and signed
+   updater manifest. Apply any version-specific checks below. Check the expected
+   stable or beta update channel and website deployment for the changes shipped.
+   Close the matching milestone if present and create the next one.
+
+## Publish an existing public candidate with TUICommander
+
+Install or update the project workflow without starting a run:
+
+```sh
+node scripts/release-workflow.mjs "$TUIC_SOCKET" "$PWD" /absolute/path/to/tools/release/snapshot.py
+```
+
+Start **TUICommander release** with `version`, the full `commit` SHA, and the
+public `branch` (`release/<version>` or `fix/release-<version>-public`). The
+candidate must already be available locally and on `sstraus/tuicommander`.
+The workflow never reads the development branch, creates a candidate, or sends
+it to another repository. For this route use only the public GitHub Actions CI;
+do not run the private precheck described in the legacy CLI procedure above.
+
+1. Wait for the candidate's public `ci.yml` push run to pass. Fast-forward
+   public `main` to that exact candidate and resume the workflow.
+2. The workflow verifies public push CI for the exact branch and SHA. The tag
+   step checks that `main` equals the candidate and creates the version tag
+   without requesting a second approval.
+3. After the tag-triggered release passes, verify signatures and platform checks
+   from this runbook. Continue so TUIC can verify the published asset inventory.
+
+The workflow stops on a failed check. It does not retry writes automatically.
+
+## Recover a blocked release
+
+**Stop publication when a required check fails. Let independent jobs finish.**
+Publish one complete release only after all required checks and assets for the
+same snapshot have passed. Do not publish a subset of platforms.
+
+1. Record the version, full candidate SHA, public parent, Actions run ID and
+   attempt, and each required job's result. Identify the failed phase: setup,
+   compilation or linking, fixture preparation, tests, cache upload, packaging,
+   signing, or asset verification. A timeout is not a test failure, and passing
+   tests do not make a cancelled required job green.
+2. If the cause is transient and the SHA is unchanged, rerun only the failed or
+   cancelled job or partition when Actions permits it. Confirm the rerun uses
+   the same SHA and that its input artifacts still exist. Keep successful
+   results from the same SHA. If the required producer artifact is missing,
+   rerun that producer and its affected consumers, not unrelated platforms.
+3. If a source, test or workflow change is necessary, prepare a new snapshot.
+   Check the fix on the affected platform first. Then run all required checks
+   for the new SHA. Do not count checks from the old SHA toward the new one.
+   Recheck the public parent, snapshot guard and local proof; use only an
+   admitted candidate ref. If no ref is admitted, report the exact guard
+   failure. Do not overwrite an old candidate ref or bypass a hook.
+4. Resume integration and tagging only after public CI passes. Confirm public
+   `main` equals the verified SHA before tagging.
+   If packaging or signing fails, keep the release in draft and retry the
+   affected job for that tag, with its dependencies as needed. Recheck the
+   complete asset inventory, signatures and updater manifest before promotion.
+5. After publication, verify the released assets and the expected update
+   channel. Record which attempts or artifacts were reused and which checks
+   were repeated. If a check cannot run, record the blocker; do not mark it as
+   passed.
+
+### Implement resumable native CI
+
+This is a rollout plan, not a claim that the current release workflow supports
+checkpointing. Start with macOS ARM64 and keep the pilot separate from an
+in-flight release. Do not remove the current release checks during the pilot.
+
+1. **Measure the baseline.** Use Actions step timestamps and a Cargo timings
+   report. Record queue time, cache hit or miss, setup, compile/link, fixture
+   preparation, test execution, and archive/cache transfer separately. On the
+   local Mac use the same command, profile, features and target; report whether
+   the run is cold or warm. Do not compare a warm app build with a cold full
+   CI suite.
+2. **Separate checks from test compilation.** Give Clippy and the desktop
+   embedding check their own job budget. Build the test binaries once on the
+   native runner. Upload the Nextest archive before test execution, with any
+   fixture and relay binaries not provided by the archive. Record the commit,
+   target, profile, features, toolchain and artifact checksums. Fail clearly if
+   the archive cannot be published within the job budget.
+3. **Run native partitions from that archive.** Restore the artifact, check its
+   identity and checksums, and execute on the target OS and architecture. Make
+   fixture setup consume the prepared binaries, not invoke Cargo again. Use
+   non-overlapping, exhaustive partitions, disable matrix fail-fast, and make
+   the final check require success from every partition and other mandatory
+   job. A failed, cancelled, skipped or missing partition must not pass that
+   check. Retain archives long enough to retry a release candidate.
+4. **Prove recovery before adoption.** Deliberately interrupt one partition on
+   a disposable run. Verify the final check stays blocked, other results are
+   retained, and only the interrupted partition needs to rerun on the same
+   SHA without compiling. Compare the partition inventory against the full
+   suite and check that each test is assigned exactly once. Exercise a missing
+   or mismatched archive as well. Consider test-level resume only if whole
+   partitions are still too costly, and verify that a job can save its progress
+   before the runner's hard timeout.
+5. **Keep cache writes off the required check's critical path.** Benchmark a
+   trusted default-branch cache writer and restore-only candidate jobs. Key
+   reusable outputs by compatible platform, toolchain, lockfile, profile,
+   features and native inputs. A cache miss must still run every check. Measure
+   download and extraction against saved compile/link time, and verify the
+   cold fallback. Cache entries improve future builds; a release attempt uses
+   the verified archive, not a cache hit, as proof of its test inputs.
+6. **Expand only after measuring.** Compare the time to a green candidate,
+   recovery time after interruption, and runner minutes before extending the
+   pilot to Windows or Linux. Benchmark native versus cross-compilation for
+   the Linux ARM64 daemon separately; use the same inputs and run the same
+   native smoke test against both resulting artifacts. Keep native desktop
+   checks and packaging unless an alternative proves equivalent coverage and
+   a measurable benefit.
 
 ## Prereleases (betas)
 
@@ -48,7 +244,7 @@ secret scanning, and public push checks. Neither target pushes development `mast
 
 ## Private and public branch reconciliation
 
-The canonical local development branch is `master`, tracking `private/main` on
+The canonical local development branch is `master`, tracking `private/master` on
 Gitea. GitHub's `origin/main` is the public release line; do not merge, rebase or
 reset private `master` onto it after a release PR. Publication refreshes the
 public tracking refs but does not import public changes into the private branch.

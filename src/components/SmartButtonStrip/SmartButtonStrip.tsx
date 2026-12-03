@@ -96,10 +96,20 @@ export const SmartButtonStrip: Component<SmartButtonStripProps> = (props) => {
 		return props.extraFilter ? all.filter(props.extraFilter) : all;
 	});
 
-	/** Most recently used prompt for this placement, or the configured default */
+	/** The default a fixed label names: the main part must run what it says. */
+	const labelledPrompt = () =>
+		props.label && props.defaultPromptId ? prompts().find((p) => p.id === props.defaultPromptId) : undefined;
+
+	/** A fixed label that names an unavailable default would describe a prompt the
+	 *  click does not run: show the name of what runs instead. */
+	const shownLabel = () => (props.label && props.defaultPromptId && !labelledPrompt() ? undefined : props.label);
+
+	/** The labelled default, else the most recently used prompt, else the configured default */
 	const activePrompt = createMemo((): SavedPrompt | undefined => {
 		const all = prompts();
 		if (all.length === 0) return undefined;
+		const labelled = labelledPrompt();
+		if (labelled) return labelled;
 		const recent = promptLibraryStore.state.recentIds;
 		const allIds = new Set(all.map((p) => p.id));
 		for (const id of recent) {
@@ -116,7 +126,7 @@ export const SmartButtonStrip: Component<SmartButtonStripProps> = (props) => {
 	/** What a click on the main part runs: the last pick, else the first start, else the active prompt. */
 	const chosenStart = (): SmartStart | undefined => {
 		const last = lastChoice()[props.placement];
-		if (last?.kind === "prompt" && activePrompt()) return undefined;
+		if (labelledPrompt() || (last?.kind === "prompt" && activePrompt())) return undefined;
 		return starts().find((start) => start.id === last?.id) ?? (last ? undefined : starts()[0]);
 	};
 	const remember = (choice: Choice) => setLastChoice((all) => ({ ...all, [props.placement]: choice }));
@@ -182,7 +192,7 @@ export const SmartButtonStrip: Component<SmartButtonStripProps> = (props) => {
 						<Show when={busy()} fallback={<SparkleIcon />}>
 							<span class={s.spinner} />
 						</Show>
-						<span class={s.promptName}>{props.label ?? chosenStart()?.label ?? activePrompt()?.name}</span>
+						<span class={s.promptName}>{shownLabel() ?? chosenStart()?.label ?? activePrompt()?.name}</span>
 					</Button>
 					<Show when={entryCount() > 1}>
 						<Button

@@ -105,6 +105,15 @@ reader as settings events. Notifications queued together share a read; a notice
 during a read invalidates that result and schedules a replacement. Reconnects
 also use this reader. No keyboard or rendering delay is added.
 
+Both notices of one write carry the same settings `generation`, so the pair
+shares one fence and costs one read even when they arrive in different ticks.
+The save reply names the generation of this window's own write; its echo is not
+read. A generation announced while a save is in flight waits for that save to
+settle and is read only when it is not the window's own. A record whose disk
+copy differs from the baseline only in derived fields (diffstat, focus) is not
+re-adopted. `setWorkspace` does not save a patch of derived fields alone; they
+reach disk with the next real edit or the periodic terminal snapshot.
+
 Adoption waits for in-flight saves, keeps unsaved local intent, and advances the
 persisted baseline with adopted state. State and baseline changes are published
 in one reactive batch, so consumers see one complete document rather than each
@@ -458,7 +467,7 @@ from a notification burst to overlap.
 ACP interaction notifications are keyed by connection and request ID, so a
 re-render cannot send a duplicate. Settlement closes the matching notification.
 
-`acpStore.turnOutcome` retains the latest streamed completion per attached session, including the turn ID on ACP v1 failures after `activeTurn` clears. Older replayed completions cannot replace it, and removed attachments release it. AI Chat matches it to locally submitted prompts before using the shared compact action and a single replay; history or another client's turn cannot start recovery.
+`acpStore.turnOutcome` retains the latest streamed completion per attached session, including the turn ID on failures after `activeTurn` clears. Older replayed completions cannot replace it, and removed attachments release it. AI Chat matches it to locally submitted prompts before using the shared compact action and a single replay; history or another client's turn cannot start recovery.
 
 `acpTranscript` also projects ACP session titles and usage by session ID. The
 AI Chat header, conversation picker and usage footer read that projection.
@@ -474,11 +483,12 @@ restore the same tabs; `useAcpChat` replays their ACP histories after connecting
 `config_option_update`, including an empty set. It applies the published options
 directly, without a snapshot request that could arrive after a confirmed settings
 change. Explicit requests still refresh the authoritative backend snapshot.
-`acpStore` takes `queuedPrompts` from the connection snapshot and replaces it
-on each `promptQueueChanged` event, so desktop and browser views share the
-same FIFO. `acpTranscript` adds a user message on `promptSent`, when the host
-has sent it to ego; a queued prompt cancelled before dispatch never enters
-the transcript.
+On ACP v2 the backend keeps no prompt queue: a prompt sent during a turn goes
+to ego at once and joins it, so `queuedPrompts` stays empty. `acpTranscript`
+adds a user message on `promptSent`, when the host has sent it to ego, and a
+failed entry on `promptRefused` when ego did not insert a prompt that joined a
+running turn (the turn goes on). `replayTruncated`, like a connection that ends
+during a replay, marks the session's history as incomplete.
 `turnFailed` carries an ACP error diagnostic into the transcript and restores
 the attachment state. A completed turn with no agent message receives an
 explicit no-reply entry.
@@ -850,4 +860,4 @@ Terminal Chat pending receipt matching uses the Rust-cleaned `pendingTexts` retu
 
 ### AI Chat voice bindings
 
-`chatVoiceTargets()` reads host-owned ACP attachments through `get_voice_targets`, so the Voice picker does not depend on the current window holding the chat stream. `stopChatVoice(sessionId)` releases only that chat binding; without a session id it releases the AI Chat binding when the last panel view closes. Terminal bindings are not affected. Spoken prompts enter the existing backend ACP prompt queue, not the terminal store or Compose.
+`chatVoiceTargets()` reads host-owned ACP attachments through `get_voice_targets`, so the Voice picker does not depend on the current window holding the chat stream. `stopChatVoice(sessionId)` releases only that chat binding; without a session id it releases the AI Chat binding when the last panel view closes. Terminal bindings are not affected. Spoken prompts are sent as ordinary backend ACP prompts, not through the terminal store or Compose.

@@ -33,5 +33,7 @@ export function menuItem(container: HTMLElement, label: string, row = 0): HTMLEl
 export function selectMenuItem(container: HTMLElement, label: string, row = 0): void {
 	const item = menuItem(container, label, row);
 	if (!item) throw new Error(`row ${row} offers no "${label}" menu item`);
-	fireEvent.click(item);
+	fireEvent.pointerDown(item);
+	fireEvent.pointerUp(item);
+	if (item.isConnected) fireEvent.click(item);
 }

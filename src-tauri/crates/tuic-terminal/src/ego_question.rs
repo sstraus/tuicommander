@@ -2,6 +2,9 @@
 use crate::output_parser::{ChoiceOption, ChoiceSelectionMode, ParsedEvent};
 
 const FOOTER: &str = "Up/Down or number selects; Enter answers; Esc cancels.";
+/// ego 0.4.18 single-choice footer; 0.1.x printed `FOOTER` above.
+const SINGLE_FOOTER: &str =
+    "Number answers immediately; Up/Down selects; Enter answers; Esc cancels.";
 const MULTIPLE_FOOTER: &str = "Up/Down moves; Space or number toggles; Enter answers; Esc cancels.";
 
 fn footer_end(rows: &[String], expected: &str) -> Option<usize> {
@@ -108,6 +111,7 @@ pub fn parse_ego_question(rows: &[String]) -> Option<ParsedEvent> {
         return Some(question);
     }
     let (end, multiple) = footer_end(rows, FOOTER)
+        .or_else(|| footer_end(rows, SINGLE_FOOTER))
         .map(|end| (end, false))
         .or_else(|| footer_end(rows, MULTIPLE_FOOTER).map(|end| (end, true)))?;
     let first = (0..end)

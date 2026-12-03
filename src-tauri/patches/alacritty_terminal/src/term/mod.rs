@@ -22,8 +22,8 @@ use crate::term::color::Colors;
 use crate::vi_mode::{ViModeCursor, ViMotion};
 use crate::vte::ansi::{
     self, Attr, CharsetIndex, Color, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
-    KeyboardModesApplyBehavior, NamedColor, NamedMode, NamedPrivateMode, PrivateMode, Rgb,
-    StandardCharset,
+    KeyboardModesApplyBehavior, ModifyOtherKeys, NamedColor, NamedMode, NamedPrivateMode,
+    PrivateMode, Rgb, StandardCharset,
 };
 
 pub mod cell;
@@ -77,6 +77,12 @@ bitflags! {
         const REPORT_ALTERNATE_KEYS   = 1 << 20;
         const REPORT_ALL_KEYS_AS_ESC  = 1 << 21;
         const REPORT_ASSOCIATED_TEXT  = 1 << 22;
+        /// xterm modifyOtherKeys level 1 (`CSI > 4 ; 1 m`). TUIC patch.
+        const MODIFY_OTHER_KEYS_EXCEPT_WELL_DEFINED = 1 << 23;
+        /// xterm modifyOtherKeys level 2 (`CSI > 4 ; 2 m`). TUIC patch.
+        const MODIFY_OTHER_KEYS_ALL   = 1 << 24;
+        const MODIFY_OTHER_KEYS       = Self::MODIFY_OTHER_KEYS_EXCEPT_WELL_DEFINED.bits()
+                                      | Self::MODIFY_OTHER_KEYS_ALL.bits();
         const MOUSE_MODE              = Self::MOUSE_REPORT_CLICK.bits() | Self::MOUSE_MOTION.bits() | Self::MOUSE_DRAG.bits();
         const KITTY_KEYBOARD_PROTOCOL = Self::DISAMBIGUATE_ESC_CODES.bits()
                                       | Self::REPORT_EVENT_TYPES.bits()
@@ -871,7 +877,11 @@ impl<T> Term<T> {
     /// `ReflowMode::All` — full reflow (original alacritty behavior).
     /// `ReflowMode::HistoryOnly` — reflow scrollback but leave visible screen
     /// untouched, preserving cursor-addressed TUI positioning.
-    pub fn resize_reflow<S: Dimensions>(&mut self, size: S, reflow: crate::grid::ReflowMode) {
+    pub fn resize_reflow<S: Dimensions>(
+        &mut self,
+        size: S,
+        reflow: crate::grid::ReflowMode,
+    ) -> usize {
         self.viewport_erased_rows = 0;
         let old_cols = self.columns();
         let old_lines = self.screen_lines();
@@ -881,7 +891,7 @@ impl<T> Term<T> {
 
         if old_cols == num_cols && old_lines == num_lines {
             debug!("Term::resize dimensions unchanged");
-            return;
+            return 0;
         }
 
         debug!("New num_cols is {num_cols} and num_lines is {num_lines}");
@@ -898,7 +908,7 @@ impl<T> Term<T> {
         // Alt screen never gets reflow; primary screen uses the requested mode.
         let primary_mode = if is_alt { ReflowMode::None } else { reflow };
         let alt_mode = if is_alt { reflow } else { ReflowMode::None };
-        self.grid.resize(primary_mode, num_lines, num_cols);
+        let pulled = self.grid.resize(primary_mode, num_lines, num_cols);
         self.inactive_grid.resize(alt_mode, num_lines, num_cols);
 
         // Invalidate selection and tabs only when necessary.
@@ -926,6 +936,7 @@ impl<T> Term<T> {
 
         // Resize damage information.
         self.damage.resize(num_cols, num_lines);
+        pulled
     }
 
     /// Active terminal modes.
@@ -1729,6 +1740,39 @@ impl<T: EventListener> Handler for Term<T> {
         }
 
         self.set_keyboard_mode(mode.into(), apply);
+    }
+
+    /// TUIC patch: store the xterm modifyOtherKeys level in the mode bits, so
+    /// the host can encode modified keys for it. RIS clears it with the other
+    /// mode bits in `reset_state`.
+    #[inline]
+    fn set_modify_other_keys(&mut self, mode: ModifyOtherKeys) {
+        trace!("Setting modifyOtherKeys: {mode:?}");
+        self.mode.remove(TermMode::MODIFY_OTHER_KEYS);
+        match mode {
+            ModifyOtherKeys::Reset => (),
+            ModifyOtherKeys::EnableExceptWellDefined => self
+                .mode
+                .insert(TermMode::MODIFY_OTHER_KEYS_EXCEPT_WELL_DEFINED),
+            ModifyOtherKeys::EnableAll => self.mode.insert(TermMode::MODIFY_OTHER_KEYS_ALL),
+        }
+    }
+
+    /// TUIC patch: XTQMODKEYS (`CSI ? 4 m`) replies `CSI > 4 ; Pv m`.
+    #[inline]
+    fn report_modify_other_keys(&mut self) {
+        let level = if self.mode.contains(TermMode::MODIFY_OTHER_KEYS_ALL) {
+            2
+        } else if self
+            .mode
+            .contains(TermMode::MODIFY_OTHER_KEYS_EXCEPT_WELL_DEFINED)
+        {
+            1
+        } else {
+            0
+        };
+        self.event_proxy
+            .send_event(Event::PtyWrite(format!("\x1b[>4;{level}m")));
     }
 
     #[inline]
@@ -2778,6 +2822,22 @@ impl<T: EventListener> Handler for Term<T> {
         self.event_proxy.send_event(Event::Tuic {
             verb: verb.to_owned(),
             payload: payload.to_owned(),
+            line,
+        });
+    }
+
+    /// The support reply holds nothing from a report; the host owns reports.
+    #[inline]
+    fn osc7501(&mut self, report: &str, terminator: &str) {
+        if report == "?" {
+            let text = format!("\x1b]7501;?{terminator}");
+            self.event_proxy.send_event(Event::PtyWrite(text));
+            return;
+        }
+        let line = self.grid.total_scrolled()
+            + usize::try_from(self.grid.cursor.point.line.0).unwrap_or(0);
+        self.event_proxy.send_event(Event::ProgramStatus {
+            report: report.to_owned(),
             line,
         });
     }

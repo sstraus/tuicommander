@@ -77,7 +77,6 @@ impl QuotaOwner for Ego {
 /// answers from its own fresh snapshot when it has one and owns the provider
 /// cadence across processes; TUIC only bounds the process.
 async fn auth_usage(program: &Path, key: &SubscriptionKey) -> Result<Value, QuotaError> {
-    let unavailable = || QuotaError::Unavailable("ego auth usage unavailable".into());
     let mut command = std::process::Command::new(program);
     command.arg("auth");
     if let Some(connection) = &key.connection {
@@ -85,8 +84,57 @@ async fn auth_usage(program: &Path, key: &SubscriptionKey) -> Result<Value, Quot
     } else {
         command.args(["usage", &key.provider, "--json"]);
     }
+    read_auth_json(command, &key.credential).await
+}
+
+/// The presence contract exposes configured account IDs, never credentials.
+/// Accounts without a quota API can still be listed as unavailable.
+impl Ego {
+    pub(super) async fn host_keys(&self) -> Vec<SubscriptionKey> {
+        let Some(home) = std::env::var_os("EGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".ego")))
+            .filter(|home| home.is_absolute())
+        else {
+            return Vec::new();
+        };
+        let Ok(program) = self.program().await else {
+            return Vec::new();
+        };
+        let mut command = std::process::Command::new(program);
+        command.args(["auth", "status", "--json"]);
+        let home = home.to_string_lossy();
+        let Ok(output) = read_auth_json(command, &home).await else {
+            return Vec::new();
+        };
+        if output["v"].as_u64() != Some(1) {
+            return Vec::new();
+        }
+        output["credentials"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row["present"].as_bool() == Some(true))
+            .filter_map(|row| {
+                let provider = row["provider"].as_str().filter(|value| !value.is_empty())?;
+                let account = row["connection"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())?;
+                let mut key = SubscriptionKey::new("ego", provider, home.as_ref());
+                key.connection = Some(account.to_owned());
+                Some(key)
+            })
+            .collect()
+    }
+}
+
+async fn read_auth_json(
+    mut command: std::process::Command,
+    home: &str,
+) -> Result<Value, QuotaError> {
+    let unavailable = || QuotaError::Unavailable("ego auth usage unavailable".into());
     command
-        .env("EGO_HOME", &key.credential)
+        .env("EGO_HOME", home)
         .env_remove("EGO_PROFILE")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -248,7 +296,16 @@ fn rate_limit(entry: &Value) -> Option<(String, Option<String>, QuotaSnapshot)> 
         detail: None,
         plan: entry["plan"].as_str().map(str::to_owned),
         credits: entry["credits"]["balance"].as_str().map(str::to_owned),
-        account: None,
+        // Only Codex defines this as an account fingerprint rather than a token fingerprint.
+        account: (provider == "openai" || provider == "openai-codex")
+            .then(|| {
+                entry["credential"]
+                    .as_str()
+                    .and_then(|id| id.strip_prefix("sha256:"))
+            })
+            .flatten()
+            .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|digest| format!("sha256:{digest}")),
         observed_at_ms,
         source: if entry["source"] == "passive" {
             QuotaSource::Passive

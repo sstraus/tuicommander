@@ -114,9 +114,9 @@ pub(crate) fn publish(
             settle(&store, &run, "native", result.is_ok());
         });
     }
-    let push_config = state.config.read().clone();
+    let push_config = state.config.read().services.push.clone();
     if allowed
-        && push_config.services.push.enabled
+        && push_config.enabled
         && !state.push_store.is_empty()
         && claim(store, run, "push").unwrap_or(false)
     {

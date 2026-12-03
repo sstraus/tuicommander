@@ -5,8 +5,8 @@ through one gateway. The gateway owns the quota budget, the response cache, the
 failure memory and the per-caller metrics. A source-scan test fails when
 production code sends to a GitHub host outside it.
 
-This document describes the gateway as built. A hook that exists in the crate
-but has no production caller is listed in [Not wired](#not-wired).
+This document describes the gateway as built. Limits of the plan that are not
+implemented are listed in [Not wired](#not-wired).
 
 ## Layout
 
@@ -32,9 +32,15 @@ A caller builds one `GatewayRequest` (`model.rs`):
 | `account` | `AccountKey { account_id, api_base }`. One credential identity on one API host. |
 | `effect` | `Read` or `Write`. The caller states it. |
 | `channel` | `Interactive`, `Visible` or `Background`. The caller priority. |
-| `freshness` | `Default`, `Force` (the Refresh button) or `CacheOnly`. |
+| `freshness` | `Default`, `Force` (the Refresh button) or `Current` (a read that a write decides on). |
 | `caller` | `CallerId`: a static label of the call site. |
-| `graphql` | Optional identity of a cacheable GraphQL read. |
+
+The GitHub client sets `effect` from the GraphQL document: a document that
+starts with `query` or `{` is a `Read`. Any other document, mutations included,
+is a `Write` (`github_gateway::graphql_effect`). A GraphQL read carries a body,
+so it is not cached or coalesced: the `/graphql` route has no invalidation
+tags, and a cached read would survive a REST write. A GraphQL read raises no
+write signal, so a poll does not drop cached searches.
 
 `Gateway::execute` returns a `GatewayResponse` with the status, headers, body,
 a `source` (`Network`, `Cache`, `Revalidated` or `Stale`) and a `BudgetSnapshot`
@@ -44,7 +50,7 @@ of the bucket. A refusal is a `GatewayError`:
 |-------|---------|
 | `RateLimited { bucket, retry_at, reason }` | The provider refused, or the bucket is empty. |
 | `Shed { bucket, retry_at, level }` | The gateway refused to protect the quota. |
-| `Transport(text)` | Connection failure, timeout, a host in back-off or a `CacheOnly` miss. |
+| `Transport(text)` | Connection failure, timeout or a host in back-off. |
 | `Cancelled` | The shared flight ended without a result. |
 
 One `execute` call does these steps in order:
@@ -114,6 +120,23 @@ in-flight, so concurrent callers do not all see the same remaining value. A
 sent request spends its unit. A cache hit and a `304` revalidation spend
 nothing. After the reset time, the stored remaining value is ignored.
 
+Local limits cover what the headers do not show (`BucketConfig::for_bucket`).
+The gateway configures them when it first sees a bucket. Without headers, the
+local token count is the bucket's remaining value and drives the pressure level.
+
+| Provider | Bucket | Local limit |
+|----------|--------|-------------|
+| GitHub | `search` | 30 per minute |
+| GitHub | `code_search` | 10 per minute |
+| GitHub | `core`, `graphql` | Writes at least 1 s apart |
+| GitLab | `search` | 100 per minute on gitlab.com, 30 per minute self-managed |
+| Jira | `burst:<template>` | 100 per second |
+| Jira | `per-issue:<KEY>` | 20 per 2 s |
+
+Write spacing is one FIFO queue per account. It covers REST writes and GraphQL
+mutations together. Only a write on a write route waits. Reads never wait.
+An empty token bucket refuses the send with `RateLimited`.
+
 ## Pressure levels and admission
 
 `policy::pressure` computes one level per bucket on every admission:
@@ -143,10 +166,17 @@ Rules that apply before the table:
 - A fresh entry is served from the cache at every level.
 - `Exhausted` never sends. It serves a cached entry (fresh, or stale and at most 24 h old). Without one, the answer is `RateLimited`.
 - `Force` is treated as `Interactive` and ignores a fresh entry. It does not pass an `Exhausted` bucket.
-- `CacheOnly` never sends.
+- `Current` is sent like `Force`, but a stored entry never answers it: an `Exhausted` bucket gives `RateLimited`, a failure is not replaced by a stale entry (stale-if-error), and it does not join a coalesced flight. A `304` revalidation counts as a provider answer. The GitHub client asks for it with `Origin::current()`; workflow effects use it through `PrApi::read_current`.
 - A shed answer gives `retry_at`: the hold or the reset when one is known, else 30 s. A limited answer falls back to 60 s.
 
-A stale entry served at `Watch` is not revalidated in the background.
+The TTL multiplier (`policy::ttl_multiplier`) stretches the freshness of a
+cached entry under pressure: `Background` ×2 at `Watch`, `Visible` and
+`Background` ×4 at `Tight`. `Interactive` keeps the base TTL.
+
+A stale entry served to `Visible` at `Watch` is revalidated in the background
+(stale-while-revalidate). A spawned task sends the request again through a
+`Background` admission, conditional when the entry has a validator. The
+metrics count it as a separate call on the `Background` channel.
 
 ## Failure memory and retry
 
@@ -156,17 +186,16 @@ A stale entry served at `Watch` is not revalidated in the background.
 - **Host back-off.** Three consecutive transport failures close the host for 5 s. Each further failure doubles the wait, to a maximum of 5 min. A `2xx` response clears it.
 - **Retry.** There is one retry rule. An `Interactive` read is sent one more time when the provider asks for a wait of 5 s or less. A write is never sent again.
 - **Last unit.** A `2xx` response that spends the last unit of a bucket is delivered. The hold stops the next call.
-- **Stale if error.** A transport failure, a `5xx`, a limit or a shed serves the stored entry when it is at most 24 h old. Without an entry, a `5xx` response is returned as it is.
+- **Stale if error.** A transport failure, a `5xx`, a limit or a shed serves the stored entry when it is at most 24 h old. Without an entry, a `5xx` response is returned as it is. A `5xx`, `408`, `429` or limit answer keeps the stored entry, so every later failure is served stale too; a `404`, `410` or permission refusal drops it.
 
 A new login calls `Gateway::reset_account`: the gateway forgets the limits and
 the quota of the account and drops its cache.
 
 ## Cache
 
-Only an identified read is cached and coalesced: a `Read` without a body, or a
-read with a `GraphqlRead` identity. The cache key is the account, the method,
-the URL with sorted query pairs and no fragment, the `Accept` header and the
-GraphQL identity. An entry is never served to another account.
+Only an identified read is cached and coalesced: a `Read` without a body. The
+cache key is the account, the method, the URL with sorted query pairs and no
+fragment, and the `Accept` header. An entry is never served to another account.
 
 | Tier | Store | Limits |
 |------|-------|--------|
@@ -174,6 +203,7 @@ GraphQL identity. An entry is never served to another account.
 | L2 | `provider_cache.sqlite3` (`l2.rs`, `l2_sqlite.rs`) | 256 MiB, zstd bodies. A row not read for 7 days is deleted. Writes are flushed every 2 s. |
 
 - Only a `200` response is stored. A body larger than 2 MiB and a `Cache-Control: no-store` response are not stored.
+- A route marked uncached is never stored or served from L1 or L2: the GitHub Actions job log (`actions/jobs/{id}/logs`). `download_text_tail` streams it through `execute_stream` and keeps only its tail.
 - A stale entry with an `ETag` or `Last-Modified` is revalidated with a conditional request. A `304` keeps the body and counts as `Revalidated`.
 - Each unchanged revalidation multiplies the TTL by 1.5, to a maximum of 8 times the base TTL. A changed body sets the multiplier back to 1.
 - L2 is read on an L1 miss, so validators survive a restart. Credential headers are removed before a row is written, and a URL that carries a credential is not persisted. A request with the marker header `x-tuic-l1-only` stays in L1.
@@ -234,11 +264,11 @@ module follows redirects itself, at most 5 hops, and admits each hop again.
 - A gateway refusal becomes a synthetic `429` with `x-tuic-gateway: rate_limited` and `retry-after` in seconds.
 
 Host code describes itself with `Declared`. `Declared::workflow(read, caller)`
-sets the effect, the caller id and `Freshness::Force`. Thus every workflow
-connector read (Jira, GitLab, HTTP) goes to the network: a workflow gets no
-cache benefit. The gateway still budgets these reads and coalesces identical
-ones that run at the same time. A Jira search is a `POST` with a body, so it is
-not cached or coalesced.
+sets the effect, the caller id and `Freshness::Current`. Thus every workflow
+connector read (Jira, GitLab, HTTP) is answered by the provider, never by a
+stored entry, even when the bucket is held or the send fails: a workflow gets
+no cache benefit. The gateway still budgets these reads; it does not coalesce
+them. A Jira search is a `POST` with a body, so it is not cached either.
 
 ## Typed rate-limit and stale states
 
@@ -305,10 +335,6 @@ through `Gateway::execute`, `Direct::send` or `Direct::stream`.
 
 ## Not wired
 
-These items exist in the crate and have tests, but no production code calls
-them:
+These limits of the plan are not implemented:
 
-- `GraphqlRead`: no call site sets it, so every GraphQL `POST` is a write. GraphQL responses are not cached or coalesced.
-- `policy::ttl_multiplier`: the TTL does not change with the pressure level.
-- `BudgetBook::configure`: no local token bucket and no write spacing are configured. The budget uses provider headers only.
-- `Freshness::CacheOnly`: no call site uses it.
+- Local limits that `BucketConfig` cannot express: the in-flight limit per host (GitHub 8, Generic 4), the 900 points per minute per route, content creation 80 per minute and 500 per hour, Jira PUT 50 per second, and the Jira DC token bucket from `X-RateLimit-FillRate`.

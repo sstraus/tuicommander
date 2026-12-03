@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "environment": "aws",
+  "complete": false,
+  "execution_started": false,
+  "run_id": "20261202T080936Z-8426",
+  "ref": "eae631f30e4c1c98da504b34191eb409127b7d1f",
+  "command": "build-slot.sh --remote --gate [front-end proof] node scripts/ts-mutants.mjs src/components/Terminal/linkProvider.ts:2-17 -- src/__tests__/components/Terminal-linkProvider.test.ts src/__tests__/components/Terminal/filePathRegexBareName.test.ts",
+  "exit_code": 69,
+  "failure": "rb frontend cache: infrastructure unavailable: lockfile changed during proof; RB_BOX_CHANGED=./pnpm-lock.yaml",
+  "log_sha256": "039b7962096229a8e107295757e227c2ae7bbd2a404b64fe7455a00465335075"
+}

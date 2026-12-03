@@ -1,0 +1,336 @@
+{"path":"src-tauri/src/dictation/browser.rs","line":356,"name":"a_browser_client_that_closed_its_socket_disarms_the_conversation_it_owned","attributes":[]}
+{"path":"src-tauri/src/dictation/adapters.rs","line":262,"name":"a_busy_target_takes_the_turn_a_dialog_holds_it_and_all_stay_targets","attributes":["#[cfg(unix)]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4473,"name":"a_change_made_by_another_process_is_picked_up_when_the_snapshot_expires","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5312,"name":"a_chosen_voice_is_the_one_that_speaks","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6589,"name":"a_command_beats_a_voice_and_an_installed_runtime_when_the_engine_is_unset","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3607,"name":"a_config_written_before_hands_free_existed_keeps_a_hold_back","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4276,"name":"a_config_written_before_loudness_existed_keeps_the_speech_level_defaults","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4256,"name":"a_config_written_before_the_gates_existed_keeps_the_defaults","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3628,"name":"a_configured_activation_phrase_decides_which_speech_reaches_the_model","attributes":["#[cfg(unix)]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3954,"name":"a_connected_browser_owner_is_served_by_its_own_socket","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3979,"name":"a_desktop_conversation_ignores_a_connected_browser_client","attributes":["#[cfg(unix)]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3522,"name":"a_disarmed_status_names_every_field_a_client_reads","attributes":[]}
+{"path":"src-tauri/src/dictation/asset_download.rs","line":253,"name":"a_download_cancelled_before_it_starts_leaves_nothing_behind","attributes":[]}
+{"path":"src-tauri/src/dictation/asset_download.rs","line":223,"name":"a_file_whose_hash_is_wrong_never_reaches_the_install_directory","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4232,"name":"a_final_pass_close_to_the_partials_does_not_warn","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4212,"name":"a_final_pass_that_lost_a_window_is_below_the_warning_ratio","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5150,"name":"a_finished_speech_download_names_its_asset_and_says_done","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4292,"name":"a_fresh_config_frees_the_model_after_twenty_idle_minutes","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6404,"name":"a_fresh_install_speaks_with_edge","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5837,"name":"a_hush_that_meets_a_busy_slot_does_not_leave_the_reply_paused","attributes":[]}
+{"path":"src-tauri/src/pty/core_tests.rs","line":229,"name":"a_keystroke_gives_the_shared_blocking_thread_back_at_its_original_qos","attributes":["#[cfg(target_os = \"macos\")]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5221,"name":"a_language_no_bundle_speaks_is_named_rather_than_replaced","attributes":[]}
+{"path":"src-tauri/src/dictation/browser.rs","line":489,"name":"a_late_close_from_a_replaced_socket_does_not_evict_its_successor","attributes":[]}
+{"path":"src-tauri/src/dictation/browser.rs","line":458,"name":"a_link_is_reachable_only_under_the_owner_that_registered_it","attributes":[]}
+{"path":"src-tauri/src/memory_report.rs","line":497,"name":"a_loaded_whisper_model_is_named_with_its_size_and_an_unloaded_one_is_absent","attributes":["#[cfg(feature = \"dictation\")]"]}
+{"path":"src-tauri/src/pty/injection_tests.rs","line":2743,"name":"a_mid_turn_voice_write_that_never_started_is_held_and_the_agent_stays_busy","attributes":["#[cfg(all(unix, feature = \"dictation\"))]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4835,"name":"a_model_bound_to_another_terminal_can_neither_speak_nor_read_the_queue","attributes":[]}
+{"path":"src-tauri/src/dictation/mod.rs","line":425,"name":"a_model_can_be_loaded_again_after_it_was_freed","attributes":[]}
+{"path":"src-tauri/src/dictation/mod.rs","line":400,"name":"a_model_held_by_a_running_session_is_never_freed_and_idle_counts_from_release","attributes":[]}
+{"path":"src-tauri/src/dictation/mod.rs","line":382,"name":"a_model_nobody_uses_is_freed_once_the_idle_period_has_passed","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3760,"name":"a_muted_browser_endpoint_needs_its_socket_and_drops_stray_capture","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3688,"name":"a_non_owner_instance_refuses_to_arm_and_never_opens_the_microphone","attributes":[]}
+{"path":"src-tauri/src/pty/core_tests.rs","line":262,"name":"a_panicking_keystroke_still_gives_the_thread_back_at_its_original_qos","attributes":["#[cfg(target_os = \"macos\")]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5875,"name":"a_pause_waiting_for_the_slot_is_dropped_when_the_arm_ends","attributes":[]}
+{"path":"src-tauri/src/dictation/browser.rs","line":593,"name":"a_paused_reply_keeps_what_is_left_of_it_and_continues_from_there","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6319,"name":"a_preview_is_refused_while_a_reply_is_pending","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6287,"name":"a_preview_sounds_like_a_reply_and_is_heard_by_the_canceller","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4408,"name":"a_raised_floor_silences_quiet_speech_in_hands_free","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3734,"name":"a_replies_only_conversation_binds_the_session_without_listening","attributes":["#[cfg(unix)]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3774,"name":"a_replies_only_conversation_outlives_the_capture_starvation_timeout","attributes":[]}
+{"path":"src-tauri/src/dictation/browser.rs","line":644,"name":"a_reply_for_a_client_that_left_is_a_failure_not_a_silent_success","attributes":[]}
+{"path":"src-tauri/src/dictation/browser.rs","line":564,"name":"a_reply_is_sent_to_the_client_rather_than_played_locally","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5005,"name":"a_reply_looks_the_same_whether_it_was_accepted_or_polled_for","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6338,"name":"a_reply_stops_a_preview_before_it_is_queued","attributes":[]}
+{"path":"src-tauri/src/dictation/browser.rs","line":622,"name":"a_reply_stops_speaking_when_the_client_says_so_or_when_it_vanishes","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4881,"name":"a_reply_written_for_a_turn_the_user_talked_over_is_refused","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5856,"name":"a_resume_that_meets_a_busy_slot_does_not_leave_the_reply_paused","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6352,"name":"a_second_preview_replaces_the_first","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6094,"name":"a_start_notice_the_model_never_read_is_withdrawn_rather_than_contradicted","attributes":["#[cfg(unix)]"]}
+{"path":"src-tauri/src/dictation/ownership.rs","line":225,"name":"a_state_that_never_claimed_owns_dictation","attributes":["#[cfg(feature = \"dictation\")]"]}
+{"path":"src-tauri/src/dictation/asset_download.rs","line":270,"name":"a_url_that_answers_404_is_a_network_error_not_a_corrupt_file","attributes":[]}
+{"path":"src-tauri/src/dictation/asset_download.rs","line":205,"name":"a_verified_download_is_staged_first_and_installed_only_on_promote","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5569,"name":"a_voice_asset_is_described_as_a_voice_of_its_language","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5321,"name":"a_voice_the_language_does_not_ship_is_named_rather_than_replaced","attributes":[]}
+{"path":"src-tauri/src/pty/injection_tests.rs","line":2668,"name":"a_voice_turn_is_held_by_a_confident_question","attributes":["#[cfg(all(unix, feature = \"dictation\"))]"]}
+{"path":"src-tauri/src/pty/injection_tests.rs","line":2690,"name":"a_voice_turn_is_held_by_partial_input","attributes":["#[cfg(all(unix, feature = \"dictation\"))]"]}
+{"path":"src-tauri/src/pty/core_tests.rs","line":7085,"name":"a_voice_turn_is_refused_for_shells_dead_sessions_and_empty_text","attributes":["#[cfg(all(unix, feature = \"dictation\"))]"]}
+{"path":"src-tauri/src/pty/injection_tests.rs","line":2713,"name":"a_voice_turn_leaves_the_compose_queue_alone","attributes":["#[cfg(all(unix, feature = \"dictation\"))]"]}
+{"path":"src-tauri/src/pty/injection_tests.rs","line":2621,"name":"a_voice_turn_to_a_busy_agent_is_written_immediately_and_never_queued","attributes":["#[cfg(all(unix, feature = \"dictation\"))]"]}
+{"path":"src-tauri/src/pty/injection_tests.rs","line":2648,"name":"a_voice_turn_to_an_idle_agent_is_written_and_starts_a_turn","attributes":["#[cfg(all(unix, feature = \"dictation\"))]"]}
+{"path":"src-tauri/src/memory_report.rs","line":602,"name":"a_zone_walk_over_a_gigabyte_of_small_blocks_does_not_stall_allocators_for_long","attributes":["#[cfg(target_os = \"macos\")]"]}
+{"path":"src-tauri/src/memory_report.rs","line":892,"name":"a_zone_whose_enumerator_calls_the_reader_unconditionally_survives_the_census","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4906,"name":"accepting_a_reply_is_never_reported_as_having_been_heard","attributes":[]}
+{"path":"src-tauri/src/heap_profile/tests.rs","line":8,"name":"activation_dump_and_metrics_describe_real_rust_allocations","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6500,"name":"agent_test_saved_listening_cannot_open_or_request_a_microphone_1996","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5290,"name":"an_asset_names_its_language_by_the_code_whisper_uses","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6641,"name":"an_edge_voice_that_is_not_a_plain_name_is_not_opened_for_a_reply","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4952,"name":"an_empty_or_oversized_reply_is_refused_before_it_reaches_the_queue","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6426,"name":"an_existing_external_command_keeps_the_external_engine","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6416,"name":"an_existing_pocket_user_keeps_pocket_without_touching_the_settings","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6434,"name":"an_explicit_engine_beats_what_the_installation_holds","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4303,"name":"an_explicit_zero_keeps_the_model_loaded_and_survives_a_read","attributes":[]}
+{"path":"src-tauri/src/dictation/browser.rs","line":662,"name":"an_old_playback_ack_cannot_finish_a_later_append_or_new_turn","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3926,"name":"an_owner_without_a_connected_client_is_refused_rather_than_given_the_desktop_microphone","attributes":["#[cfg(unix)]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6612,"name":"an_unknown_engine_value_resolves_like_an_unset_one_for_the_whole_config","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4935,"name":"an_utterance_this_conversation_never_had_is_reported_as_unknown","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3491,"name":"arming_against_a_target_that_cannot_take_a_compose_entry_is_refused","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3451,"name":"arming_rejects_unbounded_or_empty_identifiers","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6001,"name":"arming_sends_the_configured_start_notice_instead_of_the_built_in_one","attributes":["#[cfg(unix)]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3585,"name":"arming_takes_the_hold_back_from_the_configuration","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6046,"name":"arming_tells_the_model_it_can_answer_out_loud_and_disarming_takes_it_back","attributes":["#[cfg(unix)]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3840,"name":"arming_types_speech_into_a_busy_session_and_leaves_its_compose_queue_alone","attributes":["#[cfg(unix)]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3711,"name":"arming_with_listening_and_replies_both_off_is_refused_before_any_endpoint_opens","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3567,"name":"auto_send_defaults_on_and_an_explicit_off_survives_a_rewrite","attributes":[]}
+{"path":"src-tauri/src/dictation/browser.rs","line":507,"name":"barge_in_hold_snapshot_counts_browser_capture_loss_and_drain","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5736,"name":"barge_in_interrupts_the_voice_that_is_open_at_the_time","attributes":[]}
+{"path":"src-tauri/crates/tuic-cli/tests/cases/bg_windows.rs","line":120,"name":"bg_windows_creates_missing_log_directories","attributes":[]}
+{"path":"src-tauri/crates/tuic-cli/tests/cases/bg_windows.rs","line":35,"name":"bg_windows_parent_returns_before_detached_command_and_records_its_exit","attributes":[]}
+{"path":"src-tauri/crates/tuic-cli/tests/cases/bg_windows.rs","line":150,"name":"bg_windows_refuses_an_uncreatable_log_before_running_command","attributes":[]}
+{"path":"src-tauri/crates/tuic-cli/tests/cases/bg_windows.rs","line":96,"name":"bg_windows_without_managed_session_runs_nothing","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":69,"name":"binary_default_set_password_remains_compatible","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":82,"name":"binary_named_set_password_writes_only_named_config","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":37,"name":"binary_rejects_duplicate_missing_unknown_and_malformed_instance_arguments","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":613,"name":"brief_stall_of_a_peer_delays_frames_but_loses_none","attributes":[]}
+{"path":"src-tauri/src/dictation/browser.rs","line":720,"name":"browser_appends_extend_the_live_deadline_and_the_paused_remainder","attributes":[]}
+{"path":"src-tauri/src/mcp_http/dictation_routes.rs","line":585,"name":"browser_reply_header_preserves_rate_sequence_and_pcm_bytes","attributes":[]}
+{"path":"src-tauri/src/dictation/playback_gate_tests.rs","line":221,"name":"browser_reply_playback_waits_for_near_end_and_completed_submit","attributes":[]}
+{"path":"src-tauri/crates/tuic-git/src/git_cli.rs","line":808,"name":"build_conflict_assist_prompt","attributes":["#[cfg_attr(not(test), allow(dead_code))]"]}
+{"path":"tools/relay/src/push.rs","line":230,"name":"build_push_request_produces_valid_http","attributes":[]}
+{"path":"tools/relay/src/push.rs","line":250,"name":"build_push_request_rejects_bad_subscription","attributes":[]}
+{"path":"tools/relay/src/push.rs","line":266,"name":"build_push_request_rejects_wrong_auth_length","attributes":[]}
+{"path":"src-tauri/patches/vte/src/lib.rs","line":1313,"name":"build_with_fixed_size","attributes":["#[cfg(not(feature = \"std\"))]"]}
+{"path":"src-tauri/src/dictation/playback_gate_tests.rs","line":227,"name":"cancelled_reply_waiting_for_submit_never_reaches_output","attributes":[]}
+{"path":"src-tauri/src/dictation/browser.rs","line":547,"name":"capture_that_nobody_drains_keeps_the_newest_audio_and_not_the_oldest","attributes":[]}
+{"path":"src-tauri/src/dictation/browser.rs","line":535,"name":"captured_audio_is_handed_over_once_and_in_order","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5252,"name":"changing_the_language_takes_the_voice_away_from_the_replies_written_for_it","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5583,"name":"changing_the_voice_takes_it_away_from_the_replies_written_for_it","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5482,"name":"choose_voice_accepts_a_user_voice","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5361,"name":"choose_voice_accepts_an_installed_voice_asset","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5377,"name":"choose_voice_rejects_a_catalogue_voice_that_is_not_downloaded_and_says_download","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5492,"name":"choose_voice_still_reads_empty_as_the_language_default","attributes":[]}
+{"path":"src-tauri/src/pty/injection_tests.rs","line":465,"name":"claude_timed_caffeinate_does_not_delay_declared_completion","attributes":["#[cfg(target_os = \"macos\")]"]}
+{"path":"src-tauri/src/mcp_http/tests/git_fanout_web.rs","line":178,"name":"clone_branch_details_from_large_git_fixture","attributes":["#[ignore = \"Opt-in clone timing on the large Git fan-out fixture\"]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4035,"name":"closing_the_bound_session_disarms_the_running_mode_and_releases_the_device","attributes":["#[cfg(unix)]"]}
+{"path":"src-tauri/src/repo_watcher.rs","line":626,"name":"collect_working_tree_dirs","attributes":["#[cfg_attr(not(any(target_os = \"linux\", test)), allow(dead_code))]"]}
+{"path":"src-tauri/src/dictation/browser.rs","line":696,"name":"completion_during_a_hold_keeps_later_audio_held_until_resume","attributes":[]}
+{"path":"src-tauri/crates/tuic-git/src/cow_shared.rs","line":428,"name":"compressed_file_holds_unique_data","attributes":["#[cfg(target_os = \"macos\")]"]}
+{"path":"tools/relay/src/relay.rs","line":610,"name":"concurrent_admission_orders_presence_before_records_despite_pending_stats","attributes":[]}
+{"path":"src-tauri/src/memory_report.rs","line":746,"name":"concurrent_census_walks_and_an_allocating_thread_do_not_deadlock","attributes":[]}
+{"path":"src-tauri/src/settings/corrections.rs","line":138,"name":"corrections_discovery_edit_remove_and_runtime_readback","attributes":[]}
+{"path":"src-tauri/src/settings/corrections.rs","line":220,"name":"corrections_legacy_keys_do_not_block_sibling_mutations","attributes":[]}
+{"path":"src-tauri/src/settings/corrections.rs","line":284,"name":"corrections_rejected_batch_and_corrupt_owner_do_not_write","attributes":[]}
+{"path":"src-tauri/src/agent_launch_reaping_tests.rs","line":100,"name":"custom_launch_reaps_exited_child","attributes":[]}
+{"path":"src-tauri/src/claude_usage.rs","line":2028,"name":"custom_profile_reads_its_namespaced_keychain_service","attributes":["#[cfg(target_os = \"macos\")]"]}
+{"path":"src-tauri/src/claude_usage.rs","line":1989,"name":"default_profile_keeps_the_bare_keychain_service","attributes":["#[cfg(target_os = \"macos\")]"]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":530,"name":"default_set_password_preserves_legacy_config","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5562,"name":"delete_speech_voice_names_a_language_by_its_whisper_code","attributes":[]}
+{"path":"src-tauri/src/mcp_http/mod.rs","line":5617,"name":"desktop_only_command_table_paths_are_refused_by_headless_router","attributes":["#[cfg(not(feature = \"desktop\"))]"]}
+{"path":"src-tauri/src/pty/core_tests.rs","line":15661,"name":"desktop_watcher_lines_emits_the_expected_event_and_payload","attributes":["#[cfg(feature = \"settings-ipc-test\")]"]}
+{"path":"src-tauri/src/config.rs","line":11208,"name":"dictation_config_field_defaults_match_default_impl","attributes":["#[cfg(feature = \"dictation\")]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4176,"name":"dictation_save_accepts_older_document_without_required_fields","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4125,"name":"dictation_save_keeps_valid_fields_salvaged_from_malformed_config","attributes":[]}
+{"path":"tools/relay/src/auth.rs","line":72,"name":"different_tokens_produce_different_hashes","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3508,"name":"disarming_a_mode_that_was_never_armed_reports_no_work","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5898,"name":"disarming_drops_the_voice_with_the_conversation","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5949,"name":"disarming_while_a_reply_is_playing_stops_the_device","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5432,"name":"downloading_the_selected_voice_replaces_the_cached_fallback_for_the_next_reply","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6529,"name":"edge_opens_a_voice_without_any_download","attributes":[]}
+{"path":"src-tauri/src/agent_launch_reaping_tests.rs","line":109,"name":"editor_launch_reaps_exited_child","attributes":[]}
+{"path":"src-tauri/src/dictation/playback_gate_tests.rs","line":270,"name":"empty_closed_batch_releases_reply_after_transcription","attributes":[]}
+{"path":"src-tauri/src/stories/count_tests.rs","line":90,"name":"empty_count_is_zero_but_unavailable_backend_is_an_error","attributes":[]}
+{"path":"src-tauri/src/dictation/playback_gate_tests.rs","line":258,"name":"empty_first_transcript_does_not_release_reply_before_remaining_batch_submits","attributes":[]}
+{"path":"src-tauri/src/webview_url.rs","line":65,"name":"empty_native_url_is_unavailable","attributes":[]}
+{"path":"src-tauri/patches/alacritty_terminal/src/tty/windows/child.rs","line":156,"name":"event_is_emitted_when_child_exits","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5061,"name":"every_dictation_push_names_and_shapes_itself_the_same_on_both_transports","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4080,"name":"every_phase_has_a_stable_wire_name","attributes":[]}
+{"path":"src-tauri/patches/vte/src/lib.rs","line":1333,"name":"exceed_fixed_osc_buffer_size","attributes":["#[cfg(not(feature = \"std\"))]"]}
+{"path":"tools/relay/tests/relay_core.rs","line":431,"name":"expired_peer_cannot_forward_into_recreated_room_owned_by_another_token","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":437,"name":"expired_peer_cannot_remove_recreated_room_owned_by_same_token","attributes":[]}
+{"path":"src-tauri/src/update_install_core_tests.rs","line":108,"name":"extraction_uses_app_parent_when_system_temp_is_on_another_volume","attributes":["#[cfg(target_os = \"macos\")]"]}
+{"path":"src-tauri/patches/vte/src/lib.rs","line":1367,"name":"fixed_size_osc_containing_string_terminator","attributes":["#[cfg(not(feature = \"std\"))]"]}
+{"path":"src-tauri/src/dictation/fn_key_monitor_tests.rs","line":42,"name":"focus_loss_after_physical_release_stops_capture","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5530,"name":"get_speech_voices_lists_what_a_language_can_speak_with_by_its_whisper_code","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5352,"name":"get_speech_voices_offers_nothing_until_the_language_is_downloaded","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5551,"name":"get_speech_voices_serializes_source_as_the_frontend_expects","attributes":[]}
+{"path":"src-tauri/src/mcp_http/mod.rs","line":8654,"name":"github_status_http_and_ipc_preserve_distinct_cache_reads","attributes":["#[cfg(feature = \"settings-ipc-test\")]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4385,"name":"hands_free_hears_the_levels_push_to_talk_hears","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":221,"name":"headless_credential_file_boots_without_a_session_bus","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":495,"name":"headless_credential_file_rejects_bad_input_without_secret_diagnostics","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":253,"name":"headless_credential_file_rotation_wins_after_automatic_update","attributes":["#[cfg(unix)]"]}
+{"path":"src-tauri/src/settings/failure_tests.rs","line":108,"name":"headless_listener_rebind_cannot_report_applied","attributes":["#[cfg(not(feature = \"desktop\"))]"]}
+{"path":"src-tauri/src/settings/notifications_tests.rs","line":288,"name":"headless_notification_refresh_is_unavailable_and_preserves_saved_device","attributes":["#[cfg(not(feature = \"desktop\"))]"]}
+{"path":"src-tauri/src/mcp_http/mod.rs","line":10624,"name":"headless_router_refuses_embedded_frontend_and_spa_paths","attributes":["#[cfg(not(feature = \"desktop\"))]"]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":386,"name":"headless_update_without_credential_file_preserves_token_after_vault_loss","attributes":["#[cfg(unix)]"]}
+{"path":"tools/relay/tests/relay_core.rs","line":83,"name":"health_check","attributes":[]}
+{"path":"src-tauri/src/dictation/fn_key_monitor_tests.rs","line":20,"name":"held_fn_keeps_capture_across_focus_loss_until_physical_release","attributes":[]}
+{"path":"src-tauri/src/dictation/asset_download.rs","line":310,"name":"hex_is_lowercase_and_zero_padded","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":235,"name":"idle_session_receives_timeout_and_is_cleaned_up","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5505,"name":"import_speech_voice_names_a_language_by_its_whisper_code","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5522,"name":"import_speech_voice_refuses_an_oversized_payload_before_decoding_it","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5512,"name":"import_speech_voice_refuses_what_is_not_base64","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":225,"name":"invalid_session_id_rejected","attributes":[]}
+{"path":"src-tauri/src/repo_watcher.rs","line":812,"name":"is_new_watchable_dir","attributes":["#[cfg_attr(not(any(target_os = \"linux\", test)), allow(dead_code))]"]}
+{"path":"src-tauri/patches/bm25/src/default_tokenizer.rs","line":596,"name":"it_detects_english","attributes":["#[cfg(feature = \"language_detection\")]"]}
+{"path":"src-tauri/patches/bm25/src/default_tokenizer.rs","line":605,"name":"it_detects_german","attributes":["#[cfg(feature = \"language_detection\")]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5403,"name":"italian_missing_voice_never_opens_english_or_external_fallback_1954","attributes":[]}
+{"path":"src-tauri/src/plugin_credentials.rs","line":264,"name":"keychain_returns_none_for_nonexistent_service","attributes":["#[cfg(target_os = \"macos\")]"]}
+{"path":"src-tauri/src/plugin_credentials.rs","line":272,"name":"keychain_returns_some_for_claude_credentials","attributes":["#[cfg(target_os = \"macos\")]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6683,"name":"listen_has_nothing_to_preview_under_an_external_command","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6660,"name":"listen_resolves_a_voice_exactly_as_a_reply_does","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6565,"name":"listen_speaks_a_voice_of_another_language_as_the_language_default_like_a_reply","attributes":[]}
+{"path":"src-tauri/src/tunnels/agent.rs","line":193,"name":"macos_launchd_glob_finds_existing_file","attributes":["#[cfg(target_os = \"macos\")]"]}
+{"path":"src-tauri/src/pty/screen_tests.rs","line":5,"name":"macos_unlinked_foreground_image_keeps_current_identity","attributes":["#[cfg(target_os = \"macos\")]"]}
+{"path":"src-tauri/src/fs.rs","line":4787,"name":"markdown_link_resolution_returns_portable_windows_paths","attributes":["#[cfg(windows)]"]}
+{"path":"src-tauri/src/mcp_http/mod.rs","line":8905,"name":"merged_branches_http_and_ipc_share_cached_json","attributes":["#[cfg(feature = \"settings-ipc-test\")]"]}
+{"path":"src-tauri/src/agent_launch_reaping_tests.rs","line":119,"name":"microphone_settings_reaps_exited_child","attributes":["#[cfg(feature = \"dictation\")]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5386,"name":"missing_catalogue_voice_uses_only_the_installed_language_default_1954","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5610,"name":"moving_a_threshold_leaves_the_voice_alone","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5640,"name":"moving_the_volume_reaches_the_voice_that_is_speaking","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":157,"name":"named_config_ignores_seeded_legacy_directories","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":185,"name":"named_debug_vault_ignores_and_does_not_mutate_default_legacy_entries","attributes":[]}
+{"path":"src-tauri/src/webview_url.rs","line":51,"name":"native_urls_preserve_app_routes_and_lost_documents","attributes":[]}
+{"path":"src-tauri/src/dictation/fn_key_monitor_tests.rs","line":68,"name":"native_watch_stops_capture_once_and_invalidates_after_release","attributes":[]}
+{"path":"src-tauri/src/webview_url.rs","line":45,"name":"nil_native_url_is_unavailable_without_panicking","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5303,"name":"no_chosen_voice_means_the_first_one_the_language_ships","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4244,"name":"no_partials_means_no_ratio","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6601,"name":"nothing_chosen_and_nothing_installed_is_edge","attributes":[]}
+{"path":"src-tauri/src/acp_commands.rs","line":756,"name":"one_shot_prepare_dispatches_without_a_caller_tokio_runtime","attributes":["#[cfg(feature = \"settings-ipc-test\")]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5113,"name":"only_a_speech_download_names_its_asset","attributes":[]}
+{"path":"src-tauri/src/mcp_http/mod.rs","line":12611,"name":"only_the_voice_import_route_accepts_a_large_body","attributes":["#[cfg(feature = \"dictation\")]"]}
+{"path":"src-tauri/src/stories/count_tests.rs","line":21,"name":"open_count_uses_all_plan_open_projection_without_content","attributes":[]}
+{"path":"src-tauri/src/settings/voice_tests.rs","line":147,"name":"out_of_range_level_rejected","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":585,"name":"oversized_message_ends_the_connection_and_is_not_forwarded","attributes":[]}
+{"path":"src-tauri/crates/tuic-git/src/git_cli.rs","line":796,"name":"parse_conflicted_files_porcelain","attributes":["#[cfg_attr(not(test), allow(dead_code))]"]}
+{"path":"src-tauri/crates/tuic-core/src/process_env.rs","line":561,"name":"parse_procargs2_env_basic","attributes":["#[cfg(target_os = \"macos\")]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":2846,"name":"partial_dictation_config_keeps_valid_fields","attributes":["#[cfg(test)]"]}
+{"path":"tools/relay/tests/relay_core.rs","line":154,"name":"peer_disconnect_notifies_remaining","attributes":[]}
+{"path":"src-tauri/src/settings/api_tests.rs","line":408,"name":"persisted_apply_failure_publishes_unapplied_generation","attributes":["#[cfg(not(feature = \"desktop\"))]"]}
+{"path":"src-tauri/src/mcp_http/mod.rs","line":8774,"name":"pr_status_http_and_ipc_match_json_with_distinct_cache_misses","attributes":["#[cfg(feature = \"settings-ipc-test\")]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6365,"name":"preview_text_is_bounded_and_not_empty","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6374,"name":"previewing_an_unknown_voice_names_it_and_selects_nothing","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":1213,"name":"probe_authenticated_session_once_reports_failure_for_a_mismatched_token","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":1188,"name":"probe_authenticated_session_once_sends_the_exact_authenticated_sessions_path","attributes":[]}
+{"path":"src-tauri/src/dictation/asset_download.rs","line":286,"name":"progress_reaches_the_declared_total","attributes":[]}
+{"path":"src-tauri/src/mcp_proxy/registry.rs","line":559,"name":"proxy_tool_call","attributes":["#[cfg_attr(not(test), allow(dead_code))]"]}
+{"path":"tools/relay/tests/auth_db.rs","line":156,"name":"push_sub_delete","attributes":[]}
+{"path":"tools/relay/tests/auth_db.rs","line":98,"name":"push_sub_insert_and_list","attributes":[]}
+{"path":"tools/relay/tests/auth_db.rs","line":185,"name":"push_sub_isolation_between_tokens","attributes":[]}
+{"path":"tools/relay/tests/auth_db.rs","line":132,"name":"push_sub_upsert_replaces_keys","attributes":[]}
+{"path":"tools/relay/tests/auth_db.rs","line":239,"name":"push_subscribe_and_unsubscribe","attributes":[]}
+{"path":"tools/relay/tests/auth_db.rs","line":222,"name":"push_subscribe_requires_auth","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3298,"name":"push_to_talk_accepts_speech_ending_at_key_release","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3262,"name":"push_to_talk_activity_uses_the_configured_transcription_floor","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6186,"name":"push_to_talk_alone_arms_nothing_and_tells_the_model_nothing","attributes":["#[cfg(unix)]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3278,"name":"push_to_talk_does_not_join_separate_noise_bursts_into_speech","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3241,"name":"push_to_talk_keeps_400ms_speech_with_unvoiced_frames","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3226,"name":"push_to_talk_keeps_sustained_speech_at_normal_level","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3186,"name":"push_to_talk_rejects_a_short_noise_burst_before_transcription","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3209,"name":"push_to_talk_rejects_audio_below_the_transcriber_rms_floor","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4731,"name":"queued_auth_rejection_notifies_bound_conversation_once_and_refuses_retry","attributes":[]}
+{"path":"src-tauri/src/dictation/adapters.rs","line":175,"name":"queued_voice_phrases_keep_soft_newlines_and_submit_once","attributes":["#[cfg(unix)]"]}
+{"path":"src-tauri/src/pty/core_tests.rs","line":206,"name":"raises_thread_to_user_interactive_qos","attributes":["#[cfg(target_os = \"macos\")]"]}
+{"path":"src-tauri/crates/tuic-core/src/process_env.rs","line":522,"name":"read_windows_child_profile_argv","attributes":["#[cfg(target_os = \"windows\")]"]}
+{"path":"src-tauri/src/dictation/browser.rs","line":472,"name":"reconnecting_under_the_same_owner_kills_the_conversation_the_old_socket_held","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4149,"name":"recovered_dictation_save_preserves_valid_concurrent_write","attributes":[]}
+{"path":"tools/relay/tests/auth_db.rs","line":314,"name":"register_rate_limited_after_threshold","attributes":[]}
+{"path":"tools/relay/tests/auth_db.rs","line":27,"name":"register_returns_token","attributes":[]}
+{"path":"tools/relay/tests/auth_db.rs","line":340,"name":"registered_token_pairs_peers_and_forwards_binary_data","attributes":[]}
+{"path":"src-tauri/src/dictation/playback_gate_tests.rs","line":264,"name":"rejected_first_transcript_does_not_release_reply_before_remaining_batch_submits","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":355,"name":"relay_admission_concurrent_peers_cannot_exceed_capacity","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":392,"name":"relay_admission_concurrent_rooms_cannot_exceed_token_cap","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":301,"name":"relay_admission_invalid_first_frames_are_rejected","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":273,"name":"relay_admission_missing_auth_is_rejected","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":320,"name":"relay_admission_other_token_cannot_join_or_replace_owner","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":341,"name":"relay_admission_second_peer_succeeds_at_room_cap","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":419,"name":"relay_admission_silent_peer_is_rejected_after_auth_timeout","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":177,"name":"relay_push_hint_forwarded_to_connected_peer","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":202,"name":"relay_push_hint_with_single_peer_does_not_crash","attributes":[]}
+{"path":"src-tauri/src/lib.rs","line":4089,"name":"remote_boot_can_register_a_repository_watcher","attributes":["#[cfg(not(feature = \"desktop\"))]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4001,"name":"replies_follow_the_owner_and_never_fall_back_to_the_server_speakers","attributes":[]}
+{"path":"src-tauri/src/dictation/playback_gate_tests.rs","line":215,"name":"reply_playback_waits_for_near_end_and_completed_submit","attributes":[]}
+{"path":"src-tauri/src/dictation/playback_gate_tests.rs","line":251,"name":"reply_playback_waits_for_the_last_open_phrase_in_a_mixed_batch","attributes":[]}
+{"path":"src-tauri/src/dictation/playback_gate_tests.rs","line":233,"name":"reply_playback_without_pending_input_starts_immediately","attributes":[]}
+{"path":"src-tauri/src/mcp_http/tests/git_fanout_web.rs","line":266,"name":"repo_changed_refreshes_mounted_web_branches","attributes":["#[ignore = \"Opt-in Git fan-out fixture: requires local Vitest and Node EventSource\"]"]}
+{"path":"src-tauri/src/mcp_http/mod.rs","line":8607,"name":"repo_diff_stats_http_and_ipc_share_cached_json","attributes":["#[cfg(feature = \"settings-ipc-test\")]"]}
+{"path":"src-tauri/src/mcp_http/mod.rs","line":8545,"name":"repo_info_http_and_ipc_preserve_json_after_invalidation","attributes":["#[cfg(feature = \"settings-ipc-test\")]"]}
+{"path":"src-tauri/src/mcp_http/mod.rs","line":8709,"name":"repo_structure_and_summary_http_and_ipc_keep_flat_json","attributes":["#[cfg(feature = \"settings-ipc-test\")]"]}
+{"path":"src-tauri/src/plugin_exec.rs","line":726,"name":"resolve_binary_applies_windows_program_suffixes","attributes":["#[cfg(windows)]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4558,"name":"resolve_model_falls_back_to_the_default_on_an_unknown_name","attributes":[]}
+{"path":"src-tauri/src/config.rs","line":317,"name":"resolve_real_config_dir","attributes":["#[cfg_attr(test, allow(dead_code))]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6480,"name":"saving_a_stale_voice_form_preserves_a_concurrent_engine_selection_1996","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6456,"name":"saving_an_italian_edge_reply_never_selects_a_stale_system_command_1996","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4512,"name":"saving_the_config_invalidates_the_snapshot","attributes":[]}
+{"path":"src-tauri/src/mcp_http/settings_mock_ipc_tests.rs","line":15,"name":"settings_generated_mock_ipc_agrees_with_mcp_and_http","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":641,"name":"silent_peer_is_reaped_and_the_other_peer_is_told","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":537,"name":"slow_peer_overflow_closes_the_room_instead_of_dropping_frames","attributes":[]}
+{"path":"src-tauri/src/memory_report.rs","line":713,"name":"small_allocations_do_not_register_as_large_blocks","attributes":[]}
+{"path":"src-tauri/src/update_install_core_tests.rs","line":91,"name":"small_disk_image_refuses_real_update_before_any_extraction","attributes":["#[cfg(target_os = \"macos\")]","#[ignore = \"requires TUIC_UPDATE_TEST_VOLUME (60 MiB image) and TUIC_UPDATE_TEST_ASSET\"]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4664,"name":"spoken_replies_off_refuses_existing_queue_without_synthesis","attributes":[]}
+{"path":"tools/relay/src/relay.rs","line":712,"name":"stale_channel_cannot_refresh_forward_or_remove_replacement_peer","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4106,"name":"stale_dictation_saves_preserve_distinct_fields","attributes":[]}
+{"path":"tools/relay/tests/auth_db.rs","line":44,"name":"stats_requires_auth","attributes":[]}
+{"path":"tools/relay/tests/auth_db.rs","line":67,"name":"stats_returns_data_for_registered_token","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3821,"name":"status_reports_owned_elsewhere_for_a_non_owner","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3312,"name":"stopped_dictation_preserves_final_transcriber_skip_reason","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3330,"name":"stopped_dictation_uses_no_speech_for_empty_success","attributes":[]}
+{"path":"src-tauri/src/dictation/mod.rs","line":419,"name":"sweeping_with_nothing_loaded_does_nothing","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6544,"name":"switching_engine_or_edge_voice_takes_the_voice_away_from_queued_replies","attributes":[]}
+{"path":"src-tauri/src/fs.rs","line":4778,"name":"terminal_path_never_probes_a_unc_host","attributes":["#[cfg(windows)]"]}
+{"path":"src-tauri/patches/alacritty_terminal/src/tty/windows/mod.rs","line":234,"name":"test_cmdline","attributes":[]}
+{"path":"src-tauri/patches/webrtc-audio-processing-sys/src/lib.rs","line":123,"name":"test_config","attributes":[]}
+{"path":"src-tauri/patches/webrtc-audio-processing-sys/src/lib.rs","line":112,"name":"test_create_delete","attributes":[]}
+{"path":"src-tauri/patches/webrtc-audio-processing-sys/src/lib.rs","line":163,"name":"test_empty_stats","attributes":[]}
+{"path":"src-tauri/patches/alacritty_terminal/src/tty/windows/mod.rs","line":199,"name":"test_escape","attributes":[]}
+{"path":"src-tauri/patches/webrtc-audio-processing-sys/src/lib.rs","line":141,"name":"test_process","attributes":[]}
+{"path":"src-tauri/patches/webrtc-audio-processing-sys/src/lib.rs","line":187,"name":"test_some_stats","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4200,"name":"the_accuracy_ratio_compares_character_counts","attributes":[]}
+{"path":"src-tauri/src/memory_report.rs","line":730,"name":"the_census_sees_exactly_the_large_blocks_that_were_added","attributes":[]}
+{"path":"src-tauri/src/memory_report.rs","line":944,"name":"the_census_survives_after_the_audio_stack_was_touched","attributes":["#[cfg(feature = \"desktop\")]"]}
+{"path":"src-tauri/src/dictation/ownership.rs","line":246,"name":"the_claiming_state_keeps_the_lock_until_it_is_dropped","attributes":["#[cfg(feature = \"dictation\")]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6029,"name":"the_default_notice_accessor_returns_the_text_an_empty_setting_sends","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":3549,"name":"the_earcons_setting_defaults_on_and_survives_a_rewrite","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4421,"name":"the_echo_canceller_leaves_the_voice_level_alone_when_nothing_plays","attributes":[]}
+{"path":"src-tauri/src/dictation/browser.rs","line":746,"name":"the_endpoint_reports_a_closed_socket_as_a_lost_owner","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6628,"name":"the_external_engine_with_no_command_is_a_setup_error_not_silence","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5138,"name":"the_level_falls_back_to_the_hands_free_capture","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4314,"name":"the_loudness_stage_gets_a_volume_in_the_documented_range","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4446,"name":"the_meter_tick_does_not_re_read_config_or_stat_the_model","attributes":[]}
+{"path":"src-tauri/src/dictation/adapters.rs","line":239,"name":"the_real_sink_refuses_a_target_that_cannot_take_hands_free_input","attributes":[]}
+{"path":"src-tauri/src/dictation/ownership.rs","line":234,"name":"the_refusal_carries_the_marker_the_frontend_matches_on","attributes":["#[cfg(feature = \"dictation\")]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4222,"name":"the_reported_incident_trips_the_warning_ratio","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":6151,"name":"the_setting_turned_off_sends_neither_notice","attributes":["#[cfg(unix)]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4528,"name":"the_snapshot_reports_a_missing_model_as_not_downloaded","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4539,"name":"the_snapshot_reports_a_present_model_with_its_on_disk_size","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4972,"name":"the_speech_status_wire_shape_names_every_field_a_client_reads","attributes":[]}
+{"path":"src-tauri/src/dictation/mod.rs","line":437,"name":"the_sweep_reads_the_configured_period_and_zero_keeps_the_model","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":140,"name":"third_peer_rejected","attributes":[]}
+{"path":"tools/relay/src/auth.rs","line":57,"name":"token_generation_has_prefix","attributes":[]}
+{"path":"tools/relay/src/auth.rs","line":64,"name":"token_hash_and_verify","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":140,"name":"tuic_remote_blank_env_instance_behaves_as_unset","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":97,"name":"tuic_remote_env_instance_selects_isolated_config_dir","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":111,"name":"tuic_remote_instance_flag_overrides_env_instance","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":126,"name":"tuic_remote_invalid_env_instance_refuses_to_start","attributes":[]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4339,"name":"tuned_thresholds_reach_the_gates","attributes":[]}
+{"path":"tools/relay/tests/relay_core.rs","line":91,"name":"two_peers_exchange_binary_messages","attributes":[]}
+{"path":"src-tauri/src/mcp_http/mcp_transport_transport_tests.rs","line":5465,"name":"ui_screenshot_is_refused_without_desktop","attributes":["#[cfg(not(feature = \"desktop\"))]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":5164,"name":"under_auto_there_is_no_language_and_so_no_voice_until_somebody_speaks","attributes":[]}
+{"path":"src-tauri/src/dictation/fn_key_monitor_tests.rs","line":56,"name":"untracked_fn_does_not_stop_another_recording","attributes":[]}
+{"path":"tools/relay/src/push.rs","line":197,"name":"vapid_authorization_contains_verifiable_es256_jwt","attributes":[]}
+{"path":"tools/relay/src/push.rs","line":183,"name":"vapid_config_from_base64","attributes":[]}
+{"path":"tools/relay/src/push.rs","line":191,"name":"vapid_config_rejects_invalid_key","attributes":[]}
+{"path":"src-tauri/src/settings/voice_tests.rs","line":347,"name":"voice_asset_actions_reject_unknown_fields_and_actions","attributes":[]}
+{"path":"src-tauri/src/settings/voice_tests.rs","line":124,"name":"voice_change_invalidates_cached_runtime","attributes":[]}
+{"path":"src-tauri/src/acp/manager.rs","line":2174,"name":"voice_chat_caller_requires_its_exact_live_connection_generation","attributes":["#[cfg(feature = \"dictation\")]"]}
+{"path":"src-tauri/src/acp/manager.rs","line":2250,"name":"voice_chat_holds_dialog_input_and_retracts_a_closed_attachment","attributes":["#[cfg(feature = \"dictation\")]"]}
+{"path":"src-tauri/src/acp/manager.rs","line":2134,"name":"voice_chat_preserves_updated_and_cleared_repository_context","attributes":["#[cfg(feature = \"dictation\")]"]}
+{"path":"src-tauri/src/acp/manager.rs","line":2202,"name":"voice_chat_rejects_an_ambiguous_other_running_conversation","attributes":["#[cfg(feature = \"dictation\")]"]}
+{"path":"src-tauri/src/acp/manager.rs","line":2091,"name":"voice_chat_submits_one_existing_acp_prompt_not_a_pty_write","attributes":["#[cfg(feature = \"dictation\")]"]}
+{"path":"src-tauri/src/settings/voice_tests.rs","line":254,"name":"voice_describe_never_downloads_or_refreshes","attributes":[]}
+{"path":"src-tauri/src/settings/voice_tests.rs","line":289,"name":"voice_describe_never_downloads_or_refreshes_preserves_other_owner_state","attributes":[]}
+{"path":"src-tauri/src/settings/voice_tests.rs","line":321,"name":"voice_invalid_language_refresh_is_unavailable_without_editing_config","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":1054,"name":"wait_for_ready_or_exit_does_not_attribute_a_successful_probe_to_a_dead_child","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":1017,"name":"wait_for_ready_or_exit_reports_an_already_dead_child_without_probing","attributes":[]}
+{"path":"src-tauri/tests/cases/app_instance_cli.rs","line":1091,"name":"wait_for_ready_or_exit_returns_ready_after_a_successful_probe_and_a_clean_post_probe_poll","attributes":[]}
+{"path":"src-tauri/src/remote_mirror.rs","line":218,"name":"window_may_hear","attributes":["#[cfg_attr(all(not(feature = \"desktop\"), not(test)), allow(dead_code))]"]}
+{"path":"src-tauri/src/dictation/commands.rs","line":4861,"name":"with_nothing_armed_speech_is_refused_and_status_says_why","attributes":[]}

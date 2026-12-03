@@ -1,7 +1,22 @@
 import { render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { invoke, subscribed } = vi.hoisted(() => ({ invoke: vi.fn(), subscribed: vi.fn() }));
+const { invoke, subscribed, connectionFor, upload, toast } = vi.hoisted(() => ({
+	invoke: vi.fn(),
+	subscribed: vi.fn(),
+	connectionFor: vi.fn(),
+	upload: vi.fn(),
+	toast: vi.fn(),
+}));
+vi.mock("../../transportRuntime", async (original) => ({
+	...(await original<typeof import("../../transportRuntime")>()),
+	getSessionConnection: connectionFor,
+}));
+vi.mock("../../services/uploadAttachment", () => ({ uploadAttachment: upload }));
+vi.mock("../../stores/toasts", async (original) => {
+	const actual = await original<typeof import("../../stores/toasts")>();
+	return { ...actual, toastsStore: { ...actual.toastsStore, add: toast } };
+});
 vi.mock("../../components/Terminal/canvasTerminalTransport", async (original) => ({
 	...(await original<typeof import("../../components/Terminal/canvasTerminalTransport")>()),
 	createTransport: () => ({
@@ -27,6 +42,9 @@ describe("CanvasTerminal paste precedence", () => {
 	let unmount: () => void;
 	beforeEach(async () => {
 		invoke.mockReset().mockResolvedValue(undefined);
+		connectionFor.mockReset().mockReturnValue(undefined);
+		upload.mockReset();
+		toast.mockReset();
 		subscribed.mockReset().mockResolvedValue(undefined);
 		vi.spyOn(navigator, "maxTouchPoints", "get").mockReturnValue(5);
 		Object.defineProperty(document, "fonts", {
@@ -115,5 +133,35 @@ describe("CanvasTerminal paste precedence", () => {
 	it("keeps Finder image filename pastes as Ctrl+V rather than typing the path", () => {
 		paste("/Users/Boss/Pictures/clip.png");
 		expect(writes()).toEqual(["\x16"]);
+	});
+
+	describe("on a session that runs on a remote host", () => {
+		beforeEach(() =>
+			connectionFor.mockImplementation((id: string) => (id === "paste-precedence" ? "mini" : undefined)),
+		);
+
+		it("uploads the pasted image to the session host and pastes its escaped remote path", async () => {
+			upload.mockResolvedValue({ path: "/Users/s/Library/Application Support/att/1-clip.png", size: 5 });
+			paste(null);
+			await waitFor(() => expect(writes()).toEqual(["/Users/s/Library/Application\\ Support/att/1-clip.png"]));
+			const [file, target] = upload.mock.calls[0];
+			expect((file as File).name).toBe("clip.png");
+			expect(target).toEqual({ kind: "pty", id: "paste-precedence" });
+		});
+
+		it("writes nothing and reports the error when the upload fails", async () => {
+			upload.mockRejectedValue(new Error("Remote session is not connected"));
+			paste(null);
+			await waitFor(() =>
+				expect(toast).toHaveBeenCalledWith("Image not pasted", "Remote session is not connected", "error"),
+			);
+			expect(writes()).toEqual([]);
+		});
+
+		it("still forwards Ctrl+V for a copied non-image file", () => {
+			paste(null, "video/quicktime");
+			expect(writes()).toEqual(["\x16"]);
+			expect(upload).not.toHaveBeenCalled();
+		});
 	});
 });

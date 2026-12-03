@@ -38,6 +38,15 @@ pub struct Coalescer<K, V> {
     flights: Flights<K, V>,
 }
 
+/// Clones share the same flights.
+impl<K, V> Clone for Coalescer<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            flights: Arc::clone(&self.flights),
+        }
+    }
+}
+
 impl<K: Hash + Eq + Clone + Send + 'static, V: Clone + Send + Sync + 'static> Default
     for Coalescer<K, V>
 {

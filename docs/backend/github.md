@@ -45,7 +45,7 @@ The integration is **account-centric**: the primary key is a stable `GitHubAccou
 - **Repo bindings** — `{repo_path → account_id, owner, repo, remote_name}` persisted per canonical repo root (worktrees resolve to the main root). `resolve_repo_account(repo_path)` returns `RepoResolution::{Bound | NeedsBind(candidates) | NeedsAccount | Unmonitored}` — binding-first, a single candidate returns `Bound` without persisting a binding, and multiple candidates return `NeedsBind` for every consumer (never a silent `origin` pick). Fork and upstream remotes on the same account still identify different repositories and require a remote choice.
 - **Concurrent saves** — Binding maps use `ConfigFile::save_delta`, so changes to different repositories compose. Account additions and removals mutate the latest registry under `ConfigFile::update_with`; the on-disk array is never replaced from a stale account snapshot.
 - **Per-account isolation (hybrid)** — github.com keeps the global breaker/viewer/rate/cooldown fields byte-for-byte; GHE accounts get isolated `ghe_state: DashMap<AccountId, GheAccountState>`. The poller groups repos by resolved account and runs one batch per account, so a fault on one never opens another's breaker. Cooldown keys: `owner/repo` (cloud, unchanged) vs `{account_id}:owner/repo` (GHE).
-- **CI logs** — github.com and GitHub Enterprise use the repo-resolved account token and REST host. Actions runs, jobs and logs use the account circuit breaker. Log redirects remove bearer credentials when the storage host changes.
+- **CI logs** — github.com and GitHub Enterprise use the repo-resolved account token and REST host. Actions runs, jobs and logs use the account circuit breaker. Log redirects remove bearer credentials when the storage host changes. A log is streamed (only its tail is kept) and never cached, in memory or on disk.
 
 ### Multi-account commands
 
@@ -66,9 +66,10 @@ Priority order (first non-empty wins) for the ambient github.com account:
 
 1. `GH_TOKEN` environment variable
 2. `GITHUB_TOKEN` environment variable
-3. OAuth keyring token (`github_auth.rs` — stored in OS keyring via `keyring` crate)
+3. gh CLI login, only when `github_use_gh_cli` is on: `run_gh_auth_token` runs `gh auth token --hostname github.com` without a shell, bounded at 5 s. The outcome (token or failure) is kept in memory in `github_auth::GH_CLI`; `forget_gh_cli_token` drops it on a GraphQL 401, a `/user` 401 and Refresh status (`github_diagnostics` with `refresh`), which also re-runs the ambient chain unless an env token won. This is the only production gh spawn site (`github_http_guard_tests.rs`).
+4. OAuth keyring token (`github_auth.rs` — stored in OS keyring via `keyring` crate)
 
-The active token source is tracked in `AppState.github.token_source` as a `TokenSource` enum (`Env`, `OAuth`, `Pat`, `None`), serialized as `env`, `oauth`, `pat`, `none` in both transports. `resolve_token_for_account(&GitHubAccount)` runs this exact chain for github.com and returns the vault PAT (`TokenSource::Pat`) for GHE accounts.
+`github_auth_status` carries `gh_cli: { enabled, available, problem }` for the settings page; with the setting off, detection runs gh once and drops the token. The active token source is tracked in `AppState.github.token_source` as a `TokenSource` enum (`Env`, `OAuth`, `GhCli`, `Pat`, `None`), serialized as `env`, `oauth`, `gh_cli`, `pat`, `none` in both transports. `resolve_token_for_account(&GitHubAccount)` runs this exact chain for github.com and returns the vault PAT (`TokenSource::Pat`) for GHE accounts.
 
 An explicit disconnect is held in runtime state under the token lock. Status refresh, GraphQL lazy resolution, deferred probes and in-flight fallback writes cannot reconnect the ambient account. A successful primary device-flow login re-enables it; named accounts stay independent.
 
@@ -209,6 +210,7 @@ struct BranchPrStatus {
     labels: Vec<PrLabel>,        // Labels with pre-computed colors
     is_draft: bool,
     base_ref_name: String,
+    is_cross_repository: bool, // fork PR: never delete origin/<head branch>
     head_ref_oid: String,
     created_at: String,
     updated_at: String,

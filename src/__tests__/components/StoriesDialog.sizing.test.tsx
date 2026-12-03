@@ -77,7 +77,31 @@ it("catches content-derived dialog height when switching between empty stories a
 	}
 });
 
-it("places the phase selector of a short-title row on its own full-width line", async () => {
+it("widens the right details pane when its divider moves left, without resizing the dialog", async () => {
+	const { getByRole, findByRole } = render(() => <StoriesDialog project="/sizing-fixture" onClose={() => {}} />);
+	fireEvent.click(await findByRole("button", { name: /Story 1/ }));
+	const detail = getByRole("region", { name: "Story details" });
+	const divider = getByRole("separator", { name: "Resize story details" });
+	const layout = detail.parentElement!;
+	Object.defineProperty(layout, "clientWidth", { value: 1000 });
+	const width = () => layout.style.getPropertyValue("--story-detail-width");
+	Object.defineProperty(detail, "offsetWidth", { get: () => Number.parseInt(width(), 10) || 320 });
+	Object.defineProperty(divider, "setPointerCapture", { value: () => {} });
+
+	fireEvent.pointerDown(divider, { pointerId: 1, button: 0, clientX: 680 });
+	fireEvent.pointerMove(divider, { pointerId: 1, clientX: 580 });
+	expect(width()).toBe("420px");
+	fireEvent.pointerMove(divider, { pointerId: 1, clientX: 100 });
+	expect(width()).toBe("550px");
+	fireEvent(divider, new Event("lostpointercapture"));
+	fireEvent.pointerMove(divider, { pointerId: 1, clientX: 600 });
+	expect(width()).toBe("550px");
+	fireEvent.keyDown(divider, { key: "ArrowRight" });
+	expect(width()).toBe("526px");
+});
+
+// Catches: the phase selector wrapping below the title or squeezing it to nothing.
+it("keeps the phase selector of a list row beside its title on one line", async () => {
 	const sheet = document.createElement("style");
 	sheet.textContent = readFileSync("src/components/StoriesDialog/StoriesDialog.module.css", "utf8");
 	document.head.append(sheet);
@@ -87,23 +111,29 @@ it("places the phase selector of a short-title row on its own full-width line", 
 		const phase = select.closest("label") as HTMLElement;
 		const row = phase.parentElement as HTMLElement;
 		const rowButton = row.querySelector("button") as HTMLElement;
-		// Happy DOM has no layout engine: a 100% flex-basis in a wrapping row forces its own line.
-		expect(getComputedStyle(row).flexWrap).toBe("wrap");
-		expect(getComputedStyle(phase).flexBasis).toBe("100%");
-		expect(getComputedStyle(rowButton).flexBasis).toBe("100%");
+		// Happy DOM has no layout engine: assert the flex contract that keeps one line.
+		expect(getComputedStyle(row).flexWrap).toBe("nowrap");
+		expect(getComputedStyle(phase).flexShrink).toBe("0");
+		expect(getComputedStyle(rowButton).flexGrow).toBe("1");
 	} finally {
 		sheet.remove();
 	}
 });
 
-// Catches: the view switch slipping back into filters instead of beside New story.
-it("keeps the List/Kanban switch in the Stories heading before New story", async () => {
-	const { findByRole, getByRole } = render(() => <StoriesDialog project="/sizing-fixture" onClose={() => {}} />);
+// Catches: the view switch or the filters drifting back into a column header.
+it("keeps the filters and the List/Kanban switch on the Stories bar, New story in the dialog header", async () => {
+	const { findByRole, getByRole, getByLabelText } = render(() => (
+		<StoriesDialog project="/sizing-fixture" onClose={() => {}} />
+	));
 	const view = await findByRole("tablist", { name: "Story view" });
-	const heading = getByRole("heading", { name: "Stories", level: 3 });
+	const bar = getByRole("heading", { name: "Stories", level: 3 }).parentElement as HTMLElement;
+	expect(bar).toContainElement(view);
+	expect(bar).toContainElement(getByLabelText("Status"));
+	expect(bar).toContainElement(getByLabelText("Story type"));
+	expect(bar).toContainElement(getByLabelText("Archived stories"));
+	expect(getByLabelText("Status").compareDocumentPosition(view) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 	const create = getByRole("button", { name: "New story" });
-	expect(heading.parentElement).toContainElement(view);
-	expect(view.parentElement).toBe(create.parentElement);
-	expect(view.compareDocumentPosition(create) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-	expect(view.closest(".filters")).toBeNull();
+	expect(create.closest("header")).toBe(
+		getByRole("heading", { name: "Plans and Stories", level: 2 }).closest("header"),
+	);
 });

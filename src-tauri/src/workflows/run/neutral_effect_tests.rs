@@ -83,6 +83,7 @@ impl NeutralHost for FileHost {
             .deadline_ms;
         Ok(EffectPreparation {
             model_tools: None,
+            hold_resources_for_run: false,
             mutation: !diagnosis,
             resources: if diagnosis {
                 BTreeSet::new()
@@ -359,6 +360,7 @@ fn exact_approval_revision_has_one_committed_winner_and_never_expires_to_yes() {
         invocation,
         EffectPreparation {
             model_tools: None,
+            hold_resources_for_run: false,
             mutation: true,
             resources: BTreeSet::from(["resource".into()]),
             approval: Some(EffectQuestion {

@@ -131,6 +131,19 @@ pub(super) async fn publish(
     publish_owned(bound, key, r, "native.publication.github", r).await
 }
 
+/// A write shed by gateway admission never left: a definite refusal. Every
+/// other error may follow a sent request, so its outcome stays uncertain.
+fn write_failure(error: crate::github::RestSendError) -> NativeFailure {
+    match error {
+        crate::github::RestSendError::Shed(message) => NativeFailure::Refused(message),
+        crate::github::RestSendError::Other(message) => NativeFailure::Uncertain(message),
+    }
+}
+
+/// An operator-approved write: never shed by gateway admission.
+pub(super) const PUBLISH_ORIGIN: Origin =
+    Origin::interactive("workflow.native_github.publish_owned");
+
 pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + Sync>(
     bound: &NativeBinding,
     key: &EffectKey,
@@ -143,12 +156,8 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
     let state = context.authorize(&bound.store, key, handler, original, None)?;
     context.require_artifact(&r.commit, &r.tree)?;
     let path = context.workspace_path();
-    let api = RepoApi::resolve(
-        &state,
-        &path.to_string_lossy(),
-        Origin::background("workflow.native_github.publish_owned"),
-    )
-    .await?;
+    let origin = PUBLISH_ORIGIN;
+    let api = RepoApi::resolve(&state, &path.to_string_lossy(), origin).await?;
     if api.account.id != r.account || format!("{}/{}", api.owner, api.repo) != r.repository {
         return Err(NativeFailure::Refused(
             "GitHub destination/account differs from approved request".into(),
@@ -203,13 +212,13 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
         GitHubAction::Comment { number: id, body } => {
             pr(&api, *id, r).await?;
             let created = api
-                .rest(
+                .write_preserving_admission(
                     "POST",
                     &format!("issues/{id}/comments"),
                     json!({"body":body}),
                 )
                 .await
-                .map_err(NativeFailure::Uncertain)?;
+                .map_err(write_failure)?;
             let comment = created["id"]
                 .as_u64()
                 .ok_or_else(|| NativeFailure::Uncertain("GitHub comment id missing".into()))?;
@@ -254,9 +263,13 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
         }
         GitHubAction::ClosePr { number: id } => {
             pr(&api, *id, r).await?;
-            api.rest("PATCH", &format!("pulls/{id}"), json!({"state":"closed"}))
-                .await
-                .map_err(NativeFailure::Uncertain)?;
+            api.write_preserving_admission(
+                "PATCH",
+                &format!("pulls/{id}"),
+                json!({"state":"closed"}),
+            )
+            .await
+            .map_err(write_failure)?;
             let observed = pr(&api, *id, r).await.map_err(NativeFailure::Uncertain)?;
             if observed["state"] != "closed" {
                 return Err(NativeFailure::Uncertain(

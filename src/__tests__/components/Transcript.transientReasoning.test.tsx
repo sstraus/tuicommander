@@ -13,8 +13,8 @@ beforeAll(async () => {
 beforeEach(() => acpTranscript.reset());
 afterEach(cleanup);
 
-// Catches: the shared renderer shows stale or non-italic reasoning, or removes stored evidence with the row.
-it("renders accepted public reasoning transiently in italics", async () => {
+// Catches: the shared renderer replaces Working with transient text or loses settled reasoning.
+it("keeps the same Working row while public thoughts stream", async () => {
 	let sequence = 0;
 	const feed = (event: AcpClientEvent, sessionId = "chat-a") =>
 		acpTranscript.applyFrame({
@@ -36,10 +36,11 @@ it("renders accepted public reasoning transiently in italics", async () => {
 			observeToolDuration={false}
 		/>
 	));
-	const row = () => container.querySelector('[aria-label="Turn reasoning"]');
+	const row = () => container.querySelector('[aria-label="Working…"]');
 	expect(row()).toBeNull();
 	feed({ kind: "promptSent", text: "accepted" });
-	expect(row()?.querySelector("em")?.textContent).toBe("Processing…");
+	const indicator = row();
+	expect(indicator).not.toBeNull();
 	feed({
 		kind: "sessionUpdate",
 		update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Compare " } },
@@ -48,7 +49,8 @@ it("renders accepted public reasoning transiently in italics", async () => {
 		kind: "sessionUpdate",
 		update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "the inputs." } },
 	});
-	expect(row()?.querySelector("em")?.textContent).toBe("Compare the inputs.");
+	expect(row()).toBe(indicator);
+	expect(container.textContent).not.toContain("Compare the inputs.");
 	expect(container.querySelector(".reasoningDisclosure")).toBeNull();
 	select("chat-b");
 	expect(row()).toBeNull();
@@ -58,14 +60,14 @@ it("renders accepted public reasoning transiently in italics", async () => {
 	});
 	expect(row()).toBeNull();
 	select("chat-a");
-	expect(row()?.textContent).toBe("Compare the inputs. Still A.");
+	expect(row()?.textContent).toBe("Working…");
 	feed({
 		kind: "sessionUpdate",
 		update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "The answer." } },
 	});
 	await Promise.resolve();
 	expect(row()).toBeNull();
-	expect(container.textContent).not.toContain("Compare the inputs.");
+	expect(container.querySelector("details summary")?.textContent).toBe("Thinking");
 	expect(container.textContent).toContain("The answer.");
 	expect(acpTranscript.entries("chat-a").find((entry) => entry.kind === "thought")?.text).toBe(
 		"Compare the inputs. Still A.",

@@ -1,9 +1,10 @@
 //! `batch`: run an ordered list of tool calls in one MCP request.
 //!
-//! Every element goes through `call_tool`, so it passes the same gates as a
+//! Eligible items go through `call_tool`, so they pass the same gates as a
 //! separate call: capability and role checks, the private-form inspection
 //! guard, the per-repo upstream allowlist and the input contract. A batch adds
 //! no authority; it only saves the request round trip and the model turn.
+//! Meta-tools, including read-only discovery, are rejected before dispatch.
 
 use std::sync::Arc;
 
@@ -107,6 +108,12 @@ async fn run_one(
     };
     if tool == BATCH_TOOL_NAME {
         return json!({"error": "batch cannot contain batch", "effect": "not_started"});
+    }
+    // Discovery is a separate step, even for read-only schema requests.
+    if super::mcp_transport_catalogue::META_TOOL_NAMES.contains(&tool) {
+        return invalid(&format!(
+            "meta-tools are not valid batch items; invoke '{tool}' directly"
+        ));
     }
     let arguments = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
     // Through `call_tool`, not the native dispatcher: that path also reaches

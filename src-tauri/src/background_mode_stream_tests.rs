@@ -44,6 +44,15 @@ async fn background_mode_websocket_lanes_wake_and_protect_hidden_session() {
             .grid
             .watch
             .insert("watched".into(), crate::grid_watch::new_grid_watch());
+        // The raw and log lanes close if the dummy PTY lacks their buffers.
+        state.session_maps.output_buffers.insert(
+            "watched".into(),
+            parking_lot::Mutex::new(crate::OutputRingBuffer::new(1024)),
+        );
+        state.grid.vt_log_buffers.insert(
+            "watched".into(),
+            parking_lot::Mutex::new(crate::state::VtLogBuffer::new(24, 80, 100)),
+        );
         hidden::set_visible(&state, "watched", false, true);
         let windows = TestWindows::new();
         hidden::enter_background(&state, &windows).unwrap();
@@ -84,7 +93,8 @@ async fn background_mode_websocket_lanes_wake_and_protect_hidden_session() {
                 .session_maps
                 .session_visibility
                 .get("watched")
-                .unwrap()
+                .unwrap(),
+            "{format} stream did not keep the session visible"
         );
         assert_eq!(crate::pty::standby_session(&state, "watched"), Ok(false));
         socket.close(None).await.unwrap();

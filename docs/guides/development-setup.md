@@ -7,6 +7,7 @@ The macOS desktop app supports macOS 12 Monterey or later and requires system We
 - **Node.js 24+** (the repository version is pinned in [`.nvmrc`](https://github.com/sstraus/tuicommander/blob/main/.nvmrc))
 - **Rust** (stable toolchain via rustup)
 - **Tauri CLI** (`cargo install tauri-cli`)
+- **Python 3.11+** as `python3` on `PATH` for `make check`; the Ego settings replay fixtures use `tomllib`.
 - **git** for git features. `gh` (GitHub CLI) is only a release tool; the app does not run it.
 
 > **Windows users:** See the [Windows-specific prerequisites](#windows-prerequisites) section below before proceeding.
@@ -76,6 +77,7 @@ make dev
 ```
 
 Starts the Vite dev server and Tauri app. Frontend files use Vite HMR; Rust changes require restarting the development process.
+AI Chat's ACP state owners are an exception: editing a loaded owner reloads the frontend document so an old subscription cannot share a connection cursor with a new transcript. Ordinary frontend hot updates are unchanged, and this is not a Rust restart.
 On macOS, `make dev` requires Python 3 and passes a [Cargo target runner](https://doc.rust-lang.org/cargo/reference/config.html#targetcfgrunner) to Tauri's `cargo run`. The runner copies the desktop executable and its `tuic-remote`, `tuic-bridge`, and `tuic` siblings into `~/Library/Application Support/com.tuic.commander/dev-bin/` before launch. These are real copies, not links into Cargo or mbx targets. Target cleanup can no longer remove the running desktop executable. The path stays the same across runs; files are replaced, not accumulated, and remain after exit. A second launch at that path is rejected while the runner holds its process lock. `TUIC_DEV_BIN_DIR` overrides the directory for isolated script checks. Direct `pnpm tauri dev` does not use this protection. Linux and Windows keep the normal Cargo launch.
 
 The existing MCP bridge installation still verifies and preserves its own revisions; the dev runner keeps its adjacent source available. The bridge installer runs inside the application, so it cannot protect the desktop executable before launch.
@@ -83,6 +85,8 @@ The existing MCP bridge installation still verifies and preserves its own revisi
 The macOS application firewall uses code signing for initial and tracking decisions ([Apple TN2206](https://developer.apple.com/library/archive/technotes/tn2206/)). Its UI also selects applications by filesystem path ([Apple firewall settings](https://support.apple.com/guide/mac-help/block-connections-to-your-mac-with-a-firewall-mh34041/mac)). Both the executable path and signing identity matter: a stable existing path contains the missing-executable failure, but does not promise unchanged firewall permission after a rebuild changes the signature. Confirm LAN and tailnet access after the next launch; no firewall setting is changed by the runner.
 Vite excludes backend files and repository tooling output such as `.tmp/`, `target/`, `dist/`, coverage, reports, plans, stories, and docs from its watcher. Mutation testing keeps its disposable checkout under `.tmp/`; its HTML files must not reload the live WebView. Changes to this watch configuration require restarting the Vite dev server.
 The watch allowlist and Tauri version are resolved from the directory containing `vite.config.ts`, so starting Vite from another working directory still uses this checkout's inputs.
+
+Vite pre-bundles the lazy editor's CodeMirror dependencies at startup so opening or restoring an editor tab does not trigger late optimization of those packages.
 
 ### macOS application icon
 
@@ -112,13 +116,15 @@ make agent-test-stop
 
 The dry run does not build, create runtime files, read application configuration,
 or start a desktop process. The launch runs in the foreground. It builds the
-frontend, then uses one Cargo build through the mbx shim for
+frontend, then uses one Cargo build for
 `tuicommander-agent-test`, `tuic-bridge` and `tuic`. A build admission wrapper
 (e.g. the orchestrator's build-slot script) serializes these builds when
 `TUIC_BUILD_SLOT` names an executable one; `scripts/replay-oracle.sh` honours it
 too. When `TUIC_BUILD_FREEZE` names an existing freeze file, the launch refuses to
-build unless that file allows it. `mbx doctor` must
-succeed. Do not set `CARGO_TARGET_DIR`. No Vite server, Tauri watcher, release
+build unless that file allows it. If mbx is installed, the launcher requires its
+Cargo shim and a successful `mbx doctor`; it does not fall back on a broken mbx
+setup. Without mbx, it uses Cargo from `PATH`. The dry run shows the shim
+`PATH_prefix`, or `null` for ordinary Cargo. Do not set `CARGO_TARGET_DIR`. No Vite server, Tauri watcher, release
 bundle, signing operation or installed executable is involved. Embedded frontend
 assets use `tauri/custom-protocol` even though this is a debug build.
 

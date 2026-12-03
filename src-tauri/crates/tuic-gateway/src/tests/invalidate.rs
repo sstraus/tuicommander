@@ -42,7 +42,6 @@ fn request(acct: &AccountKey, method: Method, path: &str, freshness: Freshness) 
         channel: Channel::Visible,
         freshness,
         caller: CallerId("test"),
-        graphql: None,
     }
 }
 
@@ -63,7 +62,8 @@ fn cache_it(cache: &Cache, acct: &AccountKey, path: &str) {
 }
 
 fn is_cached(cache: &Cache, acct: &AccountKey, path: &str) -> bool {
-    let req = request(acct, Method::GET, path, Freshness::CacheOnly);
+    // A fresh entry is served without the transport; an empty transport fails.
+    let req = request(acct, Method::GET, path, Freshness::Default);
     block_on(cache.fetch(&req, POLICY, &FakeTransport::new())).is_ok()
 }
 
@@ -168,4 +168,46 @@ fn invalidate_is_idempotent_and_reindexes_after_refetch() {
         !is_cached(&cache, &a, item),
         "re-cached entry lost its tags"
     );
+}
+
+/// Applies `signal` while the request is on the wire, then answers 200.
+struct WriteDuringSend {
+    cache: Arc<Cache>,
+    signal: Signal,
+}
+
+impl crate::ports::Transport for WriteDuringSend {
+    fn send(
+        &self,
+        _req: WireRequest,
+    ) -> futures::future::BoxFuture<'static, Result<WireResponse, TransportError>> {
+        let cache = Arc::clone(&self.cache);
+        let signal = self.signal.clone();
+        Box::pin(async move {
+            cache.apply(&signal).await;
+            Ok(WireResponse {
+                status: 200,
+                headers: HeaderMap::new(),
+                body: Bytes::from_static(b"pre-write"),
+            })
+        })
+    }
+}
+
+// Catches an in-flight read storing the body it fetched before a write that
+// completed while it was on the wire: the next default read would serve the
+// pre-write state as a cache hit.
+#[test]
+fn read_in_flight_during_a_write_does_not_store_its_pre_write_body() {
+    let cache = Arc::new(setup());
+    let a = gh("a");
+    let item = "/repos/o/r/issues/5";
+    let t = WriteDuringSend {
+        cache: Arc::clone(&cache),
+        signal: write_signal(&a, Method::PATCH, item),
+    };
+    let req = request(&a, Method::GET, item, Freshness::Default);
+    let route = classify(Provider::GitHub, &a, &req.method, &req.url);
+    block_on(cache.fetch_tagged(&req, POLICY, &route, &t)).unwrap();
+    assert!(!is_cached(&cache, &a, item), "pre-write body was cached");
 }

@@ -63,7 +63,7 @@ fn stats_reset_starts_a_new_window() {
     let closed = report(&gw.gateway, true);
     assert_eq!(closed["counters"].as_array().unwrap().len(), 1);
     let next = report(&gw.gateway, false);
-    assert!(next["counters"].as_array().unwrap().is_empty());
-    assert!(next["recent"].as_array().unwrap().is_empty());
+    assert_eq!(next["counters"], serde_json::json!([]));
+    assert_eq!(next["recent"], serde_json::json!([]));
     assert_eq!(next["buckets"].as_array().unwrap().len(), 1);
 }

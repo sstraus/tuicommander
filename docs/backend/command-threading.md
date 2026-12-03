@@ -12,6 +12,11 @@ neither transport reads plugin files on the IPC thread or a Tokio worker.
 Targeted discovery logs the plugin ID and manifest failure reason before
 skipping an invalid manifest, as full discovery does.
 
+## Agent run configuration discovery
+
+`list_agent_run_configs` reads the saved profiles on the blocking pool. HTTP
+awaits that command, and MCP uses the same reader on its agent handler pool.
+
 ## Plugin settings
 
 `plugin_settings_action` is async. Service reads and locked transactions run through spawn_blocking; apply only publishes the existing plugin reload event. Existing synchronous plugin registration performs its small private-file migration before granting capabilities.
@@ -130,7 +135,7 @@ unnoticed.
 
 ### Moved off the UI thread in this story
 
-`fs.rs`: `write_file`, `write_file_if_unchanged`, `create_directory`, `delete_path`, `rename_path`,
+`fs.rs`: `write_file`, `write_file_if_unchanged`, `create_file`, `create_directory`, `delete_path`, `rename_path`,
 `copy_path`, `copy_path_abs`, `move_path_abs`, `add_to_gitignore`,
 `fs_read_file`, `list_directory`, `search_files`.
 `work_items/start_work_prompt.rs`: `build_start_work_prompt` uses the same
@@ -151,6 +156,16 @@ table rather than six match arms precisely so a test can assert the routing.
 `terminal_search_buffer`, `terminal_get_row_text`, `terminal_get_logical_line`,
 `terminal_get_selection_text`, `terminal_get_lines`, `terminal_get_cursor_line`,
 `terminal_hyperlink_span` — all through `pty::vt_try_read`, and their HTTP twins in `mcp_http/session.rs` with them. The unused `read_vt_log`, `terminal_get_block_rows` and `terminal_hyperlink_at` commands were removed in #2115-1333.
+
+`pty.rs`, the grid mutations that answer with a frame: `terminal_request_frame`,
+`terminal_scroll` and `terminal_exit_alt_screen`. A live sample caught
+`terminal_request_frame` serializing on the main thread while the reader held
+the vt lock. The first two share `pty::grid_full_frame` / `pty::grid_scroll`
+with their HTTP routes. Two hops for one session can run in either order, which
+is safe for these: a full frame and the alt-screen exit are idempotent, and the
+relative scrolls the UI sends (scroll-to-bottom, selection edge scroll) move in
+one direction at a time. `get_session_foreground_process` and
+`get_session_leaf_pid` (process-table syscalls) moved with them.
 
 Every one of them moved, including the single-row reads. The cost that matters
 is not the work the closure does, it is the wait for the vt mutex, which the PTY
@@ -229,7 +244,7 @@ requires Boss to restart the build; no second desktop instance was launched.
 | `resolve_markdown_link` (`fs.rs`) | `async fn` using `spawn_blocking_fs` for canonicalization of the source, target and root. UNC paths return `external` before any filesystem probe. |
 | `warm_content_index` (`fs.rs`) | `warm_index` is an in-memory config read plus a map entry plus a spawn — the build itself already runs in the background. It fires on every repo switch, so it stays cheap by design: the `index_strategy` gate and `ensure_index`'s dedup both short-circuit before any work. |
 | `set_ansi_colors` (`pty.rs`) | Locks *every* vt buffer in a loop on the IPC thread, so the stall grows with session count. Same reordering objection as the row below, and it fires once, when the user picks a theme. |
-| Terminal grid *mutations* (`pty.rs`) | `terminal_scroll`, `terminal_scroll_to`, `terminal_request_frame`, `terminal_exit_alt_screen` still take the vt lock inline. Same stall as the reads, but not the same safety: two `spawn_blocking` hops for one session can run in either order, and `terminal_scroll_to(line)` is absolute, so reordering lands the viewport on the wrong line. They need the coalescing `terminal_scroll_to_offset` already has — which is also why they are the cold path, since the wheel and the scrollbar drag go through the offset command and never touch this lock. |
+| `terminal_scroll_to` (`pty.rs`) | Still takes the vt lock inline. Two `spawn_blocking` hops for one session can run in either order, and `terminal_scroll_to(line)` is absolute, so reordering lands the viewport on the wrong line. It needs the coalescing `terminal_scroll_to_offset` already has — which is also why it is the cold path, since the wheel and the scrollbar drag go through the offset command and never touch this lock. |
 | Remaining commands in `worktree.rs`, `tuic_cli.rs`, `tunnels/`, `dictation/`, `plugins.rs`, `agent.rs` | Sync commands still run git subprocesses, keyring calls, hardware enumeration and recursive deletes. `detect_orphan_worktrees`, `detect_all_agent_binaries` and the four named in the 2026-09-12 sweep below are no longer in this set; the other commands remain a starting list for the next sweep. |
 
 ## Post-merge cleanup (2026-09-12)

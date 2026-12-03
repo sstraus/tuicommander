@@ -238,10 +238,7 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 					/>
 				</Show>
 				{progress() !== null && progress() !== undefined && (
-					<div
-						class={s.progress}
-						style={{ transform: `scaleX(${progress() === "indeterminate" ? 1 : (progress() as number) / 100})` }}
-					/>
+					<div class={s.progress} style={{ transform: `scaleX(${(progress() ?? 0) / 100})` }} />
 				)}
 				<PanePositionIcon tabId={props.id} rects={props.paneRects} />
 				<Show when={props.showWorkspaceMetadata && isPromoted() && !globalWorkspaceStore.isActive()}>
@@ -451,7 +448,7 @@ export const EditorTabView: Component<Omit<FileTabViewProps, "richIcon">> = (pro
 				onAuxClick={(event) => {
 					if (event.button === 1) {
 						event.preventDefault();
-						props.onClose(props.id, true);
+						props.onClose(props.id);
 					}
 				}}
 				onContextMenu={(event) => props.onContextMenu(event, props.id)}

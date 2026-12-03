@@ -6,7 +6,6 @@ vi.mock("../../../hooks/usePty", () => ({
 		createSession: vi.fn().mockResolvedValue("sess-toggle"),
 		resize: vi.fn(),
 		close: vi.fn(),
-		getKittyFlags: vi.fn().mockResolvedValue(0),
 	}),
 }));
 vi.mock("../../../transport", async (importOriginal) => ({

@@ -15,6 +15,7 @@ import { isBackendVersionMismatch } from "../../utils/backendMismatch";
 import { openFileLinkHere, resolveFileLink } from "../../utils/openFileLink";
 import { SETTINGS_SECTION_EGO } from "../SettingsPanel/sections";
 import { Button } from "../ui/Button";
+import { Input } from "../ui/Input";
 import { PanelResizeHandle } from "../ui/PanelResizeHandle";
 import { PanelWindowControls } from "../ui/PanelWindowControls";
 import s from "./AIChatPanel.module.css";
@@ -28,6 +29,8 @@ import { Transcript, type TranscriptSearchRef } from "./Transcript";
 import { openChatTableDocument } from "./tableDocument";
 import { trackPanelWidth } from "./trackPanelWidth";
 import { createAcpChat } from "./useAcpChat";
+
+const tabActivityLabel = { busy: "Working…", awaiting: "Waiting for input", idle: "Idle" };
 
 const isPanelMode = () => new URLSearchParams(window.location.search).get("mode") === "panel";
 
@@ -76,12 +79,24 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 	});
 
 	const [newOptionsOpen, setNewOptionsOpen] = createSignal(false);
+	const [renamingTab, setRenamingTab] = createSignal<string>();
 	const [sessionSettingsOpen, setSessionSettingsOpen] = createSignal(false);
 	// Toasts keep clear of this panel's rendered width (see ToastContainer).
 	let panelEl!: HTMLDivElement;
 	onMount(() => onCleanup(trackPanelWidth(panelEl, (width) => uiStore.setAiChatPanelMeasuredWidth(width))));
 	createEffect(() => aiChatDraft.activate(chat.sessionId() ?? ""));
+	const selectedGoal = () => {
+		const session = chat.sessionId();
+		return session ? acpTranscript.goal(session) : null;
+	};
+	const [hiddenGoals, setHiddenGoals] = createSignal<Record<string, string>>({});
+	const goalHidden = () => hiddenGoals()[chat.sessionId() ?? ""] === selectedGoal()?.goalId;
 	let transcriptSearch: TranscriptSearchRef | undefined;
+	let scrollTranscriptToBottom: (() => void) | undefined;
+	const send: typeof chat.send = (...args) => {
+		scrollTranscriptToBottom?.();
+		return chat.send(...args);
+	};
 	const claimFocus = (event: MouseEvent) => {
 		if (event.button !== 0 || !(event.target instanceof Element)) return;
 		// Controls keep their own focus, including buttons that macOS does not
@@ -105,6 +120,30 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 			event.stopPropagation();
 			if (!searchClosed) void chat.cancel();
 			return;
+		}
+		if (
+			!event.defaultPrevented &&
+			!event.isComposing &&
+			!event.metaKey &&
+			!event.ctrlKey &&
+			!event.altKey &&
+			Array.from(event.key).length === 1 &&
+			event.target instanceof Element &&
+			window.getSelection()?.isCollapsed !== false
+		) {
+			const control = event.target.closest(
+				"button, a[href], input, textarea, select, [contenteditable], [role], [tabindex]",
+			);
+			if (!control || control === panelEl || control.getAttribute("aria-label") === "Chat transcript") {
+				const composer = panelEl.querySelector<HTMLTextAreaElement>('textarea[data-control-layout="composer-editor"]');
+				if (composer && !composer.disabled && !composer.readOnly) {
+					event.preventDefault();
+					composer.focus({ preventScroll: true });
+					composer.setRangeText(event.key, composer.selectionStart, composer.selectionEnd, "end");
+					composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: event.key }));
+					return;
+				}
+			}
 		}
 		if (!(event.metaKey || event.ctrlKey) || event.shiftKey) return;
 		const key = event.key.toLowerCase();
@@ -217,30 +256,86 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 			<Show when={chat.tabs().length > 1}>
 				<div class={s.chatTabs} role="tablist" aria-label="AI Chat tabs">
 					<For each={chat.tabs()}>
-						{(session) => (
-							<div
-								class={cx(s.chatTab, chat.sessionId() === session && s.chatTabActive)}
-								onAuxClick={(event) => {
-									if (event.button !== 1) return;
-									event.preventDefault();
-									event.stopPropagation();
-									void chat.closeTab(session);
-								}}
-							>
-								<Button
-									type="button"
-									variant="ghost"
-									role="tab"
-									data-chat-session={session}
-									title={session}
-									aria-selected={chat.sessionId() === session}
-									onClick={() => void chat.selectSession(session)}
+						{(session) => {
+							const label = () =>
+								chat.tabTitle(session) ??
+								conversationLabel(
+									chat.sessions().find((item) => item.sessionId === session) ?? { sessionId: session },
+									Infinity,
+								);
+							const activity = createMemo(() => chat.tabActivity(session));
+							const status = () => {
+								const current = activity();
+								return current ? tabActivityLabel[current] : "Not connected";
+							};
+							const finishRename = (value?: string, restoreFocus = false) => {
+								if (renamingTab() !== session) return;
+								if (value !== undefined) chat.renameTab(session, value);
+								setRenamingTab(undefined);
+								if (restoreFocus) queueMicrotask(() => tabButton?.focus());
+							};
+							let tabButton: HTMLButtonElement | undefined;
+							return (
+								<div
+									class={cx(s.chatTab, chat.sessionId() === session && s.chatTabActive)}
+									onAuxClick={(event) => {
+										if (event.button !== 1) return;
+										event.preventDefault();
+										event.stopPropagation();
+										void chat.closeTab(session);
+									}}
 								>
-									{conversationLabel(
-										chat.sessions().find((item) => item.sessionId === session) ?? { sessionId: session },
-									)}
-								</Button>
-								<Show when={chat.tabs().length > 1}>
+									<Show
+										when={renamingTab() === session}
+										fallback={
+											<Button
+												ref={(el) => {
+													tabButton = el;
+												}}
+												class={s.chatTabButton}
+												type="button"
+												variant="ghost"
+												role="tab"
+												data-chat-session={session}
+												title={`${label()} — ${status()}`}
+												aria-label={`${label()} — ${status()}`}
+												aria-selected={chat.sessionId() === session}
+												onClick={(event) => {
+													if (event.detail < 2) void chat.selectSession(session);
+												}}
+												onDblClick={() => setRenamingTab(session)}
+												onKeyDown={(event) => {
+													if (event.key !== "F2") return;
+													event.preventDefault();
+													setRenamingTab(session);
+												}}
+											>
+												<span class={s.chatTabIndicator} data-activity={activity()} aria-hidden="true" />
+												<span class={s.chatTabTitle}>{label()}</span>
+											</Button>
+										}
+									>
+										<Input
+											class={s.chatTabInput}
+											aria-label="Rename chat tab"
+											value={label()}
+											ref={(el) =>
+												queueMicrotask(() => {
+													if (el.isConnected) {
+														el.focus();
+														el.select();
+													}
+												})
+											}
+											onBlur={(event) => finishRename(event.currentTarget.value)}
+											onKeyDown={(event) => {
+												if (event.isComposing || (event.key !== "Enter" && event.key !== "Escape")) return;
+												event.preventDefault();
+												event.stopPropagation();
+												finishRename(event.key === "Enter" ? event.currentTarget.value : undefined, true);
+											}}
+										/>
+									</Show>
 									<Button
 										type="button"
 										variant="ghost"
@@ -252,9 +347,9 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 											<path d="M2.8 2l3.2 3.2L9.2 2l.8.8L6.8 6l3.2 3.2-.8.8L6 6.8 2.8 10l-.8-.8L5.2 6 2 2.8z" />
 										</svg>
 									</Button>
-								</Show>
-							</div>
-						)}
+								</div>
+							);
+						}}
 					</For>
 				</div>
 			</Show>
@@ -263,10 +358,10 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 			</Show>
 
 			{/* A gap is not a transport hiccup: the journal no longer holds the
-			    sequence this window asked for, so the conversation on screen has a
-			    hole in it. Saying so and offering the one recovery there is — a
-			    fresh process replaying the history — is the whole point of
-			    surfacing it rather than skipping ahead in silence. */}
+			    sequence this window asked for. The client resyncs on its own and
+			    marks the hole in the transcript; this banner stays only while that
+			    runs, or when it failed and a fresh process replaying the history
+			    is the recovery left. */}
 			<Show when={chat.gap()}>
 				{(gap) => (
 					<div class={s.errorBanner}>
@@ -304,6 +399,35 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 				</div>
 			</Show>
 
+			<Show when={selectedGoal()}>
+				{(goal) => (
+					<div class={cx(s.frozenBanner, s.goalBanner)}>
+						<Show
+							when={!goalHidden()}
+							fallback={<span>Goal · {goal().goalState === "active" ? goal().goalStatus : goal().goalState}</span>}
+						>
+							<div class={s.goalDetails} role="status" aria-label="Goal">
+								<strong>Goal · {goal().goalState === "active" ? goal().goalStatus : goal().goalState}:</strong>{" "}
+								{goal().objective}
+								<Show when={goal().goalStop}>{(reason) => <> — {reason()}</>}</Show>
+							</div>
+						</Show>
+						<Button
+							type="button"
+							variant="ghost"
+							size="compact"
+							aria-expanded={!goalHidden()}
+							onClick={() => {
+								const session = chat.sessionId();
+								if (session) setHiddenGoals((hidden) => ({ ...hidden, [session]: goalHidden() ? "" : goal().goalId }));
+							}}
+						>
+							{goalHidden() ? "Show goal" : "Hide goal"}
+						</Button>
+					</div>
+				)}
+			</Show>
+
 			<Transcript
 				onSetupProvider={() =>
 					void configureProvider().catch((error) =>
@@ -321,15 +445,26 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 					if (session) aiChatDraft.insertReference(session, quoted);
 				}}
 				observeToolDuration={false}
+				terminal={chat.terminal}
+				onCancelToolCall={(toolCallId) => void chat.cancelToolCall(toolCallId)}
 				entries={chat.entries}
+				onRegisterScrollToBottom={(scroll) => {
+					scrollTranscriptToBottom = scroll;
+				}}
 				reasoning={chat.reasoning}
 				messageActions={chat.messageActions}
 				busy={chat.busy}
 				working={chat.working}
+				busyLabel={chat.workingLabel?.()}
 				retry={chat.retry}
+				retryAction={{
+					run: chat.retryProvider,
+					available: chat.canRetryProvider,
+					disabled: chat.retryProviderDisabled,
+				}}
 				muteIntermediate={settingsStore.state.chatMuteIntermediateText}
 				emptyMessage={emptyMessage()}
-				onSuggestion={(text) => void chat.send(text)}
+				onSuggestion={(text) => void send(text)}
 				onOpenFile={(href) => void openFile(href)}
 				onOpenTable={(source) => {
 					if (isPanelMode() && isTauri()) {
@@ -400,8 +535,13 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 				</div>
 			</Show>
 
-			<Show when={chat.phase() !== "unconfigured" && chat.phase() !== "starting"}>
-				<Composer chat={chat} onSessionSettings={() => setSessionSettingsOpen(true)} />
+			<Show when={chat.phase() !== "unconfigured"}>
+				<Composer
+					chat={chat}
+					onSend={send}
+					sendBlocked={chat.phase() === "starting"}
+					onSessionSettings={() => setSessionSettingsOpen(true)}
+				/>
 			</Show>
 			<Show when={sessionSettingsOpen()}>
 				<SessionSettingsDialog chat={chat} onClose={() => setSessionSettingsOpen(false)} />

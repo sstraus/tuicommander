@@ -1,4 +1,4 @@
-import { For } from "solid-js";
+import { For, Show } from "solid-js";
 import { BindingSourceEditor } from "./BindingSourceEditor";
 import type { JsonValue, ObjectSchema, ValueType } from "./catalogTypes";
 import s from "./WorkflowDesigner.module.css";
@@ -25,14 +25,17 @@ export function MappingFields(props: {
 	const title = () => props.title ?? "Input mappings";
 	return (
 		<section aria-label={`Typed ${title().toLowerCase()}`} class={s.mappings}>
-			<h5>{title()}</h5>
-			<p>Types and required fields are checked by the backend before publication.</p>
+			<Show when={props.title}>
+				<h5>{title()}</h5>
+			</Show>
+			<p class={s.muted}>Types and required fields are checked by the backend before publication.</p>
 			{/* Key rows by field name: entry tuples are new on every definition edit and would remount the row. */}
 			<For each={Object.keys(props.schema.fields)}>
 				{(name) => (
 					<fieldset>
 						<legend>
 							{name} · {props.schema.fields[name]?.value_type}
+							{props.schema.fields[name]?.required ? "" : " · optional"}
 						</legend>
 						<BindingSourceEditor
 							name={name}

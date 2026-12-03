@@ -140,6 +140,39 @@ fn view_read(project: &Path, id: &str) -> Value {
 }
 
 #[test]
+fn kanban_can_echo_external_story_revision_through_javascript() {
+    let bound = bind_reference(None);
+    let project = bound.project();
+    let story = create(&project, "Move across the board", &["works"]);
+    let id = story["id"].as_str().unwrap();
+    bound.edit_story(id, |story| story["status"] = json!("ready"));
+    let displayed = view_read(&project, id);
+    let revision = displayed["revision"].as_i64().unwrap();
+    assert!((0..=9_007_199_254_740_991).contains(&revision));
+    // JavaScript reads the JSON number as IEEE-754 and echoes it in the action.
+    let echoed = revision as f64 as i64;
+    let moves = act(
+        &project,
+        None,
+        json!({"action": "available_transitions", "story_id": id, "expected_revision": echoed}),
+    )
+    .unwrap();
+    assert!(
+        moves["moves"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"status": "in_progress", "command": "start_manual"}))
+    );
+    let moved = transition(&project, &displayed, json!("start_manual")).unwrap();
+    assert_eq!(moved["status"], "in_progress");
+    assert!(
+        transition(&project, &displayed, json!("block"))
+            .unwrap_err()
+            .contains("stale story revision")
+    );
+}
+
+#[test]
 fn review_and_qa_are_tuic_sub_states_over_the_adapter_in_progress() {
     // Catches: review/QA written to the adapter as a status it does not have
     // (or lost, so the story reads in_progress again), the claim or approval

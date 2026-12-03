@@ -360,6 +360,7 @@ impl NeutralExecution {
             ControlNode::Start => Ok(route("next")),
             ControlNode::End { outcome } => {
                 let resolved = self.publication.definition.resolve_outputs(
+                    &self.node,
                     &self.workflow_inputs(),
                     &self.activity_outputs,
                     &self.scope_values,
@@ -1064,10 +1065,12 @@ impl RuntimeOwner {
             )?;
             return self.neutral_command_at(run_id, command_id, cancelled.sequence, command, at_ms);
         }
+        let was_running = snapshot.status == NeutralStatus::Running;
         snapshot.apply(&decision)?;
         if let NeutralDecision::Effect { decision } = &decision {
             super::neutral_effects::project_resources(&tx, &snapshot, decision)?;
         }
+        let released = super::neutral_effects::release_run_holds(&tx, &snapshot)?;
         let sequence = snapshot
             .sequence
             .checked_add(1)
@@ -1089,10 +1092,14 @@ impl RuntimeOwner {
         tx.execute("INSERT INTO neutral_workflow_events(run_id,sequence,command_id,event_json,sha256) VALUES (?1,?2,?3,?4,?5)",
             params![run_id, sequence, event_command_id, document, content_digest(&event)?])
             .map_err(|e| format!("save neutral decision: {e}"))?;
+        let mail_pending = record_mail_intent(&tx, &snapshot, &event, was_running)?;
         snapshot.sequence = sequence;
         super::neutral_summaries::record(&tx, &snapshot, at_ms)?;
         tx.commit()
             .map_err(|e| format!("commit neutral decision: {e}"))?;
+        if mail_pending {
+            self.neutral_mail_updates.notify_one();
+        }
         self.publish_neutral_cursor(&snapshot.run.request.publication.project, run_id, sequence);
         if let Some(question) = super::neutral_views::new_question(&event) {
             self.publish_neutral_question(
@@ -1103,11 +1110,43 @@ impl RuntimeOwner {
         }
         // Notify only after a new durable event. Exact receipts and unchanged
         // waits do not wake themselves into a retry loop.
-        if effect_changed {
+        if effect_changed || released {
             self.wake_neutral_actors();
         }
         Ok(snapshot)
     }
+}
+
+/// Keep the event and its mail intent atomic; delivery is a separate effect.
+fn record_mail_intent(
+    conn: &Connection,
+    snapshot: &NeutralExecution,
+    event: &NeutralEvent,
+    was_running: bool,
+) -> Result<bool, String> {
+    if snapshot.run.initiating_session.is_none() || !was_running {
+        return Ok(false);
+    }
+    let kind = if snapshot.status != NeutralStatus::Running {
+        "terminal"
+    } else {
+        let Some((key, _)) = super::neutral_mail::question_at(event) else {
+            return Ok(false);
+        };
+        let effect = snapshot.effect(key)?;
+        if effect.invocation.descriptor.handler.name != super::native_operator::HANDLER
+            || effect.answer.is_some()
+        {
+            return Ok(false);
+        }
+        "clarification"
+    };
+    conn.execute(
+        "INSERT INTO neutral_run_mail_intents(run_id,event_sequence,kind) VALUES (?1,?2,?3)",
+        params![snapshot.run.id, event.sequence, kind],
+    )
+    .map_err(|e| format!("save neutral mail intent: {e}"))?;
+    Ok(true)
 }
 
 impl RunStore {
@@ -1175,7 +1214,7 @@ fn replay(
     replay_until(conn, run_id, None)
 }
 
-fn replay_until(
+pub(super) fn replay_until(
     conn: &Connection,
     run_id: &str,
     through: Option<i64>,

@@ -20,12 +20,14 @@
 - [Keyboard Shortcuts](./user-guide/keyboard-shortcuts.md)
 - [Settings](./user-guide/settings.md)
 - [Design Mode](./user-guide/design-mode.md)
+- [Browser tab](./user-guide/browser-tab.md)
 
 ## AI Agents
 
 - [Agent Support](./user-guide/ai-agents.md)
 - [Agent Teams](./user-guide/agent-teams.md)
 - [Automations](./user-guide/automations.md)
+- [Create a Workflow from an Issue Snapshot](./user-guide/issue-to-plan.md)
 - [Project Progress](./user-guide/project-progress.md)
 - [Progress Reporting Evaluation](./evaluations/progress-reporting.md)
 - [AI Chat](./user-guide/ai-chat.md)
@@ -80,6 +82,8 @@
 - [Workflow Contract Baseline](./backend/workflow-baseline/contract.md)
 - [Story Backend Protocol](./backend/story-backend-protocol.md)
 - [Native Workflows](./backend/workflows.md)
+  - [Workflow Mail](./backend/workflow-mail.md)
+  - [Workflow Script Authoring](./backend/workflow-script-authoring.md)
   - [Structured Script Interface](./backend/workflow-script-interface.md)
   - [Telegram Workflow Connector](./backend/workflow-telegram-connectors.md)
 - [PTY Management](./backend/pty.md)
@@ -134,7 +138,7 @@
 - [Performance Profiling](./guides/profiling.md)
 - [Agent Testing Rules](./guides/agent-testing-rules.md)
 - [Documentation Sync Matrix](./sync-matrix.md)
-- [Release & Tag Checklist](./release-checklist.md)
+- [Release Runbook](./release-checklist.md)
 - [Project History](./guides/project-history.md)
 
 ## Audits & Plans

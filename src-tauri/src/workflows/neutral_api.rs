@@ -1,7 +1,9 @@
 //! One neutral workflow wire contract; transports do not own service authority.
+pub(crate) mod agent_view;
 pub(crate) mod drafts;
 pub(crate) mod model;
 pub(crate) mod refusal;
+mod scripts;
 pub(crate) mod templates;
 mod triggers;
 pub(crate) mod validation;
@@ -245,6 +247,23 @@ pub(crate) fn neutral_action(
                 expected_version,
                 descriptor.clone(),
                 &catalog,
+                &registry,
+            )?;
+            Ok(NeutralReply::Operation(descriptor))
+        }
+        NeutralAction::SaveScript {
+            expected_version,
+            script,
+        } => {
+            let descriptor = script.capture(&project)?;
+            // Script targets are self-contained. With the installed catalog we
+            // preserve host collisions, and the store handles saved-version
+            // conflicts under its transaction even for a repeated exact id.
+            store.save_reusable_operation(
+                &project,
+                expected_version,
+                descriptor.clone(),
+                &installed,
                 &registry,
             )?;
             Ok(NeutralReply::Operation(descriptor))

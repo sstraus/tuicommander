@@ -140,6 +140,7 @@ beforeEach(() => {
 
 async function openFixture(name = "Fixture flow · revision 3") {
 	render(() => <NeutralDesigner project="/repo" />);
+	fireEvent.click(screen.getByRole("button", { name: "Drafts" }));
 	await waitFor(() => expect(screen.getByRole("button", { name })).not.toBeDisabled());
 	fireEvent.click(screen.getByRole("button", { name }));
 	await waitFor(() => expect(screen.getByText(/Saved · revision 3/)).toBeInTheDocument());
@@ -148,7 +149,7 @@ const graph = () => screen.getByRole("region", { name: "Neutral control graph" }
 const graphNode = (title: string) =>
 	within(graph()).getByRole("button", { name: new RegExp(`^${title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`) });
 async function savedRequest() {
-	fireEvent.click(screen.getByRole("button", { name: "Save neutral draft" }));
+	fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
 	await waitFor(() => expect(calls.some((action) => action.action === "update_draft")).toBe(true));
 	return calls.filter((action) => action.action === "update_draft").at(-1) as {
 		definition: NeutralDefinition;
@@ -164,7 +165,7 @@ it("renders every saved node, including cyclic and disconnected ones, and flags 
 	await openFixture();
 	for (const title of ["Start", "Gate check", "Cool down", "End · completed", "End · failed", "Orphan wait"])
 		expect(graphNode(title)).toBeInTheDocument();
-	expect(within(graph()).getByText(/6 nodes · 6 routes/)).toBeInTheDocument();
+	expect(within(graph()).getByText(/6 steps · 6 routes/)).toBeInTheDocument();
 	expect(within(graph()).getByText(/routes reference missing nodes/)).toBeInTheDocument();
 	fireEvent.click(graphNode("Orphan wait"));
 	const target = screen.getByRole("combobox", { name: "Orphan wait next target" }) as HTMLSelectElement;
@@ -204,7 +205,7 @@ it("reconnecting or clearing one route from the inspector keeps every sibling ro
 
 it("zoom, fit, selection and cancelled connections never mark or change the draft", async () => {
 	await openFixture();
-	const save = screen.getByRole("button", { name: "Save neutral draft" });
+	const save = screen.getByRole("button", { name: "Save draft" });
 	fireEvent.click(within(graph()).getByRole("button", { name: "Zoom in" }));
 	fireEvent.click(within(graph()).getByRole("button", { name: "Zoom out" }));
 	fireEvent.click(within(graph()).getByRole("button", { name: "Zoom out" }));
@@ -228,6 +229,7 @@ it("a connection pending in one document never applies to another opened with th
 	await openFixture();
 	fireEvent.click(graphNode("Gate check"));
 	fireEvent.click(within(graph()).getByRole("button", { name: "Connect Gate check false" }));
+	fireEvent.click(screen.getByRole("button", { name: "Drafts" }));
 	fireEvent.click(screen.getByRole("button", { name: "Twin flow · revision 3" }));
 	await waitFor(() => expect(within(graph()).queryByRole("status")).not.toBeInTheDocument());
 	fireEvent.click(graphNode("Cool down"));
@@ -262,12 +264,16 @@ it("the activity palette is driven by any catalog descriptor and exposes its dec
 	expect(within(palette).queryByRole("button", { name: /ticket_sync/ })).not.toBeInTheDocument();
 	fireEvent.input(within(palette).getByRole("searchbox", { name: "Search catalog" }), { target: { value: "acme" } });
 	fireEvent.click(within(palette).getByRole("button", { name: /Add ticket_sync · v2/ }));
-	expect(within(graph()).getByRole("button", { name: "Connect ticket_sync 1 synced" })).toBeInTheDocument();
-	fireEvent.click(within(graph()).getByRole("button", { name: "Connect ticket_sync 1 conflict" }));
+	expect(within(graph()).getByRole("button", { name: "Connect ticket_sync synced" })).toBeInTheDocument();
+	fireEvent.click(within(graph()).getByRole("button", { name: "Connect ticket_sync conflict" }));
 	fireEvent.click(graphNode("End · failed"));
 	const saved = await savedRequest();
 	expect(saved.definition.instances).toEqual([
-		{ descriptor: { namespace: "acme.custom", name: "ticket_sync", version: 2 }, config: {}, execution_policy: "" },
+		{
+			descriptor: { namespace: "acme.custom", name: "ticket_sync", version: 2 },
+			config: {},
+			execution_policy: "local",
+		},
 	]);
 	const added = Object.entries(saved.definition.control.nodes).find(([, node]) => node.type === "activity");
 	expect(added?.[1]).toEqual({ type: "activity", activity: 0 });
@@ -317,16 +323,19 @@ it("validation, preview and retained inspection use the unsaved graph edit witho
 	fireEvent.click(graphNode("Cool down"));
 	const expected = fixtureDefinition();
 	expected.control.edges.gate = { true: "done", false: "pause", unknown: "pause" };
-	fireEvent.click(screen.getByRole("button", { name: "Validate links and inputs" }));
+	fireEvent.click(screen.getByRole("button", { name: "Validate" }));
 	await waitFor(() => expect(calls.some((action) => action.action === "validate")).toBe(true));
 	expect(calls.find((action) => action.action === "validate")?.definition).toEqual(expected);
 	fireEvent.click(screen.getByRole("tab", { name: "Preview & runs" }));
+	fireEvent.click(screen.getByRole("button", { name: "Dry run…" }));
 	await waitFor(() =>
 		expect(screen.getByRole("button", { name: "Preview sample IO and effect intents" })).not.toBeDisabled(),
 	);
 	fireEvent.click(screen.getByRole("button", { name: "Preview sample IO and effect intents" }));
 	await waitFor(() => expect(screen.getByRole("region", { name: "Resolved preview" })).toBeInTheDocument());
 	expect(calls.find((action) => action.action === "preview")?.definition).toEqual(expected);
+	fireEvent.click(screen.getByRole("button", { name: "Drafts" }));
+	fireEvent.click(screen.getByRole("tab", { name: "All in project" }));
 	fireEvent.click(await screen.findByRole("button", { name: /Retained workflow · revision 1/ }));
 	await waitFor(() => expect(screen.getByRole("region", { name: "Retained run" })).toBeInTheDocument());
 	expect(calls.find((action) => action.action === "inspect")).toMatchObject({ run_id: "run-1" });

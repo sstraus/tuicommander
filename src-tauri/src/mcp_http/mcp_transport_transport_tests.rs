@@ -94,6 +94,291 @@ async fn post_test_tool_call(
     serde_json::from_slice(&bytes).unwrap()
 }
 
+// Catches losing nested arguments when wrapped call_tool hands them to STDIO.
+#[tokio::test]
+async fn wrapped_upstream_call_preserves_nested_stdio_arguments() {
+    use crate::mcp_upstream_config::{UpstreamMcpServer, UpstreamTransport};
+    use serde_json::json;
+
+    let mut fixture = std::env::current_exe().unwrap();
+    fixture.pop();
+    if fixture.file_name().is_some_and(|name| name == "deps") {
+        fixture.pop();
+    }
+    fixture.push(format!(
+        "tuic-mcp-fixture-server{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let state = test_state();
+    let registry = &state.mcp.upstream_registry;
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    registry.set_mcp_tools_tx(tx);
+    registry
+        .connect_upstream(
+            UpstreamMcpServer {
+                id: "stdio-wire".into(),
+                name: "stdio-wire".into(),
+                transport: UpstreamTransport::Stdio {
+                    command: fixture.to_string_lossy().into_owned(),
+                    args: vec!["nested-arguments".into()],
+                    env: Default::default(),
+                    cwd: None,
+                },
+                enabled: true,
+                timeout_secs: 3,
+                headers: vec![],
+                tool_filter: None,
+                auth: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+        .await
+        .expect("fixture catalogue initialized")
+        .unwrap();
+    registry.mark_initial_connect_complete();
+    let args = json!({"payload":{"rows":[null,false,7,{"text":"caffè\n\"quoted\""}]},"empty":[]});
+    let reply = post_test_tool_call(
+        Arc::clone(&state),
+        "stdio-wire-client",
+        "call_tool",
+        json!({"tool_name":"stdio-wire__echo","arguments":args}),
+    )
+    .await;
+    registry.disconnect_upstream("stdio-wire").unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(reply["result"]["structuredContent"], args, "{reply}");
+}
+
+// Catches loss of nested catalogue/result fields or arguments consumed before an HTTP retry.
+#[tokio::test]
+async fn proxied_mcp_list_and_call_preserve_json_across_session_reconnect() {
+    exercise_proxied_mcp_wire(0).await;
+}
+
+#[tokio::test]
+#[ignore = "Opt-in synthetic MCP result copy baseline"]
+async fn proxied_mcp_large_result_copy_baseline() {
+    exercise_proxied_mcp_wire(1024 * 1024).await;
+}
+
+async fn exercise_proxied_mcp_wire(payload_size: usize) {
+    use crate::mcp_upstream_config::{UpstreamMcpServer, UpstreamTransport};
+    use serde_json::{Value, json};
+    use std::sync::Mutex;
+
+    let schema = json!({"type":"object","properties":{"items":{
+        "type":"array","items":{"type":"object","properties":{"active":{"type":"boolean"}}}
+    }}});
+    let result = json!({
+        "content":[{"type":"text","text":if payload_size == 0 { "found".to_owned() } else { "x".repeat(payload_size) }},
+            {"type":"text","text":"second block"}],
+        "isError":false,"structuredContent":{"rows":[{"key":7}]},
+        "_meta":{"trace":{"kind":"fixture"}}
+    });
+    let attempts = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let fixture = {
+        let schema = schema.clone();
+        let result = result.clone();
+        let attempts = Arc::clone(&attempts);
+        move |headers: HeaderMap, Json(body): Json<Value>| {
+            let schema = schema.clone();
+            let result = result.clone();
+            let attempts = Arc::clone(&attempts);
+            async move {
+                let reply = |result| {
+                    Json(json!({"jsonrpc":"2.0","id":body["id"],"result":result})).into_response()
+                };
+                match body["method"].as_str() {
+                    Some("initialize") => {
+                        let session = if attempts.lock().unwrap().is_empty() {
+                            "original"
+                        } else {
+                            "renewed"
+                        };
+                        let mut response = reply(
+                            json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}),
+                        );
+                        response
+                            .headers_mut()
+                            .insert(MCP_SESSION_HEADER, session.parse().unwrap());
+                        response
+                    }
+                    Some("notifications/initialized") => StatusCode::ACCEPTED.into_response(),
+                    Some("tools/list") => reply(json!({"tools":[{
+                        "name":"inspect", "description":"Fixture inspection", "inputSchema":schema
+                    }]})),
+                    Some("tools/call") => {
+                        let session = headers
+                            .get(MCP_SESSION_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default();
+                        attempts
+                            .lock()
+                            .unwrap()
+                            .push((session.to_owned(), body["params"]["arguments"].clone()));
+                        if session == "original" {
+                            StatusCode::NOT_FOUND.into_response()
+                        } else {
+                            reply(result)
+                        }
+                    }
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = axum::Router::new().route("/mcp", axum::routing::post(fixture));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = test_state();
+    let registry = &state.mcp.upstream_registry;
+    registry
+        .connect_upstream(
+            UpstreamMcpServer {
+                id: "wire-parity".into(),
+                name: "wire-parity".into(),
+                transport: UpstreamTransport::Http { url },
+                enabled: true,
+                timeout_secs: 3,
+                headers: vec![],
+                tool_filter: None,
+                auth: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    registry.mark_initial_connect_complete();
+
+    let post = |version: &'static str, request: Value| {
+        let state = Arc::clone(&state);
+        async move {
+            let mut headers = HeaderMap::new();
+            headers.insert(MCP_PROTOCOL_VERSION_HEADER, version.parse().unwrap());
+            headers.insert(MCP_SESSION_HEADER, "wire-parity-client".parse().unwrap());
+            let response = mcp_post(
+                State(state),
+                ConnectInfo(loopback_addr()),
+                None,
+                headers,
+                Json(request),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[MCP_SESSION_HEADER], "wire-parity-client");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    let args = json!({"items":[{"active":true}],"extra":{"values":[null,9,"literal"]}});
+    for (version, modern) in [
+        (MODERN_PROTOCOL_VERSION, true),
+        (DEFAULT_PROTOCOL_VERSION, false),
+    ] {
+        let list = post(
+            version,
+            json!({"jsonrpc":"2.0","id":"list-id","method":"tools/list","params":{}}),
+        )
+        .await;
+        assert_eq!(list["jsonrpc"], "2.0");
+        assert_eq!(list["id"], "list-id");
+        let tool = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "wire-parity__inspect")
+            .expect("proxied tool in catalogue");
+        assert_eq!(tool["inputSchema"], schema);
+        let mut envelope = list["result"].as_object().unwrap().clone();
+        envelope.remove("tools");
+        let expected_envelope = if modern {
+            json!({"resultType":"complete","ttlMs":0,"cacheScope":"private"})
+        } else {
+            json!({})
+        };
+        assert_eq!(Value::Object(envelope), expected_envelope);
+
+        let call = post(
+            version,
+            json!({"jsonrpc":"2.0","id":"call-id","method":"tools/call",
+            "params":{"name":"wire-parity__inspect","arguments":args}}),
+        )
+        .await;
+        let mut expected = result.clone();
+        if modern {
+            expected["resultType"] = json!("complete");
+        }
+        assert_eq!(
+            call,
+            json!({"jsonrpc":"2.0","id":"call-id","result":expected})
+        );
+    }
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        [
+            ("original".into(), args.clone()),
+            ("renewed".into(), args.clone()),
+            ("renewed".into(), args),
+        ]
+    );
+    server.abort();
+    if payload_size != 0 {
+        measure_mcp_result_copies(&result);
+    }
+}
+
+// Time ownership transforms after verifying the same payload through loopback.
+fn measure_mcp_result_copies(result: &serde_json::Value) {
+    use serde_json::json;
+    use std::{hint::black_box, time::Instant};
+
+    const SAMPLES: usize = 40;
+    let envelope = json!({"jsonrpc":"2.0","id":1,"result":result});
+    let mut times = [[0.; SAMPLES]; 4];
+    for i in 0..SAMPLES + 5 {
+        let mut inbound = envelope.clone();
+        let start = Instant::now();
+        let extracted = black_box(inbound.as_object_mut().unwrap().remove("result").unwrap());
+        let extraction = start.elapsed();
+        let start = Instant::now();
+        let marked = black_box(mark_upstream_tool_result(extracted));
+        let marker = start.elapsed();
+        let start = Instant::now();
+        let formatted = black_box(format_tool_call_result(marked, false));
+        let formatting = start.elapsed();
+        let start = Instant::now();
+        let outgoing = black_box(tool_call_envelope(1.into(), formatted));
+        let wrapping = start.elapsed();
+        assert_eq!(outgoing, envelope);
+        if i >= 5 {
+            for (phase, elapsed) in times
+                .iter_mut()
+                .zip([extraction, marker, formatting, wrapping])
+            {
+                phase[i - 5] = elapsed.as_secs_f64() * 1e6;
+            }
+        }
+    }
+    println!(
+        "upstream_envelope_bytes={} samples={SAMPLES}",
+        serde_json::to_vec(&envelope).unwrap().len()
+    );
+    for (name, phase) in ["extract", "mark", "format", "wrap"]
+        .into_iter()
+        .zip(&mut times)
+    {
+        phase.sort_by(f64::total_cmp);
+        println!("{name}: p50_us={:.3} p95_us={:.3}", phase[19], phase[37]);
+    }
+}
+
 // --- stateless tools/call (#0f44) ---
 
 async fn post_tool_call_with_headers(
@@ -339,7 +624,7 @@ fn valid_upstream_call_tool_result_passes_through_unchanged() {
     let upstream = upstream_passthrough_result();
     let marked = mark_upstream_tool_result(upstream.clone());
 
-    assert_eq!(format_tool_call_result(&marked, false), upstream);
+    assert_eq!(format_tool_call_result(marked.clone(), false), upstream);
     assert_eq!(unmark_upstream_tool_result(marked), upstream);
 }
 
@@ -350,7 +635,7 @@ fn malformed_upstream_result_uses_compact_text_fallback() {
         "isError": true,
         "structuredContent": {"kept": true}
     });
-    let formatted = format_tool_call_result(&mark_upstream_tool_result(upstream.clone()), false);
+    let formatted = format_tool_call_result(mark_upstream_tool_result(upstream.clone()), false);
 
     assert_eq!(formatted["isError"], false);
     let text = formatted["content"][0]["text"].as_str().unwrap();
@@ -368,7 +653,7 @@ fn native_tool_result_always_uses_compact_text_envelope() {
         "isError": true,
         "structuredContent": {"must": "remain nested"}
     });
-    let formatted = format_tool_call_result(&native, false);
+    let formatted = format_tool_call_result(native.clone(), false);
 
     assert_eq!(formatted["isError"], false);
     assert_eq!(formatted["content"][0]["type"], "text");
@@ -825,7 +1110,7 @@ fn suspend_candidate(
     shell_state: Option<&str>,
 ) -> crate::state::SessionState {
     crate::state::SessionState {
-        agent_type: agent_type.map(str::to_string),
+        agent_type: agent_type.map(Arc::from),
         agent_state: agent_state.map(str::to_string),
         shell_state: shell_state.map(str::to_string),
         ..Default::default()
@@ -906,6 +1191,7 @@ async fn create_worktree_http_rejects_invalid_repo_path_before_git() {
             base_repo: "relative/path".to_string(),
             branch_name: "feature/test".to_string(),
             base_ref: None,
+            create_branch: None,
         }),
     )
     .await
@@ -1056,7 +1342,7 @@ fn install_atomic_submit_test_session(
             // This composer shim represents a known direct agent root;
             // foreground discovery is not part of the delivery fixture.
             spawn_root_role: crate::state::SpawnRootRole::DirectProgram,
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             ..Default::default()
         },
     );
@@ -1110,7 +1396,7 @@ fn busy_claude_mail_probe(
         .session_states
         .get_mut(TEST_UUID_B)
         .unwrap()
-        .agent_type = Some("claude".to_string());
+        .agent_type = Some("claude".into());
     state
         .session_maps
         .shell_states
@@ -1156,6 +1442,113 @@ async fn submit_with_child_movement(
         .lock()
         .write(b"child moved");
     call.await.unwrap()
+}
+
+/// Catches a completion reaching the PTY, disappearing, or blocking an explicit submit.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_automatic_completion_stays_queued_and_explicit_submit_still_writes() {
+    let state = test_state();
+    let sid = "codex-completion-then-explicit-submit";
+    let bytes = install_atomic_submit_test_session(&state, sid);
+    {
+        let mut session = state.session_maps.session_states.get_mut(sid).unwrap();
+        session.agent_type = Some("codex".into());
+        session.background_wake_origin =
+            crate::state::BackgroundWakeOrigin("fixture-origin".into());
+    }
+    let payload = "BG DONE exit=0 log=fixture cmd=canary";
+    let receipt = crate::pty::enqueue_automatic_completion(
+        &state,
+        sid,
+        payload,
+        Some("id-1"),
+        "fixture-origin",
+    )
+    .unwrap();
+    crate::pty::flush_pending_injections_blocking(&state, sid);
+    assert!(
+        bytes.lock().unwrap().is_empty(),
+        "completion wrote to the Codex PTY"
+    );
+    assert!(
+        receipt.accepted && !receipt.typed && receipt.queued == 1,
+        "{receipt:?}"
+    );
+    let queued = crate::pty::list_queued_commands(&state, sid);
+    assert_eq!(queued[0].text, payload);
+    assert!(queued[0].send_now.is_none());
+    assert!(crate::pty::send_queued_command_now(&state, sid, queued[0].id).is_err());
+    assert!(bytes.lock().unwrap().is_empty());
+
+    let explicit = "type only this explicit submit";
+    let response = submit_with_child_movement(&state, sid, explicit, &bytes).await;
+    let entered = bytes.lock().unwrap();
+    assert!(
+        entered
+            .windows(explicit.len())
+            .any(|part| part == explicit.as_bytes()),
+        "{response}"
+    );
+    assert!(
+        !entered
+            .windows(payload.len())
+            .any(|part| part == payload.as_bytes())
+    );
+    assert_eq!(
+        crate::pty::list_queued_commands(&state, sid)[0].text,
+        payload
+    );
+}
+
+/// Catches an old Codex receipt reaching a replacement agent in the same PTY.
+#[cfg(unix)]
+#[test]
+fn parked_codex_completion_cannot_drain_or_steer_after_foreground_replacement() {
+    let state = test_state();
+    let sid = "codex-then-claude";
+    let bytes = install_atomic_submit_test_session(&state, sid);
+    state
+        .session_maps
+        .session_states
+        .get_mut(sid)
+        .unwrap()
+        .background_wake_origin = crate::state::BackgroundWakeOrigin("fixture-origin".into());
+    let payload = "BG DONE exit=0 log=original-owner";
+    let receipt = crate::pty::enqueue_automatic_completion(
+        &state,
+        sid,
+        payload,
+        Some("original-job"),
+        "fixture-origin",
+    )
+    .unwrap();
+    assert!(receipt.accepted && !receipt.typed && receipt.queued == 1);
+    let id = crate::pty::list_queued_commands(&state, sid)[0].id;
+
+    // Match foreground rediscovery's identity update, without rotating the origin.
+    state
+        .session_maps
+        .session_states
+        .get_mut(sid)
+        .unwrap()
+        .agent_type = Some("claude".into());
+    let steer = crate::pty::send_queued_command_now(&state, sid, id);
+    crate::pty::flush_pending_injections_blocking(&state, sid);
+    let rows = crate::pty::list_queued_commands(&state, sid);
+    assert!(
+        bytes.lock().unwrap().is_empty(),
+        "replacement received original owner's notice"
+    );
+    assert_eq!(rows.len(), 1, "receipt must remain visible");
+    assert_eq!(rows[0].text, payload);
+    assert_eq!(rows[0].kind, "notice");
+    assert!(rows[0].send_now.is_none());
+    assert_eq!(steer.unwrap_err(), "codex_verified_thread_unavailable");
+    assert_eq!(
+        serde_json::to_value(&rows[0]).unwrap()["held_reason"],
+        "codex_verified_thread_unavailable"
+    );
 }
 
 /// Catches: the coordinator answering a BLOCKED child with `session action=submit`
@@ -1534,7 +1927,7 @@ async fn remote_mcp_caller_cannot_rename_resize_or_wait_for_peer_mail() {
 }
 
 async fn subscribed_acp_mail_recipient() -> (Arc<AppState>, String, String) {
-    use crate::acp::McpOverAcpHost;
+    use crate::acp::McpBridgeHost;
 
     let state = test_state();
     let peer = "550e8400-e29b-41d4-a716-446655440a01";
@@ -2714,7 +3107,7 @@ fn install_completed_agent_submission_probe(
             // This composer shim represents a known direct agent root;
             // foreground discovery is not part of the delivery fixture.
             spawn_root_role: crate::state::SpawnRootRole::DirectProgram,
-            agent_type: Some(agent_type.to_string()),
+            agent_type: Some(agent_type.into()),
             suggested_actions: Some(vec!["old completion".to_string()]),
             ..Default::default()
         },
@@ -2776,7 +3169,7 @@ fn idle_orchestrator_reads_child_lifecycle_off_the_notice_itself() {
         .session_maps
         .session_parent
         .insert(TEST_UUID_A.to_string(), TEST_UUID_B.to_string());
-    let submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "codex");
+    let submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "claude");
 
     crate::pty::push_state_change_to_parent(
         &state,
@@ -2813,6 +3206,83 @@ fn idle_orchestrator_reads_child_lifecycle_off_the_notice_itself() {
         None,
         "the notice acknowledged itself"
     );
+}
+
+// Catches a terminal notice that acknowledges a child report without delivering its details.
+#[cfg(unix)]
+#[test]
+fn idle_orchestrator_can_read_child_report_with_or_without_terminal_wake() {
+    for (agent, recovery) in [
+        ("claude", "none"),
+        ("claude", "reprompt"),
+        ("claude", "exhausted"),
+        ("codex", "none"),
+    ] {
+        let state = test_state();
+        register_peer(&state, TEST_UUID_B, "orchestrator", "mcp-recipient");
+        state.orchestrator_peers.insert(TEST_UUID_B.to_string());
+        state
+            .session_maps
+            .session_parent
+            .insert(TEST_UUID_A.to_string(), TEST_UUID_B.to_string());
+        let submitted_output = (agent == "claude")
+            .then(|| install_completed_agent_submission_probe(&state, TEST_UUID_B, agent));
+        let codex_bytes = (agent == "codex").then(|| {
+            crate::test_support::agent_session(&state, TEST_UUID_B, crate::pty::SHELL_IDLE);
+            state
+                .session_maps
+                .session_states
+                .get_mut(TEST_UUID_B)
+                .unwrap()
+                .agent_type = Some(agent.into());
+            crate::test_support::insert_recording_session(&state, TEST_UUID_B)
+        });
+
+        crate::pty::push_state_change_to_parent(
+            &state,
+            TEST_UUID_A,
+            serde_json::json!({
+                "type": "child_report",
+                "state": "ended_without_result",
+                "session_id": TEST_UUID_A,
+                "obligation": "task-42",
+                "recovery": recovery,
+                "last_text": "verification never ran",
+            }),
+        );
+
+        if let Some(submitted_output) = submitted_output {
+            let output = submitted_output
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("the child report should wake the idle orchestrator");
+            assert!(
+                output.contains("message available"),
+                "{recovery}: {output:?}"
+            );
+            assert!(
+                !output.contains("verification never ran"),
+                "{recovery}: {output:?}"
+            );
+        } else {
+            crate::pty::wait_for_injection_queue();
+            assert!(codex_bytes.unwrap().lock().unwrap().is_empty());
+            assert_eq!(crate::pty::queued_command_count(&state, TEST_UUID_B), 0);
+        }
+
+        let inbox = handle_messaging(
+            &state,
+            &serde_json::json!({"action": "inbox"}),
+            Some("mcp-recipient"),
+        );
+        let content = inbox["messages"][0]["content"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{recovery}: report missing from default inbox: {inbox}"));
+        let report: serde_json::Value = serde_json::from_str(content).unwrap();
+        assert_eq!(report["type"], "child_report");
+        assert_eq!(report["obligation"], "task-42");
+        assert_eq!(report["recovery"], recovery);
+        assert_eq!(report["last_text"], "verification never ran");
+    }
 }
 
 /// Install the production registration and SSE subscription prerequisites.
@@ -2992,9 +3462,15 @@ async fn a_bridge_session_reused_by_ego_still_lists_the_collapsed_surface() {
     .await;
     assert_eq!(
         ego,
-        ["search_tools", "get_tool_schema", "call_tool", "progress", "batch"]
-            .map(String::from)
-            .to_vec(),
+        [
+            "search_tools",
+            "get_tool_schema",
+            "call_tool",
+            "progress",
+            "batch"
+        ]
+        .map(String::from)
+        .to_vec(),
         "ego named itself in this request's _meta and must get the collapsed surface"
     );
 
@@ -3322,10 +3798,143 @@ async fn tools_list_result(
     .await
     .into_response();
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[axum::http::header::CONTENT_TYPE],
+        "application/json",
+    );
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("tools/list body");
     serde_json::from_slice::<serde_json::Value>(&body).expect("tools/list json")
+}
+
+#[tokio::test]
+#[ignore = "Opt-in synthetic MCP catalogue construction baseline"]
+async fn aggregated_mcp_catalogue_copy_baseline() {
+    use serde_json::json;
+    use std::{hint::black_box, time::Instant};
+
+    const UPSTREAMS: usize = 8;
+    const TOOLS_PER_UPSTREAM: usize = 64;
+    const SAMPLES: usize = 40;
+    let state = test_state();
+    let names: Vec<_> = (0..TOOLS_PER_UPSTREAM)
+        .map(|i| format!("fixture_{i:03}"))
+        .collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let registry = &state.mcp.upstream_registry;
+    for i in 0..UPSTREAMS {
+        registry.inject_ready_upstream(&format!("fixture-{i}"), &names);
+    }
+    registry.mark_initial_connect_complete();
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        MCP_PROTOCOL_VERSION_HEADER,
+        MODERN_PROTOCOL_VERSION.parse().unwrap(),
+    );
+    let request = json!({"jsonrpc":"2.0","id":"baseline","method":"tools/list","params":{}});
+    let response = tools_list_result(&state, headers, request).await;
+    let tools = response["result"]["tools"].as_array().unwrap();
+    let proxied: std::collections::BTreeSet<_> = tools
+        .iter()
+        .filter_map(|tool| {
+            tool["name"]
+                .as_str()
+                .filter(|name| name.starts_with("fixture-"))
+        })
+        .collect();
+    let mut expected = std::collections::BTreeSet::new();
+    for i in 0..UPSTREAMS {
+        for name in &names {
+            expected.insert(format!("fixture-{i}__{name}"));
+        }
+    }
+    assert_eq!(proxied, expected.iter().map(String::as_str).collect());
+    assert_eq!(response["result"]["resultType"], "complete");
+
+    let catalogue_bytes = serde_json::to_vec(tools).unwrap().len();
+    let tools_value = &response["result"]["tools"];
+    let id = &response["id"];
+    let mut single_encode = [0.; SAMPLES];
+    let mut legacy_total = [0.; SAMPLES];
+    let mut phases = [[0.; SAMPLES]; 4];
+    for i in 0..SAMPLES + 5 {
+        let start = Instant::now();
+        let (single, counted) = black_box(encode_tools_list(id, tools_value, true).unwrap());
+        let elapsed = start.elapsed();
+        assert_eq!(counted, catalogue_bytes as u64);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&single).unwrap(),
+            response
+        );
+        if i >= 5 {
+            single_encode[i - 5] = elapsed.as_secs_f64() * 1e6;
+        }
+
+        // Replay the pre-refactor serialization path on the exact same array.
+        let legacy_start = Instant::now();
+        let start = legacy_start;
+        let measured = black_box(serde_json::to_string(tools).unwrap());
+        let metric = start.elapsed();
+        let start = Instant::now();
+        let mut result = black_box(json!({"tools":tools}));
+        let result_copy = start.elapsed();
+        add_result_envelope(&mut result);
+        let start = Instant::now();
+        let wrapped = black_box(json!({"jsonrpc":"2.0","id":"baseline","result":result}));
+        let envelope_copy = start.elapsed();
+        let start = Instant::now();
+        let encoded = black_box(serde_json::to_vec(&wrapped).unwrap());
+        let wire = start.elapsed();
+        let legacy_elapsed = legacy_start.elapsed();
+        assert_eq!(measured.len(), catalogue_bytes);
+        assert_eq!(wrapped, response);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&encoded).unwrap(),
+            response
+        );
+        if i >= 5 {
+            legacy_total[i - 5] = legacy_elapsed.as_secs_f64() * 1e6;
+            for (phase, elapsed) in
+                phases
+                    .iter_mut()
+                    .zip([metric, result_copy, envelope_copy, wire])
+            {
+                phase[i - 5] = elapsed.as_secs_f64() * 1e6;
+            }
+        }
+    }
+    println!(
+        "upstreams={UPSTREAMS} proxied={} total_tools={} catalogue_bytes={catalogue_bytes} samples={SAMPLES}",
+        proxied.len(),
+        tools.len()
+    );
+    for (label, samples) in [
+        ("legacy_total", &mut legacy_total),
+        ("single_encode", &mut single_encode),
+    ] {
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "{label}: p50_us={:.3} p95_us={:.3}",
+            samples[19], samples[37]
+        );
+    }
+    for (label, samples) in [
+        "usage_size_encode",
+        "result_copy",
+        "envelope_copy",
+        "wire_encode",
+    ]
+    .into_iter()
+    .zip(&mut phases)
+    {
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "{label}: p50_us={:.3} p95_us={:.3}",
+            samples[19], samples[37]
+        );
+    }
 }
 
 /// A 2026-07-28 list result is a cache entry, not a bare array, and ego
@@ -4330,6 +4939,7 @@ fn make_agents_config() -> crate::config::AgentsConfig {
                         "--model".to_string(),
                         "qwen3.5".to_string(),
                     ],
+                    when_to_use: None,
                     model: None,
                     env: [("OLLAMA_HOST".to_string(), "localhost:11434".to_string())]
                         .into_iter()
@@ -4340,6 +4950,7 @@ fn make_agents_config() -> crate::config::AgentsConfig {
                     name: "Default".to_string(),
                     command: "claude".to_string(),
                     args: vec![],
+                    when_to_use: None,
                     model: None,
                     env: std::collections::HashMap::new(),
                     is_default: true,
@@ -4355,6 +4966,7 @@ fn make_agents_config() -> crate::config::AgentsConfig {
                 name: "codex-fast".to_string(),
                 command: "codex".to_string(),
                 args: vec!["--fast".to_string()],
+                when_to_use: None,
                 model: None,
                 env: std::collections::HashMap::new(),
                 is_default: true,
@@ -5728,7 +6340,8 @@ async fn scoped_remote_session_inventory_does_not_use_the_control_proxy() {
 #[test]
 fn mcp_outcome_record_separates_transport_application_and_effect() {
     let rendering = serde_json::json!({"state":"rendering","error":null});
-    let response = format_tool_call_result(&rendering, tool_result_is_error(&rendering));
+    let is_error = tool_result_is_error(&rendering);
+    let response = format_tool_call_result(rendering, is_error);
     assert_eq!(
         response["isError"], false,
         "null is not an application error"
@@ -5742,10 +6355,7 @@ fn mcp_outcome_record_separates_transport_application_and_effect() {
         tool_result_is_error(&upstream),
         "upstream isError stays authoritative"
     );
-    assert_eq!(
-        format_tool_call_result(&upstream, tool_result_is_error(&upstream))["isError"],
-        true
-    );
+    assert_eq!(format_tool_call_result(upstream, true)["isError"], true);
 }
 
 // Catches: collapsed calls bypass the runtime audit or expose argument bodies.
@@ -5957,6 +6567,43 @@ fn usage_action<'a>(report: &'a serde_json::Value, role: &str, op: &str) -> &'a 
                 .find(|a| a["tool"] == tool && a["action"] == action)
         })
         .unwrap_or_else(|| panic!("no {role}/{op} row in {report}"))
+}
+
+// Catches: tools/list usage counting the JSON-RPC or lifecycle envelope as catalogue bytes.
+#[tokio::test]
+async fn tools_list_usage_counts_only_the_tools_array_in_both_protocols() {
+    let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(dir.path().to_path_buf());
+    let state = test_state();
+    state.config.write().mcp_usage_rollup_enabled = true;
+    let mut previous = 0;
+    let id = "catalogue \"café\"\n";
+
+    for (version, modern) in [
+        (DEFAULT_PROTOCOL_VERSION, false),
+        (MODERN_PROTOCOL_VERSION, true),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(MCP_PROTOCOL_VERSION_HEADER, version.parse().unwrap());
+        let response = tools_list_result(
+            &state,
+            headers,
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {}}),
+        )
+        .await;
+        assert_eq!(response["id"], id);
+        let result = &response["result"];
+        assert_eq!(result.get("resultType").is_some(), modern);
+        let tools = result["tools"].as_array().unwrap();
+        assert_ne!(tools.as_slice(), [] as [serde_json::Value; 0]);
+        let expected = serde_json::to_vec(tools).unwrap().len() as u64;
+        let report = usage_report(state.clone()).await;
+        let row = usage_action(&report, "unbound", "tools/list");
+        let recorded = row["catalogue_bytes"].as_u64().unwrap();
+        assert_eq!(recorded, previous + expected, "protocol {version}");
+        assert_eq!(row["calls"], 0, "listing is not a tool call");
+        previous = recorded;
+    }
 }
 
 // Catches: a rejected call is not counted as invalid_arguments, a reply is not
@@ -6582,6 +7229,40 @@ async fn ui_design_contract_is_discoverable_and_validates_before_dispatch() {
     }
 }
 
+// Catches: the browser tool dispatches `errors` but its advertised action enum omits it,
+// so the public input contract refuses the call as invalid_arguments before dispatch.
+#[cfg(feature = "desktop")]
+#[tokio::test]
+async fn browser_errors_passes_the_public_contract_and_reaches_dispatch() {
+    let state = test_state();
+    let errors = serde_json::json!({"action":"errors"});
+    assert_eq!(
+        crate::mcp_http::mcp_input_contract::validate("browser", &errors),
+        None,
+        "the advertised browser schema must accept errors"
+    );
+    let unknown = serde_json::json!({"action":"not_a_browser_action"});
+    assert!(
+        crate::mcp_http::mcp_input_contract::validate("browser", &unknown).is_some(),
+        "the browser contract must exist and still refuse unknown actions"
+    );
+    // A known-good action shows what reaching the browser handler looks like here.
+    let snapshot = handle_mcp_tool_call(
+        &state,
+        loopback_addr(),
+        "browser",
+        &serde_json::json!({"action":"snapshot"}),
+        None,
+    )
+    .await;
+    let reply = handle_mcp_tool_call(&state, loopback_addr(), "browser", &errors, None).await;
+    assert_ne!(reply["code"], "invalid_arguments", "{reply}");
+    assert_eq!(
+        reply, snapshot,
+        "errors must reach the same browser handler"
+    );
+}
+
 // Catches: the breaking cutover leaves retired names advertised or callable.
 #[tokio::test]
 async fn capability_cutover_rejects_retired_names_and_measures_catalogue() {
@@ -6824,4 +7505,133 @@ async fn usage_attribution_uses_the_client_named_at_initialize() {
         "unbound",
         "a caller with no registered identity is not the orchestrator"
     );
+}
+
+// Catches a cancellation being answered as an RPC, sent to the upstream, or
+// changing the result of the single original upstream call.
+#[tokio::test]
+async fn cancellation_notification_http_ack_leaves_original_upstream_call_intact() {
+    use axum::{body::Body, http::Request};
+    use serde_json::{Value, json};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use tower::ServiceExt;
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (observed, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let count = Arc::new(AtomicUsize::new(0));
+    let expected = json!({"content":[{"type":"text","text":"fixture completed"}],"isError":false});
+    let fixture = {
+        let count = Arc::clone(&count);
+        let release = Arc::clone(&release);
+        let expected = expected.clone();
+        move |Json(body): Json<Value>| {
+            let count = Arc::clone(&count);
+            let release = Arc::clone(&release);
+            let expected = expected.clone();
+            let observed = observed.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                observed.send(body["method"].clone()).unwrap();
+                if body["method"] == "tools/call" {
+                    release.notified().await;
+                }
+                Json(json!({"jsonrpc":"2.0","id":body["id"],"result":expected}))
+            }
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app = axum::Router::new().route("/mcp", axum::routing::post(fixture));
+        axum::serve(listener, app).await.unwrap();
+    });
+    let state = test_state();
+    state
+        .mcp
+        .upstream_registry
+        .inject_ready_http_upstream("fixture", &url, &["probe"]);
+    let app = super::super::build_router(state, false, true);
+    let request = |body: Value| {
+        Request::post("/mcp")
+            .header("host", "127.0.0.1:9876")
+            .header("content-type", "application/json")
+            .header(MCP_SESSION_HEADER, "cancel-fixture")
+            .extension(ConnectInfo(loopback_addr()))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let call = tokio::spawn(app.clone().oneshot(request(json!({
+        "jsonrpc":"2.0","id":43,"method":"tools/call",
+        "params":{"name":"fixture__probe","arguments":{}}
+    }))));
+    let limit = Duration::from_secs(10);
+    assert_eq!(
+        tokio::time::timeout(limit, requests.recv()).await.unwrap(),
+        Some(json!("tools/call"))
+    );
+    let response = tokio::time::timeout(
+        limit,
+        app.clone().oneshot(request(json!({
+            "jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":43}
+        }))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(
+        !call.is_finished(),
+        "the original call must still be waiting for its upstream"
+    );
+    release.notify_one();
+    let original = tokio::time::timeout(limit, call)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let original = axum::body::to_bytes(original.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&original).unwrap(),
+        json!({"jsonrpc":"2.0","id":43,"result":expected})
+    );
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "no other upstream dispatch"
+    );
+    assert_eq!((status, body.as_ref()), (StatusCode::ACCEPTED, &b""[..]));
+
+    // An id, even explicit null, is not a notification. Do not swallow a
+    // request with this method or change responses to unrelated notifications.
+    for (message, id) in [
+        (
+            json!({"jsonrpc":"2.0","id":null,"method":"notifications/cancelled"}),
+            Value::Null,
+        ),
+        (
+            json!({"jsonrpc":"2.0","id":44,"method":"notifications/cancelled"}),
+            json!(44),
+        ),
+        (
+            json!({"jsonrpc":"2.0","method":"notifications/unknown"}),
+            Value::Null,
+        ),
+    ] {
+        let response = app.clone().oneshot(request(message)).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let response: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(response["id"], id);
+        assert_eq!(response["error"]["code"], -32601);
+    }
+    server.abort();
 }

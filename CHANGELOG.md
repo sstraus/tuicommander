@@ -6,6 +6,158 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Terminal Chat now shows its green answer rail when a `💬` marker appears anywhere in an assistant answer line, and hides the marker. Chat copy keeps markers in code and quotations.
+
+- AI Chat shows pasted images inside your message bubble, above the text, instead of an image count. Images the agent echoes back in the message also stay after a reload.
+
+- New AI Chat conversations apply the saved Master prompt even when opened without custom launch options.
+
+- Right-clicking an embedded browser page in a split pane opens only the browser menu, not the terminal menu.
+
+- Desktop and mobile AI Chat show **Sending…** while waiting for a message's confirmation. The delivery warning appears only if confirmation is still missing after 30 seconds (#3279-46e8).
+- Desktop and mobile AI Chat show one outgoing bubble with inline **Sending…** until the host confirms that submission. An older host that cannot identify the submission will not falsely confirm it (#3279-46e8).
+- Workspace Delete warns about open terminals or agents instead of blocking an otherwise safe deletion. Confirming closes the reviewed sessions before removing the workspace.
+
+- The integrated Browser tab no longer advertises passkey or security-key support when it cannot show the native sign-in prompt. External browsers are unchanged.
+
+- Sidebar: the **Merged** badge opens the existing cleanup workflow even when it wraps to a second line.
+- Archive workspace: a worktree no longer reports submodule commits as "not on a remote-tracking branch" when the main checkout's submodule already holds them on a branch. This blocked **Delete** in every worktree after a submodule update.
+
+- Desktop and mobile AI Chat show **Sending…** while waiting for a message's confirmation. The delivery warning appears only if confirmation is still missing after 30 seconds (#3279-46e8).
+
+- Terminal Chat clears a stale Pending bubble when an older host attached a child-idle notice to the submitted prompt. The transcript stays intact and Chat does not send the prompt again.
+- Mobile AI Chat keeps pending and refused sends when you switch tabs. On desktop and mobile, each held send waits for its own admission result; withdrawn sends can be retried explicitly (#3279-46e8).
+- Mobile dictation diagnostics distinguish a mic Stop from a Submit abort and record whether the browser reported audio input starting (#3278-e371).
+
+- AI Chat shows **Stopping…** while waiting for cancellation to settle on desktop and mobile (#3238-0438).
+- Mobile terminal CLI: Steer sends the selected supported queued prompt now without clearing the other prompts (#3277-0c02).
+- Terminal log: widening and growing the terminal after wrapped output no longer replays already logged rows (#3275-ddf2).
+- Browser MCP tool: `errors` is accepted. The tool already handled it, but its published action list refused the call (#3274-cfb9).
+- Git Branches: native tooltips and age labels show valid commit dates instead of losing them or showing `Invalid Date` (#3276-9972).
+- AI Chat: reuse a conversation already attached to the same connection without clearing its visible history or replaying it again (#3238-0438).
+- AI Chat: a late pause receipt no longer puts a turn back into “pause pending” after it has already paused (#3238-0438).
+- MCP: Cancellation notifications no longer produce JSON-RPC replies. An already-running tool call still returns its own outcome; the notification does not stop upstream work.
+- Manual PR reviews: MCP callers without a workflow binding get a typed refusal that points to **Review with workflow** in the PR details (#3270-5bf9).
+
+- Managed Codex terminals no longer type automatic mail, lifecycle notices, or background completions into the composer. Mail stays in the inbox, and Compose shows background completions as held even if a different agent takes over the terminal. Explicit submits still work (#3273-974a).
+- AI Chat: on desktop and mobile, Session settings label the Fast and Ultrafast variants advertised by the current conversation.
+- Terminal Chat: suggested replies fill the composer without sending on desktop and mobile web; Markdown file links on mobile open in the session file viewer.
+- AI Chat: the context indicator below the composer shows the percentage of context still free instead of the percentage used.
+- AI Chat: context details and reset actions share one popup, and goal details can be collapsed without stopping the goal.
+- AI Chat: **Fresh start** opens a clean context and displays prior messages above a dated divider without sending them to the new session.
+- AI Chat: the activity status stays on **Working…** while a turn runs a tool; the tool name stays in its transcript entry.
+- Code editor: a **Markdown** button opens the rendered view of a saved Markdown file without closing the editor.
+- `make agent-test` uses Cargo from `PATH` when mbx is not installed, and still requires the mbx shim and a passing `mbx doctor` when it is.
+
+- MCP: `batch` reports that meta-tools must be invoked directly, instead of naming a dispatcher the caller did not use.
+- AI Chat: **Retry now** skips the provider wait without sending the message again.
+- Pull requests: the review workflow has its own row in the narrow popover.
+
+- Workflows: approval dialogs are twice as wide on desktop and still fit narrow screens. Run graphs support mouse and touch panning, wheel and pinch zoom, and clearer scrollbars.
+
+- MCP upstream proxy: `search_tools query=<server>` finds that upstream's tools (`maccontrol` returns every `maccontrol__*` tool), and the words of an upstream tool name rank it (`list windows` finds `maccontrol__list_windows`). A stdio upstream whose process exited (a crash, or SIGTERM after its app was reinstalled) is restarted by the next call to it instead of answering "process is not running" until its `enabled` setting is toggled; restarts stay limited to one every 5 seconds and the circuit breaker still stops calls to an upstream that keeps crashing.
+- Terminal Chat view: a one-line status message from the agent no longer leaves a blank line under it; its hidden Copy actions appear over the message on hover. While the agent works, its latest status line stays plain text and no longer jumps into an indented answer card and back at each tool call; the card appears when the turn ends or the text marks an answer.
+- MCP: `repo action=list` reads each repository of a remote connection from its daemon (branch, status, worktrees), so a remote repo no longer shows as `not-git` with a local `worktree_error`, and agents on the desktop see its worktrees. A disconnected daemon gives `status: "unavailable"` with `remote_error`.
+- Terminal file links: editor tabs for files outside registered repositories stay in the repository where they were opened.
+- Mobile AI Chat: the model, reasoning and mode summary below the input opens Session settings, so the phone can change the ego model of the current conversation; the summary shows the new model after ego accepts it (#3264-66c4).
+- AI Chat: a window whose stream falls behind the 1024-event ACP journal (a phone in the background during a long turn) no longer stops at "Missed part of this conversation" and "Not receiving updates". It reloads the connection snapshot and open questions, marks the missed part in the conversation, and keeps receiving live updates without **Recover**, so the shared ego process and the other windows' turns are left alone. **Recover** remains when the reload fails (#3262-9407).
+- Command palette: an address typed with or without its scheme (`github.com`, `localhost:5173`, `https://example.com`) offers **Open … in a Browser tab** as the first entry, so Enter opens it. Words and commands get no such entry; browser and phone clients, which have no Browser tab, never show it.
+- Browser tab: resizing a visible page stops the old screencast before Chromium applies the new viewport and starts a fresh stream. The canvas keeps the last frame until a replacement is ready. Viewport update failures are recorded in the app log.
+- Browser tab: TUICommander's own interface (its server port, or the dev server in a development build, on a loopback host) no longer opens in a Browser tab. That page is a full client and resized every visible terminal to the tab's size. The address bar shows a notice, an agent `browser open` or `navigate` gets `browser_self_reference`, and a link into it returns the tab to a blank page. A tab whose page was closed (for example by an agent's `browser close`) shows **This page is closed** with **Open again**, instead of a live-looking page that ignores every click.
+- Browser tab: with no Chrome, Edge or Chromium installed, the tab offers **Download Chrome for Testing**. After consent it downloads the Stable build for the platform from Google's official list (macOS arm64/x64, Linux x64, Windows x86/x64) with a progress bar, unpacks it with symlinks and executable bits kept, and installs it atomically, so a partial download is never used; older versions are removed. An installed browser or `TUIC_DESIGN_CHROME` always wins (#3243-dd39).
+- Worktrees: the archived-worktree retention sweep also removes an expired archive whose remaining ignored files are byte for byte the files at the same paths in the main checkout (a normal copy, or a clone rewritten with the same content). The comparison runs only for a file that is not an unmodified copy-on-write clone, compares the size before the content and stops at the first file that differs or that the main checkout does not hold; such a file still keeps the archive. **Show archived worktrees** lists files identical to the main checkout on their own line (#3260-d316).
+- Content search: a linked worktree no longer builds its own full index. The main checkout is indexed once, and each worktree indexes only the files that differ from it (branch commits, its uncommitted and untracked files, and the main checkout's own uncommitted files); deleted files are hidden. Results rank as one corpus, and the memory budget counts each overlay by its own size (#3261-18ee).
+- Sidebar: the active tab stays visible in the branch's tab list. Its branch group turns into a quiet card, the branch row gives up its own tint, and the tab gets a stronger tint with the accent bar that marks the active tab in the tab bar. The status dot keeps the agent state.
+- Agents: a busy parent no longer receives idle, awaiting-input or report notices for a child that was closed or exited, and repeated identical notices of one child wait as one. Any mail from a child to its parent, except a typed `progress` report, now counts as the child's report, so a child that sent `REPORT …` gets no `ended_without_result` reprompt (#3240-b1af).
+- Worktrees: the archived-worktree retention sweep also removes an expired archive whose only other ignored files are unmodified copy-on-write clones made by worktree warming (for example `.mdkb`). TUICommander asks the filesystem whether each file shares all its blocks (APFS private size on macOS, shared extents on Linux); a modified clone, a compressed file or an unknown filesystem still keeps the archive. **Show archived worktrees** lists such clones on their own line (#3257-ee56).
+- Dependencies: Tauri 2.13.0 (tauri-build 2.8.0, tauri-runtime-wry 2.13.0, wry 0.58.2, tao 0.38.0, muda 0.22, tray-icon 0.27) on gtk-rs 0.19 and webkit2gtk 3 on Linux, with the npm `@tauri-apps/api` and `@tauri-apps/cli` 2.13.0 (exempted by exact version from the seven-day pnpm release age until 2026-12-05). Two crates have no release on gtk-rs 0.19 yet, so they are vendored as temporary forks with a minimal delta: the native file-drag crate (`drag` 2.1.1, gtk 0.19 and one glib import) and the dialog plugin (2.8.4, rfd 0.18 instead of 0.17); the direct rfd dependency is 0.18 too. Both forks go away when upstream releases. Notable upstream changes: on macOS and Linux the app loads at `tauri://localhost/` (with a trailing slash); Linux Cut/Copy/Paste menu items run through GTK instead of libxdo; macOS memory leaks in custom URL scheme handlers are fixed (wry); the Windows event loop no longer freezes waiting for a proxy event (tao); MSRV is 1.92.
+- AI Chat: an ego that advertises MCP-over-ACP (0.4.25 and later) reaches the `tuicommander` MCP server on the ACP connection itself (`mcp/message`), with no bridge process, listener or token; other agents keep stdio through `tuic-bridge` or the opt-in http listener. Cancelling a turn stops its running TUICommander tool calls (#3255-b9ed).
+- AI Chat: ego reaches the `tuicommander` MCP server over stdio through the installed `tuic-bridge` by default, instead of MCP-over-ACP, with no network listener. The opt-in `ai_chat_mcp_http` setting (default off, read at service start) serves it instead over a loopback-only `http` listener with a per-connection bearer token: a request without a live token gets 401, and the token is revoked when the connection ends (#3236-3918).
+- Design Mode: the extension sidebar uses TUICommander's look in dark and light (following the browser): a header with connection state and repository, Picks and Chat tabs, numbered pick cards with source location, DOM path and collapsible raw data, and a Send button that counts the commented picks. Host access moved behind the header settings icon (#3256-f96b).
+- Dependencies: Tauri 2.12.7 (wry 0.57.4, tao 0.37.3) and the latest plugin releases: notification 2.8.1, dialog 2.8.4, opener 2.7.3, single-instance 2.5.5, deep-link 2.6.3, global-shortcut 2.4.1 and the updater JavaScript package 2.14.1. On macOS a restart after an update relaunches the app through LaunchServices and no longer takes focus; a global shortcut handler can no longer deadlock the app; a frontend channel keeps delivering messages after one handler throws.
+- AI Chat: ego reaches the `tuicommander` MCP server over the standard `http` transport with a per-connection bearer token on a loopback-only listener, instead of MCP-over-ACP. A request without a live token gets 401, and the token is revoked when the connection ends (#3236-3918).
+- AI Chat: read the ACP v2 standard updates: notice cards with their action, replayed durable cards, plans per plan id, child tasks as chat activity, compaction as a card in the same conversation, and whole-message replies (#3233-fb60).
+- AI Chat: an ACP v2 permission request shows its title, its description and what it is for (the tool call, or the command with its working directory). A permission the agent withdraws closes its card instead of staying on screen (#3235-21b5).
+- AI Chat: speak ego's shared extension standard (`it.straus.ego/` metadata keys, `_it.straus.ego/` methods, numeric error codes with `data.kind`) and opt in to session fork. Missing, held and uncertain sessions are recognized by the agent's error code and kind, never by the message text (#3231-51f9).
+- AI Chat: prepare for ACP v2 tool calls. An edit lists its changed files (and the patch when the agent sends one), a command shows its live output in a terminal frame that keeps the newest 256 KiB, a running command that allows it has a **Stop** button that stops that command alone, and paused and cancelled tool calls are named (#3234-79c8).
+- AI Chat: the ACP client uses agent-client-protocol 5.6 with protocol v1 behavior unchanged; disconnecting during a turn now cancels the running prompt (#3227-d375).
+- AI Chat: the ACP client now speaks ACP protocol v2 only. A turn ends when the agent reports idle (not on the prompt response), each prompt carries an idempotency key, reopening a tab resumes the session with a replay from the start, and notices, plans per id, whole-message updates, subagent progress and in-session compaction use the standard updates. Automatic compaction no longer opens a successor tab (#3228-4000, #3229-0e35, #3230-e201, #3232-32c4, #3233-fb60).
+- AI Chat: a message sent while ego works goes to ego at once and joins the running turn (ACP v2); the client keeps no prompt queue and no longer steers through ego's v1-only extension. An explicit retry resends the submission's idempotency key, so ego never inserts a message twice; a message ego refuses to take into a running turn shows the refusal (#3230-e201).
+- AI Chat: a replay cut short before `replay_complete` keeps the history that arrived and marks it incomplete; a fork's child arrives with its replayed history instead of a client-side copy; compaction keeps the conversation's id; a v1 agent is refused as an unsupported protocol (#3232-32c4, #3228-4000).
+- AI Chat: while ego is still measuring a new or resumed session, the settings row shows **Settings loading…** until ego's single settings update arrives, and **Settings unavailable** with ego's reason when measurement fails (#3237-f0e5).
+- AI Chat: Telegram replies and one-shot ACP answers end on the agent's idle, not on the prompt answer; the ACP test fixtures are rebuilt from recorded ego 0.4.23 v2 sessions (`scripts/acp-fixtures/`) (#3237-f0e5).
+- AI Chat: typing while the transcript has focus returns to the composer without losing the first character.
+- AI Chat: keep the message editor available while a conversation connects, without sending the draft before it is ready.
+- Workflows: skip a pull request review when the published branch has moved but GitHub still reports the previous head (#3197-633e).
+- Agents: add **When to use** notes to saved run configurations and let MCP callers read the profiles before choosing what to spawn.
+- Workflows: a "run again or abandon" question after a lost model or script result now shows in the run list and the run view, so the run no longer waits unseen until it expires.
+- MCP workflow tool: an invalid action lists every action with its required fields, and run event pages no longer repeat the full publication in every event (a 173 KB PR review page is now 97 KB).
+- Workflows: `replay_trigger` without `generation` runs a binding on the latest retained state of one resource, so an operator can triage one issue by hand.
+- Workflows: the GitHub issue triage template comments only when the reporter must add information, never promises a decision or names implementation details, and removes the `needs triage` trigger label after it adds `triaged`. A new `remove_label` issue action supports this.
+- Managed agents: a terminal wake keeps the full child stop report unread for the coordinator, including the task reference and recovery details.
+- Worktrees: Keep snoozes the orphan review for 24 hours for an unchanged checkout, even after restarting the app.
+- Worktrees: the orphan review explains when no Git reference protects the detached commit, even when the checkout also has uncommitted changes.
+- Plans and Stories: story details show the saved description before the acceptance criteria, without opening Edit.
+
+- The tab bar’s `+` menu checks for agents on the remote repository’s host instead of using the desktop’s installed agents. Terminal remains available while the check runs or if it fails.
+
+- Terminals: release the overscan canvas buffer when a tab is hidden and rebuild it on return without restarting the session.
+- Workflow Designer: run graphs open at a readable scale, with wrapped node labels, quieter unvisited branches, and an optional fitted overview.
+
+- GitHub: selecting Auto-heal CI or another PR menu action no longer dismisses the panel before the action runs.
+
+- MCP Settings can create the first run profile for a known agent without opening the Settings UI.
+
+- AI Chat: Send now on a queued text message steers the active turn without stopping it or reordering other messages.
+
+- Tabs: use a shared desktop gutter after the close button in the main tab bar and AI Chat without resizing the button.
+- GitHub: keep a dismissed sidebar PR popover closed until you switch branches or reopen it manually.
+
+- AI Chat: show the running tool or delegate count and label the send action Steer when the current turn can accept it.
+
+- GitHub: scroll through the full PR popover in short windows without losing the title or close button.
+
+- Sidebar: align branch and agent timestamps in rich layout.
+
+- AI Chat Settings: expand the prompt editor, show built-in delegation instructions, and recover the default provider catalogue when ego reports multiple matching accounts.
+
+- AI Chat: tabs show their own activity and more of their titles, keep the active underline on hover, and support double-click renaming.
+
+- GitHub: PR and issue badges stay visible after a webview reload while poll rounds fail; the poller replays its last successful lists to a new subscriber.
+
+- Plans and Stories: the dialog uses a three-column layout with a Stories bar for filters and the List/Kanban switch, plan state and actions in the inspector, an empty state, and collapsed empty Kanban columns.
+
+- Terminals: pasting an image into a remote terminal uploads it to the remote host and inserts the remote path.
+
+- Sidebar: detached checkouts can be reattached to a new branch or removed from their row; idle sessions are no longer folded by age.
+
+- Sidebar: parked repositories can be removed from the parked popover without deleting anything on disk.
+
+- Workflow Designer: redesigned Inputs & returns, Preview & runs and Advanced. Inputs, returns and subject are tables with an add row, and a return picks its source in its own row. Runs list on the left, filtered to the open workflow by default (it listed every run in the project); Start run and Dry run open in the right pane; run graph route labels no longer overlap. Advanced uses a section nav, and the Definition JSON editor fills the height with Apply and Revert.
+
+- Workflow Designer: redesigned the Design view. One header row holds the name, a draft switcher and Validate / Save draft / Publish; the left panel only adds steps; Fit keeps nodes readable (minimum 60%) and long graphs scroll; routes start from pills under the selected node; nodes show their name and kind without internal ordinals.
+
+- Prevent stale editor dependencies in development and keep editor load failures inside the affected tab.
+
+- Click the status-bar agent badge to compare remaining quota, resets and reported credits across detected accounts without switching terminals.
+
+- Release maintainers can prepare and review a local public snapshot before running private CI, then publish that exact snapshot only after the CI check passes. The optional TUICommander release workflow guides the same candidate through approvals, tagging and asset verification.
+
+- Terminals: use **Remove from Split** in the terminal or tab context menu to keep the session open as a separate tab without resetting the remaining panes.
+
+- Terminal: TUIC answers the Program Status Protocol support query (OSC 7501). Claude Code, Codex and other programs that report their state with OSC 7501 now set the tab state: working is busy, blocked is waiting for you, idle and done are idle, error is an error. The report takes the same path and rank as the TUIC hook markers (#3173-a96b).
+- Terminal: programs that ask for xterm modifyOtherKeys (`CSI > 4 ; 2 m`, e.g. agy) and do not use the Kitty protocol now get Ctrl+Enter, Shift+Enter and other modified Enter, Tab, Backspace and Escape keys as `CSI 27 ; mod ; code ~`; the `CSI ? 4 m` query is answered. Arrows, Home and End are sent as `ESC O A` etc. while a program has set application cursor keys (`CSI ? 1 h`), as ncurses programs expect. PTY captures (`.tcap`, now TUICCAP3) record the terminal's own query replies as a third direction; TUICCAP2 files still decode (#3174-2822, #3175-76f8, #3176-60b3).
+- Terminal: the tab progress bar shows reported percentages only. The activity indicator already shows when an agent is working. OSC 9;4 can still clear the progress bar without a percentage (#3177-951b).
+- Terminal: a plain OSC 9 notification (`OSC 9 ; text`) is classified like an OSC 777 notification, so Claude's permission notification in that form is no longer lost (#3171-e101).
+- Terminal: an `OSC 4 ; n ; ?` palette query for the 16 ANSI colours is answered from the active theme; other indexes stay unanswered (#3172-5be9).
+- AI Chat: ego notice cards show again with ego releases that send a notice as `session_info_update` with `_meta.ego.notice` instead of an agent message. Older ego releases that send a card-salience message keep working (#3183-f005).
+- Terminal Chat view: `PageDown` goes to the end of the conversation and follows new output again, also while Compose has focus. `Cmd+End` in Chat now scrolls the conversation, not the hidden terminal grid. The CLI view and the Markdown viewer keep their own `PageDown` (#3178-0325).
+- Terminal: the Kitty keyboard protocol works again. A program that enables it (Claude Code pushes `CSI > 5 u`) now gets modified keys in the Kitty encoding, so Ctrl+Enter reaches it as `CSI 13 ; 5 u` instead of plain Enter. The terminal emulator now owns the flag stack and answers the `CSI ? u` query; the `get_kitty_flags` command and `GET /sessions/:id/kitty-flags` are removed.
+- GitHub: a **Use gh CLI login** toggle, on by default, in Settings > Git & GitHub > GitHub Authentication, shown when gh is logged in to github.com. When on, the gh login token ranks after `GH_TOKEN`/`GITHUB_TOKEN` and before OAuth, so repositories of organizations that restrict OAuth apps stay visible (#3165-147e).
+- Markdown viewer: table cells keep ordinary words whole at narrow widths (`Dimensione` no longer splits into `Di/me/nsi/one`). Cells still wrap between words; a table wider than the viewer scrolls horizontally inside its own box, and the page does not get wider. Document tables now take their content width instead of the full viewer width (#3164-0061).
+
+- Automations: `close_on_finish` now waits for the run's live managed children. A completed run whose session still has a child that must report closes once the child exits, the agent is idle and its RESULT mail is read. A session that receives input after completion stays open (#3158-4304).
+
 - New MCP tool `batch`: send up to 32 tool calls, of any tools, in one request and receive the results in the same order. Each call passes the same checks as a separate call. Orchestrators that message, spawn or inspect several agents in a row need one call instead of many.
 
 - Antigravity CLI (`agy`) replaces Gemini CLI as an agent. TUIC detects it (its process is `antigravity`), launches it with `--add-dir` for session uploads, resumes with `--conversation <id>` or `--continue`, discovers its conversation from `~/.gemini/antigravity-cli/conversations`, installs its MCP bridge into `~/.gemini/config/mcp_config.json`, and can install busy/idle hooks in `~/.gemini/config/hooks.json`. Settings stored under `gemini` are dropped. Working, idle and awaiting detection for agy is unverified until it is recorded from a signed-in session.
@@ -109,6 +261,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Dictation reports the backend it really uses (`cpu` or `gpu`), and CPU-only builds decode on 4 threads instead of 1.
 - The status bar agent badge shows subscription usage again on Claude, Codex and ego tabs. An ego tab shows the usage of the subscription it is bound to. The badge shows the weekly percent, what is left before the monthly limit and the time to each reset (`7d: 78% -4d · mo: 99% left`), no longer repaints on unchanged refreshes, and no longer shows tool names (#3068-c03b).
 ### Fixed
+
+- AI Chat keeps the Working indicator stable while public reasoning streams. The transcript shows each accepted ACP message once, by message ID, instead of adding a second bubble when the host dispatches the prompt (#3238-0438).
 
 - MCP `progress` errors now explain how to correct the call: `question` on a `done` report says to omit it or use `type=blocked`, and a malformed question or wrong `type` lists the accepted values.
 - Refresh remote repository worktrees after creation or removal on the owning daemon, and restore watchers after reconnection (#150).

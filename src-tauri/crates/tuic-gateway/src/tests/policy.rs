@@ -115,6 +115,18 @@ fn force_never_sends_into_exhausted_bucket() {
     assert_eq!(a, Admission::Limited(at(60)));
 }
 
+// Catches: a read that a write decides on answered from the cache because the
+// bucket is exhausted or tight, so the write acts on a stale resource.
+#[test]
+fn current_never_serves_cache_and_sends_like_force() {
+    check(0, FRESH, Freshness::Current, ["Limited"; 3]);
+    check(0, STALE, Freshness::Current, ["Limited"; 3]);
+    for r in [600, 200, 49] {
+        check(r, FRESH, Freshness::Current, ["Conditional"; 3]);
+        check(r, MISS, Freshness::Current, ["Network"; 3]);
+    }
+}
+
 #[test]
 fn policy_exhausted_bucket_retries_at_reset() {
     let a = admit(&state(0), I, Freshness::Default, MISS);
@@ -185,15 +197,6 @@ fn free_quota_applies_no_extra_strictness() {
         assert_eq!(admit(&s, ch, Freshness::Default, MISS), Admission::Network);
         assert_eq!(admit(&s, ch, Freshness::Default, STALE), C);
         assert_eq!(admit(&s, ch, Freshness::Default, FRESH), S);
-    }
-}
-
-#[test]
-fn policy_cache_only_never_reaches_the_network() {
-    for r in [900, 300, 100, 10, 0] {
-        for ch in [I, V, B] {
-            assert_eq!(admit(&state(r), ch, Freshness::CacheOnly, MISS), S);
-        }
     }
 }
 

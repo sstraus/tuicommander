@@ -21,7 +21,7 @@ import { cx } from "../../utils";
 import { onClickKeyDown } from "../../utils/a11y";
 import { copyPathToClipboard } from "../../utils/clipboard";
 import { openLocalPath } from "../../utils/openUrl";
-import { isAbsolutePath, joinPath, pathStartsWith, replaceBasename } from "../../utils/pathUtils";
+import { freeCopyName, isAbsolutePath, joinPath, pathStartsWith, replaceBasename } from "../../utils/pathUtils";
 import { fileContextSmartMenuItem } from "../../utils/promptContext";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { ContextMenu, type ContextMenuItem, createContextMenu } from "../ContextMenu";
@@ -900,29 +900,32 @@ export const FileBrowserPanel: Component<FileBrowserPanelProps> = (props) => {
 			if (createKind() === "folder") {
 				await fb.createDirectory(fsRoot, relPath);
 			} else {
-				await fb.writeFile(fsRoot, relPath, "");
+				await fb.createFile(fsRoot, relPath);
 			}
 			refresh();
 		} catch (err) {
 			appLogger.error("app", `Failed to create ${createKind()}`, err);
+			toastsStore.add(t("fileBrowser.createFailed", "Create failed"), String(err), "error");
 		}
 	};
 
 	const handleDuplicate = async (entry: DirEntry) => {
 		if (!root()) return;
-		// Build "name copy" / "name copy.ext" style suffix
-		const idx = entry.name.lastIndexOf(".");
-		const hasExt = !entry.is_dir && idx > 0;
-		const base = hasExt ? entry.name.slice(0, idx) : entry.name;
-		const ext = hasExt ? entry.name.slice(idx) : "";
 		const parent = entry.path.lastIndexOf("/") >= 0 ? entry.path.slice(0, entry.path.lastIndexOf("/")) : "";
-		const dupName = `${base} copy${ext}`;
+		// Free sibling name; the backend still refuses to replace one that appears meanwhile.
+		const siblings = new Set(
+			entries()
+				.filter((e) => e.path.slice(0, Math.max(e.path.lastIndexOf("/"), 0)) === parent)
+				.map((e) => e.name),
+		);
+		const dupName = freeCopyName(entry.name, entry.is_dir, siblings);
 		const dupPath = parent ? `${parent}/${dupName}` : dupName;
 		try {
 			await fb.copyPath(root()!, entry.path, dupPath);
 			refresh();
 		} catch (err) {
 			appLogger.error("app", "Failed to duplicate", err);
+			toastsStore.add(t("fileBrowser.duplicateFailed", "Duplicate failed"), String(err), "error");
 		}
 	};
 
@@ -946,6 +949,7 @@ export const FileBrowserPanel: Component<FileBrowserPanelProps> = (props) => {
 			refresh();
 		} catch (err) {
 			appLogger.error("git", "Failed to add to .gitignore", err);
+			toastsStore.add("Add to .gitignore failed", String(err), "error");
 		}
 	};
 
@@ -1004,6 +1008,7 @@ export const FileBrowserPanel: Component<FileBrowserPanelProps> = (props) => {
 			refresh();
 		} catch (err) {
 			appLogger.error("app", "Failed to rename", err);
+			toastsStore.add(t("fileBrowser.renameFailed", "Rename failed"), String(err), "error");
 		}
 	};
 

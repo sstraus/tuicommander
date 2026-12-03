@@ -257,6 +257,7 @@ fn hold_write(f: &Fixture, id: &str, observe_uncertain: bool) -> EffectKey {
             resources: ["github:octo-org/example/pull_request/1347".into()].into(),
             approval: None,
             model_tools: None,
+            hold_resources_for_run: false,
         },
     )
     .unwrap();

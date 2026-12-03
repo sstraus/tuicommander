@@ -80,7 +80,6 @@ impl Harness {
                 channel: Channel::Visible,
                 freshness: Freshness::Default,
                 caller: CallerId("signal-test"),
-                graphql: None,
             })
             .await
             .unwrap()
@@ -268,14 +267,16 @@ async fn the_loop_applies_bus_events_and_account_clears() {
     let h = Harness::new();
     h.warm("a1", &LISTS).await;
     h.warm("a2", &["/repos/o/r/pulls"]).await;
-    let (events_tx, events_rx) = broadcast::channel(8);
+    let events_tx = crate::app_event_bus::AppEventBus::new(8);
+    let events_rx = events_tx.subscribe_shared();
     let (cleared_tx, cleared_rx) = broadcast::channel(8);
     events_tx.send(pr_update("/repo", vec![])).unwrap();
     drop(events_tx);
     run(h.gateway.clone(), adapter(), events_rx, cleared_rx).await;
     assert!(!h.is_cached("a1", LISTS[0]).await, "bus event applied");
 
-    let (events_tx, events_rx) = broadcast::channel(8);
+    let events_tx = crate::app_event_bus::AppEventBus::new(8);
+    let events_rx = events_tx.subscribe_shared();
     let (cleared_tx2, cleared_rx2) = broadcast::channel(8);
     cleared_tx2
         .send(ClearedAccount {

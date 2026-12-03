@@ -847,3 +847,22 @@ fn ttl_classes_match_the_design_table() {
     assert_eq!(Identity.base_ttl(), Duration::from_secs(86_400));
     assert_eq!(Search.base_ttl(), Duration::from_secs(60));
 }
+
+// Catches `POST issues/{n}/labels` taking the generic route: no issue tags to
+// invalidate, the `default` bucket, and no write gap of `core`.
+#[test]
+fn github_issue_label_write_is_a_tagged_core_write() {
+    check(
+        Provider::GitHub,
+        GH,
+        &[(
+            POST,
+            "/repos/acme/widget/issues/42/labels",
+            "/repos/{owner}/{repo}/issues/{number}/labels",
+            "core",
+            Item,
+            ACME_ISSUE,
+            Write,
+        )],
+    );
+}

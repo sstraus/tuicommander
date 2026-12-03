@@ -107,6 +107,34 @@ fn bridge_keeps_the_current_and_recent_revisions() {
     assert_eq!(names(&dir.path().join("mcp-bridge")), ["bb"]);
 }
 
+/// Set the modification time of `path` (a file or, on unix, a directory).
+#[cfg(unix)]
+fn age(path: &Path, days: u64) {
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+    std::fs::File::open(path).unwrap().set_modified(at).unwrap();
+}
+
+// Catches: a revision aged from its installation, so the one agents used until
+// an update is deleted at the first run after it, under a still-running agent.
+#[cfg(unix)]
+#[test]
+fn bridge_keeps_the_previous_revision_for_the_window_after_an_update() {
+    let dir = temp_dir();
+    write(dir.path(), "mcp-bridge/aa/tuic-bridge");
+    age(&dir.path().join("mcp-bridge/aa/tuic-bridge"), 30);
+    age(&dir.path().join("mcp-bridge/aa"), 30);
+    let window = now_ms() - 7 * DAY_MS;
+    // Installed 30 days ago, current until today.
+    assert_eq!(files::bridge_revisions(dir.path(), window, Some("aa")), 0);
+
+    write(dir.path(), "mcp-bridge/bb/tuic-bridge");
+    assert_eq!(files::bridge_revisions(dir.path(), window, Some("bb")), 0);
+    assert_eq!(names(&dir.path().join("mcp-bridge")), ["aa", "bb"]);
+    // Past the window after the update it goes.
+    assert_eq!(files::bridge_revisions(dir.path(), old(), Some("bb")), 1);
+    assert_eq!(names(&dir.path().join("mcp-bridge")), ["bb"]);
+}
+
 // Catches: the startup run (before restored tabs respawn) deleting the
 // capability record a restored root tab needs.
 #[test]

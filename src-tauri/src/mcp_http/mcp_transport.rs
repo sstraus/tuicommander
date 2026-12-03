@@ -220,16 +220,19 @@ fn serialize_tool_result(value: &serde_json::Value) -> String {
 const UPSTREAM_TOOL_RESULT_MARKER: &str = "__tuic_upstream_tool_result";
 
 pub(super) fn mark_upstream_tool_result(value: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({ UPSTREAM_TOOL_RESULT_MARKER: value })
+    let mut object = serde_json::Map::new();
+    object.insert(UPSTREAM_TOOL_RESULT_MARKER.into(), value);
+    serde_json::Value::Object(object)
 }
 
-pub(super) fn unmark_upstream_tool_result(value: serde_json::Value) -> serde_json::Value {
+pub(super) fn unmark_upstream_tool_result(mut value: serde_json::Value) -> serde_json::Value {
+    if let Some(object) = value.as_object_mut()
+        && object.len() == 1
+        && let Some(upstream) = object.remove(UPSTREAM_TOOL_RESULT_MARKER)
+    {
+        return upstream;
+    }
     value
-        .as_object()
-        .filter(|object| object.len() == 1)
-        .and_then(|object| object.get(UPSTREAM_TOOL_RESULT_MARKER))
-        .cloned()
-        .unwrap_or(value)
 }
 
 pub(super) fn upstream_tool_result(value: &serde_json::Value) -> Option<&serde_json::Value> {
@@ -251,21 +254,29 @@ pub(super) fn tool_result_is_error(result: &serde_json::Value) -> bool {
 /// A successful upstream call already speaks the MCP CallToolResult contract,
 /// so preserve a valid object field-for-field at the JSON value level. Malformed
 /// upstream values and every native TUIC value retain the compact text fallback.
-fn format_tool_call_result(result: &serde_json::Value, is_error: bool) -> serde_json::Value {
-    if let Some(upstream) = upstream_tool_result(result)
-        && upstream
-            .as_object()
-            .and_then(|object| object.get("content"))
+fn format_tool_call_result(result: serde_json::Value, is_error: bool) -> serde_json::Value {
+    let is_upstream = upstream_tool_result(&result).is_some();
+    let result = unmark_upstream_tool_result(result);
+    if is_upstream
+        && result
+            .get("content")
             .is_some_and(serde_json::Value::is_array)
     {
-        return upstream.clone();
+        return result;
     }
 
-    let fallback = upstream_tool_result(result).unwrap_or(result);
     serde_json::json!({
-        "content": [{ "type": "text", "text": serialize_tool_result(fallback) }],
+        "content": [{ "type": "text", "text": serialize_tool_result(&result) }],
         "isError": is_error
     })
+}
+
+fn tool_call_envelope(id: serde_json::Value, result: serde_json::Value) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    object.insert("jsonrpc".into(), "2.0".into());
+    object.insert("id".into(), id);
+    object.insert("result".into(), result);
+    serde_json::Value::Object(object)
 }
 
 pub(super) fn insert_optional_value(
@@ -448,6 +459,25 @@ where
     }
 }
 
+/// MCP `session action=input` on this host's PTY. The desktop MCP path and the
+/// daemon route that a remote desktop forwards `input` to share this, so a
+/// remote write keeps special-key pairing, agent framing and `wait_ms`.
+pub(super) async fn run_session_input(
+    state: &Arc<AppState>,
+    args: &serde_json::Value,
+    mcp_session_id: Option<&str>,
+) -> serde_json::Value {
+    if args.get("wait_ms").is_some_and(|v| !v.is_null()) {
+        return handle_session_input_and_read(state, args, mcp_session_id).await;
+    }
+    let state = state.clone();
+    let args = args.clone();
+    let sid = mcp_session_id.map(str::to_owned);
+    crate::pty::run_bounded_pty_input(move || Ok(handle_session(&state, &args, sid.as_deref())))
+        .await
+        .unwrap_or_else(|error| serde_json::json!({"error": error}))
+}
+
 fn session_action_requires_blocking_pool(action: &str) -> bool {
     matches!(
         action,
@@ -459,6 +489,7 @@ fn agent_action_requires_blocking_pool(action: &str) -> bool {
     matches!(
         action,
         "spawn"
+            | "list_run_configs"
             | "send"
             | "inbox"
             | "subscribe"
@@ -598,6 +629,31 @@ async fn handle_design_mode_with_caller(
     }
 }
 
+/// The `browser` tool: tabs belong to the caller's repository; screenshots reuse
+/// the rich-result envelope of Design Mode so the image block survives.
+#[cfg(feature = "desktop")]
+async fn handle_browser_with_caller(
+    state: &Arc<AppState>,
+    args: &serde_json::Value,
+    mcp_session_id: Option<&str>,
+) -> serde_json::Value {
+    let caller = crate::browser::mcp::Caller {
+        repo: super::mcp_transport_ancillary::resolve_mcp_origin_repo_path(state, mcp_session_id),
+    };
+    let mut result = crate::browser::mcp::handle(state, args, &caller).await;
+    if result.get("error").is_none()
+        && let Some(image) = result
+            .as_object_mut()
+            .and_then(|object| object.remove("image"))
+    {
+        return mark_upstream_tool_result(serde_json::json!({
+            "content":[{"type":"text","text":serialize_tool_result(&result)},image],
+            "structuredContent":result,"isError":false
+        }));
+    }
+    result
+}
+
 async fn dispatch_mcp_tool_call_with_context(
     state: &Arc<AppState>,
     caller: super::guards::CallerAuthority,
@@ -642,6 +698,19 @@ async fn dispatch_mcp_tool_call_with_context(
         return refusal;
     }
     if let Some(refusal) = super::caller_role::refuse_call(role, name, args) {
+        if caller.is_owner()
+            && super::caller_role::is_workflow_mail_candidate(args)
+            && let Some(peer) = super::caller_role::workflow_mail_peer(state, mcp_session_id)
+        {
+            let state = state.clone();
+            let args = args.clone();
+            return run_blocking_handler(move || {
+                state
+                    .mail_subscriptions
+                    .workflow_action(&state.data_dir, &peer, &args)
+            })
+            .await;
+        }
         return refusal;
     }
     if args["action"] == "help"
@@ -668,6 +737,16 @@ async fn dispatch_mcp_tool_call_with_context(
             );
             handle_design_mode_with_caller(state, &design_args, mcp_session_id).await
         }
+        "browser" => {
+            #[cfg(feature = "desktop")]
+            {
+                handle_browser_with_caller(state, args, mcp_session_id).await
+            }
+            #[cfg(not(feature = "desktop"))]
+            {
+                serde_json::json!({"error":{"code":"browser_no_tab","message":"The Browser tab requires the desktop host"}})
+            }
+        }
         "automations" => {
             crate::automations::mcp::handle(
                 args,
@@ -683,7 +762,9 @@ async fn dispatch_mcp_tool_call_with_context(
             if action != "list"
                 && let Some(remote) = super::remote_mcp_sessions::resolve(state, args)
             {
-                if matches!(action, "submit" | "force_retry" | "close") && !caller.is_owner() {
+                if matches!(action, "submit" | "force_retry" | "close" | "input")
+                    && !caller.is_owner()
+                {
                     return serde_json::json!({"error":"This session action is restricted to localhost or authenticated connections"});
                 }
                 return match remote {
@@ -747,22 +828,13 @@ async fn dispatch_mcp_tool_call_with_context(
                 serde_json::json!({
                     "error": "This session action is restricted to localhost or authenticated connections"
                 })
-            } else if action == "input" && args.get("wait_ms").is_some_and(|v| !v.is_null()) {
-                handle_session_input_and_read(state, args, mcp_session_id).await
+            } else if action == "input" {
+                run_session_input(state, args, mcp_session_id).await
             } else if session_action_requires_blocking_pool(action) {
                 let state = state.clone();
                 let args = args.clone();
                 let sid = mcp_session_id.map(str::to_owned);
-                if action == "input" {
-                    crate::pty::run_bounded_pty_input(move || {
-                        Ok(handle_session(&state, &args, sid.as_deref()))
-                    })
-                    .await
-                    .unwrap_or_else(|error| serde_json::json!({"error": error}))
-                } else {
-                    run_blocking_handler(move || handle_session(&state, &args, sid.as_deref()))
-                        .await
-                }
+                run_blocking_handler(move || handle_session(&state, &args, sid.as_deref())).await
             } else {
                 handle_session(state, args, mcp_session_id)
             }
@@ -990,6 +1062,32 @@ pub(crate) fn add_result_envelope(result: &mut serde_json::Value) {
     result["cacheScope"] = serde_json::json!("private");
 }
 
+/// Serialize the tools array directly into the response and measure its byte span.
+fn encode_tools_list(
+    id: &serde_json::Value,
+    tools: &serde_json::Value,
+    modern: bool,
+) -> serde_json::Result<(Vec<u8>, u64)> {
+    let mut body = b"{\"jsonrpc\":\"2.0\",\"id\":".to_vec();
+    serde_json::to_writer(&mut body, id)?;
+    body.extend_from_slice(b",\"result\":{\"tools\":");
+    let start = body.len();
+    serde_json::to_writer(&mut body, tools)?;
+    let catalogue_bytes = (body.len() - start) as u64;
+    if modern {
+        let mut metadata = serde_json::Value::Object(serde_json::Map::new());
+        add_result_envelope(&mut metadata);
+        for (key, value) in metadata.as_object().expect("metadata is an object") {
+            body.push(b',');
+            serde_json::to_writer(&mut body, key)?;
+            body.push(b':');
+            serde_json::to_writer(&mut body, value)?;
+        }
+    }
+    body.extend_from_slice(b"}}");
+    Ok((body, catalogue_bytes))
+}
+
 /// Agree on a protocol revision: the client's own when we support it, otherwise
 /// [`DEFAULT_PROTOCOL_VERSION`]. Echoing an unsupported version back would be a
 /// promise we cannot keep; answering our own version to a client that named a
@@ -1033,7 +1131,7 @@ pub(super) async fn mcp_post(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     user_auth: Option<axum::Extension<super::guards::UserAuthenticated>>,
     headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
+    Json(mut body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     let method = body["method"].as_str().unwrap_or("");
     let id = body.get("id").cloned().unwrap_or(serde_json::Value::Null);
@@ -1219,6 +1317,11 @@ pub(super) async fn mcp_post(
         }
 
         "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "notifications/cancelled" if body["jsonrpc"] == "2.0" && body.get("id").is_none() => {
+            // Acknowledge receipt only; leave the original request and its
+            // upstream outcome untouched.
+            StatusCode::ACCEPTED.into_response()
+        }
 
         // Standard MCP liveness request. The bridge uses this instead of
         // rebuilding and serializing the complete tools/list payload every
@@ -1271,25 +1374,26 @@ pub(super) async fn mcp_post(
                 .await;
             let tools =
                 merged_tool_definitions(&state, list_session_id, request_meta_client_name(&body));
+            let (encoded, catalogue_bytes) = match encode_tools_list(
+                &id,
+                &tools,
+                request_is_modern_lifecycle(&headers, &body),
+            ) {
+                Ok(encoded) => encoded,
+                Err(error) => return super::err_500(&error.to_string()),
+            };
             if state.config.read().mcp_usage_rollup_enabled {
                 state.mcp.usage_rollup.record_catalogue(
                     usage_client_kind(&state, &headers, &body, list_session_id),
                     super::caller_role::rollup_role(&state, list_session_id),
-                    serde_json::to_string(&tools).map_or(0, |text| text.len() as u64),
+                    catalogue_bytes,
                 );
             }
-            let mut result = serde_json::json!({ "tools": tools });
-            // Withheld from the legacy revision, which has no such fields and
-            // no reader for them.
-            if request_is_modern_lifecycle(&headers, &body) {
-                add_result_envelope(&mut result);
-            }
-            let response = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result
-            });
-            let mut resp = Json(response).into_response();
+            let mut resp = (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                encoded,
+            )
+                .into_response();
             if let Some(sid) = headers
                 .get(MCP_SESSION_HEADER)
                 .and_then(|v| v.to_str().ok())
@@ -1325,20 +1429,19 @@ pub(super) async fn mcp_post(
                 );
             }
 
-            let params = body
-                .get("params")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
+            let params = &body["params"];
             let audit = super::mcp_call_audit::Call::start(
                 &state,
-                &params,
+                params,
                 state.config.read().mcp_call_audit_enabled,
             );
             let tool_name = params["name"].as_str().unwrap_or("").to_string();
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or(serde_json::json!({}));
+            let arguments = body
+                .get_mut("params")
+                .and_then(serde_json::Value::as_object_mut)
+                .and_then(|params| params.remove("arguments"));
+            let empty_args = serde_json::Value::Object(Default::default());
+            let args = arguments.as_ref().unwrap_or(&empty_args);
             let managed_parent_cwd = managed_parent_cwd_from_header(
                 &state,
                 session_id_str.as_deref(),
@@ -1355,12 +1458,16 @@ pub(super) async fn mcp_post(
                 // Resolving the allowlist reads and parses repo-settings.json from
                 // disk. Only a proxied call consults it, so a native call must not
                 // pay for it.
-                let result = guard_secret_inspection(&state, &tool_name, &args, async {
+                let result = guard_secret_inspection(&state, &tool_name, args, async {
                     let allowed = resolve_allowed_upstreams(&state, session_id_str.as_deref());
                     match state
                         .mcp
                         .upstream_registry
-                        .proxy_tool_call_for_repo(&tool_name, args.clone(), allowed.as_deref())
+                        .proxy_tool_call_for_repo(
+                            &tool_name,
+                            std::borrow::Cow::Borrowed(args),
+                            allowed.as_deref(),
+                        )
                         .await
                     {
                         Ok(v) => mark_upstream_tool_result(v),
@@ -1379,7 +1486,7 @@ pub(super) async fn mcp_post(
                     &state,
                     caller,
                     &tool_name,
-                    &args,
+                    args,
                     session_id_str.as_deref(),
                     managed_parent_cwd.as_deref(),
                 ))
@@ -1387,9 +1494,14 @@ pub(super) async fn mcp_post(
                 let is_error = tool_result_is_error(&result);
                 (result, is_error)
             };
-            let mut tool_result = format_tool_call_result(&result, is_error);
+            let invalid_arguments = result["code"] == "invalid_arguments";
+            let audit_effect = audit.result_effect(&result);
+            let mut tool_result = format_tool_call_result(result, is_error);
             if state.config.read().mcp_usage_rollup_enabled {
-                let (name, call_args) = super::mcp_call_audit::call_target(&params);
+                let (name, call_args) = super::mcp_call_audit::call_target(
+                    &tool_name,
+                    arguments.as_ref().unwrap_or(&serde_json::Value::Null),
+                );
                 state
                     .mcp
                     .usage_rollup
@@ -1405,11 +1517,11 @@ pub(super) async fn mcp_post(
                         response_bytes: super::mcp_call_audit::response_text_bytes(&tool_result)
                             as u64,
                         application_error: is_error,
-                        invalid_arguments: result["code"] == "invalid_arguments",
+                        invalid_arguments,
                     });
                 state.mcp.usage_rollup.flush_if_due();
             }
-            audit.finish(&result, &tool_result);
+            audit.finish(audit_effect, &tool_result);
             if request_is_modern_lifecycle(&headers, &body) {
                 // A completed 2026-07-28 tool call has this discriminator,
                 // including tool-level errors. Preserve any discriminator an
@@ -1420,11 +1532,7 @@ pub(super) async fn mcp_post(
                     .entry("resultType")
                     .or_insert_with(|| serde_json::json!("complete"));
             }
-            let response = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": tool_result
-            });
+            let response = tool_call_envelope(id, tool_result);
             let mut resp = Json(response).into_response();
             if let Some(sid) = headers
                 .get(MCP_SESSION_HEADER)

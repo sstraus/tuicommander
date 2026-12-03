@@ -10,6 +10,40 @@ Five GitHub Actions workflows compile Rust:
 | [`nightly.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/nightly.yml) | push to `nightly`, manual dispatch | the rolling `nightly` release |
 | [`audit.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/audit.yml) | Monday 09:00 UTC | nothing — a prebuilt `cargo-audit` runs the advisory scan; accepted advisories live in `src-tauri/.cargo/audit.toml` |
 
+## macOS Nextest recovery pilot
+
+`macos-nextest-pilot.yml` is a manual, non-required workflow. It builds one
+native macOS ARM64 archive for the selected commit and runs four independent
+partitions from that artifact. The partitions verify the commit and payload
+checksums before starting Nextest. They use the archived fixtures and relay
+without rebuilding them. The result job requires all four partitions to pass.
+
+After the workflow is available for dispatch, run it on a disposable revision.
+Interrupt one partition, rerun that job, and confirm it downloads the original
+archive without rebuilding. Compare the four partition inventories with the
+full suite before making this a required check. If the archive has expired,
+rerun the producer and its consumers. See the
+[release recovery checklist](../release-checklist.md#implement-resumable-native-ci).
+
+## Windows build cache experiment
+
+`windows-build-benchmark.yml` is a manual experiment, separate from the required
+CI jobs. It compiles the same public snapshot on two Windows runners: first
+without a restored target directory, then with `C:/t` restored under an exact,
+run-scoped key. Check both jobs recorded the same runner image, commit and tool
+versions before comparing them. Compare cold compile against restore, native
+cache cleanup and warm compile. Record cache upload separately as the cost to
+seed the cache. The final step runs the full suite with its fixtures; it is not a pure test
+runtime measurement because Nextest can still invoke Cargo and fixture setup.
+
+Do not reuse the benchmark key in regular CI. If the result justifies adoption,
+have a trusted default-branch build save the compatible Windows build cache and
+have candidate jobs restore it before Cargo. Use the same target directory and
+key inputs (target, toolchains, build profile, features, lockfile and native
+build configuration). A cache miss in regular CI must fall back to a full build;
+a cache hit must not replace a check or skip tests. The benchmark itself must be
+on the public default branch before it can be dispatched there.
+
 ## Frontend test shards
 
 CI runs frontend checks once and Vitest on four independent `ubuntu-22.04`
@@ -111,41 +145,46 @@ builds can publish even if every desktop build fails. `tauri-action` reuses the
 release with that tag and alone writes `latest.json`; daemon uploads contain only
 `tuic-remote` and `tuic-bridge` binaries.
 
-## Nightly macOS build budget
+### Reruns keep the release (story 3161-17af)
 
-The nightly macOS Tauri step has a 90-minute limit inside a 105-minute job.
-Linux and Windows retain their 60-minute step and 90-minute job limits.
-The version-tag release workflow is unchanged.
+On attempt 2 or later, `cleanup` keeps a `nightly` release published after the
+run started, because jobs that passed already uploaded to it. It replaces an
+older release and recreates a missing one. GitHub reruns `cleanup` only for
+"Re-run all jobs" or when `cleanup` failed. A failed nightly needs a manual
+"Re-run failed jobs": a job cannot rerun its own run while that run is in
+progress. `.github/workflows/tests/test-nightly-release-cleanup.py` checks the rule.
 
-### Duration evidence (story 2449-758d)
+## Nightly build limits
 
-| Nightly run / macOS job | Cargo target cache | Tauri step | Main Cargo build |
-|---|---|---:|---:|
-| `40293763128` / `121474831042` (last green) | Restored about 986 MB | 32m28s | 30m04s |
-| `40267929758` / `121394367658` (earlier cold green) | Not found | 50m34s | 47m14s |
-| `40706484667` / `122880064054` (failed) | Not found | Cancelled at 60m01s | Did not finish |
+| Desktop leg | Tauri step | Job |
+|---|---:|---:|
+| macOS ARM64, Windows x64, Linux x64 | 90 min | 105 min |
+| Linux ARM64 | 60 min | 90 min |
 
-All three used Rust 1.99.1 and runner image `20261013.0424.1`
-(`macos-26-arm64`). The failed run spent 45 seconds on job setup. Within the
-Tauri step, the frontend finished at 14:31:32 UTC and both sidecars finished
-by 14:32:26. The main Cargo build then ran until cancellation at 15:30:53,
-without reaching application bundling, signing or notarization. Its last
-compiler log line was at 14:44:17. sccache reported zero Rust hits and 863 Rust
-misses, compared with 14 Rust misses in the last green run. The earlier cold
-green also had 863 Rust misses. The last green needed about 96 seconds after
-Cargo completed for packaging, notarization and upload.
+The 90-minute steps give a cold build (no Cargo target cache) 50% over the old
+60-minute limit. The Actions cache is full (10.99 GB on 2026-11-23), so the Cargo
+target cache is often evicted between nightlies. sccache cannot cache the
+version-stamped `tuicommander` crate and its thin-LTO link (about 39 of the
+44 Cargo minutes on Windows in run `45135610243`). The version-tag release
+workflow is unchanged.
 
-This proves a cold build exceeded the old step limit; it does not prove whether
-the final quiet period was slow optimization/linking or a compiler hang. The
-90-minute step gives 50% more time than the exhausted 60-minute budget. The
-105-minute job reserves another 15 minutes for setup and post actions. These
-are bounded allowances, not a measured completion time for the failed commit.
-The next nightly must confirm completion and asset publication; a local build
-cannot prove the hosted runner's elapsed time.
+Measured Tauri step durations:
 
-The `retry-failed` job did not run a second build: its log says
-`run 40706484667 cannot be rerun; This workflow is already running`.
-That separate retry limitation is not evidence of a second build timeout.
+| Leg | Run / attempt | Cargo target cache | Tauri step |
+|---|---|---|---:|
+| Windows x64 | `45135610243` / 1 | Not found | Cancelled at 60m01s |
+| Windows x64 | `45135610243` / 2 | Not found | 47m39s |
+| Windows x64 | `43585255784` / 1 | Not found | 53m14s |
+| Windows x64 | `41352790040` / 1 | Not found | 52m38s |
+| Windows x64 | `41289223086`-`43591038382` (5 runs) | Restored | 36m49s-43m48s |
+| Linux x64 | `45135610243` / 1 | Not found | 52m12s |
+| Linux x64 | `41289223086`-`43591038382` (5 runs) | Not checked | 27m24s-36m30s |
+| Linux ARM64 | `45135610243` / 1 | Not found | 49m06s |
+| macOS ARM64 | `40706484667` | Not found | Cancelled at 60m01s |
+| macOS ARM64 | `40267929758` | Not found | 50m34s |
+| macOS ARM64 | `40293763128` | Restored | 32m28s |
+
+Only run `45135610243` builds with `--features vulkan`.
 
 ## The Rust toolchain is pinned
 
@@ -277,6 +316,11 @@ installs Nextest and already has the compiled test binaries. The check retains
 its positive fixture-consumer and negative non-consumer assertions.
 
 ## macOS CI test compilation
+
+The macOS and Windows jobs use the same compiler cache settings and native
+compiler flags for the early desktop checks, Clippy and tests. This lets the
+first checks populate the compiler cache without changing which targets or
+features CI verifies. Cargo still builds distinct feature graphs and profiles.
 
 The macOS cross-platform job has a 90-minute timeout. On `9a49ff1cb`, Clippy
 finished in 9m27s and the test build took 67m17s. Nextest fixture setup then

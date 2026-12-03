@@ -161,7 +161,7 @@ pub(crate) fn resolve_target(
         .get(session_id)
         .and_then(|s| s.agent_type.clone())
         .ok_or("no agent is running in this terminal")?;
-    match agent_type.as_str() {
+    match agent_type.as_ref() {
         "claude" => resolve_claude(state, session_id),
         "codex" => resolve_codex(state, session_id),
         "ego" => resolve_ego(state, session_id),

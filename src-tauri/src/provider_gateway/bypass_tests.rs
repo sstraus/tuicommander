@@ -99,6 +99,6 @@ fn no_production_reqwest_send_to_github_hosts_outside_the_gateway() {
     );
     for (path, reason) in ALLOWED {
         assert!(root.join(path).exists(), "allow-list entry {path} is gone");
-        assert!(!reason.is_empty());
+        assert_ne!(reason, "", "allow-list entry {path} has no reason");
     }
 }
