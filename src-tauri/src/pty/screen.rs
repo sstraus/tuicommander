@@ -1769,6 +1769,15 @@ pub(super) fn is_script_interpreter(name: &str) -> bool {
     )
 }
 
+/// The agent named by a process's `argv[0]`, when it names one. Used only when the
+/// executable path is unreadable (unlinked image, sandbox denial), where the kernel name
+/// alone may be truncated or a version number.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn agent_from_argv0(pid: u32) -> Option<String> {
+    let argv0 = crate::process_env::read_process_argv0(pid)?;
+    classify_agent_name_or_path(&argv0).map(str::to_string)
+}
+
 /// Look up the process name for a given PID using OS-native syscalls.
 /// On macOS uses `proc_pidpath` with a current-name fallback for unlinked images;
 /// on Linux resolves `/proc/{pid}/exe` with a comm fallback.
@@ -1776,14 +1785,12 @@ pub(super) fn is_script_interpreter(name: &str) -> bool {
 #[cfg(target_os = "macos")]
 pub(crate) fn process_name_from_pid(pid: u32) -> Option<String> {
     // `proc_pidpath`, shared with the process-tree snapshot. An updater can unlink a live
-    // image, making the path lookup fail with ENOENT; fall back to the current kernel name
-    // (`proc_name`) rather than a cached pre-exec agent identity.
-    let path_buf;
+    // image, and a sandbox can deny the lookup; either makes the path unavailable. Fall back
+    // to the current kernel name (`proc_name`) rather than a cached pre-exec agent identity.
+    // A non-UTF-8 path is decoded lossily so it still reaches classification instead of
+    // silently ending the lookup.
     let path = match tuic_core::process_info::exe(pid) {
-        Some(p) => {
-            path_buf = p;
-            path_buf.to_str()?.to_string()
-        }
+        Some(p) => p.to_string_lossy().into_owned(),
         None => {
             let mut buf = [0u8; libc::MAXPATHLEN as usize];
             // SAFETY: proc_name writes at most buf.len() bytes into this stack buffer.
@@ -1792,7 +1799,17 @@ pub(crate) fn process_name_from_pid(pid: u32) -> Option<String> {
             if ret <= 0 {
                 return None;
             }
-            std::str::from_utf8(&buf[..ret as usize]).ok()?.to_string()
+            let name = String::from_utf8_lossy(&buf[..ret as usize]).into_owned();
+            // The kernel name is short and can be a version number (a native Claude install
+            // runs a numeric executable), so it cannot always name the agent. argv[0] keeps
+            // the name the user launched; use it only to recognise an agent, never to rename
+            // an ordinary process.
+            if classify_agent_name_or_path(&name).is_none()
+                && let Some(agent) = agent_from_argv0(pid)
+            {
+                return Some(agent);
+            }
+            name
         }
     };
     let path = path.as_str();
@@ -1829,6 +1846,12 @@ pub(crate) fn process_name_from_pid(pid: u32) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())?;
+    // Readlink denied and a numeric/version comm: argv[0] may still name the agent.
+    if classify_agent_name_or_path(&comm).is_none()
+        && let Some(agent) = agent_from_argv0(pid)
+    {
+        return Some(agent);
+    }
     // See the macOS arm: an npm-installed agent CLI reports its interpreter here,
     // so fall back to argv[0] to recover the tool's own name.
     if is_script_interpreter(&comm)

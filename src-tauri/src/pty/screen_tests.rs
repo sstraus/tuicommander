@@ -2435,3 +2435,30 @@ fn ego_startup_composer_delivers_initial_prompt_with_pending_mail() {
         "mail must not overtake the initial brief"
     );
 }
+
+/// Catches: an agent whose executable path is unreadable (sandbox denial, unlinked image) and
+/// whose kernel name cannot identify it (a native Claude install runs a numeric executable)
+/// staying unclassified even though argv[0] still carries the name the user launched.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn agent_from_argv0_names_the_launched_agent_not_the_kernel_name() {
+    let mut child = std::process::Command::new("/bin/bash")
+        .args(["-c", "exec -a codex sleep 30"])
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    // `exec` replaces the shell in place; wait until the new image reports its argv[0].
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let found = loop {
+        if let Some(agent) = super::screen::agent_from_argv0(pid) {
+            break Some(agent);
+        }
+        if std::time::Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(found.as_deref(), Some("codex"));
+}
