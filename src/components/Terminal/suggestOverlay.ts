@@ -272,7 +272,7 @@ export function continuationRowsAfterSuggest(
 			if (text.includes("[")) open = false;
 		} else if (
 			!open ||
-			i > anchorIndex + MAX_TAIL_ROWS ||
+			hidden.length - softRows >= MAX_TAIL_ROWS ||
 			(row.text.includes("[") && !closes) ||
 			(!row.isWrapped && startsNewBlock(row.text))
 		) {

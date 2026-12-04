@@ -177,6 +177,19 @@ describe("continuationRowsAfterSuggest", () => {
 		expect(continuationRowsAfterSuggest(0, 3, get)).toEqual([1, 2]);
 	});
 
+	it("counts only rows the agent wrapped towards the bound", () => {
+		const screen = (agentRows: number): Array<[string, boolean]> => [
+			["suggest: [ A |", false],
+			...Array.from({ length: 8 }, (): [string, boolean] => ["B |", true]),
+			...Array.from({ length: agentRows - 1 }, (): [string, boolean] => ["  C |", false]),
+			["  D ]", false],
+		];
+		const all = (last: number) => Array.from({ length: last }, (_, i) => i + 1);
+		expect(continuationRowsAfterSuggest(0, 10, rows(screen(1)))).toEqual(all(9));
+		expect(continuationRowsAfterSuggest(0, 17, rows(screen(8)))).toEqual(all(16));
+		expect(continuationRowsAfterSuggest(0, 18, rows(screen(9)))).toEqual(all(8));
+	});
+
 	it("hides an indented item that starts with a prompt or bullet glyph", () => {
 		const get = rows([
 			["● suggest: [ Run tests | Open Settings", false],
