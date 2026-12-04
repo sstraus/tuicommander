@@ -190,6 +190,31 @@ describe("continuationRowsAfterSuggest", () => {
 		expect(continuationRowsAfterSuggest(0, 18, rows(screen(9)))).toEqual(all(8));
 	});
 
+	it("does not count terminal wraps of an agent row towards the bound", () => {
+		const get = rows([
+			["suggest: [ A |", false],
+			["  C |", false],
+			...Array.from({ length: 7 }, (): [string, boolean] => ["B |", true]),
+			["  D ]", false],
+		]);
+		expect(continuationRowsAfterSuggest(0, 10, get)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+		// Every agent row wrapped once by the terminal: the bound still applies to the agent rows.
+		const screen = (agentRows: number): Array<[string, boolean]> => [
+			["suggest: [ A |", false],
+			...Array.from(
+				{ length: agentRows - 1 },
+				(): Array<[string, boolean]> => [
+					["  C |", false],
+					["B |", true],
+				],
+			).flat(),
+			["  D ]", false],
+		];
+		const all = (last: number) => Array.from({ length: last }, (_, i) => i + 1);
+		expect(continuationRowsAfterSuggest(0, 16, rows(screen(8)))).toEqual(all(15));
+		expect(continuationRowsAfterSuggest(0, 18, rows(screen(9)))).toEqual([]);
+	});
+
 	it("hides an indented item that starts with a prompt or bullet glyph", () => {
 		const get = rows([
 			["● suggest: [ Run tests | Open Settings", false],

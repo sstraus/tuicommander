@@ -239,7 +239,8 @@ function startsNewBlock(text: string): boolean {
  *
  * Rows the terminal itself wrapped are part of the anchor's line and always
  * hidden. Rows the agent wrapped look like any other row, so they need bounds: at
- * most [`MAX_TAIL_ROWS`] rows, up to the `]` or the next blank row. If a new block
+ * most [`MAX_TAIL_ROWS`] rows, up to the `]` or the next blank row. Rows the
+ * terminal wrapped from them belong to their line and do not count. If a new block
  * or another bracket pair comes first, the token was cut off and they stay visible.
  * A recap cut off before its `]` would else hide everything down to the next `]`
  * on screen, the agent's input box included.
@@ -261,6 +262,9 @@ export function continuationRowsAfterSuggest(
 	const hidden: number[] = [];
 	// Leading rows of `hidden` that the terminal wrapped from the anchor's line.
 	let softRows = 0;
+	// Rows in `hidden` that the agent wrapped. Only these count towards the bound:
+	// rows the terminal wrapped from them are part of their line.
+	let agentRows = 0;
 	for (let i = anchorIndex + 1; ; i++) {
 		const row = i < totalRows ? getRow(i) : null;
 		if (!row || (!row.isWrapped && row.text.trim() === "")) return hidden;
@@ -272,13 +276,13 @@ export function continuationRowsAfterSuggest(
 			if (text.includes("[")) open = false;
 		} else if (
 			!open ||
-			hidden.length - softRows >= MAX_TAIL_ROWS ||
 			(row.text.includes("[") && !closes) ||
-			(!row.isWrapped && startsNewBlock(row.text))
+			(!row.isWrapped && (agentRows >= MAX_TAIL_ROWS || startsNewBlock(row.text)))
 		) {
 			return hidden.slice(0, softRows);
 		}
 		hidden.push(i);
+		if (!row.isWrapped) agentRows++;
 		if (closes) return hidden;
 	}
 }
