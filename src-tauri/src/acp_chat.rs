@@ -241,7 +241,7 @@ async fn inherit(state: &Arc<AppState>, source: &str, target: &str) -> Result<()
 pub(crate) async fn fork(
     state: &Arc<AppState>,
     connection_id: crate::acp::AcpConnectionId,
-    session_id: agent_client_protocol::schema::v1::SessionId,
+    session_id: crate::acp::schema::SessionId,
     authority: AcpSessionAuthority,
     at_message_id: Option<String>,
 ) -> Result<crate::acp::AcpAttachmentSnapshot, AcpClientError> {
@@ -263,11 +263,12 @@ pub(crate) async fn fork(
 pub(crate) async fn compact(
     state: &Arc<AppState>,
     connection_id: crate::acp::AcpConnectionId,
-    session_id: agent_client_protocol::schema::v1::SessionId,
+    session_id: crate::acp::schema::SessionId,
     request_id: uuid::Uuid,
 ) -> Result<crate::acp::EgoCompactResponse, AcpClientError> {
-    let source = session_id.to_string();
-    let result = state
+    // On ACP v2 the session keeps its id through a compaction, so its saved
+    // launch already belongs to the conversation that continues.
+    state
         .acp
         .compact(
             connection_id,
@@ -276,12 +277,7 @@ pub(crate) async fn compact(
                 request_id,
             },
         )
-        .await?;
-    // A failed publication produces no successor to persist.
-    if !result.publication.retry_safe() {
-        inherit(state, &source, &result.target_session_id.to_string()).await?;
-    }
-    Ok(result)
+        .await
 }
 
 /// Registered peers of every AI Chat: daily chats per workspace and custom conversations.
@@ -304,7 +300,14 @@ mod tests {
         let dir = tempfile::TempDir::new_in(tuic_test_support::test_temp_root()).unwrap();
         for (source, target) in [
             (format!("{scenario}.jsonl"), "scenario.jsonl"),
-            ("ego-initialize.json".into(), "ego-initialize.json"),
+            (
+                "ego-0.4.23-v2-initialize.json".into(),
+                "ego-0.4.23-v2-initialize.json",
+            ),
+            (
+                "ego-0.4.21-v2-initialize.json".into(),
+                "ego-0.4.21-v2-initialize.json",
+            ),
             (
                 "ego-profile-ceiling.json".into(),
                 "ego-profile-ceiling.json",
@@ -341,7 +344,7 @@ mod tests {
         );
         std::fs::write(
             dir.path().join("expected-master-prompt.txt"),
-            crate::acp::AI_CHAT_PRESENTATION_INSTRUCTIONS,
+            crate::acp::AI_CHAT_DEFAULT_INSTRUCTIONS,
         )
         .unwrap();
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
@@ -351,6 +354,15 @@ mod tests {
         (dir, state)
     }
 
+    /// The recorded `repo-profile-ceiling` scenario names the opt-in http MCP
+    /// entry, so these tests run the loopback listener it points at.
+    async fn serve_http_mcp(state: &Arc<AppState>) {
+        crate::mcp_http::acp_mcp::install(state);
+        crate::acp::serve_mcp_bridge(state.acp.mcp_bridge())
+            .await
+            .expect("bind the loopback MCP listener");
+    }
+
     /// Catches: custom or default chat creation bypasses the repo ceiling core,
     /// or drops ego's recorded clamp warnings from the returned connection.
     #[tokio::test]
@@ -358,6 +370,7 @@ mod tests {
         for profile in [Some("conversation-profile".to_string()), None] {
             let (dir, state) = profile_fixture("repo-profile-ceiling");
             let _config = crate::config::set_config_dir_override(dir.path().join("config"));
+            serve_http_mcp(&state).await;
             std::fs::write(
                 dir.path().join("expected-profile.txt"),
                 profile.as_deref().unwrap_or("machine"),
@@ -402,6 +415,7 @@ mod tests {
     async fn custom_chat_master_prompt_reaches_new_process_only() {
         let (dir, state) = profile_fixture("repo-profile-ceiling");
         let _config = crate::config::set_config_dir_override(dir.path().join("config"));
+        serve_http_mcp(&state).await;
         state.config.write().ai_chat_master_prompt =
             "Delegate investigations.\nReturn to chat.".into();
         std::fs::write(dir.path().join("expected-profile.txt"), "machine").unwrap();
@@ -409,7 +423,7 @@ mod tests {
             dir.path().join("expected-master-prompt.txt"),
             format!(
                 "{}\n\nAI Chat master instructions:\nDelegate investigations.\nReturn to chat.",
-                crate::acp::AI_CHAT_PRESENTATION_INSTRUCTIONS
+                crate::acp::AI_CHAT_DEFAULT_INSTRUCTIONS
             ),
         )
         .unwrap();
@@ -480,6 +494,10 @@ mod tests {
             assert!(instructions.contains("fenced code blocks with the `mermaid` language tag"));
             assert!(instructions.contains("prefer Mermaid over ASCII diagrams"));
             assert!(instructions.contains("Use diagrams only when useful"));
+            assert!(instructions.contains("delegate through TUICommander"));
+            assert!(
+                instructions.contains("Do not present an internal task ID as a terminal session")
+            );
             if text.is_empty() {
                 assert!(!instructions.contains("AI Chat master instructions:"));
             } else {
@@ -585,7 +603,7 @@ mod tests {
                 "--profile",
                 "coordinator",
                 "--append-system",
-                crate::acp::AI_CHAT_PRESENTATION_INSTRUCTIONS,
+                crate::acp::AI_CHAT_DEFAULT_INSTRUCTIONS,
             ]
         );
         let other = resolve(&state, &ChatOpenRequest::default()).await.unwrap();

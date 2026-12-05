@@ -3,14 +3,29 @@
 use std::path::Path;
 
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::state::AgentMessage;
 
 pub(crate) const RETAINED_MESSAGES: i64 = 1000;
 const MAX_SUBSCRIPTIONS: i64 = 32;
+pub(crate) const WORKFLOW_FILTER: &str = "workflow";
+
 const MATCH_FILTER: &str = "(?3='all' OR (?3='actionable' AND kind!='routine') OR kind=?3 OR (?3 IN ('exit','failure') AND kind='exit_failure'))";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorkflowMailAcceptance {
+    Accepted,
+    Duplicate,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorkflowMailFailure {
+    Conflict,
+    Storage(String),
+}
 
 #[derive(Default)]
 pub(crate) struct MailSubscriptions {
@@ -20,13 +35,8 @@ pub(crate) struct MailSubscriptions {
 }
 
 fn open(path: &Path) -> Result<Connection, String> {
-    let connection =
-        Connection::open(path.join("mail-subscriptions.db")).map_err(|e| e.to_string())?;
-    connection
-        .busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
+    let connection = crate::db::open(&path.join(crate::db::MAIL_DB))?;
     connection.execute_batch("
-        PRAGMA journal_mode=WAL;
         PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS mail_heads(recipient TEXT PRIMARY KEY, head INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS mail_events(
@@ -37,6 +47,11 @@ fn open(path: &Path) -> Result<Connection, String> {
             recipient TEXT NOT NULL, id TEXT NOT NULL, filter TEXT NOT NULL,
             ack INTEGER NOT NULL DEFAULT 0, offered INTEGER NOT NULL DEFAULT 0, batch_end INTEGER NOT NULL DEFAULT 0, missed INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(recipient,id));
+        -- Receipts deliberately have no foreign key to prunable mail rows.
+        CREATE TABLE IF NOT EXISTS workflow_mail_receipts(
+            run_id TEXT NOT NULL, event_sequence INTEGER NOT NULL,
+            recipient TEXT NOT NULL, content_sha256 BLOB NOT NULL,
+            PRIMARY KEY(run_id,event_sequence));
     ").map_err(|e| e.to_string())?;
     Ok(connection)
 }
@@ -92,15 +107,15 @@ impl MailSubscriptions {
     pub(crate) fn append(&self, path: &Path, recipient: &str, message: &AgentMessage) {
         let result = self.with_connection(path, |connection| {
             let tx = connection.transaction().map_err(|e| e.to_string())?;
-            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM mail_events WHERE recipient=?1 AND id=?2)", params![recipient, message.id], |r| r.get(0)).map_err(|e| e.to_string())?;
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mail_events WHERE recipient=?1 AND id=?2)",
+                    params![recipient, message.id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
             if !exists {
-                tx.execute("INSERT INTO mail_heads VALUES(?1,1) ON CONFLICT(recipient) DO UPDATE SET head=head+1", [recipient]).map_err(|e| e.to_string())?;
-                let head: i64 = tx.query_row("SELECT head FROM mail_heads WHERE recipient=?1", [recipient], |r| r.get(0)).map_err(|e| e.to_string())?;
-                let body = serde_json::to_string(message).map_err(|e| e.to_string())?;
-                tx.execute("INSERT INTO mail_events VALUES(?1,?2,?3,?4,?5)", params![recipient, head, message.id, event_kind(message), body]).map_err(|e| e.to_string())?;
-                let eviction_filter = MATCH_FILTER.replace("?3", "mail_subscriptions.filter");
-                tx.execute(&format!("UPDATE mail_subscriptions SET missed=missed+(SELECT COUNT(*) FROM mail_events WHERE recipient=?1 AND seq<=?2 AND seq>mail_subscriptions.ack AND {eviction_filter}) WHERE recipient=?1"), params![recipient,head.saturating_sub(RETAINED_MESSAGES).max(0)]).map_err(|e| e.to_string())?;
-                tx.execute("DELETE FROM mail_events WHERE recipient=?1 AND seq<=?2", params![recipient, head.saturating_sub(RETAINED_MESSAGES).max(0)]).map_err(|e| e.to_string())?;
+                insert_mail_event(&tx, recipient, message, event_kind(message))?;
             }
             tx.commit().map_err(|e| e.to_string())
         });
@@ -108,6 +123,68 @@ impl MailSubscriptions {
             tracing::error!(source="agent_msg", %error, "Durable mail journal append failed");
             *self.append_error.lock() = Some(error);
         }
+    }
+
+    /// Journal-only effect. Pass the key from a persisted workflow intent and
+    /// its run's exact verified initiating session, never an alias or a live
+    /// route. The caller must render the same content bytes on every retry.
+    /// Accepted means committed, not delivered; Duplicate does not imply the
+    /// body is still retained. Storage errors are safe to retry with the same inputs.
+    pub(crate) fn accept_workflow_event(
+        &self,
+        path: &Path,
+        run_id: &str,
+        event_sequence: i64,
+        initiating_session: &str,
+        content: &str,
+    ) -> Result<WorkflowMailAcceptance, WorkflowMailFailure> {
+        // Only the caller-controlled content is hashed. Sender and ID are
+        // derived here, and the timestamp is assigned once at acceptance.
+        let digest = Sha256::digest(content.as_bytes());
+        self.with_connection(path, |connection| {
+            // Reserve the writer before the receipt read, including with
+            // another connection to the same SQLite file.
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            let receipt: Option<(String, Vec<u8>)> = tx
+                .query_row(
+                    "SELECT recipient, content_sha256 FROM workflow_mail_receipts
+                     WHERE run_id=?1 AND event_sequence=?2",
+                    params![run_id, event_sequence],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some((recipient, saved_digest)) = receipt {
+                return Ok(
+                    if recipient == initiating_session && saved_digest == digest[..] {
+                        Ok(WorkflowMailAcceptance::Duplicate)
+                    } else {
+                        Err(WorkflowMailFailure::Conflict)
+                    },
+                );
+            }
+            tx.execute(
+                "INSERT INTO workflow_mail_receipts(run_id,event_sequence,recipient,content_sha256)
+                 VALUES (?1,?2,?3,?4)",
+                params![run_id, event_sequence, initiating_session, &digest[..]],
+            )
+            .map_err(|e| e.to_string())?;
+            let message = AgentMessage {
+                id: format!("tuic-workflow-{run_id}:{event_sequence}"),
+                from_tuic_session: "tuic".into(),
+                from_name: "tuic".into(),
+                content: content.into(),
+                timestamp: crate::db::retention::now_ms() as u64,
+                report: None,
+                delivered_via_channel: false,
+            };
+            insert_mail_event(&tx, initiating_session, &message, WORKFLOW_FILTER)?;
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(Ok(WorkflowMailAcceptance::Accepted))
+        })
+        .map_err(WorkflowMailFailure::Storage)?
     }
 
     /// One validation and transaction boundary for every transport.
@@ -126,10 +203,20 @@ impl MailSubscriptions {
             return (error, Vec::new());
         }
         let mut observed = Vec::new();
-        match self.action_result(path, recipient, args, &mut observed) {
+        match self.action_result(path, recipient, args, &mut observed, false) {
             Ok(reply) => (reply, observed),
             Err(error) => (json!({"error":error}), Vec::new()),
         }
+    }
+
+    /// Separate authority from the request body: only the verified MCP route can
+    /// use a workflow reader, never a general subscription adapter.
+    pub(crate) fn workflow_action(&self, path: &Path, recipient: &str, args: &Value) -> Value {
+        if let Some(error) = paging_error(args) {
+            return error;
+        }
+        self.action_result(path, recipient, args, &mut Vec::new(), true)
+            .unwrap_or_else(|error| json!({"error":error}))
     }
 
     fn action_result(
@@ -138,6 +225,7 @@ impl MailSubscriptions {
         recipient: &str,
         args: &Value,
         observed: &mut Vec<String>,
+        workflow_only: bool,
     ) -> Result<Value, String> {
         let id = args["subscription_id"]
             .as_str()
@@ -159,7 +247,9 @@ impl MailSubscriptions {
             let action = args["action"].as_str().unwrap_or("");
             if action == "subscribe" {
                 let filter = args.get("filter").map(|v| v.as_str().ok_or("filter must be a string")).transpose()?.unwrap_or("actionable");
-                if !["actionable","all","exit","failure","report"].contains(&filter) { return Err("filter must be actionable, all, exit, failure or report".into()); }
+                if workflow_only {
+                    if filter != WORKFLOW_FILTER { return Err("Managed workflow subscriptions require filter=workflow".into()); }
+                } else if !["actionable","all","exit","failure","report"].contains(&filter) { return Err("filter must be actionable, all, exit, failure or report".into()); }
                 let existing: Option<String> = tx.query_row("SELECT filter FROM mail_subscriptions WHERE recipient=?1 AND id=?2", params![recipient,id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
                 if let Some(existing) = existing {
                     if existing != filter { return Err("Subscription filter is immutable; use a new subscription_id".into()); }
@@ -172,6 +262,9 @@ impl MailSubscriptions {
                 return Ok(json!({"subscription_id":id,"filter":filter,"retained_messages":RETAINED_MESSAGES,"acknowledgement":"explicit"}));
             }
             let (filter, ack, offered, batch_end, missed): (String,i64,i64,i64,i64) = tx.query_row("SELECT filter,ack,offered,batch_end,missed FROM mail_subscriptions WHERE recipient=?1 AND id=?2", params![recipient,id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(|e| e.to_string())?.ok_or("Unknown subscription_id; call subscribe first")?;
+            if workflow_only != (filter == WORKFLOW_FILTER) {
+                return Err("Unknown subscription_id for this mail scope".into());
+            }
             if action == "unsubscribe" {
                 tx.execute("DELETE FROM mail_subscriptions WHERE recipient=?1 AND id=?2", params![recipient,id]).map_err(|e| e.to_string())?;
                 tx.commit().map_err(|e| e.to_string())?;
@@ -191,7 +284,7 @@ impl MailSubscriptions {
                 // the accepted contract permits overcounting in this window.
                 tx.execute("UPDATE mail_subscriptions SET ack=MAX(ack,?3), batch_end=CASE WHEN ?3>=batch_end THEN 0 ELSE batch_end END, missed=CASE WHEN ?3>=MAX(0,COALESCE((SELECT head FROM mail_heads WHERE recipient=?1),0)-?4) THEN 0 ELSE missed END WHERE recipient=?1 AND id=?2", params![recipient,id,cursor,RETAINED_MESSAGES]).map_err(|e| e.to_string())?;
                 tx.commit().map_err(|e| e.to_string())?;
-                *observed = ids;
+                if !workflow_only { *observed = ids; }
                 return Ok(json!({"subscription_id":id,"cursor":cursor.max(ack),"acknowledged":true}));
             }
             if !["inbox","wait"].contains(&action) { return Err("Unsupported subscription action".into()); }
@@ -225,12 +318,84 @@ impl MailSubscriptions {
     }
 }
 
+// Shared insertion preserves cursor, loss accounting, and retention for both paths.
+fn insert_mail_event(
+    tx: &Transaction<'_>,
+    recipient: &str,
+    message: &AgentMessage,
+    kind: &str,
+) -> Result<(), String> {
+    tx.execute(
+        "INSERT INTO mail_heads VALUES(?1,1) ON CONFLICT(recipient) DO UPDATE SET head=head+1",
+        [recipient],
+    )
+    .map_err(|e| e.to_string())?;
+    let head: i64 = tx
+        .query_row(
+            "SELECT head FROM mail_heads WHERE recipient=?1",
+            [recipient],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let body = serde_json::to_string(message).map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO mail_events VALUES(?1,?2,?3,?4,?5)",
+        params![recipient, head, message.id, kind, body],
+    )
+    .map_err(|e| e.to_string())?;
+    let floor = head.saturating_sub(RETAINED_MESSAGES).max(0);
+    let eviction_filter = MATCH_FILTER.replace("?3", "mail_subscriptions.filter");
+    tx.execute(&format!("UPDATE mail_subscriptions SET missed=missed+(SELECT COUNT(*) FROM mail_events WHERE recipient=?1 AND seq<=?2 AND seq>mail_subscriptions.ack AND {eviction_filter}) WHERE recipient=?1"), params![recipient, floor]).map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM mail_events WHERE recipient=?1 AND seq<=?2",
+        params![recipient, floor],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Subscription cursors are not tokens for the legacy byte pager.
 pub(crate) fn paging_error(args: &Value) -> Option<Value> {
     (args.get("subscription_id").is_some()
         && (args.get("byte_budget").is_some() || args.get("continuation").is_some()))
     .then(|| json!({"error":"subscription_byte_budget_unsupported", "effect":"not_started",
         "alternative":"Use the bounded subscription batch and explicit ack; byte paging is legacy inbox only."}))
+}
+
+/// The durable row was accepted (now or on an earlier attempt). This is not
+/// evidence that the recipient read it or that an agent turn started.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorkflowMailWake {
+    InboxOnly,
+    WakeRouted,
+    WakeUnknown,
+}
+
+/// Accept and attempt a one-shot wake for the persisted, verified recipient.
+/// Call off the async executor: SQLite and a managed PTY write may block.
+/// A retry cannot tell whether the previous caller got as far as the wake.
+pub(crate) fn accept_and_wake_workflow_event(
+    state: &crate::AppState,
+    run_id: &str,
+    event_sequence: i64,
+    recipient: &str,
+    content: &str,
+) -> Result<WorkflowMailWake, WorkflowMailFailure> {
+    match state.mail_subscriptions.accept_workflow_event(
+        &state.data_dir,
+        run_id,
+        event_sequence,
+        recipient,
+        content,
+    )? {
+        WorkflowMailAcceptance::Accepted => {
+            // Wake durable subscription waits on the same exact key. The
+            // signal is a read hint, not proof that a waiter received mail.
+            state.notify_mail_subscription_change(recipient);
+            Ok(crate::pty::wake_workflow_mail(state, recipient))
+        }
+        WorkflowMailAcceptance::Duplicate => Ok(WorkflowMailWake::WakeUnknown),
+    }
 }
 
 /// Transport adapters share validation, acknowledgement and notification.
@@ -298,197 +463,5 @@ pub(crate) async fn wait(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mail(id: &str, body: &str) -> AgentMessage {
-        AgentMessage {
-            id: id.into(),
-            from_tuic_session: "child".into(),
-            from_name: "child".into(),
-            content: body.into(),
-            timestamp: 1,
-            report: None,
-            delivered_via_channel: false,
-        }
-    }
-    fn request(store: &MailSubscriptions, path: &Path, args: Value) -> Value {
-        let reply = store.action(path, "parent", &args);
-        assert!(reply.get("error").is_none(), "{reply}");
-        reply
-    }
-
-    // Catches: reconnect forgets acknowledgement, or a new arrival expands an
-    // unacknowledged batch and redelivers a previously offered RESULT.
-    #[test]
-    fn actionable_subscription_restart_preserves_ack_and_frozen_batches() {
-        let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-        let store = MailSubscriptions::default();
-        request(
-            &store,
-            dir.path(),
-            json!({"action":"subscribe","subscription_id":"pump"}),
-        );
-        store.append(dir.path(), "parent", &mail("one", "RESULT one"));
-        let first = request(
-            &store,
-            dir.path(),
-            json!({"action":"inbox","subscription_id":"pump","limit":1}),
-        );
-        store.append(dir.path(), "parent", &mail("two", "BLOCKED two"));
-        drop(store);
-        let resumed = MailSubscriptions::default();
-        let retry = request(
-            &resumed,
-            dir.path(),
-            json!({"action":"inbox","subscription_id":"pump"}),
-        );
-        assert_eq!(retry["messages"], first["messages"]);
-        request(
-            &resumed,
-            dir.path(),
-            json!({"action":"ack","subscription_id":"pump","cursor":first["cursor"]}),
-        );
-        drop(resumed);
-        let resumed = MailSubscriptions::default();
-        let second = request(
-            &resumed,
-            dir.path(),
-            json!({"action":"inbox","subscription_id":"pump","limit":1}),
-        );
-        assert_eq!(second["messages"][0]["content"], "BLOCKED two");
-        assert_eq!(second["count"], 1);
-        request(
-            &resumed,
-            dir.path(),
-            json!({"action":"ack","subscription_id":"pump","cursor":second["cursor"]}),
-        );
-        let empty = request(
-            &resumed,
-            dir.path(),
-            json!({"action":"inbox","subscription_id":"pump"}),
-        );
-        assert_eq!(empty["count"], 0);
-    }
-
-    // Catches: filtered routine evictions wake actionable clients, or overflow
-    // silently loses a matching RESULT and does not report its loss.
-    #[test]
-    fn actionable_subscription_overflow_counts_only_matching_unacknowledged_mail() {
-        let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-        let store = MailSubscriptions::default();
-        // This checks filtering at the real retention boundary, not power-loss
-        // durability. Keep every append and transaction, but avoid a full disk
-        // flush per fixture row (over 2000) on shared coverage runners.
-        store
-            .with_connection(dir.path(), |connection| {
-                connection
-                    .pragma_update(None, "synchronous", "NORMAL")
-                    .map_err(|error| error.to_string())
-            })
-            .unwrap();
-        for (id, filter) in [("pump", "actionable"), ("all", "all")] {
-            request(
-                &store,
-                dir.path(),
-                json!({"action":"subscribe","subscription_id":id,"filter":filter}),
-            );
-        }
-        for index in 0..=RETAINED_MESSAGES {
-            let mut m = mail(
-                &format!("tuic-auto-{index}"),
-                r#"{"type":"state_change","state":"idle"}"#,
-            );
-            m.from_name = "tuic".into();
-            store.append(dir.path(), "parent", &m);
-        }
-        let quiet = request(
-            &store,
-            dir.path(),
-            json!({"action":"inbox","subscription_id":"pump"}),
-        );
-        assert!(
-            !pending(&quiet),
-            "routine evictions are not actionable: {quiet}"
-        );
-        let all = request(
-            &store,
-            dir.path(),
-            json!({"action":"inbox","subscription_id":"all","limit":2}),
-        );
-        assert_eq!(all["count"], 2);
-        assert_eq!(all["has_more"], true);
-        assert_eq!(all["missed_count"], 1);
-        store.append(dir.path(), "parent", &mail("result", "RESULT retained"));
-        for index in 0..RETAINED_MESSAGES {
-            store.append(
-                dir.path(),
-                "parent",
-                &mail(&format!("later-{index}"), "later"),
-            );
-        }
-        let loss = request(
-            &store,
-            dir.path(),
-            json!({"action":"inbox","subscription_id":"pump","limit":1}),
-        );
-        assert_eq!(loss["missed_count"], 1);
-        assert_eq!(loss["messages"][0]["id"], "later-0");
-    }
-
-    // Catches: a malformed ack skips unseen mail, a peer can change a filter
-    // after consuming part of a stream, or failed exits disappear from filters.
-    #[test]
-    fn actionable_subscription_validates_ack_scope_and_failure_filters() {
-        let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-        let store = MailSubscriptions::default();
-        for filter in ["exit", "failure"] {
-            request(
-                &store,
-                dir.path(),
-                json!({"action":"subscribe","subscription_id":filter,"filter":filter}),
-            );
-        }
-        let mut failed = mail(
-            "tuic-auto-exit",
-            r#"{"type":"state_change","state":"exited","exit_code":1}"#,
-        );
-        failed.from_name = "tuic".into();
-        store.append(dir.path(), "parent", &failed);
-        for filter in ["exit", "failure"] {
-            let batch = request(
-                &store,
-                dir.path(),
-                json!({"action":"inbox","subscription_id":filter}),
-            );
-            assert_eq!(batch["messages"][0]["id"], failed.id);
-        }
-        for bad in [
-            json!({"action":"ack","subscription_id":"exit","cursor":999}),
-            json!({"action":"inbox","subscription_id":"exit","limit":0}),
-            json!({"action":"inbox","subscription_id":"exit","since":0}),
-            json!({"action":"subscribe","subscription_id":"exit","filter":"all"}),
-        ] {
-            assert!(
-                store
-                    .action(dir.path(), "parent", &bad)
-                    .get("error")
-                    .is_some()
-            );
-        }
-        let foreign = store.action(
-            dir.path(),
-            "other-peer",
-            &json!({"action":"inbox","subscription_id":"exit"}),
-        );
-        assert!(foreign.get("error").is_some());
-        assert_eq!(
-            request(
-                &store,
-                dir.path(),
-                json!({"action":"inbox","subscription_id":"exit"})
-            )["count"],
-            1
-        );
-    }
-}
+#[path = "mail_subscriptions_tests.rs"]
+mod tests;

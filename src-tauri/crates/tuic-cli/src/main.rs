@@ -571,7 +571,13 @@ fn cmd_story(action: &str, project: Option<&str>, session_id: Option<&str>) -> R
     Ok(())
 }
 
-fn cmd_open(path: Option<String>, _wait: bool, goto: Option<String>) -> Result<(), String> {
+fn cmd_open(path: Option<String>, wait: bool, goto: Option<String>) -> Result<(), String> {
+    // `--wait` would let `EDITOR="tuic open --wait"` return before anyone edited the file.
+    if wait {
+        return Err(
+            "tuic open --wait is not supported: it cannot block until the editor closes".into(),
+        );
+    }
     ipc::ensure_running().map_err(|e| e.to_string())?;
 
     let resolved = match &path {
@@ -633,7 +639,8 @@ fn cmd_open(path: Option<String>, _wait: bool, goto: Option<String>) -> Result<(
         )?;
     }
 
-    // TODO: --wait support via polling session state
+    // DEFERRED (2026-11-25) — `--wait` (block until the tab closes) needs a tab-closed
+    // signal on the HTTP API; until then `cmd_open` refuses the flag up front.
     Ok(())
 }
 
@@ -1802,6 +1809,14 @@ mod tests {
         translate_keys, truncate, without_flag,
     };
     use clap::{CommandFactory, Parser};
+
+    // Catches: `tuic open --wait` exiting 0 at once, so `EDITOR="tuic open --wait"` lets
+    // `git commit` read the message file before anyone edited it.
+    #[test]
+    fn open_wait_is_refused_instead_of_silently_ignored() {
+        let error = super::cmd_open(Some("/nonexistent".into()), true, None).unwrap_err();
+        assert!(error.contains("--wait"), "{error}");
+    }
 
     // Catches: the unsupported diff command remains advertised or dispatched.
     #[test]

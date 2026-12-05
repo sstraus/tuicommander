@@ -15,6 +15,7 @@ import { diffTabsStore } from "../../stores/diffTabs";
 import { editorTabsStore } from "../../stores/editorTabs";
 import { getForRepo as getFocusForRepo, recordTerminalRepo } from "../../stores/focusRegistry";
 import { githubStore } from "../../stores/github";
+import { globalWorkspaceStore, MANUAL_SCOPE } from "../../stores/globalWorkspace";
 import { mdTabsStore } from "../../stores/mdTabs";
 import { paneLayoutStore, resetGroupCounter } from "../../stores/paneLayout";
 import { repoDefaultsStore } from "../../stores/repoDefaults";
@@ -101,10 +102,27 @@ describe("buildAgentSeed", () => {
 		expect(seed.launchCommand).not.toContain("multi");
 	});
 
-	it("wraps the prompt as a Windows double-quoted argument on cmd.exe", async () => {
+	// Catches: cmd.exe quoting handed to PowerShell, where `$(...)` inside double quotes still runs
+	// and the carets corrupt the text. The prompt must never reach a Windows-native shell.
+	it("defers the prompt instead of quoting it for a Windows-native shell", async () => {
 		isWindowsSpy.mockReturnValue(true);
-		const seed = await buildAgentSeed("fix the bug");
-		expect(seed.initCommand).toBe(`${seed.launchCommand} "fix the bug"`);
+		const seed = await buildAgentSeed("fix $(calc) `x` & more\nline two");
+		expect(seed.initCommand).toBe(seed.launchCommand);
+		expect(seed.deferredPrompt).toBe("fix $(calc) `x` & more\nline two");
+	});
+
+	// Catches: POSIX shells on Windows (git-bash, wsl, fish) receiving cmd.exe quoting.
+	it("single-quotes the prompt for a POSIX shell on Windows", async () => {
+		isWindowsSpy.mockReturnValue(true);
+		const { settingsStore } = await import("../../stores/settings");
+		settingsStore.setShell("C:\\Program Files\\Git\\bin\\bash.exe");
+		try {
+			const seed = await buildAgentSeed("fix $(calc)");
+			expect(seed.initCommand).toBe(`${seed.launchCommand} 'fix $(calc)'`);
+			expect(seed.deferredPrompt).toBeUndefined();
+		} finally {
+			settingsStore.setShell(null);
+		}
 	});
 });
 
@@ -188,6 +206,8 @@ describe("useGitOperations", () => {
 
 	beforeEach(async () => {
 		vi.useFakeTimers();
+		// Orphan Keeps persist in localStorage for 24 hours; one test's Keep must not suppress the next review.
+		localStorage.clear();
 		resetStores();
 		paneLayoutStore.reset();
 		resetGroupCounter();
@@ -825,6 +845,70 @@ describe("useGitOperations", () => {
 			expect(repositoriesStore.get("/repo")?.workspaces["opaque-id"]).toBeUndefined();
 		});
 
+		// Catches: Delete skipping the reviewed PTY or closing an unrelated tab.
+		it("closes only the reviewed PTY before deleting the workspace", async () => {
+			mockDialogs.confirmRemoveWorktree.mockResolvedValueOnce("delete");
+			const lifecycle = {
+				...mergedLifecycle(),
+				archiveChecklist: {
+					checks: [],
+					can_delete: true,
+					archive_explanation: "Keeps the branch.",
+					delete_explanation: "Closes the open terminal before deleting.",
+				},
+				liveSessions: [{ sessionId: "pty-reviewed", name: "Agent" }],
+			};
+			mockRepo.getWorkspaceLifecycle.mockResolvedValueOnce(lifecycle).mockResolvedValueOnce(lifecycle);
+			repositoriesStore.add({ path: "/repo", displayName: "Repo" });
+			repositoriesStore.setWorkspace("/repo", "opaque-id", { branchName: "finished", worktreePath: "/repo/wt" });
+			const reviewed = terminalsStore.add(makeTerminal({ sessionId: "pty-reviewed", cwd: "/repo/wt" }));
+			terminalsStore.add(makeTerminal({ sessionId: "pty-other", cwd: "/repo/wt-other" }));
+
+			await gitOps.handleRemoveWorkspace("/repo", "opaque-id");
+
+			expect(mockCloseTerminal).toHaveBeenCalledExactlyOnceWith(reviewed, true);
+			expect(mockRepo.removeWorktree).toHaveBeenCalledExactlyOnceWith(
+				"/repo",
+				"opaque-id",
+				true,
+				false,
+				false,
+				undefined,
+				false,
+				true,
+			);
+			expect(mockCloseTerminal.mock.invocationCallOrder[0]).toBeLessThan(
+				mockRepo.removeWorktree.mock.invocationCallOrder[0],
+			);
+		});
+
+		// Catches: Remove-keep-branch asking the backend to delete the branch, skipping the
+		// fresh backend recheck, or clearing the branch label of a branch that still exists.
+		it("routes Remove keep branch as a rechecked removal that keeps the branch", async () => {
+			mockDialogs.confirmRemoveWorktree.mockResolvedValueOnce("remove_keep_branch");
+			mockRepo.removeWorktree.mockResolvedValueOnce({
+				branch: "squashed",
+				removal_rule: "kept_branch",
+				branch_delete_warning: null,
+			});
+			repositoriesStore.add({ path: "/repo", displayName: "Repo" });
+			repositoriesStore.setWorkspace("/repo", "opaque-id", { branchName: "squashed", worktreePath: "/repo/wt" });
+			await gitOps.handleRemoveWorkspace("/repo", "opaque-id");
+			expect(mockRepo.removeWorktree).toHaveBeenCalledWith(
+				"/repo",
+				"opaque-id",
+				false,
+				false,
+				false,
+				undefined,
+				false,
+				true,
+			);
+			expect(mockCloseTerminal).not.toHaveBeenCalled();
+			expect(repositoriesStore.get("/repo")?.workspaces["opaque-id"]).toBeUndefined();
+			expect(mockSetStatusInfo).toHaveBeenCalledWith("Removed squashed worktree; branch was kept");
+		});
+
 		// Catches: closing a newly live PTY before the backend can reject a stale Delete confirmation.
 		it("preserves newly live terminals and the workspace when explicit Delete is rejected", async () => {
 			mockDialogs.confirmRemoveWorktree.mockResolvedValueOnce("delete");
@@ -1255,6 +1339,18 @@ describe("useGitOperations", () => {
 			expect(mockCreateNewTerminal).toHaveBeenCalled();
 		});
 
+		it("prefers the remote terminal's registered workspace to an earlier local CWD match", () => {
+			repositoriesStore.add({ path: "/local", displayName: "Local" });
+			repositoriesStore.setWorkspace("/local", "feature", { worktreePath: "/shared/worktree" });
+			repositoriesStore.add({ path: "/remote", displayName: "Remote", connectionId: "build-host" });
+			repositoriesStore.setWorkspace("/remote", "feature", { worktreePath: "/shared/worktree" });
+			const tid = terminalsStore.add({ ...makeTerminal({ cwd: "/shared/worktree" }), connectionId: "build-host" });
+			repositoriesStore.addTerminalToWorkspace("/remote", "feature", tid);
+			terminalsStore.setActive(tid);
+
+			expect(gitOps.resolveNewTabTarget()).toEqual({ repoPath: "/remote", branchName: "feature" });
+		});
+
 		it("uses active terminal CWD to find correct branch when store activeBranch is stale", async () => {
 			// Setup: repo has main + feature/acme (linked worktree), store says main is active (stale)
 			repositoriesStore.add({ path: "/repo", displayName: "Repo" });
@@ -1588,6 +1684,7 @@ describe("useGitOperations", () => {
 			labels: [],
 			is_draft: false,
 			base_ref_name: "main",
+			is_cross_repository: false,
 			head_ref_oid: "abc1234",
 			created_at: "2026-01-01T00:00:00Z",
 			updated_at: "2026-01-02T00:00:00Z",
@@ -1757,6 +1854,33 @@ describe("useGitOperations", () => {
 
 			expect(mockSetStatusInfo).toHaveBeenCalledWith(expect.stringContaining("Could not refresh origin/main"));
 			expect(repositoriesStore.get("/repo")?.workspaces["feature"]).toBeUndefined();
+		});
+
+		// Catches: a hostile or `$`-bearing file name in the prompt reaching cmd/PowerShell as shell input.
+		it("never puts the resolution prompt on the command line of a Windows-native shell", async () => {
+			const isWindowsSpy = vi.spyOn(platform, "isWindows").mockReturnValue(true);
+			try {
+				repositoriesStore.add({ path: "/repo", displayName: "Repo" });
+				mockConflictAssist({
+					status: "conflicts",
+					worktree_path: "/repo/.worktrees/winfeature",
+					branch: "winfeature",
+					base: "main",
+					base_source: "fetched_remote",
+					base_warning: null,
+					conflicted_files: ["$(calc).txt"],
+					prompt: "Resolve:\n- $(calc).txt",
+				});
+
+				await gitOps.handleConflictAssist("/repo", 8);
+
+				const termId = repositoriesStore.get("/repo")?.workspaces["winfeature"]?.terminals[0];
+				const init = termId ? terminalsStore.get(termId)?.pendingInitCommand : undefined;
+				expect(init).toBeTruthy();
+				expect(init).not.toContain("calc");
+			} finally {
+				isWindowsSpy.mockRestore();
+			}
 		});
 
 		it("registers the existing worktree and seeds an agent with the resolution prompt on conflicts", async () => {
@@ -3912,6 +4036,32 @@ describe("useGitOperations", () => {
 
 			expect(mockCloseTerminal).toHaveBeenCalledWith(orphanId, true);
 		});
+
+		it("keeps a live session parked in the Global Workspace when adding a repo", async () => {
+			// Parked: no registered repo owns its cwd (repoPath null) and it sits in the manual scope.
+			const parkedId = terminalsStore.add(makeTerminal({ name: "parked", sessionId: "pty-1", cwd: "/unregistered" }));
+			terminalsStore.setRepoPath(parkedId, null);
+			globalWorkspaceStore.promote(parkedId, MANUAL_SCOPE);
+
+			vi.mocked(open).mockResolvedValue("/new-repo");
+			mockRepo.getInfo.mockResolvedValue({
+				path: "/new-repo",
+				name: "new-repo",
+				initials: "NR",
+				branch: "main",
+				status: "clean",
+			});
+			mockRepo.getRepoStructure.mockResolvedValue({
+				worktree_paths: wtPaths({ main: "/new-repo" }),
+				merged_branches: [],
+			});
+			mockRepo.getRepoDiffStats.mockResolvedValue({ diff_stats: {}, last_commit_ts: {} });
+
+			await gitOps.handleAddRepo();
+
+			expect(mockCloseTerminal).not.toHaveBeenCalledWith(parkedId, true);
+			globalWorkspaceStore.unpromote(parkedId);
+		});
 	});
 
 	describe("handleAddRepo (browser mode)", () => {
@@ -4891,6 +5041,29 @@ describe("useGitOperations", () => {
 			await gitOps.refreshAllBranchStats();
 			expect(mockRepo.sweepArchiveRetention).not.toHaveBeenCalled();
 		});
+		// Catches: the merged sweep archives a checkout still used by a live terminal.
+		it("keeps a merged worktree with a live terminal cwd", async () => {
+			repoSettingsStore.getOrCreate("/repo", "Repo");
+			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
+			terminalsStore.add(makeTerminal({ name: "Agent", cwd: "/repo/.worktrees/feature-x/src" }));
+			await gitOps.refreshAllBranchStats();
+			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
+		});
+
+		// Catches: an owner working outside its registered checkout being ignored.
+		it("keeps a merged worktree registered to a live session", async () => {
+			repoSettingsStore.getOrCreate("/repo", "Repo");
+			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
+			terminalsStore.add(makeTerminal({ name: "Agent", cwd: "/repo", tuicSession: "owner" }));
+			repositoriesStore.setDeclaredWorktree("/repo", "owner", {
+				workspaceId: "feature/x",
+				branch: "feature/x",
+				worktreePath: "/repo/.worktrees/feature-x",
+			});
+			await gitOps.refreshAllBranchStats();
+			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
+		});
+
 		it("archives merged linked worktrees when autoArchiveMerged=true", async () => {
 			repoSettingsStore.getOrCreate("/repo", "Repo");
 			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
@@ -5794,7 +5967,9 @@ describe("useGitOperations", () => {
 			const p = ops.refreshAllBranchStats();
 			await vi.advanceTimersByTimeAsync(0);
 			await p;
-			expect(orphanStatuses()).toEqual(["Removed 2 orphaned worktree(s); 2 terminal(s) could not be closed"]);
+			await vi.advanceTimersByTimeAsync(0); // the review runs detached from the refresh
+			// The safe removal is reported at once; the final line sums both phases.
+			expect(orphanStatuses().at(-1)).toBe("Removed 2 orphaned worktree(s); 2 terminal(s) could not be closed");
 		});
 
 		// Catches: the early `return` on Keep skipping the final status of the already-removed safe orphan.
@@ -5850,8 +6025,9 @@ describe("useGitOperations", () => {
 			const p = ops.refreshAllBranchStats();
 			await vi.advanceTimersByTimeAsync(0);
 			await p;
-			expect(orphanStatuses()).toEqual([expect.stringContaining("Removed 1 orphaned worktree(s)")]);
-			expect(orphanStatuses()[0]).toContain("session appeared");
+			await vi.advanceTimersByTimeAsync(0); // the review runs detached from the refresh
+			expect(orphanStatuses().at(-1)).toContain("Removed 1 orphaned worktree(s)");
+			expect(orphanStatuses().at(-1)).toContain("session appeared");
 			expect(mockCloseTerminal).not.toHaveBeenCalledWith(liveTerm, true);
 		});
 

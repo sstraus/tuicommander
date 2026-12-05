@@ -1,14 +1,20 @@
 import { createStore, produce, unwrap } from "solid-js/store";
 import type { SendNowMode } from "../hooks/usePty";
 import type {
+	AcpConnectionId,
+	AcpContentBlock,
 	AcpPlanEntry,
 	AcpSessionId,
 	AcpSessionUpdate,
 	AcpStreamFrame,
+	AcpTerminal,
 	AcpToolCall,
 	AcpToolCallContent,
 	AcpToolCallLocation,
 } from "../types/acp";
+import { egoMeta } from "../utils/egoMeta";
+import { foldTerminal } from "./acpTerminalOutput";
+import { reduceCardUpdate } from "./acpTranscriptUpdates";
 
 /**
  * The conversation, as a person reads it.
@@ -28,7 +34,7 @@ import type {
  */
 
 /**
- * What a card's button does, as ego's notice carries it in `_meta.ego.action`.
+ * What a card's button does, as ego's notice carries it in its `action`.
  *
  * Mirrors `NoticeAction` in ego-acp `project.rs`: the tag is `kind`, the payload
  * keys are snake_case on the wire. An action this client does not know is
@@ -39,21 +45,39 @@ export type AcpNoticeAction =
 	| { kind: "answer"; questionId: string }
 	| { kind: "approve"; requestId: string };
 
-export type AcpTranscriptEntry = { messageId?: string; inherited?: boolean } & (
+/** An image the person sent, kept as its ACP block carries it. */
+export type AcpUserImage = Pick<Extract<AcpContentBlock, { type: "image" }>, "mimeType" | "data">;
+
+export type AcpTranscriptEntry = { messageId?: string; inherited?: boolean; historical?: boolean } & (
 	| {
 			id: string;
 			kind: "user";
 			text: string;
+			/** The prompt's ACP image blocks, shown above its text. */
+			images?: AcpUserImage[];
 			pending?: boolean;
 			queuedCommandId?: number;
 			sendNow?: SendNowMode;
+			delivery?: {
+				state: "sending" | "confirmed" | "uncertain" | "failed";
+				failure?: string;
+				files: string[];
+				retry: () => void;
+				dismiss: () => void;
+			};
 	  }
+	| { id: string; kind: "freshStart"; at: number }
 	| { id: string; kind: "agent"; text: string }
 	| { id: string; kind: "thought"; text: string }
 	| { id: string; kind: "tool"; call: AcpToolCall }
-	| { id: string; kind: "plan"; entries: AcpPlanEntry[] }
-	/** An ego notice (`_meta.ego.salience = "card"`), shown apart from the agent's prose. */
-	| { id: string; kind: "notice"; text: string; action?: AcpNoticeAction }
+	/** One entry per `plan_update` planId. */
+	| { id: string; kind: "plan"; entries: AcpPlanEntry[]; planId?: string }
+	/**
+	 * A card shown apart from the agent's prose: a v2 `notice`, a replayed
+	 * `_it.straus.ego/card` or a compaction. `noticeId` is the
+	 * identity a repeat is recognised by.
+	 */
+	| { id: string; kind: "notice"; text: string; action?: AcpNoticeAction; noticeId?: string; severity?: string }
 	/** A turn that ended as something other than a finished answer. */
 	| { id: string; kind: "settled"; stopReason: string }
 	| { id: string; kind: "failed"; message: string }
@@ -61,37 +85,64 @@ export type AcpTranscriptEntry = { messageId?: string; inherited?: boolean } & (
 
 export interface AcpProviderRetry {
 	text: string;
+	canForce?: boolean;
 	/** Presentation deadline measured when the update arrived, never from panel mount. */
 	retryAt?: number;
 }
 
+export interface AcpGoal {
+	objective: string;
+	goalId: string;
+	goalState: string;
+	goalStop: string | null;
+	goalContinuationTurns: number;
+	goalStatus: "running" | "stopped";
+}
+
+/** Presentation only. A null text seals a turn against late thought chunks. */
+interface TransientReasoning {
+	connectionId: AcpConnectionId;
+	generation: number;
+	turnId: string;
+	sequence: number;
+	text: string | null;
+}
+
 interface TranscriptState {
+	reasoning: Record<AcpSessionId, TransientReasoning>;
 	sessions: Record<AcpSessionId, AcpTranscriptEntry[]>;
 	titles: Record<AcpSessionId, string>;
 	usage: Record<AcpSessionId, { used: number; size: number; cost?: { amount: number; currency: string } }>;
 	turnHasReply: Record<AcpSessionId, boolean>;
-	pendingUserEcho: Record<AcpSessionId, { entryId: string; received: string }>;
-	/** ego's provider-retry status while a turn waits to retry (`_meta.ego.providerRetry`). */
+	/** ego's provider-retry status while a turn waits to retry (`it.straus.ego/providerRetry`). */
 	retries: Record<AcpSessionId, AcpProviderRetry>;
+	goals: Record<AcpSessionId, AcpGoal>;
+	/** Sessions whose replay reached `replay_complete`. A resume that ends without it was truncated. */
+	replayComplete: Record<AcpSessionId, boolean>;
+	/** ACP v2 agent-owned terminals, by terminal id. A tool call names its terminal in `content`. */
+	terminals: Record<AcpSessionId, Record<string, AcpTerminal>>;
 	/** Next entry id. Monotonic across sessions; only distinctness matters. */
 	nextId: number;
 }
 
 const [state, setState] = createStore<TranscriptState>({
+	reasoning: {},
 	sessions: {},
 	titles: {},
 	usage: {},
 	turnHasReply: {},
-	pendingUserEcho: {},
 	retries: {},
+	goals: {},
+	replayComplete: {},
+	terminals: {},
 	nextId: 1,
 });
 
 /**
  * The text inside a content block, or "" for a block that carries none.
  *
- * An image or an embedded resource is not rendered as a message today, and
- * rendering its JSON instead would put a wall of base64 in the conversation.
+ * Images are kept apart (`imageOf`); rendering a block's JSON instead would put
+ * a wall of base64 in the conversation.
  */
 function textOf(content: unknown): string {
 	if (content && typeof content === "object" && (content as { type?: string }).type === "text") {
@@ -100,26 +151,13 @@ function textOf(content: unknown): string {
 	return "";
 }
 
-function noticeAction(raw: unknown): AcpNoticeAction | undefined {
-	const action = raw as { kind?: unknown; path?: unknown; question_id?: unknown; request_id?: unknown } | null;
-	if (!action || typeof action !== "object") return undefined;
-	if (action.kind === "open_result" && typeof action.path === "string" && action.path)
-		return { kind: "open_result", path: action.path };
-	if (action.kind === "answer" && typeof action.question_id === "string" && action.question_id)
-		return { kind: "answer", questionId: action.question_id };
-	if (action.kind === "approve" && typeof action.request_id === "string" && action.request_id)
-		return { kind: "approve", requestId: action.request_id };
-	return undefined;
-}
-
-/** The `_meta.ego` object of an update, when it has one. */
-function egoMeta(
-	record: Record<string, unknown>,
-): { salience?: unknown; action?: unknown; inherited?: unknown } | undefined {
-	const ego = (record._meta as { ego?: unknown } | null | undefined)?.ego;
-	return ego && typeof ego === "object"
-		? (ego as { salience?: unknown; action?: unknown; inherited?: unknown })
-		: undefined;
+/** The image a content block carries, or nothing. */
+function imageOf(content: unknown): AcpUserImage[] {
+	if (!content || typeof content !== "object") return [];
+	const { type, mimeType, data } = content as { type?: unknown; mimeType?: unknown; data?: unknown };
+	return type === "image" && typeof mimeType === "string" && typeof data === "string" && data
+		? [{ mimeType, data }]
+		: [];
 }
 
 /**
@@ -158,33 +196,46 @@ function appendChunk(
 	draft.nextId += 1;
 }
 
-/** Reconcile ego's streamed echo with the prompt already shown by promptSent. */
-function appendUserChunk(
+/**
+ * Apply a v2 `agent_message`: the whole message, replacing what its chunks
+ * accumulated. Returns the text now shown for it.
+ *
+ * Omitted content changes nothing here. An empty content removes the message:
+ * that is the primer ego sends before replayed chunks, which then rebuild it.
+ */
+function upsertAgentMessage(
 	draft: TranscriptState,
-	sessionId: AcpSessionId,
 	entries: AcpTranscriptEntry[],
-	text: string,
-	messageId?: string,
-	inherited?: boolean,
-): void {
-	if (!text) return;
-	const pending = draft.pendingUserEcho[sessionId];
-	if (pending) {
-		const entry = entries.find((item) => item.id === pending.entryId);
-		if (entry?.kind === "user") {
-			const received = pending.received + text;
-			if (entry.text.startsWith(received)) {
-				if (received === entry.text) delete draft.pendingUserEcho[sessionId];
-				else pending.received = received;
-				return;
-			}
-			entry.text = received;
-			delete draft.pendingUserEcho[sessionId];
-			return;
+	record: Record<string, unknown>,
+): string {
+	const messageId = typeof record.messageId === "string" ? record.messageId : "";
+	if (!messageId || record.content === undefined) return "";
+	const text = Array.isArray(record.content) ? record.content.map(textOf).join("") : "";
+	let kept: AcpTranscriptEntry | undefined;
+	for (let index = 0; index < entries.length; ) {
+		const entry = entries[index];
+		if (entry.kind !== "agent" || entry.messageId !== messageId) index += 1;
+		// A tool card can split one message into two bubbles; the whole message is one.
+		else if (kept || !text) entries.splice(index, 1);
+		else {
+			kept = entry;
+			index += 1;
 		}
-		delete draft.pendingUserEcho[sessionId];
 	}
-	appendChunk(draft, entries, "user", text, messageId, inherited);
+	if (!text) return "";
+	if (kept?.kind === "agent") {
+		kept.text = text;
+		return text;
+	}
+	entries.push({
+		id: `e${draft.nextId}`,
+		kind: "agent",
+		text,
+		messageId,
+		...(egoMeta(record)?.inherited === true ? { inherited: true } : {}),
+	});
+	draft.nextId += 1;
+	return text;
 }
 
 /** Fold a tool call, or an update to one, into the single card that shows it. */
@@ -200,6 +251,7 @@ function foldToolCall(draft: TranscriptState, entries: AcpTranscriptEntry[], upd
 		locations: update.locations as AcpToolCallLocation[] | undefined,
 		rawInput: update.rawInput,
 		rawOutput: update.rawOutput,
+		capabilities: update.capabilities as AcpToolCall["capabilities"],
 	};
 	if (existing?.kind === "tool") {
 		// An update names only what changed. Copying the undefined ones over
@@ -236,6 +288,47 @@ function settleToolCalls(entries: AcpTranscriptEntry[], status: "completed" | "f
 	}
 }
 
+/**
+ * Apply a whole-message update. It names the message and carries its complete
+ * content, so it replaces what the chunks of that message built; an unseen id
+ * is a new message.
+ */
+function upsertMessage(
+	draft: TranscriptState,
+	entries: AcpTranscriptEntry[],
+	kind: "user" | "thought",
+	record: Record<string, unknown>,
+): void {
+	const content = Array.isArray(record.content) ? record.content : [];
+	const written = content.map(textOf).join("");
+	const images = kind === "user" ? content.flatMap(imageOf) : [];
+	// An ego that journals only the prompt's text echoes an image-only prompt as one
+	// empty text block; label textless user content that has no image to show.
+	const text = written || (kind === "user" && content.length > 0 && !images.length ? "Image" : "");
+	const messageId = typeof record.messageId === "string" ? record.messageId : undefined;
+	const inherited = egoMeta(record)?.inherited === true ? true : undefined;
+	const held = messageId ? entries.find((entry) => entry.kind === kind && entry.messageId === messageId) : undefined;
+	if (held && (held.kind === "user" || held.kind === "thought")) {
+		if (text) held.text = text;
+		if (held.kind === "user" && images.length) held.images = images;
+		return;
+	}
+	if (images.length) {
+		// A message with images is whole: never fold it into the previous bubble.
+		entries.push({
+			id: `e${draft.nextId}`,
+			kind: "user",
+			text,
+			images,
+			...(messageId ? { messageId } : {}),
+			...(inherited ? { inherited } : {}),
+		});
+		draft.nextId += 1;
+		return;
+	}
+	appendChunk(draft, entries, kind, text, messageId, inherited);
+}
+
 function reduceUpdate(
 	draft: TranscriptState,
 	sessionId: AcpSessionId,
@@ -247,13 +340,46 @@ function reduceUpdate(
 		case "session_info_update": {
 			if (typeof record.title === "string" && record.title.trim()) draft.titles[sessionId] = record.title;
 			// A patch: only a present key changes the status, and null clears it.
-			const ego = egoMeta(record) as { providerRetry?: { text?: unknown; delayMs?: unknown } | null } | undefined;
+			const ego = egoMeta(record) as
+				| (Partial<Record<keyof AcpGoal, unknown>> & {
+						providerRetry?: {
+							text?: unknown;
+							delayMs?: unknown;
+							state?: unknown;
+							force?: { version?: unknown; method?: unknown };
+						} | null;
+				  })
+				| undefined;
+			// Goal snapshots are independent of worklist plans and other metadata patches.
+			if (ego) {
+				const { objective, goalId, goalState, goalStop, goalContinuationTurns, goalStatus } = ego;
+				if (
+					typeof objective === "string" &&
+					typeof goalId === "string" &&
+					goalId &&
+					typeof goalState === "string" &&
+					(goalStop === null || typeof goalStop === "string") &&
+					typeof goalContinuationTurns === "number" &&
+					Number.isSafeInteger(goalContinuationTurns) &&
+					goalContinuationTurns >= 0 &&
+					(goalStatus === "running" || goalStatus === "stopped")
+				) {
+					draft.goals[sessionId] = { objective, goalId, goalState, goalStop, goalContinuationTurns, goalStatus };
+				}
+			}
 			if (ego && "providerRetry" in ego) {
 				const text = ego.providerRetry?.text;
 				if (typeof text === "string" && text) {
 					const delay = ego.providerRetry?.delayMs;
+					const force = ego.providerRetry?.force;
 					draft.retries[sessionId] = {
-						text,
+						// Older ego versions appended an RPC hint to the display string.
+						text: text.replace(/, recovery horizon \d+s; retry now: _it\.straus\.ego\/retry(?=\)$)/, ""),
+						...(ego.providerRetry?.state === "waiting" &&
+						force?.version === 1 &&
+						force.method === "_it.straus.ego/retry"
+							? { canForce: true }
+							: {}),
 						...(typeof delay === "number" && Number.isFinite(delay) && delay >= 0
 							? { retryAt: Date.now() + delay }
 							: {}),
@@ -287,34 +413,19 @@ function reduceUpdate(
 			break;
 		}
 		case "user_message_chunk":
-			appendUserChunk(
+			appendChunk(
 				draft,
-				sessionId,
 				entries,
+				"user",
 				textOf(record.content),
 				typeof record.messageId === "string" ? record.messageId : undefined,
 				egoMeta(record)?.inherited === true ? true : undefined,
 			);
 			break;
-		case "agent_message_chunk": {
-			const ego = egoMeta(record);
-			if (ego?.salience === "card") {
-				// A card is one whole message. Chunk-joining it would glue it
-				// onto the agent's last reply, and the next reply onto it.
-				const cardText = textOf(record.content);
-				if (cardText) {
-					entries.push({
-						id: `e${draft.nextId}`,
-						kind: "notice",
-						text: cardText,
-						action: noticeAction(ego.action),
-						...(ego.inherited === true ? { inherited: true } : {}),
-					});
-					draft.nextId += 1;
-				}
-				break;
-			}
-			delete draft.pendingUserEcho[sessionId];
+		case "user_message":
+			upsertMessage(draft, entries, "user", record);
+			break;
+		case "agent_message_chunk":
 			appendChunk(
 				draft,
 				entries,
@@ -325,9 +436,12 @@ function reduceUpdate(
 			);
 			if (textOf(record.content)) draft.turnHasReply[sessionId] = true;
 			break;
-		}
+		case "agent_message":
+			if (upsertAgentMessage(draft, entries, record)) {
+				draft.turnHasReply[sessionId] = true;
+			}
+			break;
 		case "agent_thought_chunk":
-			delete draft.pendingUserEcho[sessionId];
 			appendChunk(
 				draft,
 				entries,
@@ -337,33 +451,82 @@ function reduceUpdate(
 				egoMeta(record)?.inherited === true ? true : undefined,
 			);
 			break;
-		case "tool_call":
+		case "agent_thought":
+			upsertMessage(draft, entries, "thought", record);
+			break;
+		// v2 has one tool-call frame: the first sight of an id creates the card.
 		case "tool_call_update":
-			delete draft.pendingUserEcho[sessionId];
 			foldToolCall(draft, entries, record);
 			if (egoMeta(record)?.inherited === true) {
 				const tool = entries.find((entry) => entry.kind === "tool" && entry.call.toolCallId === record.toolCallId);
 				if (tool) tool.inherited = true;
 			}
 			break;
-		case "plan": {
-			// The agent sends the whole plan every time and the client replaces
-			// its copy — an appended plan would show every intermediate list.
-			const planEntries = (record.entries ?? []) as AcpPlanEntry[];
-			const plan = entries.find((entry) => entry.kind === "plan");
-			if (plan?.kind === "plan") {
-				plan.entries = planEntries;
-				break;
-			}
-			entries.push({ id: `e${draft.nextId}`, kind: "plan", entries: planEntries });
-			draft.nextId += 1;
+		case "terminal_update":
+		case "terminal_output_chunk":
+			foldTerminal((draft.terminals[sessionId] ??= {}), record);
 			break;
-		}
+		case "replay_complete":
+			draft.replayComplete[sessionId] = true;
+			break;
 		default:
-			// `config_option_update` and anything a later protocol
+			// `notice`, `plan_update`, `plan_removed`, `compaction_update` and a
+			// replayed card. `config_option_update` and anything a later protocol
 			// version adds are not rendered by the transcript projection.
+			reduceCardUpdate(draft, entries, record);
 			break;
 	}
+}
+
+/** Use host-owned dispatch and turn identity, never optimistic sends or replayed history. */
+function reduceReasoning(draft: TranscriptState, frame: Extract<AcpStreamFrame, { kind: "event" }>): void {
+	const { sessionId, turnId, connectionId, generation, sequence, event } = frame;
+	if (!sessionId || !turnId) return;
+	const current = draft.reasoning[sessionId];
+	if (current?.connectionId === connectionId) {
+		if (generation < current.generation || (generation === current.generation && sequence <= current.sequence)) return;
+	}
+	if (event.kind === "promptSent") {
+		if (current?.connectionId === connectionId && current.generation === generation && current.turnId === turnId)
+			return;
+		draft.reasoning[sessionId] = { connectionId, generation, turnId, sequence, text: "" };
+		return;
+	}
+	if (
+		!current ||
+		current.connectionId !== connectionId ||
+		current.generation !== generation ||
+		current.turnId !== turnId ||
+		current.text === null
+	)
+		return;
+	current.sequence = sequence;
+	if (event.kind === "turnSettled" || event.kind === "turnFailed") {
+		current.text = null;
+		return;
+	}
+	if (event.kind !== "sessionUpdate") return;
+	const update = event.update as unknown as Record<string, unknown>;
+	// A reply that arrives whole (v2 `agent_message`) ends the thinking row as its first chunk would.
+	if (
+		update.sessionUpdate === "agent_message" &&
+		egoMeta(update)?.inherited !== true &&
+		Array.isArray(update.content) &&
+		update.content.some(textOf)
+	) {
+		current.text = null;
+		return;
+	}
+	const content = update.content as { type?: unknown; text?: unknown } | null;
+	if (
+		egoMeta(update)?.inherited === true ||
+		content?.type !== "text" ||
+		typeof content.text !== "string" ||
+		!content.text
+	)
+		return;
+	if (update.sessionUpdate === "agent_thought_chunk") current.text += content.text;
+	else if (update.sessionUpdate === "agent_message_chunk") current.text = null;
 }
 
 export const acpTranscript = {
@@ -371,7 +534,18 @@ export const acpTranscript = {
 
 	/** Forget everything. Tests only. */
 	reset(): void {
-		setState({ sessions: {}, titles: {}, usage: {}, turnHasReply: {}, pendingUserEcho: {}, retries: {}, nextId: 1 });
+		setState({
+			reasoning: {},
+			sessions: {},
+			titles: {},
+			usage: {},
+			turnHasReply: {},
+			retries: {},
+			goals: {},
+			replayComplete: {},
+			terminals: {},
+			nextId: 1,
+		});
 	},
 
 	/**
@@ -390,10 +564,13 @@ export const acpTranscript = {
 		const removed = [...(unwrap(state.sessions[sessionId]) ?? [])];
 		setState(
 			produce((s: TranscriptState) => {
+				delete s.reasoning[sessionId];
 				delete s.sessions[sessionId];
+				delete s.goals[sessionId];
 				delete s.turnHasReply[sessionId];
-				delete s.pendingUserEcho[sessionId];
 				delete s.retries[sessionId];
+				delete s.replayComplete[sessionId];
+				delete s.terminals[sessionId];
 			}),
 		);
 		return removed;
@@ -406,11 +583,12 @@ export const acpTranscript = {
 	 * caller is undoing its own `clear`, so anything now under that session id
 	 * arrived after the failure and is fresher than what is being restored.
 	 */
-	restore(sessionId: AcpSessionId, entries: AcpTranscriptEntry[]): void {
-		if (entries.length === 0) return;
+	restore(sessionId: AcpSessionId, entries: AcpTranscriptEntry[], goal?: AcpGoal | null): void {
+		if (entries.length === 0 && !goal) return;
 		setState(
 			produce((s: TranscriptState) => {
-				s.sessions[sessionId] = entries;
+				if (entries.length > 0) s.sessions[sessionId] = entries;
+				if (goal && !s.goals[sessionId]) s.goals[sessionId] = goal;
 			}),
 		);
 	},
@@ -428,25 +606,24 @@ export const acpTranscript = {
 		const event = frame.event;
 		setState(
 			produce((s: TranscriptState) => {
+				reduceReasoning(s, frame);
 				const entries = (s.sessions[sessionId] ??= []);
 				if (event.kind === "turnStarted") {
 					s.turnHasReply[sessionId] = false;
-					return;
-				}
-				if (event.kind === "promptSent") {
-					s.turnHasReply[sessionId] = false;
-					const id = `e${s.nextId}`;
-					entries.push({ id, kind: "user", text: event.text });
-					if (event.text) s.pendingUserEcho[sessionId] = { entryId: id, received: "" };
-					s.nextId += 1;
 					return;
 				}
 				if (event.kind === "sessionUpdate") {
 					reduceUpdate(s, sessionId, entries, event.update);
 					return;
 				}
+				// A prompt sent into a running turn that the agent did not insert:
+				// say so, and leave the turn and its tools alone.
+				if (event.kind === "promptRefused") {
+					entries.push({ id: `e${s.nextId}`, kind: "failed", message: event.message });
+					s.nextId += 1;
+					return;
+				}
 				if (event.kind === "turnFailed") {
-					delete s.pendingUserEcho[sessionId];
 					delete s.retries[sessionId];
 					settleToolCalls(entries, "failed");
 					entries.push({ id: `e${s.nextId}`, kind: "failed", message: event.message });
@@ -454,7 +631,6 @@ export const acpTranscript = {
 					return;
 				}
 				if (event.kind === "turnSettled") {
-					delete s.pendingUserEcho[sessionId];
 					delete s.retries[sessionId];
 					settleToolCalls(entries, event.stopReason === "end_turn" ? "completed" : "failed");
 				}
@@ -473,6 +649,42 @@ export const acpTranscript = {
 					});
 					s.nextId += 1;
 				}
+			}),
+		);
+	},
+
+	/** A replay ended in a failure before `replay_complete`: tell the person the history is short. */
+	noteTruncatedReplay(sessionId: AcpSessionId): void {
+		setState(
+			produce((s: TranscriptState) => {
+				if (s.replayComplete[sessionId]) return;
+				const entries = (s.sessions[sessionId] ??= []);
+				entries.push({
+					id: `e${s.nextId}`,
+					kind: "notice",
+					text: "The conversation history may be incomplete: the replay ended before it finished.",
+				});
+				s.nextId += 1;
+			}),
+		);
+	},
+
+	/**
+	 * Mark where this window lost part of a conversation it shows: the stream
+	 * fell behind the journal, and reading on starts at the oldest event the
+	 * host still holds. A session this window never showed has no hole to mark.
+	 */
+	noteMissed(sessionId: AcpSessionId): void {
+		setState(
+			produce((s: TranscriptState) => {
+				const entries = s.sessions[sessionId];
+				if (!entries) return;
+				entries.push({
+					id: `e${s.nextId}`,
+					kind: "notice",
+					text: "Part of this conversation did not reach this window; the updates below continue from the oldest one the host still holds.",
+				});
+				s.nextId += 1;
 			}),
 		);
 	},
@@ -534,12 +746,38 @@ export const acpTranscript = {
 		);
 	},
 
+	/** Hide presentation on stream teardown while retaining every transcript entry. */
+	stopReasoning(connectionId: AcpConnectionId, sessionId?: AcpSessionId): void {
+		setState(
+			produce((s: TranscriptState) => {
+				for (const [session, current] of Object.entries(s.reasoning)) {
+					if (current.connectionId === connectionId && (!sessionId || session === sessionId)) current.text = null;
+				}
+			}),
+		);
+	},
+
+	/** Empty text means an accepted turn is waiting for its first public thought. */
+	reasoning(sessionId: AcpSessionId, connectionId: AcpConnectionId): string | null {
+		const current = state.reasoning[sessionId];
+		return current?.connectionId === connectionId ? current.text : null;
+	},
+
 	entries(sessionId: AcpSessionId): AcpTranscriptEntry[] {
 		return state.sessions[sessionId] ?? [];
 	},
 
+	/** The ACP v2 terminals of one session, by terminal id. */
+	terminals(sessionId: AcpSessionId): Record<string, AcpTerminal> {
+		return state.terminals[sessionId] ?? {};
+	},
+
 	title(sessionId: AcpSessionId): string | null {
 		return state.titles[sessionId] ?? null;
+	},
+
+	goal(sessionId: AcpSessionId): AcpGoal | null {
+		return state.goals[sessionId] ?? null;
 	},
 
 	/** ego's provider-retry line for a turn waiting to retry, or null. */

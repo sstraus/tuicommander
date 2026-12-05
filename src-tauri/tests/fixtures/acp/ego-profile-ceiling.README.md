@@ -21,7 +21,7 @@ roots = []
 
 Launch: `ego acp --profile machine`. After `initialize` with protocol version 1,
 send `session/new` with the workspace cwd, `mcpServers: []` and
-`_meta.ego: {"profile":"wide","ceilingProfile":"machine"}`.
+`_meta: {"it.straus.ego/profile":"wide","it.straus.ego/ceilingProfile":"machine"}` (ego 1214 namespace; the response was rewritten to the namespaced keys).
 The fixture retains the returned session id and both authoritative warnings.
 TUIC's scenario additionally checks its own MCP grant, independent of this
 recorded ego response. Regenerate from ego; do not hand-edit the response.

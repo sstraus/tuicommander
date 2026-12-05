@@ -214,9 +214,9 @@ fn ego_question_same_selector_recovers_after_fresh_native_wait() {
                 std::str::from_utf8(&record.data).unwrap(),
             );
         } else {
-            let data = escapes.push(&utf8.push(&record.data));
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
-            processor.process_chunk(&clean, &silence, sid, &state);
+            let data = escapes.push(utf8.push(&record.data));
+            let clean: &str = &data;
+            processor.process_chunk(clean, &silence, sid, &state);
         }
         while let Ok(event) = rx.try_recv() {
             crate::state::tests_support::apply_replay_event(&state, &event);
@@ -701,9 +701,9 @@ async fn api_error_2335_inventory_reaches_session_error() {
             .into_iter()
             .chain([b"\x1b]7770;state=idle\x07".to_vec()])
         {
-            let data = escapes.push(&utf8.push(&bytes));
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
-            processor.process_chunk(&clean, &silence, sid, &state);
+            let data = escapes.push(utf8.push(&bytes));
+            let clean: &str = &data;
+            processor.process_chunk(clean, &silence, sid, &state);
             loop {
                 match rx.try_recv() {
                     Ok(event) => crate::state::tests_support::apply_replay_event(&state, &event),
@@ -768,9 +768,9 @@ async fn quoted_tool_auth_output_does_not_latch_api_error() {
         if record.direction != crate::pty_capture::CaptureDirection::Output {
             continue;
         }
-        let data = escapes.push(&utf8.push(&record.data));
-        let (clean, _) = crate::state::strip_kitty_sequences(&data);
-        processor.process_chunk(&clean, &silence, sid, &state);
+        let data = escapes.push(utf8.push(&record.data));
+        let clean: &str = &data;
+        processor.process_chunk(clean, &silence, sid, &state);
         while let Ok(event) = rx.try_recv() {
             crate::state::tests_support::apply_replay_event(&state, &event);
         }
@@ -795,5 +795,34 @@ async fn quoted_tool_auth_output_does_not_latch_api_error() {
     assert!(
         errors.is_empty(),
         "successful tool output became agent failures: {errors:?}"
+    );
+}
+
+/// Catches: the ego 0.4.18 single-choice footer going unrecognised, leaving a
+/// waiting question with a question_card but no choice_prompt for mobile.
+#[tokio::test]
+async fn captured_ego_0_4_18_single_choice_reaches_mobile_state() {
+    let mut saw_selector = false;
+    replay_native_question("ego-single-0.4.18-3187.tcap", "ego", |_, session| {
+        let Some(prompt) = session.choice_prompt.as_ref() else {
+            return;
+        };
+        saw_selector = true;
+        assert_eq!(prompt.title, "Which fruit?");
+        assert_eq!(
+            prompt
+                .options
+                .iter()
+                .map(|o| o.key.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2"]
+        );
+        assert!(prompt.options[0].label.starts_with("Apple"));
+        assert!(prompt.options[1].label.starts_with("Banana"));
+        assert!(session.awaiting_input && session.question_confident);
+    });
+    assert!(
+        saw_selector,
+        "recorded 0.4.18 selector must reach shared client state"
     );
 }

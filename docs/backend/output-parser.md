@@ -79,6 +79,10 @@ ParsedEvent::Progress {
 }
 ```
 
+The value is optional, as in ConEmu: Claude Code sends `9;4;3;` and `9;4;0;`
+with an empty value and grok sends `9;4;1;-1`. An empty or missing value reads
+as 0; a negative value on a normal report (state 1) is indeterminate (state 3).
+
 ### Question
 
 Agent is waiting for user input (question, confirmation, menu choice):
@@ -148,8 +152,13 @@ The managed native v2 plugin translates recorded OpenCode 2.2.3 `form.created` a
 Hook-instrumented agents report explicit question-tool waits through OSC 7770
 `state=awaiting`. Plan and skill Ink pickers are detected by their rendered
 footer, including the full-screen presence recovery when a hook does not fire.
-OSC 777 desktop notifications bypass heuristic-question suppression only for
-unambiguous permission or approval wording. Claude's generic `is waiting for
+OSC 777 desktop notifications, and the plain OSC 9 `9;<text>` form Claude also
+writes, bypass heuristic-question suppression only for
+unambiguous permission or approval wording. Numeric OSC 9 subcommands
+(`9;4;…` progress and the other ConEmu forms) are not notifications. A
+notification never relabels a wait that is already live: while a native choice
+dialog or another confident wait is on screen, its question event is dropped, so
+the dialog keeps its own title. Claude's generic `is waiting for
 your input` body also appears after a completed turn at the ready composer, so
 it cannot set awaiting by itself.
 
@@ -212,9 +221,9 @@ copy the reported capture file (under `<config dir>/captures/` by default, or
 under the absolute `TUIC_CAPTURE_DIR` override) into
 `src-tauri/src/fixtures/agent_prompts/`. `/sessions/:id/output` is not a fixture
 source: it is a rendered, bounded ring snapshot and can lose one-shot escape
-sequences. TUICCAP2 fixtures preserve the initial terminal geometry,
-input/output direction, original chunk boundaries, ordering, and monotonic
-timestamps. The decoder still accepts geometry-less TUICCAP1 and output-only
+sequences. TUICCAP3 fixtures preserve the initial terminal geometry,
+input/output/reply direction, original chunk boundaries, ordering, and monotonic
+timestamps. The decoder still accepts TUICCAP2, geometry-less TUICCAP1 and output-only
 `.raw`; their replay must supply independently observed dimensions. Replay also applies the production chrome
 cutoff before the rendered-row parser and hook suppression.
 
@@ -244,7 +253,7 @@ ParsedEvent::ApiError {
 ```
 
 Detects errors from two tiers:
-- **Agent-specific**: Claude Code, Codex CLI, Gemini CLI, Copilot CLI (note: the generic "request failed unexpectedly" pattern was removed from Copilot detection due to false positives on Claude Code output)
+- **Agent-specific**: Claude Code, Codex CLI, Copilot CLI (the Google API patterns stay) (note: the generic "request failed unexpectedly" pattern was removed from Copilot detection due to false positives on Claude Code output)
 - **Provider-level**: OpenAI, Anthropic, Google, OpenRouter, MiniMax JSON error structures
 
 Claude Code has two 5xx renderings and both are covered. `claude-api-error` matches
@@ -353,7 +362,7 @@ parameters, not invented captured transcripts. Pattern names refer to
   final receipt bypasses startup/resize screen-history suppression; ordinary
   error-looking screen text still uses that suppression.
 
-Gemini's existing `API Error: got status: UNAVAILABLE` / `INTERNAL`, Copilot's
+The Google API `API Error: got status: UNAVAILABLE` / `INTERNAL`, Copilot's
 `Failed to get copilot token` / expired-token match, and provider JSON patterns
 remain unchanged. Grok has no new harness-specific terminal error pattern in
 this change; it retains the provider-level JSON path. These existing patterns
@@ -711,7 +720,7 @@ The `strip_ansi()` function pre-processes CUF (Cursor Forward, `\x1b[nC`) escape
 | Claude Code | `·`/`✢`/`✳`/`✶`/`✻`/`✽`/`*` + ellipsis | `✢Reading files… (12s)` or `· Considering…` |
 | Codex CLI | Bullet `•`/`◦` + task + parenthesized time | `• Working (4m 55s • esc to interrupt)` |
 | Copilot CLI | `∴`/`●`/`○` + task + dots/ellipsis | `∴ Thinking…` or `● Read file...` |
-| Gemini CLI | Braille spinner `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏` + phrase | `⠋ Analyzing your codebase` |
+| Google CLIs (Gemini API) | Braille spinner `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏` + phrase | `⠋ Analyzing your codebase` |
 | Amazon Q | Braille spinner + task + ASCII dots | `⠹ Thinking...` |
 | Cline | Braille spinner + mode + optional timer | `⠙ Planning (45s · esc to interrupt)` |
 | Generic | `[Running]` prefix | `[Running] npm test` |
@@ -776,7 +785,7 @@ AI Chat also preserves reply text that immediately follows a parenthesized inten
 Run `scripts/replay-oracle.sh verify` to compare every `.tcap` under `src-tauri/`
 (including terminal-crate captures) with `src-tauri/src/fixtures/replay_oracle/`.
 The replay uses the production chunk processor, UTF-8 and escape buffers,
-Kitty stripping, recorded initial geometry, and the production session-state
+recorded initial geometry, and the production session-state
 accumulator. It records ordered parsed payloads and state/awaiting/question
 snapshots after each output record, plus final ring length. Input records and
 capture elapsed times are not executed: this is a chunk-path parity oracle,

@@ -13,6 +13,7 @@ export function MobileComposerMenu(props: {
 	onQueue?: () => void;
 	onStop?: () => void;
 	queueDisabled?: boolean;
+	queueLabel?: string;
 	onCommands?: () => void;
 	/** Keep the terminal's established Send long-press shortcut. */
 	queueOnly?: boolean;
@@ -140,7 +141,7 @@ export function MobileComposerMenu(props: {
 							disabled={props.disabled || props.uploading || props.queueDisabled}
 							onClick={() => select(props.onQueue)}
 						>
-							Queue
+							{props.queueLabel ?? "Queue"}
 						</Button>
 					</Show>
 					<Show when={!props.queueOnly && props.onStop}>

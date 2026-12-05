@@ -243,6 +243,10 @@ export interface DecodedFrame {
 	historyBase: number;
 	hasSelection: boolean;
 	keyboardFlags: number;
+	/** xterm modifyOtherKeys level set by `CSI > 4 ; Pv m` (0 = off). */
+	modifyOtherKeys: 0 | 1 | 2;
+	/** Application cursor keys (DECCKM, `CSI ? 1 h`): arrows, Home and End use SS3. */
+	appCursorKeys: boolean;
 	/** Alternate screen active. `historyBase` restarts from 0 on every alt
 	 *  enter/exit, so the absolute-row cache MUST be dropped when this flips —
 	 *  otherwise a primary-screen row can alias onto an alt row at the same key. */
@@ -583,7 +587,10 @@ export function decodeBinaryFrame(buffer: ArrayBuffer, base?: ReadonlyMap<number
 	offset += 2;
 	const cursorCol = view.getUint16(offset, true);
 	offset += 2;
-	const cursorVisible = view.getUint8(offset) !== 0;
+	// cursor byte: bit0 = visible, bit1 = application cursor keys (DECCKM).
+	const cursorFlags = view.getUint8(offset);
+	const cursorVisible = (cursorFlags & 0x01) !== 0;
+	const appCursorKeys = (cursorFlags & 0x02) !== 0;
 	offset += 1;
 	const displayOffset = view.getUint32(offset, true);
 	offset += 4;
@@ -605,6 +612,8 @@ export function decodeBinaryFrame(buffer: ArrayBuffer, base?: ReadonlyMap<number
 	// rides there because frame_flags is full (see serialize_dirty_rows).
 	const altScreen = (rawKeyboardFlags & 0x20) !== 0;
 	const keyboardFlags = rawKeyboardFlags & 0x1f;
+	// bits6-7: xterm modifyOtherKeys level; 3 is never sent, read it as 2.
+	const modifyOtherKeys = Math.min((rawKeyboardFlags >> 6) & 0x03, 2) as 0 | 1 | 2;
 	const bell = (frameFlags & 0x01) !== 0;
 	const cursorShapeRaw = (frameFlags >> 1) & 0x03;
 	const cursorShape: "block" | "underline" | "beam" =
@@ -734,6 +743,8 @@ export function decodeBinaryFrame(buffer: ArrayBuffer, base?: ReadonlyMap<number
 		historyBase,
 		hasSelection,
 		keyboardFlags,
+		modifyOtherKeys,
+		appCursorKeys,
 		altScreen,
 		bell,
 		mouseMode,

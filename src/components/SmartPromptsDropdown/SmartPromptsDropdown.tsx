@@ -6,6 +6,7 @@ import { promptLibraryStore, type SavedPrompt } from "../../stores/promptLibrary
 import { smartPromptsDropdownStore } from "../../stores/smartPromptsDropdown";
 import { terminalsStore } from "../../stores/terminals";
 import { cx } from "../../utils";
+import { promptError } from "../../utils/promptError";
 import { Button, Input } from "../ui";
 import s from "./SmartPromptsDropdown.module.css";
 import { VariableInputDialog } from "./VariableInputDialog";
@@ -42,6 +43,7 @@ export const SmartPromptsDropdown: Component<SmartPromptsDropdownProps> = (props
 	const open = () => smartPromptsDropdownStore.state.isOpen;
 	const [search, setSearch] = createSignal("");
 	const [variablePrompt, setVariablePrompt] = createSignal<{ prompt: SavedPrompt; unresolved: string[] } | null>(null);
+	const [runError, setRunError] = createSignal<string | null>(null);
 	const smartPrompts = useSmartPrompts();
 	let wrapperRef: HTMLDivElement | undefined;
 	let searchRef: HTMLInputElement | undefined;
@@ -110,34 +112,39 @@ export const SmartPromptsDropdown: Component<SmartPromptsDropdownProps> = (props
 	/** Close on outside press (the wrapper holds the trigger, dropdown and variable dialog) */
 	useOutsideDismiss({ inside: () => [wrapperRef], onClose: close, enabled: open });
 
-	const handleItemClick = async (prompt: SavedPrompt) => {
-		const check = smartPrompts.canExecute(prompt);
-		if (!check.ok) return;
-
-		const result = await smartPrompts.executeSmartPrompt(prompt);
-		if (result.reason === "unresolved_variables" && result.output) {
-			const unresolved = JSON.parse(result.output) as string[];
-			setVariablePrompt({ prompt, unresolved });
-			return;
-		}
-		if (result.ok) {
-			close();
-		} else {
+	/** Run a prompt; true when it ran. A refusal or rejection is logged and shown, never dropped. */
+	const run = async (prompt: SavedPrompt, values?: Record<string, string>) => {
+		setRunError(null);
+		try {
+			const result = await smartPrompts.executeSmartPrompt(prompt, values);
+			if (result.reason === "unresolved_variables" && result.output) {
+				setVariablePrompt({ prompt, unresolved: JSON.parse(result.output) as string[] });
+				return false;
+			}
+			if (result.ok) {
+				close();
+				return true;
+			}
 			appLogger.error("prompts", `Failed to execute "${prompt.name}": ${result.reason}`);
+			setRunError(result.reason ?? "The prompt could not run");
+		} catch (err) {
+			const message = promptError(err);
+			appLogger.error("prompts", `Failed to execute "${prompt.name}": ${message}`);
+			setRunError(message);
 		}
+		return false;
 	};
 
+	const handleItemClick = async (prompt: SavedPrompt) => {
+		if (!smartPrompts.canExecute(prompt).ok) return;
+		await run(prompt);
+	};
+
+	// The dialog stays mounted while the prompt runs, so a failure keeps what was typed.
 	const handleVariableSubmit = async (values: Record<string, string>) => {
 		const vp = variablePrompt();
 		if (!vp) return;
-		setVariablePrompt(null);
-
-		const result = await smartPrompts.executeSmartPrompt(vp.prompt, values);
-		if (result.ok) {
-			close();
-		} else {
-			appLogger.error("prompts", `Failed to execute "${vp.prompt.name}": ${result.reason}`);
-		}
+		if (await run(vp.prompt, values)) setVariablePrompt(null);
 	};
 
 	return (
@@ -170,6 +177,14 @@ export const SmartPromptsDropdown: Component<SmartPromptsDropdownProps> = (props
 							spellcheck={false}
 						/>
 					</div>
+
+					<Show when={runError()}>
+						{(message) => (
+							<div class={cx(s.statusBanner, s.errorBanner)} role="alert">
+								{message()}
+							</div>
+						)}
+					</Show>
 
 					<Show when={disabledReason()}>
 						<div class={s.statusBanner}>
@@ -237,6 +252,7 @@ export const SmartPromptsDropdown: Component<SmartPromptsDropdownProps> = (props
 					<VariableInputDialog
 						variables={vp().unresolved}
 						promptName={vp().prompt.name}
+						error={runError()}
 						onSubmit={handleVariableSubmit}
 						onCancel={() => setVariablePrompt(null)}
 					/>

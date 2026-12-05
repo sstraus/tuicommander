@@ -3,7 +3,7 @@ import { createStore, produce, reconcile } from "solid-js/store";
 import { invoke } from "../invoke";
 import { settingsRefresh } from "../services/settingsRefresh";
 import { subscribeEvents } from "../transport";
-import { setRemoteBaseUrlLookup, setRemoteTokenLookup } from "../transportRuntime";
+import { notifyRemoteConnectionChange, setRemoteBaseUrlLookup, setRemoteTokenLookup } from "../transportRuntime";
 import { ensureAgentConfigs, invalidateAgentConfigs } from "./agentConfigs";
 import { appLogger } from "./appLogger";
 
@@ -209,6 +209,9 @@ function createRemoteConnectionsStore() {
 			deployStep: payload.step,
 			relayFailure: payload.relay_failure,
 		});
+		// A terminal stream that mounted before this connection came up waits for
+		// this signal (#3166-6e11).
+		notifyRemoteConnectionChange(payload.id);
 
 		// A machine's run configs belong to the machine, and a daemon that went
 		// away and came back may have been reconfigured — or be a different box

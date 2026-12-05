@@ -158,6 +158,51 @@ fn replay_requires_project_authority_and_retains_original_start_request() {
     );
 }
 
+// Catches: a manual replay without a generation failing, or choosing an old
+// generation because "2" sorts after "10" as text.
+#[test]
+fn replay_without_generation_uses_the_latest_retained_generation() {
+    let f = fixture();
+    f.enable(f.draft.clone(), 0);
+    for generation in ["2", "10"] {
+        let mut source = event();
+        source.generation = generation.into();
+        f.admit(source);
+    }
+    let replay = f
+        .owner
+        .replay_trigger(
+            &f.workflows,
+            &f.catalog,
+            &f.handlers,
+            "/project",
+            "binding-a",
+            &event().resource,
+            "",
+            "manual-latest",
+            &ReplayAuthority::authenticated_owner("/project"),
+        )
+        .unwrap();
+    assert_eq!(replay[0].generation, "10");
+    assert!(replay[0].run_id.is_some());
+    assert!(
+        f.owner
+            .replay_trigger(
+                &f.workflows,
+                &f.catalog,
+                &f.handlers,
+                "/project",
+                "binding-a",
+                "github:octo-org/example/issue/9",
+                "",
+                "manual-missing",
+                &ReplayAuthority::authenticated_owner("/project"),
+            )
+            .unwrap_err()
+            .contains("not found")
+    );
+}
+
 // Catches F3: mixed-case repository selectors silently missing events and a
 // missing slash admitting sibling repositories such as example-docs.
 #[test]

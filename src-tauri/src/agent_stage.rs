@@ -55,7 +55,7 @@ impl Reports {
             return;
         };
         let accepted = Self::prepare(state, &message.from_tuic_session, report.clone());
-        self.commit(&message.from_tuic_session, &message.id, accepted);
+        self.commit(state, &message.from_tuic_session, &message.id, accepted);
         crate::boss_attention::changed(state);
     }
 
@@ -76,12 +76,17 @@ impl Reports {
         }
     }
 
-    pub(crate) fn commit(&self, peer: &str, message_id: &str, mut accepted: AcceptedReport) {
+    pub(crate) fn commit(
+        &self,
+        state: &AppState,
+        peer: &str,
+        message_id: &str,
+        mut accepted: AcceptedReport,
+    ) {
         // A report is activity. Rows and Boss attention re-read at once
-        // (`boss_attention::changed`); a report comes from an agent tool call,
-        // whose terminal output republishes the session state.
+        // (`boss_attention::changed`); an ended stall publishes itself.
         if let Some((pty, _)) = &accepted.binding {
-            self.health.lock().restart(pty);
+            crate::agent_health::restart_silence(state, pty);
         }
         let mut reports = self.reports.lock();
         accepted.at = std::time::SystemTime::now()
@@ -174,17 +179,16 @@ impl Reports {
                 "commands_queued",
             ),
             (
+                // Owned background work at the ready composer is idle for display
+                // (story 3185); `background_work` stays published for Suspend safety.
                 snapshot.is_some_and(|s| {
-                    !s.background_work
-                        && matches!(s.agent_state.as_deref(), Some("idle" | "completed"))
+                    matches!(s.agent_state.as_deref(), Some("idle" | "completed"))
                 }),
                 "idle",
                 "agent_idle",
             ),
             (
-                snapshot.is_some_and(|s| {
-                    s.background_work || s.agent_state.as_deref() == Some("working")
-                }),
+                snapshot.is_some_and(|s| s.agent_state.as_deref() == Some("working")),
                 "working",
                 "agent_working",
             ),

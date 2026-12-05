@@ -178,7 +178,7 @@ describe("CanvasTerminal link press tracker (critic round 2)", () => {
 			fire(canvas, "mouseup", NAME_COL);
 			fire(canvas, "click", NAME_COL);
 			await sleep(200);
-			expect(onOpen).not.toHaveBeenCalledWith("/cwd/otherfile.md", undefined, undefined);
+			expect(onOpen).not.toHaveBeenCalledWith("/cwd/otherfile.md", undefined, undefined, undefined);
 		});
 
 		// Catches: the click's own link check being superseded by the 100 ms hover probe a
@@ -192,7 +192,7 @@ describe("CanvasTerminal link press tracker (critic round 2)", () => {
 			fire(canvas, "mouseup", NAME_COL);
 			fire(canvas, "click", NAME_COL); // its check runs 60..120 ms; the probe starts at 100 ms
 			await sleep(400);
-			await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined));
+			await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined, undefined));
 		});
 
 		// Catches: a leftover Shift-drag selection making every later link click dead,
@@ -207,7 +207,7 @@ describe("CanvasTerminal link press tracker (critic round 2)", () => {
 			fire(canvas, "mouseup", NAME_COL);
 			fire(canvas, "click", NAME_COL);
 			await sleep(300);
-			await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined));
+			await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined, undefined));
 		});
 
 		// Catches: a claim that outlives a release outside the canvas (no click ever fires)
@@ -232,7 +232,7 @@ describe("CanvasTerminal link press tracker (critic round 2)", () => {
 			fire(canvas, "mousedown", NAME_COL, { buttons: 1 });
 			fire(canvas, "mouseup", NAME_COL);
 			fire(canvas, "click", NAME_COL);
-			await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined));
+			await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined, undefined));
 		});
 
 		// Catches: a text drag-select that ends on a path opening the file.

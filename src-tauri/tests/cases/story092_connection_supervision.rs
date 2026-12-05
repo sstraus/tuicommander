@@ -88,8 +88,8 @@ async fn a_malformed_peer_identity_cannot_launch_or_drop_a_live_acp_connection()
 }
 
 #[tokio::test]
-async fn malformed_non_v1_and_early_eof_leave_no_registered_connection() {
-    for scenario in ["malformed", "non-v1", "early-eof"] {
+async fn malformed_non_v2_and_early_eof_leave_no_registered_connection() {
+    for scenario in ["malformed", "non-v2", "early-eof"] {
         let fixture = Fixture::with(scenario);
         let error = fixture
             .manager
@@ -102,13 +102,14 @@ async fn malformed_non_v1_and_early_eof_leave_no_registered_connection() {
             )
             .await
             .unwrap_err();
-        assert!(
-            matches!(
-                error.code,
-                AcpClientErrorCode::InitializationFailed | AcpClientErrorCode::UnsupportedProtocol
-            ),
-            "{scenario}: {error:?}"
-        );
+        // ego's own v1 answer is refused as a protocol this client does not
+        // speak, not as a broken agent.
+        let expected = if scenario == "non-v2" {
+            AcpClientErrorCode::UnsupportedProtocol
+        } else {
+            AcpClientErrorCode::InitializationFailed
+        };
+        assert_eq!(error.code, expected, "{scenario}: {error:?}");
         assert!(fixture.manager.connection_ids().is_empty(), "{scenario}");
     }
 }
@@ -371,4 +372,82 @@ async fn an_advertised_method_denied_on_the_wire_fails_the_whole_connection() {
         settled.capabilities, ready.capabilities,
         "the snapshot is what was contradicted, so it is left exactly as taken"
     );
+}
+
+/// Catches (review #135): a second `disconnect` that overlaps the first finding
+/// no handles and answering "supervisor ended without settling", which aborts a
+/// reconnect that only needed the connection to be gone.
+#[tokio::test]
+async fn two_overlapping_disconnects_both_report_the_settlement() {
+    let fixture = Fixture::with("ready");
+    let snapshot = fixture.connect().await;
+    let (first, second) = tokio::join!(
+        fixture.manager.disconnect(snapshot.connection_id),
+        fixture.manager.disconnect(snapshot.connection_id),
+    );
+    assert_eq!(
+        first.expect("first disconnect").reason,
+        AcpConnectionSettlementReason::Disconnected
+    );
+    assert_eq!(
+        second.expect("overlapping disconnect").reason,
+        AcpConnectionSettlementReason::Disconnected
+    );
+}
+
+#[derive(Clone)]
+struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
+    type Writer = LogSink;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Catches (review #149): the supervisor dropping the terminal error of the
+/// connection, so a launch that fails leaves neither a cause shown nor a line
+/// in the log.
+#[tokio::test]
+async fn a_connection_that_ends_with_an_error_logs_the_cause() {
+    let fixture = Fixture::with("ready");
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(LogSink(log.clone()))
+            .with_ansi(false)
+            .finish(),
+    );
+    let mut config = Fixture::config();
+    config.executable = acp_support::absolute("/usr/bin/true");
+    let failed = fixture
+        .manager
+        .connect(
+            &config,
+            AcpConnectRequest {
+                root: fixture.root(),
+                env: None,
+            },
+        )
+        .await;
+    assert!(failed.is_err());
+    // The supervisor logs after `connect` has already returned its error.
+    let read = || String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    for _ in 0..500 {
+        if read().contains("ACP connection ended with an error") {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the connection error was never logged: {}", read());
 }

@@ -413,6 +413,16 @@ export const PluginPanel: Component<PluginPanelProps> = (props) => {
 
 		// TUIC SDK messages — handled by the host, never forwarded to plugins
 		if (typeof data.type === "string" && data.type.startsWith("tuic:")) {
+			// URL-mode: only the page the plugin opened may drive host commands. A
+			// redirect to another origin loses the SDK until it comes back (#168).
+			if (
+				props.tab.url &&
+				!props.tab.url.startsWith("file://") &&
+				event.origin !== new URL(props.tab.url, window.location.href).origin
+			) {
+				appLogger.warn("plugin", `Panel '${props.tab.id}' ignored ${data.type} from origin ${event.origin}`);
+				return;
+			}
 			handleTuicMessage(data);
 			return;
 		}

@@ -35,10 +35,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use agent_client_protocol::schema::v1;
-use agent_client_protocol::{Agent, ConnectionTo, Responder};
+use crate::acp::schema as acp;
+#[cfg(test)]
+mod hold_tests;
+mod support;
+use agent_client_protocol::v2::{ConnectionTo, Responder};
+use agent_client_protocol::{Agent, RequestCancellation};
 use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
+use support::{TurnEnd, absolute_paths, prompt_request, stop_error};
 use tokio::sync::oneshot;
 
 use super::activity::ActivityTracker;
@@ -47,16 +52,12 @@ use super::{
     AcpAttachKind, AcpAttachmentSnapshot, AcpAttachmentState, AcpCapabilitySnapshot,
     AcpChatActivity, AcpClientError, AcpClientEvent, AcpConnectionId, AcpDetachKind, AcpHoldState,
     AcpHostRequestId, AcpHumanWait, AcpHumanWaitKind, AcpInteractionSettlement, AcpOperation,
-    AcpPendingInteraction, AcpQueuedPrompt, AcpSessionAuthority, AcpTurnId, AcpTurnSnapshot,
-    AcpTurnState, AcpUsageSnapshot, EgoCompactRequest, EgoCompactResponse, EgoHoldRequest,
-    EgoHoldResponse, ego_ext,
+    AcpPendingInteraction, AcpSessionAuthority, AcpTurnId, AcpTurnSnapshot, AcpTurnState,
+    AcpUsageSnapshot, EgoCompactRequest, EgoCompactResponse, EgoHoldRequest, EgoHoldResponse,
+    ego_ext,
 };
 
 pub(super) type Reply<T> = oneshot::Sender<Result<T, AcpClientError>>;
-
-/// Ego normally acknowledges this durable append in milliseconds. A silent
-/// steer must release its FIFO reservation without retrying possibly accepted text.
-const EGO_STEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// One request from the manager, with the channel its answer goes back on.
 ///
@@ -69,19 +70,19 @@ pub(super) enum Command {
         reply: Reply<AcpAttachmentSnapshot>,
     },
     ListSessions {
-        request: v1::ListSessionsRequest,
-        reply: Reply<v1::ListSessionsResponse>,
+        request: acp::ListSessionsRequest,
+        reply: Reply<acp::ListSessionsResponse>,
     },
     Attach {
         at_message_id: Option<String>,
         kind: AcpAttachKind,
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
         authority: AcpSessionAuthority,
         reply: Reply<AcpAttachmentSnapshot>,
     },
     Detach {
         kind: AcpDetachKind,
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
         reply: Reply<()>,
     },
     /// Start a turn. The answer is the turn's id, not its outcome.
@@ -90,33 +91,36 @@ pub(super) enum Command {
     /// only one who needs to know how a turn ended and is not guaranteed to
     /// still be listening when it does.
     Prompt {
-        session_id: v1::SessionId,
-        prompt: Vec<v1::ContentBlock>,
+        session_id: acp::SessionId,
+        prompt: Vec<acp::ContentBlock>,
         /// Context for this turn only, such as the repository on screen.
-        meta: Option<v1::Meta>,
+        meta: Option<acp::Meta>,
+        /// The submission's key. A caller retrying one submission sends the
+        /// same key, and the agent answers the same `messageId` without
+        /// inserting the prompt twice; `None` mints a fresh one.
+        idempotency_key: Option<String>,
         reply: Reply<AcpTurnId>,
     },
     /// Admit a mail wake only while the actor's entire connection is idle.
-    /// Unlike an owner prompt, this must never queue or steer.
+    /// Unlike an owner prompt, this never joins a running turn.
     WakeIdle {
-        session_id: v1::SessionId,
-        prompt: Vec<v1::ContentBlock>,
+        session_id: acp::SessionId,
+        prompt: Vec<acp::ContentBlock>,
         reply: Reply<Option<AcpTurnId>>,
     },
     Cancel {
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
         expected_turn: Option<AcpTurnId>,
         reply: Reply<()>,
     },
-    CancelQueued {
-        session_id: v1::SessionId,
-        turn_id: AcpTurnId,
+    /// Stop one tool call with the standard ACP v2 `tool_call/cancel`.
+    ///
+    /// The turn goes on. The agent reports the final status of the call in a
+    /// later update, so the answer here says only that the request was accepted.
+    CancelToolCall {
+        session_id: acp::SessionId,
+        tool_call_id: String,
         reply: Reply<()>,
-    },
-    RecallQueued {
-        session_id: v1::SessionId,
-        turn_id: AcpTurnId,
-        reply: Reply<String>,
     },
     /// Answer a request the agent is waiting on a person for.
     ///
@@ -133,8 +137,8 @@ pub(super) enum Command {
     },
     /// Set one of the options this session published.
     SetConfigOption {
-        request: v1::SetSessionConfigOptionRequest,
-        reply: Reply<Vec<v1::SessionConfigOption>>,
+        request: acp::SetSessionConfigOptionRequest,
+        reply: Reply<Vec<acp::SessionConfigOption>>,
     },
     /// Hold a session at a boundary, or let a held one go.
     ///
@@ -147,6 +151,10 @@ pub(super) enum Command {
         request: EgoHoldRequest,
         reply: Reply<EgoHoldResponse>,
     },
+    RetryProvider {
+        session_id: acp::SessionId,
+        reply: Reply<super::EgoRetryResponse>,
+    },
     Compact {
         request: EgoCompactRequest,
         reply: Reply<EgoCompactResponse>,
@@ -155,8 +163,8 @@ pub(super) enum Command {
 
 /// What a person decided, in the vocabulary of the seat they decided at.
 pub(super) enum Answer {
-    Permission(v1::RequestPermissionOutcome),
-    Elicitation(v1::ElicitationAction),
+    Permission(acp::RequestPermissionOutcome),
+    Elicitation(acp::ElicitationAction),
 }
 
 /// A request that has been written and is waiting for its answer.
@@ -164,66 +172,88 @@ pub(super) enum Answer {
 /// Each variant carries everything needed to finish the job, so the actor holds
 /// nothing about a request it has already sent.
 pub(super) enum Pending {
-    Steer {
-        session_id: v1::SessionId,
-        turn_id: AcpTurnId,
-        queued_turn_id: AcpTurnId,
-        outcome: Result<ego_ext::EgoSteerResponse, AcpClientError>,
-        reply: Reply<AcpTurnId>,
-    },
-
     Attach {
         /// The session a load or resume holds in `attaching` until it settles.
-        claimed: Option<v1::SessionId>,
+        claimed: Option<acp::SessionId>,
         outcome: Result<Attached, AcpClientError>,
         authority: AcpSessionAuthority,
         reply: Reply<AcpAttachmentSnapshot>,
     },
     Detach {
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
         outcome: Result<(), AcpClientError>,
         reply: Reply<()>,
     },
     List {
-        outcome: Result<v1::ListSessionsResponse, AcpClientError>,
-        reply: Reply<v1::ListSessionsResponse>,
+        outcome: Result<acp::ListSessionsResponse, AcpClientError>,
+        reply: Reply<acp::ListSessionsResponse>,
     },
     Turn {
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
         turn_id: AcpTurnId,
-        outcome: Result<v1::PromptResponse, AcpClientError>,
+        /// Whether this prompt opened the turn rather than joined it.
+        starter: bool,
+        idempotency_key: Option<String>,
+        outcome: Result<acp::PromptResponse, AcpClientError>,
     },
     Config {
-        session_id: v1::SessionId,
-        outcome: Result<v1::SetSessionConfigOptionResponse, AcpClientError>,
-        reply: Reply<Vec<v1::SessionConfigOption>>,
+        session_id: acp::SessionId,
+        outcome: Result<acp::SetSessionConfigOptionResponse, AcpClientError>,
+        reply: Reply<Vec<acp::SessionConfigOption>>,
     },
     Hold {
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
         outcome: Result<EgoHoldResponse, AcpClientError>,
         reply: Reply<EgoHoldResponse>,
+    },
+    RetryProvider {
+        outcome: Result<super::EgoRetryResponse, AcpClientError>,
+        reply: Reply<super::EgoRetryResponse>,
     },
     Compact {
         outcome: Result<EgoCompactResponse, AcpClientError>,
         reply: Reply<EgoCompactResponse>,
     },
+    ToolCallCancel {
+        outcome: Result<(), AcpClientError>,
+        reply: Reply<()>,
+    },
+    /// The watch on one seat ended: the agent sent `$/cancel_request` for the
+    /// question, or the seat was answered and let the watch go. The only
+    /// variant that is not an answer to something this client sent.
+    Withdrawn { request_id: AcpHostRequestId },
 }
 
 /// What a session request that succeeded says about the session.
 pub(super) struct Attached {
-    session_id: v1::SessionId,
-    config_options: Option<Vec<v1::SessionConfigOption>>,
+    session_id: acp::SessionId,
+    config_options: Option<Vec<acp::SessionConfigOption>>,
     profile_warnings: Vec<String>,
+    /// A `session/fork` answer: the child is not attached yet, because its
+    /// history arrives only through a replaying `session/resume`.
+    forked: bool,
+    /// The answer said the config offer is still being measured.
+    config_pending: bool,
+}
+
+/// What a load or resume has seen of its session before the agent answered.
+#[derive(Default)]
+struct Attaching {
+    usage: Option<AcpUsageSnapshot>,
+    /// The request asked for a replay, so `replay_complete` is owed.
+    replaying: bool,
+    replay_complete: bool,
+    /// The agent's current state, sent after the replay: a session resumed
+    /// while it was working opens a turn when it is recorded.
+    state: Option<acp::StateUpdate>,
+    /// The latest agent message of the replayed turn, and the one of the last
+    /// turn a later prompt closed: the fork boundaries a replay proves.
+    replayed_reply: Option<String>,
+    closed_reply: Option<String>,
 }
 
 /// The requests this connection is waiting on, in no particular order.
 pub(super) type InFlight = FuturesUnordered<BoxFuture<'static, Pending>>;
-
-struct QueuedContent {
-    prompt: Vec<v1::ContentBlock>,
-    meta: Option<v1::Meta>,
-    steering_pending: bool,
-}
 
 type Sent<T> = BoxFuture<'static, Result<T, AcpClientError>>;
 
@@ -234,12 +264,12 @@ type Sent<T> = BoxFuture<'static, Result<T, AcpClientError>>;
 /// the dispatch loop cannot read another frame until the callback returns.
 pub(super) enum Interaction {
     Permission {
-        request: Box<v1::RequestPermissionRequest>,
-        responder: Responder<v1::RequestPermissionResponse>,
+        request: Box<acp::RequestPermissionRequest>,
+        responder: Responder<acp::RequestPermissionResponse>,
     },
     Elicitation {
-        request: Box<v1::CreateElicitationRequest>,
-        responder: Responder<v1::CreateElicitationResponse>,
+        request: Box<acp::CreateElicitationRequest>,
+        responder: Responder<acp::CreateElicitationResponse>,
     },
 }
 
@@ -250,11 +280,11 @@ impl Interaction {
     /// this client can seat it against. That scope is for what happens before a
     /// session exists — authentication and configuration — which this client
     /// does not do, so there is no case where guessing an owner would be right.
-    fn session_id(&self) -> Option<v1::SessionId> {
+    fn session_id(&self) -> Option<acp::SessionId> {
         match self {
             Self::Permission { request, .. } => Some(request.session_id.clone()),
             Self::Elicitation { request, .. } => match request.scope() {
-                v1::ElicitationScope::Session(scope) => Some(scope.session_id.clone()),
+                acp::ElicitationScope::Session(scope) => Some(scope.session_id.clone()),
                 _ => None,
             },
         }
@@ -278,16 +308,27 @@ impl Interaction {
         match self {
             Self::Permission { .. } => true,
             Self::Elicitation { request, .. } => {
-                matches!(request.mode, v1::ElicitationMode::Form(_))
+                matches!(request.mode, acp::ElicitationMode::Form(_))
             }
+        }
+    }
+
+    /// The marker the SDK sets when the agent sends `$/cancel_request` for
+    /// this request.
+    fn cancellation(&self) -> RequestCancellation {
+        match self {
+            Self::Permission { responder, .. } => responder.cancellation(),
+            Self::Elicitation { responder, .. } => responder.cancellation(),
         }
     }
 
     /// The answer that settles this request without granting anything.
     fn refusal(&self) -> Answer {
         match self {
-            Self::Permission { .. } => Answer::Permission(v1::RequestPermissionOutcome::Cancelled),
-            Self::Elicitation { .. } => Answer::Elicitation(v1::ElicitationAction::Cancel),
+            Self::Permission { .. } => Answer::Permission(
+                acp::RequestPermissionOutcome::Cancelled(acp::CancelledPermissionOutcome::new()),
+            ),
+            Self::Elicitation { .. } => Answer::Elicitation(acp::ElicitationAction::Cancel),
         }
     }
 
@@ -298,10 +339,10 @@ impl Interaction {
     fn answer(self, answer: Answer) {
         match (self, answer) {
             (Self::Permission { responder, .. }, Answer::Permission(outcome)) => {
-                let _ = responder.respond(v1::RequestPermissionResponse::new(outcome));
+                let _ = responder.respond(acp::RequestPermissionResponse::new(outcome));
             }
             (Self::Elicitation { responder, .. }, Answer::Elicitation(action)) => {
-                let _ = responder.respond(v1::CreateElicitationResponse::new(action));
+                let _ = responder.respond(acp::CreateElicitationResponse::new(action));
             }
             // Unreachable: `respond` checks the pairing before it takes the
             // seat, and every other caller builds the answer from the seat.
@@ -336,15 +377,17 @@ impl Interaction {
 /// two channels would preserve each stream's own order and lose the one that
 /// matters: whether the agent asked before or after it said something.
 pub(super) enum Inbound {
-    Update(Box<v1::SessionNotification>),
+    Update(Box<acp::UpdateSessionNotification>),
     Interaction(Box<Interaction>),
 }
 
 /// An open seat: what was asked, who it belongs to, and how to answer it.
 struct Seat {
     request_id: AcpHostRequestId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
     interaction: Interaction,
+    /// Dropped with the seat, which ends the watch for `$/cancel_request`.
+    _watched: oneshot::Sender<()>,
 }
 
 /// Everything one connection knows that is not on the wire.
@@ -352,23 +395,28 @@ pub(super) struct ConnectionActor {
     connection_id: AcpConnectionId,
     capabilities: Arc<AcpCapabilitySnapshot>,
     journal: Arc<AcpEventJournal>,
-    attachments: HashMap<v1::SessionId, AcpAttachmentSnapshot>,
+    attachments: HashMap<acp::SessionId, AcpAttachmentSnapshot>,
+    /// When each attachment was made, so snapshots list them in attach order
+    /// and the last one is the session most recently opened.
+    attach_order: HashMap<acp::SessionId, u64>,
+    next_attach: u64,
     /// One immutable successful-turn boundary per attachment; never a streamed tip.
-    fork_boundaries: HashMap<v1::SessionId, ForkBoundary>,
+    fork_boundaries: HashMap<acp::SessionId, ForkBoundary>,
     /// Pending load/resume sessions and usage received before their reply.
-    attaching: HashMap<v1::SessionId, Option<AcpUsageSnapshot>>,
+    attaching: HashMap<acp::SessionId, Attaching>,
     /// Initial command offers can follow session/new's reply before the actor
     /// settles that reply. Hold at most one session offer per pending attachment
     /// whose id is not yet known, plus offers for explicitly claimed loads.
-    initial_commands: HashMap<v1::SessionId, Vec<v1::AvailableCommand>>,
+    initial_commands: HashMap<acp::SessionId, Vec<acp::AvailableCommand>>,
     /// Config updates can follow session/new's reply the same way: ego's
     /// deferred readiness reports `failed` right after a pending reply. Hold the
     /// latest one per pending attachment whose id is not yet known; dropping it
     /// leaves every waiter blind until its deadline.
-    initial_config: HashMap<v1::SessionId, v1::ConfigOptionUpdate>,
+    initial_config: HashMap<acp::SessionId, acp::ConfigOptionUpdate>,
     unidentified_attaches: usize,
-    /// Queued wire payloads stay here; snapshots and the journal carry summaries.
-    queued_contents: HashMap<AcpTurnId, QueuedContent>,
+    /// What each session's current turn has shown so far, which decides
+    /// whether an `idle` ends it.
+    turn_progress: HashMap<acp::SessionId, TurnProgress>,
     /// Open seats in the order the agent asked, which is the order they are
     /// shown in and the order a cancel settles them in. A map keyed by id
     /// would have made that order depend on hashing.
@@ -391,9 +439,22 @@ pub(super) struct ConnectionActor {
     publish: Publish,
     /// Tools and children per attachment: the activity facts the attachment
     /// itself does not hold.
-    trackers: HashMap<v1::SessionId, ActivityTracker>,
+    trackers: HashMap<acp::SessionId, ActivityTracker>,
     /// Attachments whose activity changed since the last [`Self::flush_activity`].
-    activity_changed: Vec<v1::SessionId>,
+    activity_changed: Vec<acp::SessionId>,
+}
+
+/// What the current turn of one session has shown so far.
+///
+/// An `idle` ends a turn only once the turn has shown it is the agent's: the
+/// agent said it was working, or inserted the prompt that opened the turn.
+#[derive(Default)]
+struct TurnProgress {
+    observed_running: bool,
+    inserted: bool,
+    /// An `idle` taken before either; the insertion decides whether it ends
+    /// the turn.
+    deferred_idle: Option<acp::IdleStateUpdate>,
 }
 
 #[derive(Default)]
@@ -426,12 +487,14 @@ impl ConnectionActor {
             capabilities,
             journal,
             attachments: HashMap::new(),
+            attach_order: HashMap::new(),
+            next_attach: 0,
             fork_boundaries: HashMap::new(),
             attaching: HashMap::new(),
             initial_commands: HashMap::new(),
             initial_config: HashMap::new(),
             unidentified_attaches: 0,
-            queued_contents: HashMap::new(),
+            turn_progress: HashMap::new(),
             seats: Vec::new(),
             contradicted: Arc::new(AtomicBool::new(false)),
             publish,
@@ -523,8 +586,13 @@ impl ConnectionActor {
     /// creation order against ego, whose session ids are UUIDv7, but the
     /// ordering is chosen for stability and does not depend on that.
     fn attachments(&self) -> Vec<AcpAttachmentSnapshot> {
+        // Attach order, not id order: ids from one agent need not sort the
+        // way sessions were opened (ego mints v5 ids for new sessions and v7
+        // ids for forks), and a host reads the last one as the session most
+        // recently opened.
         let mut attachments: Vec<_> = self.attachments.values().cloned().collect();
-        attachments.sort_by(|left, right| left.session_id.0.cmp(&right.session_id.0));
+        attachments
+            .sort_by_key(|attachment| self.attach_order.get(&attachment.session_id).copied());
         attachments
     }
 
@@ -626,48 +694,29 @@ impl ConnectionActor {
                 session_id,
                 prompt,
                 meta,
+                idempotency_key,
                 reply,
-            } => {
-                if self.capabilities.ego_steer_version == Some(1)
-                    && !prompt.is_empty()
-                    && prompt.iter().all(|block| matches!(block, v1::ContentBlock::Text(text) if !text.text.trim().is_empty()))
-                    && self.attachments.get(&session_id).is_some_and(|attachment| {
-                        attachment.state == AcpAttachmentState::Prompting
-                            && attachment.queued_prompts.is_empty()
-                            && attachment.active_turn.as_ref().is_some_and(|turn| turn.state == AcpTurnState::Running)
-                    })
-                {
-                    let turn_id = self.turn_of(&session_id).expect("running turn checked above");
-                    // Reserve the same FIFO position used by normal prompts before awaiting ego.
-                    let queued_turn_id = match self.start_prompt(&session_id, prompt.clone(), meta, connection) {
-                        Ok((id, _)) => id,
-                        Err(error) => {
-                            let _ = reply.send(Err(error));
-                            return;
-                        }
-                    };
-                    self.queued_contents.get_mut(&queued_turn_id)
-                        .expect("prompt queued behind running turn").steering_pending = true;
-                    let sent = self.send(ego_ext::EgoSteerWire {
-                        v: ego_ext::EGO_EXTENSION_VERSION,
-                        session_id: session_id.to_string(),
-                        prompt,
-                    }, connection, None);
-                    let connection_id = self.connection_id;
+            } => match self.start_prompt(
+                &session_id,
+                prompt,
+                meta,
+                idempotency_key.clone(),
+                connection,
+            ) {
+                Ok((turn_id, starter, sent)) => {
+                    let _ = reply.send(Ok(turn_id));
                     in_flight.push(Box::pin(async move {
-                        let outcome = tokio::time::timeout(EGO_STEER_TIMEOUT, sent)
-                            .await
-                            .unwrap_or_else(|_| Err(AcpClientError::agent_error(
-                                connection_id,
-                                None,
-                                "ego steering timed out; delivery is uncertain and the text was not resent",
-                            )));
-                        Pending::Steer { session_id, turn_id, queued_turn_id, outcome, reply }
+                        Pending::Turn {
+                            session_id,
+                            turn_id,
+                            starter,
+                            idempotency_key,
+                            outcome: sent.await,
+                        }
                     }));
-                } else {
-                    self.handle_prompt(session_id, prompt, meta, reply, connection, in_flight);
                 }
-            }
+                Err(error) => drop(reply.send(Err(error))),
+            },
             Command::WakeIdle {
                 session_id,
                 prompt,
@@ -675,7 +724,6 @@ impl ConnectionActor {
             } => {
                 if self.attachments.values().any(|attachment| {
                     attachment.state != AcpAttachmentState::Idle
-                        || !attachment.queued_prompts.is_empty()
                         || attachment
                             .active_turn
                             .as_ref()
@@ -684,18 +732,18 @@ impl ConnectionActor {
                     let _ = reply.send(Ok(None));
                     return;
                 }
-                match self.start_prompt(&session_id, prompt, None, connection) {
-                    Ok((turn_id, sent)) => {
+                match self.start_prompt(&session_id, prompt, None, None, connection) {
+                    Ok((turn_id, starter, sent)) => {
                         let _ = reply.send(Ok(Some(turn_id)));
-                        if let Some(sent) = sent {
-                            in_flight.push(Box::pin(async move {
-                                Pending::Turn {
-                                    session_id,
-                                    turn_id,
-                                    outcome: sent.await,
-                                }
-                            }));
-                        }
+                        in_flight.push(Box::pin(async move {
+                            Pending::Turn {
+                                session_id,
+                                turn_id,
+                                starter,
+                                idempotency_key: None,
+                                outcome: sent.await,
+                            }
+                        }));
                     }
                     Err(error) => drop(reply.send(Err(error))),
                 }
@@ -707,20 +755,19 @@ impl ConnectionActor {
             } => {
                 let _ = reply.send(self.cancel(&session_id, expected_turn, connection));
             }
-            Command::CancelQueued {
+            Command::CancelToolCall {
                 session_id,
-                turn_id,
+                tool_call_id,
                 reply,
-            } => {
-                let _ = reply.send(self.cancel_queued(&session_id, turn_id));
-            }
-            Command::RecallQueued {
-                session_id,
-                turn_id,
-                reply,
-            } => {
-                let _ = reply.send(self.recall_queued(&session_id, turn_id));
-            }
+            } => match self.start_tool_call_cancel(&session_id, tool_call_id, connection) {
+                Ok(sent) => in_flight.push(Box::pin(async move {
+                    Pending::ToolCallCancel {
+                        outcome: sent.await.map(|_| ()),
+                        reply,
+                    }
+                })),
+                Err(error) => drop(reply.send(Err(error))),
+            },
             Command::Respond {
                 request_id,
                 answer,
@@ -761,6 +808,30 @@ impl ConnectionActor {
                     Err(error) => drop(reply.send(Err(error))),
                 }
             }
+            Command::RetryProvider { session_id, reply } => {
+                let operation = AcpOperation::RetryProvider;
+                if let Err(error) = self
+                    .require(operation)
+                    .and_then(|()| self.attachment(&session_id).map(|_| ()))
+                {
+                    let _ = reply.send(Err(error));
+                } else {
+                    let sent = self.send(
+                        ego_ext::EgoRetryWire {
+                            v: ego_ext::EGO_EXTENSION_VERSION,
+                            session_id: session_id.0.to_string(),
+                        },
+                        connection,
+                        Some(operation),
+                    );
+                    in_flight.push(Box::pin(async move {
+                        Pending::RetryProvider {
+                            outcome: sent.await,
+                            reply,
+                        }
+                    }));
+                }
+            }
             Command::Compact { request, reply } => match self.start_compact(&request, connection) {
                 Ok(sent) => in_flight.push(Box::pin(async move {
                     Pending::Compact {
@@ -781,14 +852,14 @@ impl ConnectionActor {
     /// been a clear local refusal naming the option.
     fn start_config(
         &mut self,
-        request: v1::SetSessionConfigOptionRequest,
+        request: acp::SetSessionConfigOptionRequest,
         connection: &ConnectionTo<Agent>,
-    ) -> Result<Sent<v1::SetSessionConfigOptionResponse>, AcpClientError> {
+    ) -> Result<Sent<acp::SetSessionConfigOptionResponse>, AcpClientError> {
         let attachment = self.attachment(&request.session_id)?;
         let offered = attachment
             .config_options
             .iter()
-            .find(|option| option.id == request.config_id)
+            .find(|option| option.config_id == request.config_id)
             .ok_or_else(|| {
                 AcpClientError::not_offered(
                     self.connection_id,
@@ -799,8 +870,8 @@ impl ConnectionActor {
 
         match (&offered.kind, &request.value) {
             (
-                v1::SessionConfigKind::Select(select),
-                v1::SessionConfigOptionValue::ValueId { value },
+                acp::SessionConfigKind::Select(select),
+                acp::SessionConfigOptionValue::Id { value },
             ) => {
                 if !offers_value(select, value) {
                     return Err(AcpClientError::not_offered(
@@ -813,10 +884,10 @@ impl ConnectionActor {
             // Boolean options are excluded by this client's own contract, not
             // by the agent's: nothing here renders or answers one, so claiming
             // to set it would be claiming a seat that does not exist.
-            (v1::SessionConfigKind::Boolean(_), _) => {
+            (acp::SessionConfigKind::Boolean(_), _) => {
                 self.require(AcpOperation::ClientBooleanConfig)?;
             }
-            (v1::SessionConfigKind::Select(_), v1::SessionConfigOptionValue::Boolean { .. }) => {
+            (acp::SessionConfigKind::Select(_), acp::SessionConfigOptionValue::Boolean { .. }) => {
                 return Err(AcpClientError::invalid_input(format!(
                     "the `{}` config option is a select and takes a value id, not a boolean",
                     request.config_id.0
@@ -925,7 +996,11 @@ impl ConnectionActor {
     /// for a different reason and with the same honesty: see
     /// [`Interaction::advertised`]. Either way the agent is told at once, in the
     /// vocabulary it asked in.
-    fn seat(&mut self, interaction: Interaction) {
+    ///
+    /// A seated request is watched until it is answered: the agent may take
+    /// the question back with `$/cancel_request`, and the seat then closes
+    /// with the answer that grants nothing ([`Self::withdraw`]).
+    fn seat(&mut self, interaction: Interaction, in_flight: &InFlight) {
         let request_id = AcpHostRequestId::new();
         let session_id = match interaction.session_id() {
             Some(session_id)
@@ -948,15 +1023,63 @@ impl ConnectionActor {
         };
 
         let turn_id = self.turn_of(&session_id);
+        self.show_permission_subject(&session_id, turn_id, &interaction);
         let asked = interaction.requested(request_id);
+        let cancellation = interaction.cancellation();
+        let (watched, answered) = oneshot::channel();
+        in_flight.push(Box::pin(async move {
+            tokio::select! {
+                () = cancellation.cancelled() => {}
+                _ = answered => {}
+            }
+            Pending::Withdrawn { request_id }
+        }));
         self.seats.push(Seat {
             request_id,
             session_id: session_id.clone(),
             interaction,
+            _watched: watched,
         });
         self.republish(&session_id);
         self.publish();
         self.journal.append(Some(session_id), turn_id, asked);
+    }
+
+    /// A permission about a tool call carries that call as a
+    /// `tool_call_update`. It is applied as one, before the question is
+    /// published, so a host draws the call the person is asked about even when
+    /// no separate update for it came first.
+    fn show_permission_subject(
+        &mut self,
+        session_id: &acp::SessionId,
+        turn_id: Option<AcpTurnId>,
+        interaction: &Interaction,
+    ) {
+        let Interaction::Permission { request, .. } = interaction else {
+            return;
+        };
+        let Some(acp::RequestPermissionSubject::ToolCall(subject)) = &request.subject else {
+            return;
+        };
+        let update = acp::SessionUpdate::ToolCallUpdate(subject.tool_call.clone());
+        let turn_running = self.attachments.get(session_id).is_some_and(|attachment| {
+            attachment
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.state != AcpTurnState::Settled)
+        });
+        // The caller publishes right after, which carries a tracker change.
+        self.trackers
+            .entry(session_id.clone())
+            .or_default()
+            .observe(&update, turn_running);
+        self.journal.append(
+            Some(session_id.clone()),
+            turn_id,
+            AcpClientEvent::SessionUpdate {
+                update: Box::new(update),
+            },
+        );
     }
 
     /// Answer one open seat, once.
@@ -985,9 +1108,24 @@ impl ConnectionActor {
         Ok(AcpInteractionSettlement { request_id })
     }
 
+    /// Close one seat the agent stopped waiting on.
+    ///
+    /// The request still gets its response — the protocol answers a cancelled
+    /// permission with `cancelled`, not with silence — and a host reads the
+    /// same settlement it reads for any other answer. A seat that was already
+    /// answered is not there to close: its watch ended because it was let go.
+    fn withdraw(&mut self, request_id: AcpHostRequestId) {
+        let Some(seat) = self.seats.iter().find(|seat| seat.request_id == request_id) else {
+            return;
+        };
+        let refusal = seat.interaction.refusal();
+        // A refusal is valid at its own seat, so this cannot be turned away.
+        let _ = self.respond(request_id, refusal);
+    }
+
     /// Settle every seat one session is waiting on, in the order they were
     /// asked, with the answer that grants nothing.
-    fn sweep(&mut self, session_id: &v1::SessionId) {
+    fn sweep(&mut self, session_id: &acp::SessionId) {
         let mut swept = Vec::new();
         let mut index = 0;
         while index < self.seats.len() {
@@ -1031,8 +1169,17 @@ impl ConnectionActor {
     fn validate(&self, seat: &Seat, answer: &Answer) -> Result<(), AcpClientError> {
         match (&seat.interaction, answer) {
             (Interaction::Permission { request, .. }, Answer::Permission(outcome)) => {
-                let v1::RequestPermissionOutcome::Selected(selected) = outcome else {
-                    return Ok(());
+                let selected = match outcome {
+                    acp::RequestPermissionOutcome::Selected(selected) => selected,
+                    acp::RequestPermissionOutcome::Cancelled(_) => return Ok(()),
+                    // An outcome outside the two the protocol defines is the
+                    // same case as an elicitation action outside its three:
+                    // refused, never forwarded, and the seat stays open.
+                    _ => {
+                        return Err(AcpClientError::invalid_input(
+                            "this is not a permission outcome the protocol defines",
+                        ));
+                    }
                 };
                 if request
                     .options
@@ -1048,7 +1195,7 @@ impl ConnectionActor {
                 ))
             }
             (Interaction::Elicitation { .. }, Answer::Elicitation(action)) => {
-                let v1::ElicitationAction::Other(other) = action else {
+                let acp::ElicitationAction::Other(other) = action else {
                     return Ok(());
                 };
                 Err(AcpClientError::undefined_action(
@@ -1077,7 +1224,7 @@ impl ConnectionActor {
     }
 
     /// The turn a session is running, if it is running one.
-    fn turn_of(&self, session_id: &v1::SessionId) -> Option<AcpTurnId> {
+    fn turn_of(&self, session_id: &acp::SessionId) -> Option<AcpTurnId> {
         self.attachments
             .get(session_id)?
             .active_turn
@@ -1086,7 +1233,7 @@ impl ConnectionActor {
     }
 
     /// Copy the open seats back onto the attachment a host reads.
-    fn republish(&mut self, session_id: &v1::SessionId) {
+    fn republish(&mut self, session_id: &acp::SessionId) {
         let permissions: Vec<_> = self
             .seats
             .iter()
@@ -1122,51 +1269,13 @@ impl ConnectionActor {
             Accepted::Settled(pending) => self.settle(*pending, connection, in_flight),
             Accepted::Inbound(inbound) => match *inbound {
                 Inbound::Update(notification) => self.project(*notification),
-                Inbound::Interaction(interaction) => self.seat(*interaction),
+                Inbound::Interaction(interaction) => self.seat(*interaction, in_flight),
             },
         }
     }
 
     fn settle(&mut self, pending: Pending, connection: &ConnectionTo<Agent>, in_flight: &InFlight) {
         match pending {
-            Pending::Steer {
-                session_id,
-                turn_id,
-                queued_turn_id,
-                outcome,
-                reply,
-            } => {
-                if let Some(content) = self.queued_contents.get_mut(&queued_turn_id) {
-                    content.steering_pending = false;
-                }
-                match outcome {
-                    Ok(response) if response.v == ego_ext::EGO_EXTENSION_VERSION => {
-                        match response.state {
-                            ego_ext::EgoSteerState::Accepted => {
-                                let _ = self.cancel_queued(&session_id, queued_turn_id);
-                                let _ = reply.send(Ok(turn_id));
-                            }
-                            ego_ext::EgoSteerState::NotBusy | ego_ext::EgoSteerState::Rejected => {
-                                let result = self.attachment(&session_id).map(|_| queued_turn_id);
-                                let _ = reply.send(result);
-                            }
-                        }
-                    }
-                    Ok(_) => {
-                        let _ = self.cancel_queued(&session_id, queued_turn_id);
-                        let _ = reply.send(Err(AcpClientError::invalid_input(
-                            "unsupported ego steering response version; acceptance is unknown",
-                        )));
-                    }
-                    // An uncertain transport outcome must never resend possibly accepted text.
-                    Err(error) => {
-                        let _ = self.cancel_queued(&session_id, queued_turn_id);
-                        let _ = reply.send(Err(error));
-                    }
-                }
-                self.drain_next(&session_id, connection, in_flight);
-            }
-
             Pending::Attach {
                 claimed,
                 outcome,
@@ -1176,23 +1285,53 @@ impl ConnectionActor {
                 if claimed.is_none() {
                     self.unidentified_attaches -= 1;
                 }
-                let usage = claimed
+                let attaching = claimed
                     .as_ref()
                     .and_then(|id| self.attaching.remove(id))
-                    .flatten();
-                if outcome.is_err()
-                    && let Some(id) = claimed
-                {
-                    self.initial_commands.remove(&id);
+                    .unwrap_or_default();
+                match outcome {
+                    // A fork carries no history on v2. The child's history,
+                    // including what it inherited, arrives through a replaying
+                    // `session/resume`, which this client sends next and which
+                    // attaches the child when it is answered.
+                    Ok(attached) if attached.forked => {
+                        self.resume_fork(
+                            attached.session_id,
+                            authority,
+                            reply,
+                            connection,
+                            in_flight,
+                        );
+                    }
+                    Ok(attached) => {
+                        let snapshot = self.record(attached, authority, attaching);
+                        let _ = reply.send(Ok(snapshot));
+                    }
+                    Err(mut error) => {
+                        if let Some(id) = claimed {
+                            self.initial_commands.remove(&id);
+                            // History was replayed and the marker that ends it
+                            // never came: what a host now shows is a prefix.
+                            if attaching.replaying && !attaching.replay_complete {
+                                error.replay_truncated = true;
+                                self.journal.append(
+                                    Some(id),
+                                    None,
+                                    AcpClientEvent::ReplayTruncated {
+                                        message: error.message.clone(),
+                                    },
+                                );
+                            }
+                        }
+                        let _ = reply.send(Err(error));
+                    }
                 }
-                let outcome = outcome.map(|attached| self.record(attached, authority, usage));
                 // No unidentified reply can claim the remaining offers now.
                 if self.unidentified_attaches == 0 {
                     self.initial_commands
                         .retain(|id, _| self.attaching.contains_key(id));
                     self.initial_config.clear();
                 }
-                let _ = reply.send(outcome);
             }
             Pending::Detach {
                 session_id,
@@ -1202,12 +1341,9 @@ impl ConnectionActor {
                 // A refused detach keeps the attachment on purpose: the agent
                 // still has the session, and forgetting it here would leave a
                 // live session nothing in this client can reach.
-                if outcome.is_ok()
-                    && let Some(removed) = self.attachments.remove(&session_id)
-                {
-                    for queued in removed.queued_prompts {
-                        self.queued_contents.remove(&queued.turn_id);
-                    }
+                if outcome.is_ok() && self.attachments.remove(&session_id).is_some() {
+                    self.attach_order.remove(&session_id);
+                    self.turn_progress.remove(&session_id);
                     self.trackers.remove(&session_id);
                     self.fork_boundaries.remove(&session_id);
                     self.publish();
@@ -1225,12 +1361,10 @@ impl ConnectionActor {
             Pending::Turn {
                 session_id,
                 turn_id,
+                starter,
+                idempotency_key,
                 outcome,
-            } => {
-                if self.settle_turn(&session_id, turn_id, outcome) {
-                    self.drain_next(&session_id, connection, in_flight);
-                }
-            }
+            } => self.settle_prompt(&session_id, turn_id, starter, idempotency_key, outcome),
             Pending::Config {
                 session_id,
                 outcome,
@@ -1255,12 +1389,15 @@ impl ConnectionActor {
                 reply,
             } => {
                 self.settle_hold(&session_id, outcome, reply);
-                self.drain_next(&session_id, connection, in_flight);
             }
             // Nothing on this attachment changes. The successor is a different
             // session that this connection is not attached to, and attaching to
             // it is a separate decision a caller makes.
+            Pending::RetryProvider { outcome, reply } => drop(reply.send(outcome)),
             Pending::Compact { outcome, reply } => drop(reply.send(outcome)),
+            // The call's final status arrives as a `tool_call_update`.
+            Pending::ToolCallCancel { outcome, reply } => drop(reply.send(outcome)),
+            Pending::Withdrawn { request_id } => self.withdraw(request_id),
         }
     }
 
@@ -1270,11 +1407,11 @@ impl ConnectionActor {
     /// rather than attached to whichever session happens to be there: it
     /// belongs to a session that was closed or was never ours, and guessing an
     /// owner would put one turn's output into another turn's transcript.
-    fn project(&mut self, notification: v1::SessionNotification) {
+    fn project(&mut self, notification: acp::UpdateSessionNotification) {
         let Some(attachment) = self.attachments.get_mut(&notification.session_id) else {
             // Metadata only: this does not admit an unknown session's output.
             // The successful reply must still name this exact id before use.
-            if let v1::SessionUpdate::AvailableCommandsUpdate(offer) = &notification.update {
+            if let acp::SessionUpdate::AvailableCommandsUpdate(offer) = &notification.update {
                 let claimed = self.attaching.contains_key(&notification.session_id);
                 let has_room =
                     self.initial_commands.len() < self.attaching.len() + self.unidentified_attaches;
@@ -1290,7 +1427,7 @@ impl ConnectionActor {
             }
             // Claimed loads journal their early updates below; only an id no
             // reply has named yet is held, at most one per unidentified attach.
-            if let v1::SessionUpdate::ConfigOptionUpdate(update) = &notification.update
+            if let acp::SessionUpdate::ConfigOptionUpdate(update) = &notification.update
                 && !self.attaching.contains_key(&notification.session_id)
                 && (self.initial_config.contains_key(&notification.session_id)
                     || self.initial_config.len() < self.unidentified_attaches)
@@ -1301,23 +1438,33 @@ impl ConnectionActor {
             // Ego sends replay chunks before answering session/load. This id is
             // known from the request even though its attachment is not yet
             // recorded; other unknown session ids must still be ignored.
-            if let Some(usage) = self.attaching.get_mut(&notification.session_id) {
-                if let v1::SessionUpdate::UsageUpdate(context) = &notification.update {
-                    *usage = Some(AcpUsageSnapshot {
-                        context: Some(context.clone()),
-                        end_turn: None,
-                    });
+            if let Some(attaching) = self.attaching.get_mut(&notification.session_id) {
+                match &notification.update {
+                    acp::SessionUpdate::UsageUpdate(context) => {
+                        attaching.usage = Some(AcpUsageSnapshot {
+                            context: Some(context.clone()),
+                            end_turn: None,
+                        });
+                    }
+                    acp::SessionUpdate::ReplayComplete(_) => attaching.replay_complete = true,
+                    acp::SessionUpdate::StateUpdate(state) => attaching.state = Some(state.clone()),
+                    // A prompt after a reply closes the turn that reply ended.
+                    acp::SessionUpdate::UserMessage(_) => {
+                        if let Some(reply) = attaching.replayed_reply.take() {
+                            attaching.closed_reply = Some(reply);
+                        }
+                    }
+                    acp::SessionUpdate::AgentMessage(message) => {
+                        attaching.replayed_reply = Some(message.message_id.to_string());
+                    }
+                    _ => {}
                 }
                 // A durable child in ego's load snapshot must survive until
                 // the attachment exists; record() keeps this tracker.
                 self.trackers
                     .entry(notification.session_id.clone())
                     .or_default()
-                    .observe(
-                        &notification.update,
-                        false,
-                        self.capabilities.ego_child_activity_version == Some(1),
-                    );
+                    .observe(&notification.update, false);
                 self.journal.append(
                     Some(notification.session_id),
                     None,
@@ -1333,25 +1480,22 @@ impl ConnectionActor {
             .active_turn
             .as_ref()
             .is_some_and(|turn| turn.state != AcpTurnState::Settled);
+        let agent_message_id = match &notification.update {
+            acp::SessionUpdate::AgentMessageChunk(chunk) => Some(chunk.message_id.to_string()),
+            acp::SessionUpdate::AgentMessage(message) => Some(message.message_id.to_string()),
+            _ => None,
+        };
         if turn_running
-            && let v1::SessionUpdate::AgentMessageChunk(chunk) = &notification.update
-            && let Some(message_id) = &chunk.message_id
-            && uuid::Uuid::parse_str(&message_id.to_string()).is_ok()
-            && chunk
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.get("ego"))
-                .and_then(|ego| ego.get("salience"))
-                .and_then(serde_json::Value::as_str)
-                != Some("card")
+            && let Some(message_id) = agent_message_id
+            && uuid::Uuid::parse_str(&message_id).is_ok()
         {
             self.fork_boundaries
                 .entry(notification.session_id.clone())
                 .or_default()
-                .pending_message = Some(message_id.to_string());
+                .pending_message = Some(message_id);
         }
         let changed = match &notification.update {
-            v1::SessionUpdate::UsageUpdate(usage) => {
+            acp::SessionUpdate::UsageUpdate(usage) => {
                 attachment.usage = Some(AcpUsageSnapshot {
                     context: Some(usage.clone()),
                     end_turn: attachment
@@ -1361,13 +1505,14 @@ impl ConnectionActor {
                 });
                 true
             }
-            v1::SessionUpdate::AvailableCommandsUpdate(offer) => {
+            acp::SessionUpdate::AvailableCommandsUpdate(offer) => {
                 attachment.available_commands = offer.available_commands.clone();
                 true
             }
-            v1::SessionUpdate::ConfigOptionUpdate(options) => {
+            acp::SessionUpdate::ConfigOptionUpdate(options) => {
                 attachment.config_options = options.config_options.clone();
                 attachment.config_failure = ego_ext::failed_configuration(options);
+                attachment.config_pending = false;
                 true
             }
             _ => false,
@@ -1376,14 +1521,17 @@ impl ConnectionActor {
             .trackers
             .entry(notification.session_id.clone())
             .or_default()
-            .observe(
-                &notification.update,
-                turn_running,
-                self.capabilities.ego_child_activity_version == Some(1),
-            );
+            .observe(&notification.update, turn_running);
         if changed || tracked {
             self.publish();
         }
+        let session_id = notification.session_id.clone();
+        let state = match &notification.update {
+            acp::SessionUpdate::StateUpdate(state) => Some(state.clone()),
+            _ => None,
+        };
+        // The update is journaled before the settlement it causes, so the
+        // record reads in wire order: the last words, then the turn ending.
         self.journal.append(
             Some(notification.session_id),
             turn_id,
@@ -1391,6 +1539,9 @@ impl ConnectionActor {
                 update: Box::new(notification.update),
             },
         );
+        if let Some(state) = state {
+            self.observe_state(&session_id, &state);
+        }
     }
 
     fn start_new_session(
@@ -1400,45 +1551,46 @@ impl ConnectionActor {
         connection: &ConnectionTo<Agent>,
     ) -> Result<Sent<Attached>, AcpClientError> {
         self.require_authority(authority)?;
-        let mut request = v1::NewSessionRequest::new(authority.cwd.clone());
-        request
-            .additional_directories
-            .clone_from(&authority.additional_directories);
+        let mut request = acp::NewSessionRequest::new(authority.cwd.clone());
+        request.additional_directories = absolute_paths(&authority.additional_directories);
         request.mcp_servers.clone_from(&authority.mcp_servers);
-        if let Some(profiles) = &profiles {
-            request.meta = Some(serde_json::Map::from_iter([(
-                "ego".to_owned(),
-                profiles.clone(),
-            )]));
+        if let Some(profiles) = profiles.as_ref().and_then(serde_json::Value::as_object) {
+            request.meta = Some(
+                profiles
+                    .iter()
+                    .map(|(name, value)| (ego_ext::meta_key(name), value.clone()))
+                    .collect(),
+            );
         }
         let sent = self.send(request, connection, None);
         Ok(Box::pin(async move {
             let response = sent.await?;
             let mut profile_warnings = Vec::new();
             if let Some(profiles) = profiles {
-                let meta = response.meta.as_ref().and_then(|meta| meta.get("ego"));
+                let meta = response.meta.as_ref();
+                let field = |name| ego_ext::meta_value(meta, name);
                 let refusal = || {
                     AcpClientError::invalid_input(
                         "ego did not acknowledge the repository profile ceiling; update ego before opening this session",
                     )
                 };
-                let meta = meta.ok_or_else(refusal)?;
-                if meta.get("profile") != profiles.get("profile")
-                    || meta.get("ceilingProfile") != profiles.get("ceilingProfile")
-                    || !meta
-                        .get("effective")
-                        .is_some_and(serde_json::Value::is_object)
+                if field("profile") != profiles.get("profile")
+                    || field("ceilingProfile") != profiles.get("ceilingProfile")
+                    || !field("effective").is_some_and(serde_json::Value::is_object)
                 {
                     return Err(refusal());
                 }
                 profile_warnings =
-                    serde_json::from_value(meta.get("warnings").cloned().ok_or_else(refusal)?)
+                    serde_json::from_value(field("warnings").cloned().ok_or_else(refusal)?)
                         .map_err(|_| refusal())?;
             }
             Ok(Attached {
+                config_pending: response.config_options.is_empty()
+                    && ego_ext::config_pending(response.meta.as_ref()),
                 session_id: response.session_id,
-                config_options: response.config_options,
+                config_options: Some(response.config_options),
                 profile_warnings,
+                forked: false,
             })
         }))
     }
@@ -1452,11 +1604,11 @@ impl ConnectionActor {
     fn start_attach(
         &mut self,
         kind: AcpAttachKind,
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
         authority: &AcpSessionAuthority,
         at_message_id: Option<String>,
         connection: &ConnectionTo<Agent>,
-    ) -> Result<(Option<v1::SessionId>, Sent<Attached>), AcpClientError> {
+    ) -> Result<(Option<acp::SessionId>, Sent<Attached>), AcpClientError> {
         tracing::info!(
             source = "acp",
             connection_id = %self.connection_id,
@@ -1477,10 +1629,9 @@ impl ConnectionActor {
             && source_running
             && at_message_id.is_none()
         {
-            // Never ask ego for a tip fork while its source writer is active.
-            // DEFERRED (2026-11-06): ACP v1 replay has no successful-turn markers.
-            // After a fresh load, require an observed completion or an explicit
-            // message cutoff that ego validates; do not guess from replay text.
+            // Never ask ego for a tip fork while its source writer is active:
+            // fork after the last turn this client saw complete, live or in
+            // the replay of a load, or at a cutoff ego validates.
             Some(self.fork_boundaries.get(&session_id)
                 .and_then(|boundary| boundary.completed_message.clone())
                 .ok_or_else(|| AcpClientError::invalid_input(
@@ -1513,34 +1664,46 @@ impl ConnectionActor {
                     session_id,
                 ));
             }
-            self.attaching.insert(session_id.clone(), None);
+            self.attaching.insert(
+                session_id.clone(),
+                Attaching {
+                    replaying: matches!(kind, AcpAttachKind::Load),
+                    ..Attaching::default()
+                },
+            );
             Some(session_id.clone())
         };
         let operation = Some(operation);
         let cwd = authority.cwd.clone();
-        let roots = authority.additional_directories.clone();
+        let roots = absolute_paths(&authority.additional_directories);
         let servers = authority.mcp_servers.clone();
 
         let sent: Sent<Attached> = match kind {
             AcpAttachKind::Load => {
-                let mut request = v1::LoadSessionRequest::new(session_id.clone(), cwd);
+                // v2 has no `session/load`: reopening a tab is a resume that
+                // asks the agent to replay the transcript from the start.
+                let mut request = acp::ResumeSessionRequest::new(session_id.clone(), cwd);
+                request.replay_from = Some(acp::ReplayFrom::Start(acp::ReplayFromStart::new()));
                 request.additional_directories = roots;
                 request.mcp_servers = servers;
                 let sent = self.send(request, connection, operation);
                 Box::pin(async move {
                     sent.await.map(|response| Attached {
+                        config_pending: response.config_options.is_empty()
+                            && ego_ext::config_pending(response.meta.as_ref()),
                         session_id,
-                        config_options: response.config_options,
+                        config_options: Some(response.config_options),
                         profile_warnings: Vec::new(),
+                        forked: false,
                     })
                 })
             }
             AcpAttachKind::Fork => {
-                let mut request = v1::ForkSessionRequest::new(session_id, cwd);
+                let mut request = acp::ForkSessionRequest::new(session_id, cwd);
                 if let Some(message_id) = at_message_id {
                     request.meta = Some(serde_json::Map::from_iter([(
-                        "ego".to_owned(),
-                        serde_json::json!({ "atMessageId": message_id }),
+                        ego_ext::meta_key("atMessageId"),
+                        serde_json::json!(message_id),
                     )]));
                 }
                 request.additional_directories = roots;
@@ -1549,21 +1712,26 @@ impl ConnectionActor {
                 Box::pin(async move {
                     sent.await.map(|response| Attached {
                         session_id: response.session_id,
-                        config_options: response.config_options,
+                        config_options: Some(response.config_options),
                         profile_warnings: Vec::new(),
+                        forked: true,
+                        config_pending: false,
                     })
                 })
             }
             AcpAttachKind::Resume => {
-                let mut request = v1::ResumeSessionRequest::new(session_id.clone(), cwd);
+                let mut request = acp::ResumeSessionRequest::new(session_id.clone(), cwd);
                 request.additional_directories = roots;
                 request.mcp_servers = servers;
                 let sent = self.send(request, connection, operation);
                 Box::pin(async move {
                     sent.await.map(|response| Attached {
+                        config_pending: response.config_options.is_empty()
+                            && ego_ext::config_pending(response.meta.as_ref()),
                         session_id,
-                        config_options: response.config_options,
+                        config_options: Some(response.config_options),
                         profile_warnings: Vec::new(),
+                        forked: false,
                     })
                 })
             }
@@ -1574,7 +1742,7 @@ impl ConnectionActor {
     fn start_detach(
         &self,
         kind: AcpDetachKind,
-        session_id: &v1::SessionId,
+        session_id: &acp::SessionId,
         connection: &ConnectionTo<Agent>,
     ) -> Result<Sent<()>, AcpClientError> {
         let operation = kind.operation();
@@ -1582,216 +1750,251 @@ impl ConnectionActor {
         let operation = Some(operation);
         Ok(match kind {
             AcpDetachKind::Close => {
-                let request = v1::CloseSessionRequest::new(session_id.clone());
+                let request = acp::CloseSessionRequest::new(session_id.clone());
                 let sent = self.send(request, connection, operation);
                 Box::pin(async move { sent.await.map(drop) })
             }
             AcpDetachKind::Delete => {
-                let request = v1::DeleteSessionRequest::new(session_id.clone());
+                let request = acp::DeleteSessionRequest::new(session_id.clone());
                 let sent = self.send(request, connection, operation);
                 Box::pin(async move { sent.await.map(drop) })
             }
         })
     }
 
-    fn handle_prompt(
-        &mut self,
-        session_id: v1::SessionId,
-        prompt: Vec<v1::ContentBlock>,
-        meta: Option<v1::Meta>,
-        reply: Reply<AcpTurnId>,
-        connection: &ConnectionTo<Agent>,
-        in_flight: &InFlight,
-    ) {
-        match self.start_prompt(&session_id, prompt, meta, connection) {
-            Ok((turn_id, sent)) => {
-                let _ = reply.send(Ok(turn_id));
-                if let Some(sent) = sent {
-                    in_flight.push(Box::pin(async move {
-                        Pending::Turn {
-                            session_id,
-                            turn_id,
-                            outcome: sent.await,
-                        }
-                    }));
-                }
-            }
-            Err(error) => drop(reply.send(Err(error))),
-        }
-    }
-
-    /// Accept a turn, queueing it when the session already has one in flight.
+    /// Send a prompt now, opening a turn or joining the running one.
     ///
-    /// The turn that settled is still held, because a host that has just been
-    /// told a turn ended still has to be able to read how it ended. Holding it
-    /// is not the same as it being in the way, so what blocks a new prompt is
-    /// the turn's state and not its mere presence.
+    /// v2 inserts a prompt sent during work at the running turn's next safe
+    /// boundary, so this client neither refuses nor holds it back. Returns the
+    /// turn the prompt belongs to and whether it opened that turn.
     fn start_prompt(
         &mut self,
-        session_id: &v1::SessionId,
-        prompt: Vec<v1::ContentBlock>,
-        meta: Option<v1::Meta>,
+        session_id: &acp::SessionId,
+        prompt: Vec<acp::ContentBlock>,
+        meta: Option<acp::Meta>,
+        idempotency_key: Option<String>,
         connection: &ConnectionTo<Agent>,
-    ) -> Result<(AcpTurnId, Option<Sent<v1::PromptResponse>>), AcpClientError> {
-        let attachment = self.attachment(session_id)?;
+    ) -> Result<(AcpTurnId, bool, Sent<acp::PromptResponse>), AcpClientError> {
+        self.attachment(session_id)?;
         for block in &prompt {
             if let Some(operation) = content_operation(block) {
                 self.require(operation)?;
             }
         }
+        let text = prompt_display(&prompt, usize::MAX);
+        let request = prompt_request(session_id, idempotency_key, prompt, meta)?;
+        let sent = self.send(request, connection, None);
 
-        let turn_id = AcpTurnId::new();
-        if attachment.state != AcpAttachmentState::Idle
-            || !attachment.queued_prompts.is_empty()
-            || attachment
-                .active_turn
-                .as_ref()
-                .is_some_and(|turn| turn.state != AcpTurnState::Settled)
+        if let Some(turn_id) = self
+            .turn_of(session_id)
+            .filter(|_| self.turn_running(session_id))
         {
-            let attachment = self
-                .attachments
-                .get_mut(session_id)
-                .expect("checked just above");
-            if attachment.queued_prompts.len() >= 32 {
-                return Err(AcpClientError::invalid_input("ACP prompt queue is full"));
-            }
-            attachment.queued_prompts.push(AcpQueuedPrompt {
-                turn_id,
-                summary: prompt_display(&prompt, 200),
-            });
-            self.queued_contents.insert(
-                turn_id,
-                QueuedContent {
-                    prompt,
-                    meta,
-                    steering_pending: false,
-                },
-            );
-            let queued_prompts = attachment.queued_prompts.clone();
-            self.publish();
             self.journal.append(
                 Some(session_id.clone()),
                 Some(turn_id),
-                AcpClientEvent::PromptQueueChanged { queued_prompts },
+                AcpClientEvent::PromptSent { text },
             );
-            return Ok((turn_id, None));
+            return Ok((turn_id, false, sent));
         }
-        Ok((
-            turn_id,
-            Some(self.send_prompt(session_id, turn_id, prompt, meta, connection)),
-        ))
+        let turn_id = AcpTurnId::new();
+        self.begin_turn(session_id, turn_id, Some(text));
+        Ok((turn_id, true, sent))
     }
 
-    fn send_prompt(
-        &mut self,
-        session_id: &v1::SessionId,
-        turn_id: AcpTurnId,
-        prompt: Vec<v1::ContentBlock>,
-        meta: Option<v1::Meta>,
-        connection: &ConnectionTo<Agent>,
-    ) -> Sent<v1::PromptResponse> {
-        let text = prompt_display(&prompt, usize::MAX);
-        let request = v1::PromptRequest::new(session_id.clone(), prompt).meta(meta);
-        let sent = self.send(request, connection, None);
+    /// Whether the session has a turn that has not settled.
+    fn turn_running(&self, session_id: &acp::SessionId) -> bool {
+        self.attachments
+            .get(session_id)
+            .and_then(|attachment| attachment.active_turn.as_ref())
+            .is_some_and(|turn| turn.state != AcpTurnState::Settled)
+    }
 
-        let attachment = self
-            .attachments
-            .get_mut(session_id)
-            .expect("checked just above");
+    /// Open a turn on the attachment and announce it.
+    ///
+    /// `text` is the prompt that opened it; a turn the agent reports on its
+    /// own (work started elsewhere, or a resumed session that was running)
+    /// has none.
+    fn begin_turn(
+        &mut self,
+        session_id: &acp::SessionId,
+        turn_id: AcpTurnId,
+        text: Option<String>,
+    ) {
+        let Some(attachment) = self.attachments.get_mut(session_id) else {
+            return;
+        };
         self.fork_boundaries
             .entry(session_id.clone())
             .or_default()
             .pending_message = None;
-        attachment.state = AcpAttachmentState::Prompting;
+        if !matches!(
+            attachment.state,
+            AcpAttachmentState::PausePending | AcpAttachmentState::Cancelling
+        ) {
+            attachment.state = AcpAttachmentState::Prompting;
+        }
         attachment.active_turn = Some(AcpTurnSnapshot {
             turn_id,
             state: AcpTurnState::Running,
             stop_reason: None,
             usage: None,
         });
+        self.turn_progress
+            .insert(session_id.clone(), TurnProgress::default());
         self.trackers
             .entry(session_id.clone())
             .or_default()
             .turn_started();
         self.publish();
-        self.journal.append(
-            Some(session_id.clone()),
-            Some(turn_id),
-            AcpClientEvent::PromptSent { text },
-        );
+        if let Some(text) = text {
+            self.journal.append(
+                Some(session_id.clone()),
+                Some(turn_id),
+                AcpClientEvent::PromptSent { text },
+            );
+        }
         self.journal.append(
             Some(session_id.clone()),
             Some(turn_id),
             AcpClientEvent::TurnStarted,
         );
-        sent
     }
 
-    /// Send the next accepted prompt only when ego can take a turn again.
-    fn drain_next(
+    /// Take in the agent's account of what the session is doing, and say
+    /// whether it settled the current turn.
+    ///
+    /// `idle` is the only end of a turn on v2, but only an `idle` this turn
+    /// has earned: one that follows the agent's own `running`, or the
+    /// insertion of the prompt that opened the turn. An earlier `idle` is a
+    /// snapshot from before the prompt and is held until the insertion
+    /// proves it (see [`Self::settle_prompt`]). Anything that is not `idle`
+    /// — `running`, `requires_action`, `unknown` and a state this client does
+    /// not know — is foreground work, so a session with no turn gets one:
+    /// work the agent started for another client, or a resumed session that
+    /// was running.
+    fn observe_state(&mut self, session_id: &acp::SessionId, state: &acp::StateUpdate) -> bool {
+        let acp::StateUpdate::Idle(idle) = state else {
+            if !self.turn_running(session_id) {
+                self.begin_turn(session_id, AcpTurnId::new(), None);
+            }
+            self.turn_progress
+                .entry(session_id.clone())
+                .or_default()
+                .observed_running = true;
+            return false;
+        };
+        let Some(turn_id) = self
+            .turn_of(session_id)
+            .filter(|_| self.turn_running(session_id))
+        else {
+            // A repeated or resume snapshot: it may repeat the last stop
+            // reason, and it is not a new completion.
+            return false;
+        };
+        let progress = self.turn_progress.entry(session_id.clone()).or_default();
+        if !(progress.observed_running || progress.inserted) {
+            progress.deferred_idle = Some(idle.clone());
+            return false;
+        }
+        self.settle_idle(session_id, turn_id, idle)
+    }
+
+    /// Settle the current turn on an `idle` that ended it.
+    fn settle_idle(
         &mut self,
-        session_id: &v1::SessionId,
-        connection: &ConnectionTo<Agent>,
-        in_flight: &InFlight,
+        session_id: &acp::SessionId,
+        turn_id: AcpTurnId,
+        idle: &acp::IdleStateUpdate,
+    ) -> bool {
+        let end = match idle.stop_reason.clone().unwrap_or(acp::StopReason::EndTurn) {
+            // An `error` stop reason is a turn that failed: it reaches hosts as
+            // `TurnFailed` with the agent's code and data, the one path they
+            // already read errors from. Never from the message text.
+            acp::StopReason::Error(failure) => Err(stop_error(self.connection_id, &failure)),
+            stop_reason => Ok(TurnEnd {
+                stop_reason,
+                usage: idle.usage.as_deref().cloned(),
+            }),
+        };
+        self.settle_turn(session_id, turn_id, end, None)
+    }
+
+    /// Take in a prompt's answer.
+    ///
+    /// An insertion binds the prompt to the agent's `messageId` and, for the
+    /// prompt that opened the turn, proves an `idle` the agent already sent.
+    /// A refusal means nothing was inserted: the turn it opened never ran and
+    /// ends here, while a prompt that joined a running turn leaves that turn
+    /// alone and is reported as refused.
+    fn settle_prompt(
+        &mut self,
+        session_id: &acp::SessionId,
+        turn_id: AcpTurnId,
+        starter: bool,
+        idempotency_key: Option<String>,
+        outcome: Result<acp::PromptResponse, AcpClientError>,
     ) {
-        loop {
-            let Some(attachment) = self.attachments.get_mut(session_id) else {
-                return;
-            };
-            if attachment.state != AcpAttachmentState::Idle {
-                return;
-            }
-            let Some(queued) = attachment.queued_prompts.first().cloned() else {
-                return;
-            };
-            if self
-                .queued_contents
-                .get(&queued.turn_id)
-                .is_some_and(|content| content.steering_pending)
-            {
-                return;
-            }
-            attachment.queued_prompts.remove(0);
-            let queued_prompts = attachment.queued_prompts.clone();
-            self.publish();
-            self.journal.append(
-                Some(session_id.clone()),
-                Some(queued.turn_id),
-                AcpClientEvent::PromptQueueChanged { queued_prompts },
-            );
-            let Some(content) = self.queued_contents.remove(&queued.turn_id) else {
-                tracing::warn!(turn_id = ?queued.turn_id, "ACP queued prompt payload missing");
-                continue;
-            };
-            let sent = self.send_prompt(
-                session_id,
-                queued.turn_id,
-                content.prompt,
-                content.meta,
-                connection,
-            );
-            let session_id = session_id.clone();
-            in_flight.push(Box::pin(async move {
-                Pending::Turn {
-                    session_id,
-                    turn_id: queued.turn_id,
-                    outcome: sent.await,
+        let current = self.turn_running(session_id) && self.turn_of(session_id) == Some(turn_id);
+        match outcome {
+            Ok(response) => {
+                self.journal.append(
+                    Some(session_id.clone()),
+                    Some(turn_id),
+                    AcpClientEvent::PromptAccepted {
+                        message_id: response.message_id.to_string(),
+                        idempotency_key,
+                    },
+                );
+                if !(current && starter) {
+                    return;
                 }
-            }));
-            return;
+                let progress = self.turn_progress.entry(session_id.clone()).or_default();
+                progress.inserted = true;
+                // Only an `idle` that says why work stopped ended this
+                // prompt's work; one without a stop reason is a snapshot from
+                // before it, and the agent's own `running` and `idle` for the
+                // prompt are still to come.
+                if let Some(idle) = progress.deferred_idle.take()
+                    && idle.stop_reason.is_some()
+                {
+                    self.settle_idle(session_id, turn_id, &idle);
+                }
+            }
+            Err(error) => {
+                let observed = self
+                    .turn_progress
+                    .get(session_id)
+                    .is_some_and(|progress| progress.observed_running || progress.inserted);
+                if current && starter && !observed {
+                    // A prompt refused before insertion never starts work, so
+                    // no idle follows it: the error is the end of this turn.
+                    self.settle_turn(session_id, turn_id, Err(error), idempotency_key);
+                } else {
+                    self.journal.append(
+                        Some(session_id.clone()),
+                        Some(turn_id),
+                        AcpClientEvent::PromptRefused {
+                            idempotency_key,
+                            message: error.message,
+                            code: error.agent_code,
+                            data: error.agent_data.map(|data| *data),
+                        },
+                    );
+                }
+            }
         }
     }
 
     /// Ask for the running turn to stop, exactly once.
     ///
-    /// Cancelling does not settle the turn — only the prompt response does, and
-    /// the expected one is `StopReason::Cancelled`. A client that settled here
+    /// Cancelling does not settle the turn — only the agent's idle `state_update`
+    /// does, and the expected one is `StopReason::Cancelled`. A client that settled here
     /// would drop the updates the agent is still entitled to send before it
     /// answers, and would be wrong on the race where the turn had already
     /// finished.
     fn cancel(
         &mut self,
-        session_id: &v1::SessionId,
+        session_id: &acp::SessionId,
         expected_turn: Option<AcpTurnId>,
         connection: &ConnectionTo<Agent>,
     ) -> Result<(), AcpClientError> {
@@ -1825,7 +2028,7 @@ impl ConnectionActor {
         // Calling that an agent error would tell a caller its cancel was
         // considered and refused, when nothing was there to consider it.
         connection
-            .send_notification(v1::CancelNotification::new(session_id.clone()))
+            .send_notification(acp::CancelSessionNotification::new(session_id.clone()))
             .map_err(|_| AcpClientError::transport_closed(self.connection_id))?;
 
         let attachment = self
@@ -1847,75 +2050,32 @@ impl ConnectionActor {
         Ok(())
     }
 
-    fn recall_queued(
-        &mut self,
-        session_id: &v1::SessionId,
-        turn_id: AcpTurnId,
-    ) -> Result<String, AcpClientError> {
-        let content = self
-            .queued_contents
-            .get(&turn_id)
-            .ok_or_else(|| AcpClientError::invalid_input("queued prompt not found"))?;
-        let mut parts = Vec::new();
-        for block in &content.prompt {
-            let v1::ContentBlock::Text(text) = block else {
-                // DEFERRED (2026-10-31) — the composer needs a lossless multimodal
-                // draft contract before attachment-bearing prompts can be recalled.
-                return Err(AcpClientError::invalid_input(
-                    "only text-only queued prompts can be recalled",
-                ));
-            };
-            parts.push(text.text.clone());
-        }
-        let text = parts.join("\n\n");
-        self.cancel_queued(session_id, turn_id)?;
-        Ok(text)
-    }
-
-    fn cancel_queued(
-        &mut self,
-        session_id: &v1::SessionId,
-        turn_id: AcpTurnId,
-    ) -> Result<(), AcpClientError> {
-        let attachment = self
-            .attachments
-            .get_mut(session_id)
-            .ok_or_else(|| AcpClientError::not_attached(self.connection_id, session_id.clone()))?;
-        let index = attachment
-            .queued_prompts
-            .iter()
-            .position(|queued| queued.turn_id == turn_id)
-            .ok_or_else(|| AcpClientError::invalid_input("queued prompt not found"))?;
-        if self
-            .queued_contents
-            .get(&turn_id)
-            .is_some_and(|content| content.steering_pending)
-        {
-            return Err(AcpClientError::invalid_input(
-                "steering acceptance is still pending",
-            ));
-        }
-        attachment.queued_prompts.remove(index);
-        self.queued_contents.remove(&turn_id);
-        let queued_prompts = attachment.queued_prompts.clone();
-        self.publish();
-        self.journal.append(
-            Some(session_id.clone()),
-            Some(turn_id),
-            AcpClientEvent::PromptQueueChanged { queued_prompts },
-        );
-        Ok(())
-    }
-
-    /// Record what a hold request found, and tell the caller the same thing.
+    /// Send `tool_call/cancel` for one tool call of an attached session.
     ///
-    /// The state ego reports is the whole answer, and it is recorded whichever
-    /// method asked for it: a pause that came back `running` because the turn
-    /// had already ended, and a resume that came back `pending` because the
-    /// hold has not landed yet, are both facts a host has to see.
+    /// A tool call advertises `capabilities.cancel` in its own update, which
+    /// this connection forwards and does not keep. The caller therefore sends
+    /// this only for a call that advertised it; the agent answers `-32602` for
+    /// an unknown or already final call.
+    fn start_tool_call_cancel(
+        &self,
+        session_id: &acp::SessionId,
+        tool_call_id: String,
+        connection: &ConnectionTo<Agent>,
+    ) -> Result<Sent<acp::CancelToolCallResponse>, AcpClientError> {
+        self.attachment(session_id)?;
+        Ok(self.send(
+            acp::CancelToolCallRequest::new(session_id.0.to_string(), tool_call_id),
+            connection,
+            None,
+        ))
+    }
+
+    /// Return the agent's hold receipt unchanged, whichever method asked for it.
+    /// Update the attachment only if the receipt does not predate a known hold
+    /// boundary.
     fn settle_hold(
         &mut self,
-        session_id: &v1::SessionId,
+        session_id: &acp::SessionId,
         outcome: Result<EgoHoldResponse, AcpClientError>,
         reply: Reply<EgoHoldResponse>,
     ) {
@@ -1929,6 +2089,11 @@ impl ConnectionActor {
         };
 
         let state = match response.state {
+            // Updates and replies reach the actor separately. If the boundary
+            // already landed, Pending is a receipt, not a new attachment state.
+            AcpHoldState::Pending if attachment.state == AcpAttachmentState::Paused => {
+                AcpAttachmentState::Paused
+            }
             AcpHoldState::Pending => AcpAttachmentState::PausePending,
             AcpHoldState::Paused => AcpAttachmentState::Paused,
             // Not holding says nothing about whether a turn is running; the
@@ -1953,47 +2118,62 @@ impl ConnectionActor {
         let _ = reply.send(outcome);
     }
 
-    /// Close out a turn on the answer that actually settles it.
+    /// Close out a turn on the news that actually settles it: an idle
+    /// `state_update`, or a prompt refused before anything was inserted.
     fn settle_turn(
         &mut self,
-        session_id: &v1::SessionId,
+        session_id: &acp::SessionId,
         turn_id: AcpTurnId,
-        outcome: Result<v1::PromptResponse, AcpClientError>,
+        outcome: Result<TurnEnd, AcpClientError>,
+        idempotency_key: Option<String>,
     ) -> bool {
         let Some(attachment) = self.attachments.get_mut(session_id) else {
             return false;
         };
-        // A response for a turn that is no longer the active one belongs to a
-        // turn that was already settled; applying it would rewrite the outcome
-        // of whatever is running now.
+        // News for a turn that is no longer the active one belongs to a turn
+        // that was already settled; applying it would rewrite the outcome of
+        // whatever is running now.
         if attachment.active_turn.as_ref().map(|turn| turn.turn_id) != Some(turn_id) {
+            return false;
+        }
+        if attachment
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.state == AcpTurnState::Settled)
+        {
             return false;
         }
 
         self.fork_boundaries
             .entry(session_id.clone())
             .or_default()
-            .settle(
-                matches!(&outcome, Ok(response) if response.stop_reason == v1::StopReason::EndTurn),
-            );
+            .settle(matches!(
+                &outcome,
+                Ok(end) if end.stop_reason == acp::StopReason::EndTurn
+            ));
         attachment.state = AcpAttachmentState::Idle;
-        let interrupted = matches!(&outcome, Ok(response)
-            if response.stop_reason == v1::StopReason::Cancelled);
+        let interrupted = matches!(&outcome, Ok(end)
+            if end.stop_reason == acp::StopReason::Cancelled);
         let event = match outcome {
-            Ok(response) => {
+            Ok(end) => {
+                // ego reports a hold boundary as this stop reason; the state
+                // follows it, not the explanatory text.
+                if matches!(&end.stop_reason, acp::StopReason::Other(other)
+                    if other.stop_reason == ego_ext::EGO_PAUSED_STOP_REASON)
+                {
+                    attachment.state = AcpAttachmentState::Paused;
+                }
                 attachment.active_turn = Some(AcpTurnSnapshot {
                     turn_id,
                     state: AcpTurnState::Settled,
-                    stop_reason: Some(response.stop_reason),
-                    usage: response.usage.clone(),
+                    stop_reason: Some(end.stop_reason.clone()),
+                    usage: end.usage.clone(),
                 });
-                // Create the snapshot rather than only updating one that exists.
-                // `PromptResponse.usage` is independent of `UsageUpdate`, so
-                // requiring a held snapshot dropped every figure from an agent
-                // that reports usage on the response alone. It survived in
-                // `active_turn` until the next turn overwrote it, which is
-                // exactly long enough to look like it was kept.
-                if let Some(usage) = &response.usage {
+                // Create the snapshot rather than only updating one that exists:
+                // the idle usage is independent of `usage_update`, so requiring
+                // a held snapshot dropped every figure from an agent that
+                // reports usage on the idle frame alone.
+                if let Some(usage) = &end.usage {
                     match attachment.usage.as_mut() {
                         Some(held) => held.end_turn = Some(usage.clone()),
                         None => {
@@ -2005,8 +2185,8 @@ impl ConnectionActor {
                     }
                 }
                 AcpClientEvent::TurnSettled {
-                    stop_reason: response.stop_reason,
-                    usage: response.usage,
+                    stop_reason: end.stop_reason,
+                    usage: end.usage,
                 }
             }
             // A failed prompt has no stop reason, but the agent's diagnostic
@@ -2015,15 +2195,21 @@ impl ConnectionActor {
                 attachment.active_turn = None;
                 // ego's dedicated pause code means the hold reached its
                 // boundary. The message is explanatory, not a state signal.
-                if error.agent_code == Some(-32011) {
+                if error.agent_code == Some(ego_ext::EGO_SESSION_HELD) {
                     attachment.state = AcpAttachmentState::Paused;
                 }
                 AcpClientEvent::TurnFailed {
+                    idempotency_key,
                     message: error.message,
                     state: attachment.state,
+                    code: error.agent_code,
+                    data: error.agent_data.map(|data| *data),
                 }
             }
         };
+        let settled_paused = attachment.state == AcpAttachmentState::Paused
+            && matches!(&event, AcpClientEvent::TurnSettled { .. });
+        self.turn_progress.remove(session_id);
         self.trackers
             .entry(session_id.clone())
             .or_default()
@@ -2031,6 +2217,17 @@ impl ConnectionActor {
         self.publish();
         self.journal
             .append(Some(session_id.clone()), Some(turn_id), event);
+        // Stream consumers treat TurnSettled as idle; TurnFailed already
+        // carries its resulting state. Publish a successful hold after settlement.
+        if settled_paused {
+            self.journal.append(
+                Some(session_id.clone()),
+                Some(turn_id),
+                AcpClientEvent::AttachmentState {
+                    state: AcpAttachmentState::Paused,
+                },
+            );
+        }
         true
     }
 
@@ -2039,7 +2236,7 @@ impl ConnectionActor {
         &mut self,
         attached: Attached,
         authority: AcpSessionAuthority,
-        usage: Option<AcpUsageSnapshot>,
+        attaching: Attaching,
     ) -> AcpAttachmentSnapshot {
         // An update the actor took before this reply was sent after it: the
         // agent cannot name a session/new id before answering with it.
@@ -2061,8 +2258,9 @@ impl ConnectionActor {
             config_failure: early_config
                 .as_ref()
                 .and_then(ego_ext::failed_configuration),
+            config_pending: early_config.is_none() && attached.config_pending,
             profile_warnings: attached.profile_warnings,
-            usage,
+            usage: attaching.usage,
             active_turn: None,
             queued_prompts: Vec::new(),
             pending_permission_ids: Vec::new(),
@@ -2071,6 +2269,9 @@ impl ConnectionActor {
         };
         self.attachments
             .insert(attachment.session_id.clone(), attachment.clone());
+        self.next_attach += 1;
+        self.attach_order
+            .insert(attachment.session_id.clone(), self.next_attach);
         self.publish();
         self.journal.append(
             Some(attachment.session_id.clone()),
@@ -2084,16 +2285,89 @@ impl ConnectionActor {
                 Some(attachment.session_id.clone()),
                 None,
                 AcpClientEvent::SessionUpdate {
-                    update: Box::new(v1::SessionUpdate::ConfigOptionUpdate(update)),
+                    update: Box::new(acp::SessionUpdate::ConfigOptionUpdate(update)),
                 },
             );
+        }
+        // The replay proves which turns completed: every turn a later prompt
+        // closed, and the last one too when the agent is idle now.
+        let idle = matches!(attaching.state, None | Some(acp::StateUpdate::Idle(_)));
+        let completed = if idle {
+            attaching.replayed_reply.or(attaching.closed_reply)
+        } else {
+            attaching.closed_reply
+        };
+        if completed.is_some() {
+            self.fork_boundaries
+                .entry(attachment.session_id.clone())
+                .or_default()
+                .completed_message = completed;
+        }
+        // A session resumed while it was working has a turn this client did
+        // not start; it ends on the agent's idle like any other.
+        if let Some(state) = attaching
+            .state
+            .filter(|state| !matches!(state, acp::StateUpdate::Idle(_)))
+        {
+            self.observe_state(&attachment.session_id, &state);
+            return self
+                .attachments
+                .get(&attachment.session_id)
+                .cloned()
+                .unwrap_or(attachment);
         }
         attachment
     }
 
+    /// Replay a fork's history into its own session, then record it.
+    fn resume_fork(
+        &mut self,
+        child: acp::SessionId,
+        authority: AcpSessionAuthority,
+        reply: Reply<AcpAttachmentSnapshot>,
+        connection: &ConnectionTo<Agent>,
+        in_flight: &InFlight,
+    ) {
+        if self.attachments.contains_key(&child) || self.attaching.contains_key(&child) {
+            let _ = reply.send(Err(AcpClientError::already_attached(
+                self.connection_id,
+                child,
+            )));
+            return;
+        }
+        self.attaching.insert(
+            child.clone(),
+            Attaching {
+                replaying: true,
+                ..Attaching::default()
+            },
+        );
+        let mut request = acp::ResumeSessionRequest::new(child.clone(), authority.cwd.clone());
+        request.replay_from = Some(acp::ReplayFrom::Start(acp::ReplayFromStart::new()));
+        request.additional_directories = absolute_paths(&authority.additional_directories);
+        request.mcp_servers.clone_from(&authority.mcp_servers);
+        let sent = self.send(request, connection, Some(AcpOperation::Fork));
+        let session_id = child.clone();
+        in_flight.push(Box::pin(async move {
+            Pending::Attach {
+                claimed: Some(child),
+                outcome: sent.await.map(|response| Attached {
+                    config_pending: response.config_options.is_empty()
+                        && ego_ext::config_pending(response.meta.as_ref()),
+                    session_id,
+                    config_options: Some(response.config_options),
+                    profile_warnings: Vec::new(),
+                    forked: false,
+                }),
+                authority,
+                reply,
+            }
+        }));
+    }
+
     fn attachment(
         &self,
-        session_id: &v1::SessionId,
+        session_id: &acp::SessionId,
     ) -> Result<&AcpAttachmentSnapshot, AcpClientError> {
         self.attachments
             .get(session_id)
@@ -2168,7 +2442,7 @@ impl ConnectionActor {
         let contradicted = Arc::clone(&self.contradicted);
         Box::pin(async move {
             sent.block_task().await.map_err(|error| {
-                if error.code == v1::ErrorCode::MethodNotFound {
+                if error.code == acp::ErrorCode::MethodNotFound {
                     // Flagged before the error is handed over, so the
                     // supervisor that reads it after this request settles
                     // cannot see the answer without also seeing why it is the
@@ -2183,6 +2457,7 @@ impl ConnectionActor {
                 let mut client_error =
                     AcpClientError::agent_error(connection_id, operation, error.to_string());
                 client_error.agent_code = Some(i32::from(error.code));
+                client_error.agent_data = error.data.map(Box::new);
                 client_error
             })
         })
@@ -2197,12 +2472,12 @@ pub(super) enum Accepted {
     Inbound(Box<Inbound>),
 }
 
-fn prompt_display(prompt: &[v1::ContentBlock], limit: usize) -> String {
+fn prompt_display(prompt: &[acp::ContentBlock], limit: usize) -> String {
     let text = prompt
         .iter()
         .map(|block| match block {
-            v1::ContentBlock::Text(text) => text.text.as_str(),
-            v1::ContentBlock::Image(_) => "Image",
+            acp::ContentBlock::Text(text) => text.text.as_str(),
+            acp::ContentBlock::Image(_) => "Image",
             _ => "Attachment",
         })
         .collect::<Vec<_>>()
@@ -2221,11 +2496,11 @@ fn prompt_display(prompt: &[v1::ContentBlock], limit: usize) -> String {
 /// Text and resource links are baseline. The rest are refused here rather than
 /// on the wire, because an agent that cannot read an image has no way to say so
 /// other than by answering as if the image were not there.
-fn content_operation(block: &v1::ContentBlock) -> Option<AcpOperation> {
+fn content_operation(block: &acp::ContentBlock) -> Option<AcpOperation> {
     match block {
-        v1::ContentBlock::Image(_) => Some(AcpOperation::PromptImage),
-        v1::ContentBlock::Audio(_) => Some(AcpOperation::PromptAudio),
-        v1::ContentBlock::Resource(_) => Some(AcpOperation::PromptEmbeddedContext),
+        acp::ContentBlock::Image(_) => Some(AcpOperation::PromptImage),
+        acp::ContentBlock::Audio(_) => Some(AcpOperation::PromptAudio),
+        acp::ContentBlock::Resource(_) => Some(AcpOperation::PromptEmbeddedContext),
         _ => None,
     }
 }
@@ -2233,18 +2508,17 @@ fn content_operation(block: &v1::ContentBlock) -> Option<AcpOperation> {
 /// The capability an MCP server entry needs before it may be sent, or `None`
 /// when this build has no operation for its transport.
 ///
-/// `v1::McpServer` is `#[non_exhaustive]`, so the wildcard is forced rather than
+/// `acp::McpServer` is `#[non_exhaustive]`, so the wildcard is forced rather than
 /// chosen — an SDK upgrade can add a transport without touching this file. It
 /// therefore answers `None` instead of guessing: an unknown transport has no
 /// capability to check, and the caller refuses it. Inheriting permission from a
 /// neighbouring arm would let a server through on an agent that never
 /// advertised it, which is the whole failure this function exists to prevent.
-fn mcp_server_operation(server: &v1::McpServer) -> Option<AcpOperation> {
+fn mcp_server_operation(server: &acp::McpServer) -> Option<AcpOperation> {
     match server {
-        v1::McpServer::Http(_) => Some(AcpOperation::McpHttp),
-        v1::McpServer::Sse(_) => Some(AcpOperation::McpSse),
-        v1::McpServer::Stdio(_) => Some(AcpOperation::McpStdio),
-        v1::McpServer::Acp(_) => Some(AcpOperation::McpAcp),
+        acp::McpServer::Http(_) => Some(AcpOperation::McpHttp),
+        acp::McpServer::Stdio(_) => Some(AcpOperation::McpStdio),
+        acp::McpServer::Acp(_) => Some(AcpOperation::McpAcp),
         _ => None,
     }
 }
@@ -2253,20 +2527,21 @@ fn mcp_server_operation(server: &v1::McpServer) -> Option<AcpOperation> {
 ///
 /// Grouping is presentation: which header a value renders under says nothing
 /// about whether it can be chosen, so both shapes are searched the same way.
-pub(super) fn offers_value(
-    select: &v1::SessionConfigSelect,
-    value: &v1::SessionConfigValueId,
-) -> bool {
-    match &select.options {
-        v1::SessionConfigSelectOptions::Ungrouped(options) => {
-            options.iter().any(|option| &option.value == value)
-        }
-        v1::SessionConfigSelectOptions::Grouped(groups) => groups
-            .iter()
-            .flat_map(|group| &group.options)
-            .any(|option| &option.value == value),
-        // An option shape this client does not know is one it cannot check a
-        // value against, so it does not claim to have checked.
-        _ => false,
-    }
+fn offers_value(select: &acp::SessionConfigSelect, value: &acp::SessionConfigValueId) -> bool {
+    select_values(select).any(|offered| offered == value)
+}
+
+pub(super) fn select_values(
+    select: &acp::SessionConfigSelect,
+) -> impl Iterator<Item = &acp::SessionConfigValueId> {
+    let (options, groups) = match &select.options {
+        acp::SessionConfigSelectOptions::Ungrouped(options) => (options.as_slice(), &[][..]),
+        acp::SessionConfigSelectOptions::Grouped(groups) => (&[][..], groups.as_slice()),
+        // Unknown shapes do not advertise any values this client can check.
+        _ => (&[][..], &[][..]),
+    };
+    options
+        .iter()
+        .chain(groups.iter().flat_map(|group| &group.options))
+        .map(|option| &option.value)
 }

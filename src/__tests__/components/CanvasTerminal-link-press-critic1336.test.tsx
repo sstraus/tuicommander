@@ -273,7 +273,7 @@ describe("CanvasTerminal link press, critic 1336", () => {
 		fire(document.body, "mousemove", col);
 		await waitFor(() => expect(canvas.getAttribute("style") ?? "").toContain("pointer"));
 		click(canvas, col, col);
-		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/docs/followups.md", undefined, undefined));
+		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/docs/followups.md", undefined, undefined, undefined));
 		expect(ptyWrites()).toEqual([]);
 	});
 });

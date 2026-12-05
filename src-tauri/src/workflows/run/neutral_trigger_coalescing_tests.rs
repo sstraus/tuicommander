@@ -40,6 +40,7 @@ fn latest_pr_generation_waits_for_original_effect_certainty_and_stop() {
             resources: ["github:octo-org/example/pull_request/1347".into()].into(),
             approval: None,
             model_tools: None,
+            hold_resources_for_run: false,
         },
     )
     .unwrap();

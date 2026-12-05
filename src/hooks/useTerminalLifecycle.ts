@@ -266,6 +266,17 @@ export function useTerminalLifecycle(deps: TerminalLifecycleDeps) {
 		}
 	};
 
+	/** Editor tabs the tab bar shows for the current branch — bulk closes never reach other repos. */
+	const scopedEditorIds = () => {
+		const repoPath = repositoriesStore.state.activeRepoPath;
+		return editorTabsStore.getVisibleIds(currentBranchKey() ?? (repoPath ? `${repoPath}|` : null));
+	};
+
+	/** One at a time through closeTerminal so each dirty tab gets its save prompt. */
+	const closeEditorTabs = async (ids: string[]) => {
+		for (const id of ids) await closeTerminal(id);
+	};
+
 	const closeOtherTabs = async (keepId: string) => {
 		if (keepId.startsWith("diff-")) {
 			for (const id of diffTabsStore.getIds()) {
@@ -288,11 +299,7 @@ export function useTerminalLifecycle(deps: TerminalLifecycleDeps) {
 			return;
 		}
 		if (keepId.startsWith("edit-")) {
-			for (const id of editorTabsStore.getIds()) {
-				if (id !== keepId) {
-					editorTabsStore.remove(id);
-				}
-			}
+			await closeEditorTabs(scopedEditorIds().filter((id) => id !== keepId));
 			editorTabsStore.setActive(keepId);
 			handleTerminalSelect(keepId);
 			return;
@@ -308,13 +315,18 @@ export function useTerminalLifecycle(deps: TerminalLifecycleDeps) {
 	};
 
 	const closeTabsToRight = async (afterId: string) => {
-		const store = afterId.startsWith("diff-")
-			? diffTabsStore
-			: afterId.startsWith("md-")
-				? mdTabsStore
-				: afterId.startsWith("edit-")
-					? editorTabsStore
-					: null;
+		const store = afterId.startsWith("diff-") ? diffTabsStore : afterId.startsWith("md-") ? mdTabsStore : null;
+		if (afterId.startsWith("edit-")) {
+			const ids = scopedEditorIds();
+			const activeId = editorTabsStore.state.activeId;
+			const toClose = ids.slice(ids.indexOf(afterId) + 1);
+			await closeEditorTabs(toClose);
+			// Keep the anchor tab focused when the active tab was among those closed
+			if (activeId !== null && toClose.includes(activeId) && !editorTabsStore.get(activeId)) {
+				handleTerminalSelect(afterId);
+			}
+			return;
+		}
 		if (store) {
 			const ids = store.getIds();
 			const idx = ids.indexOf(afterId);

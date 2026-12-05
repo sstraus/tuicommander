@@ -1,0 +1,19 @@
+query($owner:String!,$name:String!,$oid:GitObjectID!,$endCursor:String) {
+  repository(owner:$owner,name:$name) {
+    object(oid:$oid) {
+      ...on Commit {
+        oid
+        statusCheckRollup {
+          contexts(first:100,after:$endCursor) {
+            nodes {
+              __typename
+              ...on CheckRun { name status conclusion detailsUrl checkSuite { app { slug } } }
+              ...on StatusContext { context state targetUrl }
+            }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      }
+    }
+  }
+}

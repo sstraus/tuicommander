@@ -22,42 +22,27 @@ use crate::state::{AppState, GitCache};
 // `moka` collapses concurrent identical loads for one key to a single
 // computation (the headline fix for the `repo-changed` fan-out). Loaders are
 // blocking git work, so they run on the blocking pool; the cache TTL/bound is
-// configured on the cache itself. Values are `Arc`-wrapped in the cache and
-// cloned out at the boundary to preserve the existing by-value return shapes.
-
-/// Coalesced + cached blocking load for an infallible compute.
-async fn cached_get<T, F>(cache: GitCache<T>, key: String, f: F) -> Result<T, String>
-where
-    T: Clone + Send + Sync + 'static,
-    F: FnOnce() -> T + Send + 'static,
-{
-    let v = tokio::task::spawn_blocking(move || cache.get_with(key, || Arc::new(f())))
-        .await
-        .map_err(|e| format!("spawn_blocking error: {e}"))?;
-    Ok((*v).clone())
-}
+// configured on the cache itself. Read-only callers share the cached `Arc`;
+// callers that build an owned result can clone at that boundary.
 
 /// Coalesced + cached blocking load for a fallible compute. Only `Ok` is cached.
-async fn cached_try<T, F>(cache: GitCache<T>, key: String, f: F) -> Result<T, String>
+async fn cached_try_shared<T, F>(cache: GitCache<T>, key: String, f: F) -> Result<Arc<T>, String>
 where
-    T: Clone + Send + Sync + 'static,
+    T: Send + Sync + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    let v = tokio::task::spawn_blocking(move || cache.try_get_with(key, || f().map(Arc::new)))
+    tokio::task::spawn_blocking(move || cache.try_get_with(key, || f().map(Arc::new)))
         .await
         .map_err(|e| format!("spawn_blocking error: {e}"))?
-        .map_err(|e: Arc<String>| (*e).clone())?;
-    Ok((*v).clone())
+        .map_err(|e: Arc<String>| (*e).clone())
 }
 
 /// Cached repo info for synchronous callers (MCP handlers, etc.).
-pub(crate) fn get_repo_info_cached(state: &AppState, path: &str) -> RepoInfo {
-    let p = path.to_string();
-    (*state
+pub(crate) fn get_repo_info_cached(state: &AppState, path: &str) -> Arc<RepoInfo> {
+    state
         .git_cache
         .repo_info
-        .get_with(path.to_string(), || Arc::new(get_repo_info_impl(&p))))
-    .clone()
+        .get_with(path.to_owned(), || Arc::new(get_repo_info_impl(path)))
 }
 
 /// Get git repository info for a path (cached, 5s TTL)
@@ -66,12 +51,11 @@ pub(crate) fn get_repo_info_cached(state: &AppState, path: &str) -> RepoInfo {
 pub(crate) async fn get_repo_info(
     state: State<'_, Arc<AppState>>,
     path: String,
-) -> Result<RepoInfo, String> {
-    let p = path.clone();
-    cached_get(state.git_cache.repo_info.clone(), path, move || {
-        get_repo_info_impl(&p)
-    })
-    .await
+) -> Result<Arc<RepoInfo>, String> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || get_repo_info_cached(&state, &path))
+        .await
+        .map_err(|e| format!("spawn_blocking error: {e}"))
 }
 
 /// Rename a branch and carry its label along. The one rename path for the
@@ -236,9 +220,17 @@ pub(crate) async fn delete_branch(
 pub(crate) async fn get_merged_branches(
     state: State<'_, Arc<AppState>>,
     path: String,
-) -> Result<Vec<String>, String> {
+) -> Result<Arc<Vec<String>>, String> {
+    merged_branches_cached(&state, path).await
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) async fn merged_branches_cached(
+    state: &AppState,
+    path: String,
+) -> Result<Arc<Vec<String>>, String> {
     let p = path.clone();
-    cached_try(state.git_cache.merged_branches.clone(), path, move || {
+    cached_try_shared(state.git_cache.merged_branches.clone(), path, move || {
         get_merged_branches_impl(Path::new(&p))
     })
     .await
@@ -248,12 +240,9 @@ pub(crate) async fn get_merged_branches(
 /// Returns fast (two git subprocesses, no per-worktree diff stats).
 #[derive(Serialize)]
 pub(crate) struct RepoStructure {
-    /// Workspace id -> its checkout. Never keyed by branch: two workspaces may
-    /// share one (#726-5ac7).
-    worktree_paths: HashMap<String, crate::worktree::WorkspaceWorktree>,
-    detached_worktrees: Vec<crate::worktree::DetachedWorktree>,
-    worktree_diagnostics: Vec<crate::worktree::WorktreeDiagnostic>,
-    merged_branches: Vec<String>,
+    #[serde(flatten)]
+    inventory: Arc<crate::worktree::WorktreeInventory>,
+    merged_branches: Arc<Vec<String>>,
 }
 
 /// Per-worktree diff stats + last-commit timestamps.
@@ -272,20 +261,10 @@ pub(crate) struct RepoDiffStats {
 /// into a single round-trip.
 #[derive(Serialize)]
 pub(crate) struct RepoSummary {
-    /// Workspace id -> its checkout. Never keyed by branch: two workspaces may
-    /// share one (#726-5ac7).
-    worktree_paths: HashMap<String, crate::worktree::WorkspaceWorktree>,
-    detached_worktrees: Vec<crate::worktree::DetachedWorktree>,
-    worktree_diagnostics: Vec<crate::worktree::WorktreeDiagnostic>,
-    merged_branches: Vec<String>,
-    /// Per-worktree diff stats, keyed by worktree path (matches the `path` field
-    /// of worktree_paths values).
-    diff_stats: HashMap<String, DiffStats>,
-    /// Unix timestamp of the last commit on each branch, keyed by branch name.
-    /// Branch-keyed on purpose: the answer is a property of the ref, so two
-    /// workspaces on one branch share the entry.
-    last_commit_ts: HashMap<String, Option<i64>>,
-    workspace_statuses: HashMap<String, crate::worktree::WorkspaceLifecycleStatus>,
+    #[serde(flatten)]
+    structure: RepoStructure,
+    #[serde(flatten)]
+    stats: Arc<RepoDiffStats>,
 }
 
 /// The repo's workspace-id→checkout map, shared across every phase of a refresh.
@@ -299,10 +278,10 @@ pub(crate) struct RepoSummary {
 async fn cached_worktree_paths(
     state: &AppState,
     repo_path: String,
-) -> Result<crate::worktree::WorktreeInventory, String> {
+) -> Result<Arc<crate::worktree::WorktreeInventory>, String> {
     let p = repo_path.clone();
     let worktrees_dir = state.worktrees_dir.clone();
-    cached_try(
+    cached_try_shared(
         state.git_cache.worktree_paths.clone(),
         repo_path,
         move || {
@@ -322,15 +301,7 @@ pub(crate) async fn get_repo_summary_impl(
 ) -> Result<RepoSummary, String> {
     let structure = get_repo_structure_impl(state, repo_path.clone()).await?;
     let stats = get_repo_diff_stats_impl(state, repo_path).await?;
-    Ok(RepoSummary {
-        worktree_paths: structure.worktree_paths,
-        detached_worktrees: structure.detached_worktrees,
-        worktree_diagnostics: structure.worktree_diagnostics,
-        merged_branches: structure.merged_branches,
-        diff_stats: stats.diff_stats,
-        last_commit_ts: stats.last_commit_ts,
-        workspace_statuses: stats.workspace_statuses,
-    })
+    Ok(RepoSummary { structure, stats })
 }
 
 /// Single IPC replacement for the N+2 calls in refreshAllBranchStats.
@@ -360,16 +331,14 @@ pub(crate) async fn get_repo_structure_impl(
         .map(|workspace| workspace.branch.clone())
         .collect();
     let mb_path = repo_path.clone();
-    let merged_branches = cached_try(
+    let merged_branches = cached_try_shared(
         state.git_cache.workspace_merged_branches.clone(),
         repo_path,
         move || get_merged_workspace_branches_impl(Path::new(&mb_path), &workspace_branches),
     )
     .await?;
     Ok(RepoStructure {
-        worktree_paths: inventory.worktree_paths,
-        detached_worktrees: inventory.detached_worktrees,
-        worktree_diagnostics: inventory.worktree_diagnostics,
+        inventory,
         merged_branches,
     })
 }
@@ -388,25 +357,24 @@ pub(crate) async fn get_repo_structure(
 pub(crate) async fn get_repo_diff_stats_impl(
     state: &Arc<AppState>,
     repo_path: String,
-) -> Result<RepoDiffStats, String> {
+) -> Result<Arc<RepoDiffStats>, String> {
     // Bound monitoring across repositories; the cache coalesces concurrent reads.
     let _permit = state.monitoring_git_permit().await;
     // Need worktree paths to know which directories to diff. Phase 1
     // (`get_repo_structure`) of this same refresh already read them.
-    let worktree_paths = cached_worktree_paths(state, repo_path.clone())
-        .await?
-        .worktree_paths;
+    let inventory = cached_worktree_paths(state, repo_path.clone()).await?;
     let path = repo_path.clone();
     let proof_state = Arc::clone(state);
-    cached_try(
+    cached_try_shared(
         state.git_cache.repo_diff_stats.clone(),
         repo_path,
         move || {
             let mut diff_stats = HashMap::new();
             let mut workspace_statuses = HashMap::new();
+            let worktree_paths = &inventory.worktree_paths;
             let branches: Vec<_> = worktree_paths.values().map(|w| w.branch.clone()).collect();
             let ref_keys = tuic_git::worktree::monitoring_ref_keys(Path::new(&path), &branches);
-            for (id, workspace) in &worktree_paths {
+            for (id, workspace) in worktree_paths {
                 let (diff, dirty) =
                     crate::monitoring_status::CACHE.read(Path::new(&workspace.path));
                 diff_stats.insert(workspace.path.clone(), diff);
@@ -448,7 +416,7 @@ pub(crate) async fn get_repo_diff_stats_impl(
 pub(crate) async fn get_repo_diff_stats(
     state: State<'_, Arc<AppState>>,
     repo_path: String,
-) -> Result<RepoDiffStats, String> {
+) -> Result<Arc<RepoDiffStats>, String> {
     get_repo_diff_stats_impl(&state, repo_path).await
 }
 
@@ -458,7 +426,7 @@ pub(crate) async fn get_repo_diff_stats(
 pub(crate) async fn get_branches_detail(
     state: State<'_, Arc<AppState>>,
     path: String,
-) -> Result<Vec<BranchDetail>, String> {
+) -> Result<Arc<Vec<BranchDetail>>, String> {
     branches_detail_cached(&state, path).await
 }
 
@@ -466,9 +434,24 @@ pub(crate) async fn get_branches_detail(
 pub(crate) async fn branches_detail_cached(
     state: &Arc<AppState>,
     path: String,
-) -> Result<Vec<BranchDetail>, String> {
+) -> Result<Arc<Vec<BranchDetail>>, String> {
+    #[cfg(all(test, target_os = "macos"))]
+    let probe = state
+        .git_cache
+        .fanout_probe
+        .as_ref()
+        .filter(|probe| probe.matches(&path))
+        .cloned();
+    #[cfg(all(test, target_os = "macos"))]
+    if let Some(probe) = &probe {
+        probe.branch_details.record_request();
+    }
     let p = path.clone();
-    cached_try(state.git_cache.branches_detail.clone(), path, move || {
+    cached_try_shared(state.git_cache.branches_detail.clone(), path, move || {
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(probe) = &probe {
+            probe.branch_details.record_load();
+        }
         git_reads().branches_detail(Path::new(&p))
     })
     .await
@@ -1064,7 +1047,7 @@ mod tests {
             }
             let inventory = cached_worktree_paths(&state, repo.clone()).await.unwrap();
             let sync = crate::worktree::get_worktree_paths_cached(&state, &repo).unwrap();
-            assert_eq!(inventory.worktree_paths, sync);
+            assert!(Arc::ptr_eq(&inventory, &sync));
             counts.push(reads.load(Ordering::SeqCst));
         }
         crate::worktree::ARCHIVE_POOL_READS.remove(&path);
@@ -1115,6 +1098,7 @@ mod tests {
         assert!(
             !crate::worktree::get_worktree_paths_cached(&state, &repo)
                 .unwrap()
+                .worktree_paths
                 .contains_key("pooled")
         );
         assert!(
@@ -1157,6 +1141,7 @@ mod tests {
         assert!(
             !crate::worktree::get_worktree_paths_cached(&state, &repo)
                 .unwrap()
+                .worktree_paths
                 .contains_key("pooled")
         );
     }
@@ -1251,7 +1236,7 @@ mod tests {
             .unwrap();
         let recovered = crate::worktree::get_worktree_paths_cached(&state, &repo).unwrap();
         assert!(
-            recovered.contains_key("recovered"),
+            recovered.worktree_paths.contains_key("recovered"),
             "retry after repository repair must not reuse an empty inventory"
         );
     }
@@ -1294,18 +1279,29 @@ mod tests {
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
         let repo = path.to_string_lossy().into_owned();
         let structure = get_repo_structure_impl(&state, repo.clone()).await.unwrap();
-        assert_eq!(structure.worktree_diagnostics.len(), 2);
-        assert!(structure.worktree_diagnostics.iter().any(|row| row.state
-            == crate::worktree::WorktreeDiagnosticState::Missing
-            && Path::new(&row.path) == missing));
+        assert_eq!(structure.inventory.worktree_diagnostics.len(), 2);
         assert!(
             structure
+                .inventory
+                .worktree_diagnostics
+                .iter()
+                .any(
+                    |row| row.state == crate::worktree::WorktreeDiagnosticState::Missing
+                        && Path::new(&row.path) == missing
+                )
+        );
+        assert!(
+            structure
+                .inventory
                 .worktree_diagnostics
                 .iter()
                 .any(|row| row.state == crate::worktree::WorktreeDiagnosticState::DuplicateBranch)
         );
         let summary = get_repo_summary_impl(&state, repo).await.unwrap();
-        assert_eq!(summary.worktree_diagnostics, structure.worktree_diagnostics);
+        assert_eq!(
+            summary.structure.inventory.worktree_diagnostics,
+            structure.inventory.worktree_diagnostics
+        );
     }
 
     /// Catches dropping detached inventory at the cached structure/summary boundary.
@@ -1328,20 +1324,38 @@ mod tests {
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
         let repo = path.to_string_lossy().into_owned();
         let structure = get_repo_structure_impl(&state, repo.clone()).await.unwrap();
-        assert_eq!(structure.detached_worktrees.len(), 1);
-        assert_eq!(structure.detached_worktrees[0].head, expected_head);
+        assert_eq!(structure.inventory.detached_worktrees.len(), 1);
         assert_eq!(
-            structure.detached_worktrees[0].directory_name,
+            structure.inventory.detached_worktrees[0].head,
+            expected_head
+        );
+        assert_eq!(
+            structure.inventory.detached_worktrees[0].directory_name,
             "detached-visible"
         );
         assert!(
             !structure
+                .inventory
                 .worktree_paths
                 .values()
                 .any(|w| Path::new(&w.path) == checkout)
         );
         let summary = get_repo_summary_impl(&state, repo).await.unwrap();
-        assert_eq!(summary.detached_worktrees, structure.detached_worktrees);
+        assert_eq!(
+            summary.structure.inventory.detached_worktrees,
+            structure.inventory.detached_worktrees
+        );
+        let wire = serde_json::to_value(&structure).unwrap();
+        let object = wire.as_object().unwrap();
+        assert_eq!(object.len(), 4);
+        assert!(wire["worktree_paths"].is_object());
+        assert_eq!(wire["detached_worktrees"][0]["head"], expected_head);
+        assert_eq!(
+            wire["detached_worktrees"][0]["directory_name"],
+            "detached-visible"
+        );
+        assert_eq!(wire["worktree_diagnostics"], serde_json::json!([]));
+        assert!(wire["merged_branches"].is_array());
     }
 
     /// Catches a sibling branch switch leaving the cached sidebar on the old
@@ -1429,8 +1443,8 @@ mod tests {
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
         let repo = path.to_string_lossy().into_owned();
         let initial = get_repo_structure_impl(&state, repo.clone()).await.unwrap();
-        assert!(initial.worktree_paths.contains_key(old));
-        assert_eq!(initial.worktree_diagnostics.len(), 4);
+        assert!(initial.inventory.worktree_paths.contains_key(old));
+        assert_eq!(initial.inventory.worktree_diagnostics.len(), 4);
         let mut events = state.event_bus.subscribe();
         crate::repo_watcher::start_watching(&repo, &state).unwrap();
         // Both refs already exist at the same commit. Repeating the switch
@@ -1446,7 +1460,7 @@ mod tests {
                         && repo_path == repo
                     {
                         fresh = get_repo_structure_impl(&state, repo.clone()).await.unwrap();
-                        if fresh.worktree_paths.contains_key(branch) {
+                        if fresh.inventory.worktree_paths.contains_key(branch) {
                             break;
                         }
                     }
@@ -1457,16 +1471,19 @@ mod tests {
         .await;
         crate::repo_watcher::stop_watching(&repo, &state);
         let fresh = refreshed.expect("branch switch must invalidate the cached sidebar inventory");
-        assert!(!fresh.worktree_paths.contains_key(old));
-        assert_eq!(fresh.worktree_paths[new].branch, new);
-        assert_eq!(Path::new(&fresh.worktree_paths[new].path), checkout);
-        assert_eq!(fresh.worktree_diagnostics.len(), 4);
-        assert_eq!(fresh.worktree_paths.len(), 8);
-        assert_eq!(fresh.detached_worktrees.len(), 7);
+        assert!(!fresh.inventory.worktree_paths.contains_key(old));
+        assert_eq!(fresh.inventory.worktree_paths[new].branch, new);
+        assert_eq!(
+            Path::new(&fresh.inventory.worktree_paths[new].path),
+            checkout
+        );
+        assert_eq!(fresh.inventory.worktree_diagnostics.len(), 4);
+        assert_eq!(fresh.inventory.worktree_paths.len(), 8);
+        assert_eq!(fresh.inventory.detached_worktrees.len(), 7);
         for entry in entries {
             if let Some(branch) = entry["branch"].as_str() {
                 assert_eq!(
-                    Path::new(&fresh.worktree_paths[branch].path),
+                    Path::new(&fresh.inventory.worktree_paths[branch].path),
                     scratch.path().join(entry["path"].as_str().unwrap())
                 );
             }
@@ -1497,7 +1514,7 @@ mod tests {
             .await
             .expect("structure");
         assert!(
-            !structure.worktree_paths.is_empty(),
+            !structure.inventory.worktree_paths.is_empty(),
             "phase 1 must read the worktree paths"
         );
 
@@ -1565,7 +1582,28 @@ mod tests {
         let repo = path.to_string_lossy().into_owned();
 
         let structure = get_repo_structure_impl(&state, repo.clone()).await.unwrap();
-        assert_eq!(structure.merged_branches, vec!["merged-workspace"]);
+        let cached = state
+            .git_cache
+            .workspace_merged_branches
+            .get(&repo)
+            .unwrap();
+        let summary = get_repo_summary_impl(&state, repo.clone()).await.unwrap();
+        let inventory = state.git_cache.worktree_paths.get(&repo).unwrap();
+        let stats = state.git_cache.repo_diff_stats.get(&repo).unwrap();
+        assert!(Arc::ptr_eq(&inventory, &structure.inventory));
+        assert!(Arc::ptr_eq(&inventory, &summary.structure.inventory));
+        assert!(Arc::ptr_eq(&stats, &summary.stats));
+        assert!(Arc::ptr_eq(&cached, &structure.merged_branches));
+        assert!(Arc::ptr_eq(&cached, &summary.structure.merged_branches));
+        let expected = serde_json::json!(["merged-workspace"]);
+        assert_eq!(
+            serde_json::to_value(structure).unwrap()["merged_branches"],
+            expected
+        );
+        assert_eq!(
+            serde_json::to_value(summary).unwrap()["merged_branches"],
+            expected
+        );
         let mut all = get_merged_branches_impl(&path).unwrap();
         all.sort();
         assert_eq!(all, vec!["merged-elsewhere", "merged-workspace"]);

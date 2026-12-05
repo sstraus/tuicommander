@@ -3,7 +3,9 @@ import { appLogger } from "../../stores/appLogger";
 import { repoSettingsStore } from "../../stores/repoSettings";
 import { repositoriesStore } from "../../stores/repositories";
 import { closeWorktreeTerminals, removeWorktreeWorkspace } from "../../stores/terminalOwnership";
+import { terminalsStore } from "../../stores/terminals";
 import type { WorkspaceLifecycleStatus } from "../../stores/workspaceIdentity";
+import { pathStartsWith } from "../../utils/pathUtils";
 import { reportActionError } from "../../utils/reportActionError";
 import type { RemoveWorktreeResult } from "../useRepository";
 
@@ -33,7 +35,7 @@ interface WorktreeRemovalCoordinatorDeps {
 			branchName: string,
 			status: WorkspaceLifecycleStatus,
 			deleteBranch: boolean,
-		) => Promise<boolean | "delete" | "archive">;
+		) => Promise<boolean | "delete" | "archive" | "remove_keep_branch">;
 		confirmRemoveLockedWorktree?: (branchName: string, deleteBranch?: boolean) => Promise<boolean>;
 	};
 	closeTerminal: (id: string, skipConfirm?: boolean) => Promise<void>;
@@ -48,6 +50,9 @@ function describeRemoveWorktreeSuccess(branchName: string, outcome: RemoveWorktr
 	}
 	if (outcome?.removal_rule === "recyclable") {
 		return `Archived ${branchName} worktree for reuse; branch was kept`;
+	}
+	if (outcome?.removal_rule === "kept_branch") {
+		return `Removed ${branchName} worktree; branch was kept`;
 	}
 	return `Removed ${branchName}`;
 }
@@ -88,6 +93,7 @@ export function createWorktreeRemovalCoordinator(deps: WorktreeRemovalCoordinato
 				return;
 			}
 			const branchName = branch.branchName;
+			const worktreePath = branch.worktreePath;
 
 			const effective = repoSettingsStore.getEffective(repoPath);
 			const deleteBranch = !keepBranch && (effective?.deleteBranchOnRemove ?? true);
@@ -134,7 +140,10 @@ export function createWorktreeRemovalCoordinator(deps: WorktreeRemovalCoordinato
 			// Use the same live-cwd authority as backend removal events and refresh.
 			// The helper tries every resident even if a sibling close fails.
 			try {
-				if (confirmed !== "delete") await closeWorktreeTerminals(branch.worktreePath, deps.closeTerminal);
+				// Delete closes only the reviewed PTYs below. Remove-keep-branch
+				// still requires a session-free checkout.
+				if (confirmed !== "delete" && confirmed !== "remove_keep_branch")
+					await closeWorktreeTerminals(branch.worktreePath, deps.closeTerminal);
 			} catch (err) {
 				appLogger.warn("git", "handleRemoveWorkspace: terminal cleanup failed", {
 					workspaceId,
@@ -155,6 +164,7 @@ export function createWorktreeRemovalCoordinator(deps: WorktreeRemovalCoordinato
 			let shouldRemoveFromStore = false;
 			let shouldClearBranchLabel = true;
 			const permanentDelete = confirmed === "delete";
+			const keepBranchRemoval = confirmed === "remove_keep_branch";
 			const removeConfirmed = async (overrideLock: boolean): Promise<RemoveWorktreeResult | undefined> => {
 				if (confirmed === "archive") {
 					if (!deps.repo.finalizeMergedWorktree || !lifecycle.dirtyFingerprint) {
@@ -171,7 +181,29 @@ export function createWorktreeRemovalCoordinator(deps: WorktreeRemovalCoordinato
 					return { branch: branchName, removal_rule: "recyclable", branch_delete_warning: null };
 				}
 				if (permanentDelete) {
+					const reviewed = new Set(lifecycle.liveSessions?.map((session) => session.sessionId));
+					if (reviewed.size > 0) {
+						const current = await deps.repo.getWorkspaceLifecycle(repoPath, workspaceId);
+						const sessions = current.liveSessions ?? [];
+						if (!current.archiveChecklist?.can_delete || sessions.some((session) => !reviewed.has(session.sessionId))) {
+							throw new Error("Workspace changed since confirmation. Review it before deleting.");
+						}
+						const terminals = sessions.map((session) => {
+							const id = terminalsStore.getTerminalForSession(session.sessionId);
+							if (!id) throw new Error(`Cannot close ${session.name} from this window.`);
+							return { id, sessionId: session.sessionId };
+						});
+						for (const { id, sessionId } of terminals) {
+							const terminal = terminalsStore.get(id);
+							if (terminal?.sessionId === sessionId && terminal.cwd && pathStartsWith(terminal.cwd, worktreePath)) {
+								await deps.closeTerminal(id, true);
+							}
+						}
+					}
 					return deps.repo.removeWorktree(repoPath, workspaceId, true, false, false, undefined, false, true);
+				}
+				if (keepBranchRemoval) {
+					return deps.repo.removeWorktree(repoPath, workspaceId, false, false, false, undefined, false, true);
 				}
 				if (lifecycle.removalSafety === "requires_force") {
 					if (lifecycle.missingCheckout) {
@@ -203,7 +235,7 @@ export function createWorktreeRemovalCoordinator(deps: WorktreeRemovalCoordinato
 				deps.setStatusInfo(describeRemoveWorktreeSuccess(branchName, outcome));
 			} catch (err) {
 				const reason = err instanceof Error ? err.message : String(err);
-				if (reason.startsWith("worktree_locked:") && !permanentDelete) {
+				if (reason.startsWith("worktree_locked:") && !permanentDelete && !keepBranchRemoval) {
 					// Worktree is locked by an agent — ask for a separate lock override.
 					repositoriesStore.setWorkspace(repoPath, workspaceId, { isRemoving: false });
 					appLogger.warn("git", `handleRemoveWorkspace: worktree locked — showing confirmation dialog`, {

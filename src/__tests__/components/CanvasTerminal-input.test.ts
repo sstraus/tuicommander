@@ -85,6 +85,20 @@ describe("keyToSequence", () => {
 		expect(keyToSequence(evt("ArrowRight", { ctrlKey: true }))).toBe("\x1b[1;5C");
 	});
 
+	// Catches: DECCKM ignored, so ncurses programs (kcuu1=\EOA) get unrecognised CSI arrows;
+	// or SS3 leaking onto modified keys, which xterm keeps as CSI 1;mod.
+	it("sends SS3 arrows, Home and End under application cursor keys, CSI for modified keys", () => {
+		expect(keyToSequence(evt("ArrowUp"), true)).toBe("\x1bOA");
+		expect(keyToSequence(evt("ArrowDown"), true)).toBe("\x1bOB");
+		expect(keyToSequence(evt("ArrowRight"), true)).toBe("\x1bOC");
+		expect(keyToSequence(evt("ArrowLeft"), true)).toBe("\x1bOD");
+		expect(keyToSequence(evt("Home"), true)).toBe("\x1bOH");
+		expect(keyToSequence(evt("End"), true)).toBe("\x1bOF");
+		expect(keyToSequence(evt("ArrowUp", { ctrlKey: true }), true)).toBe("\x1b[1;5A");
+		expect(keyToSequence(evt("Home", { shiftKey: true }), true)).toBe("\x1b[H");
+		expect(keyToSequence(evt("PageUp"), true)).toBe("\x1b[5~");
+	});
+
 	// --- Function keys ---
 	it("maps F1-F4", () => {
 		expect(keyToSequence(evt("F1"))).toBe("\x1bOP");

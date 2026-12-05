@@ -14,19 +14,30 @@ function flattenAgentItems(items: AgentLaunchMenuItem[]): AgentLaunchMenuItem[] 
  * terminal can open straight into one instead of a shell. Callers can also use
  * openBelow for a primary click; consumeClick suppresses the long-press release.
  */
-export function createAgentLaunchMenu(getItems: () => AgentLaunchMenuItem[], options: { rightClick?: boolean } = {}) {
+export function createAgentLaunchMenu(
+	getItems: () => AgentLaunchMenuItem[] | Promise<AgentLaunchMenuItem[]>,
+	options: { rightClick?: boolean; pendingItems?: AgentLaunchMenuItem[] } = {},
+) {
 	const rightClick = options.rightClick ?? true;
 	const menu = createContextMenu();
 	const [items, setItems] = createSignal<AgentLaunchMenuItem[]>([]);
 	let pressTimer: ReturnType<typeof setTimeout> | undefined;
 	let pressFired = false;
+	let opening = 0;
 
 	const openBelow = (btn: HTMLElement): boolean => {
-		const list = flattenAgentItems(getItems());
+		const currentOpening = ++opening;
+		const result = getItems();
+		const list = flattenAgentItems(Array.isArray(result) ? result : (options.pendingItems ?? []));
 		if (list.length === 0) return false;
 		setItems(list);
 		const rect = btn.getBoundingClientRect();
 		menu.openAt(rect.left, rect.bottom + 4);
+		if (!Array.isArray(result)) {
+			void result.then((resolved) => {
+				if (currentOpening === opening && menu.visible()) setItems(flattenAgentItems(resolved));
+			});
+		}
 		return true;
 	};
 
@@ -103,7 +114,10 @@ export function createAgentLaunchMenu(getItems: () => AgentLaunchMenuItem[], opt
 		menu.close();
 	};
 
-	onCleanup(cancelPress);
+	onCleanup(() => {
+		++opening;
+		cancelPress();
+	});
 
 	return {
 		items,

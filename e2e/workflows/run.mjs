@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 // Black-box workflow E2E. Needs a running `make agent-test` instance; see docs/workflows/testing/e2e.md.
-import { scenarios } from "./scenarios.mjs";
+import { scenarios as core } from "./scenarios.mjs";
+import { devScenarios } from "./scenarios-dev.mjs";
 import { http, SOCKET } from "./lib.mjs";
+
+import { releaseScenarios } from './release.mjs';
+
+const scenarios = { ...core, ...devScenarios, ...releaseScenarios };
 
 const only = process.argv.slice(2);
 const health = await http("GET", "/health").catch((e) => ({ status: 0, body: String(e) }));

@@ -91,6 +91,15 @@ describe("RemoteRepoPicker", () => {
 		expect(mockRpc).not.toHaveBeenCalledWith("list_directory", { repoPath: "/", subdir: "" }, connectionId);
 	});
 
+	// Catches: Enter on a focused folder row adding the current folder as a repository (review #88).
+	it("does not confirm the current folder on Enter while a folder row is focused", async () => {
+		serveTree({ "/": [dir("home")] });
+		const { findByText, onConfirm } = open();
+		const row = (await findByText("home")).closest("button")!;
+		fireEvent.keyDown(row, { key: "Enter" });
+		expect(onConfirm).not.toHaveBeenCalled();
+	});
+
 	// Catches: a failed home lookup leaves the picker loading forever and prevents a known path.
 	it("allows a typed path when the remote home lookup fails", async () => {
 		serveTree({ "/Users/stefano": [dir("Gits")] });

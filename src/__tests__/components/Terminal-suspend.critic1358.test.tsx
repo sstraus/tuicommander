@@ -8,7 +8,7 @@ const { createSession, resize, mockRpc } = vi.hoisted(() => ({
 }));
 
 vi.mock("../../hooks/usePty", () => ({
-	usePty: () => ({ createSession, resize, close: vi.fn(), getKittyFlags: vi.fn().mockResolvedValue(0) }),
+	usePty: () => ({ createSession, resize, close: vi.fn() }),
 }));
 vi.mock("../../transport", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../../transport")>()),

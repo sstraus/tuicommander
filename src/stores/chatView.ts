@@ -3,6 +3,7 @@ import { createStore, produce } from "solid-js/store";
 import type { QueuedCommand } from "../hooks/usePty";
 import { invoke, listen } from "../invoke";
 import type { AcpSessionUpdate } from "../types/acp";
+import { remoteEventOrigin } from "../utils/remoteEventOrigin";
 import { type AcpTranscriptEntry, acpTranscript } from "./acpTranscript";
 import { appLogger } from "./appLogger";
 import type { TerminalData } from "./terminals";
@@ -71,10 +72,26 @@ export function chatViewKey(sessionId: string): string {
 /** Claude and ego binding is decided by the backend; other adapters retain their binding gates. */
 export type ChatViewWake = (sessionId: string, wake: () => void) => Promise<() => void> | (() => void);
 
-const defaultWake: ChatViewWake = (sessionId, wake) =>
-	listen<{ session_id: string }>("chat-view-changed", (event) => {
-		if (event.payload.session_id === sessionId) wake();
-	});
+/**
+ * The wake for one terminal. A mirrored remote wake keeps the daemon's event
+ * name and carries the owning connection, so a local terminal ignores every
+ * mirrored wake and a remote terminal hears only its own connection's.
+ */
+export function chatViewWakeFor(connectionId?: string | null): ChatViewWake {
+	return (sessionId, wake) =>
+		listen<{ session_id: string; __tuic_origin?: unknown }>("chat-view-changed", (event) => {
+			if (event.payload.session_id !== sessionId) return;
+			if ((remoteEventOrigin(event.payload)?.connection ?? null) !== (connectionId ?? null)) return;
+			wake();
+		});
+}
+
+const defaultWake: ChatViewWake = chatViewWakeFor();
+
+// Older hosts could type this lifecycle notice just before the human prompt,
+// with no delimiter. Compare the receipt without it, but keep the native row
+// intact and do not accept arbitrary prefixes or standalone notices.
+const legacyChildIdlePrefix = /^\[TUIC\] child agent [0-9a-f]{8} is now idle/;
 
 /** Adapter support is shared by desktop and mobile; binding checks stay separate. */
 export function supportsTerminalChatView(agentType: string | null | undefined): boolean {
@@ -82,14 +99,11 @@ export function supportsTerminalChatView(agentType: string | null | undefined): 
 }
 
 export function chatViewAvailability(
-	term:
-		| Pick<TerminalData, "agentType" | "agentSessionId" | "exactAgentSessionId" | "sessionId" | "isRemote">
-		| undefined,
+	term: Pick<TerminalData, "agentType" | "agentSessionId" | "exactAgentSessionId" | "sessionId"> | undefined,
 ): { available: true } | { available: false; reason: string } {
 	if (!term?.agentType) return { available: false, reason: "No agent is running in this terminal" };
 	if (!supportsTerminalChatView(term.agentType))
 		return { available: false, reason: "The chat view supports Claude, Grok, Codex and ego only" };
-	if (term.isRemote) return { available: false, reason: "The chat view is not available for remote terminals" };
 	if (!term.sessionId) return { available: false, reason: "The terminal has no session yet" };
 	const boundId = term.agentType === "codex" ? term.exactAgentSessionId : term.agentSessionId;
 	// Claude and ego resolve their live binding in chat_view_snapshot. A saved
@@ -164,13 +178,22 @@ async function readOnce(sessionId: string): Promise<void> {
 		// CLI sends are ordered: a later receipt also retires older sends that
 		// produced no matching user record (for example, a local slash command).
 		const comparisons = new Map(
-			submitted.map((prompt, index) => [prompt.id, snapshot.pendingTexts?.[index] ?? prompt.text]),
+			submitted.map((prompt, index) => [prompt.id, (snapshot.pendingTexts?.[index] ?? prompt.text).trim()]),
 		);
 		for (const [pendingIndex, prompt] of pending.entries()) {
-			const index = users.findIndex(
-				(entry, index) =>
-					index >= Math.max(after, prompt.after) && entry.text.trim() === comparisons.get(prompt.id)?.trim(),
-			);
+			const text = comparisons.get(prompt.id);
+			if (!text) continue;
+			const index = users.findIndex((entry, index) => {
+				if (index < Math.max(after, prompt.after)) return false;
+				const echo = entry.text.trim();
+				if (echo === text) return true;
+				if (echo.replace(legacyChildIdlePrefix, "").trimStart() !== text) return false;
+				// An eligible later literal send owns this receipt before the legacy fallback.
+				return !pending.some(
+					(later, laterIndex) =>
+						laterIndex > pendingIndex && index >= later.after && comparisons.get(later.id) === echo,
+				);
+			});
 			if (index < 0) continue;
 			after = index + 1;
 			consumed = pendingIndex + 1;

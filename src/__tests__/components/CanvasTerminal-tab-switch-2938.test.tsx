@@ -64,6 +64,7 @@ class VisibilityObserver {
 	}
 	disconnect() {}
 }
+let notifyResize: () => void;
 let boxWidth = 800;
 const perfDebug = isPerfDebug();
 beforeAll(() => activityStore.hydrate());
@@ -103,6 +104,9 @@ beforeEach(() => {
 	vi.stubGlobal(
 		"ResizeObserver",
 		class {
+			constructor(callback: () => void) {
+				notifyResize = callback;
+			}
 			observe() {}
 			disconnect() {}
 		},
@@ -129,15 +133,39 @@ it.each([800, 640])("repaints retained terminal text on show before a fresh fram
 		await waitFor(() => expect(transport.sink).not.toBeNull());
 		transport.sink?.(Uint8Array.from(atob(fixture.frameBase64), (c) => c.charCodeAt(0)).buffer);
 		await waitFor(() => expect(text()).toContain("intent:Recording"));
+		const layers = [...view.container.querySelectorAll("canvas")];
+		const dimensions = () => layers.map(({ width, height }) => [width, height]);
+		const initial = dimensions();
+		expect(initial).toHaveLength(3);
+		expect(initial.every(([w, h]) => w > 1 && h > 1)).toBe(true);
+		// A queued resize can run after hide while an offscreen pane still has a layout box.
+		vi.useFakeTimers();
+		notifyResize();
 		notifyVisibility(false);
-		const canvas = view.container.querySelector('canvas[tabindex="0"]') as HTMLCanvasElement;
-		expect([canvas.width, canvas.height]).toEqual([1, 1]);
+		expect(dimensions()).toEqual([
+			[1, 1],
+			[1, 1],
+			[1, 1],
+		]);
+		vi.advanceTimersByTime(100);
+		expect(dimensions()).toEqual([
+			[1, 1],
+			[1, 1],
+			[1, 1],
+		]);
+		vi.useRealTimers();
 		// A hidden output must not corrupt the last painted viewport. It will be
 		// authoritative only when delivered again after the show frame request.
 		transport.sink?.(Uint8Array.from(atob(wrappedFixture.frameBase64), (c) => c.charCodeAt(0)).buffer);
 		for (const output of canvases.values()) output.text.length = 0;
 		boxWidth = width;
 		notifyVisibility(true);
+		const [[overscanWidth, overscanHeight], [baseWidth, baseHeight], overlay] = dimensions();
+		expect(baseWidth).toBeGreaterThan(1);
+		expect(baseHeight).toBeGreaterThan(1);
+		expect([overscanWidth, overlay]).toEqual([baseWidth, [baseWidth, baseHeight]]);
+		expect(overscanHeight).toBeGreaterThan(baseHeight);
+		expect(baseWidth === initial[1][0]).toBe(width === 800);
 		expect(text()).toContain("intent:Recording");
 		expect(text()).not.toContain("Ordinaryoutputstaysoutsidetheintenttint.");
 		transport.sink?.(Uint8Array.from(atob(wrappedFixture.frameBase64), (c) => c.charCodeAt(0)).buffer);

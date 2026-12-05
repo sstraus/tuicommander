@@ -61,7 +61,7 @@ pub(crate) fn build_ssh_base_args(profile: &TunnelProfile) -> Vec<String> {
     args.push("-o".to_string());
     args.push("ControlMaster=auto".to_string());
     args.push("-o".to_string());
-    args.push("ControlPath=~/.ssh/tuic-%C".to_string());
+    args.push(CONTROL_PATH_OPTION.to_string());
     args.push("-o".to_string());
     // A one-shot exec or copy must not leave a background master behind: a
     // later tunnel would attach to it as a multiplex client and exit 0 while
@@ -78,6 +78,9 @@ pub(crate) fn build_ssh_base_args(profile: &TunnelProfile) -> Vec<String> {
 }
 
 /// Build the ssh argument vector for a tunnel profile.
+/// Every tunnel ssh carries this option, so it also marks a process as ours.
+pub(crate) const CONTROL_PATH_OPTION: &str = "ControlPath=~/.ssh/tuic-%C";
+
 pub fn build_ssh_args(profile: &TunnelProfile) -> Vec<String> {
     // argv[0], followed by no shell, no stdin, no TTY.
     let mut args = vec![

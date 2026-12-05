@@ -32,67 +32,7 @@ pub(crate) fn read_active_port(profile: &Path) -> Result<u16, String> {
     Ok(port)
 }
 
-pub(crate) fn chrome_candidates() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(explicit) = std::env::var_os("TUIC_DESIGN_CHROME") {
-        paths.push(PathBuf::from(explicit));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        for app in [
-            "Google Chrome",
-            "Chromium",
-            "Microsoft Edge",
-            "Google Chrome Canary",
-        ] {
-            paths.push(PathBuf::from(format!(
-                "/Applications/{app}.app/Contents/MacOS/{app}"
-            )));
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        for binary in [
-            "google-chrome-stable",
-            "google-chrome",
-            "chromium",
-            "chromium-browser",
-            "microsoft-edge-stable",
-            "microsoft-edge",
-        ] {
-            for folder in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-                paths.push(folder.join(binary));
-            }
-        }
-        paths.push(PathBuf::from("/opt/google/chrome/chrome"));
-    }
-    #[cfg(target_os = "windows")]
-    {
-        for root in ["HKCU", "HKLM"] {
-            let key =
-                format!(r"{root}\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe");
-            if let Ok(output) = std::process::Command::new("reg")
-                .args(["query", &key, "/ve"])
-                .output()
-                && output.status.success()
-            {
-                let listing = String::from_utf8_lossy(&output.stdout);
-                for line in listing.lines() {
-                    if let Some((_, path)) = line.split_once("REG_SZ") {
-                        paths.push(PathBuf::from(path.trim()));
-                    }
-                }
-            }
-        }
-        for root in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
-            if let Some(dir) = std::env::var_os(root) {
-                paths.push(PathBuf::from(&dir).join("Google/Chrome/Application/chrome.exe"));
-                paths.push(PathBuf::from(dir).join("Microsoft/Edge/Application/msedge.exe"));
-            }
-        }
-    }
-    paths
-}
+pub(crate) use crate::browser::install::chrome_candidates;
 
 /// chromey's `DEFAULT_ARGS` (chromey-2.58.2 browser.rs:1578) minus `--enable-automation`
 /// (automation infobar) and `--disable-extensions` (blocks the Design Mode extension),
