@@ -76,6 +76,10 @@ pub enum Event {
         payload: String,
         line: usize,
     },
+
+    /// OSC 7501 Program Status Protocol report (not the `?` query), with an
+    /// all-time row.
+    ProgramStatus { report: String, line: usize },
 }
 
 impl Debug for Event {
@@ -105,6 +109,9 @@ impl Debug for Event {
                 payload,
                 line,
             } => write!(f, "Tuic({verb}={payload}, line={line})"),
+            Event::ProgramStatus { report, line } => {
+                write!(f, "ProgramStatus({report}, line={line})")
+            }
         }
     }
 }

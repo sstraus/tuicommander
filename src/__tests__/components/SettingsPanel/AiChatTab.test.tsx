@@ -89,6 +89,15 @@ describe("AiChatTab — diagnostic independence", () => {
 });
 
 describe("AiChatTab", () => {
+	it("shows the built-in delegation instructions without copying them into the saved prompt", async () => {
+		mockInvoke.mockResolvedValueOnce({});
+		await settingsStore.hydrate();
+		render(() => <AiChatTab client={fakeClient()} />);
+		fireEvent.click(screen.getByText("Built-in instructions"));
+		expect(screen.getByText(/delegate through TUICommander/)).toBeTruthy();
+		expect((screen.getByRole("textbox", { name: "Master prompt" }) as HTMLTextAreaElement).value).toBe("");
+	});
+
 	// Catches: the textarea is disconnected from persistence or silently accepts an oversized draft.
 	it("edits the master prompt and explains a rejected oversized edit", async () => {
 		mockInvoke.mockResolvedValueOnce({});

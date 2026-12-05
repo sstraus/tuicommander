@@ -25,6 +25,7 @@ import { repoDefaultsStore } from "../stores/repoDefaults";
 import { repoSettingsStore } from "../stores/repoSettings";
 import { placementWorkspaceFor, repositoriesStore, resolveRepoOwner, resolveRepoPathFor } from "../stores/repositories";
 import { settingsStore } from "../stores/settings";
+import { restoreNonTerminalTabsAfterReload, saveNonTerminalTabsForReload } from "../stores/tabReload";
 import { reconcileTerminalOwnership } from "../stores/terminalOwnership";
 import { terminalsStore } from "../stores/terminals";
 import { toastsStore } from "../stores/toasts";
@@ -32,7 +33,7 @@ import { tunnelsStore } from "../stores/tunnels";
 import { uiStore } from "../stores/ui";
 import { applyAppTheme, listenForThemeChanges, loadThemes } from "../themes";
 import { isTauri, rpc, subscribeEvents } from "../transport";
-import { getSessionConnection } from "../transportRuntime";
+import { getRemoteBaseUrl, getSessionConnection, onRemoteConnectionChange } from "../transportRuntime";
 import type { RepoChangeKind, SavedTerminal } from "../types";
 import { classifyFile, isImageFile } from "../utils/filePreview";
 import { navigateToTerminal } from "../utils/navigateToTerminal";
@@ -375,6 +376,7 @@ export async function initApp(deps: AppInitDeps) {
 				async () => {
 					repositoriesStore.snapshotTerminals(collectTerminalSnapshots());
 					mdTabsStore.saveForReload();
+					saveNonTerminalTabsForReload();
 					await Promise.all([repositoriesStore.flushSave(), paneLayoutStore.saveForBackground()]);
 				},
 				(requestId) => invoke("ack_background_snapshot", { requestId }),
@@ -401,6 +403,7 @@ export async function initApp(deps: AppInitDeps) {
 		uiStore.flushSave();
 		paneLayoutStore.flushSave();
 		mdTabsStore.saveForReload();
+		saveNonTerminalTabsForReload();
 
 		// 1. Snapshot terminal metadata per repo/branch before closing
 		const snapshots = collectTerminalSnapshots();
@@ -966,6 +969,15 @@ export async function initApp(deps: AppInitDeps) {
 		mdTabsStore.openUiTab(id, title, html, pinned, url, focus ?? false, origin_repo_path);
 	}).catch((err) => appLogger.error("app", "Failed to register ui-tab listener", err));
 
+	// An agent opened a Browser tab (`browser open`): show it in the background.
+	listen<{ tabId: string; repoPath?: string; url: string }>("browser-tab-opened", (event) => {
+		const { tabId, repoPath, url } = event.payload;
+		const known = mdTabsStore.state.tabs
+			? Object.values(mdTabsStore.state.tabs).some((tab) => tab.type === "browser" && tab.attachId === tabId)
+			: false;
+		if (!known) mdTabsStore.addBrowserBackground(url, repoPath, tabId);
+	}).catch((err) => appLogger.error("app", "Failed to register browser-tab-opened listener", err));
+
 	// Keep remoteSessionTabs consistent if the user closes a remote tab manually
 	// before the backend session-closed event arrives.
 	terminalsStore.onRemove((termId) => {
@@ -981,62 +993,79 @@ export async function initApp(deps: AppInitDeps) {
 		}
 	});
 
-	listen<{ session_id: string; agent_type?: string }>("session-closed", (event) => {
-		const { session_id, agent_type } = event.payload;
-		// An alias retained for a session no tab ever bound (a desktop-created PTY
-		// seen from a browser) is dead once the session is.
-		terminalsStore.forgetPendingAlias(session_id);
-		// Prefer the persistent remoteSessionTabs map: the store's reverse map may
-		// have been cleared already by Terminal.tsx resetting sessionId on pty-exit.
-		const termId = remoteSessionTabs.get(session_id) ?? terminalsStore.getTerminalForSession(session_id);
-		if (!termId) return;
-
-		remoteSessionTabs.delete(session_id);
-
-		// Countdown + auto-remove is only for HTTP/MCP-created tabs. UI-created
-		// tabs are managed by Terminal.tsx's pty-exit handler — applying the rename
-		// here would leave the name stuck forever because the ticker's isExternallyCreated
-		// guard aborts on the first tick and the setTimeout's isExternallyCreated guard skips removal.
-		const t0 = terminalsStore.get(termId);
-		if (!t0?.isExternallyCreated) return;
-		// A suspended tab ended its PTY on purpose and must stay, restorable.
-		if (isSuspendingOrSuspended(termId)) return;
-
-		const parsedAgentType = parseAgentType(agent_type);
-		handleAgentExitCompletion(termId, parsedAgentType != null);
-		terminalsStore.update(termId, { shellState: "exited", sessionId: null });
-
-		// Agent-spawned sessions get a shorter grace period — they finish their task
-		// and can be cleaned up faster than manually-opened remote sessions.
-		const autoCloseMs = agent_type ? AGENT_TAB_AUTOCLOSE_MS : REMOTE_TAB_AUTOCLOSE_MS;
-
-		appLogger.info("app", `Remote session closed: ${session_id} — tab ${termId} auto-close in ${autoCloseMs}ms`);
-
-		// Countdown in the tab name so the user sees when it will vanish
-		const baseName = t0?.name ?? termId;
-		let remaining = Math.round(autoCloseMs / 1000);
-		terminalsStore.update(termId, { name: `${baseName} (${remaining}s)` });
-		const ticker = setInterval(() => {
-			remaining--;
-			const t = terminalsStore.get(termId);
-			if (!t?.isExternallyCreated || remaining <= 0) {
-				clearInterval(ticker);
+	listen<{ session_id: string; agent_type?: string; __tuic_origin?: { connection: string } }>(
+		"session-closed",
+		(event) => {
+			const { session_id, agent_type, __tuic_origin: origin } = event.payload;
+			if (origin !== undefined) {
+				for (const id of terminalsStore.getIds()) {
+					const tab = terminalsStore.get(id);
+					if (
+						tab?.isRemote &&
+						tab.connectionId === origin?.connection &&
+						tab.sessionId === session_id &&
+						!isSuspendingOrSuspended(id)
+					) {
+						terminalsStore.remove(id);
+					}
+				}
 				return;
 			}
-			terminalsStore.update(termId, { name: `${baseName} (${remaining}s)` });
-		}, 1000);
+			// An alias retained for a session no tab ever bound (a desktop-created PTY
+			// seen from a browser) is dead once the session is.
+			terminalsStore.forgetPendingAlias(session_id);
+			// Prefer the persistent remoteSessionTabs map: the store's reverse map may
+			// have been cleared already by Terminal.tsx resetting sessionId on pty-exit.
+			const termId = remoteSessionTabs.get(session_id) ?? terminalsStore.getTerminalForSession(session_id);
+			if (!termId) return;
 
-		setTimeout(() => {
-			clearInterval(ticker);
-			const t = terminalsStore.get(termId);
-			// Only remove if the tab still exists and is still the remote tab for this
-			// session (user may have closed it manually or re-used the slot).
-			if (t?.isExternallyCreated) {
-				appLogger.info("app", `Auto-removing remote tab ${termId} for closed session ${session_id}`);
-				terminalsStore.remove(termId);
-			}
-		}, autoCloseMs);
-	}).catch((err) => appLogger.error("app", "Failed to register session-closed listener", err));
+			remoteSessionTabs.delete(session_id);
+
+			// Countdown + auto-remove is only for HTTP/MCP-created tabs. UI-created
+			// tabs are managed by Terminal.tsx's pty-exit handler — applying the rename
+			// here would leave the name stuck forever because the ticker's isExternallyCreated
+			// guard aborts on the first tick and the setTimeout's isExternallyCreated guard skips removal.
+			const t0 = terminalsStore.get(termId);
+			if (!t0?.isExternallyCreated) return;
+			// A suspended tab ended its PTY on purpose and must stay, restorable.
+			if (isSuspendingOrSuspended(termId)) return;
+
+			const parsedAgentType = parseAgentType(agent_type);
+			handleAgentExitCompletion(termId, parsedAgentType != null);
+			terminalsStore.update(termId, { shellState: "exited", sessionId: null });
+
+			// Agent-spawned sessions get a shorter grace period — they finish their task
+			// and can be cleaned up faster than manually-opened remote sessions.
+			const autoCloseMs = agent_type ? AGENT_TAB_AUTOCLOSE_MS : REMOTE_TAB_AUTOCLOSE_MS;
+
+			appLogger.info("app", `Remote session closed: ${session_id} — tab ${termId} auto-close in ${autoCloseMs}ms`);
+
+			// Countdown in the tab name so the user sees when it will vanish
+			const baseName = t0?.name ?? termId;
+			let remaining = Math.round(autoCloseMs / 1000);
+			terminalsStore.update(termId, { name: `${baseName} (${remaining}s)` });
+			const ticker = setInterval(() => {
+				remaining--;
+				const t = terminalsStore.get(termId);
+				if (!t?.isExternallyCreated || remaining <= 0) {
+					clearInterval(ticker);
+					return;
+				}
+				terminalsStore.update(termId, { name: `${baseName} (${remaining}s)` });
+			}, 1000);
+
+			setTimeout(() => {
+				clearInterval(ticker);
+				const t = terminalsStore.get(termId);
+				// Only remove if the tab still exists and is still the remote tab for this
+				// session (user may have closed it manually or re-used the slot).
+				if (t?.isExternallyCreated) {
+					appLogger.info("app", `Auto-removing remote tab ${termId} for closed session ${session_id}`);
+					terminalsStore.remove(termId);
+				}
+			}, autoCloseMs);
+		},
+	).catch((err) => appLogger.error("app", "Failed to register session-closed listener", err));
 
 	// Close HTML tabs whose creator session has exited
 	listen<{ tab_ids: string[] }>("close-html-tabs", (event) => {
@@ -1092,72 +1121,128 @@ export async function initApp(deps: AppInitDeps) {
 
 	// Re-adopt surviving PTY sessions or start fresh. `is_remote` records launch
 	// provenance; only `connection_id` identifies execution on another machine.
+	const adoptSurvivingSession = (session: (typeof survivingSessions)[number]) => {
+		const existingId = terminalsStore.getTerminalForSession(session.session_id);
+		const saved = savedBySession.get(session.session_id) ?? savedByTuic.get(session.tuic_session);
+		const id =
+			existingId ??
+			terminalsStore.add(
+				{
+					sessionId: session.session_id,
+					fontSize: saved?.fontSize ?? deps.getDefaultFontSize(),
+					name: session.display_name || terminalsStore.nextDefaultName(),
+					nameIsCustom: session.display_name_is_custom ?? false,
+					ptyDescription: session.pty_description ?? null,
+					isRemote: Boolean(session.connection_id),
+					connectionId: session.connection_id ?? null,
+					isExternallyCreated: session.is_remote ?? false,
+					agentType: parseAgentType(session.state?.agent_type),
+					cwd: session.cwd,
+					awaitingInput: null,
+					agentSessionId: saved?.agentSessionId ?? null,
+					agentLaunchCommand: saved?.agentLaunchCommand ?? null,
+				},
+				saved?.frontendId,
+			);
+		// A session-created event can insert this terminal while the surviving-session
+		// request is pending. Reconcile its independent lifecycle fields too, but do
+		// not let the older shell snapshot overwrite a newer shell-state event.
+		const baseline = survivingSessionBaseline.get(session.session_id);
+		const currentRevision = terminalsStore.getShellStateRevision(id);
+		const canApplySnapshotShell =
+			!existingId ||
+			(baseline
+				? baseline.terminalId === existingId && baseline.shellStateRevision === currentRevision
+				: currentRevision === 0);
+		terminalsStore.update(id, {
+			...(canApplySnapshotShell && session.state?.shell_state ? { shellState: session.state.shell_state } : {}),
+			isRemote: Boolean(session.connection_id),
+			connectionId: session.connection_id ?? null,
+			...(session.is_remote !== undefined ? { isExternallyCreated: session.is_remote } : {}),
+			...(session.display_name_is_custom !== undefined ? { nameIsCustom: session.display_name_is_custom } : {}),
+			// Only the row survives a reload, and only the backend knows where the
+			// name came from: every OSC/intent title is synced back as non-custom.
+			nameFromSpawn: session.display_name_from_spawn === true,
+			parentSession: session.parent_session ?? null,
+			placementPath: null,
+			...(session.tuic_session ? { tuicSession: session.tuic_session } : {}),
+			...(session.state?.agent_type !== undefined ? { agentType: parseAgentType(session.state.agent_type) } : {}),
+			// The Context bar mounts once intent or prompt is known. Waiting for the
+			// lifecycle sync shows it after the terminal has measured, and the
+			// transient taller PTY height duplicates the agent's rows in history.
+			// The snapshot is complete, as in useAgentPolling: absence retracts.
+			agentIntent: session.state?.agent_intent ?? null,
+			lastPrompt: session.state?.last_prompt ?? null,
+			ptyDescription: session.pty_description ?? null,
+			...(session.alias ? { alias: session.alias } : {}),
+			agentState: session.state?.agent_state ?? null,
+			awaitingInput: session.state?.awaiting_input === true ? "question" : null,
+			awaitingInputConfident: session.state?.question_confident === true,
+			backgroundWork: session.state?.background_work ?? false,
+			lastActivityAt: session.state?.last_activity_ms ?? null,
+		});
+		if (session.is_remote) remoteSessionTabs.set(session.session_id, id);
+
+		assignSessionToRepoBranch(session.session_id, id, session.cwd, deps.registerRepo, deps.refreshAllBranchStats);
+	};
 	if (survivingSessions.length > 0) {
 		appLogger.info("app", `PTY reconnect: found ${survivingSessions.length} surviving session(s)`);
-		for (const session of survivingSessions) {
-			const existingId = terminalsStore.getTerminalForSession(session.session_id);
-			const saved = savedBySession.get(session.session_id) ?? savedByTuic.get(session.tuic_session);
-			const id =
-				existingId ??
-				terminalsStore.add(
-					{
-						sessionId: session.session_id,
-						fontSize: saved?.fontSize ?? deps.getDefaultFontSize(),
-						name: session.display_name || terminalsStore.nextDefaultName(),
-						nameIsCustom: session.display_name_is_custom ?? false,
-						ptyDescription: session.pty_description ?? null,
-						isRemote: Boolean(session.connection_id),
-						isExternallyCreated: session.is_remote ?? false,
-						agentType: parseAgentType(session.state?.agent_type),
-						cwd: session.cwd,
-						awaitingInput: null,
-						agentSessionId: saved?.agentSessionId ?? null,
-						agentLaunchCommand: saved?.agentLaunchCommand ?? null,
-					},
-					saved?.frontendId,
-				);
-			// A session-created event can insert this terminal while the surviving-session
-			// request is pending. Reconcile its independent lifecycle fields too, but do
-			// not let the older shell snapshot overwrite a newer shell-state event.
-			const baseline = survivingSessionBaseline.get(session.session_id);
-			const currentRevision = terminalsStore.getShellStateRevision(id);
-			const canApplySnapshotShell =
-				!existingId ||
-				(baseline
-					? baseline.terminalId === existingId && baseline.shellStateRevision === currentRevision
-					: currentRevision === 0);
-			terminalsStore.update(id, {
-				...(canApplySnapshotShell && session.state?.shell_state ? { shellState: session.state.shell_state } : {}),
-				isRemote: Boolean(session.connection_id),
-				...(session.is_remote !== undefined ? { isExternallyCreated: session.is_remote } : {}),
-				...(session.display_name_is_custom !== undefined ? { nameIsCustom: session.display_name_is_custom } : {}),
-				// Only the row survives a reload, and only the backend knows where the
-				// name came from: every OSC/intent title is synced back as non-custom.
-				nameFromSpawn: session.display_name_from_spawn === true,
-				parentSession: session.parent_session ?? null,
-				placementPath: null,
-				...(session.tuic_session ? { tuicSession: session.tuic_session } : {}),
-				...(session.state?.agent_type !== undefined ? { agentType: parseAgentType(session.state.agent_type) } : {}),
-				// The Context bar mounts once intent or prompt is known. Waiting for the
-				// lifecycle sync shows it after the terminal has measured, and the
-				// transient taller PTY height duplicates the agent's rows in history.
-				// The snapshot is complete, as in useAgentPolling: absence retracts.
-				agentIntent: session.state?.agent_intent ?? null,
-				lastPrompt: session.state?.last_prompt ?? null,
-				ptyDescription: session.pty_description ?? null,
-				...(session.alias ? { alias: session.alias } : {}),
-				agentState: session.state?.agent_state ?? null,
-				awaitingInput: session.state?.awaiting_input === true ? "question" : null,
-				awaitingInputConfident: session.state?.question_confident === true,
-				backgroundWork: session.state?.background_work ?? false,
-				lastActivityAt: session.state?.last_activity_ms ?? null,
-			});
-			if (session.is_remote) remoteSessionTabs.set(session.session_id, id);
-
-			assignSessionToRepoBranch(session.session_id, id, session.cwd, deps.registerRepo, deps.refreshAllBranchStats);
-		}
+		for (const session of survivingSessions) adoptSurvivingSession(session);
 		terminalsStore.setActive(terminalsStore.getIds()[0]);
 	}
+
+	// A remote that connects after this point has live sessions nobody adopted:
+	// the list above only holds remotes connected at boot. Adopt them when the
+	// connection comes up, with the same rules. Its saved tabs are not recreated
+	// (see createBranchSelectionCoordinator): the remote daemon cannot know an
+	// identity this desktop saved, so a restored create would be refused.
+	const connectedRemotes = new Set<string>();
+	const remoteReads = new Map<string, symbol>();
+	const refreshRemoteSessions = async (connectionId: string, seeded: boolean) => {
+		if (!getRemoteBaseUrl(connectionId)) return;
+		const read = Symbol();
+		remoteReads.set(connectionId, read);
+		try {
+			const sessions = await deps.pty.listActiveSessions();
+			if (remoteReads.get(connectionId) !== read || !getRemoteBaseUrl(connectionId)) return;
+			const owned = sessions.filter((session) => session.connection_id === connectionId);
+			for (const session of owned) {
+				if (!terminalsStore.getTerminalForSession(session.session_id)) adoptSurvivingSession(session);
+			}
+			if (!seeded) return;
+			const live = new Set(owned.map((session) => session.session_id));
+			for (const id of terminalsStore.getIds()) {
+				const tab = terminalsStore.get(id);
+				if (
+					tab?.isRemote &&
+					tab.connectionId === connectionId &&
+					tab.sessionId &&
+					!live.has(tab.sessionId) &&
+					!isSuspendingOrSuspended(id)
+				) {
+					terminalsStore.remove(id);
+				}
+			}
+		} catch (err) {
+			appLogger.warn("app", "Failed to adopt sessions of a connected remote", { connectionId, err });
+		} finally {
+			if (remoteReads.get(connectionId) === read) remoteReads.delete(connectionId);
+		}
+	};
+	onRemoteConnectionChange((connectionId) => {
+		if (!getRemoteBaseUrl(connectionId)) {
+			connectedRemotes.delete(connectionId);
+			remoteReads.delete(connectionId);
+			return;
+		}
+		if (connectedRemotes.has(connectionId)) return;
+		connectedRemotes.add(connectionId);
+		if (!remoteReads.has(connectionId)) void refreshRemoteSessions(connectionId, false);
+	});
+	await listen<{ __tuic_origin?: { connection: string } }>("remote-session-list-changed", ({ payload }) => {
+		const connectionId = payload.__tuic_origin?.connection;
+		if (connectionId) void refreshRemoteSessions(connectionId, true);
+	}).catch((err) => appLogger.error("app", "Failed to register remote session list listener", err));
 
 	// A suspended tab has no live PTY to discover, even without live siblings.
 	for (const { repoPath, workspaceId, tab } of savedTabs) {
@@ -1275,7 +1360,11 @@ export async function initApp(deps: AppInitDeps) {
 			}
 		}
 	} finally {
-		mdTabsStore.restoreAfterReload();
+		try {
+			mdTabsStore.restoreAfterReload();
+		} finally {
+			restoreNonTerminalTabsAfterReload();
+		}
 	}
 
 	// Lazy restore: don't create terminals on startup.

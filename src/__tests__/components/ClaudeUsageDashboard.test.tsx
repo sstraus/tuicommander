@@ -173,6 +173,32 @@ describe("ClaudeUsageDashboard", () => {
 		expect(result.queryByText("21%")).toBeNull();
 	});
 
+	// Catches: a slow response for the previous scope overwriting the newly selected scope (review #91).
+	it("ignores a slow stats response for a scope that is no longer selected", async () => {
+		let resolveAll!: (value: unknown) => void;
+		mockBackend(async (cmd, args) => {
+			if (cmd === "quota_detail_fixture") return mockUsageApiResponse;
+			if (cmd === "get_claude_project_list") return mockProjectList;
+			if (cmd === "get_claude_session_stats") {
+				const scope = (args as { scope: string }).scope;
+				return scope === "all"
+					? new Promise((done) => {
+							resolveAll = done;
+						})
+					: { ...mockSessionStats, total_sessions: 7 };
+			}
+			return [];
+		});
+		const { getByRole, getByText, queryByText } = render(() => <ClaudeUsageDashboard />);
+		await vi.waitFor(() => expect(resolveAll).toBeDefined());
+		fireEvent.change(getByRole("combobox"), { target: { value: "project-a" } });
+		await vi.waitFor(() => expect(getByText("7")).toBeTruthy());
+		resolveAll({ ...mockSessionStats, total_sessions: 99 });
+		await new Promise((done) => setTimeout(done, 0));
+		expect(getByText("7")).toBeTruthy();
+		expect(queryByText("99")).toBeNull();
+	});
+
 	describe("scope change — single fetch cycle", () => {
 		it("calls get_claude_session_stats exactly once on initial mount", async () => {
 			render(() => <ClaudeUsageDashboard />);

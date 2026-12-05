@@ -35,7 +35,10 @@ pub(crate) fn windows_to_wsl_path(path: &str) -> String {
 /// Handles both forward-slash and backslash path separators so it works
 /// correctly regardless of compilation target (cross-compiled from macOS/Linux).
 pub(crate) fn is_wsl_shell(shell: &str) -> bool {
-    let exe = shell.split_whitespace().next().unwrap_or("");
+    // Same program rule as `build_shell_command`: `C:\Program Files\WSL\wsl.exe`
+    // is one program, not `C:\Program` plus an argument.
+    let parts = crate::windows_launch::split_shell_command(shell);
+    let exe = parts.first().map_or("", String::as_str);
     // Extract filename from the last path separator (either / or \)
     let filename = exe.rsplit(['/', '\\']).next().unwrap_or(exe);
     // Strip .exe extension if present
@@ -149,24 +152,16 @@ pub(crate) fn bind_pty_identity(
     let identity = tuic_session.unwrap_or(session_id);
     cmd.env("TUIC_SESSION", identity);
     // A resumed suspended tab keeps its fixed capability set under the same
-    // identity (see `cleanup_session_state`); the pre-push hook reads it here.
+    // identity (see `cleanup_session_state`).
     if tuic_session.is_some()
         && !state.agent_capabilities.contains_key(identity)
         && let Some(set) = crate::agent_capabilities::load(&state.data_dir, identity)
     {
         state.agent_capabilities.insert(identity.to_owned(), set);
     }
-    if let Some(set) = state.agent_capabilities.get(identity) {
-        cmd.env(crate::agent_capabilities::ENV_VAR, set.env_value());
-    } else {
-        cmd.env_remove(crate::agent_capabilities::ENV_VAR);
-    }
     match crate::attachments::prepare_session_directory(&state.data_dir, "pty", session_id) {
         Ok(directory) => {
             cmd.env("TUIC_ATTACHMENTS_DIR", &directory);
-            if let Err(error) = crate::attachments::configure_gemini_trust(cmd, &directory) {
-                tracing::warn!(session_id, %error, "Could not provision Gemini attachment trust");
-            }
             state
                 .session_maps
                 .attachment_launch_dirs
@@ -195,6 +190,45 @@ pub(crate) fn bind_pty_identity(
         }
     }
     state.bind_live_pty(identity, session_id);
+}
+
+/// Undoes [`bind_pty_identity`] when a spawn fails before the session is
+/// registered (review #108): the identity map, hook generation and attachments
+/// directory it created would otherwise outlive a session that never existed.
+/// Create it before the bind and call [`Self::disarm`] once the session is
+/// stored; any earlier return (including `?`) then cleans up on drop.
+pub(crate) struct PtyBindingGuard<'a> {
+    state: &'a AppState,
+    session_id: String,
+    armed: bool,
+}
+
+impl<'a> PtyBindingGuard<'a> {
+    pub(crate) fn new(state: &'a AppState, session_id: &str) -> Self {
+        Self {
+            state,
+            session_id: session_id.to_string(),
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PtyBindingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.state.unbind_live_pty(&self.session_id);
+        self.state
+            .session_maps
+            .attachment_launch_dirs
+            .remove(&self.session_id);
+        crate::attachments::cleanup_session(&self.state.data_dir, "pty", &self.session_id);
+    }
 }
 
 /// Apply the same Claude screen choice after PTY identity defaults on IPC,
@@ -377,10 +411,11 @@ where
 /// Build a CommandBuilder for the given shell with platform-appropriate flags.
 ///
 /// The `shell` string may contain arguments (e.g. `wsl.exe -d Ubuntu`).
-/// The first whitespace-delimited token is the executable; the rest are args.
+/// The executable is the first token, a quoted path, or an unquoted path ending
+/// in `.exe`/`.cmd`/`.bat` (so `C:\Program Files\...` survives); the rest are args.
 pub(crate) fn build_shell_command(shell: &str) -> CommandBuilder {
-    let mut parts = shell.split_whitespace();
-    let exe = parts.next().unwrap_or(shell);
+    let mut parts = crate::windows_launch::split_shell_command(shell).into_iter();
+    let exe = parts.next().unwrap_or_else(|| shell.to_string());
     #[allow(unused_mut)]
     let mut cmd = CommandBuilder::new(exe);
     sanitize_pty_parent_env(&mut cmd);
@@ -1324,6 +1359,13 @@ pub(crate) struct SilenceState {
     /// turn owns the shell state, and a busy outside a turn means work ego
     /// still owns (a subagent or background exec): agent working, input ready.
     pub(crate) native_owned_work: bool,
+    /// A Codex Stop hook reported idle, not yet confirmed (#3160-8006). Codex
+    /// starts its Stop hooks together, and one of them can block and continue
+    /// the turn, so the TUIC hook's idle only requests the stop. The silence
+    /// timer confirms it once the screen has shown no Working row for
+    /// [`AGENT_READY_CONFIRM`]; a Working row (`Running hooks`, a continued
+    /// answer) restarts that window.
+    pub(crate) codex_stop_requested_at: Option<std::time::Instant>,
     /// Last screen classification and when it was computed, shared between the
     /// reader chunk path (which computes it fresh on every chunk) and the
     /// silence timer (which reuses this instead of re-classifying, so
@@ -1343,6 +1385,10 @@ pub(crate) struct SilenceState {
     /// changes shell state by itself; it only strengthens a matching interrupted
     /// screen emitted by the agent.
     pub(super) interrupt_requested_at: Option<std::time::Instant>,
+    /// A native dialog answer (key, Enter or Escape) was just written. Rejecting
+    /// or cancelling a permission dialog ends the turn with no Stop hook, so the
+    /// agent's own interrupted banner may close it, like a requested interrupt.
+    pub(super) dialog_answered_at: Option<std::time::Instant>,
     /// Debounce clock for `note_ready_screen`: first observation of a stable
     /// agent ready prompt. Not part of `TurnEvidence` — it is a pending
     /// observation, not yet evidence; only committed via `force_idle` once
@@ -1438,11 +1484,13 @@ impl SilenceState {
             evidence: TurnEvidence::default(),
             native_state: NativeActivity::Unseen,
             native_owned_work: false,
+            codex_stop_requested_at: None,
             cached_screen_activity: AgentScreenActivity::Unknown,
             last_ready_screen_offset: 0,
             last_working_screen_offset: 0,
             last_hook_busy_offset: None,
             interrupt_requested_at: None,
+            dialog_answered_at: None,
             screen_ready_pending_since: None,
             active_injection_claim: None,
             next_injection_claim: 0,
@@ -1697,6 +1745,8 @@ impl SilenceState {
         self.screen_ready_pending_since = None;
         match state {
             SHELL_BUSY => {
+                // A new busy frame starts work; a pending Codex stop is stale.
+                self.codex_stop_requested_at = None;
                 let source = if hook_state {
                     "hook-busy"
                 } else {
@@ -1811,8 +1861,21 @@ impl SilenceState {
             .is_some_and(|at| at.elapsed() < INTERRUPT_PENDING_TTL)
     }
 
+    /// A dialog answer was written and the turn may now end without a Stop hook.
+    pub(crate) fn note_dialog_answered(&mut self) {
+        self.dialog_answered_at = Some(std::time::Instant::now());
+    }
+
+    pub(crate) fn dialog_answer_pending(&self) -> bool {
+        self.dialog_answered_at
+            .is_some_and(|at| at.elapsed() < INTERRUPT_PENDING_TTL)
+    }
+
     pub(super) fn note_interrupted_screen(&mut self) -> bool {
-        if self.interrupt_pending() {
+        // The claims stay until a new submission or their TTL: the foreground
+        // probe may still be pending on this tick, and the next tick needs the
+        // claim again to release native busy.
+        if self.interrupt_pending() || self.dialog_answer_pending() {
             if self.native_state == NativeActivity::Busy {
                 self.native_state = NativeActivity::Idle;
             }
@@ -1820,7 +1883,6 @@ impl SilenceState {
                 .force_idle(EvidenceRank::Screen, "interrupted-screen");
             self.last_status_line_at = None;
             self.screen_ready_pending_since = None;
-            self.interrupt_requested_at = None;
             self.evidence.activity_seen = false;
             return true;
         }
@@ -1848,7 +1910,9 @@ impl SilenceState {
         // write still marks itself uncertain afterward.
         self.invalidate_injection_claim();
         self.interrupt_requested_at = None;
+        self.dialog_answered_at = None;
         self.completion_declared = false;
+        self.codex_stop_requested_at = None;
         self.note_busy_evidence();
         if protocol_instrumented {
             self.evidence
@@ -2160,10 +2224,13 @@ impl SilenceState {
     }
 
     /// Called by the timer thread. Returns the error text if the silence
-    /// threshold has been reached and we haven't emitted yet. Semantics mirror
-    /// `check_silence` but use the shorter tool-error threshold.
-    pub(crate) fn check_tool_error(&mut self) -> Option<String> {
-        if self.is_spinner_active() {
+    /// threshold has been reached, the turn has ended (`turn_ended`: the shell
+    /// is idle) and we haven't emitted yet. Silence alone is not a turn end:
+    /// an agent often thinks for longer than the threshold after a failed tool
+    /// call and then continues by itself, which must not ask for the user.
+    /// The candidate stays parked while the agent works; real output clears it.
+    pub(crate) fn check_tool_error(&mut self, turn_ended: bool) -> Option<String> {
+        if !turn_ended || self.is_spinner_active() {
             return None;
         }
         let should_fire = self.pending_tool_error.is_some()
@@ -2847,7 +2914,7 @@ pub(super) fn emit_shell_state(
         .session_maps
         .session_states
         .get(session_id)
-        .and_then(|s| s.agent_type.clone());
+        .and_then(|s| s.agent_type.as_deref().map(str::to_owned));
     let parsed = ParsedEvent::ShellState {
         state: shell_state.to_string(),
         agent_type,
@@ -2883,8 +2950,79 @@ pub(super) fn transition_explicit_shell_state(
         label,
         hook_state,
         || {},
-        false,
+        TransitionMode::Plain,
     );
+}
+
+/// Hold a Codex Stop-hook idle as a stop request (#3160-8006). True when held.
+///
+/// Recorded with Codex 0.169.0 (fixture `codex-0.169-stop-hook-continuation-3160`):
+/// the TUIC Stop hook's idle arrives about 0.3 s before the `Running hooks`
+/// footer, a second identical idle arrives while another Stop hook still runs,
+/// and a Stop hook that blocks continues the turn with no frame of its own. So
+/// no hook frame ends a Codex turn; [`confirm_codex_stop`] does, from the screen.
+pub(super) fn defer_codex_stop(state: &crate::state::AppState, session_id: &str) -> bool {
+    let is_codex = state
+        .session_maps
+        .session_states
+        .get(session_id)
+        .is_some_and(|session| session.agent_type.as_deref() == Some("codex"));
+    if !is_codex {
+        return false;
+    }
+    let Some(silence) = state
+        .session_maps
+        .silence_states
+        .get(session_id)
+        .map(|entry| Arc::clone(entry.value()))
+    else {
+        return false;
+    };
+    let mut silence = silence.lock();
+    if silence.native_state != NativeActivity::Busy {
+        return false;
+    }
+    silence.codex_stop_requested_at = Some(std::time::Instant::now());
+    true
+}
+
+/// Confirm a held Codex stop once the screen has shown no Working row for
+/// [`AGENT_READY_CONFIRM`]. Called by the silence timer on every tick; a
+/// Working row restarts the window. True when the stop became idle.
+pub(super) fn confirm_codex_stop(
+    state: &crate::state::AppState,
+    silence: &Arc<Mutex<SilenceState>>,
+    session_id: &str,
+    screen_activity: AgentScreenActivity,
+) -> bool {
+    let requested_at = {
+        let mut silence = silence.lock();
+        let Some(requested_at) = silence.codex_stop_requested_at else {
+            return false;
+        };
+        // The reader may have recorded a newer screen than the timer's read.
+        if screen_activity == AgentScreenActivity::Working
+            || silence.cached_screen_activity == AgentScreenActivity::Working
+        {
+            silence.codex_stop_requested_at = Some(std::time::Instant::now());
+            return false;
+        }
+        if requested_at.elapsed() < AGENT_READY_CONFIRM {
+            return false;
+        }
+        requested_at
+    };
+    let confirmed = std::cell::Cell::new(false);
+    transition_explicit_shell_state_impl(
+        state,
+        session_id,
+        SHELL_IDLE,
+        "idle",
+        true,
+        || {},
+        TransitionMode::ConfirmCodexStop(requested_at, &confirmed),
+    );
+    confirmed.get()
 }
 
 #[cfg(test)]
@@ -2903,8 +3041,20 @@ pub(super) fn transition_explicit_shell_state_with_hook<F: FnOnce()>(
         label,
         hook_state,
         before_transaction,
-        true,
+        TransitionMode::FlushOnIdle,
     );
+}
+
+/// What an explicit transition does besides the transition itself.
+#[derive(Clone, Copy)]
+enum TransitionMode<'a> {
+    Plain,
+    /// Deliver queued input synchronously after an idle edge.
+    #[cfg_attr(not(test), allow(dead_code))]
+    FlushOnIdle,
+    /// Apply only if this held Codex stop is still current and the screen is
+    /// not Working, checked under the lifecycle lock; records the outcome.
+    ConfirmCodexStop(std::time::Instant, &'a std::cell::Cell<bool>),
 }
 
 fn transition_explicit_shell_state_impl<F: FnOnce()>(
@@ -2914,7 +3064,7 @@ fn transition_explicit_shell_state_impl<F: FnOnce()>(
     label: &str,
     hook_state: bool,
     before_transaction: F,
-    flush_on_idle: bool,
+    mode: TransitionMode<'_>,
 ) {
     // A hook busy/idle transition proves the agent is no longer blocked on a
     // question, so it retracts the awaiting badge. Emit ONLY when a badge is
@@ -2946,6 +3096,21 @@ fn transition_explicit_shell_state_impl<F: FnOnce()>(
         .map(|entry| Arc::clone(entry.value()));
     let (transitioned, parent_dispatch) = {
         let mut silence_guard = silence.as_ref().map(|silence| silence.lock());
+        // A held Codex stop is confirmed inside this transaction, so a Working
+        // screen the reader recorded, a busy frame or a submission that won the
+        // lock first keeps the turn (#3160-8006).
+        if let TransitionMode::ConfirmCodexStop(requested_at, confirmed) = mode {
+            let Some(silence) = silence_guard.as_mut() else {
+                return;
+            };
+            if silence.codex_stop_requested_at != Some(requested_at)
+                || silence.cached_screen_activity == AgentScreenActivity::Working
+            {
+                return;
+            }
+            silence.codex_stop_requested_at = None;
+            confirmed.set(true);
+        }
         // OSC 133 belongs to the shell command, not a native agent turn.
         if !hook_state
             && silence_guard
@@ -2971,7 +3136,13 @@ fn transition_explicit_shell_state_impl<F: FnOnce()>(
             return;
         }
         if let Some(silence) = silence_guard.as_mut() {
+            let native_before = silence.native_state;
             silence.note_explicit_state(target, hook_state);
+            // Native authority is a snapshot input; the atom below may not
+            // move, so no shell-state event would carry the change.
+            if silence.native_state != native_before {
+                state.touch_session_inputs(session_id);
+            }
             if hook_state && target == SHELL_BUSY {
                 silence.last_hook_busy_offset = state
                     .session_maps
@@ -3023,7 +3194,7 @@ fn transition_explicit_shell_state_impl<F: FnOnce()>(
         // the stale IDLE emitted by this caller.
         if target == SHELL_IDLE {
             reevaluate_orchestrator_mail_wake(state, session_id);
-            if flush_on_idle {
+            if matches!(mode, TransitionMode::FlushOnIdle) {
                 flush_pending_injections_blocking(state, session_id);
             }
         }
@@ -3326,7 +3497,8 @@ fn retire_peer_identity(state: &AppState, tuic_session: &str) {
     state.agent_inbox_evictions.remove(tuic_session);
     state.agent_read_cursor.remove(tuic_session);
     state.active_agent_waiters.remove(tuic_session);
-    state.pending_injections.remove(tuic_session);
+    // Injection queues belong to PTY keys. Only the closing PTY's own
+    // cleanup may remove its queue, not the retirement of a peer alias.
     let _ = state
         .event_bus
         .send(crate::state::AppEvent::PeerUnregistered {
@@ -3379,7 +3551,6 @@ fn remove_live_session_state(session_id: &str, state: &AppState) {
     state.grid.watch.remove(session_id);
     state.grid.gates.remove(session_id);
     state.grid.pending_scroll.remove(session_id);
-    state.session_maps.kitty_states.remove(session_id);
     state.session_maps.terminal_replies.remove(session_id);
     state.session_maps.input_buffers.remove(session_id);
     state.session_maps.input_transactions.remove(session_id);
@@ -3696,6 +3867,23 @@ pub(crate) fn mark_session_exited(session_id: &str, state: &Arc<AppState>) {
 }
 
 fn publish_session_exit(session_id: &str, state: &Arc<AppState>) {
+    // A dead process answers no dialog. Neither a screen repaint nor a hook can
+    // retract the badge now, so the exit itself is the clear (#3100-cafa).
+    if state
+        .session_maps
+        .session_states
+        .get(session_id)
+        .is_some_and(|session| session.awaiting_input)
+    {
+        state.emit_pty_event(crate::state::AppEvent::PtyParsed {
+            session_id: session_id.to_string(),
+            parsed: serde_json::json!({
+                "type": "protocol-question-cleared",
+                "source": "process-exit",
+            })
+            .into(),
+        });
+    }
     // Notify orchestrator (if any) that this agent has exited.
     let exit_code = state
         .session_maps
@@ -3941,11 +4129,13 @@ pub(crate) fn resize_session_core(
     }
     // Only now signal the child (TIOCSWINSZ → SIGWINCH): everything it repaints
     // from here on meets a grid that already wraps at the new width.
-    let entry = state
-        .session_maps
-        .sessions
-        .get(session_id)
-        .ok_or_else(|| format!("Session not found: {session_id}"))?;
+    let Some(entry) = state.session_maps.sessions.get(session_id) else {
+        // An unknown id or a racing close must not leave the lock entry created above:
+        // nothing would ever reap it (review #106).
+        drop(applied);
+        state.session_maps.resize_locks.remove(session_id);
+        return Err(format!("Session not found: {session_id}"));
+    };
     let session = entry.lock();
     session
         .master
@@ -4347,6 +4537,9 @@ pub(crate) fn close_pty_core_with_reason(
         .active_sessions
         .fetch_sub(1, Ordering::Relaxed);
     let mut session = session_mutex.into_inner();
+    // A reader parked on flow-control pause never reads again; unpark it so it
+    // sees EOF after the kill and runs its exit path (review #34).
+    session.paused.store(false, Ordering::Relaxed);
 
     tracing::info!(
         source = "session",

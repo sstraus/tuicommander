@@ -24,7 +24,9 @@ pub enum ReflowMode {
 
 impl<T: GridCell + Default + PartialEq + Clone> Grid<T> {
     /// Resize the grid's width and/or height.
-    pub fn resize<D>(&mut self, reflow: ReflowMode, lines: usize, columns: usize)
+    /// When widening, return how many rows at the top of the new viewport
+    /// start in the old scrollback.
+    pub fn resize<D>(&mut self, reflow: ReflowMode, lines: usize, columns: usize) -> usize
     where
         T: ResetDiscriminant<D>,
         D: PartialEq,
@@ -32,20 +34,25 @@ impl<T: GridCell + Default + PartialEq + Clone> Grid<T> {
         // Use empty template cell for resetting cells due to resize.
         let template = mem::take(&mut self.cursor.template);
 
+        let old_history_start = self.lines;
         match self.lines.cmp(&lines) {
             Ordering::Less => self.grow_lines(lines),
             Ordering::Greater => self.shrink_lines(lines),
             Ordering::Equal => (),
         }
 
-        match self.columns.cmp(&columns) {
-            Ordering::Less => self.grow_columns(reflow, columns),
-            Ordering::Greater => self.shrink_columns(reflow, columns),
-            Ordering::Equal => (),
-        }
+        let pulled = match self.columns.cmp(&columns) {
+            Ordering::Less => self.grow_columns(reflow, columns, old_history_start),
+            Ordering::Greater => {
+                self.shrink_columns(reflow, columns);
+                0
+            }
+            Ordering::Equal => 0,
+        };
 
         // Restore template cell.
         self.cursor.template = template;
+        pulled
     }
 
     /// Add lines to the visible area.
@@ -112,7 +119,12 @@ impl<T: GridCell + Default + PartialEq + Clone> Grid<T> {
     }
 
     /// Grow number of columns in each row, reflowing if necessary.
-    fn grow_columns(&mut self, reflow: ReflowMode, columns: usize) {
+    fn grow_columns(
+        &mut self,
+        reflow: ReflowMode,
+        columns: usize,
+        old_history_start: usize,
+    ) -> usize {
         // Storage layout after take_all() + rezero():
         //   inner[0] = bottom screen, ..., inner[L-1] = top screen,
         //   inner[L] = newest history, ..., inner[L+H-1] = oldest history.
@@ -289,6 +301,13 @@ impl<T: GridCell + Default + PartialEq + Clone> Grid<T> {
             self.cursor.point.line = max(self.cursor.point.line - overflow, Line(0));
         }
 
+        // Each output row retains the index of its oldest source row. Unlike
+        // subtracting history sizes, this does not count wraps merged in history.
+        let history_rows = reversed.len().saturating_sub(self.lines);
+        let pulled = reversed_idx[..reversed.len().min(reversed_idx.len())]
+            .partition_point(|&source| source >= old_history_start)
+            .saturating_sub(history_rows);
+
         // Reverse iterator and fill all rows that are still too short.
         let mut new_raw = Vec::with_capacity(reversed.len());
         for (k, mut row) in reversed.drain(..).enumerate().rev() {
@@ -315,6 +334,7 @@ impl<T: GridCell + Default + PartialEq + Clone> Grid<T> {
 
         // Clamp display offset in case lines above it got merged.
         self.display_offset = min(self.display_offset, self.history_size());
+        pulled
     }
 
     /// Shrink number of columns in each row, reflowing if necessary.

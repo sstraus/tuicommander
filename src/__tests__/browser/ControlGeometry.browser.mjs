@@ -105,6 +105,11 @@ it('catches shared control geometry drifting at desktop and touch widths', {time
           else assert.notEqual(control.end,'0px','Last action retains outer radius');
         }
       }
+      const sidebarAgeEdges = await evaluate('window.sidebarAgeEdges?.() ?? null');
+      if (sidebarAgeEdges) {
+        // Catches: the session list adds its own right inset to the row gutter.
+        assert.equal(sidebarAgeEdges.agent, sidebarAgeEdges.branch, 'Branch and agent ages share a right edge');
+      }
       const composeGrowth = await evaluate('window.composeGrowthGeometry ? window.composeGrowthGeometry() : null');
       if (composeGrowth) {
         console.log('COMPOSE_GROWTH', JSON.stringify({width, ...composeGrowth}));

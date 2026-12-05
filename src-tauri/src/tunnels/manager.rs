@@ -146,8 +146,23 @@ impl TunnelManager {
         // holds the shard lock across check-and-insert, so exactly one caller can
         // win, and it wins before any await point.
         match self.tunnels.entry(id.clone()) {
-            dashmap::mapref::entry::Entry::Occupied(_) => {
-                return Err(format!("tunnel '{id}' already running"));
+            dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
+                // A supervisor that reached a terminal state on its own (auth
+                // failure, retry cap, ...) is not running: its slot would
+                // otherwise block Start until profile delete or app restart.
+                let ended = matches!(
+                    occupied.get(),
+                    TunnelSlot::Running(handle)
+                        if matches!(
+                            handle.lock().supervisor.status(),
+                            TunnelStatus::Stopped { .. } | TunnelStatus::Error { .. }
+                        )
+                );
+                if !ended {
+                    return Err(format!("tunnel '{id}' already running"));
+                }
+                occupied.insert(TunnelSlot::Starting(token));
+                reservation.claimed = true;
             }
             dashmap::mapref::entry::Entry::Vacant(slot) => {
                 slot.insert(TunnelSlot::Starting(token));
@@ -977,6 +992,36 @@ mod tests {
             }
             assert!(!alive, "ssh {ssh_pid} survived shutdown");
         }
+    }
+
+    /// A tunnel that stopped on its own (non-retryable exit) must not keep its
+    /// slot: Start would fail "already running" until profile delete (review #66).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tunnel_that_stopped_on_its_own_can_be_started_again() {
+        let (audit, _dir) = temp_audit();
+        let manager = TunnelManager::new(audit);
+        let script = crate::test_support::fake_ssh_script(
+            "manager_self_stopped",
+            r#"echo "Permission denied (publickey)." >&2; exit 255"#,
+            "exit /b 255",
+        );
+        let profile = test_profile("self-stopped");
+        let id = start_with_fake_ssh(&manager, profile.clone(), script.clone())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !matches!(manager.get_status(&id), Some(TunnelStatus::Stopped { .. })) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("tunnel stopped on its own");
+
+        start_with_fake_ssh(&manager, profile, script)
+            .await
+            .expect("a self-stopped tunnel must be restartable");
+        manager.stop(&id).ok();
     }
 
     #[tokio::test]

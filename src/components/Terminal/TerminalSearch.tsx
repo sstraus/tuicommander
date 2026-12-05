@@ -14,6 +14,7 @@ export interface TerminalSearchProps {
 export const TerminalSearch: Component<TerminalSearchProps> = (props) => {
 	const [resultIndex, setResultIndex] = createSignal(-1);
 	const [resultCount, setResultCount] = createSignal(0);
+	const [resultTruncated, setResultTruncated] = createSignal(false);
 	const [blockScope, setBlockScope] = createSignal(false);
 
 	let lastTerm = "";
@@ -31,9 +32,10 @@ export const TerminalSearch: Component<TerminalSearchProps> = (props) => {
 		if (term) {
 			props.canvasRef
 				?.searchFind(term, blockScope())
-				.then(({ index, count }) => {
+				.then(({ index, count, truncated }) => {
 					setResultIndex(index);
 					setResultCount(count);
+					setResultTruncated(truncated === true);
 				})
 				.catch((e) => {
 					appLogger.warn("terminal", "searchFind failed", { error: e });
@@ -65,9 +67,10 @@ export const TerminalSearch: Component<TerminalSearchProps> = (props) => {
 		if (lastTerm) {
 			props.canvasRef
 				?.searchFind(lastTerm, newVal)
-				.then(({ index, count }) => {
+				.then(({ index, count, truncated }) => {
 					setResultIndex(index);
 					setResultCount(count);
+					setResultTruncated(truncated === true);
 				})
 				.catch((e) => {
 					appLogger.warn("terminal", "searchFind failed", { error: e });
@@ -85,6 +88,7 @@ export const TerminalSearch: Component<TerminalSearchProps> = (props) => {
 			onClose={props.onClose}
 			matchIndex={resultIndex()}
 			matchCount={resultCount()}
+			matchLabel={resultTruncated() ? `${resultCount().toLocaleString("en-US")}+` : undefined}
 			extraToggles={[
 				{
 					active: blockScope(),

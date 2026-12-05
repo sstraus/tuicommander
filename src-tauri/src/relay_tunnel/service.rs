@@ -94,11 +94,19 @@ pub(crate) async fn supervise<Fut: Future<Output = ()>>(
 /// Every phone paired through the existing token would be locked out; revisit
 /// with a per-client token before the relay tunnel leaves beta.
 pub(crate) fn pair(relay_url: &str, relay_token: RelayBearer) -> Result<Zeroizing<String>, String> {
+    let text = generate_bundle(relay_url, relay_token)?;
+    store_pairing(&text)?;
+    Ok(text)
+}
+
+fn generate_bundle(relay_url: &str, relay_token: RelayBearer) -> Result<Zeroizing<String>, String> {
     let bundle =
         PairingBundle::generate(relay_url, relay_token).map_err(|e| format!("pairing: {e}"))?;
-    let text = bundle.to_text();
-    credentials::set(Credential::RelayPairing(DAEMON_PAIRING_ID), &text)?;
-    Ok(text)
+    Ok(bundle.to_text())
+}
+
+fn store_pairing(text: &str) -> Result<(), String> {
+    credentials::set(Credential::RelayPairing(DAEMON_PAIRING_ID), text)
 }
 
 /// Ask the relay for a new bearer (`POST /register`).
@@ -145,6 +153,11 @@ pub struct RelayPairOptions {
 /// Create the pairing, store it, and hand the bundle to the operator. R is never
 /// an argument: it comes from the relay's `/register` or from `TUIC_RELAY_TOKEN`.
 pub async fn relay_pair(options: RelayPairOptions) -> anyhow::Result<()> {
+    // A process-local credential source is read-only and gone at exit: a pairing
+    // stored there would be handed out and then forgotten (review #134).
+    if credentials::credential_file_selected() {
+        anyhow::bail!("pairing cannot persist: this process uses a process-local credential file");
+    }
     let bearer = if options.register {
         register_bearer(&options.relay_url)
             .await
@@ -156,10 +169,20 @@ pub async fn relay_pair(options: RelayPairOptions) -> anyhow::Result<()> {
         unsafe { std::env::remove_var("TUIC_RELAY_TOKEN") };
         RelayBearer::new(token).map_err(|e| anyhow::anyhow!("TUIC_RELAY_TOKEN: {e}"))?
     };
-    let text = pair(&options.relay_url, bearer).map_err(anyhow::Error::msg)?;
+    let text = generate_bundle(&options.relay_url, bearer).map_err(anyhow::Error::msg)?;
+    // Hand the bundle out first: a failed output file must not leave a new pairing
+    // stored that nobody holds (review #137).
+    if let Some(path) = &options.out {
+        write_private_new(path, text.as_bytes())?;
+    }
+    if let Err(error) = store_pairing(&text) {
+        if let Some(path) = &options.out {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(anyhow::Error::msg(error));
+    }
     match &options.out {
         Some(path) => {
-            write_private_new(path, text.as_bytes())?;
             eprintln!(
                 "Pairing bundle written to {}. It holds the end-to-end secret: copy it to the \
                  desktop over a trusted channel, import it there, then delete the file.",

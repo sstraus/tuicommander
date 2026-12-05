@@ -84,4 +84,86 @@ mod tests {
         );
         publisher.publish("upstreams", true);
     }
+
+    // Catches: a registration commit through the facade announcing `settings-changed`
+    // only, so a client that listens to `repositories-changed` keeps the old repository set.
+    #[test]
+    fn registration_publish_also_announces_repositories_changed() {
+        let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
+        let mut events = state.event_bus.subscribe();
+
+        super::super::api::publish_change(&state, "repositories_registration", true);
+
+        let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, crate::state::AppEvent::RepositoriesChanged { .. })),
+            "repositories-changed must accompany the registration settings change"
+        );
+    }
+
+    // Catches: a writer minting generation N+1 and sending it before another
+    // writer sends N, so a client fence (`generation <= last` drops) discards N
+    // and never reads that write.
+    #[test]
+    fn concurrent_announcers_deliver_generations_in_order() {
+        use crate::state::AppEvent;
+        use tokio::sync::broadcast::error::TryRecvError;
+        let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
+        let mut events = state.event_bus.subscribe();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let (mut last, mut seen, mut reversed) = (0u64, 0usize, Vec::new());
+                loop {
+                    let generation = match events.try_recv() {
+                        Ok(AppEvent::SettingsChanged(notice)) => notice.generation,
+                        Ok(AppEvent::RepositoriesChanged { generation }) => generation,
+                        Ok(_) | Err(TryRecvError::Lagged(_)) => continue,
+                        Err(TryRecvError::Empty)
+                            if !done.load(std::sync::atomic::Ordering::SeqCst) =>
+                        {
+                            std::thread::yield_now();
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    seen += 1;
+                    // Both notices of one repositories write share a generation.
+                    if generation < last {
+                        reversed.push((last, generation));
+                    }
+                    last = last.max(generation);
+                }
+                (seen, reversed)
+            })
+        };
+        let writers: Vec<_> = (0..8)
+            .map(|i| {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..2000 {
+                        if i % 2 == 0 {
+                            state.notify_repositories_changed();
+                        } else {
+                            super::super::api::publish_change(&state, "agents", true);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (seen, reversed) = reader.join().unwrap();
+        assert!(seen > 0);
+        assert!(
+            reversed.is_empty(),
+            "{} generations delivered after a newer one, first {:?}",
+            reversed.len(),
+            reversed.first()
+        );
+    }
 }

@@ -1,0 +1,16 @@
+// ego reaching the `tuicommander` MCP server over loopback HTTP.
+//
+// The session entry must be the standard `http` transport with a bearer
+// header, not the ACP transport. ego then lists a tool, fails a call, and is
+// refused twice — without a token and with one TUIC never minted — before the
+// scenario saves the real header for the test to replay after the connection
+// is gone.
+{"step":"expect","method":"initialize","params":{"protocolVersion":2},"capture":"init"}
+{"step":"respond","to":"init","result_file":"ego-0.4.21-v2-initialize.json"}
+{"step":"expect","method":"session/new","params":{"mcpServers":[{"type":"http","name":"tuicommander","url":"$loopback_mcp_url","headers":[{"name":"Authorization","value":"$bearer"}]}]},"capture":"new"}
+{"step":"respond","to":"new","result":{"sessionId":"01932d5e-0000-7000-8000-00000000abcd","configOptions":[]}}
+{"step":"http_call","from":"new","request":{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}},"status":200,"result":{"tools":[{"name":"session"}]},"save_auth_to":"bearer.txt"}
+{"step":"http_call","from":"new","request":{"jsonrpc":"2.0","id":2,"method":"tools/boom"},"status":200,"errorCode":-32601}
+{"step":"http_call","from":"new","auth":"none","request":{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}},"status":401}
+{"step":"http_call","from":"new","auth":"wrong","request":{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}},"status":401}
+{"step":"await_stdin_eof"}

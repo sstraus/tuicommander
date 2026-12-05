@@ -27,7 +27,7 @@ impl IssueServices for Services {
         _: &'a EffectKey,
         issue: &'a IssueReadReceipt,
         profile: &'a IssueProfile,
-    ) -> IssueFuture<'a, ScopedTriage> {
+    ) -> TriageFuture<'a> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             let mut source = issue.source.clone();
@@ -180,6 +180,7 @@ async fn native_issue_triage_retains_all_dispositions_and_refuses_foreign_report
             super::native_issue_policy::IssueWrite::Comment(body) => {
                 assert_eq!(body, "Controlled scoped evaluation")
             }
+            other => panic!("a triage disposition never removes a label: {other:?}"),
         }
         let mut wrong = effect.clone();
         wrong.action = IssueAction::AcceptedLabel {
@@ -267,13 +268,10 @@ async fn native_issue_production_owner_triages_through_mediated_profile_and_refu
     let mut foreign = profile.clone();
     foreign.profile = "another-profile".into();
     let issue = IssueReadReceipt::new(request.source.clone(), api().issue);
-    assert!(
-        services
-            .triage(&bound, &key, &issue, &foreign)
-            .await
-            .unwrap_err()
-            .contains("exact isolated runtime/profile")
-    );
+    assert!(matches!(
+        services.triage(&bound, &key, &issue, &foreign).await,
+        Err(NativeFailure::Refused(reason)) if reason.contains("exact isolated runtime/profile")
+    ));
     // H2: the production owner never starts a child; graphs compose 022 instead.
     let child = IssueChildRequest {
         source: request.source.clone(),
@@ -303,4 +301,44 @@ async fn native_issue_triage_checks_live_requirements_before_model_call() {
         Err(NativeFailure::Refused(_))
     ));
     assert_eq!(services.calls.load(Ordering::SeqCst), 0);
+}
+
+// Catches: a pre-dispatch refusal (the profile is not the configured ego
+// profile, no model call ran) recorded as an uncertain effect that leaves the
+// run running.
+#[tokio::test]
+async fn native_issue_triage_refuses_a_foreign_profile_definitely_before_any_model_call() {
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().into());
+    let f = Fixture::new();
+    f.state.workflow_runtime.attach_owner(f.owner.clone());
+    {
+        let mut config = f.state.config.write();
+        // Never started: the refusal comes before any process.
+        config.ego_executable = "/nonexistent/tuic-ego-fixture".into();
+        config.ego_profile = "configured-profile".into();
+    }
+    let (request, key, bound) = triage_run_with(
+        &f,
+        IssueProfile {
+            profile: "not-the-configured-profile".into(),
+            model: "fixture-model".into(),
+            effort: "high".into(),
+            instructions: "Evaluate issue requirements".into(),
+        },
+    )
+    .await;
+    let services = f.host.issue_services().unwrap();
+
+    let result = triage_with(&bound, &key, &request, services.as_ref(), &api()).await;
+
+    match result {
+        Err(NativeFailure::Refused(reason)) => assert!(
+            reason.contains("exact isolated runtime/profile required"),
+            "{reason}"
+        ),
+        other => panic!("expected a definite refusal: {other:?}"),
+    }
+    let run = f.owner.store.neutral_execution(&key.fence.run).unwrap();
+    assert!(run.effect(&key).unwrap().model_session.is_none());
 }

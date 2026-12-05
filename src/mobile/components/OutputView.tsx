@@ -34,6 +34,8 @@ const SCROLL_UP_THRESHOLD = 300;
 interface OutputViewProps {
 	sessionExists?: boolean;
 	onConnectionError?: (error: string | null) => void;
+	/** Immediate readiness for queue steering, separate from the banner grace period. */
+	onStreamReady?: (ready: boolean) => void;
 	onRegisterRetry?: (retry: (() => void) | undefined) => void;
 	onAtBottomChange?: (atBottom: boolean) => void;
 	onRegisterScrollToBottom?: (jump: (() => void) | undefined) => void;
@@ -64,11 +66,13 @@ export function OutputView(props: OutputViewProps) {
 	let retryDelay = 3_000;
 	let connectionGrace: ReturnType<typeof setTimeout> | undefined;
 	const connected = () => {
+		props.onStreamReady?.(props.sessionExists !== false && document.visibilityState !== "hidden");
 		clearTimeout(connectionGrace);
 		connectionGrace = undefined;
 		props.onConnectionError?.(null);
 	};
 	const connecting = () => {
+		props.onStreamReady?.(false);
 		if (connectionGrace !== undefined) return;
 		connectionGrace = setTimeout(() => props.onConnectionError?.("Terminal stream is unavailable."), 5_000);
 	};
@@ -274,12 +278,15 @@ export function OutputView(props: OutputViewProps) {
 		// scrollTop can be fractional while scrollHeight/clientHeight are rounded.
 		// Only tolerate rounding, not an upward gesture inside a near-bottom zone.
 		const atBottom = containerEl.scrollHeight - containerEl.scrollTop - containerEl.clientHeight <= 1;
-		props.onAtBottomChange?.(atBottom);
 		// Only an upward move detaches: the scroll event of our own follow scroll can be
 		// measured after a new chunk grew the content, and must not read as a detach.
 		if (atBottom) userScrolledUp = false;
 		else if (containerEl.scrollTop < lastScrollTop) userScrolledUp = true;
 		lastScrollTop = containerEl.scrollTop;
+		// Report the detach, not the geometry. A follower that is briefly short of a
+		// grown bottom would mount the jump button for one frame; iOS WebKit treats an
+		// actionable element appearing during a tap as hover content and drops the click.
+		props.onAtBottomChange?.(!userScrolledUp);
 		// Lazy-load older lines when scrolling near the top
 		if (containerEl.scrollTop < SCROLL_UP_THRESHOLD && oldestLoadedOffset > 0) {
 			fetchOlderLines();
@@ -306,6 +313,7 @@ export function OutputView(props: OutputViewProps) {
 	// async mount, so the listener has an owner to be released by.
 	createVisibilityGate(
 		() => {
+			props.onStreamReady?.(false);
 			unsubscribe?.pause();
 			clearTimeout(connectionGrace);
 			connectionGrace = undefined;
@@ -392,7 +400,13 @@ export function OutputView(props: OutputViewProps) {
 							reconcileScreenRows(rows);
 							scrollToBottom();
 						},
-						onStateChange: props.onStateChange,
+						onStateChange: (state) => {
+							if (disposed || generation !== streamGeneration) return;
+							props.onStateChange?.(state);
+							// A healthy visibility resume does not emit onReconnected. The
+							// new log socket sends its current state at subscription time.
+							if (sessionExists() !== false && document.visibilityState !== "hidden") props.onStreamReady?.(true);
+						},
 						onInputLine: props.onInputLine,
 						onReconnecting: () => {
 							if (disposed || generation !== streamGeneration) return;

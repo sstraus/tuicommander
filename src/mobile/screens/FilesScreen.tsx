@@ -10,7 +10,7 @@ import { appLogger } from "../../stores/appLogger";
 import { toastsStore } from "../../stores/toasts";
 import { rpc } from "../../transport";
 import { classifyFile } from "../../utils/filePreview";
-import { buildMarkdownReviewPrompt } from "../../utils/markdownReviewPrompt";
+import { buildMarkdownReviewPrompt, type MarkdownReviewChanges } from "../../utils/markdownReviewPrompt";
 import { isAbsolutePath, joinPath, pathBasename, pathDirname, pathStripPrefix } from "../../utils/pathUtils";
 import { repoImageUrl } from "../../utils/repoImageUrl";
 import {
@@ -169,7 +169,7 @@ export function FilesScreen(props: FilesScreenProps) {
 		setNotice("");
 		try {
 			const path = isAbsolutePath(filePath) ? filePath : joinPath(repoPath, filePath);
-			const changedLines = await rpc<string | null>("markdown_review_changed_lines", {
+			const changedLines = await rpc<MarkdownReviewChanges | null>("markdown_review_changed_lines", {
 				path,
 				baseline: captured.baseline,
 				expected: sentContent,

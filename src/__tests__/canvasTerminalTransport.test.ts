@@ -31,7 +31,7 @@ import {
 } from "../components/Terminal/canvasTerminalTransport";
 import { DEFLATE_SUBPROTOCOL, FRAME_TAG } from "../components/Terminal/wsFrameCodec";
 import { isTauri } from "../transport";
-import { setRemoteBaseUrlLookup, setRemoteTokenLookup } from "../transportRuntime";
+import { notifyRemoteConnectionChange, setRemoteBaseUrlLookup, setRemoteTokenLookup } from "../transportRuntime";
 
 /**
  * Build the bytes `mcp_http::ws_compression` puts on a negotiated socket: one
@@ -271,6 +271,72 @@ describe("canvasTerminalTransport", () => {
 			transport.unsubscribe();
 
 			expect(invoke).toHaveBeenCalledWith("unsubscribe_terminal_grid", { sessionId: "session-1", epoch: 42 });
+		});
+
+		// The desktop backend keeps one grid channel per session: a second
+		// subscription replaces the first. A split pane mounts a second Terminal for
+		// the same session, so the copy left behind must learn it lost the channel.
+		describe("lostGrid", () => {
+			// catches: a replaced instance that still believes it receives frames, so
+			// the terminal left on screen after a split closes stays frozen.
+			it("reports the older instance once a newer one subscribes the same session", async () => {
+				await mockEpochs(1, 2);
+				const flat = new TauriTransport("grid-a");
+				const pane = new TauriTransport("grid-a");
+				await flat.subscribe(vi.fn());
+				expect(flat.lostGrid()).toBe(false);
+				await pane.subscribe(vi.fn());
+				expect(flat.lostGrid()).toBe(true);
+				expect(pane.lostGrid()).toBe(false);
+			});
+
+			// catches: resubscribing that does not take the channel back, so the
+			// reclaim on show would repeat forever without restoring frames.
+			it("clears after the replaced instance resubscribes", async () => {
+				await mockEpochs(1, 2, 3);
+				const flat = new TauriTransport("grid-b");
+				const pane = new TauriTransport("grid-b");
+				await flat.subscribe(vi.fn());
+				await pane.subscribe(vi.fn());
+				await flat.resubscribe();
+				expect(flat.lostGrid()).toBe(false);
+				expect(pane.lostGrid()).toBe(true);
+			});
+
+			// catches: the closing pane's teardown clearing ownership it no longer
+			// has, which would hide the loss from the instance that must reclaim.
+			it("keeps the loss visible when the newer instance unmounts", async () => {
+				await mockEpochs(1, 2);
+				const flat = new TauriTransport("grid-c");
+				const pane = new TauriTransport("grid-c");
+				await flat.subscribe(vi.fn());
+				await pane.subscribe(vi.fn());
+				pane.unsubscribe();
+				expect(flat.lostGrid()).toBe(true);
+			});
+
+			// catches: a reclaim triggered by a subscription still in flight or by
+			// another session, which would wipe and repaint a healthy terminal.
+			it("is false before the first subscription and across sessions", async () => {
+				await mockEpochs(1, 2);
+				const fresh = new TauriTransport("grid-d");
+				expect(fresh.lostGrid()).toBe(false);
+				const other = new TauriTransport("grid-e");
+				await fresh.subscribe(vi.fn());
+				await other.subscribe(vi.fn());
+				expect(fresh.lostGrid()).toBe(false);
+			});
+
+			// catches: an unsubscribed instance reported as having lost the channel.
+			it("is false after the instance unsubscribes itself", async () => {
+				await mockEpochs(1, 2);
+				const a = new TauriTransport("grid-f");
+				const b = new TauriTransport("grid-f");
+				await a.subscribe(vi.fn());
+				await b.subscribe(vi.fn());
+				a.unsubscribe();
+				expect(a.lostGrid()).toBe(false);
+			});
 		});
 
 		it("does not unsubscribe a subscription it never made", async () => {
@@ -672,11 +738,50 @@ describe("canvasTerminalTransport", () => {
 				expect(rpc).toHaveBeenCalledWith("write_to_pty", { sessionId: "sess-9", data: "ls\r" }, "conn-1");
 			});
 
-			// Not connected, or connected but unauthenticated: there is no URL to
-			// open, and retrying would spin against a daemon answering 401.
-			it("refuses to open a socket for a connection that is not connected", async () => {
-				const transport = new WsTransport("sess-9", "conn-gone");
-				await expect(transport.subscribe(vi.fn())).rejects.toThrow("not connected");
+			// At boot a remote tab mounts before the first status push. The stream
+			// must open when the push brings the URL, not fail for good; before it,
+			// no socket opens, because a daemon without a token answers 401.
+			// Catches: connect() refusing permanently when it runs before the push (#3166-6e11).
+			it("waits for the connected push before it opens the remote socket", async () => {
+				let late: string | undefined;
+				setRemoteBaseUrlLookup((id) => (id === "conn-late" ? late : undefined));
+				const transport = new WsTransport("sess-9", "conn-late");
+				let settled = false;
+				const subscribed = transport.subscribe(vi.fn()).then(() => {
+					settled = true;
+				});
+				await vi.advanceTimersByTimeAsync(60_000);
+				notifyRemoteConnectionChange("conn-late");
+				notifyRemoteConnectionChange("conn-other");
+				await Promise.resolve();
+				expect(wsInstances).toHaveLength(0);
+				expect(settled).toBe(false);
+
+				late = "http://late.test:9877";
+				notifyRemoteConnectionChange("conn-late");
+				await vi.waitFor(() => expect(wsInstances).toHaveLength(1));
+				wsInstances[0].onopen!();
+				await subscribed;
+				expect(MockWebSocket.lastUrl).toContain("ws://late.test:9877/sessions/sess-9/stream?format=grid");
+
+				// One wait, one socket: a later push opens nothing more.
+				notifyRemoteConnectionChange("conn-late");
+				await Promise.resolve();
+				expect(wsInstances).toHaveLength(1);
+			});
+
+			// Catches: a closed tab still opening a socket when its connection comes up.
+			it("opens no socket after unsubscribe while it waits for the connection", async () => {
+				let late: string | undefined;
+				setRemoteBaseUrlLookup((id) => (id === "conn-late" ? late : undefined));
+				const transport = new WsTransport("sess-9", "conn-late");
+				const subscribed = transport.subscribe(vi.fn());
+				transport.unsubscribe();
+				await subscribed;
+
+				late = "http://late.test:9877";
+				notifyRemoteConnectionChange("conn-late");
+				await Promise.resolve();
 				expect(wsInstances).toHaveLength(0);
 			});
 

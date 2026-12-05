@@ -56,6 +56,19 @@ describe("message menu", () => {
 		expect(screen.queryByRole("menu")).toBeNull();
 	});
 
+	// Catches: Chat copy using terminal prefix rules or stripping literal examples alongside inline markers.
+	it("omits inline answer markers from copied Markdown but preserves code and quotations", () => {
+		const text = "The fix is **ready 💬 for review**. `💬 code`\n\n> Keep 💬 literal.\n\n```\n💬 example\n```";
+		const ui = render(() => (
+			<Transcript entries={() => [{ id: "a", kind: "agent", text }]} busy={() => false} emptyMessage="" />
+		));
+		open(ui, "Assistant message actions");
+		fireEvent.click(screen.getByRole("menuitem", { name: "Copy message" }));
+		expect(writeClipboard).toHaveBeenCalledWith(
+			"The fix is **ready for review**. `💬 code`\n\n> Keep 💬 literal.\n\n```\n💬 example\n```",
+		);
+	});
+
 	// Catches: raw view replacing the message permanently, or not exposing the Markdown source.
 	it("toggles between raw Markdown and the formatted message", () => {
 		const ui = view();

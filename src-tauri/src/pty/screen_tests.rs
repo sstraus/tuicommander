@@ -59,8 +59,10 @@ fn test_classify_agent_claude() {
 }
 
 #[test]
-fn test_classify_agent_gemini() {
-    assert_eq!(classify_agent("gemini"), Some("gemini"));
+fn test_classify_agent_agy() {
+    assert_eq!(classify_agent("agy"), Some("agy"));
+    // The agy wrapper execs `antigravity`, which is the live process name.
+    assert_eq!(classify_agent("antigravity"), Some("agy"));
 }
 
 #[test]
@@ -290,17 +292,16 @@ fn test_opencode_requires_its_own_frame_and_status_bar() {
 
 #[test]
 fn test_agent_screen_adapter_baselines() {
-    // Claude and Codex have presence-based active markers because both can
-    // freeze or leave a composer visible during long tools. Gemini
-    // remains prompt-based and uses movement to hold BUSY.
+    // Claude, Codex and agy keep a composer visible during a turn, so each
+    // has a presence-based working marker.
     let claude_working = vec!["✻ Cogitating… (12s)".into()];
     let claude_ready = vec!["Answer complete".into(), "❯".into()];
-    let gemini_working_prompt_visible = vec![
-        "⠴ Checking files… (esc to cancel, 14s)".into(),
-        "────────────────────────".into(),
-        "> Type your message".into(),
-    ];
-    let gemini_ready = vec!["> Type your message".into()];
+    // Bottom rows of `agy-1.5.10-trust-turn.tcap`.
+    let agy_box = |hint: &str| -> Vec<String> {
+        vec!["─".repeat(128), ">".into(), "─".repeat(128), hint.into()]
+    };
+    let agy_working_prompt_visible = agy_box("esc to cancel      auto · GPT-OSS 120B (Medium)");
+    let agy_ready = agy_box("? for shortcuts      auto · GPT-OSS 120B (Medium)");
     let grok_working = vec![
         "❯ Ask anything".into(),
         "⠹ Responding… 12s [stop]".into(),
@@ -316,11 +317,11 @@ fn test_agent_screen_adapter_baselines() {
         ("claude", claude_working, AgentScreenActivity::Working),
         ("claude", claude_ready, AgentScreenActivity::Ready),
         (
-            "gemini",
-            gemini_working_prompt_visible,
-            AgentScreenActivity::Ready,
+            "agy",
+            agy_working_prompt_visible,
+            AgentScreenActivity::Working,
         ),
-        ("gemini", gemini_ready, AgentScreenActivity::Ready),
+        ("agy", agy_ready, AgentScreenActivity::Ready),
         ("grok", grok_working, AgentScreenActivity::Working),
         ("grok", grok_ready, AgentScreenActivity::Ready),
     ] {
@@ -417,7 +418,7 @@ fn sanitized_background_command_keeps_agent_working_across_adapters() {
             sid.clone(),
             crate::state::SessionState {
                 spawn_root_role: crate::state::SpawnRootRole::DirectProgram,
-                agent_type: Some(agent.to_string()),
+                agent_type: Some(agent.into()),
                 background_work: true,
                 ..Default::default()
             },
@@ -705,16 +706,20 @@ fn same_epoch_working_evidence_requires_a_new_ready_probe_boundary() {
         0,
         state.process_snapshot_cache.load(),
     ));
+    let second_ready = try_timer_idle_transition(
+        &state,
+        &silence,
+        child_id,
+        AgentScreenActivity::Ready,
+        Some("codex"),
+        Some(0),
+    );
+    assert!(second_ready.transitioned);
+    // Catches: the timer task running the Enter-gap sleeps of the parent wake
+    // inline instead of handing the dispatch to the injection worker (review #104).
     assert!(
-        try_timer_idle_transition(
-            &state,
-            &silence,
-            child_id,
-            AgentScreenActivity::Ready,
-            Some("codex"),
-            Some(0),
-        )
-        .transitioned
+        second_ready.parent_dispatch.is_some(),
+        "the parent wake must be returned for the caller to queue, not run inline"
     );
     let first_notice = state.agent_inbox.get(parent_id).unwrap();
     assert_eq!(first_notice.len(), 1);
@@ -836,6 +841,52 @@ fn same_epoch_working_evidence_requires_a_new_ready_probe_boundary() {
         retained_notice.front().unwrap().timestamp,
         final_notice_timestamp
     );
+}
+
+// Catches: a probe armed while a process enumeration is in flight is satisfied by that
+// enumeration, whose snapshot may predate the state the probe waits to see.
+#[test]
+fn probe_armed_during_an_enumeration_ignores_that_enumeration() {
+    let state = crate::state::tests_support::make_test_app_state();
+    let id = "probe-armed-mid-enumeration";
+    agent_session(&state, id, SHELL_BUSY);
+    state
+        .session_maps
+        .session_states
+        .get_mut(id)
+        .unwrap()
+        .agent_type = Some("codex".into());
+    let cache = &state.process_snapshot_cache;
+    let in_flight = cache.begin_enumeration();
+    arm_explicit_idle_background_probe(&state, id, 0);
+    cache.publish(in_flight, Some(vec![process(10, 1, "codex", "codex")]));
+    assert!(!refresh_background_work_from_cached_snapshot(
+        &state,
+        id,
+        10,
+        "codex",
+        0,
+        cache.load(),
+    ));
+    assert!(
+        state
+            .session_maps
+            .session_states
+            .get(id)
+            .unwrap()
+            .has_pending_background_probe()
+    );
+
+    let later = cache.begin_enumeration();
+    cache.publish(later, Some(vec![process(10, 1, "codex", "codex")]));
+    assert!(refresh_background_work_from_cached_snapshot(
+        &state,
+        id,
+        10,
+        "codex",
+        0,
+        cache.load(),
+    ));
 }
 
 #[test]
@@ -1722,7 +1773,8 @@ fn injection_uncertain_recovers_after_fresh_empty_ego_composer_without_replay() 
 }
 
 /// Catches: a headless/browser shell inherits the exited agent's alternate
-/// screen and task labels because recovery only ran in the desktop component.
+/// screen, hidden cursor and task labels because recovery only ran in the
+/// desktop component.
 #[test]
 fn shell_return_clears_orphaned_agent_screen_and_metadata() {
     for exit_mode in ["orphan", "normal", "primary"] {
@@ -1738,6 +1790,9 @@ fn shell_return_clears_orphaned_agent_screen_and_metadata() {
         vt.process(b"shell before agent\r\n");
         if exit_mode != "primary" {
             vt.process(b"\x1b[?1049h\x1b[HClaude retained screen");
+        }
+        if exit_mode == "orphan" {
+            vt.process(b"\x1b[?25l");
         }
         if exit_mode == "normal" {
             vt.process(b"\x1b[?1049l");
@@ -1768,9 +1823,93 @@ fn shell_return_clears_orphaned_agent_screen_and_metadata() {
             !vt.is_alternate_screen(),
             "shell retained orphaned alternate screen"
         );
+        if exit_mode == "orphan" {
+            assert!(
+                vt.is_cursor_visible(),
+                "shell kept the agent's hidden cursor"
+            );
+        }
         let lines = vt.grid_get_lines(0, vt.grid_total_lines()).join("\n");
         assert!(lines.contains("shell before agent"));
         assert!(!lines.contains("Claude retained screen"));
+    }
+}
+
+/// A main-screen agent (no alternate screen) that hid its cursor and is now
+/// observed in the foreground, or has just exited back to the shell.
+fn main_screen_agent_with_hidden_cursor(sid: &str) -> Arc<AppState> {
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    agent_session(&state, sid, SHELL_IDLE);
+    let mut vt = VtLogBuffer::new(8, 80, 100);
+    vt.process(b"shell before agent\r\n\x1b[?25l\x1b[5;1H  Reverting temporary include");
+    state.grid.vt_log_buffers.insert(sid.into(), Mutex::new(vt));
+    state.grid.frame_dirty.insert(
+        sid.into(),
+        Arc::new(crate::pty::frame_priority::FrameDirty::new(false)),
+    );
+    state
+}
+
+/// Catches: a main-screen agent that crashed, or exited without CSI ?25h,
+/// leaving the returned shell prompt with no cursor (story 3179-2006).
+#[test]
+fn shell_return_restores_cursor_a_main_screen_agent_left_hidden() {
+    let sid = "main-screen-agent-exit-cursor";
+    let state = main_screen_agent_with_hidden_cursor(sid);
+    apply_foreground_agent_observation(&state, sid, 1, None, true, false, "zsh".into());
+    assert_eq!(
+        state.session_maps.session_states.get(sid).unwrap().agent_type,
+        None,
+        "setup: the observation must return the session to the shell"
+    );
+    assert!(
+        state
+            .grid
+            .frame_dirty
+            .get(sid)
+            .unwrap()
+            .load(Ordering::Relaxed),
+        "the restored cursor must reach a frame"
+    );
+    assert!(
+        frame_cursor_visible(&state, sid),
+        "the shell kept the exited agent's hidden cursor"
+    );
+}
+
+/// Catches: shell recovery showing the cursor while the agent that hid it is
+/// still the foreground process, painting a bar inside its redraw.
+#[test]
+fn live_agent_observation_keeps_its_hidden_cursor_hidden() {
+    for (case, detected, fg_is_shell, fg_name) in [
+        ("discovered", Some("codex"), false, "codex"),
+        ("helper", None, false, "git"),
+    ] {
+        let sid = "main-screen-agent-live-cursor";
+        let state = main_screen_agent_with_hidden_cursor(sid);
+        apply_foreground_agent_observation(
+            &state,
+            sid,
+            1,
+            detected.map(str::to_string),
+            fg_is_shell,
+            false,
+            fg_name.into(),
+        );
+        assert!(
+            state
+                .session_maps
+                .session_states
+                .get(sid)
+                .unwrap()
+                .agent_type
+                .is_some(),
+            "{case}: setup: the agent must still own the session"
+        );
+        assert!(
+            !frame_cursor_visible(&state, sid),
+            "{case}: a live agent's hidden cursor was shown"
+        );
     }
 }
 
@@ -2011,7 +2150,7 @@ fn ego_sleep_clock_reset_is_not_a_composer_repaint() {
     assert_nonpaint_preserves_ego_draft(b"", false);
 }
 
-/// Catches: the silence timer's synthetic cursor restore erases an unpainted draft.
+/// Catches: a display-only local cursor restore erases an unpainted draft.
 #[cfg(unix)]
 #[test]
 fn ego_timer_cursor_restore_is_not_a_composer_repaint() {
@@ -2234,4 +2373,68 @@ fn ego_startup_composer_delivers_initial_prompt_with_pending_mail() {
         !written.contains(PEER_MAIL_WAKE),
         "mail must not overtake the initial brief"
     );
+}
+
+/// Catches: an inline TUI (primary screen plus mouse reporting) is read as a
+/// repaint because its log total is frozen, so one resize re-arms the grace on
+/// every chunk and suppresses question, rate-limit and API-error events (review #33).
+#[test]
+fn inline_tui_output_counts_as_growth_with_a_frozen_log_total() {
+    let mut inline = crate::state::VtLogBuffer::new(24, 80, 2000);
+    inline.process(b"\x1b[?1000h\x1b[?1006h");
+    for n in 0..60 {
+        inline.process(format!("tui row {n}\r\n").as_bytes());
+    }
+    let total = inline.total_lines();
+    assert!(vt_output_grew(&inline, total, total), "inline TUI chunk read as a repaint");
+
+    let mut plain = crate::state::VtLogBuffer::new(24, 80, 2000);
+    for n in 0..60 {
+        plain.process(format!("row {n}\r\n").as_bytes());
+    }
+    let total = plain.total_lines();
+    assert!(!vt_output_grew(&plain, total, total), "a plain repaint must not count as growth");
+}
+
+fn exit_agent_to_shell(state: &crate::state::AppState, sid: &str, mutate: impl FnOnce(&mut crate::state::SessionState)) {
+    agent_session(state, sid, SHELL_IDLE);
+    assert_eq!(
+        apply_foreground_agent_observation(state, sid, 1, Some("claude".into()), false, false, "claude".into()).as_deref(),
+        Some("claude")
+    );
+    mutate(&mut state.session_maps.session_states.get_mut(sid).unwrap());
+    assert_eq!(
+        apply_foreground_agent_observation(state, sid, 2, None, true, false, "bash".into()),
+        None
+    );
+}
+
+/// Catches: `background_work` and the pending probe survive agent exit, so the
+/// plain shell never enters standby or idle-close (review #101).
+#[test]
+fn agent_exit_to_shell_clears_background_work_and_probe() {
+    let state = crate::state::tests_support::make_test_app_state();
+    exit_agent_to_shell(&state, "exit-bg", |s| {
+        s.background_work = true;
+        s.background_probe_turn_epoch = Some(s.turn_epoch);
+        s.background_probe_after_generation = Some(1);
+    });
+    let s = state.session_maps.session_states.get("exit-bg").unwrap();
+    assert!(!s.background_work);
+    assert!(!s.has_pending_background_probe());
+    assert!(s.background_probe_after_generation.is_none());
+}
+
+/// Catches: `agent_error` survives agent exit, so the next agent in the PTY
+/// starts red and automated submits are refused (review #102).
+#[test]
+fn agent_exit_to_shell_clears_agent_error() {
+    let state = crate::state::tests_support::make_test_app_state();
+    exit_agent_to_shell(&state, "exit-err", |s| {
+        s.agent_error = true;
+        s.last_error = Some("boom".into());
+    });
+    let s = state.session_maps.session_states.get("exit-err").unwrap();
+    assert!(!s.agent_error);
+    assert!(s.last_error.is_none());
 }

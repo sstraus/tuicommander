@@ -189,6 +189,7 @@ pub(crate) fn app_config_requires_confirmation(latest: &Value, next: &Value) -> 
     new_text(latest, next, "/ego_executable")
         || chat_launch_added(latest, next)
         || destination_added(latest, next)
+        || push_provider_added(latest, next)
         || launcher_added(latest, next)
         || service_widened(latest, next)
 }
@@ -248,6 +249,21 @@ mod tests {
         assert!(push_provider_added(
             &json!({}),
             &list(&["push.example.net"])
+        ));
+    }
+
+    // Catches: a raw `PUT /config` adding a push provider host without owner confirmation,
+    // while the facade path prompts for the same change (review #15).
+    #[test]
+    fn raw_app_config_write_prompts_for_an_added_push_provider() {
+        let list = |hosts: &[&str]| json!({"services": {"push": {"added_providers": hosts}}});
+        assert!(app_config_requires_confirmation(
+            &list(&[]),
+            &list(&["push.example.net"])
+        ));
+        assert!(!app_config_requires_confirmation(
+            &list(&["push.example.net"]),
+            &list(&[])
         ));
     }
 

@@ -1,3 +1,4 @@
+pub use crate::agy_dialog::parse_agy_dialog;
 pub use crate::ego_question::{
     parse_ego_approval, parse_ego_free_text_question, parse_ego_question,
 };
@@ -580,7 +581,8 @@ impl OutputParser {
         if !text.contains("rate_limit") && !text.contains("overloaded")
             && !text.contains("RateLimit") && !text.contains("429")
             && !text.contains("RESOURCE_EXHAUSTED") && !text.contains("etry") // Retry/retry
-            && !text.contains("Rate Limit") && !text.contains("per minute")
+            && !text.contains("Rate Limit") && !contains_ignore_ascii_case(text, "per minute")
+            && !text.contains("TPM limit") && !text.contains("RPM limit")
             // Claude Code friendly overload message ("temporarily limiting requests")
             && !text.contains("limiting requests")
         {
@@ -588,14 +590,15 @@ impl OutputParser {
         }
         for pattern in self.rate_limit_patterns {
             // Use captures() uniformly — group 0 is the full match (subsumes find())
-            if let Some(caps) = pattern.regex.captures(text) {
+            // Guard: reject matches that appear inside source code or documentation.
+            // Real API errors appear on their own line (e.g. "Error: rate_limit_error"),
+            // not inside string literals, comments, regex patterns, or test assertions.
+            // A rejected match must not hide a later real one in the same chunk.
+            if let Some(caps) = pattern.regex.captures_iter(text).find(|caps| {
+                let start = caps.get(0).unwrap().start();
+                !line_is_code_or_diff(line_containing_match(text, start))
+            }) {
                 let m: regex::Match<'_> = caps.get(0).unwrap();
-                // Guard: reject matches that appear inside source code or documentation.
-                // Real API errors appear on their own line (e.g. "Error: rate_limit_error"),
-                // not inside string literals, comments, regex patterns, or test assertions.
-                if line_is_code_or_diff(line_containing_match(text, m.start())) {
-                    continue;
-                }
 
                 let retry_after_ms = if pattern.has_retry_capture {
                     caps.get(1)
@@ -811,6 +814,14 @@ fn build_rate_limit_patterns() -> Vec<RateLimitPattern> {
     ]
 }
 
+/// The `(?i)` per-minute patterns accept any casing, so the fast path must too.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 fn rl(
     name: &'static str,
     pattern: &str,
@@ -982,7 +993,13 @@ fn ae(name: &'static str, pattern: &str, error_kind: &'static str) -> ApiErrorPa
     }
 }
 
-/// Parse OSC 9;4 progress sequences: \x1b]9;4;STATE;VALUE\x07
+/// Parse OSC 9;4 progress sequences: \x1b]9;4;STATE[;VALUE]\x07
+///
+/// The value is optional (ConEmu semantics). Agents rely on that: Claude Code
+/// sends `9;4;3;` and `9;4;0;` with an empty value and grok sends `9;4;1;-1`.
+/// An empty or missing value is absent and reads as 0. A negative value on a
+/// normal report (state 1) is indeterminate: grok sends `1;-1` while it works,
+/// and a negative percentage has no other meaning.
 pub fn parse_osc94(text: &str) -> Option<ParsedEvent> {
     // Fast path: check for ESC ] before running regex
     if !text.contains("\x1b]9;4;") {
@@ -990,11 +1007,15 @@ pub fn parse_osc94(text: &str) -> Option<ParsedEvent> {
     }
     lazy_static::lazy_static! {
         static ref OSC94_RE: regex::Regex =
-            regex::Regex::new(r"\x1b\]9;4;(\d);(\d{1,3})(?:\x07|\x1b\\)").unwrap();
+            regex::Regex::new(r"\x1b\]9;4;(\d)(?:;(-?\d{0,3}))?(?:\x07|\x1b\\)").unwrap();
     }
     OSC94_RE.captures_iter(text).last().map(|caps| {
-        let state: u8 = caps[1].parse().unwrap_or(0);
-        let value: u8 = caps[2].parse().unwrap_or(0).min(100);
+        let mut state: u8 = caps[1].parse().unwrap_or(0);
+        let raw = caps.get(2).map_or("", |m| m.as_str());
+        if state == 1 && raw.starts_with('-') {
+            state = 3;
+        }
+        let value = raw.parse::<u8>().unwrap_or(0).min(100);
         ParsedEvent::Progress { state, value }
     })
 }
@@ -1011,23 +1032,36 @@ pub fn parse_osc94(text: &str) -> Option<ParsedEvent> {
 /// permission and approval wording becomes a confident `Question` here.
 ///
 /// The `prompt_text` is the body when present, else the title.
+///
+/// The plain notification form `\x1b]9;TEXT\x07` is the same notification with
+/// no title: Claude Code writes either form for the same message. ConEmu
+/// subcommands (`9;4;…` progress and the other `9;<number>` forms) are not
+/// notifications and are skipped.
 pub fn parse_osc777_notifies(text: &str) -> Vec<ParsedEvent> {
-    // Fast path: skip the regex unless the introducer is present.
-    if !text.contains("\x1b]777;notify;") {
+    // Fast path: skip the regex unless an introducer is present.
+    if !text.contains("\x1b]777;notify;") && !text.contains("\x1b]9;") {
         return Vec::new();
     }
     lazy_static::lazy_static! {
         // Terminated by BEL or ST. Field bodies stop at `;`, BEL or ESC so a
         // truncated sequence at a chunk boundary cannot swallow later output.
         static ref OSC777_RE: regex::Regex =
-            regex::Regex::new(r"\x1b\]777;notify;([^;\x07\x1b]*)(?:;([^\x07\x1b]*))?(?:\x07|\x1b\\)")
+            regex::Regex::new(r"\x1b\](?:777;notify;([^;\x07\x1b]*)(?:;([^\x07\x1b]*))?|9;([^\x07\x1b]*))(?:\x07|\x1b\\)")
                 .unwrap();
+        static ref CONEMU_SUBCOMMAND_RE: regex::Regex =
+            regex::Regex::new(r"^\d+(?:;|$)").unwrap();
     }
     OSC777_RE
         .captures_iter(text)
         .filter_map(|caps| {
-            let title = caps.get(1).map(|m| m.as_str().trim()).unwrap_or_default();
-            let body = caps.get(2).map(|m| m.as_str().trim()).unwrap_or_default();
+            let (title, body) = match caps.get(3) {
+                Some(plain) if CONEMU_SUBCOMMAND_RE.is_match(plain.as_str()) => return None,
+                Some(plain) => ("", plain.as_str().trim()),
+                None => (
+                    caps.get(1).map(|m| m.as_str().trim()).unwrap_or_default(),
+                    caps.get(2).map(|m| m.as_str().trim()).unwrap_or_default(),
+                ),
+            };
             let prompt_text = if body.is_empty() { title } else { body };
             if prompt_text.is_empty() {
                 return None;
@@ -1380,21 +1414,21 @@ fn parse_agent_session_conflict(clean: &str) -> Option<ParsedEvent> {
         return None;
     }
     let try_match = |re: &regex::Regex, kind: &str| -> Option<ParsedEvent> {
-        let m = re.find(clean)?;
         // Guard: reject matches that live inside source code, diff hunks, or
         // markdown fences — this exact file will match its own regex when an
-        // agent pastes it back into a terminal.
-        if line_is_code_or_diff(line_containing_match(clean, m.start())) {
-            return None;
-        }
-        // Reject matches inside markdown fenced code blocks (``` ... ```)
-        let fences_before = clean[..m.start()]
-            .lines()
-            .filter(|l| l.trim().starts_with("```"))
-            .count();
-        if fences_before % 2 == 1 {
-            return None;
-        }
+        // agent pastes it back into a terminal. A rejected match must not hide
+        // a later real one in the same chunk.
+        let m = re.find_iter(clean).find(|m| {
+            if line_is_code_or_diff(line_containing_match(clean, m.start())) {
+                return false;
+            }
+            // Reject matches inside markdown fenced code blocks (``` ... ```)
+            let fences_before = clean[..m.start()]
+                .lines()
+                .filter(|l| l.trim().starts_with("```"))
+                .count();
+            fences_before % 2 == 0
+        })?;
         Some(ParsedEvent::AgentSessionConflict {
             matched_text: m.as_str().to_string(),
             kind: kind.to_string(),
@@ -2041,7 +2075,7 @@ fn dewrap_suggest_content(text: &str) -> std::borrow::Cow<'_, str> {
 /// Continuation rows a wrapped `suggest: [ … ]` token may span. 4 physical rows
 /// comfortably hold a max-size token (4 items × ≤40 chars + separators +
 /// brackets ≈ 170 cols ≈ 3 wraps at a typical narrow width).
-const MAX_WRAP_ROWS: usize = 4;
+pub(crate) const MAX_WRAP_ROWS: usize = 4;
 
 /// Rejoin a `suggest: [ … ]` token whose bracketed content wrapped across
 /// physical terminal rows. The single-row [`SUGGEST_RE`] cannot match once the
@@ -3111,6 +3145,21 @@ mod tests {
         }
     }
 
+    // Catches: the code-context guard judges only the first match of a pattern, so a quoted
+    // error earlier in the same chunk hides the real one that follows it.
+    #[test]
+    fn test_rate_limit_real_error_after_quoted_one_in_same_chunk() {
+        let quoted = "let msg = \"Error: rate_limit_error - please try again\";";
+        assert!(
+            OutputParser::new().parse(quoted).is_empty(),
+            "premise: the quoted line alone is rejected as code"
+        );
+        let events = OutputParser::new().parse(&format!(
+            "{quoted}\nError: rate_limit_error - please try again"
+        ));
+        assert_eq!(events.len(), 1, "real error after a quoted one: {events:?}");
+    }
+
     #[test]
     fn test_rate_limit_with_retry_after() {
         let mut parser = OutputParser::new();
@@ -3204,6 +3253,22 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ParsedEvent::AgentSessionConflict { .. })),
             "source-code context should be rejected: {events:?}"
+        );
+    }
+
+    // Catches: the guard judges only the first match, so a quoted conflict earlier in the
+    // chunk hides the real one that follows it.
+    #[test]
+    fn test_agent_session_conflict_real_after_quoted_one_in_same_chunk() {
+        let mut parser = OutputParser::new();
+        let events = parser.parse(
+            "    let msg = \"Session ID abc12345-0000-0000-0000-000000000000 is already in use\";\nError: Session ID abc12345-0000-0000-0000-000000000000 is already in use.",
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ParsedEvent::AgentSessionConflict { .. })),
+            "{events:?}"
         );
     }
 
@@ -3320,6 +3385,28 @@ mod tests {
                 assert_eq!(*value, 0);
             }
             _ => panic!("Expected Progress event"),
+        }
+    }
+
+    /// The four OSC 9;4 forms recorded from live agents (`.tcap` fixtures):
+    /// Claude Code `3;` and `0;` (claude-2627-permission-accept), grok `1;-1`
+    /// (grok-hook-ask-2624) and ego `2;0` (ego-provider-failed-idle-2317).
+    /// Catches: a value grammar that requires digits, which dropped every
+    /// Claude and grok progress report so their tab never showed it.
+    #[test]
+    fn osc94_progress_accepts_every_captured_agent_form() {
+        for (raw, expected) in [
+            ("\x1b]9;4;3;\x07", (3, 0)),
+            ("\x1b]9;4;0;\x07", (0, 0)),
+            ("\x1b]9;4;1;-1\x07", (3, 0)),
+            ("\x1b]9;4;2;0\x07", (2, 0)),
+        ] {
+            match parse_osc94(raw) {
+                Some(ParsedEvent::Progress { state, value }) => {
+                    assert_eq!((state, value), expected, "{raw:?}")
+                }
+                other => panic!("{raw:?}: expected a progress event, got {other:?}"),
+            }
         }
     }
 
@@ -4372,6 +4459,21 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         assert!(!has_rate_limit(
             &parser.parse("fn handle_rate_limit(retry_after: u64) {")
         ));
+    }
+
+    /// Catches: the fast path drops `TPM limit` / `RPM limit` and mixed-case
+    /// "Per Minute" rows before the `(?i)` patterns can see them (review #103).
+    #[test]
+    fn rate_limit_fast_path_admits_tpm_rpm_and_mixed_case_per_minute() {
+        for line in [
+            "Error: exceeded TPM limit",
+            "Error: exceeded RPM limit",
+            "Error: Tokens Per Minute quota hit, limit reached",
+            "Error: REQUESTS PER MINUTE limit reached",
+        ] {
+            let mut parser = OutputParser::new();
+            assert!(has_rate_limit(&parser.parse(line)), "{line}");
+        }
     }
 
     #[test]
@@ -7159,6 +7261,34 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
             parse_osc777_notify("\x1b]777;notify;Claude Code;Claude is waiting for your input\x07")
                 .is_none()
         );
+    }
+
+    /// Claude Code writes the same notification as plain OSC 9 (captured in
+    /// claude-narrow-2093 and claude-imperative-title-2074). Catches: an OSC 9
+    /// notification that is dropped, and ConEmu subcommands (progress, cwd)
+    /// misread as a notification text.
+    #[test]
+    fn plain_osc9_notification_is_classified_like_osc777() {
+        let events = parse_osc777_notifies("\x1b]9;Claude needs your permission\x07");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            ParsedEvent::Question { prompt_text, confident: true }
+                if prompt_text == "Claude needs your permission"
+        ));
+        assert!(parse_osc777_notifies("\x1b]9;Claude is waiting for your input\x07").is_empty());
+        for subcommand in [
+            "\x1b]9;4;3;\x07",
+            "\x1b]9;4;0;\x07",
+            "\x1b]9;4;1;-1\x07",
+            "\x1b]9;4;2;0\x07",
+            "\x1b]9;9;needs your permission\x07",
+        ] {
+            assert!(
+                parse_osc777_notifies(subcommand).is_empty(),
+                "{subcommand:?}"
+            );
+        }
     }
 
     /// ST-terminated form: some terminals/agents close OSC with ESC-backslash

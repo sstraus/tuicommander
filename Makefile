@@ -36,7 +36,7 @@ DIST_DIR=dist-release
 TAURI_BUILD_FLAGS=$(if $(TAURI_SIGNING_PRIVATE_KEY),,--config '{"bundle":{"createUpdaterArtifacts":false}}')
 
 
-.PHONY: all clean dev test agent-test agent-test-stop workflow-e2e agent-test-github agent-test-github-stop test-shell build build-dmg check check-desktop-embedding check-chat-readability cov crap fmt sign verify-sign notarize release dist \
+.PHONY: all clean dev test agent-test agent-test-stop workflow-e2e discovery-e2e agent-test-github agent-test-github-stop test-shell build build-dmg check check-desktop-embedding check-chat-readability cov crap fmt sign verify-sign notarize release dist \
        nightly github-release preview bump release-notes hooks docs docs-serve \
        gh-debug-on gh-debug-off gh-debug-status gh-debug-logs gh-rate logs
 
@@ -129,6 +129,11 @@ agent-test-stop:
 # Black-box workflow E2E against a RUNNING `make agent-test` instance (never :9876/:14319).
 workflow-e2e:
 	@node e2e/workflows/run.mjs $(WF_E2E_ARGS)
+
+# Model-driven lazy-discovery E2E (ego + Claude Code) against a RUNNING `make agent-test`
+# instance; see docs/workflows/testing/discovery-e2e.md. Spends model tokens.
+discovery-e2e:
+	@node e2e/discovery/run.mjs $(DISCOVERY_E2E_ARGS)
 
 # Reuse the already-authenticated isolated namespace across GitHub live checks.
 # Explicit recursive assignments prevent per-agent overrides from hiding its login.
@@ -301,6 +306,11 @@ RELEASE_NOTES ?=
 RELEASE_COMMIT ?=
 NIGHTLY_DATE ?=
 
+# List public commits (contributor PRs, web edits) not yet imported into master.
+# Import each with `git cherry-pick -x <sha>`; nightly and release refuse until none remain.
+public-imports:
+	@python3 scripts/publish-snapshot.py imports --tool "$(SNAPSHOT_TOOL)"
+
 # Publish one daily public snapshot and move only the rolling nightly tag.
 nightly:
 	@python3 scripts/publish-snapshot.py nightly --tool "$(SNAPSHOT_TOOL)" --date "$(NIGHTLY_DATE)"
@@ -335,11 +345,11 @@ release-notes:
 	@if [ -z "$(V)" ]; then echo "ERROR: specify version with V=x.y.z" && exit 1; fi; \
 	./scripts/generate-release-notes.sh $(V)
 
-# Submit a public release snapshot for a PR; tag it only after public main advances.
-# Usage: make github-release RELEASE_NOTES=/path/to/reviewed-groups.json
-# After CI and a fast-forward merge: make github-release RELEASE_COMMIT=<snapshot-sha>
+# Prepare, check, publish, or tag an exact public snapshot (docs/release-checklist.md).
 github-release:
-	@python3 scripts/publish-snapshot.py release --tool "$(SNAPSHOT_TOOL)" --notes "$(RELEASE_NOTES)" --commit "$(RELEASE_COMMIT)"
+	@python3 scripts/publish-snapshot.py release --tool "$(SNAPSHOT_TOOL)" \
+		--phase "$(RELEASE_PHASE)" --notes "$(RELEASE_NOTES)" --commit "$(RELEASE_COMMIT)" \
+		--version "$(V)"
 
 # Build a debug preview with a different app name to avoid conflicts with the real app.
 # The resulting .app is named "TUIC-preview" with a separate bundle ID, so macOS and

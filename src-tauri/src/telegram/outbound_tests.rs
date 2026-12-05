@@ -1,6 +1,50 @@
 use super::*;
 use crate::telegram::outbound::Outbound;
 
+// Catches: an upstream failure after registration loses its status or exposes the response body.
+#[tokio::test]
+async fn outbound_failures_report_the_upstream_status_without_the_response_body() {
+    use crate::telegram::tool::Input;
+
+    let (_dir, paths) = setup();
+    let server = FakeServer::start(vec![
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"description":"private upstream detail"}),
+        ),
+        (
+            StatusCode::OK,
+            json!({"ok":false,"error_code":502,"description":"private upstream detail"}),
+        ),
+    ])
+    .await;
+    let mut runtime = runtime(paths, server.address).await;
+    for expected in [
+        "telegram_upstream_failure: status 503",
+        "telegram_upstream_failure: status 502",
+    ] {
+        let error = runtime
+            .tool(
+                PEER,
+                "target-mcp",
+                Input::Send {
+                    text: "private message".into(),
+                    buttons: vec![],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|(method, _)| method.ends_with("sendMessage"))
+    );
+}
+
 // Catches: UTF-8 slicing panic, astral overflow or whitespace loss in final replies.
 #[tokio::test]
 async fn final_chunks_preserve_exact_unicode_and_whitespace() {

@@ -37,13 +37,16 @@ export function TriggerBindings(props: { project: string; publications: NeutralP
 				<p role="alert">{state.error()}</p>
 			</Show>
 			<p>Loading a stored binding replaces unsaved binding edits.</p>
-			<div class={s.bindingList}>
+			<div class={s.bindingRows}>
 				<For each={state.bindings()}>
 					{(binding) => {
 						const reasonId = createUniqueId();
 						return (
 							<div class={s.binding}>
 								<Button
+									variant="ghost"
+									geometry="stretch"
+									class={s.bindingLoad}
 									disabled={state.busy()}
 									onClick={() => state.choose(binding)}
 									aria-describedby={binding.refusal_reason ? reasonId : undefined}

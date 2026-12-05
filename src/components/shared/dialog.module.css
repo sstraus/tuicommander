@@ -34,6 +34,10 @@
   overflow: hidden;
 }
 
+.popover.workflowApproval {
+  width: min(640px, calc(100vw - 32px));
+}
+
 .header {
   composes: toolbar from "../ui/FormControls.module.css";
   display: flex;

@@ -15,7 +15,7 @@ export function createRetryCountdown(retry: Accessor<AcpProviderRetry | null>): 
 			const seconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
 			setText(
 				status.text.replace(
-					/retrying in \d+s(?= \(attempt \d+\/\d+\)$)/,
+					/retrying in \d+s(?= \(attempt \d+(?:\/\d+)?\)$)/,
 					seconds > 0 ? `retrying in ${seconds}s` : "retrying now",
 				),
 			);

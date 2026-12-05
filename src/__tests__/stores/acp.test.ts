@@ -68,7 +68,7 @@ function frame(sequence: number, event: AcpClientEvent, sessionId: string | null
 function permissionRequest(): AcpRequestPermissionRequest {
 	return {
 		sessionId: SESSION,
-		toolCall: {},
+		title: "Permission",
 		options: [
 			{ optionId: "allow", name: "Allow", kind: "allow_once" },
 			{ optionId: "reject", name: "Reject", kind: "reject_once" },
@@ -89,7 +89,7 @@ beforeEach(() => {
 // Catches: async replacement offers merge stale options or alter a sibling attachment.
 describe("acpStore: async config offers", () => {
 	const model: AcpSessionConfigOption = {
-		id: "model",
+		configId: "model",
 		name: "Model",
 		type: "select",
 		currentValue: "opus",
