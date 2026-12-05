@@ -1,1 +1,1 @@
-{"code":"agent_error","message":"Resource not found: \"session not found\"","connectionId":"01a17705-f09c-748b-9ada-a8a98617986e","sessionId":null,"operation":"load","retryable":false}
+{"code":"agent_error","message":"Resource not found: \"session not found\"","connectionId":"01a17705-f09c-748b-9ada-a8a98617986e","sessionId":null,"operation":"load","retryable":false,"agentCode":-32002,"agentData":"session not found"}

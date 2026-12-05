@@ -45,8 +45,8 @@
   display: none; /* Chrome/Safari/WebKit */
 }
 
-/* Scroll arrow buttons */
-.scrollArrow {
+/* Keep the overlay opaque even when shared ghost-button styles load last. */
+.scrollRegion .scrollArrow {
   position: absolute;
   top: 0;
   bottom: 0;
@@ -207,6 +207,11 @@
 }
 
 @media (hover: hover) {
+  /* Trim the outer gutter, not the close button's hit area. */
+  .tab:has(> .tabClose) {
+    padding-inline-end: var(--tab-close-end-gutter);
+  }
+
   .tab:hover .tabClose {
     opacity: 1;
   }
@@ -301,6 +306,12 @@
   font-size: var(--font-3xs);
 }
 
+.tab.shellBackground .tabIcon {
+  color: var(--activity);
+  opacity: 1;
+  font-size: var(--font-3xs);
+}
+
 .tab.shellIdle .tabIcon {
   color: var(--success);
   opacity: 1;
@@ -368,6 +379,17 @@
 
 .tab[style*="--repo-color"].active::after {
   background: linear-gradient(to top, color-mix(in srgb, var(--repo-color) 18%, transparent), transparent 60%);
+}
+
+/* Tabs with a 2px bottom border: balance it on top so their label stays on the
+   same line as a borderless terminal tab. */
+.tab.diffTab,
+.tab.editTab,
+.tab.mdTab,
+.tab.panelTab,
+.tab.remoteTab,
+.tab.detached {
+  border-top: 2px solid transparent;
 }
 
 /* Diff tabs */
@@ -484,9 +506,9 @@
   align-items: center;
 }
 
-/* Remote/PTY tabs — subtle cyan tint */
+/* Remote/PTY tabs — underline only the focused terminal. */
 .tab.remoteTab {
-  border-bottom: 2px solid rgba(var(--tab-remote-rgb), 0.3);
+  border-bottom: 2px solid transparent;
 }
 
 .tab.remoteTab.active {
@@ -497,7 +519,7 @@
   display: none;
 }
 
-.tab.remoteTab:not(.awaitingInput):not(.shellBusy):not(.shellIdle):not(.shellUnseen):not(.shellExited) .tabIcon {
+.tab.remoteTab:not(.awaitingInput):not(.shellBusy):not(.shellBackground):not(.shellIdle):not(.shellUnseen):not(.shellExited) .tabIcon {
   color: rgb(var(--tab-remote-rgb));
   opacity: 0.8;
 }
@@ -561,10 +583,11 @@
   white-space: nowrap;
 }
 
-/* Progress indicator */
+/* Progress indicator. On the top edge: the bottom edge belongs to the active
+   accent, and a full-width bar there makes a busy tab look active. */
 .progress {
   position: absolute;
-  bottom: 0;
+  top: 0;
   left: 0;
   height: 2px;
   background: linear-gradient(90deg, var(--success) 0%, color-mix(in srgb, var(--success) 70%, white) 50%, var(--success) 100%);
@@ -573,7 +596,6 @@
   transform-origin: left;
   animation: progressShimmer 1.5s ease-in-out infinite;
   transition: transform 0.3s ease;
-  /* Above .tab.active::before (z-index:1) so the accent bar doesn't hide it */
   z-index: 2;
 }
 

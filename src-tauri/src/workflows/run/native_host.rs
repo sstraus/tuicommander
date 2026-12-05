@@ -4,6 +4,7 @@ mod families;
 mod issue;
 mod model;
 mod runtime;
+mod worker;
 use super::RunStore;
 use super::native_operations::NativeContext;
 use super::neutral_effects::{EffectPreparation, EffectQuestion, NeutralEffect};

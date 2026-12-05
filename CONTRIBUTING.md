@@ -150,7 +150,7 @@ Based on past PRs, here's what gets PRs closed or sent back:
 - **Repo-dependent UI:** Use `repositoriesStore.getRevision(repoPath)` in `createEffect`, not file watchers.
 - **Logging:** Use `appLogger` from `src/stores/appLogger.ts`, never `console.log`.
 
-See [AGENTS.md](AGENTS.md) for the full project rules and [docs/](docs/) for detailed documentation.
+See [Development Setup](docs/guides/development-setup.md) for contributors and [docs/](docs/) for detailed documentation.
 
 ## AI-Generated PRs
 

@@ -115,6 +115,7 @@ async fn missing_child_stop_does_not_latch_parent_forever() {
     let frames = codex_hook_frames(&tab, &next);
     feed_codex_frames(&mut tab, &state, &frames);
     feed_codex_frames(&mut tab, &state, &stop);
+    settle_codex_stop(&state, sid);
     assert_eq!(codex_shell(&state, sid), SHELL_IDLE);
     assert!(await_session(&state, sid, |s| s.native_children.is_empty()).await);
 }
@@ -217,6 +218,7 @@ async fn child_stop_before_its_start_does_not_hold_the_lead() {
     }
     let stop = codex_hook_frames(&tab, &codex_child_receipt(9, &native));
     feed_codex_frames(&mut tab, &state, &stop);
+    settle_codex_stop(&state, sid);
     assert_eq!(
         codex_shell(&state, sid),
         SHELL_IDLE,

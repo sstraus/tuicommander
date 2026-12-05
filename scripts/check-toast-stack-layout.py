@@ -16,7 +16,8 @@ import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-WRAPPER = Path.home() / 'Gits/personal/brainstorming/tools/browser-stealth/ab-stealth.sh'
+# The agent-browser launcher (stealth wrapper); machine-specific, so the caller names it.
+WRAPPER = Path(os.environ.get('AB_STEALTH_WRAPPER', 'ab-stealth.sh'))
 PROBE = """JSON.stringify((()=>{
  const actions=[...document.querySelectorAll('[data-level] button')];
  const container=document.querySelector('[data-level]').parentElement;

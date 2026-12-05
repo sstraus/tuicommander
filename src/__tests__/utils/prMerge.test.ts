@@ -171,6 +171,20 @@ describe("head moved during merge", () => {
 		// The backend 409 must not hit the "409 means already merged" shortcut in PrDetailPopover.
 		expect(isMergeHeadChanged(headMoved)).toBe(true);
 		expect(isAlreadyMerged(headMoved)).toBe(false);
-		expect(isAlreadyMerged(new Error("GitHub merge failed (409): Merge conflict"))).toBe(true);
+	});
+});
+
+describe("isAlreadyMerged", () => {
+	it("recognises only a genuine already-merged answer", () => {
+		expect(isAlreadyMerged(new Error("Pull Request has already been merged"))).toBe(true);
+	});
+
+	it.each([
+		"GitHub merge failed (405): Pull Request is not mergeable",
+		"GitHub merge failed (409): Merge conflict",
+		"Only an open, non-draft PR can be merged",
+	])("treats a refusal as an error, never as merged: %s", (msg) => {
+		// Catches: a refused merge logged as merged, opening cleanup that deletes the remote branch of an open PR.
+		expect(isAlreadyMerged(new Error(msg))).toBe(false);
 	});
 });

@@ -5,6 +5,7 @@ import s from "../StoriesDialog/StoriesDialog.module.css";
 import d from "../shared/dialog.module.css";
 import { Button } from "../ui/Button";
 import { WorkflowDesigner } from "../WorkflowDesigner/WorkflowDesigner";
+import w from "../WorkflowDesigner/WorkflowDesigner.module.css";
 
 /** Workflows space (Boss Q6=A): neutral definitions next to Plans and stories.
  *  It never needs a selected plan or story. */
@@ -17,30 +18,29 @@ export const WorkflowsDialog: Component<{ project: string; onClose: () => void }
 			aria-label="Workflows"
 			onClick={(event) => event.stopPropagation()}
 		>
-			<header class={s.header}>
-				<div>
-					<h2>Workflows</h2>
-					<span class={s.project} title={props.project}>
-						{props.project}
-					</span>
-				</div>
-				<div class={s.headerActions}>
-					<Button
-						size="compact"
-						type="button"
-						onClick={() => {
-							storiesUi.open(props.project);
-							workflowsUi.close();
-						}}
-					>
-						Plans and stories
-					</Button>
-				</div>
-				<Button size="compact" type="button" aria-label="Close Workflows" onClick={() => props.onClose()}>
-					Close
-				</Button>
-			</header>
-			<WorkflowDesigner project={props.project} />
+			{/* The designer owns the only header row; the dialog adds its navigation to it. */}
+			<WorkflowDesigner
+				project={props.project}
+				actions={
+					<>
+						<span class={w.headerDivider} />
+						<Button
+							variant="ghost"
+							onClick={() => {
+								storiesUi.open(props.project);
+								workflowsUi.close();
+							}}
+						>
+							Plans and stories
+						</Button>
+						<Button shape="icon" variant="ghost" aria-label="Close Workflows" onClick={() => props.onClose()}>
+							<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+								<path d="M4.1 3L8 6.9 11.9 3l1.1 1.1L9.1 8l3.9 3.9-1.1 1.1L8 9.1 4.1 13 3 11.9 6.9 8 3 4.1z" />
+							</svg>
+						</Button>
+					</>
+				}
+			/>
 		</div>
 	</div>
 );

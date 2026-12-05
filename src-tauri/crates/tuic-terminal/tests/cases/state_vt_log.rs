@@ -4,6 +4,7 @@ use tuic_terminal::{chrome, terminal_grid};
 
 mod state {
     mod tests {
+        use std::sync::Arc;
         use tuic_terminal::vt_log::{LogColor, LogLine, LogSpan, VtLogBuffer, mark_agent_chrome};
 
         // --- VtLogBuffer tests ---
@@ -104,6 +105,33 @@ mod state {
             );
         }
 
+        // Catches: a cache miss drops visible rows or returns stale rows after a resize.
+        #[test]
+        fn with_screen_rows_reads_visible_rows_without_a_cache() {
+            let mut buf = VtLogBuffer::new(3, 12, 100);
+            assert!(buf.screen_rows_ref().is_none());
+            buf.with_screen_rows(|rows| assert_eq!(rows, ["", "", ""]));
+
+            buf.process(b"alpha\r\nbeta");
+            buf.resize(4, 12);
+            assert!(buf.screen_rows_ref().is_none());
+            buf.with_screen_rows(|rows| assert_eq!(rows, ["alpha", "beta", "", ""]));
+        }
+
+        // Catches: cloning the cached slice or reading stale text after a repaint.
+        #[test]
+        fn with_screen_rows_borrows_current_cached_rows_after_processing() {
+            let mut buf = VtLogBuffer::new(3, 12, 100);
+            buf.process(b"first\r\nold");
+            buf.process(b"\rnew");
+
+            let cached = buf.screen_rows_ref().expect("processing cached the screen");
+            buf.with_screen_rows(|rows| {
+                assert!(std::ptr::eq(rows, cached));
+                assert_eq!(rows, ["first", "new", ""]);
+            });
+        }
+
         /// Rows scrolled off the top go into the log.
         /// NOTE: per-line process() calls to match production behavior.
         #[test]
@@ -123,6 +151,47 @@ mod state {
                 "first scrolled-off row is row0, got: {:?}",
                 texts[0]
             );
+        }
+
+        /// Catches invalidation on every PTY write or a stale cache after scrolling.
+        #[test]
+        fn cached_log_secrets_shares_generation_and_refreshes_after_scrollback() {
+            let mut buf = VtLogBuffer::new(3, 80, 100);
+            let scan = |log: &VtLogBuffer| {
+                log.retained_text_rows()
+                    .filter(|(text, _)| text.starts_with("marker-"))
+                    .map(|(text, _)| text.into_owned())
+                    .collect()
+            };
+            for line in [
+                b"marker-first\r\n".as_slice(),
+                b"filler-a\r\n",
+                b"filler-b\r\n",
+            ] {
+                buf.process(line);
+            }
+            let first = buf.cached_log_secrets(scan);
+            assert_eq!(first.as_slice(), ["marker-first"]);
+            let hit = buf.cached_log_secrets(|_| panic!("same generation rescanned history"));
+            assert!(Arc::ptr_eq(&first, &hit));
+            let generation = buf.total_lines();
+
+            buf.process(b"marker-second");
+            assert!(buf.screen_rows().iter().any(|row| row == "marker-second"));
+            assert_eq!(buf.total_lines(), generation);
+            let after_paint = buf.cached_log_secrets(|_| panic!("screen paint rescanned history"));
+            assert!(Arc::ptr_eq(&first, &after_paint));
+
+            for line in [b"\r\n".as_slice(), b"filler-c\r\n", b"filler-d\r\n"] {
+                buf.process(line);
+            }
+            assert!(buf.total_lines() > generation);
+            let refreshed = buf.cached_log_secrets(scan);
+            assert!(!Arc::ptr_eq(&first, &refreshed));
+            assert_eq!(refreshed.as_slice(), ["marker-first", "marker-second"]);
+            assert_eq!(first.as_slice(), ["marker-first"]);
+            let hit = buf.cached_log_secrets(|_| panic!("refreshed cache was not reused"));
+            assert!(Arc::ptr_eq(&refreshed, &hit));
         }
 
         /// Alternate screen suppresses log extraction.
@@ -644,8 +713,8 @@ mod state {
             buf.process("  [Opus 4.6 | Max] tuicommander git:(main)\r\n".as_bytes());
 
             let raw_rows = buf.screen_rows();
-            let refs: Vec<&str> = raw_rows.iter().map(|s| s.as_str()).collect();
-            let cutoff = super::super::chrome::find_chrome_cutoff(&refs).unwrap_or(raw_rows.len());
+            let cutoff =
+                super::super::chrome::find_chrome_cutoff(&raw_rows).unwrap_or(raw_rows.len());
             let screen: Vec<LogLine> = buf.screen_log_lines().into_iter().take(cutoff).collect();
 
             let screen_text: Vec<String> = screen.iter().map(|l| l.text()).collect();

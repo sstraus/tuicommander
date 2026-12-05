@@ -20,14 +20,15 @@
 - [Keyboard Shortcuts](./user-guide/keyboard-shortcuts.md)
 - [Settings](./user-guide/settings.md)
 - [Design Mode](./user-guide/design-mode.md)
+- [Browser tab](./user-guide/browser-tab.md)
 
 ## AI Agents
 
 - [Agent Support](./user-guide/ai-agents.md)
 - [Agent Teams](./user-guide/agent-teams.md)
 - [Automations](./user-guide/automations.md)
+- [Create a Workflow from an Issue Snapshot](./user-guide/issue-to-plan.md)
 - [Project Progress](./user-guide/project-progress.md)
-- [Progress Reporting Evaluation](./evaluations/progress-reporting.md)
 - [AI Chat](./user-guide/ai-chat.md)
 - [Smart Prompts](./user-guide/smart-prompts.md)
 - [Prompt Library](./user-guide/prompt-library.md)
@@ -59,7 +60,6 @@
 ## Architecture Decisions
 
 - [Atomic MCP Agent Submission](./decisions/2026-08-27-atomic-mcp-agent-submission.md)
-- [Ego Triage Read-only Boundary (Design)](./internals/ego-triage-readonly-boundary.md)
 
 ## Agent Detection
 
@@ -67,7 +67,7 @@
 - [Detection Matrix](./architecture/agents/detection-matrix.md)
 - [Claude Code](./architecture/agents/claude-code.md)
 - [Codex](./architecture/agents/codex.md)
-- [Gemini CLI](./architecture/agents/gemini-cli.md)
+- [Antigravity CLI](./architecture/agents/agy-cli.md)
 - [OpenCode](./architecture/agents/opencode.md)
 - [pi](./architecture/agents/pi.md)
 
@@ -76,10 +76,10 @@
 # Backend
 
 - [Configuration](./backend/config.md)
-- [Worktree Orphan Cleanup and Retention Audit](./backend/worktree-orphan-retention-audit.md)
-- [Workflow Contract Baseline](./backend/workflow-baseline/contract.md)
 - [Story Backend Protocol](./backend/story-backend-protocol.md)
 - [Native Workflows](./backend/workflows.md)
+  - [Workflow Mail](./backend/workflow-mail.md)
+  - [Workflow Script Authoring](./backend/workflow-script-authoring.md)
   - [Structured Script Interface](./backend/workflow-script-interface.md)
   - [Telegram Workflow Connector](./backend/workflow-telegram-connectors.md)
 - [PTY Management](./backend/pty.md)
@@ -89,8 +89,8 @@
 - [Runtime Diagnostics](./backend/diagnostics.md)
 - [Error Classification](./backend/error-classification.md)
 - [Git Operations](./backend/git.md)
-  - [Native Worktree Recycling Measurement](./evidence/worktree-recycling-1705-native.md)
 - [GitHub Integration](./backend/github.md)
+- [Provider Gateway](./backend/provider-gateway.md)
 - [Workflow Trigger Admission](./backend/workflow-trigger-admission.md)
 - [Workflow HTTP Connectors](./backend/workflow-http-connectors.md)
 - [MCP & HTTP Server](./backend/mcp-http.md)
@@ -132,16 +132,10 @@
 - [Continuous Integration](./guides/ci.md)
 - [Performance Profiling](./guides/profiling.md)
 - [Agent Testing Rules](./guides/agent-testing-rules.md)
-- [Documentation Sync Matrix](./sync-matrix.md)
-- [Release & Tag Checklist](./release-checklist.md)
 - [Project History](./guides/project-history.md)
 
-## Audits & Plans
-
-- [External Story Adapter Spike](./internals/2727-story-adapter-spike.md)
+## Technical References
 
 - [Relay Remote Daemon Design (Proposal)](./design/2085-relay-remote-daemon.md)
-- [CanvasTerminal Feature Audit](./frontend/canvas-terminal-audit.md)
-- [Font Size Audit](./frontend/font-size-audit.md)
 
 - [Heap Profiling](./backend/heap-profiling.md)

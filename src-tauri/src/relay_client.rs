@@ -103,18 +103,19 @@ fn encrypt_with_nonce(
     nonce: [u8; 12],
     plaintext: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
-    let mut ciphertext = plaintext.to_vec();
-    cipher
+    // One buffer: nonce, then the plaintext sealed in place, then the tag.
+    let mut out = Vec::with_capacity(12 + plaintext.len() + AES_256_GCM.tag_len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(plaintext);
+    let tag = cipher
         .0
-        .seal_in_place_append_tag(
+        .seal_in_place_separate_tag(
             Nonce::assume_unique_for_key(nonce),
             Aad::empty(),
-            &mut ciphertext,
+            &mut out[12..],
         )
         .map_err(|_| anyhow::anyhow!("encryption failed"))?;
-    let mut out = Vec::with_capacity(12 + ciphertext.len());
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ciphertext);
+    out.extend_from_slice(tag.as_ref());
     Ok(out)
 }
 
@@ -127,11 +128,13 @@ fn decrypt(cipher: &Aes256Gcm, data: &[u8]) -> anyhow::Result<Vec<u8>> {
     let nonce = Nonce::try_assume_unique_for_key(nonce_bytes)
         .map_err(|_| anyhow::anyhow!("invalid nonce length"))?;
     let mut plaintext = ciphertext.to_vec();
-    let decrypted = cipher
+    let opened_len = cipher
         .0
         .open_in_place(nonce, Aad::empty(), &mut plaintext)
-        .map_err(|_| anyhow::anyhow!("decryption failed"))?;
-    Ok(decrypted.to_vec())
+        .map_err(|_| anyhow::anyhow!("decryption failed"))?
+        .len();
+    plaintext.truncate(opened_len);
+    Ok(plaintext)
 }
 
 // ---------------------------------------------------------------------------
@@ -415,7 +418,7 @@ async fn connect_and_run(
     // long as the token stayed wrong. The relay answers a peer that gets past
     // auth with an unconditional `relay:status`, so that frame — and nothing
     // earlier — is the handshake completing.
-    let mut event_rx = state.event_bus.subscribe();
+    let mut event_rx = state.event_bus.subscribe_shared();
     let mut authenticated = false;
     let mut awaiting_by_session: HashMap<String, bool> = HashMap::new();
     // The relay tells us when a phone is actually listening. Until it does, the
@@ -432,8 +435,8 @@ async fn connect_and_run(
 
             // Incoming event from event bus → encrypt and send to relay
             event = event_rx.recv() => {
-                match event {
-                    Ok(ref evt) => {
+                match event.as_ref().map(|shared| &shared.event) {
+                    Ok(evt) => {
                         // Check for question/user-input transition → send push hint
                         if let AppEvent::PtyParsed { parsed, session_id, .. } = evt {
                             let prior_confidence = awaiting_by_session.get(session_id).copied();
@@ -554,6 +557,60 @@ mod tests {
             expected
         );
         assert_eq!(decrypt(&cipher, &expected).unwrap(), [0; 16]);
+    }
+
+    // Catches in-place sealing changing the wire bytes (nonce placement, tag
+    // position, a stray byte left in the reused buffer) or decrypt returning
+    // the tag or the nonce with the plaintext. Expected bytes were captured
+    // from the copying implementation before the in-place change.
+    #[test]
+    fn in_place_crypto_keeps_the_wire_bytes_of_the_copying_version() {
+        let cipher = derive_cipher("tuic_relay_byte_equality");
+        let nonce: [u8; 12] = std::array::from_fn(|n| n as u8 + 1);
+        let pattern = |len: usize| -> Vec<u8> { (0..len).map(|n| (n * 7 + 3) as u8).collect() };
+        for (len, expected) in [
+            (
+                0,
+                "0102030405060708090a0b0c471b18208701561e162a30c5d05ef3bb",
+            ),
+            (
+                1,
+                "0102030405060708090a0b0c3057de7e282af84d4c147c4dc2a016521a",
+            ),
+            (
+                17,
+                "0102030405060708090a0b0c30bcda3ba37a5e0b8604b56d5b5cbe4640ebdf36baed50e3ececaf59ddf7758718",
+            ),
+        ] {
+            let sealed = encrypt_with_nonce(&cipher, nonce, &pattern(len)).unwrap();
+            assert_eq!(hex::encode(&sealed), expected, "{len}-byte plaintext");
+            assert_eq!(decrypt(&cipher, &sealed).unwrap(), pattern(len));
+        }
+
+        // A grid-frame-sized payload: compare a digest of the whole output.
+        let big: Vec<u8> = (0..110 * 1024).map(|n| (n % 251) as u8).collect();
+        let sealed = encrypt_with_nonce(&cipher, nonce, &big).unwrap();
+        assert_eq!(sealed.len(), 12 + big.len() + 16);
+        assert_eq!(
+            hex::encode(ring::digest::digest(&ring::digest::SHA256, &sealed)),
+            "7b818c1850767e08de57ca55ba82b2ff25b19ad7322a0ff213619e206dd1a0c8"
+        );
+        assert_eq!(decrypt(&cipher, &sealed).unwrap(), big);
+    }
+
+    // Catches an in-place open that skips the tag check or returns the
+    // buffer before verifying it.
+    #[test]
+    fn decrypt_refuses_a_tampered_tag_or_body() {
+        let cipher = derive_cipher("token");
+        let sealed = encrypt(&cipher, b"secret data").unwrap();
+        for at in [12, sealed.len() - 1] {
+            let mut tampered = sealed.clone();
+            tampered[at] ^= 1;
+            assert!(decrypt(&cipher, &tampered).is_err(), "flipped byte {at}");
+        }
+        // Nonce only, no tag: shorter than any valid record.
+        assert!(decrypt(&cipher, &sealed[..12]).is_err());
     }
 
     #[test]

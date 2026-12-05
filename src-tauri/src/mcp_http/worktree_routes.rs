@@ -135,12 +135,15 @@ pub(super) async fn create_worktree_http(
 ) -> impl IntoResponse {
     let created = match create_worktree_shared(
         &state,
-        body.base_repo.clone(),
-        body.branch_name.clone(),
-        body.base_ref.clone(),
-        None,
-        false,
-        None,
+        CreateWorktreeOptions {
+            base_repo: body.base_repo.clone(),
+            branch_name: body.branch_name.clone(),
+            base_ref: body.base_ref.clone(),
+            creator_session: None,
+            spawn_session: false,
+            creator_peer: None,
+            create_branch: body.create_branch.unwrap_or(true),
+        },
     )
     .await
     {
@@ -174,15 +177,29 @@ pub(super) async fn create_worktree_http(
     (StatusCode::CREATED, Json(response))
 }
 
+pub(super) struct CreateWorktreeOptions {
+    pub(super) base_repo: String,
+    pub(super) branch_name: String,
+    pub(super) base_ref: Option<String>,
+    pub(super) creator_session: Option<String>,
+    pub(super) spawn_session: bool,
+    pub(super) creator_peer: Option<String>,
+    pub(super) create_branch: bool,
+}
+
 pub(super) async fn create_worktree_shared(
     state: &Arc<AppState>,
-    base_repo: String,
-    branch_name: String,
-    base_ref: Option<String>,
-    creator_session: Option<String>,
-    spawn_session: bool,
-    creator_peer: Option<String>,
+    options: CreateWorktreeOptions,
 ) -> Result<CreatedWorktree, (StatusCode, Json<serde_json::Value>)> {
+    let CreateWorktreeOptions {
+        base_repo,
+        branch_name,
+        base_ref,
+        creator_session,
+        spawn_session,
+        creator_peer,
+        create_branch,
+    } = options;
     validate_repo_path(&base_repo)?;
     // Model provides only branch_name and optionally base_ref (start point).
     // Storage path and strategy come entirely from user config via resolve_worktree_dir_for_repo.
@@ -190,7 +207,7 @@ pub(super) async fn create_worktree_shared(
         task_name: branch_name.clone(),
         base_repo: base_repo.clone(),
         branch: Some(branch_name),
-        create_branch: true, // Always create a new branch — model must not control this
+        create_branch, // MCP callers pass `true`: the model must not control this
     };
     let worktrees_dir = crate::worktree::resolve_worktree_dir_for_repo(
         std::path::Path::new(&config.base_repo),
@@ -355,6 +372,8 @@ pub(super) async fn remove_worktree_http(
     // The branch comes off the outcome: it was read from the record before the
     // checkout was removed, and nothing can resolve the id afterwards.
     if let Ok(Ok((ref outcome, _))) = result {
+        // Same cleanup as the IPC command, so the label does not outlive its branch.
+        crate::worktree::drop_label_of_deleted_branch(&q.repo_path, outcome);
         state.notify_worktree_removed(crate::state::WorktreeRemovedPayload {
             repo_path: q.repo_path.clone(),
             workspace_id: id_for_event,
@@ -567,6 +586,38 @@ pub(super) async fn resolve_worktree_diagnostic_http(
     }
 }
 
+pub(super) async fn resolve_detached_worktree_http(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<super::types::ResolveDetachedWorktreeRequest>,
+) -> Response {
+    if let Err(e) = validate_repo_path(&body.repo_path) {
+        return e.into_response();
+    }
+    let repo_path = body.repo_path.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        tuic_git::detached_worktree::resolve_detached_worktree(
+            &body.repo_path,
+            &body.worktree_path,
+            body.action,
+            body.branch.as_deref(),
+            body.allow_unreferenced_head,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(outcome)) => {
+            state.invalidate_repo_caches(&repo_path);
+            (StatusCode::OK, Json(outcome)).into_response()
+        }
+        Ok(Err(error)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": error})),
+        )
+            .into_response(),
+        Err(e) => err_500(&format!("task panic: {e}")),
+    }
+}
+
 pub(super) async fn generate_worktree_name_http(
     Json(body): Json<GenerateWorktreeNameRequest>,
 ) -> impl IntoResponse {
@@ -672,6 +723,44 @@ pub(super) async fn sweep_archive_retention_http(
     // The IPC wrapper is desktop-gated; both transports offload this shared core.
     match tokio::task::spawn_blocking(move || {
         crate::worktree::sweep_archive_retention_impl(&state, &repo_path)
+    })
+    .await
+    {
+        Ok(result) => json_result(result),
+        Err(error) => err_500(&format!("task panic: {error}")),
+    }
+}
+
+pub(super) async fn list_archived_worktrees_http(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<RepoPathQuery>,
+) -> Response {
+    if let Err(error) = validate_repo_path(&q.repo_path) {
+        return error.into_response();
+    }
+    match tokio::task::spawn_blocking(move || {
+        crate::archived_worktrees::list_archived_worktrees_impl(&state, &q.repo_path)
+    })
+    .await
+    {
+        Ok(result) => json_result(result),
+        Err(error) => err_500(&format!("task panic: {error}")),
+    }
+}
+
+pub(super) async fn remove_archived_worktrees_http(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<RemoveArchivedWorktreesRequest>,
+) -> Response {
+    if let Err(error) = validate_repo_path(&body.repo_path) {
+        return error.into_response();
+    }
+    match tokio::task::spawn_blocking(move || {
+        crate::archived_worktrees::remove_archived_worktrees_impl(
+            &state,
+            &body.repo_path,
+            &body.paths,
+        )
     })
     .await
     {
@@ -1003,12 +1092,15 @@ mod warm_tests {
         let create = tokio::spawn(async move {
             create_worktree_shared(
                 &state_for_create,
-                repo_for_create,
-                "pending-setup".into(),
-                None,
-                None,
-                false,
-                Some("creator-before-setup".into()),
+                CreateWorktreeOptions {
+                    base_repo: repo_for_create,
+                    branch_name: "pending-setup".into(),
+                    base_ref: None,
+                    creator_session: None,
+                    spawn_session: false,
+                    creator_peer: Some("creator-before-setup".into()),
+                    create_branch: true,
+                },
             )
             .await
         });
@@ -1044,6 +1136,51 @@ mod warm_tests {
         crate::worktree::clear_warm(&created.worktree.path);
     }
 
+    // Catches: HTTP/MCP removal leaving the branch label behind (IPC drops it).
+    #[tokio::test]
+    async fn http_remove_worktree_drops_the_label_of_the_deleted_branch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+        let repo = setup_repo(temp.path());
+        let path = repo.to_string_lossy().into_owned();
+        tuic_git::test_fixtures::worktree_with(&repo, "feat-http-label", true);
+        crate::git_cli::git_cmd(&repo)
+            .args(["merge", "feat-http-label", "--no-edit"])
+            .run()
+            .unwrap();
+        crate::config::save_repo_settings(Default::default(), {
+            let mut map = crate::config::RepoSettingsMap::default();
+            map.repos.insert(
+                path.clone(),
+                crate::config::RepoSettingsEntry {
+                    path: path.clone(),
+                    ..Default::default()
+                },
+            );
+            map
+        })
+        .unwrap();
+        crate::config::set_branch_label(path.clone(), "feat-http-label".into(), Some("L".into()))
+            .unwrap();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let query: RemoveWorktreeQuery = serde_json::from_value(
+            serde_json::json!({"repoPath": path, "deleteBranch": true, "permanentDelete": true}),
+        )
+        .unwrap();
+
+        let response =
+            remove_worktree_http(State(state), Path("feat-http-label".into()), Query(query)).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            crate::config::load_repo_settings().repos[&path]
+                .branch_labels
+                .is_empty(),
+            "label outlived its branch"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn cancelled_create_marks_pending_warm_failed() {
@@ -1061,12 +1198,15 @@ mod warm_tests {
         let create = tokio::spawn(async move {
             create_worktree_shared(
                 &state_for_create,
-                repo_for_create,
-                "cancelled-setup".into(),
-                None,
-                None,
-                false,
-                None,
+                CreateWorktreeOptions {
+                    base_repo: repo_for_create,
+                    branch_name: "cancelled-setup".into(),
+                    base_ref: None,
+                    creator_session: None,
+                    spawn_session: false,
+                    creator_peer: None,
+                    create_branch: true,
+                },
             )
             .await
         });
@@ -1423,5 +1563,72 @@ mod survivor_tests {
             .await;
             assert_eq!(json(pending).await, serde_json::Value::Null);
         }
+    }
+}
+
+#[cfg(test)]
+mod create_worktree_http_tests {
+    use super::*;
+
+    // Catches: the HTTP route hard-codes create_branch, so checking out an existing branch
+    // that sits away from the requested base fails with "Existing branch ... is at ...".
+    #[tokio::test]
+    async fn create_branch_false_checks_out_an_existing_branch_away_from_the_base_ref() {
+        let temp = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+        let repo = super::warm_tests::setup_repo(temp.path());
+        crate::git_cli::git_cmd(&repo)
+            .args(["branch", "existing"])
+            .run()
+            .unwrap();
+        std::fs::write(repo.join("more.txt"), "more\n").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-m", "second"]] {
+            crate::git_cli::git_cmd(&repo).args(&args).run().unwrap();
+        }
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let body: CreateWorktreeRequest = serde_json::from_value(serde_json::json!({
+            "base_repo": repo.to_string_lossy(),
+            "branch_name": "existing",
+            "base_ref": "HEAD",
+            "create_branch": false,
+        }))
+        .unwrap();
+
+        let response = create_worktree_http(State(state), Json(body))
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    // Catches: an omitted create_branch no longer defaults to creating the branch.
+    #[tokio::test]
+    async fn omitted_create_branch_still_rejects_an_existing_branch_away_from_the_base_ref() {
+        let temp = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+        let repo = super::warm_tests::setup_repo(temp.path());
+        crate::git_cli::git_cmd(&repo)
+            .args(["branch", "existing"])
+            .run()
+            .unwrap();
+        std::fs::write(repo.join("more.txt"), "more\n").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-m", "second"]] {
+            crate::git_cli::git_cmd(&repo).args(&args).run().unwrap();
+        }
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let body: CreateWorktreeRequest = serde_json::from_value(serde_json::json!({
+            "base_repo": repo.to_string_lossy(),
+            "branch_name": "existing",
+            "base_ref": "HEAD",
+        }))
+        .unwrap();
+
+        let response = create_worktree_http(State(state), Json(body))
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

@@ -1,16 +1,16 @@
 //! Shared design-grabs persistence for extension and retained CDP captures.
 use std::path::{Path, PathBuf};
 
-pub(super) const MAX_PNG_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_PNG_BYTES: usize = 2 * 1024 * 1024;
 
-pub(super) struct Capture {
+pub(crate) struct Capture {
     pub bytes: Vec<u8>,
     pub format: &'static str,
     pub media_type: &'static str,
 }
 
 impl Capture {
-    pub(super) fn from_data_url(value: &str, limit: usize) -> Result<Self, String> {
+    pub(crate) fn from_data_url(value: &str, limit: usize) -> Result<Self, String> {
         use base64::Engine;
         let (encoded, format, media_type) =
             if let Some(data) = value.strip_prefix("data:image/png;base64,") {
@@ -40,7 +40,7 @@ impl Capture {
         })
     }
 
-    pub(super) fn save(&self, grab_dir: &Path) -> Result<Option<PathBuf>, String> {
+    pub(crate) fn save(&self, grab_dir: &Path) -> Result<Option<PathBuf>, String> {
         save(grab_dir, &self.bytes, self.format)
     }
 }
@@ -55,6 +55,6 @@ fn save(grab_dir: &Path, bytes: &[u8], format: &str) -> Result<Option<PathBuf>, 
     Ok(Some(path))
 }
 
-pub(super) fn save_png(grab_dir: &Path, bytes: &[u8]) -> Result<Option<PathBuf>, String> {
+pub(crate) fn save_png(grab_dir: &Path, bytes: &[u8]) -> Result<Option<PathBuf>, String> {
     save(grab_dir, bytes, "png")
 }

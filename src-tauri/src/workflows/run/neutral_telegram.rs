@@ -210,6 +210,7 @@ impl NeutralHost for TelegramHost {
             )]),
             approval: None,
             model_tools: None,
+            hold_resources_for_run: false,
         })
     }
     fn invoke_effect(&self, effect: NeutralEffect) -> ObservationFuture {

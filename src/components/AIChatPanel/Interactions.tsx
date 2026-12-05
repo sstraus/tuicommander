@@ -1,4 +1,5 @@
 import { Button } from "../ui/Button";
+import { ContentRenderer } from "../ui/ContentRenderer";
 import { Input } from "../ui/Input";
 import { Select } from "../ui/Select";
 import { Switch as CheckboxSwitch } from "../ui/Switch";
@@ -23,6 +24,7 @@ import type {
 } from "../../types/acp";
 import { cx } from "../../utils";
 import s from "./AIChatPanel.module.css";
+import { ToolTitle } from "./ToolTitle";
 
 /** One field of an elicitation form, as far as a panel can draw it. */
 export interface ElicitationField {
@@ -85,13 +87,38 @@ const PERMISSION_CLASS: Record<AcpPermissionOption["kind"], string> = {
 	reject_always: s.denyBtn,
 };
 
-/** What the agent wants to do, when it said. */
+/**
+ * The prompt's own words.
+ *
+ * Always drawn as text. The title is plain text by the standard, and the
+ * agent's Markdown belongs to `description` alone.
+ */
 function permissionTitle(request: AcpRequestPermissionRequest): string {
-	const call = request.toolCall;
-	if (call && typeof call === "object" && typeof (call as { title?: unknown }).title === "string") {
-		return (call as { title: string }).title;
-	}
+	if (typeof request.title === "string" && request.title) return request.title;
 	return "The agent is asking for permission.";
+}
+
+type PermissionSubject = { type: "tool_call"; title: string } | { type: "command"; command: string; cwd: string };
+
+/**
+ * What the permission is for, when it is one of the two subjects ACP v2 names.
+ *
+ * A subject type this client does not know yields nothing, which leaves the
+ * generic prompt: the title, the description and the agent's own options.
+ */
+function permissionSubject(request: AcpRequestPermissionRequest): PermissionSubject | null {
+	const subject = request.subject;
+	if (!subject || typeof subject !== "object") return null;
+	const { type, command, cwd, toolCall } = subject as Record<string, unknown>;
+	if (type === "command" && typeof command === "string" && typeof cwd === "string") {
+		return { type, command, cwd };
+	}
+	if (type === "tool_call" && toolCall && typeof toolCall === "object") {
+		const title = (toolCall as { title?: unknown }).title;
+		// ego repeats the prompt title on the tool call; saying it twice adds nothing.
+		if (typeof title === "string" && title && title !== request.title) return { type, title };
+	}
+	return null;
 }
 
 const PermissionCard: Component<{
@@ -102,6 +129,28 @@ const PermissionCard: Component<{
 }> = (props) => (
 	<div class={s.approvalCard}>
 		<div class={s.approvalText}>{permissionTitle(props.request)}</div>
+		<Show when={props.request.description}>
+			{(description) => (
+				<div class={s.approvalDescription}>
+					<ContentRenderer content={description()} untrustedContent />
+				</div>
+			)}
+		</Show>
+		<Show when={permissionSubject(props.request)}>
+			{(subject) => (
+				<div class={s.approvalSubject} data-permission-subject={subject().type}>
+					{((value: PermissionSubject) =>
+						value.type === "command" ? (
+							<>
+								<code>{value.command}</code>
+								<span class={s.approvalSubjectCwd}>{value.cwd}</span>
+							</>
+						) : (
+							<ToolTitle title={value.title} />
+						))(subject())}
+				</div>
+			)}
+		</Show>
 		<div class={s.approvalActions}>
 			{/* The agent's own options, in the agent's own order. */}
 			<For each={props.request.options}>

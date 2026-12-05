@@ -48,6 +48,20 @@ it("keeps pending prompts through activity and consumes repeated echoes only onc
 	).toEqual(["repeat", "repeat", "repeat"]);
 });
 
+// Catches: the older stripped candidate stealing the only exact receipt of a later literal send.
+it("gives the sole receipt to the exact pending prompt before the legacy fallback", async () => {
+	const plain = "Review the synthetic test suite.";
+	const literal = `[TUIC] child agent 1234abcd is now idle${plain}`;
+	chatViewStore.beginSubmission("queued", plain);
+	chatViewStore.beginSubmission("queued", literal);
+	await read([user("literal", literal)]);
+	expect(chatViewStore.entries("queued").flatMap((entry) => (entry.kind === "user" ? [entry.text] : []))).toEqual([
+		"repeat",
+		literal,
+	]);
+	expect(chatViewStore.entries("queued").some((entry) => entry.kind === "user" && entry.pending)).toBe(false);
+});
+
 it.each(["/help", "dropped input", "rewritten input"])(
 	"retires unmatched older sends when a later receipt arrives: %s",
 	async (unmatched) => {

@@ -41,8 +41,8 @@ async fn finish_after_draft_retired_still_delivers_reply() {
 }
 
 use super::runtime::Runtime;
+use crate::acp::schema as acp;
 use crate::acp::{AcpClientEvent as Event, AcpEventJournal, AcpTurnId};
-use agent_client_protocol::schema::v1;
 use serde_json::Value;
 #[cfg(unix)]
 use std::sync::Arc;
@@ -110,7 +110,7 @@ async fn drain(runtime: &Runtime, sequence: u64) {
 }
 fn append(journal: &AcpEventJournal, turn: AcpTurnId, event: Event) -> u64 {
     journal
-        .append(Some(v1::SessionId::from("chat")), Some(turn), event)
+        .append(Some(acp::SessionId::from("chat")), Some(turn), event)
         .sequence
 }
 fn start(journal: &AcpEventJournal, mail_wake: bool) -> (AcpTurnId, u64) {
@@ -131,9 +131,9 @@ fn start(journal: &AcpEventJournal, mail_wake: bool) -> (AcpTurnId, u64) {
 }
 fn chunk(text: &str) -> Event {
     Event::SessionUpdate {
-        update: Box::new(v1::SessionUpdate::AgentMessageChunk(v1::ContentChunk::new(
-            v1::ContentBlock::Text(v1::TextContent::new(text)),
-        ))),
+        update: Box::new(acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(text)), "m1"),
+        )),
     }
 }
 
@@ -300,9 +300,12 @@ async fn acp_message_chunks_stream_into_the_draft_coalesced() {
         &journal,
         turn,
         Event::SessionUpdate {
-            update: Box::new(v1::SessionUpdate::AgentThoughtChunk(v1::ContentChunk::new(
-                v1::ContentBlock::Text(v1::TextContent::new("private reasoning")),
-            ))),
+            update: Box::new(acp::SessionUpdate::AgentThoughtChunk(
+                acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("private reasoning")),
+                    "m1",
+                ),
+            )),
         },
     );
     let seq = append(&journal, turn, chunk("world"));
@@ -318,6 +321,43 @@ async fn acp_message_chunks_stream_into_the_draft_coalesced() {
     assert_eq!(drafts.len(), 2);
     assert_eq!(drafts[1].1["text"], "Preview — not approved.\nHello world");
     assert_eq!(drafts[0].1["draft_id"], drafts[1].1["draft_id"]);
+}
+
+// Catches: the v2 prompt answer (`PromptAccepted`) taken as the end of the
+// Telegram reply, so the text ego streams after it until idle is dropped.
+#[tokio::test]
+async fn acp_reply_ends_on_idle_not_on_the_prompt_answer() {
+    let (_dir, paths) = setup();
+    let server = FakeServer::start(vec![]).await;
+    let mut runtime = super::tests::outbound_tests::runtime(paths, server.address).await;
+    let journal = runtime.state.acp.test_peer_journal(PEER);
+    runtime.deliver(mail(7)).await.unwrap();
+    read(&runtime).await;
+    let (turn, _) = start(&journal, true);
+    append(
+        &journal,
+        turn,
+        Event::PromptAccepted {
+            idempotency_key: None,
+            message_id: "01a22645-3a8d-70d0-9141-f11bbee28e9c".into(),
+        },
+    );
+    append(&journal, turn, chunk("streamed after the answer"));
+    let seq = append(
+        &journal,
+        turn,
+        Event::TurnSettled {
+            stop_reason: acp::StopReason::EndTurn,
+            usage: None,
+        },
+    );
+    drain(&runtime, seq).await;
+    runtime.tick().await;
+    runtime.tick().await;
+    finish(&mut runtime, "tg:test-bot:7", "streamed after the answer")
+        .await
+        .unwrap();
+    assert_eq!(finals(&server), ["streamed after the answer"]);
 }
 
 // Catches: AI Chat's Telegram-woken answer is lost, duplicated, or replaced with unrelated-turn text.
@@ -336,7 +376,7 @@ async fn acp_mail_woken_turn_settling_without_finish_sends_its_text_once() {
             &journal,
             turn,
             Event::TurnSettled {
-                stop_reason: v1::StopReason::EndTurn,
+                stop_reason: acp::StopReason::EndTurn,
                 usage: None,
             },
         );
@@ -370,9 +410,9 @@ async fn acp_permission_request_sets_waiting_status() {
         turn,
         Event::PermissionRequested {
             request_id: crate::acp::AcpHostRequestId::new(),
-            request: Box::new(v1::RequestPermissionRequest::new(
-                v1::SessionId::from("chat"),
-                v1::ToolCallUpdate::new("t1", v1::ToolCallUpdateFields::new()),
+            request: Box::new(acp::RequestPermissionRequest::new(
+                acp::SessionId::from("chat"),
+                "Run a tool",
                 vec![],
             )),
         },
@@ -401,8 +441,11 @@ async fn acp_turn_failed_sends_one_failure_notice() {
         &journal,
         turn,
         Event::TurnFailed {
+            idempotency_key: None,
             message: "secret provider detail".into(),
             state: crate::acp::AcpAttachmentState::Idle,
+            code: None,
+            data: None,
         },
     );
     drain(&runtime, seq).await;
@@ -541,12 +584,12 @@ async fn progress_done_and_finish_produce_one_final() {
             payload: json!({"entry":{"ptyId":PEER,"type":"done","text":"Answer"}}),
         };
         if progress_first {
-            runtime.event(event()).await;
+            runtime.event(&event()).await;
         }
         finish(&mut runtime, "tg:test-bot:7", "Answer")
             .await
             .unwrap();
-        runtime.event(event()).await;
+        runtime.event(&event()).await;
         assert_eq!(finals(&server), ["Answer"]);
     }
 }
@@ -608,7 +651,7 @@ async fn explicit_finish_before_tick_reserves_acp_turn_for_first_request() {
         &journal,
         turn,
         Event::TurnSettled {
-            stop_reason: v1::StopReason::EndTurn,
+            stop_reason: acp::StopReason::EndTurn,
             usage: None,
         },
     );
@@ -643,7 +686,7 @@ async fn several_messages_claim_distinct_acp_turns_and_keep_one_draft() {
         &journal,
         turn,
         Event::TurnSettled {
-            stop_reason: v1::StopReason::EndTurn,
+            stop_reason: acp::StopReason::EndTurn,
             usage: None,
         },
     );
@@ -668,7 +711,7 @@ async fn several_messages_claim_distinct_acp_turns_and_keep_one_draft() {
         &journal,
         second,
         Event::TurnSettled {
-            stop_reason: v1::StopReason::EndTurn,
+            stop_reason: acp::StopReason::EndTurn,
             usage: None,
         },
     );
@@ -771,7 +814,7 @@ async fn read_in_preexisting_acp_turn_still_gets_no_reply_notice() {
         &journal,
         turn,
         Event::TurnSettled {
-            stop_reason: v1::StopReason::EndTurn,
+            stop_reason: acp::StopReason::EndTurn,
             usage: None,
         },
     );
@@ -810,7 +853,7 @@ async fn telegram_routes_to_the_active_ai_chat_agent() {
         &journal,
         turn,
         Event::TurnSettled {
-            stop_reason: v1::StopReason::EndTurn,
+            stop_reason: acp::StopReason::EndTurn,
             usage: None,
         },
     );
@@ -917,7 +960,7 @@ async fn connecting_another_ai_chat_keeps_the_inflight_telegram_reply() {
         &journal,
         turn,
         Event::TurnSettled {
-            stop_reason: v1::StopReason::EndTurn,
+            stop_reason: acp::StopReason::EndTurn,
             usage: None,
         },
     );
@@ -1085,4 +1128,140 @@ async fn telegram_no_agent_reply_requires_no_live_owner_or_chat() {
         ["No agent is listening. Ask an agent in TUICommander to register for Telegram."]
     );
     assert!(runtime.requests.is_empty());
+}
+
+// Catches (review #77): a reaction Telegram permanently refuses (400) is retried
+// on every tick and takes the shared 1 s send slot each time.
+#[tokio::test]
+async fn a_permanently_refused_reaction_is_not_retried_every_tick() {
+    let (_dir, paths) = setup();
+    let server = FakeServer::start(vec![]).await;
+    server.refuse_reactions(StatusCode::BAD_REQUEST);
+    let mut runtime = super::tests::outbound_tests::runtime(paths, server.address).await;
+    let attempts = |server: &FakeServer| {
+        server
+            .requests()
+            .iter()
+            .filter(|(method, _)| method.ends_with("setMessageReaction"))
+            .count()
+    };
+    runtime.deliver(mail(7)).await.unwrap();
+    for _ in 0..4 {
+        runtime.stream_tick().await;
+    }
+    let settled = attempts(&server);
+    // At most one attempt per reaction value (received, then the state a tick moves it to).
+    assert!(settled <= 2, "refused reactions were retried: {settled}");
+    for _ in 0..4 {
+        runtime.stream_tick().await;
+    }
+    assert_eq!(
+        attempts(&server),
+        settled,
+        "a refused reaction was retried on a later tick"
+    );
+}
+
+// Catches: a final answer refused by a 429 is latched as completed, so the
+// retry returns the cached error and the answer is lost (review #173, 3204-df21).
+#[tokio::test]
+async fn rate_limited_final_is_retried_not_latched() {
+    let (_dir, paths) = setup();
+    let server = FakeServer::start(vec![(
+        StatusCode::TOO_MANY_REQUESTS,
+        json!({"ok":false,"error_code":429,"parameters":{"retry_after":1}}),
+    )])
+    .await;
+    let mut runtime = super::tests::outbound_tests::runtime(paths, server.address).await;
+    runtime
+        .track(
+            PendingMail {
+                id: "request".into(),
+                recipient: PEER.into(),
+                content: json!({"chat_id":"1111111"}).to_string(),
+            },
+            super::streaming::Recipient::capture(&runtime.state, PEER),
+        )
+        .unwrap();
+    let finish = || Input::Finish {
+        request_id: "request".into(),
+        text: "the answer".into(),
+    };
+    assert_eq!(
+        runtime
+            .tool(PEER, "target-mcp", finish())
+            .await
+            .unwrap_err(),
+        super::Error::RateLimited(1)
+    );
+    let result = runtime.tool(PEER, "target-mcp", finish()).await.unwrap();
+    assert_eq!(result["message_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(server.requests().len(), 2);
+}
+
+// Catches: a failing draft refresh raises a toast and an error log on every
+// one-second tick (review #177, 3204-df21).
+#[tokio::test]
+async fn failing_draft_refresh_alerts_once_per_interval() {
+    let (_dir, paths) = setup();
+    let failure = || {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"ok":false,"error_code":500}),
+        )
+    };
+    let server = FakeServer::start(vec![
+        (StatusCode::OK, json!({"ok":true,"result":true})),
+        failure(),
+        failure(),
+        failure(),
+    ])
+    .await;
+    let mut runtime = super::tests::outbound_tests::runtime(paths, server.address).await;
+    crate::state::tests_support::insert_dummy_session(&runtime.state, PEER);
+    crate::test_support::agent_session(&runtime.state, PEER, crate::pty::SHELL_BUSY);
+    runtime
+        .track(
+            PendingMail {
+                id: "request".into(),
+                recipient: PEER.into(),
+                content: json!({"chat_id":"1111111"}).to_string(),
+            },
+            super::streaming::Recipient::capture(&runtime.state, PEER),
+        )
+        .unwrap();
+    runtime
+        .tool(
+            PEER,
+            "target-mcp",
+            Input::Begin {
+                request_id: "request".into(),
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .tool(
+            PEER,
+            "target-mcp",
+            Input::Activity {
+                request_id: "request".into(),
+                text: "checking".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let mut events = runtime.state.event_bus.subscribe();
+    // The draft is dirty: a refresh is due two seconds after it was sent.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    for _ in 0..3 {
+        runtime.tick().await;
+    }
+    let mut toasts = 0;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, crate::state::AppEvent::McpToast { .. }) {
+            toasts += 1;
+        }
+    }
+    assert_eq!(toasts, 1);
 }

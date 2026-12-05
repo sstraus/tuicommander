@@ -330,4 +330,34 @@ describe("terminalsStore debounced busy signal", () => {
 			});
 		});
 	});
+
+	describe("progress", () => {
+		// Catches: a lost OSC 9;4;0 (killed process, events missed across a webview
+		// reload) leaving the progress bar on an idle tab forever.
+		it("is cleared when the busy period ends", () => {
+			testInScope(() => {
+				const id = addTerminal();
+				store.update(id, { shellState: "busy" });
+				store.update(id, { progress: 50 });
+				store.update(id, { shellState: "idle" });
+				vi.advanceTimersByTime(2000);
+				expect(store.get(id)?.progress).toBeNull();
+			});
+		});
+
+		// Catches: a repaint flicker (busy→idle→busy inside the hold) dropping the
+		// bar of work that is still running.
+		it("survives an idle flicker inside the hold", () => {
+			testInScope(() => {
+				const id = addTerminal();
+				store.update(id, { shellState: "busy" });
+				store.update(id, { progress: 40 });
+				store.update(id, { shellState: "idle" });
+				vi.advanceTimersByTime(1000);
+				store.update(id, { shellState: "busy" });
+				vi.advanceTimersByTime(5000);
+				expect(store.get(id)?.progress).toBe(40);
+			});
+		});
+	});
 });

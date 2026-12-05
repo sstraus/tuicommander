@@ -2,6 +2,7 @@ import { type Component, createEffect, createMemo, createSignal, For, onCleanup,
 import type { ActionEntry } from "../../actions/actionRegistry";
 import { appLogger } from "../../stores/appLogger";
 import { commandPaletteStore } from "../../stores/commandPalette";
+import { mdTabsStore } from "../../stores/mdTabs";
 import { registerModal } from "../../stores/modalStack";
 import { paneLayoutStore } from "../../stores/paneLayout";
 import { repositoriesStore } from "../../stores/repositories";
@@ -10,8 +11,10 @@ import type { TerminalMatch } from "../../types";
 import type { ContentMatch, DirEntry } from "../../types/fs";
 import { buildIndex } from "../../utils/bm25";
 import { contentSearchEmptyMessage } from "../../utils/contentSearch";
+import { isImeComposing } from "../../utils/enterKey";
 import { openFileAction } from "../../utils/filePreview";
 import { pathBasename } from "../../utils/pathUtils";
+import { addressOf } from "../BrowserTab/url";
 import { FileIcon } from "../FileBrowserPanel/FileIcon";
 import shared from "../shared/dialog.module.css";
 import { Input } from "../ui/Input";
@@ -215,7 +218,24 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
 			.map((r) => r.item);
 	});
 
-	const filteredActions = createMemo(() => [...urlEntries(), ...rankedActions()]);
+	// A typed address (with or without scheme) opens a Browser tab. Desktop only:
+	// the browser runs on the host, so a browser client has no Browser tab.
+	const addressEntry = createMemo((): ActionEntry[] => {
+		if (props.browserMode || mode() !== "command") return [];
+		const url = addressOf(commandPaletteStore.state.query);
+		if (!url) return [];
+		return [
+			{
+				id: `open-address:${url}`,
+				label: `Open ${url} in a Browser tab`,
+				category: "Browser",
+				keybinding: "",
+				execute: () => mdTabsStore.addBrowser(url, repositoriesStore.state.activeRepoPath ?? undefined),
+			},
+		];
+	});
+
+	const filteredActions = createMemo(() => [...urlEntries(), ...addressEntry(), ...rankedActions()]);
 
 	/** Item count for the current mode */
 	const itemCount = () => {
@@ -256,7 +276,8 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
 	});
 
 	const executeAction = (action: ActionEntry) => {
-		commandPaletteStore.recordUsage(action.id);
+		// One entry per typed address: recording it would fill the recent list with URLs.
+		if (!action.id.startsWith("open-address:")) commandPaletteStore.recordUsage(action.id);
 		commandPaletteStore.close();
 		action.execute();
 	};
@@ -305,6 +326,7 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
 		registerModal(() => commandPaletteStore.close());
 
 		const handleKeydown = (e: KeyboardEvent) => {
+			if (isImeComposing(e)) return;
 			const count = itemCount();
 
 			switch (e.key) {

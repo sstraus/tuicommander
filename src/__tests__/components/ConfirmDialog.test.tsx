@@ -53,6 +53,64 @@ describe("ConfirmDialog", () => {
 		expect(await pending).toBe("archive");
 	});
 
+	// Catches: an unproven squash leaves only a disabled Delete, so a clean checkout
+	// can never be removed, or the keep-branch action deletes the branch.
+	it("offers Remove keeping the branch when commits are not proven integrated", async () => {
+		const dialog = useConfirmDialog();
+		const pending = dialog.confirmRemoveWorktree(
+			"feat/squashed",
+			{
+				dirtyFiles: 0,
+				commitStatus: "unmerged",
+				removalSafety: "safe",
+				archiveChecklist: {
+					checks: [
+						{ passed: true, label: "No uncommitted changes" },
+						{ passed: false, label: "2 commits not in main" },
+						{ passed: true, label: "No terminal or agent open here" },
+					],
+					can_delete: false,
+					can_remove_keeping_branch: true,
+					archive_explanation: "keeps everything, branch and changes included.",
+					delete_explanation: "2 commits are not proven to be in main, so the branch is not deleted.",
+					remove_explanation:
+						"removes the folder only. The local branch feat/squashed and its 2 commits are kept, so nothing is lost.",
+				},
+			},
+			true,
+		);
+		const { getByRole, getByText, queryByRole } = render(() => (
+			<ConfirmDialog
+				visible={!!dialog.dialogState()}
+				{...dialog.dialogState()!}
+				onClose={dialog.handleClose}
+				onConfirm={dialog.handleConfirm}
+				onDiscard={dialog.handleDiscard}
+			/>
+		));
+		expect(getByText(/The local branch feat\/squashed and its 2 commits are kept/)).toBeTruthy();
+		expect(queryByRole("button", { name: "Delete" })).toBeNull();
+		const remove = getByRole("button", { name: "Remove, keep branch" }) as HTMLButtonElement;
+		expect(remove.disabled).toBe(false);
+		fireEvent.click(remove);
+		expect(await pending).toBe("remove_keep_branch");
+	});
+
+	// Catches: the document-level Enter handler confirming while Cancel holds focus (review #88).
+	it("does not confirm on Enter while the Cancel button is focused", () => {
+		const onConfirm = vi.fn();
+		const { getByRole } = render(() => <ConfirmDialog {...baseProps} onConfirm={onConfirm} onClose={() => {}} />);
+		fireEvent.keyDown(getByRole("button", { name: "Cancel" }), { key: "Enter" });
+		expect(onConfirm).not.toHaveBeenCalled();
+	});
+
+	it("confirms on Enter when no control is focused", () => {
+		const onConfirm = vi.fn();
+		render(() => <ConfirmDialog {...baseProps} onConfirm={onConfirm} onClose={() => {}} />);
+		fireEvent.keyDown(document.body, { key: "Enter" });
+		expect(onConfirm).toHaveBeenCalledTimes(1);
+	});
+
 	it("renders nothing when not visible", () => {
 		const { container } = render(() => (
 			<ConfirmDialog {...baseProps} visible={false} onConfirm={() => {}} onClose={() => {}} />

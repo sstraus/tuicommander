@@ -29,6 +29,22 @@ pub(super) struct Receipt {
     pub create: CreateRequest,
 }
 
+/// The issue's web URL. GitHub reports it with the account's own host, so a
+/// GitHub Enterprise issue never points at github.com.
+pub(super) fn issue_url(source: &IssueSource, issue: &serde_json::Value) -> String {
+    let path = format!("{}/issues/{}", source.repository, source.number);
+    let github = format!("https://github.com/{path}");
+    issue["html_url"]
+        .as_str()
+        .filter(|url| {
+            url.starts_with("https://")
+                && url
+                    .to_ascii_lowercase()
+                    .ends_with(&format!("/{}", path.to_ascii_lowercase()))
+        })
+        .map_or(github, str::to_owned)
+}
+
 fn material(
     bound: &NativeBinding,
     key: &EffectKey,
@@ -58,10 +74,7 @@ fn material(
         return Err("issue read differs from accepted source".into());
     }
     request.source.require_live(&read.issue)?;
-    let url = format!(
-        "https://github.com/{}/issues/{}",
-        request.source.repository, request.source.number
-    );
+    let url = issue_url(&request.source, &read.issue);
     // Keep the source link even when title/body consume the material budget.
     let material_limit = 20_000usize
         .checked_sub(url.chars().count() + 2)
@@ -92,10 +105,7 @@ fn material(
     ))
 }
 fn proposal(key: &EffectKey, request: &Request, plan: Plan, problem: String) -> Receipt {
-    let url = format!(
-        "https://github.com/{}/issues/{}",
-        request.source.repository, request.source.number
-    );
+    let url = issue_url(&request.source, &request.read.issue);
     Receipt {
         effect: key.clone(),
         source: request.source.clone(),

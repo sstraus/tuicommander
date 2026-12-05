@@ -18,7 +18,7 @@
 //!
 //! | Step | Meaning |
 //! | --- | --- |
-//! | `expect` | Read the next client frame. Assert `method`; subset-match `params`, reject `forbid_params` keys when given; remember its `id` under `capture`. |
+//! | `expect` | Read the next client frame. Assert `method`; subset-match `params`, reject `forbid_params` keys when given; assert `uuid_params` keys hold UUIDs; keep params named by `remember` (`{"param": "name"}`) and assert `differs` params changed since; remember its `id` under `capture`. |
 //! | `expect_env` | Assert a variable in the launched ACP agent's environment. |
 //! | `expect_response` | Read the next client frame. Assert it answers `id`; subset-match `result`, or assert `errorCode`. |
 //! | `respond` | Write a result for a captured request id. `result_file` reads the result from a file in the root instead, so one recording can serve every scenario that needs it. |
@@ -29,6 +29,7 @@
 //! | `stderr` | Write diagnostic bytes to stderr, which is never protocol. |
 //! | `close_stdout` | Close stdout while staying alive, so the client sees EOF from a live process. |
 //! | `await_stdin_eof` | Block until the client closes stdin. |
+//! | `http_call` | Act as ego reaching an MCP server over HTTP: POST `request` to the `url` of `mcpServers[server]` in the `session/new` captured as `from`, sending that entry's headers (`auth: "none"` drops them, `"wrong"` replaces the token). Assert the HTTP `status` and subset-match the JSON body's `result`, or assert its `errorCode`; `save_auth_to` writes the entry's first header value to a file in the root. |
 //! | `exit` | Flush and exit with `code`. |
 //!
 //! `respond`, `error`, `notify` and `request` accept `fragments`: a list of
@@ -129,6 +130,11 @@ struct Agent {
     /// a string; the scenario names the request instead of guessing the id, and
     /// the captured value is echoed back verbatim.
     captured: HashMap<String, Value>,
+    /// Param values an `expect` kept under a name, for a later `differs`.
+    remembered: HashMap<String, Value>,
+    /// The params of each captured request, for steps that act on what the
+    /// client sent rather than on its id.
+    captured_params: HashMap<String, Value>,
 }
 
 impl Agent {
@@ -137,6 +143,8 @@ impl Agent {
             root,
             stdin: BufReader::new(io::stdin()),
             captured: HashMap::new(),
+            remembered: HashMap::new(),
+            captured_params: HashMap::new(),
         }
     }
 
@@ -172,6 +180,7 @@ impl Agent {
                 }
             }
             Some("expect") => self.expect(step, line),
+            Some("http_call") => self.http_call(step, line),
             Some("expect_response") => self.expect_response(step, line),
             Some("respond") => {
                 let id = self.captured_id(step, line);
@@ -263,6 +272,39 @@ impl Agent {
                 "scenario line {line}: params mismatch\nwanted {params}\ngot    {frame}"
             );
         }
+        let params = frame.get("params").unwrap_or(&Value::Null);
+        if let Some(keys) = step.get("uuid_params").and_then(Value::as_array) {
+            for key in keys {
+                let key = key.as_str().expect("uuid_params entries are strings");
+                let value = params.get(key).and_then(Value::as_str).unwrap_or_default();
+                assert!(
+                    is_uuid(value),
+                    "scenario line {line}: {key} must be a UUID, got {frame}"
+                );
+            }
+        }
+        if let Some(remember) = step.get("remember").and_then(Value::as_object) {
+            for (key, name) in remember {
+                let name = name.as_str().expect("remember names are strings");
+                self.remembered.insert(
+                    name.to_owned(),
+                    params.get(key).cloned().unwrap_or_default(),
+                );
+            }
+        }
+        if let Some(differs) = step.get("differs").and_then(Value::as_object) {
+            for (key, name) in differs {
+                let name = name.as_str().expect("differs names are strings");
+                let earlier = self.remembered.get(name).unwrap_or_else(|| {
+                    panic!("scenario line {line}: nothing remembered as {name}")
+                });
+                assert_ne!(
+                    params.get(key),
+                    Some(earlier),
+                    "scenario line {line}: {key} repeats {name} in {frame}"
+                );
+            }
+        }
         if let Some(forbidden) = step.get("forbid_params").and_then(Value::as_array) {
             let params = frame.get("params").and_then(Value::as_object);
             for key in forbidden {
@@ -281,6 +323,78 @@ impl Agent {
                 })
                 .clone();
             self.captured.insert(name.to_owned(), id);
+            self.captured_params.insert(
+                name.to_owned(),
+                frame.get("params").cloned().unwrap_or(Value::Null),
+            );
+        }
+    }
+
+    /// One HTTP exchange with an MCP server the client named in `session/new`.
+    fn http_call(&mut self, step: &Value, line: usize) {
+        let from = required_str(step, "from", line);
+        let params = self
+            .captured_params
+            .get(from)
+            .unwrap_or_else(|| panic!("scenario line {line}: nothing captured as {from:?}"));
+        let index = step.get("server").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let server = params
+            .pointer(&format!("/mcpServers/{index}"))
+            .unwrap_or_else(|| panic!("scenario line {line}: no mcpServers[{index}] in {params}"));
+        let url = server["url"].as_str().expect("server url");
+        let mut headers: Vec<(String, String)> = server["headers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|header| {
+                (
+                    header["name"].as_str().expect("header name").to_owned(),
+                    header["value"].as_str().expect("header value").to_owned(),
+                )
+            })
+            .collect();
+        match step.get("auth").and_then(Value::as_str) {
+            Some("none") => headers.clear(),
+            Some("wrong") => {
+                for header in &mut headers {
+                    header.1 = "Bearer tuic_not-a-live-token".to_owned();
+                }
+            }
+            _ => {}
+        }
+        let (status, body) = http_post(
+            url,
+            &headers,
+            &step.get("request").cloned().unwrap_or(Value::Null),
+        );
+        let wanted = step.get("status").and_then(Value::as_u64).unwrap_or(200);
+        assert_eq!(
+            u64::from(status),
+            wanted,
+            "scenario line {line}: HTTP status for {url}; body {body:?}"
+        );
+        if step.get("result").is_some() || step.get("errorCode").is_some() {
+            let reply: Value = serde_json::from_str(&body)
+                .unwrap_or_else(|error| panic!("scenario line {line}: {body:?}: {error}"));
+            if let Some(result) = step.get("result") {
+                assert!(
+                    contains(reply.get("result").unwrap_or(&Value::Null), result),
+                    "scenario line {line}: result mismatch\nwanted {result}\ngot    {reply}"
+                );
+            }
+            if let Some(code) = step.get("errorCode").and_then(Value::as_i64) {
+                assert_eq!(
+                    reply.pointer("/error/code").and_then(Value::as_i64),
+                    Some(code),
+                    "scenario line {line}: expected error {code}, got {reply}"
+                );
+            }
+        }
+        // Lets the test act as this ego after the connection is gone, with the
+        // credential it was really given.
+        if let Some(name) = step.get("save_auth_to").and_then(Value::as_str) {
+            let value = server["headers"][0]["value"].as_str().expect("auth value");
+            fs::write(self.root.join(name), value).expect("save the authorization value");
         }
     }
 
@@ -372,8 +486,25 @@ fn required_str<'a>(step: &'a Value, name: &str, line: usize) -> &'a str {
 /// scenario pins the fields its test is about and does not break when an
 /// unrelated optional field is added. Arrays match element for element,
 /// because a partial list is almost never what a test means.
+/// A hyphenated UUID, without a dependency the fixture binary does not have.
+fn is_uuid(value: &str) -> bool {
+    let groups: Vec<&str> = value.split('-').collect();
+    groups.iter().map(|group| group.len()).eq([8, 4, 4, 4, 12])
+        && groups
+            .iter()
+            .all(|group| group.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 fn contains(actual: &Value, expected: &Value) -> bool {
     match (actual, expected) {
+        // Placeholders for values TUIC mints per connection: the scenario can
+        // pin their shape without knowing them.
+        (Value::String(actual), Value::String(expected)) if expected == "$bearer" => actual
+            .strip_prefix("Bearer tuic_")
+            .is_some_and(|token| token.len() >= 64),
+        (Value::String(actual), Value::String(expected)) if expected == "$loopback_mcp_url" => {
+            actual.starts_with("http://127.0.0.1:") && actual.ends_with("/mcp")
+        }
         (Value::Object(actual), Value::Object(expected)) => expected.iter().all(|(key, value)| {
             actual
                 .get(key)
@@ -436,4 +567,32 @@ fn close_descriptor(descriptor: i32) {
 #[cfg(not(any(unix, windows)))]
 fn close_descriptor(_descriptor: i32) {
     panic!("closing a standard descriptor is only implemented for unix and windows");
+}
+
+/// POST `body` as JSON over a fresh connection and return the status and text.
+fn http_post(url: &str, headers: &[(String, String)], body: &Value) -> (u16, String) {
+    use std::net::TcpStream;
+    let rest = url.strip_prefix("http://").expect("an http url");
+    let (authority, path) = rest.split_once('/').expect("a url path");
+    let mut stream = TcpStream::connect(authority).expect("connect to the MCP server");
+    let payload = body.to_string();
+    let mut request = format!(
+        "POST /{path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).expect("write request");
+    stream.write_all(payload.as_bytes()).expect("write body");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("read response");
+    let (head, text) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status line in {head:?}"));
+    (status, text.to_owned())
 }

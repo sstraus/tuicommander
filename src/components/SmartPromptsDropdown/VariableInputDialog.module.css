@@ -70,3 +70,9 @@
   padding: 8px 16px 12px;
   border-top: 1px solid var(--border);
 }
+
+.error {
+  margin: 0;
+  font-size: var(--font-xs);
+  color: var(--error);
+}

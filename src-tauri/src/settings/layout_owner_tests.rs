@@ -233,3 +233,16 @@ fn minimum_width_resize_roundoff_does_not_reject_layout_save() {
     });
     assert_eq!(save_pane_layout(Value::Null, layout), Ok(()));
 }
+
+/// Catches: a null stored layout (no pane-layout.json) is rejected as "Invalid pane layout"
+/// when the saved document adds nothing to it, e.g. the background snapshot of a fresh instance.
+#[test]
+#[serial_test::serial]
+fn pane_layout_save_on_fresh_config_dir_succeeds() {
+    for desired in [Value::Null, json!({}), json!({"groups":{}})] {
+        let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _guard = set_config_dir_override(dir.path().to_path_buf());
+        save_pane_layout(Value::Null, desired.clone())
+            .unwrap_or_else(|e| panic!("fresh save of {desired} failed: {e}"));
+    }
+}

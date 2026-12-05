@@ -246,6 +246,26 @@ impl RunStore {
         )?
         .ok_or("trigger intent missing".into())
     }
+    /// The newest generation the binding retained for `resource`. GitHub
+    /// generations count up from 1; text generations sort last by insertion.
+    pub(super) fn latest_trigger_generation(
+        &self,
+        project: &str,
+        binding: &str,
+        resource: &str,
+    ) -> Result<String, String> {
+        self.trigger_connection()?
+            .query_row(
+                "SELECT generation FROM neutral_trigger_intents WHERE
+            project=?1 AND binding_id=?2 AND resource=?3 AND replay_id=''
+            ORDER BY CAST(generation AS INTEGER) DESC, rowid DESC LIMIT 1",
+                params![project, binding, resource],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "retained trigger snapshot not found".into())
+    }
     /// A run is about to add `label` to the issue it was admitted for. The claim names the run's binding and its admitted generation; the
     /// poll that observes exactly this label on the next generation records the
     /// self event (`normalize_github`). Called before the provider write, so a

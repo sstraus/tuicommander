@@ -191,6 +191,31 @@ mod tests {
         assert_eq!(queued_command_count(&state, sid), 1);
     }
 
+    // Catches enumeration and an overdue warning for an intentionally held completion.
+    #[cfg(unix)]
+    #[test]
+    fn deliberately_held_codex_completion_skips_overdue_probe() {
+        let state = crate::state::tests_support::make_test_app_state();
+        let sid = "held-codex-completion";
+        crate::test_support::agent_session(&state, sid, SHELL_BUSY);
+        let _bytes = crate::test_support::insert_recording_session(&state, sid);
+        {
+            let mut session = state.session_maps.session_states.get_mut(sid).unwrap();
+            session.agent_type = Some("codex".into());
+            session.background_wake_origin = crate::state::BackgroundWakeOrigin("origin".into());
+        }
+        let receipt =
+            enqueue_automatic_completion(&state, sid, "BG DONE exit=0 log=held", None, "origin")
+                .unwrap();
+        assert_eq!(receipt.queued, 1);
+        capture_overdue_bg_wakes(
+            &state,
+            Instant::now() + std::time::Duration::from_secs(120),
+            || panic!("a deliberately held receipt is not an overdue wake"),
+        );
+        assert_eq!(queued_command_count(&state, sid), 1);
+    }
+
     // Catches: unrelated queued commands enumerate the whole OS or emit BG diagnostics.
     #[test]
     fn ordinary_queued_commands_do_not_trigger_bg_wake_capture() {
