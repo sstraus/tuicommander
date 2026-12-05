@@ -1,6 +1,7 @@
 import { type Component, createEffect, createSignal, onCleanup, Show } from "solid-js";
 import { t } from "../../i18n";
 import { registerModal } from "../../stores/modalStack";
+import { isOnActivatableControl } from "../../utils/enterKey";
 import d from "../shared/dialog.module.css";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
@@ -45,7 +46,7 @@ export const PromptDialog: Component<PromptDialogProps> = (props) => {
 		registerModal(props.onClose);
 
 		const handleKeydown = (e: KeyboardEvent) => {
-			if (e.key === "Enter" && value().trim()) {
+			if (e.key === "Enter" && value().trim() && !isOnActivatableControl(e)) {
 				e.preventDefault();
 				props.onConfirm(value().trim());
 				props.onClose();

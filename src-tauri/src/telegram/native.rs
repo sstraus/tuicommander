@@ -172,6 +172,10 @@ pub(crate) fn start(state: &Arc<AppState>) {
                                         conflicted = true;
                                         super::runtime::alert(&state, Error::Conflict);
                                     }
+                                } else if let Some(error) = inbound.last_failure() {
+                                    // Transport, 5xx and 429 backoffs were silent: Settings
+                                    // showed "not connected" with no reason (review #139).
+                                    super::settings::status(&paths, false, Some(error), false);
                                 }
                                 tokio::time::sleep(delay).await
                             }

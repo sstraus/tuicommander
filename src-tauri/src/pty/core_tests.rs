@@ -45,7 +45,7 @@ fn alt_screen_toasts(
         .session_states
         .get_mut(session_id)
         .unwrap()
-        .agent_type = agent_type.map(String::from);
+        .agent_type = agent_type.map(Arc::from);
     state.grid.vt_log_buffers.insert(
         session_id.to_string(),
         Mutex::new(VtLogBuffer::new(24, 80, 1000)),
@@ -162,6 +162,32 @@ fn close_pty_never_runs_on_the_ipc_thread() {
         body.contains("spawn_blocking"),
         "close_pty waits on process exit and must hand that wait to the blocking pool"
     );
+}
+
+/// A plain `fn` Tauri command runs inline on the macOS main thread, which also
+/// carries every keystroke and grid frame. These commands wait on the vt mutex
+/// or on process-table syscalls and must hand that wait to the blocking pool.
+// Catches: one of them regressing to a synchronous command.
+#[test]
+fn main_thread_sensitive_commands_are_async() {
+    let source = include_str!("commands.rs");
+    for (command, offload) in [
+        ("terminal_request_frame", "grid_full_frame"),
+        ("terminal_scroll", "grid_scroll"),
+        ("terminal_exit_alt_screen", "vt_try_read"),
+        ("get_session_foreground_process", "spawn_blocking"),
+        ("get_session_leaf_pid", "spawn_blocking"),
+    ] {
+        let signature = format!("pub(crate) async fn {command}(");
+        let at = source
+            .find(&signature)
+            .unwrap_or_else(|| panic!("{command} must be an async command"));
+        let body = &source[at..(at + 900).min(source.len())];
+        assert!(
+            body.contains(offload),
+            "{command} must go through {offload}"
+        );
+    }
 }
 
 fn fixture_rows(fixture: &str) -> Vec<String> {
@@ -455,7 +481,7 @@ fn test_ego_is_always_hook_instrumented() {
 fn windows_saved_hooks_keep_heuristic_detection_and_native_ego() {
     let mut agents = crate::config::AgentsConfig::default();
     for preference in [None, Some(true), Some(false)] {
-        for agent in ["claude", "codex", "gemini", "grok", "opencode", "pi"] {
+        for agent in ["claude", "codex", "agy", "grok", "opencode", "pi"] {
             agents.agents.insert(
                 agent.into(),
                 crate::config::AgentSettings {
@@ -559,7 +585,7 @@ fn test_silence_state_no_pending_returns_none() {
 #[test]
 fn test_tool_error_no_candidate_returns_none() {
     let mut s = SilenceState::new();
-    assert!(s.check_tool_error().is_none());
+    assert!(s.check_tool_error(true).is_none());
 }
 
 #[test]
@@ -571,11 +597,32 @@ fn test_tool_error_fires_after_silence_threshold() {
         - SILENCE_TOOL_ERROR_THRESHOLD
         - std::time::Duration::from_millis(100);
     assert_eq!(
-        s.check_tool_error(),
+        s.check_tool_error(true),
         Some("Error: Exit code 128".to_string())
     );
     // Dedup: second call returns None (already emitted).
-    assert!(s.check_tool_error().is_none());
+    assert!(s.check_tool_error(true).is_none());
+}
+
+#[test]
+fn test_tool_error_waits_for_turn_end_while_agent_keeps_working() {
+    // A failed tool call followed by model thinking is silent for longer than
+    // the threshold, yet the agent continues on its own. Only a turn that
+    // actually ended on the error may ask for the user.
+    let mut s = SilenceState::new();
+    s.mark_tool_error_candidate("Error: Exit code 1".to_string());
+    s.last_output_at = std::time::Instant::now()
+        - SILENCE_TOOL_ERROR_THRESHOLD
+        - std::time::Duration::from_millis(100);
+    assert!(
+        s.check_tool_error(false).is_none(),
+        "a busy agent must not raise a tool error"
+    );
+    assert_eq!(
+        s.check_tool_error(true),
+        Some("Error: Exit code 1".to_string()),
+        "the candidate survives until the turn ends on it"
+    );
 }
 
 #[test]
@@ -587,7 +634,7 @@ fn test_tool_error_recovery_clears_candidate() {
         - SILENCE_TOOL_ERROR_THRESHOLD
         - std::time::Duration::from_millis(100);
     assert!(
-        s.check_tool_error().is_none(),
+        s.check_tool_error(true).is_none(),
         "recovery must clear pending tool error"
     );
 }
@@ -604,7 +651,7 @@ fn test_tool_error_does_not_refire_same_line_after_recovery() {
         - SILENCE_TOOL_ERROR_THRESHOLD
         - std::time::Duration::from_millis(100);
     assert_eq!(
-        s.check_tool_error(),
+        s.check_tool_error(true),
         Some("Error: Exit code 1".to_string()),
         "first occurrence must fire"
     );
@@ -618,7 +665,7 @@ fn test_tool_error_does_not_refire_same_line_after_recovery() {
         - SILENCE_TOOL_ERROR_THRESHOLD
         - std::time::Duration::from_millis(100);
     assert!(
-        s.check_tool_error().is_none(),
+        s.check_tool_error(true).is_none(),
         "same error line must not refire after recovery (scroll-induced)"
     );
 }
@@ -632,7 +679,7 @@ fn test_tool_error_refires_after_memory_reset() {
     s.last_output_at = std::time::Instant::now()
         - SILENCE_TOOL_ERROR_THRESHOLD
         - std::time::Duration::from_millis(100);
-    assert!(s.check_tool_error().is_some());
+    assert!(s.check_tool_error(true).is_some());
 
     s.reset_tool_error_memory();
 
@@ -641,7 +688,7 @@ fn test_tool_error_refires_after_memory_reset() {
         - SILENCE_TOOL_ERROR_THRESHOLD
         - std::time::Duration::from_millis(100);
     assert_eq!(
-        s.check_tool_error(),
+        s.check_tool_error(true),
         Some("Error: Exit code 1".to_string()),
         "after user input, same error text must be allowed to notify again"
     );
@@ -1257,9 +1304,8 @@ fn test_codex_working_after_tool_separator_is_detected() {
         "› Add tests for the activity detector".into(),
         "  gpt-5.5 high · ~/repo".into(),
     ];
-    let refs: Vec<&str> = screen.iter().map(String::as_str).collect();
     assert_eq!(
-        crate::chrome::find_chrome_cutoff(&refs),
+        crate::chrome::find_chrome_cutoff(&screen),
         Some(1),
         "fixture must reproduce the misleading generic cutoff"
     );
@@ -1363,18 +1409,18 @@ fn codex_draft_prompt_above_tall_hud_is_current_chrome() {
 }
 
 #[test]
-fn gemini_markdown_quote_in_history_is_not_a_ready_prompt() {
+fn agy_markdown_quote_in_history_is_not_a_ready_prompt() {
     let mut screen = vec!["> quoted user prose".to_string()];
     screen.extend((0..8).map(|n| format!("current output row {n}")));
 
     assert_eq!(
-        detect_gemini_screen_activity(&screen),
+        detect_agy_screen_activity(&screen),
         AgentScreenActivity::Unknown
     );
 }
 
 #[test]
-fn gemini_prompt_above_tall_hud_is_current_chrome() {
+fn agy_prompt_above_tall_hud_is_current_chrome() {
     let mut screen = vec![
         "current output".to_string(),
         "─".repeat(80),
@@ -1384,7 +1430,7 @@ fn gemini_prompt_above_tall_hud_is_current_chrome() {
     screen.extend((0..30).map(|n| format!("custom HUD row {n}")));
 
     assert_eq!(
-        detect_gemini_screen_activity(&screen),
+        detect_agy_screen_activity(&screen),
         AgentScreenActivity::Ready
     );
 }
@@ -1565,6 +1611,33 @@ fn claude_idle_with_banner_and_hud() -> Vec<String> {
         "  5h: 52% (52m) | 7d: 18% (22h) | $0 | 📅 $124.01 | 13m".into(),
         "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents".into(),
     ]
+}
+
+// Catches: the interrupt banner of an EARLIER turn, still within the scan
+// rows above the composer, keeps a later finished turn reading Interrupted.
+// Every Ready-only gate (local-command `native_idle_claim`, `protocol-stale`,
+// suggest, launch-ready) then never sees Ready and the tab stays working.
+#[test]
+fn claude_interrupt_banner_of_an_earlier_turn_does_not_outlive_the_next_turn() {
+    let screen: Vec<String> = vec![
+        "> run the migration".into(),
+        "\u{23FA} Bash(./migrate.sh)".into(),
+        "  \u{23BF}  Interrupted \u{b7} What should Claude do instead?".into(),
+        String::new(),
+        "> /cost".into(),
+        "  \u{23BF}  Total cost:            $0.0123".into(),
+        "     Total duration (API):  4s".into(),
+        String::new(),
+        "\u{2500}".repeat(60),
+        "\u{276F} ".into(),
+        "\u{2500}".repeat(60),
+        "  \u{23F5}\u{23F5} bypass permissions on (shift+tab to cycle)".into(),
+    ];
+    assert_eq!(
+        detect_claude_screen_activity(&screen),
+        AgentScreenActivity::Ready,
+        "output after the banner shows a later turn ended; the old banner is history"
+    );
 }
 
 /// #446-596f regression: block-glyph art (the welcome banner) and a status-
@@ -1909,7 +1982,7 @@ fn codex_reopen_unknown_screen_does_not_restore_idle_or_deliver_mail() {
     assert!(!silence.lock().idle_confirmed());
     assert!(matches!(
         deliver_notice_to_pty(&state, sid, PEER_MAIL_WAKE),
-        PtyDelivery::Queued
+        PtyDelivery::Unavailable
     ));
     let epoch = state
         .session_maps
@@ -1952,12 +2025,9 @@ fn codex_reopen_unknown_screen_does_not_restore_idle_or_deliver_mail() {
     flush_pending_injections_blocking(&state, sid);
     assert!(
         bytes.lock().unwrap().is_empty(),
-        "queued mail must remain unwritten on an Unknown Codex screen"
+        "a terminal wake must remain unwritten on an Unknown Codex screen"
     );
-    assert_eq!(
-        state.pending_injections.get(sid).map(|queue| queue.len()),
-        Some(1)
-    );
+    assert_eq!(queued_command_count(&state, sid), 0);
 }
 
 #[test]
@@ -2566,7 +2636,7 @@ fn prompt_probe_leaves_agents_alone() {
     state.session_maps.session_states.insert(
         sid.to_string(),
         crate::state::SessionState {
-            agent_type: Some("claude".to_string()),
+            agent_type: Some("claude".into()),
             ..Default::default()
         },
     );
@@ -3633,6 +3703,58 @@ fn test_vt_log_pipeline_intent_alternate_screen() {
     assert_eq!(entries, ["Doing work"]);
 }
 
+/// Replays the recorded output of a capture through the production raw-stream
+/// path, one PTY read at a time, so chunk boundaries match the live session.
+fn raw_stream_events_of_capture(name: &str) -> Vec<ParsedEvent> {
+    let capture =
+        crate::pty_capture::decode_capture(&agent_prompt_fixture(name)).expect("valid capture");
+    let mut carry = String::new();
+    let mut events = Vec::new();
+    for record in capture.records {
+        if record.direction == crate::pty_capture::CaptureDirection::Output {
+            raw_stream_events(
+                &mut carry,
+                &String::from_utf8_lossy(&record.data),
+                &mut events,
+            );
+        }
+    }
+    events
+}
+
+/// The recorded Claude Code and grok progress bytes reach the event stream the
+/// frontend store reads (`progress` in `terminals.ts`). Catches: a parser that
+/// accepts the synthetic form but not the bytes these agents really send.
+#[test]
+fn captured_claude_and_grok_progress_reaches_the_event_stream() {
+    for (fixture, expected) in [
+        (
+            "claude-2627-permission-accept.tcap",
+            vec![(0, 0), (3, 0), (0, 0)],
+        ),
+        ("grok-hook-ask-2624.tcap", vec![(3, 0), (3, 0), (3, 0)]),
+    ] {
+        let progress: Vec<(u8, u8)> = raw_stream_events_of_capture(fixture)
+            .into_iter()
+            .filter_map(|e| match e {
+                ParsedEvent::Progress { state, value } => Some((state, value)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(progress, expected, "{fixture}");
+    }
+}
+
+/// Claude Code's plain OSC 9 notification takes the OSC 777 path. Catches: the
+/// recorded OSC 9 permission notification being lost on the raw stream.
+#[test]
+fn captured_claude_osc9_notification_reaches_the_event_stream() {
+    assert_eq!(
+        awaiting_prompts(&raw_stream_events_of_capture("claude-narrow-2093.tcap")),
+        vec!["Claude needs your permission".to_string()]
+    );
+}
+
 /// parse_osc94 is called on raw data (OSC 9;4 is invisible in clean rows).
 #[test]
 fn test_osc94_from_raw_stream() {
@@ -4281,7 +4403,7 @@ fn test_shell_state_no_idle_agent_session_under_agent_threshold() {
     state.session_maps.session_states.insert(
         sid.to_string(),
         crate::state::SessionState {
-            agent_type: Some("claude".to_string()),
+            agent_type: Some("claude".into()),
             ..Default::default()
         },
     );
@@ -4316,7 +4438,7 @@ fn test_shell_state_idle_agent_session_over_agent_threshold() {
     state.session_maps.session_states.insert(
         sid.to_string(),
         crate::state::SessionState {
-            agent_type: Some("claude".to_string()),
+            agent_type: Some("claude".into()),
             ..Default::default()
         },
     );
@@ -4602,7 +4724,7 @@ fn user_submission_rearms_the_api_error_dedup() {
     const API_ERROR: &str = "API Error: 500 Internal server error.\r\n";
 
     /// Drain the bus and count the api-error notifications it carried.
-    fn api_errors(rx: &mut tokio::sync::broadcast::Receiver<crate::state::AppEvent>) -> usize {
+    fn api_errors(rx: &mut crate::app_event_bus::AppEventReceiver) -> usize {
         let mut count = 0;
         while let Ok(evt) = rx.try_recv() {
             if let crate::state::AppEvent::PtyParsed { parsed, .. } = evt
@@ -4679,7 +4801,7 @@ fn backend_auto_retry_submission_rearms_the_api_error_dedup() {
 
     const API_ERROR: &str = "API Error: 500 Internal server error.\r\n";
 
-    fn api_errors(rx: &mut tokio::sync::broadcast::Receiver<crate::state::AppEvent>) -> usize {
+    fn api_errors(rx: &mut crate::app_event_bus::AppEventReceiver) -> usize {
         let mut count = 0;
         while let Ok(evt) = rx.try_recv() {
             if let crate::state::AppEvent::PtyParsed { parsed, .. } = evt
@@ -4779,7 +4901,7 @@ fn test_chunk_processor_status_dedup_is_scoped_to_turn() {
     state.session_maps.session_states.insert(
         sid.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             turn_epoch: 1,
             ..Default::default()
         },
@@ -4958,7 +5080,7 @@ fn test_chunk_processor_question_dedup_retires_when_prompt_leaves_screen() {
         let esc_data = esc_buf.push(&utf8_data);
         let _ = cp.process_chunk(&esc_data, &silence, sid, state.as_ref());
     };
-    let count_questions = |rx: &mut tokio::sync::broadcast::Receiver<crate::state::AppEvent>| {
+    let count_questions = |rx: &mut crate::app_event_bus::AppEventReceiver| {
         let mut n = 0;
         while let Ok(evt) = rx.try_recv() {
             if let crate::state::AppEvent::PtyParsed { parsed, .. } = evt
@@ -5042,7 +5164,7 @@ fn test_chunk_processor_choice_prompt_dedup_retires_when_dialog_leaves_screen() 
         let esc_data = esc_buf.push(&utf8_data);
         let _ = cp.process_chunk(&esc_data, &silence, sid, state.as_ref());
     };
-    let count_choices = |rx: &mut tokio::sync::broadcast::Receiver<crate::state::AppEvent>| {
+    let count_choices = |rx: &mut crate::app_event_bus::AppEventReceiver| {
         let mut n = 0;
         while let Ok(evt) = rx.try_recv() {
             if let crate::state::AppEvent::PtyParsed { parsed, .. } = evt
@@ -5148,6 +5270,24 @@ fn test_inline_tui_does_not_override_alt_screen_mode() {
     }
 }
 
+// Bug caught: the Store build of WSL lives in `C:\Program Files\WSL`; reading
+// the first whitespace token sees the program `C:\Program`, so the session
+// gets neither the unix terminal environment nor the WSL integration.
+#[test]
+fn is_wsl_shell_reads_a_program_path_with_spaces() {
+    assert!(super::is_wsl_shell(r"C:\Program Files\WSL\wsl.exe"));
+    assert!(super::is_wsl_shell(
+        r"C:\Program Files\WSL\wsl.exe -d Ubuntu"
+    ));
+    assert!(super::is_wsl_shell(
+        r#""C:\Program Files\WSL\wsl.exe" -d Ubuntu"#
+    ));
+    // A WSL path passed as an argument does not make the shell WSL.
+    assert!(!super::is_wsl_shell(
+        r"C:\Program Files\Git\bin\bash.exe C:\tools\wsl.exe"
+    ));
+}
+
 // --- is_wsl_shell tests ---
 
 #[test]
@@ -5246,6 +5386,34 @@ fn build_shell_command_single_exe() {
     let cmd = super::build_shell_command("/bin/zsh");
     let argv = cmd.as_unix_command_line().unwrap();
     assert!(argv.contains("/bin/zsh"), "Expected /bin/zsh in: {}", argv);
+}
+
+// Bug caught: the configured shell is split on whitespace again, so
+// `C:\Program Files\Git\bin\bash.exe` reaches CreateProcessW as the program
+// `C:\Program` (story 3101-6b39). portable-pty quotes argv[0] itself, so the
+// argv this builder holds is the whole contract.
+#[test]
+fn build_shell_command_keeps_a_program_path_with_spaces_as_argv0() {
+    let argv_of = |shell: &str| -> Vec<String> {
+        super::build_shell_command(shell)
+            .get_argv()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            // The login flag is appended on unix hosts only.
+            .filter(|arg| arg != "-l")
+            .collect()
+    };
+    let bash = r"C:\Program Files\Git\bin\bash.exe";
+    assert_eq!(argv_of(bash), [bash]);
+    assert_eq!(
+        argv_of(&format!("{bash} --login -i")),
+        [bash, "--login", "-i"]
+    );
+    assert_eq!(argv_of(&format!("\"{bash}\" --login")), [bash, "--login"]);
+    assert_eq!(
+        argv_of(r"C:\Windows\System32\cmd.exe /K"),
+        [r"C:\Windows\System32\cmd.exe", "/K"]
+    );
 }
 
 // --- windows_to_wsl_path tests ---
@@ -5684,7 +5852,7 @@ fn stale_background_clear_cannot_emit_after_new_turn() {
     state.session_maps.session_states.insert(
         child_id.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             background_work: true,
             turn_epoch: 7,
             ..Default::default()
@@ -5755,7 +5923,7 @@ fn failed_or_invalid_cached_snapshot_preserves_background_work() {
     state.session_maps.session_states.insert(
         session_id.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             background_work: true,
             turn_epoch: 3,
             ..Default::default()
@@ -5828,7 +5996,7 @@ fn try_shell_transition_exit_path_does_not_push_idle_to_parent() {
         .insert(child_id.to_string(), parent_id.to_string());
     state.agent_inbox.entry(parent_id.to_string()).or_default();
     let ss = crate::state::SessionState {
-        agent_type: Some("claude".to_string()),
+        agent_type: Some("claude".into()),
         ..Default::default()
     };
     state
@@ -5943,7 +6111,7 @@ fn should_inject_now_false_for_shell_and_confident_question() {
         "q".to_string(),
         crate::state::SessionState {
             spawn_root_role: crate::state::SpawnRootRole::DirectProgram,
-            agent_type: Some("claude".to_string()),
+            agent_type: Some("claude".into()),
             awaiting_input: true,
             question_confident: true,
             ..Default::default()
@@ -5971,7 +6139,7 @@ fn should_inject_now_false_for_shell_and_confident_question() {
         "ready".to_string(),
         crate::state::SessionState {
             spawn_root_role: crate::state::SpawnRootRole::DirectProgram,
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             awaiting_input: true,
             question_confident: false,
             ..Default::default()
@@ -6070,7 +6238,7 @@ fn enqueue_refuses_shells_and_dead_sessions() {
 #[test]
 fn queued_wake_without_agent_response_reports_uncertain_delivery() {
     for agent_type in [
-        "codex", "claude", "gemini", "opencode", "goose", "grok", "pi", "unknown",
+        "codex", "claude", "agy", "opencode", "goose", "grok", "pi", "unknown",
     ] {
         let state = crate::state::tests_support::make_test_app_state();
         let sid = format!("silent-{agent_type}");
@@ -7082,6 +7250,80 @@ fn terminal_reply_is_withheld_while_the_tty_is_canonical() {
     );
 }
 
+/// Switch a test session's tty to raw, as an agent does once it starts reading.
+#[cfg(unix)]
+fn set_tty_raw(state: &AppState, session_id: &str) {
+    let entry = state.session_maps.sessions.get(session_id).unwrap();
+    let fd = entry.value().lock().master.as_raw_fd().unwrap();
+    let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+    assert_eq!(unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) }, 0);
+    let mut termios = unsafe { termios.assume_init() };
+    termios.c_lflag &= !(libc::ICANON | libc::ECHO);
+    assert_eq!(unsafe { libc::tcsetattr(fd, libc::TCSANOW, &termios) }, 0);
+}
+
+fn queued_reply_owner(state: &AppState, session_id: &str) -> Option<i32> {
+    state
+        .session_maps
+        .terminal_replies
+        .get(session_id)
+        .unwrap()
+        .lock()
+        .owner_pgid
+}
+
+// Catches: a query reply queued while the tty is canonical outlives the program that
+// asked (`cat` of a log holding ESC[6n) and is typed into the shell that follows it.
+#[cfg(unix)]
+#[test]
+fn queued_reply_is_dropped_when_the_foreground_group_changed() {
+    let state = crate::state::tests_support::make_test_app_state();
+    let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    insert_session_with_writer(
+        &state,
+        "stale-reply",
+        Box::new(RecordingWriter {
+            bytes: Arc::clone(&bytes),
+        }),
+        TtyMode::Cooked,
+    );
+    write_terminal_reply(&state, "stale-reply", b"stale", "test");
+    let asker = queued_reply_owner(&state, "stale-reply").expect("owner recorded at queue time");
+    // The asking program exits and another group takes the foreground.
+    state
+        .session_maps
+        .terminal_replies
+        .get("stale-reply")
+        .unwrap()
+        .lock()
+        .owner_pgid = Some(asker + 1);
+    flush_terminal_replies(&state, "stale-reply");
+    set_tty_raw(&state, "stale-reply");
+    write_terminal_reply(&state, "stale-reply", b"fresh", "test");
+    assert_eq!(*bytes.lock().unwrap(), b"fresh");
+}
+
+// Catches: the drop also eats replies of a program that is still in the foreground.
+#[cfg(unix)]
+#[test]
+fn queued_reply_survives_while_its_asker_keeps_the_foreground() {
+    let state = crate::state::tests_support::make_test_app_state();
+    let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    insert_session_with_writer(
+        &state,
+        "live-asker",
+        Box::new(RecordingWriter {
+            bytes: Arc::clone(&bytes),
+        }),
+        TtyMode::Cooked,
+    );
+    write_terminal_reply(&state, "live-asker", b"first", "test");
+    flush_terminal_replies(&state, "live-asker");
+    set_tty_raw(&state, "live-asker");
+    flush_terminal_replies(&state, "live-asker");
+    assert_eq!(*bytes.lock().unwrap(), b"first");
+}
+
 /// The case that decides which flag the gate reads. In cbreak the tty still
 /// echoes, so keying on `ECHO` would withhold here — but `ICANON` is off, so
 /// the querier reads the reply immediately and nothing will ever resend it.
@@ -7194,18 +7436,18 @@ fn agent_submission_with_unrecognized_type_keeps_the_unverified_gap_and_plain_pa
 
 #[test]
 fn ready_prompt_delivery_attempts_and_requeues_when_pty_is_missing() {
-    // codex idles at its ready prompt with awaiting_input=true (low-confidence
+    // Claude idles at its ready prompt with awaiting_input=true (low-confidence
     // silence heuristic) — delivery must inject, not queue forever (story 091).
     use std::sync::atomic::AtomicU8;
     let state = crate::state::tests_support::make_test_app_state();
     state
         .session_maps
         .shell_states
-        .insert("codex".to_string(), AtomicU8::new(SHELL_IDLE));
+        .insert("claude".to_string(), AtomicU8::new(SHELL_IDLE));
     state.session_maps.session_states.insert(
-        "codex".to_string(),
+        "claude".to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("claude".into()),
             awaiting_input: true,
             question_confident: false,
             ..Default::default()
@@ -7216,12 +7458,12 @@ fn ready_prompt_delivery_attempts_and_requeues_when_pty_is_missing() {
     state
         .session_maps
         .silence_states
-        .insert("codex".to_string(), Arc::new(Mutex::new(silence)));
-    deliver_notice_to_pty(&state, "codex", "[TUIC message from lead] go");
+        .insert("claude".to_string(), Arc::new(Mutex::new(silence)));
+    deliver_notice_to_pty(&state, "claude", "[TUIC message from lead] go");
     assert_eq!(
         state
             .pending_injections
-            .get("codex")
+            .get("claude")
             .and_then(|queue| queue.front().map(|entry| entry.text().to_string())),
         Some("[TUIC message from lead] go".to_string()),
         "ready-prompt delivery must stay retryable when PTY lookup fails"
@@ -7657,7 +7899,7 @@ fn captured_codex_streaming_intent_emits_one_complete_marker() {
         .session_states
         .get_mut(sid)
         .expect("agent session")
-        .agent_type = Some("codex".to_string());
+        .agent_type = Some("codex".into());
     state.grid.vt_log_buffers.insert(
         sid.to_string(),
         Mutex::new(crate::state::VtLogBuffer::new(rows, cols, 2000)),
@@ -7759,7 +8001,7 @@ async fn codex_cursor_away_repaint_journals_only_the_closed_intent_and_title() {
         .session_states
         .get_mut(sid)
         .expect("agent session")
-        .agent_type = Some("codex".to_string());
+        .agent_type = Some("codex".into());
     state.grid.vt_log_buffers.insert(
         sid.to_string(),
         Mutex::new(crate::state::VtLogBuffer::new(16, 128, 2000)),
@@ -7865,7 +8107,7 @@ async fn codex_cursor_away_titleless_intent_is_journaled_once() {
         .session_states
         .get_mut(sid)
         .expect("agent session")
-        .agent_type = Some("codex".to_string());
+        .agent_type = Some("codex".into());
     state.grid.vt_log_buffers.insert(
         sid.to_string(),
         Mutex::new(crate::state::VtLogBuffer::new(16, 128, 2000)),
@@ -7955,7 +8197,7 @@ async fn codex_narrow_cursor_away_intent_journals_full_text_and_title_once() {
         .session_states
         .get_mut(sid)
         .expect("agent session")
-        .agent_type = Some("codex".to_string());
+        .agent_type = Some("codex".into());
     state.grid.vt_log_buffers.insert(
         sid.to_string(),
         Mutex::new(crate::state::VtLogBuffer::new(16, 20, 2000)),
@@ -8047,7 +8289,7 @@ async fn codex_narrow_repaint_journals_only_the_closed_intent_and_title() {
         .session_states
         .get_mut(sid)
         .expect("agent session")
-        .agent_type = Some("codex".to_string());
+        .agent_type = Some("codex".into());
     state.grid.vt_log_buffers.insert(
         sid.to_string(),
         Mutex::new(crate::state::VtLogBuffer::new(16, 20, 2000)),
@@ -8176,7 +8418,7 @@ fn replay_captured_codex_narrow_intent(name: &str, text: &str, title: &str) {
         .session_states
         .get_mut(sid)
         .expect("agent session")
-        .agent_type = Some("codex".to_string());
+        .agent_type = Some("codex".into());
     state.grid.vt_log_buffers.insert(
         sid.to_string(),
         Mutex::new(crate::state::VtLogBuffer::new(rows, cols, 2000)),
@@ -8276,7 +8518,7 @@ fn run_progress_intent_case_grid(
         .session_states
         .get_mut(sid)
         .expect("session")
-        .agent_type = agent.then(|| "codex".to_string());
+        .agent_type = agent.then(|| "codex".into());
     state.grid.vt_log_buffers.insert(
         sid.to_string(),
         Mutex::new(crate::state::VtLogBuffer::new(16, cols, history_capacity)),
@@ -9157,8 +9399,7 @@ fn codex_native_scrollback_capture_keeps_approval_and_idle_composer_visible() {
         "live approval prompt was lost during replay"
     );
     let screen = vt.screen_rows();
-    let refs: Vec<_> = screen.iter().map(String::as_str).collect();
-    let cutoff = crate::chrome::find_chrome_cutoff(&refs)
+    let cutoff = crate::chrome::find_chrome_cutoff(&screen)
         .expect("the final Codex composer must anchor the chrome cutoff");
     assert!(
         screen[..cutoff]
@@ -9208,7 +9449,7 @@ async fn codex_canceled_approval_capture_clears_the_waiting_badge() {
         }
         let data = utf8.push(&record.data);
         let data = escape.push(&data);
-        let (clean, _) = crate::state::strip_kitty_sequences(&data);
+        let clean: &str = &data;
         if clean.contains("Action Required") && approval_title.is_none() {
             approval_title = Some(clean.to_string());
         }
@@ -9218,7 +9459,7 @@ async fn codex_canceled_approval_capture_clears_the_waiting_badge() {
             let end = start + clean[start..].find('\x07').expect("complete OSC title") + 1;
             ordinary_title = Some(clean[start..end].to_string());
         }
-        processor.process_chunk(&clean, &silence, sid, &state);
+        processor.process_chunk(clean, &silence, sid, &state);
         let screen = state
             .grid
             .vt_log_buffers
@@ -9266,6 +9507,97 @@ async fn codex_canceled_approval_capture_clears_the_waiting_badge() {
     assert!(
         !await_session(&state, sid, |session| !session.awaiting_input).await,
         "an old cancellation in scrollback must not clear a new approval"
+    );
+}
+
+// Catches: a cancelled Codex approval leaves the tab working, because Codex sends no Stop hook for it.
+#[tokio::test(flavor = "current_thread")]
+async fn codex_canceled_approval_capture_returns_to_idle_without_stop() {
+    let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(
+        "codex-0.157.1-approval-cancel.tcap",
+    ))
+    .expect("valid live capture");
+    let (rows, cols) = capture.geometry.expect("recorded geometry");
+    let sid = "codex-canceled-approval-idle";
+    let (state, silence) = chunk_trace_state(sid);
+    state
+        .session_maps
+        .session_states
+        .get_mut(sid)
+        .unwrap()
+        .agent_type = Some("codex".into());
+    state
+        .grid
+        .vt_log_buffers
+        .insert(sid.into(), Mutex::new(VtLogBuffer::new(rows, cols, 2000)));
+    crate::state::AppState::spawn_session_state_accumulator(state.clone());
+    transition_explicit_shell_state(&state, sid, SHELL_BUSY, "busy", true);
+    let mut processor = ChunkProcessor::new(None, None);
+    let mut utf8 = Utf8ReadBuffer::new();
+    let mut escape = EscapeAwareBuffer::new();
+    for record in capture.records {
+        if record.direction == crate::pty_capture::CaptureDirection::Input {
+            crate::mcp_http::session::apply_input_bookkeeping(
+                &state,
+                sid,
+                std::str::from_utf8(&record.data).unwrap(),
+            );
+            continue;
+        }
+        let data = escape.push(utf8.push(&record.data));
+        let clean: &str = &data;
+        processor.process_chunk(clean, &silence, sid, &state);
+        tokio::task::yield_now().await;
+    }
+    let shell = || {
+        state
+            .session_maps
+            .shell_states
+            .get(sid)
+            .unwrap()
+            .load(Ordering::Acquire)
+    };
+    assert_eq!(shell(), SHELL_BUSY, "the busy hook holds the turn");
+    let activity = silence.lock().cached_screen_activity;
+    // Esc cancels the approval; the first tick only arms the foreground probe.
+    silence.lock().note_interrupt_requested();
+    try_timer_idle_transition(&state, &silence, sid, activity, Some("codex"), None);
+    state
+        .session_maps
+        .session_states
+        .get_mut(sid)
+        .unwrap()
+        .background_probe_satisfied_turn_epoch = Some(0);
+    try_timer_idle_transition(&state, &silence, sid, activity, Some("codex"), None);
+    assert_eq!(
+        shell(),
+        SHELL_IDLE,
+        "{activity:?}: cancelled approval must end the turn"
+    );
+}
+
+// Catches: a killed agent keeps "Needs you" on an exited session, because no screen or hook can clear it.
+#[tokio::test(flavor = "current_thread")]
+async fn process_exit_clears_a_confident_awaiting_badge() {
+    let sid = "exit-with-open-dialog";
+    let state = accumulating_state(sid);
+    state.emit_pty_event(crate::state::AppEvent::PtyParsed {
+        session_id: sid.to_string(),
+        parsed: serde_json::json!({
+            "type": "question",
+            "prompt_text": "Do you want to proceed?",
+            "confident": true,
+        })
+        .into(),
+    });
+    assert!(await_session(&state, sid, |s| s.awaiting_input && s.question_confident).await);
+    mark_session_exited(sid, &state);
+    assert!(
+        await_session(&state, sid, |s| !s.awaiting_input
+            && !s.question_confident
+            && s.question_text.is_none())
+        .await,
+        "process exit must retract the waiting badge"
     );
 }
 
@@ -9444,6 +9776,8 @@ fn opencode_mini_turn_captures_read_working_then_ready() {
                         ));
                     }
                 }
+                // Fixture replays carry no emulator replies.
+                crate::pty_capture::CaptureDirection::Reply => {}
             }
         }
         let first_working = after_submit
@@ -9604,7 +9938,6 @@ fn captured_claude_launch_from_shell_returns_idle_at_its_ready_composer() {
     for record in capture.records {
         let text = utf8.push(&record.data);
         let text = escapes.push(&text);
-        let (text, _) = crate::state::strip_kitty_sequences(&text);
         processor.process_chunk(&text, &silence, sid, &state);
     }
     let activity = silence.lock().cached_screen_activity;
@@ -9685,9 +10018,10 @@ fn captured_goose_submitted_turn_returns_idle_without_protocol_stale() {
             crate::pty_capture::CaptureDirection::Output => {
                 let text = utf8.push(&record.data);
                 let text = escapes.push(&text);
-                let (text, _) = crate::state::strip_kitty_sequences(&text);
                 processor.process_chunk(&text, &silence, sid, &state);
             }
+            // Fixture replays carry no emulator replies.
+            crate::pty_capture::CaptureDirection::Reply => {}
         }
     }
     let activity = silence.lock().cached_screen_activity;
@@ -9834,9 +10168,8 @@ fn replay_capture_measured(
                 let mut changed = vt_log.process(&record.data);
                 let offered = changed.len();
                 let screen = vt_log.screen_rows();
-                let refs: Vec<&str> = screen.iter().map(String::as_str).collect();
-                let cutoff = crate::chrome::find_chrome_cutoff(&refs);
-                if refs.iter().any(|row| !row.trim().is_empty()) {
+                let cutoff = crate::chrome::find_chrome_cutoff(&screen);
+                if screen.iter().any(|row| !row.trim().is_empty()) {
                     stats.ticks_with_content += 1;
                     if cutoff.is_none() {
                         stats.ticks_without_cutoff += 1;
@@ -9874,6 +10207,8 @@ fn replay_capture_measured(
                     }
                 }
             }
+            // Fixture replays carry no emulator replies.
+            crate::pty_capture::CaptureDirection::Reply => {}
         }
     }
     (events, stats)
@@ -10182,6 +10517,9 @@ fn codex_notify_turn_complete_emits_the_idle_bytes_the_state_machine_accepts() {
 
     let mut processor = ChunkProcessor::new(None, None);
     processor.process_chunk(&decoded, &silence, session_id, &state);
+    // A Codex idle frame requests the stop; the timer confirms it (#3160-8006).
+    assert!(silence.lock().codex_stop_requested_at.is_some());
+    settle_codex_stop(&state, session_id);
 
     assert_eq!(
         state
@@ -10264,8 +10602,7 @@ fn grok_minimal_capture_reaches_ready_and_declares_completion() {
         }
         let mut changed = vt_log.process(&record.data);
         let screen = vt_log.screen_rows();
-        let refs: Vec<&str> = screen.iter().map(String::as_str).collect();
-        if let Some(cutoff) = crate::chrome::find_chrome_cutoff(&refs) {
+        if let Some(cutoff) = crate::chrome::find_chrome_cutoff(&screen) {
             changed.retain(|row| row.row_index < cutoff);
         }
         for event in parser.parse_clean_lines(&changed, true) {
@@ -10822,19 +11159,18 @@ async fn claude_askuser_esc_capture_retracts_awaiting_after_turn_done() {
             crate::pty_capture::CaptureDirection::Output => {
                 let data = utf8.push(&record.data);
                 let data = escape.push(&data);
-                let (clean, _) = crate::state::strip_kitty_sequences(&data);
-                processor.process_chunk(&clean, &silence, sid, &state);
+                let clean: &str = &data;
+                processor.process_chunk(clean, &silence, sid, &state);
                 if clean.contains("Claude needs your permission") {
                     saw_wait = true;
                     assert!(
                         await_session(&state, sid, |s| {
                             s.awaiting_input
                                 && s.question_confident
-                                && s.question_text.as_deref()
-                                    == Some("Claude needs your permission")
+                                && s.question_text.as_deref() == Some("Which color do you prefer?")
                         })
                         .await,
-                        "an open AskUserQuestion must keep the confident badge"
+                        "an open AskUserQuestion must keep the confident badge and its own title; the generic notification must not relabel it"
                     );
                     // Catches: awaiting_input is set, but the mobile choice
                     // overlay has no title or options for the live Claude dialog.
@@ -10865,6 +11201,8 @@ async fn claude_askuser_esc_capture_retracts_awaiting_after_turn_done() {
                 );
             }
             crate::pty_capture::CaptureDirection::Input => {}
+            // Fixture replays carry no emulator replies.
+            crate::pty_capture::CaptureDirection::Reply => {}
         }
     }
     assert!(
@@ -10952,8 +11290,8 @@ async fn claude_imperative_title_exports_native_choices() {
             crate::pty_capture::CaptureDirection::Output => {
                 let data = utf8.push(&record.data);
                 let data = escape.push(&data);
-                let (clean, _) = crate::state::strip_kitty_sequences(&data);
-                processor.process_chunk(&clean, &silence, sid, &state);
+                let clean: &str = &data;
+                processor.process_chunk(clean, &silence, sid, &state);
             }
             crate::pty_capture::CaptureDirection::Input if record.data == b"\x1b[B\r" => {
                 assert!(await_session(&state, sid, |s| {
@@ -10977,6 +11315,8 @@ async fn claude_imperative_title_exports_native_choices() {
                 answered = true;
             }
             crate::pty_capture::CaptureDirection::Input => {}
+            // Fixture replays carry no emulator replies.
+            crate::pty_capture::CaptureDirection::Reply => {}
         }
     }
     assert!(answered, "capture must contain the native Green answer");
@@ -11031,8 +11371,8 @@ async fn claude_multi_question_capture_exposes_every_tab_to_mobile() {
             crate::pty_capture::CaptureDirection::Output => {
                 let data = utf8.push(&record.data);
                 let data = escape.push(&data);
-                let (clean, _) = crate::state::strip_kitty_sequences(&data);
-                processor.process_chunk(&clean, &silence, sid, &state);
+                let clean: &str = &data;
+                processor.process_chunk(clean, &silence, sid, &state);
                 saw_wait |= clean.contains("Claude needs your permission");
             }
             crate::pty_capture::CaptureDirection::Input if saw_wait && record.data == b"\r" => {
@@ -11088,6 +11428,8 @@ async fn claude_multi_question_capture_exposes_every_tab_to_mobile() {
                 );
             }
             crate::pty_capture::CaptureDirection::Input => {}
+            // Fixture replays carry no emulator replies.
+            crate::pty_capture::CaptureDirection::Reply => {}
         }
     }
     assert_eq!(answers, 3, "capture must hold two answers and the submit");
@@ -11519,10 +11861,7 @@ fn question_suppress_resolves_from_agent_config() {
         !hook_instrumented_for(&agents, Some("codex")),
         "explicit false"
     );
-    assert!(
-        !hook_instrumented_for(&agents, Some("gemini")),
-        "no override"
-    );
+    assert!(!hook_instrumented_for(&agents, Some("agy")), "no override");
     assert!(!hook_instrumented_for(&agents, None), "no agent type");
 }
 
@@ -11730,65 +12069,6 @@ fn cc_no_bullet_not_tool_call() {
     assert!(!is_cc_tool_call_header("plain text"));
 }
 
-// ── process_kitty_actions ───────────────────────────────────────
-
-#[test]
-fn process_kitty_actions_empty_is_noop() {
-    let state = crate::state::tests_support::make_test_app_state();
-    let sid = "kitty-empty";
-    process_kitty_actions(&[], sid, &state);
-    assert!(
-        !state.session_maps.kitty_states.contains_key(sid),
-        "empty action list must not allocate per-session kitty state"
-    );
-}
-
-#[test]
-fn process_kitty_actions_push_pop_query_tracks_flag_stack() {
-    let state = crate::state::tests_support::make_test_app_state();
-    let sid = "kitty-stack";
-
-    // Two pushes: current flags follow the top of the stack.
-    process_kitty_actions(&[KittyAction::Push(1), KittyAction::Push(5)], sid, &state);
-    assert_eq!(
-        state
-            .session_maps
-            .kitty_states
-            .get(sid)
-            .unwrap()
-            .lock()
-            .current_flags(),
-        5
-    );
-
-    // Pop returns to the first pushed value.
-    process_kitty_actions(&[KittyAction::Pop], sid, &state);
-    assert_eq!(
-        state
-            .session_maps
-            .kitty_states
-            .get(sid)
-            .unwrap()
-            .lock()
-            .current_flags(),
-        1
-    );
-
-    // Query with no live PTY session must not panic (writer path is skipped)
-    // and must leave the flag stack untouched.
-    process_kitty_actions(&[KittyAction::Query], sid, &state);
-    assert_eq!(
-        state
-            .session_maps
-            .kitty_states
-            .get(sid)
-            .unwrap()
-            .lock()
-            .current_flags(),
-        1
-    );
-}
-
 // ── cleanup_session ─────────────────────────────────────────────
 
 #[test]
@@ -11804,10 +12084,6 @@ fn cleanup_session_clears_transient_session_maps() {
         sid.to_string(),
         Mutex::new(crate::state::VtLogBuffer::new(24, 80, 1000)),
     );
-    state
-        .session_maps
-        .kitty_states
-        .insert(sid.to_string(), Mutex::new(KittyKeyboardState::new()));
     state
         .session_maps
         .shell_states
@@ -11826,7 +12102,6 @@ fn cleanup_session_clears_transient_session_maps() {
 
     assert!(!state.session_maps.output_buffers.contains_key(sid));
     assert!(!state.grid.vt_log_buffers.contains_key(sid));
-    assert!(!state.session_maps.kitty_states.contains_key(sid));
     assert!(!state.session_maps.shell_states.contains_key(sid));
     assert!(!state.session_maps.last_output_ms.contains_key(sid));
     assert!(!state.session_maps.term_aliases.contains_key(sid));
@@ -12002,9 +12277,9 @@ fn captured_codex_request_user_input_reaches_choice_prompt() {
         if record.direction != crate::pty_capture::CaptureDirection::Output {
             continue;
         }
-        let data = escape.push(&utf8.push(&record.data));
-        let (clean, _) = crate::state::strip_kitty_sequences(&data);
-        processor.process_chunk(&clean, &silence, sid, &state);
+        let data = escape.push(utf8.push(&record.data));
+        let clean: &str = &data;
+        processor.process_chunk(clean, &silence, sid, &state);
         while let Ok(event) = rx.try_recv() {
             if let crate::state::AppEvent::PtyParsed { parsed, .. } = event
                 && parsed.get("type").and_then(serde_json::Value::as_str) == Some("choice-prompt")
@@ -12055,9 +12330,9 @@ fn captured_ego_question_reaches_awaiting_and_full_mobile_choices() {
         if record.direction != crate::pty_capture::CaptureDirection::Output {
             continue;
         }
-        let data = escape.push(&utf8.push(&record.data));
-        let (clean, _) = crate::state::strip_kitty_sequences(&data);
-        processor.process_chunk(&clean, &silence, sid, &state);
+        let data = escape.push(utf8.push(&record.data));
+        let clean: &str = &data;
+        processor.process_chunk(clean, &silence, sid, &state);
         while let Ok(event) = rx.try_recv() {
             crate::state::tests_support::apply_replay_event(&state, &event);
         }
@@ -12126,9 +12401,9 @@ fn captured_ego_answered_selector_does_not_notify_on_submit() {
             answered |= record.data == b"1\r";
             continue;
         }
-        let data = escape.push(&utf8.push(&record.data));
-        let (clean, _) = crate::state::strip_kitty_sequences(&data);
-        processor.process_chunk(&clean, &silence, sid, &state);
+        let data = escape.push(utf8.push(&record.data));
+        let clean: &str = &data;
+        processor.process_chunk(clean, &silence, sid, &state);
         while let Ok(event) = rx.try_recv() {
             crate::state::tests_support::apply_replay_event(&state, &event);
         }
@@ -12211,9 +12486,9 @@ fn captured_ego_question_forms_keep_mobile_answer_controls() {
                 if record.direction != crate::pty_capture::CaptureDirection::Output {
                     continue;
                 }
-                let data = escape.push(&utf8.push(&record.data));
-                let (clean, _) = crate::state::strip_kitty_sequences(&data);
-                processor.process_chunk(&clean, &silence, sid, &state);
+                let data = escape.push(utf8.push(&record.data));
+                let clean: &str = &data;
+                processor.process_chunk(clean, &silence, sid, &state);
                 while let Ok(event) = rx.try_recv() {
                     crate::state::tests_support::apply_replay_event(&state, &event);
                 }
@@ -12291,9 +12566,9 @@ fn softwrap_1977_question_uses_original_word_boundaries() {
         if record.direction != crate::pty_capture::CaptureDirection::Output {
             continue;
         }
-        let data = escape.push(&utf8.push(&record.data));
-        let (clean, _) = crate::state::strip_kitty_sequences(&data);
-        processor.process_chunk(&clean, &silence, sid, &state);
+        let data = escape.push(utf8.push(&record.data));
+        let clean: &str = &data;
+        processor.process_chunk(clean, &silence, sid, &state);
         while let Ok(event) = rx.try_recv() {
             crate::state::tests_support::apply_replay_event(&state, &event);
         }
@@ -12383,7 +12658,7 @@ fn trace_capture_through_process_chunk(bytes: &[u8], agent_type: Option<&str>) -
     if let Some(agent) = agent_type
         && let Some(mut entry) = state.session_maps.session_states.get_mut(sid)
     {
-        entry.agent_type = Some(agent.to_string());
+        entry.agent_type = Some(agent.into());
     }
     let mut rx = state.event_bus.subscribe();
     let mut cp = ChunkProcessor::new(None, None);
@@ -12397,8 +12672,7 @@ fn trace_capture_through_process_chunk(bytes: &[u8], agent_type: Option<&str>) -
         }
         let utf8_data = utf8_buf.push(&record.data);
         let esc_data = esc_buf.push(&utf8_data);
-        let (kitty_clean, _actions) = crate::state::strip_kitty_sequences(&esc_data);
-        let _ = cp.process_chunk(&kitty_clean, &silence, sid, state.as_ref());
+        let _ = cp.process_chunk(&esc_data, &silence, sid, state.as_ref());
         // Drain per chunk: the bus holds 256 messages and a long capture
         // would otherwise lag and silently drop the evidence.
         let mut this_chunk = Vec::new();
@@ -12505,8 +12779,10 @@ fn chunk_trace_matches_recorded_baseline() {
                 "[(1, [\"shell-state\"]), (3, [\"shell-state\"]), (115, [\"shell-state\"]), \
                  (118, [\"shell-state\"])] shell=Some(1) q=None sig=None alt=false ring=1902"
             }
+            // `progress` comes from the empty-value `OSC 9;4;3;` / `9;4;0;`
+            // in this capture, accepted since #3177-951b.
             "claude-plan-picker.raw" => {
-                "[(0, [\"status-line\", \"shell-state\"])] \
+                "[(0, [\"progress\", \"status-line\", \"shell-state\"])] \
                  shell=Some(1) q=None sig=None alt=false ring=8196"
             }
             "claude-generic-attention.raw" => "[] shell=Some(0) q=None sig=None alt=false ring=59",
@@ -12850,7 +13126,7 @@ fn bench_chunk_path_replay() {
         let sid = "chunk-bench";
         let (state, silence) = chunk_trace_state(sid);
         if let Some(mut entry) = state.session_maps.session_states.get_mut(sid) {
-            entry.agent_type = Some(agent.to_string());
+            entry.agent_type = Some(agent.into());
         }
         let mut rx = state.event_bus.subscribe();
         let mut cp = ChunkProcessor::new(None, None);
@@ -12863,8 +13139,7 @@ fn bench_chunk_path_replay() {
             for chunk in &chunks {
                 let utf8_data = utf8_buf.push(chunk);
                 let esc_data = esc_buf.push(&utf8_data);
-                let (kitty_clean, _) = crate::state::strip_kitty_sequences(&esc_data);
-                let _ = cp.process_chunk(&kitty_clean, &silence, sid, state.as_ref());
+                let _ = cp.process_chunk(&esc_data, &silence, sid, state.as_ref());
             }
             while rx.try_recv().is_ok() {}
         };
@@ -13058,6 +13333,109 @@ mod vt_read_tests {
             .unwrap();
 
         assert_eq!(seen, None);
+    }
+}
+
+#[cfg(test)]
+mod grid_mutation_threading_tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    // A grid mutation that waits for the vt mutex on the thread that called it
+    // stalls the macOS main thread for as long as the reader holds that mutex,
+    // which under an output flood has no bound.
+
+    fn grid_session(
+        state: &Arc<AppState>,
+    ) -> tokio::sync::watch::Receiver<crate::grid_watch::GridWatchFrame> {
+        state.grid.vt_log_buffers.insert(
+            "s1".to_string(),
+            Mutex::new(crate::state::VtLogBuffer::new(24, 80, 1000)),
+        );
+        let tx = crate::grid_watch::new_grid_watch();
+        let rx = tx.subscribe();
+        state.grid.watch.insert("s1".to_string(), tx);
+        rx
+    }
+
+    /// Poll `call` once on a fresh caller thread while this thread holds the
+    /// session's vt lock, then release it and let the call finish. Returns
+    /// whether the first poll came back before the lock was released, and the
+    /// call's result.
+    fn first_poll_under_held_lock<F, Fut>(state: &Arc<AppState>, call: F) -> (bool, Fut::Output)
+    where
+        F: FnOnce(Arc<AppState>) -> Fut + Send + 'static,
+        Fut: Future + Send + 'static,
+        Fut::Output: Send + 'static,
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let vt = state.grid.vt_log_buffers.get("s1").unwrap();
+        let held = vt.lock();
+        let (polled_tx, polled_rx) = std::sync::mpsc::channel();
+        let caller_state = Arc::clone(state);
+        let caller = std::thread::spawn(move || {
+            let mut call = Box::pin(call(caller_state));
+            let first = {
+                let _runtime = handle.enter();
+                call.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            };
+            polled_tx.send(first).unwrap();
+            handle.block_on(call)
+        });
+        // Outer hang bound only: a correct call returns from its first poll at
+        // once, a blocking one never does while the lock is held.
+        let returned = polled_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
+        drop(held);
+        drop(vt);
+        let output = caller.join().unwrap();
+        (returned, output)
+    }
+
+    // Catches: `terminal_request_frame` taking the vt lock inline on the caller.
+    #[test]
+    fn request_frame_does_not_block_the_caller_while_vt_is_held() {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let mut rx = grid_session(&state);
+        rx.mark_unchanged();
+        let (returned, result) = first_poll_under_held_lock(&state, |state| async move {
+            grid_full_frame(&state, "s1".to_string()).await
+        });
+        assert!(returned, "the caller waited for the vt lock");
+        assert_eq!(result, Ok(true));
+        assert!(
+            rx.has_changed().unwrap(),
+            "the full frame must be published once the lock is released"
+        );
+    }
+
+    // Catches: `terminal_scroll` taking the vt lock inline on the caller.
+    #[test]
+    fn scroll_does_not_block_the_caller_while_vt_is_held() {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let _rx = grid_session(&state);
+        let (returned, result) = first_poll_under_held_lock(&state, |state| async move {
+            grid_scroll(&state, "s1".to_string(), 1).await
+        });
+        assert!(returned, "the caller waited for the vt lock");
+        assert_eq!(result, Ok(true));
+    }
+
+    // Catches: a missing session reported as a grid the route answers 200 for.
+    #[tokio::test]
+    async fn grid_mutations_on_a_missing_session_report_no_grid() {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        assert_eq!(grid_full_frame(&state, "nope".to_string()).await, Ok(false));
+        assert_eq!(grid_scroll(&state, "nope".to_string(), 1).await, Ok(false));
     }
 }
 
@@ -13528,6 +13906,7 @@ mod grid_delivery_tests {
     /// wall time also includes reader, ticker and watch-task scheduling on CI.
     #[test]
     fn input_echo_reaches_grid_before_animation_floor() {
+        use frame_priority::{FrameSend, frame_send};
         let priority = frame_priority::InputFramePriority::default();
         let submitted = std::time::Instant::now();
         priority.arm(submitted);
@@ -13540,18 +13919,22 @@ mod grid_delivery_tests {
             let floor_pending = now.duration_since(submitted).as_millis() < floor as u128;
             assert!(floor_pending, "the test must exercise an active rate floor");
             for periodic in [false, true] {
-                assert!(
-                    !grid_send_must_wait(false, floor_pending, periodic, request.ready_at <= now),
+                assert_ne!(
+                    frame_send(false, floor_pending, periodic, Some(request), now),
+                    FrameSend::Wait,
                     "ready echo was deferred: typing={typing}, periodic={periodic}"
                 );
-                assert!(grid_send_must_wait(false, floor_pending, periodic, false));
+                assert_eq!(
+                    frame_send(false, floor_pending, periodic, None, now),
+                    FrameSend::Wait
+                );
             }
         }
         // Spurious wakes cannot accelerate bulk output, while a normal tick
         // without a pending floor and a protocol expiry must still publish.
-        assert!(grid_send_must_wait(false, false, false, false));
-        assert!(!grid_send_must_wait(false, false, true, false));
-        assert!(!grid_send_must_wait(true, true, false, false));
+        assert_eq!(frame_send(false, false, false, None, now), FrameSend::Wait);
+        assert_ne!(frame_send(false, false, true, None, now), FrameSend::Wait);
+        assert_ne!(frame_send(true, true, false, None, now), FrameSend::Wait);
     }
 
     /// Catches: the real reader/ticker losing input echo during sustained output.
@@ -13766,6 +14149,54 @@ mod grid_delivery_tests {
             },
         );
         (gate, received)
+    }
+
+    /// Catches a deep copy into the watch when desktop also receives the frame.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn desktop_and_watch_keep_frame_order_and_watch_keeps_producer_allocation() {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let sid = "desktop-watch-shared-frame";
+        let mut watch = grid_session(&state, sid);
+        let (gate, desktop) = subscribe_a_frozen_webview(&state, sid);
+        let mut seq = watch.borrow_and_update().seq;
+
+        let first = cut_frame(&state, sid, "first");
+        let second = cut_frame(&state, sid, "\r\nsecond");
+        assert!(first.order < second.order);
+        assert_ne!(first.bytes, second.bytes);
+        let mut watch_kept_allocation = [false; 2];
+        for (index, frame) in [first, second].into_iter().enumerate() {
+            let order = frame.order;
+            let producer_ptr = frame.bytes.as_ptr();
+            let expected = frame.bytes.clone();
+            send_grid_frame(&state, sid, frame);
+
+            assert!(watch.has_changed().unwrap());
+            seq += 1;
+            {
+                let watched = watch.borrow_and_update();
+                let received = desktop.lock();
+                assert_eq!((watched.order, watched.seq), (order, seq));
+                assert_eq!(watched.frame.as_ref(), expected.as_slice());
+                assert_eq!(received.len(), index + 1);
+                assert_eq!(received[index], expected);
+
+                let watch_ptr = watched.frame.as_ptr();
+                let desktop_ptr = received[index].as_ptr();
+                watch_kept_allocation[index] = watch_ptr == producer_ptr;
+                // Report the desktop copy without making it a requirement.
+                println!(
+                    "frame {index}: watch shares producer={}, desktop shares producer={}, desktop shares watch={}",
+                    watch_kept_allocation[index],
+                    desktop_ptr == producer_ptr,
+                    desktop_ptr == watch_ptr,
+                );
+            }
+            assert!(gate.ack(gate.epoch(), (index + 1) as u64));
+        }
+
+        assert_eq!(watch_kept_allocation, [true, true]);
     }
 
     /// How long the browser is watched for while the desktop never acks.
@@ -14102,20 +14533,20 @@ mod grid_delivery_tests {
 
 // ---------------------------------------------------------------------
 // Critic tests for #1312-3ba6: the live-prompt window widened from 3 to 4 rows
-// is shared with Gemini, and the paste-placeholder probe reads 8 bottom rows.
+// is shared with agy, and the paste-placeholder probe reads 8 bottom rows.
 // ---------------------------------------------------------------------
 
 #[test]
-fn gemini_quote_four_rows_above_the_bottom_is_not_a_ready_prompt() {
+fn agy_quote_four_rows_above_the_bottom_is_not_a_ready_prompt() {
     // catches: the widened 4-row window lets a markdown quote in history read
-    // as the live Gemini composer, flipping a working agent to Ready.
+    // as the live agy composer, flipping a working agent to Ready.
     let screen: Vec<String> = ["> quoted user prose", "output a", "output b", "output c"]
         .iter()
         .map(|s| s.to_string())
         .collect();
 
     assert_eq!(
-        detect_gemini_screen_activity(&screen),
+        detect_agy_screen_activity(&screen),
         AgentScreenActivity::Unknown
     );
 }
@@ -14221,8 +14652,8 @@ async fn replay_claude_askuser_esc(
         if record.direction == crate::pty_capture::CaptureDirection::Output {
             let data = utf8.push(&record.data);
             let data = escape.push(&data);
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
-            processor.process_chunk(&clean, &silence, sid, &state);
+            let clean: &str = &data;
+            processor.process_chunk(clean, &silence, sid, &state);
             // The declined-result branch reads the awaiting state the accumulator
             // owns. On a current-thread runtime it applies nothing until the test
             // yields, so a replay that never yields sees no question to release.
@@ -14266,8 +14697,8 @@ async fn claude_2839_escape_retires_question_tool_and_idles() {
         if record.direction == crate::pty_capture::CaptureDirection::Output {
             let data = utf8.push(&record.data);
             let data = escape.push(&data);
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
-            processor.process_chunk(&clean, &silence, sid, &state);
+            let clean: &str = &data;
+            processor.process_chunk(clean, &silence, sid, &state);
             for _ in 0..200 {
                 if state.session_maps.session_state_events.depth() == 0 {
                     break;
@@ -14780,7 +15211,7 @@ fn submit_paths_do_not_toast_when_captured_codex_turn_already_reached_a_question
         .map(|record| record.data.clone())
         .collect();
 
-    for path in ["brief", "queued_input", "lifecycle_wake", "mail_notice"] {
+    for path in ["brief", "queued_input"] {
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
         let sid = format!("captured-confirmation-{path}");
         agent_session(&state, &sid, SHELL_IDLE);
@@ -14819,8 +15250,7 @@ fn submit_paths_do_not_toast_when_captured_codex_turn_already_reached_a_question
         );
         let injection = match path {
             "brief" => crate::state::PendingInjection::initial_prompt(&text),
-            "queued_input" => crate::state::PendingInjection::user_command(&text),
-            _ => crate::state::PendingInjection::notice(&text),
+            _ => crate::state::PendingInjection::user_command(&text),
         };
         state
             .pending_injections
@@ -15009,8 +15439,8 @@ fn replay_oracle_all_committed_tcap_preserves_chunk_decisions() {
     let mut manifest = Vec::new();
     for fixture in fixtures {
         let agent = [
-            "claude", "codex", "grok", "goose", "opencode", "gemini", "pi", "amp", "cursor",
-            "droid", "ego",
+            "claude", "codex", "grok", "goose", "opencode", "agy", "pi", "amp", "cursor", "droid",
+            "ego",
         ]
         .into_iter()
         .find(|agent| {
@@ -15072,8 +15502,8 @@ fn replay_oracle_all_committed_tcap_preserves_chunk_decisions() {
             }
             let text = utf8.push(&record.data);
             let escaped = escapes.push(&text);
-            let (clean, _) = crate::state::strip_kitty_sequences(&escaped);
-            let _ = cp.process_chunk(&clean, &silence, sid, &state);
+            let clean: &str = &escaped;
+            let _ = cp.process_chunk(clean, &silence, sid, &state);
             loop {
                 match rx.try_recv() {
                     Ok(event) => {
@@ -15119,6 +15549,145 @@ fn replay_oracle_all_committed_tcap_preserves_chunk_decisions() {
         );
     }
     crate::replay_oracle::assert_golden(std::path::Path::new("corpus.jsonl"), &manifest);
+}
+
+thread_local! {
+    pub(super) static OSC_TITLE_ALLOCATION: std::cell::Cell<*const u8> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Catches a copy between the parsed OSC title and the shared app event.
+#[test]
+fn osc_title_publication_keeps_the_parsed_allocation() {
+    let state = crate::state::tests_support::make_test_app_state();
+    let sid = "osc-title-allocation";
+    agent_session(&state, sid, SHELL_IDLE);
+    state
+        .grid
+        .vt_log_buffers
+        .insert(sid.into(), Mutex::new(VtLogBuffer::new(24, 80, 1000)));
+    let silence = state.session_maps.silence_states.get(sid).unwrap().clone();
+    let mut processor = ChunkProcessor::new(None, None);
+    // An owned bus receiver may clone independently of the OSC handoff.
+    let mut events = state.event_bus.subscribe_shared();
+    OSC_TITLE_ALLOCATION.with(|slot| slot.set(std::ptr::null()));
+    processor.process_chunk("\x1b]0;Build status\x07", &silence, sid, &state);
+
+    let original = OSC_TITLE_ALLOCATION.with(|slot| slot.replace(std::ptr::null()));
+    assert!(!original.is_null(), "expected a parsed OSC title");
+    let event = std::iter::from_fn(|| events.try_recv().ok())
+        .find(|item| matches!(&item.event, crate::state::AppEvent::PtyTitle { .. }))
+        .expect("expected a title on the shared bus");
+    let crate::state::AppEvent::PtyTitle { session_id, title } = &event.event else {
+        unreachable!("the matching event is a title");
+    };
+    assert_eq!(session_id, sid);
+    assert_eq!(title, "Build status");
+    assert_eq!(
+        title.as_ptr(),
+        original,
+        "the title allocation was replaced"
+    );
+}
+
+/// Catches copying watcher text before it reaches the shared event bus.
+#[test]
+fn watcher_line_publication_keeps_original_text_for_shared_receivers() {
+    let state = crate::state::tests_support::make_test_app_state();
+    let mut first = state.event_bus.subscribe_shared();
+    let mut second = state.event_bus.subscribe_shared();
+    let sid = "watcher-line-allocation";
+    let lines = vec![crate::output_watchers::WatcherLine {
+        text: "Build finished".to_owned(),
+        matched_ids: vec!["plugin/build".to_owned()],
+    }];
+    let original_text = lines[0].text.as_ptr();
+
+    emit_watcher_lines(&state, sid, lines);
+
+    let first = first
+        .try_recv()
+        .expect("first receiver must see the watcher batch");
+    let second = second
+        .try_recv()
+        .expect("second receiver must see the watcher batch");
+    assert!(Arc::ptr_eq(&first, &second));
+    let crate::state::AppEvent::PluginWatcherLines { session_id, lines } = &first.event else {
+        panic!("expected a watcher batch on the shared bus");
+    };
+    assert_eq!(session_id, sid);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].text, "Build finished");
+    assert_eq!(lines[0].matched_ids, ["plugin/build"]);
+    assert_eq!(lines[0].text.as_ptr(), original_text);
+}
+
+/// Catches copying or changing watcher lines on the owned receive path.
+#[test]
+fn watcher_line_publication_preserves_payload_for_two_owned_receivers() {
+    let state = crate::state::tests_support::make_test_app_state();
+    let mut first = state.event_bus.subscribe();
+    let mut second = state.event_bus.subscribe();
+    let sid = "watcher-line-owned";
+    let lines = vec![crate::output_watchers::WatcherLine {
+        text: "Build finished ".to_owned(),
+        matched_ids: vec!["plugin/build".to_owned()],
+    }];
+    let original_text = lines[0].text.as_ptr();
+
+    emit_watcher_lines(&state, sid, lines);
+
+    let received = [
+        first.try_recv().expect("first owned watcher batch"),
+        second.try_recv().expect("second owned watcher batch"),
+    ];
+    let batches = received.each_ref().map(|event| {
+        let crate::state::AppEvent::PluginWatcherLines { session_id, lines } = event else {
+            panic!("expected an owned watcher batch");
+        };
+        assert_eq!(session_id, sid);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Build finished ");
+        assert_eq!(lines[0].matched_ids, ["plugin/build"]);
+        assert_eq!(lines[0].text.as_ptr(), original_text);
+        lines
+    });
+    assert!(Arc::ptr_eq(batches[0], batches[1]));
+}
+
+/// Catches a wrong desktop watcher event name or a changed JSON field.
+#[cfg(feature = "settings-ipc-test")]
+#[test]
+fn desktop_watcher_lines_emits_the_expected_event_and_payload() {
+    use crate::output_watchers::WatcherLine;
+    use tauri::Listener;
+
+    let app = tauri::test::mock_builder()
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let listener = app.listen_any("pty-watcher-lines-watcher-wire", move |event| {
+        tx.send(event.payload().to_owned()).unwrap();
+    });
+    let lines = [
+        WatcherLine {
+            text: "Build finished ".into(),
+            matched_ids: vec!["client/build".into(), "client/all".into()],
+        },
+        WatcherLine {
+            text: "No Rust match".into(),
+            matched_ids: vec![],
+        },
+    ];
+    emit_desktop_watcher_lines(app.handle(), "watcher-wire", &lines).unwrap();
+    let payload = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("expected the session-specific desktop watcher event");
+    app.unlisten(listener);
+    assert_eq!(
+        payload.as_bytes(),
+        br#"{"session_id":"watcher-wire","lines":[{"text":"Build finished ","matched_ids":["client/build","client/all"]},{"text":"No Rust match","matched_ids":[]}]}"#,
+    );
 }
 
 /// Catches: OSC titles only emit on AppHandle, leaving headless remote tabs named shell.
@@ -15350,12 +15919,12 @@ mod identity_provenance {
     #[cfg(unix)]
     fn set_identity(state: &AppState, sid: &str, agent: Option<&str>, from_run_config: bool) {
         let mut s = state.session_maps.session_states.get_mut(sid).unwrap();
-        s.agent_type = agent.map(str::to_string);
+        s.agent_type = agent.map(Arc::from);
         s.agent_type_from_run_config = from_run_config;
     }
 
     #[cfg(unix)]
-    fn identity(state: &AppState, sid: &str) -> Option<String> {
+    fn identity(state: &AppState, sid: &str) -> Option<Arc<str>> {
         state
             .session_maps
             .session_states
@@ -15434,7 +16003,7 @@ mod preset_identity {
     use crate::test_support::ForegroundIdentityProbe;
 
     #[cfg(unix)]
-    fn flags(state: &AppState, sid: &str) -> (Option<String>, bool, bool) {
+    fn flags(state: &AppState, sid: &str) -> (Option<Arc<str>>, bool, bool) {
         let s = state.session_maps.session_states.get(sid).unwrap();
         (
             s.agent_type.clone(),
@@ -15444,7 +16013,7 @@ mod preset_identity {
     }
 
     #[cfg(unix)]
-    fn restore(state: &AppState, sid: &str, f: (Option<String>, bool, bool)) {
+    fn restore(state: &AppState, sid: &str, f: (Option<Arc<str>>, bool, bool)) {
         let mut s = state.session_maps.session_states.get_mut(sid).unwrap();
         s.agent_type = f.0;
         s.agent_type_from_run_config = f.1;
@@ -15584,7 +16153,7 @@ mod shell_identity {
     use super::*;
     use crate::test_support::ForegroundIdentityProbe;
 
-    type Flags = (Option<String>, bool, bool);
+    type Flags = (Option<Arc<str>>, bool, bool);
 
     /// Run one `refresh_session_agent` per foreground name, carrying the identity
     /// provenance across the replaced probe PTYs. Returns the stored flags after
@@ -15726,8 +16295,8 @@ fn recorded_claude_stop_hooks_keep_public_session_working_with_pending_choices()
         }
         let text = utf8.push(&record.data);
         let escaped = escapes.push(&text);
-        let (clean, _) = crate::state::strip_kitty_sequences(&escaped);
-        processor.process_chunk(&clean, &silence, sid, &state);
+        let clean: &str = &escaped;
+        processor.process_chunk(clean, &silence, sid, &state);
         while let Ok(event) = events.try_recv() {
             crate::state::tests_support::apply_replay_event(&state, &event);
             if let crate::state::AppEvent::PtyParsed { parsed, .. } = event {
@@ -15931,6 +16500,8 @@ fn ego_followup_turn_is_not_completed_by_previous_turn_suggest() {
                     mid_turn_two = state.session_state_with_shell(sid);
                 }
             }
+            // Fixture replays carry no emulator replies.
+            crate::pty_capture::CaptureDirection::Reply => {}
         }
     }
     let working = mid_turn_two.expect("turn two produced output before its own suggest");
@@ -15989,6 +16560,8 @@ fn ego_followup_turn_own_suggest_still_declares_completion() {
                     }
                 }
             }
+            // Fixture replays carry no emulator replies.
+            crate::pty_capture::CaptureDirection::Reply => {}
         }
     }
     assert_eq!(suggests_seen, 2, "capture holds turn two's own suggest row");
@@ -16170,8 +16743,8 @@ fn assert_recorded_claude_suggestions(
         }
         let text = utf8.push(&record.data);
         let escaped = escapes.push(&text);
-        let (clean, _) = crate::state::strip_kitty_sequences(&escaped);
-        processor.process_chunk(&clean, &silence, sid, &state);
+        let clean: &str = &escaped;
+        processor.process_chunk(clean, &silence, sid, &state);
         while let Ok(event) = events.try_recv() {
             crate::state::tests_support::apply_replay_event(&state, &event);
         }
@@ -16377,8 +16950,8 @@ async fn captured_claude_narrow_question_remains_answerable() {
         if record.direction == crate::pty_capture::CaptureDirection::Output {
             let data = utf8.push(&record.data);
             let data = escape.push(&data);
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
-            processor.process_chunk(&clean, &silence, sid, &state);
+            let clean: &str = &data;
+            processor.process_chunk(clean, &silence, sid, &state);
         }
     }
     assert!(
@@ -16624,8 +17197,8 @@ async fn captured_claude_preview_exports_shared_question_controls() {
         if record.direction == crate::pty_capture::CaptureDirection::Output {
             let data = utf8.push(&record.data);
             let data = escape.push(&data);
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
-            processor.process_chunk(&clean, &silence, sid, &state);
+            let clean: &str = &data;
+            processor.process_chunk(clean, &silence, sid, &state);
         }
     }
     assert!(
@@ -16689,9 +17262,9 @@ fn windows_conpty_recorded_hook_state_roundtrip() {
             let mut transitions = Vec::new();
             let mut previous = false;
             for chunk in chunks {
-                let data = escape.push(&utf8.push(chunk));
-                let (clean, _) = crate::state::strip_kitty_sequences(&data);
-                processor.process_chunk(&clean, &silence, sid, &state);
+                let data = escape.push(utf8.push(chunk));
+                let clean: &str = &data;
+                processor.process_chunk(clean, &silence, sid, &state);
                 while let Ok(event) = receiver.try_recv() {
                     crate::state::tests_support::apply_replay_event(&state, &event);
                     let session = state.session_maps.session_states.get(sid).unwrap();
@@ -16747,9 +17320,9 @@ fn captured_pi_modal_completion_retracts_the_accumulated_wait() {
         if record.direction != crate::pty_capture::CaptureDirection::Output {
             continue;
         }
-        let data = escape.push(&utf8.push(&record.data));
-        let (clean, _) = crate::state::strip_kitty_sequences(&data);
-        processor.process_chunk(&clean, &silence, sid, &state);
+        let data = escape.push(utf8.push(&record.data));
+        let clean: &str = &data;
+        processor.process_chunk(clean, &silence, sid, &state);
         while let Ok(event) = receiver.try_recv() {
             crate::state::tests_support::apply_replay_event(&state, &event);
             let waiting = state
@@ -16907,11 +17480,9 @@ print('\nCURSOR-RESULT:' + reply.hex() + ':' + str(elapsed))
         match reader.read(&mut bytes) {
             Ok(0) => break,
             Ok(count) => {
-                let data = escapes.push(&utf8.push(&bytes[..count]));
+                let data = escapes.push(utf8.push(&bytes[..count]));
                 output.push_str(&data);
-                let (clean, actions) = strip_kitty_sequences(&data);
-                process_kitty_actions(&actions, session_id, &state);
-                processor.process_chunk(&clean, &silence, session_id, &state);
+                processor.process_chunk(&data, &silence, session_id, &state);
             }
             // Linux reports the final slave close as EIO; macOS returns EOF.
             Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
@@ -16970,9 +17541,9 @@ async fn claude_permission_answer_before_tool_result_allows_next_permission() {
     for record in capture.records {
         match record.direction {
             crate::pty_capture::CaptureDirection::Output => {
-                let data = escapes.push(&utf8.push(&record.data));
-                let (clean, _) = crate::state::strip_kitty_sequences(&data);
-                processor.process_chunk(&clean, &silence, sid, &state);
+                let data = escapes.push(utf8.push(&record.data));
+                let clean: &str = &data;
+                processor.process_chunk(clean, &silence, sid, &state);
                 tokio::task::yield_now().await;
             }
             crate::pty_capture::CaptureDirection::Input => {
@@ -16984,6 +17555,8 @@ async fn claude_permission_answer_before_tool_result_allows_next_permission() {
                     break;
                 }
             }
+            // Fixture replays carry no emulator replies.
+            crate::pty_capture::CaptureDirection::Reply => {}
         }
     }
     assert!(
@@ -17102,9 +17675,9 @@ async fn replay_recorded_question(
                 std::str::from_utf8(&record.data).unwrap(),
             );
         } else {
-            let data = escapes.push(&utf8.push(&record.data));
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
-            processor.process_chunk(&clean, &silence, sid, state);
+            let data = escapes.push(utf8.push(&record.data));
+            let clean: &str = &data;
+            processor.process_chunk(clean, &silence, sid, state);
             tokio::task::yield_now().await;
         }
     }
@@ -17591,7 +18164,7 @@ fn completion_only_notify_keeps_working_adapter_available() {
 // held busy, so queued mail and submits wait for the child (#3064-3141); or
 // the child stops showing as working; or final settlement never returns idle.
 #[test]
-fn recorded_ego_owned_child_shows_working_and_accepts_input_after_parent_turn() {
+fn recorded_ego_owned_child_shows_idle_and_accepts_input_after_parent_turn() {
     use base64::Engine;
     let capture =
         crate::pty_capture::decode_capture(&agent_prompt_fixture("ego-owned-child-2930.tcap"))
@@ -17628,9 +18201,9 @@ fn recorded_ego_owned_child_shows_working_and_accepts_input_after_parent_turn() 
         if record.direction != crate::pty_capture::CaptureDirection::Output {
             continue;
         }
-        let escaped = escapes.push(&utf8.push(&record.data));
-        let (clean, _) = crate::state::strip_kitty_sequences(&escaped);
-        processor.process_chunk(&clean, &silence, sid, &state);
+        let escaped = escapes.push(utf8.push(&record.data));
+        let clean: &str = &escaped;
+        processor.process_chunk(clean, &silence, sid, &state);
         while let Ok(event) = events.try_recv() {
             crate::state::tests_support::apply_replay_event(&state, &event);
         }
@@ -17664,8 +18237,12 @@ fn recorded_ego_owned_child_shows_working_and_accepts_input_after_parent_turn() 
             );
             assert_eq!(
                 snapshot.agent_state.as_deref(),
-                Some("working"),
-                "record {index}: the owned child still runs"
+                Some("idle"),
+                "record {index}: ready composer reports idle (#3185-fa22)"
+            );
+            assert!(
+                snapshot.background_work,
+                "record {index}: the owned child stays published for suspend safety"
             );
             assert!(
                 should_inject_now(&state, sid),
@@ -17764,5 +18341,108 @@ fn recorded_codex_interrupt_releases_native_busy() {
             .unwrap()
             .turn_epoch,
         1
+    );
+}
+
+/// Cursor visibility the next emitted grid frame carries (header byte 6, bit 0).
+fn frame_cursor_visible(state: &AppState, session_id: &str) -> bool {
+    let frame = state
+        .grid
+        .vt_log_buffers
+        .get(session_id)
+        .expect("session grid")
+        .lock()
+        .serialize_full_frame();
+    frame[6] & 0x01 != 0
+}
+
+/// An agent CLI mid-redraw: it hid the cursor (DECTCEM) and parked it inside
+/// its status text, as a recorded Claude redraw did at row 8, column 69.
+fn hidden_cursor_grid() -> VtLogBuffer {
+    let mut vt = VtLogBuffer::new(24, 80, 1000);
+    vt.process(b"\x1b[?25l\x1b[9;1H  Reverting temporary include in core_tests.r\x1b[9;47H");
+    vt
+}
+
+/// Catches: desktop input forcing CSI ?25h into the grid, so TUIC paints its
+/// cursor bar where the CLI parked its hidden cursor (story 3179-2006).
+#[cfg(all(unix, feature = "desktop"))]
+#[tokio::test]
+async fn desktop_input_keeps_the_child_hidden_cursor_hidden() {
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    let sid = "hidden-cursor-desktop-input";
+    insert_recording_session(&state, sid);
+    state
+        .grid
+        .vt_log_buffers
+        .insert(sid.into(), Mutex::new(hidden_cursor_grid()));
+
+    write_pty_parts_off_thread(state.clone(), sid.into(), vec!["x".into()])
+        .await
+        .unwrap();
+    let after_input = frame_cursor_visible(&state, sid);
+    // The child still owns visibility: its own ?25h shows the cursor.
+    state
+        .grid
+        .vt_log_buffers
+        .get(sid)
+        .unwrap()
+        .lock()
+        .process(b"\x1b[?25h");
+    let after_child_show = frame_cursor_visible(&state, sid);
+    close_pty_core(&state, sid, false);
+
+    assert!(!after_input, "desktop input showed a cursor the child hid");
+    assert!(after_child_show, "the child's ?25h must show the cursor");
+}
+
+/// Catches: the silence timer's inferred busy→idle forcing CSI ?25h into the
+/// grid while the CLI keeps its cursor hidden (story 3179-2006).
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn inferred_idle_keeps_the_child_hidden_cursor_hidden() {
+    tokio::time::pause();
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    let sid = "hidden-cursor-inferred-idle";
+    agent_session(&state, sid, SHELL_BUSY);
+    {
+        let mut session = state.session_maps.session_states.get_mut(sid).unwrap();
+        session.agent_type = Some("codex".into());
+        session.background_probe_satisfied_turn_epoch = Some(session.turn_epoch);
+    }
+    state
+        .grid
+        .vt_log_buffers
+        .insert(sid.into(), Mutex::new(hidden_cursor_grid()));
+    let silence = state.session_maps.silence_states.get(sid).unwrap().clone();
+    {
+        let mut silence = silence.lock();
+        let settled = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        silence.last_output_at = settled;
+        silence.last_chunk_at = settled;
+        silence.screen_ready_pending_since = Some(settled);
+        silence.cached_screen_activity = AgentScreenActivity::Ready;
+    }
+
+    let running = Arc::new(AtomicBool::new(true));
+    spawn_silence_timer(silence, running.clone(), sid.into(), state.clone());
+    tokio::task::yield_now().await;
+    tokio::time::advance(SILENCE_CHECK_INTERVAL + std::time::Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    running.store(false, Ordering::Release);
+
+    assert_eq!(
+        state
+            .session_maps
+            .shell_states
+            .get(sid)
+            .unwrap()
+            .load(Ordering::Acquire),
+        SHELL_IDLE,
+        "setup: the timer must infer the idle transition"
+    );
+    assert!(
+        !frame_cursor_visible(&state, sid),
+        "inferred idle showed a cursor the child hid"
     );
 }

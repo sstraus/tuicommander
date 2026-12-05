@@ -286,6 +286,21 @@ impl SecretStore {
         }
         Ok(result)
     }
+    /// A stored secret, for the Rust side that types it into a page. It must never
+    /// reach an MCP argument, result or log.
+    pub(crate) fn value(&self, name: &str) -> Option<Zeroizing<String>> {
+        self.inner.lock().values.get(name).map(|v| v.value.clone())
+    }
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&self, name: &str, value: &str) {
+        self.inner.lock().values.insert(
+            name.into(),
+            FormValue {
+                value: Zeroizing::new(value.into()),
+                kind: FieldKind::Password,
+            },
+        );
+    }
     pub(crate) fn mask(&self, text: &str) -> String {
         self.masker().mask(text)
     }

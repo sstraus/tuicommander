@@ -22,7 +22,7 @@ fn append(path: &Path, line: &str) {
     writeln!(f, "{line}").expect("write");
 }
 
-fn texts(updates: &[Value]) -> Vec<String> {
+fn texts(updates: &[Arc<Value>]) -> Vec<String> {
     updates
         .iter()
         .map(|u| u["content"]["text"].as_str().unwrap_or_default().to_owned())
@@ -45,7 +45,7 @@ fn view_log_behind_the_ring_returns_snapshot_not_silent_gap() {
     assert_eq!(updates.len(), 2, "only what the client has not seen");
     let (reset, updates) = log.since(Some(log.epoch), log.next_seq);
     assert!(!reset);
-    assert_eq!(updates, [] as [serde_json::Value; 0]);
+    assert_eq!(updates, [] as [std::sync::Arc<serde_json::Value>; 0]);
 }
 
 #[test]
@@ -64,8 +64,40 @@ fn view_log_is_bounded_by_bytes_too() {
     for n in 0..50 {
         log.push(update(n));
     }
-    assert!(log.bytes <= 200 + 64, "kept {} bytes", log.bytes);
-    assert!(log.entries.len() < 50);
+    let (reset, retained) = log.since(Some(log.epoch), 0);
+    let first = log.first_seq;
+    let expected: usize = (first..50).map(|n| update(n).to_string().len()).sum();
+    assert!(reset && first > 0);
+    assert_eq!(retained.len() as u64, 50 - first);
+    assert_eq!(log.bytes, expected);
+    assert!(expected <= 200);
+    assert!(expected + update(first - 1).to_string().len() > 200);
+}
+
+// Catches duplicate Value allocation during replay or an Arc changing the wire shape.
+#[test]
+fn view_log_snapshots_share_entries_and_keep_the_wire_shape() {
+    let mut log = ViewLog::new(MAX_LOG_ENTRIES, MAX_LOG_BYTES);
+    log.push(update(1));
+    let (reset, updates) = log.since(None, 0);
+    assert!(Arc::ptr_eq(&updates[0], &log.since(None, 0).1[0]));
+    let snapshot = ChatViewSnapshot {
+        epoch: log.epoch,
+        next_seq: log.next_seq,
+        reset,
+        updates,
+        unknown_rows: 0,
+        malformed_rows: 0,
+        pending_texts: vec![],
+    };
+    assert_eq!(
+        serde_json::to_value(snapshot).unwrap(),
+        json!({
+            "epoch": log.epoch, "nextSeq": 1, "reset": true,
+            "updates": [{"sessionUpdate": "agent_message_chunk", "n": 1}],
+            "unknownRows": 0, "malformedRows": 0, "pendingTexts": []
+        })
+    );
 }
 
 /// `/clear` and `/resume` start a new session file. Two conversations in one
@@ -185,8 +217,13 @@ fn queued_human_prompts_survive_full_load_and_incremental_tail() {
     let mut full = View::for_agent(Agent::Claude, path.clone(), 100, usize::MAX);
     full.advance(TAIL_WINDOW_BYTES).unwrap();
     assert_eq!(
-        full.log.since(None, 0).1,
-        expected,
+        full.log
+            .since(None, 0)
+            .1
+            .iter()
+            .map(Arc::as_ref)
+            .collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>(),
         "full load lost queued human prompt"
     );
     std::fs::write(&path, "").unwrap();
@@ -197,8 +234,13 @@ fn queued_human_prompts_survive_full_load_and_incremental_tail() {
         tail.advance(TAIL_WINDOW_BYTES).unwrap();
     }
     assert_eq!(
-        tail.log.since(None, 0).1,
-        expected,
+        tail.log
+            .since(None, 0)
+            .1
+            .iter()
+            .map(Arc::as_ref)
+            .collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>(),
         "live tail lost or duplicated queued human prompt"
     );
     assert!(
@@ -250,7 +292,7 @@ fn view_reads_a_grok_transcript_and_resets_when_the_agent_changes() {
     assert_eq!(
         updates
             .iter()
-            .filter(|u| u["sessionUpdate"] == "tool_call")
+            .filter(|u| u["sessionUpdate"] == "tool_call_update" && u.get("title").is_some())
             .count(),
         7
     );

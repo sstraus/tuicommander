@@ -28,6 +28,10 @@ export function useFileBrowser() {
 		await invoke("write_file", { repoPath, file, content });
 	}
 
+	async function createFile(repoPath: string, file: string): Promise<void> {
+		await invoke("create_file", { repoPath, file });
+	}
+
 	async function createDirectory(repoPath: string, dir: string): Promise<void> {
 		await invoke("create_directory", { repoPath, dir });
 	}
@@ -106,6 +110,7 @@ export function useFileBrowser() {
 		searchFiles,
 		readFile,
 		writeFile,
+		createFile,
 		createDirectory,
 		deletePath,
 		renamePath,

@@ -4,6 +4,7 @@
 {"record":2,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":3,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":4,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":5,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
 {"record":5,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":6,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":7,"event":{"type":"shell-state","state":"busy","agent_type":"claude"}}
@@ -16,6 +17,7 @@
 {"record":14,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":16,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":17,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":18,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
 {"record":18,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":19,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":20,"event":{"type":"status-line","task_name":"Whirring","full_line":"✳ Whirring… (running UserPromptSubmit hooks… 0/4 · 0s)","time_info":null,"token_info":null,"_turn_epoch":0}}
@@ -115,6 +117,7 @@
 {"record":108,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":109,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":110,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":111,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
 {"record":111,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":112,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":113,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
@@ -122,6 +125,7 @@
 {"record":116,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":118,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":120,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":121,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
 {"record":121,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":122,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":123,"event":{"type":"status-line","task_name":"Recombobulating","full_line":"· Recombobulating… (running UserPromptSubmit hooks… 0/4 · 0s)","time_info":null,"token_info":null,"_turn_epoch":0}}
@@ -162,6 +166,7 @@
 {"record":153,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":154,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":155,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":156,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
 {"record":156,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":157,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":158,"state":{"shell":2,"agent":"completed","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}

@@ -196,4 +196,18 @@ mod tests {
             assert_eq!(value["error"], text, "{name}");
         }
     }
+
+    // Catches: the browser run list action is unmapped or requires an execution host just to read history.
+    #[tokio::test]
+    async fn neutral_transport_lists_project_runs_without_an_installed_host() {
+        let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+        let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let path = project.path().canonicalize().unwrap();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let (status, value) =
+            post_neutral(&state, &path, serde_json::json!({"action":"list_runs"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value, serde_json::json!({"type":"runs","value":[]}));
+    }
 }

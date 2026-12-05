@@ -17,9 +17,16 @@ async fn repo_add_persists_workspace_and_preserves_repeat_registration() {
     assert_eq!(saved["repoOrder"], serde_json::json!([path]));
     assert_eq!(saved["repos"][&path]["isGitRepo"], false);
     assert_eq!(saved["repos"][&path]["activeWorkspaceId"], "shell");
+    // Catches: a backend-only writer announcing without the paired settings notice,
+    // or under two generations, so clients read the document twice per write.
+    let generation = match events.try_recv().unwrap() {
+        crate::state::AppEvent::RepositoriesChanged { generation } => generation,
+        other => panic!("expected repositories-changed, got {other:?}"),
+    };
     assert!(matches!(
         events.try_recv().unwrap(),
-        crate::state::AppEvent::RepositoriesChanged
+        crate::state::AppEvent::SettingsChanged(notice)
+            if notice.generation == generation && notice.section == "repositories_registration"
     ));
     assert_eq!(
         saved["repos"][&path]["workspaces"]["shell"]["worktreePath"],

@@ -15,6 +15,23 @@ impl NativeClipboard {
         self.0.lock().take();
     }
 
+    /// Blocking text write for callers already off the async path.
+    pub(crate) fn set_text_blocking(&self, text: &str) -> Result<(), String> {
+        let mut clipboard = self.0.lock();
+        if clipboard.is_none() {
+            *clipboard = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+        }
+        clipboard
+            .as_mut()
+            .expect("clipboard initialized")
+            .set_text(text)
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn read_text(&self) -> Result<String, String> {
+        self.run(|clipboard| clipboard.get_text()).await
+    }
+
     async fn run<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error> + Send + 'static,

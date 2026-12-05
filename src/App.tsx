@@ -374,10 +374,11 @@ const App: Component = () => {
 		setWorktreeCleanupStepStatuses({});
 		setWorktreeCleanupStepErrors({});
 		setWorktreeCleanupStepNotes({});
-		await executeCleanup({
+		const cleaned = await executeCleanup({
 			repoPath: ctx.repoPath,
 			workspaceId: ctx.workspaceId,
 			branchName: ctx.branchName,
+			isCrossRepository: githubStore.getBranchPrData(ctx.repoPath, ctx.branchName)?.is_cross_repository,
 			baseBranch: ctx.baseBranch,
 			steps: steps.map((s) => ({ id: s.id, checked: s.checked })),
 			worktreeAction: worktreeCleanupAction(),
@@ -392,6 +393,11 @@ const App: Component = () => {
 			onStepNote: (id, note) => setWorktreeCleanupStepNotes((prev) => ({ ...prev, [id]: note })),
 			closeTerminalsForBranch: gitOps.closeTerminalsForBranch,
 		});
+		// A failed step keeps the dialog open so its error stays visible; Skip dismisses it.
+		if (!cleaned) {
+			setWorktreeCleanupExecuting(false);
+			return;
+		}
 		// Brief delay so user sees final statuses
 		setTimeout(() => {
 			setWorktreeCleanupExecuting(false);
@@ -526,7 +532,7 @@ const App: Component = () => {
 	};
 
 	/** Open a file path from terminal output — .md/.mdx in MD viewer, others in internal editor */
-	const handleOpenFilePath = (absolutePath: string, line?: number, col?: number) => {
+	const handleOpenFilePath = (absolutePath: string, line?: number, col?: number, openingRepoPath?: string) => {
 		// Scoped to the repo that owns the PATH. It used to relativize against the
 		// active worktree, so a path printed by an agent working in another repo
 		// opened as a tab filed under whichever repo the user happened to be on.
@@ -537,6 +543,7 @@ const App: Component = () => {
 			},
 			line,
 			col,
+			openingRepoPath,
 		);
 	};
 
@@ -861,7 +868,7 @@ const App: Component = () => {
 							getNewAgentMenuItems={() => {
 								const target = gitOps.resolveNewTabTarget();
 								if (!target) return [];
-								return terminalContextMenus.buildSidebarAgentMenuItems(target.repoPath, target.branchName, true);
+								return terminalContextMenus.buildNewTabAgentMenuItems(target.repoPath, target.branchName);
 							}}
 							onReorder={(from, to) => {
 								const activeRepo = repositoriesStore.getActive();
@@ -871,6 +878,7 @@ const App: Component = () => {
 							}}
 							onDetachTab={handleDetachTab}
 							onReattachTab={handleReattachTab}
+							onUnsplit={splitPanes.resetLayout}
 							onFocusDetachedTab={handleFocusDetachedTab}
 							getWorktreeTargets={gitOps.getWorktreeTargets}
 							onMoveToWorktree={gitOps.moveTerminalToWorktree}

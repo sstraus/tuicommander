@@ -16,6 +16,7 @@ interface BrowserRecognition {
 	continuous: boolean;
 	interimResults: boolean;
 	onresult: ((event: { results: ArrayLike<RecognitionResult> }) => void) | null;
+	onaudiostart: (() => void) | null;
 	onerror: ((event: { error: string }) => void) | null;
 	onend: (() => void) | null;
 	start(): void;
@@ -74,6 +75,9 @@ export function useBrowserDictation(options: {
 		sessionId: string | null;
 		firstResult: boolean;
 		errorLogged: boolean;
+		startedAt: number;
+		stopRequestedAtMs: number | null;
+		audioStarted: boolean;
 		sequence: number;
 	} | null = null;
 
@@ -88,6 +92,9 @@ export function useBrowserDictation(options: {
 			recording: !!recognition,
 			discarding,
 			code,
+			...(event === "end" || event === "error"
+				? { stopRequestedAtMs: take.stopRequestedAtMs, audioStarted: take.audioStarted }
+				: {}),
 		});
 	}
 
@@ -140,7 +147,7 @@ export function useBrowserDictation(options: {
 	}
 
 	function release() {
-		if (recognition) recognition.onresult = recognition.onerror = recognition.onend = null;
+		if (recognition) recognition.onaudiostart = recognition.onresult = recognition.onerror = recognition.onend = null;
 		recognition = null;
 		markRecording(false);
 		trace("ownership-release");
@@ -168,6 +175,7 @@ export function useBrowserDictation(options: {
 	function toggle() {
 		if (recognition) {
 			if (discarding) return;
+			if (take) take.stopRequestedAtMs ??= Math.round(performance.now() - take.startedAt);
 			try {
 				recognition.stop();
 			} catch (error) {
@@ -183,6 +191,9 @@ export function useBrowserDictation(options: {
 				sessionId: options.sessionId(),
 				firstResult: false,
 				errorLogged: false,
+				startedAt: performance.now(),
+				stopRequestedAtMs: null,
+				audioStarted: false,
 				sequence: 0,
 			};
 			discarding = false;
@@ -201,6 +212,9 @@ export function useBrowserDictation(options: {
 			current.lang = language;
 			current.continuous = true;
 			current.interimResults = true;
+			current.onaudiostart = () => {
+				if (recognition === current && take) take.audioStarted = true;
+			};
 			current.onresult = (event) => {
 				if (recognition !== current) return;
 				if (take && !take.firstResult) {

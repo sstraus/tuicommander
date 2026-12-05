@@ -108,7 +108,10 @@ function createRemoteAcpStore() {
 			if (revisions.get(key) === revision) revisions.set(key, revision + 1);
 			remove(key, requestId);
 		} catch (error) {
-			appLogger.debug("ai-chat", "Remote interaction response failed", error);
+			// The card stays so the user can retry; say why nothing happened.
+			const message = error instanceof Error ? error.message : String(error);
+			appLogger.error("ai-chat", `Remote interaction response failed: ${message}`);
+			toastsStore.add(`[${entry.name}] Could not send your answer`, message, "error");
 		}
 	}
 	return {

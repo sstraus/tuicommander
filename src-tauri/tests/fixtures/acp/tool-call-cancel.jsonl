@@ -1,0 +1,14 @@
+// ACP v2 tool_call/cancel as ego 0.4.21 serves it (ego crates/ego-acp/tests/it/v2_updates.rs): params {sessionId, toolCallId}, an empty result when the exec is stopped, -32602 for an unknown or final call. The prompt ends normally: the turn goes on. Envelope moved to v2 (initialize v2, the prompt reply binds a message, an idle state_update ends the turn) by hand until Step 11 (3237) regenerates every fixture from a real ego v2 run.
+{"step":"expect","method":"initialize","params":{"protocolVersion":2},"capture":"init"}
+{"step":"respond","to":"init","result_file":"ego-0.4.21-v2-initialize.json"}
+{"step":"expect","method":"session/new","capture":"new"}
+{"step":"respond","to":"new","result":{"sessionId":"01932d5e-0000-7000-8000-0000000000aa","configOptions":[]}}
+{"step":"expect","method":"session/prompt","capture":"prompt"}
+{"step":"notify","method":"session/update","params":{"sessionId":"01932d5e-0000-7000-8000-0000000000aa","update":{"sessionUpdate":"state_update","state":"running","background":[]}}}
+{"step":"respond","to":"prompt","result":{"messageId":"01a22480-b96e-7522-b7ea-42fe304636ff"}}
+{"step":"expect","method":"tool_call/cancel","params":{"sessionId":"01932d5e-0000-7000-8000-0000000000aa","toolCallId":"01a19689-1bf0-7072-9288-09a374ab2a64"},"capture":"cancel"}
+{"step":"respond","to":"cancel","result":{}}
+{"step":"expect","method":"tool_call/cancel","params":{"sessionId":"01932d5e-0000-7000-8000-0000000000aa","toolCallId":"not-a-call"},"capture":"unknown"}
+{"step":"error","to":"unknown","code":-32602,"message":"tool call not-a-call is not a running exec"}
+{"step":"notify","method":"session/update","params":{"sessionId":"01932d5e-0000-7000-8000-0000000000aa","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[]}}}
+{"step":"await_stdin_eof"}

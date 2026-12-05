@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
@@ -94,7 +95,8 @@ it("keeps the collapsed tool row while using Claude Bash descriptions and non-Cl
 it("hides the exact inbox wake and leaves other notices and quoted text alone", () => {
 	const notice = chat([{ id: "n", kind: "user", text: "[TUIC] message available — read it with: agent action=inbox" }]);
 	expect(notice.container.querySelector('[aria-label="Chat transcript"]')?.textContent).toBe("");
-	expect(notice.container.querySelector('[aria-label="Chat transcript"]')?.children).toHaveLength(0);
+	// Rows live in the transcript's content wrapper, which the bottom-follow ResizeObserver watches.
+	expect(notice.container.querySelector('[aria-label="Chat transcript"]')?.firstElementChild?.children).toHaveLength(0);
 	cleanup();
 	const { getAllByRole, container } = chat([
 		{ id: "i1", kind: "user", text: "[Request interrupted by user for tool use]" },
@@ -166,6 +168,59 @@ it("keeps an earlier answer's DOM node when the transcript grows, while the last
 	const roots = container.querySelectorAll("#markdown-content");
 	expect(roots[0]).toBe(before);
 	expect(roots[1].textContent).toContain("Second answer, longer.");
+});
+
+// Catches: a running turn drawing each status line as an answer card that the next tool call
+// demotes again (the text jumps 16px in and out), or a marked answer losing its card while busy.
+it("keeps unmarked trailing text out of the card until the turn stops working", async () => {
+	const [busy, setBusy] = createSignal(true);
+	const [entries, setEntries] = createSignal<AcpTranscriptEntry[]>([
+		{ id: "u", kind: "user", text: "Do it" },
+		{ id: "t", kind: "tool", call: { toolCallId: "t", title: "Bash: make", status: "completed" } },
+		{ id: "s", kind: "agent", text: "Final full validation once." },
+	]);
+	const { container } = render(() => (
+		<Transcript entries={entries} busy={busy} emptyMessage="Empty" terminalAgent="claude" />
+	));
+	await Promise.resolve();
+	expect(container.textContent).toContain("Final full validation once.");
+	expect(container.querySelector("[data-answer-card]")).toBeNull();
+	setBusy(false);
+	expect(container.querySelector("[data-answer-card]")?.textContent).toContain("Final full validation once.");
+	setBusy(true);
+	setEntries([...entries().slice(0, 2), { id: "s", kind: "agent", text: "💬 Done already." }]);
+	expect(container.querySelector("[data-answer-card]")?.textContent).toContain("Done already.");
+});
+
+// Catches: the hover-only action row reserving a blank line under every one-line status message,
+// or overlapping text on touch screens where the actions are always visible.
+it.each([false, true])("takes status-message actions out of the flow on desktop only (mobile=%s)", async (mobile) => {
+	const css = readFileSync("src/components/AIChatPanel/AIChatPanel.module.css", "utf8");
+	const style = document.createElement("style");
+	style.textContent = (css.replace(/\/\*[\s\S]*?\*\//g, "").match(/[^{}]+\{[^{}]*\}/g) ?? [])
+		.filter((rule) => rule.trim().startsWith(".messageList[data-terminal-chat]"))
+		.map((rule) => rule.replace(/:global\((.*)\)/g, "$1"))
+		.join("\n");
+	document.head.append(style);
+	try {
+		const { container } = render(() => (
+			<Transcript
+				entries={() => [
+					{ id: "s", kind: "agent", text: "Now M5 edit:" },
+					{ id: "t", kind: "tool", call: { toolCallId: "t", title: "Edit: a.go", status: "completed" } },
+				]}
+				busy={() => false}
+				emptyMessage="Empty"
+				terminalAgent="claude"
+				mobile={mobile}
+			/>
+		));
+		const actions = container.querySelector("[data-intermediate] > .replyActions");
+		expect(actions).not.toBeNull();
+		expect(getComputedStyle(actions!).position === "absolute").toBe(!mobile);
+	} finally {
+		style.remove();
+	}
 });
 
 // Settle the shared UI persistence owner imported by the control utilities.

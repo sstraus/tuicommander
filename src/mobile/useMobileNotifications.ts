@@ -63,6 +63,16 @@ export function useMobileNotifications(sessions: Accessor<SessionInfo[]>, isSess
 					busySince: nowBusy ? (prev?.busySince ?? Date.now()) : null,
 				};
 
+				// A pending deferred completion is stale once the agent is working again,
+				// waiting for the user or failed (mirrors the desktop hook).
+				if (nowBusy || now.awaiting || now.error) {
+					const pending = deferredTimers.get(s.session_id);
+					if (pending) {
+						clearTimeout(pending);
+						deferredTimers.delete(s.session_id);
+					}
+				}
+
 				if (prev && audible && !isSilenced(s)) {
 					// Question: wasn't awaiting, now is
 					if (!prev.awaiting && now.awaiting) {

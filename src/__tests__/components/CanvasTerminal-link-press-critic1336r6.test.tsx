@@ -178,7 +178,7 @@ describe("CanvasTerminal link context menu, critic 1336 round 6", () => {
 		rightPress(OSC8_COL);
 		await waitFor(() => expect(openItems()).toHaveLength(1));
 		openItems()[0].click();
-		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/other.md", undefined, undefined));
+		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/other.md", undefined, undefined, undefined));
 	});
 
 	// Catches: the mouseup that ends a macOS ctrl+click (mousedown button 0 → contextmenu → mouseup)

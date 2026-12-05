@@ -43,6 +43,7 @@ import { remoteConnectionsStore } from "../../../stores/remoteConnections";
 import { repositoriesStore } from "../../../stores/repositories";
 import { settingsStore } from "../../../stores/settings";
 import { type ConfigDefaults, settingsExpertStore } from "../../../stores/settingsExpert";
+import { toastsStore } from "../../../stores/toasts";
 import { isTauri, rpc } from "../../../transport";
 import { onClickKeyDown } from "../../../utils/a11y";
 import { buildEnvFromEntries, findDuplicateEnvKeys } from "../../../utils/envVars";
@@ -60,6 +61,7 @@ import { Button } from "../../ui/Button";
 import { Input } from "../../ui/Input";
 import { Select } from "../../ui/Select";
 import { Switch } from "../../ui/Switch";
+import { Textarea } from "../../ui/Textarea";
 import { ContextualHelp } from "../ContextualHelp";
 import { ExpertSetting } from "../ExpertSetting";
 import { MachineSelector } from "../MachineSelector";
@@ -232,6 +234,7 @@ const AddConfigForm: Component<{
 	const [command, setCommand] = createSignal(AGENTS[props.agentType].binary);
 	const [args, setArgs] = createSignal("");
 	const [model, setModel] = createSignal("");
+	const [usageNote, setUsageNote] = createSignal("");
 	const [envVars, setEnvVars] = createSignal<Array<{ key: string; value: string }>>([]);
 
 	// Cross-agent duplicate name detection (case-insensitive). AddConfigForm
@@ -265,6 +268,7 @@ const AddConfigForm: Component<{
 			command: command().trim() || AGENTS[props.agentType].binary,
 			args: splitRawArgs(args()),
 			model: model().trim() || undefined,
+			when_to_use: usageNote().trim() ? usageNote() : undefined,
 			env: buildEnvFromEntries(envVars()),
 			is_default: false,
 		};
@@ -338,6 +342,18 @@ const AddConfigForm: Component<{
 					onInput={(e) => setModel(e.currentTarget.value)}
 				/>
 			</div>
+			<div class={a.formRow}>
+				<label class={a.editorFieldLabel} for={`new-${editorId}-usage-note`}>
+					When to use (optional)
+				</label>
+				<Textarea
+					data-setting-id="agents.agents.{key}.run_configs.{name}.when_to_use"
+					class={a.formInput}
+					id={`new-${editorId}-usage-note`}
+					value={usageNote()}
+					onInput={(e) => setUsageNote(e.currentTarget.value)}
+				/>
+			</div>
 			{/* Env vars section */}
 			<div class={a.envVarsSection}>
 				<div class={a.envVarsHeader}>
@@ -406,6 +422,7 @@ const RunConfigRow: Component<{
 	const [editCommand, setEditCommand] = createSignal("");
 	const [editArgs, setEditArgs] = createSignal("");
 	const [editModel, setEditModel] = createSignal("");
+	const [editUsageNote, setEditUsageNote] = createSignal("");
 	let menuRef: HTMLDivElement | undefined;
 
 	const cmdPreview = () => {
@@ -426,6 +443,7 @@ const RunConfigRow: Component<{
 		setEditCommand(props.config.command);
 		setEditArgs(props.config.args.join(" "));
 		setEditModel(props.config.model ?? "");
+		setEditUsageNote(props.config.when_to_use ?? "");
 		setEditingConfig(true);
 		setMenuOpen(false);
 	};
@@ -456,6 +474,7 @@ const RunConfigRow: Component<{
 			command: editCommand().trim() || props.config.command,
 			args: splitRawArgs(editArgs()),
 			model: editModel().trim() || undefined,
+			when_to_use: editUsageNote().trim() ? editUsageNote() : undefined,
 		};
 		await configStore.updateRunConfig(props.agentType, props.index, updated);
 		setEditingConfig(false);
@@ -637,6 +656,18 @@ const RunConfigRow: Component<{
 							placeholder="Model (optional)"
 							value={editModel()}
 							onInput={(e) => setEditModel(e.currentTarget.value)}
+						/>
+					</div>
+					<div class={a.formRow}>
+						<label class={a.editorFieldLabel} for={`edit-${editorId}-usage-note`}>
+							When to use (optional)
+						</label>
+						<Textarea
+							data-setting-id="agents.agents.{key}.run_configs.{name}.when_to_use"
+							class={a.formInput}
+							id={`edit-${editorId}-usage-note`}
+							value={editUsageNote()}
+							onInput={(e) => setEditUsageNote(e.currentTarget.value)}
 						/>
 					</div>
 					<div class={a.formRow}>
@@ -897,7 +928,7 @@ const AgentRow: Component<{
 	// Availability comes from the machine whose configuration this row edits.
 	const supportsHooks = () => HOOK_SUPPORT[props.agentType] && hookState() != null && hookState() !== "unsupported";
 	const supportsLaunchSignals = () => supportsHooks() && (props.agentType === "claude" || props.agentType === "codex");
-	const supportsGlobalHooks = () => ["codex", "gemini", "grok", "opencode", "pi"].includes(props.agentType);
+	const supportsGlobalHooks = () => ["codex", "agy", "grok", "opencode", "pi"].includes(props.agentType);
 
 	/**
 	 * The MCP bridge is installed on this machine only.
@@ -950,6 +981,7 @@ const AgentRow: Component<{
 			await loadHookState();
 		} catch (err) {
 			appLogger.error("config", `Hook instrumentation toggle failed for ${props.agentType}`, err);
+			toastsStore.add("Hook setting failed", String(err), "error", true);
 		} finally {
 			setHookLoading(false);
 		}
@@ -964,6 +996,7 @@ const AgentRow: Component<{
 			configStore.syncNativeStatusSignals(props.agentType, next);
 		} catch (err) {
 			appLogger.error("config", `Native status signal toggle failed for ${props.agentType}`, err);
+			toastsStore.add("Status signal setting failed", String(err), "error", true);
 		} finally {
 			setHookLoading(false);
 		}
@@ -992,6 +1025,7 @@ const AgentRow: Component<{
 			await loadMcpStatus();
 		} catch (err) {
 			appLogger.error("config", `MCP toggle failed for ${props.agentType}`, err);
+			toastsStore.add("MCP setting failed", String(err), "error", true);
 		} finally {
 			setMcpLoading(false);
 		}
@@ -1006,6 +1040,7 @@ const AgentRow: Component<{
 			}
 		} catch (err) {
 			appLogger.error("config", `Failed to open config for ${props.agentType}`, err);
+			toastsStore.add("Could not open agent config", String(err), "error", true);
 		}
 	};
 

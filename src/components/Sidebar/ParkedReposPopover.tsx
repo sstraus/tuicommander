@@ -7,6 +7,8 @@ import s from "./Sidebar.module.css";
 export interface ParkedReposPopoverProps {
 	onClose: () => void;
 	onUnpark: (repoPath: string) => void;
+	/** Removes the repository from TUIC after confirmation; nothing on disk is deleted. */
+	onRemove: (repoPath: string) => void;
 }
 
 export const ParkedReposPopover: Component<ParkedReposPopoverProps> = (props) => {
@@ -79,6 +81,20 @@ export const ParkedReposPopover: Component<ParkedReposPopoverProps> = (props) =>
 									stroke-linecap="round"
 									stroke-linejoin="round"
 								/>
+							</svg>
+						</Button>
+						<Button
+							size="compact"
+							variant="ghost"
+							class={`${s.parkedPopoverUnpark} ${s.parkedPopoverRemove}`}
+							onClick={() => props.onRemove(repo.path)}
+							aria-label={`Remove ${repo.displayName}`}
+							data-tooltip="Remove repository"
+							data-tooltip-pos="bottom"
+							data-tooltip-align="right"
+						>
+							<svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+								<path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
 							</svg>
 						</Button>
 					</div>

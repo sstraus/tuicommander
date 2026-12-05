@@ -24,6 +24,7 @@ use crate::mcp_proxy::stdio_client::StdioMcpClient;
 use crate::mcp_upstream_config::{FilterMode, UpstreamMcpServer, UpstreamTransport};
 use dashmap::DashMap;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -174,6 +175,14 @@ impl CircuitBreaker {
         }
         false
     }
+
+    /// A failed recovery probe of a `Failed` upstream: it stays exhausted and
+    /// waits out another Failed backoff. Only a successful probe resets it.
+    fn record_failed_recovery(&self) {
+        let mut s = self.state.lock();
+        s.failure_count = 0;
+        s.open_until = Some(Instant::now() + Duration::from_millis(CB_FAILED_MS as u64));
+    }
 }
 
 /// Per-upstream call metrics (lock-free counters).
@@ -254,7 +263,7 @@ pub(crate) struct UpstreamRegistry {
     entries: DashMap<String, Arc<UpstreamEntry>>,
     pub(crate) settings_publisher: parking_lot::RwLock<crate::settings::changes::Publisher>,
     /// Broadcast bus for emitting upstream status change events (optional).
-    event_bus: parking_lot::RwLock<Option<tokio::sync::broadcast::Sender<crate::state::AppEvent>>>,
+    event_bus: parking_lot::RwLock<Option<crate::app_event_bus::AppEventBus>>,
     /// MCP tools_changed signal — fired when upstream tool availability changes.
     mcp_tools_tx: parking_lot::RwLock<Option<tokio::sync::broadcast::Sender<()>>>,
     /// OAuth flow orchestrator. Stored as `Weak` to avoid an `Arc` cycle since
@@ -326,10 +335,7 @@ impl UpstreamRegistry {
     }
 
     /// Wire the event bus so status changes emit SSE events.
-    pub(crate) fn set_event_bus(
-        &self,
-        bus: tokio::sync::broadcast::Sender<crate::state::AppEvent>,
-    ) {
+    pub(crate) fn set_event_bus(&self, bus: crate::app_event_bus::AppEventBus) {
         *self.event_bus.write() = Some(bus);
     }
 
@@ -555,7 +561,7 @@ impl UpstreamRegistry {
         prefixed_name: &str,
         args: Value,
     ) -> Result<Value, String> {
-        self.proxy_tool_call_for_repo(prefixed_name, args, None)
+        self.proxy_tool_call_for_repo(prefixed_name, Cow::Owned(args), None)
             .await
             .map_err(|error| error.message)
     }
@@ -566,7 +572,7 @@ impl UpstreamRegistry {
     pub(crate) async fn proxy_tool_call_for_repo(
         &self,
         prefixed_name: &str,
-        args: Value,
+        args: Cow<'_, Value>,
         allowed_upstreams: Option<&[String]>,
     ) -> Result<Value, ProxyCallError> {
         let (upstream_name, tool_name) = split_prefixed_name(prefixed_name)?;
@@ -1095,18 +1101,41 @@ fn apply_filter(tool_name: &str, config: &UpstreamMcpServer) -> bool {
     }
 }
 
+/// Take the exclusive lock, repeat the handshake and retry the call once.
+async fn reconnect_and_retry(
+    rwlock: &tokio::sync::RwLock<HttpMcpClient>,
+    tool_name: &str,
+    args: &Value,
+    original: String,
+) -> Result<Value, UpstreamError> {
+    let mut guard = rwlock.write().await;
+    if let Err(ie) = guard.initialize().await {
+        // Surface the original error class too, but preserve NeedsOAuth if it surfaced on reconnect.
+        return match ie {
+            UpstreamError::NeedsOAuth { www_authenticate } => {
+                Err(UpstreamError::NeedsOAuth { www_authenticate })
+            }
+            other => Err(UpstreamError::Other(format!(
+                "Upstream reconnect failed: {other} (original: {original})"
+            ))),
+        };
+    }
+    guard.call_tool(tool_name, args).await
+}
+
 /// Dispatch a tool call to the concrete client type.
 async fn dispatch_tool_call(
     client: &UpstreamClient,
     tool_name: &str,
-    args: Value,
+    args: Cow<'_, Value>,
 ) -> Result<Value, UpstreamError> {
     match client {
         UpstreamClient::Http(rwlock) => {
+            let args = args.as_ref();
             // Try with read lock first — allows concurrent tool calls
             let result = {
                 let guard = rwlock.read().await;
-                guard.call_tool(tool_name, args.clone()).await
+                guard.call_tool(tool_name, args).await
             };
             match result {
                 Ok(val) => Ok(val),
@@ -1114,35 +1143,22 @@ async fn dispatch_tool_call(
                     Err(UpstreamError::NeedsOAuth { www_authenticate })
                 }
                 Err(UpstreamError::AuthFailed) => Err(UpstreamError::AuthFailed),
-                Err(UpstreamError::Other(e_str)) => {
-                    if e_str.contains("400")
-                        || e_str.contains("connection")
-                        || e_str.contains("session")
-                    {
-                        // Reconnectable error — take exclusive lock for initialize + retry
-                        let mut guard = rwlock.write().await;
-                        if let Err(ie) = guard.initialize().await {
-                            // Surface the original error class too, but preserve NeedsOAuth if it surfaced on reconnect.
-                            return match ie {
-                                UpstreamError::NeedsOAuth { www_authenticate } => {
-                                    Err(UpstreamError::NeedsOAuth { www_authenticate })
-                                }
-                                other => Err(UpstreamError::Other(format!(
-                                    "Upstream reconnect failed: {other} (original: {e_str})"
-                                ))),
-                            };
-                        }
-                        guard.call_tool(tool_name, args).await
-                    } else {
-                        Err(UpstreamError::Other(e_str))
-                    }
+                // Reconnectable: the server lost the session (decided on the status
+                // code in the client), or the transport dropped.
+                Err(UpstreamError::SessionLost(e_str)) => {
+                    reconnect_and_retry(rwlock, tool_name, args, e_str).await
                 }
+                Err(UpstreamError::Other(e_str)) if e_str.contains("connection") => {
+                    reconnect_and_retry(rwlock, tool_name, args, e_str).await
+                }
+                Err(UpstreamError::Other(e_str)) => Err(UpstreamError::Other(e_str)),
             }
         }
         UpstreamClient::Stdio(mutex) => {
             // StdioMcpClient is sync — clone the Arc and run in a blocking thread.
             let arc = Arc::clone(mutex);
             let tool_name = tool_name.to_string();
+            let args = args.into_owned();
             tokio::task::spawn_blocking(move || {
                 let mut guard = arc
                     .lock()
@@ -1166,7 +1182,7 @@ async fn dispatch_tool_call(
 fn mark_entry_needs_auth(
     entry: &Arc<UpstreamEntry>,
     name: &str,
-    bus: Option<&tokio::sync::broadcast::Sender<crate::state::AppEvent>>,
+    bus: Option<&crate::app_event_bus::AppEventBus>,
 ) {
     {
         let mut status = entry.status.write();
@@ -1193,7 +1209,7 @@ fn mark_entry_needs_auth(
 async fn initialize_entry_with_oauth(
     entry: &Arc<UpstreamEntry>,
     name: &str,
-    bus: Option<&tokio::sync::broadcast::Sender<crate::state::AppEvent>>,
+    bus: Option<&crate::app_event_bus::AppEventBus>,
     flow_mgr: Option<Arc<crate::mcp_oauth::flow::OAuthFlowManager>>,
     tools_tx: Option<&tokio::sync::broadcast::Sender<()>>,
 ) {
@@ -1382,7 +1398,15 @@ async fn run_health_checks(registry: &UpstreamRegistry) {
                 Err(e) => {
                     let e_str = e.to_string();
                     *entry.last_error.write() = Some(e_str.clone());
-                    let exhausted = entry.cb.record_failure();
+                    // A Failed upstream leaves Failed only through a successful
+                    // probe. Treating its failed probe as a fresh failure opened the
+                    // circuit, which re-lists the dead tools (#3169-b29c).
+                    let exhausted = if status == UpstreamStatus::Failed {
+                        entry.cb.record_failed_recovery();
+                        true
+                    } else {
+                        entry.cb.record_failure()
+                    };
                     let new_status = if exhausted {
                         // Only log on first transition to Failed, not on repeated probe failures
                         if status != UpstreamStatus::Failed {
@@ -1425,8 +1449,13 @@ async fn run_health_checks(registry: &UpstreamRegistry) {
 async fn health_check_entry(entry: &UpstreamEntry) -> Result<Vec<UpstreamToolDef>, UpstreamError> {
     match &entry.client {
         UpstreamClient::Http(rwlock) => {
-            let guard = rwlock.read().await;
-            guard.health_check().await
+            let result = rwlock.read().await.health_check().await;
+            match result {
+                // The upstream restarted and forgot the session: repeat the handshake
+                // here, since the circuit and Failed gates keep calls from doing it.
+                Err(UpstreamError::SessionLost(_)) => rwlock.write().await.initialize().await,
+                other => other,
+            }
         }
         UpstreamClient::Stdio(mutex) => {
             let arc = Arc::clone(mutex);
@@ -1721,7 +1750,8 @@ mod tests {
     #[tokio::test]
     async fn health_flap_does_not_signal_tools_changed() {
         let registry = UpstreamRegistry::new();
-        let (bus, mut events) = tokio::sync::broadcast::channel(16);
+        let bus = crate::app_event_bus::AppEventBus::new(16);
+        let mut events = bus.subscribe();
         registry.set_event_bus(bus);
         let (tx, mut rx) = tokio::sync::broadcast::channel::<()>(4);
         registry.set_mcp_tools_tx(tx);
@@ -1756,6 +1786,67 @@ mod tests {
             "Ready → circuit_open leaves tools/list unchanged"
         );
         assert_eq!(registry.aggregated_tools().len(), 1);
+    }
+
+    /// A dead upstream that already reached `Failed` stays `Failed` when its
+    /// recovery probe fails. Catches the failed probe moving it to CircuitOpen,
+    /// which re-lists the dead tools and sends list_changed, and the later
+    /// CircuitOpen → Failed step that removes them again: every ~13 minutes
+    /// Claude Code reported "MCP server disconnected" for all proxied tools.
+    #[tokio::test]
+    async fn failed_upstream_stays_hidden_when_its_recovery_probe_fails() {
+        let registry = UpstreamRegistry::new();
+        let bus = crate::app_event_bus::AppEventBus::new(16);
+        let mut events = bus.subscribe();
+        registry.set_event_bus(bus);
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<()>(16);
+        registry.set_mcp_tools_tx(tx);
+        // Nothing listens on port 1, so every probe fails.
+        let config = http_server_config("dead", "http://127.0.0.1:1/mcp");
+        let client = HttpMcpClient::new(
+            "dead".to_string(),
+            "http://127.0.0.1:1/mcp".to_string(),
+            2,
+            false,
+        );
+        let entry = Arc::new(UpstreamEntry::new(
+            config,
+            UpstreamClient::Http(Box::new(tokio::sync::RwLock::new(client))),
+        ));
+        *entry.tools.write() = vec![make_tool_def("tool")];
+        exhaust(&entry.cb);
+        *entry.status.write() = UpstreamStatus::Failed;
+        registry
+            .entries
+            .insert("dead".to_string(), Arc::clone(&entry));
+
+        // The first probe after the backoff and three further ones.
+        for probe in 1..=4 {
+            entry.cb.state.lock().open_until = Some(Instant::now() - Duration::from_secs(1));
+            run_health_checks(&registry).await;
+            tokio::time::timeout(Duration::from_secs(30), events.recv())
+                .await
+                .unwrap_or_else(|_| panic!("probe {probe} must publish its status"))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                registry.status("dead"),
+                Some(UpstreamStatus::Failed),
+                "probe {probe}: a failed probe must keep the upstream Failed"
+            );
+            assert!(
+                registry.aggregated_tools().is_empty(),
+                "probe {probe}: a Failed upstream must not list its tools"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "probe {probe}: a failed probe must not send list_changed"
+            );
+            assert!(
+                !should_probe(&UpstreamStatus::Failed, &entry.cb),
+                "probe {probe}: the failed probe must re-arm the Failed backoff"
+            );
+        }
     }
 
     /// An upstream that comes back from an open circuit with a different tool
@@ -2188,6 +2279,69 @@ mod tests {
         registry.disconnect_upstream("respawn").unwrap();
     }
 
+    // Catches: the health tick never re-initializing a lost HTTP session, so an
+    // upstream that restarted (404 on the old session) stays Failed forever.
+    #[tokio::test]
+    async fn health_tick_re_initializes_a_session_the_upstream_forgot() {
+        use axum::{
+            Json, http::HeaderMap, http::StatusCode, response::IntoResponse, routing::post,
+        };
+        let app = axum::Router::new().route(
+            "/mcp",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                let id = body["id"].clone();
+                let method = body["method"].as_str().unwrap_or("").to_owned();
+                let session = headers
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                match method.as_str() {
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "initialize" => (
+                        [("mcp-session-id", "fresh")],
+                        Json(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}})),
+                    )
+                        .into_response(),
+                    // The restarted server only knows the session it just issued.
+                    _ if session.as_deref() == Some("fresh") => Json(serde_json::json!({
+                        "jsonrpc":"2.0","id":id,
+                        "result":{"tools":[{"name":"t","inputSchema":{"type":"object"}}]}
+                    }))
+                    .into_response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let registry = UpstreamRegistry::new();
+        let config = http_server_config("restarted", &url);
+        let mut client = HttpMcpClient::new("restarted".to_string(), url, 5, false);
+        client.set_session_id_for_test("stale");
+        let entry = Arc::new(UpstreamEntry::new(
+            config,
+            UpstreamClient::Http(Box::new(tokio::sync::RwLock::new(client))),
+        ));
+        *entry.status.write() = UpstreamStatus::Ready;
+        registry
+            .entries
+            .insert("restarted".to_string(), Arc::clone(&entry));
+
+        run_health_checks(&registry).await;
+        // The probe fails once on the stale session and must repair it in the same tick.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while entry.tools.read().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the probe must re-initialize and list the tools");
+        assert_eq!(registry.status("restarted"), Some(UpstreamStatus::Ready));
+        assert!(entry.last_error.read().is_none());
+    }
+
     #[tokio::test]
     async fn health_check_failure_records_last_error() {
         // Regression: the Err arm of the health check must bind the error, log it,
@@ -2319,7 +2473,8 @@ mod tests {
         registry.connect_upstream(cfg, None).await.unwrap();
         let entry = Arc::clone(registry.entries.get("needs-auth-1").unwrap().value());
 
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let tx = crate::app_event_bus::AppEventBus::new(4);
+        let mut rx = tx.subscribe();
         super::mark_entry_needs_auth(&entry, "needs-auth-1", Some(&tx));
 
         assert_eq!(*entry.status.read(), UpstreamStatus::NeedsAuth);
@@ -2340,7 +2495,8 @@ mod tests {
         let entry = Arc::clone(registry.entries.get("needs-auth-idem").unwrap().value());
         *entry.status.write() = UpstreamStatus::NeedsAuth;
 
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let tx = crate::app_event_bus::AppEventBus::new(4);
+        let mut rx = tx.subscribe();
         super::mark_entry_needs_auth(&entry, "needs-auth-idem", Some(&tx));
 
         // Second call on an already-NeedsAuth entry must be silent.
@@ -2357,7 +2513,8 @@ mod tests {
         let entry = Arc::clone(registry.entries.get("needs-auth-active").unwrap().value());
         *entry.status.write() = UpstreamStatus::Authenticating;
 
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let tx = crate::app_event_bus::AppEventBus::new(4);
+        let mut rx = tx.subscribe();
         super::mark_entry_needs_auth(&entry, "needs-auth-active", Some(&tx));
 
         assert_eq!(*entry.status.read(), UpstreamStatus::Authenticating);
@@ -2426,7 +2583,8 @@ mod tests {
             *entry.status.write() = UpstreamStatus::Authenticating;
         }
 
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let tx = crate::app_event_bus::AppEventBus::new(4);
+        let mut rx = tx.subscribe();
         registry.set_event_bus(tx);
         registry.cancel_authenticating("cancel-auth");
         assert_eq!(registry.status("cancel-auth"), Some(UpstreamStatus::Failed));
@@ -2446,7 +2604,8 @@ mod tests {
         let cfg = http_server_config_disabled("cancel-noop", "http://127.0.0.1:1/mcp");
         registry.connect_upstream(cfg, None).await.unwrap();
         // Default status is Connecting
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let tx = crate::app_event_bus::AppEventBus::new(4);
+        let mut rx = tx.subscribe();
         registry.set_event_bus(tx);
         registry.cancel_authenticating("cancel-noop");
         assert!(rx.try_recv().is_err());
@@ -2521,7 +2680,7 @@ mod tests {
         let err = registry
             .proxy_tool_call_for_repo(
                 "blocked-server__some_tool",
-                serde_json::json!({}),
+                Cow::Owned(serde_json::json!({})),
                 Some(&allowed),
             )
             .await
@@ -2542,7 +2701,11 @@ mod tests {
         // With None allowlist, should NOT reject (will fail at actual call since
         // there's no real upstream, but it should not be a filter error)
         let result = registry
-            .proxy_tool_call_for_repo("any-server__some_tool", serde_json::json!({}), None)
+            .proxy_tool_call_for_repo(
+                "any-server__some_tool",
+                Cow::Owned(serde_json::json!({})),
+                None,
+            )
             .await;
         // Either Ok (unlikely without real server) or Err that's NOT about filtering
         if let Err(e) = result {

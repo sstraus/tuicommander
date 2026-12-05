@@ -290,6 +290,10 @@ use std::path::PathBuf;
 mod repository_registration;
 pub(crate) use repository_registration::register_repository;
 
+#[path = "config_retention.rs"]
+mod retention;
+pub(crate) use retention::RetentionConfig;
+
 #[cfg(test)]
 pub(crate) use tuic_core::config_dir::{
     set_override as set_config_dir_override, without_override as without_config_dir_override,
@@ -735,6 +739,10 @@ pub(crate) struct AuthConfig {
     #[serde(default)]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"service_restart","effect":"Reconfigures the owning service after persistence; a failed apply must report recovery.","operations":["get","set"],"confirmationClass":"execution_authority"}))]
     pub(crate) lan_auth_bypass: bool,
+    /// Require credentials on loopback HTTP connections. Local access is free by default.
+    #[serde(default)]
+    #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Requires HTTP credentials on loopback connections when enabled; remote authentication is unchanged.","operations":["get","set"],"confirmationClass":"execution_authority"}))]
+    pub(crate) require_local_auth: bool,
     #[serde(default = "default_auth_rate_limit_max")]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"service_restart","effect":"Reconfigures the owning service after persistence; a failed apply must report recovery.","operations":["get","set"],"confirmationClass":"network_exposure"}))]
     pub(crate) auth_rate_limit_max: u32,
@@ -759,6 +767,7 @@ impl Default for AuthConfig {
             session_token_exists: false,
             session_token_duration_secs: default_session_token_duration_secs(),
             lan_auth_bypass: false,
+            require_local_auth: false,
             auth_rate_limit_max: default_auth_rate_limit_max(),
             auth_rate_limit_window_secs: default_auth_rate_limit_window_secs(),
         }
@@ -933,6 +942,13 @@ pub(crate) struct AppConfig {
     #[serde(default)]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Allows MCP agents to write work items.","operations":["get","set"],"confirmationClass":"execution_authority"}))]
     pub(crate) mcp_work_item_writes: bool,
+    /// Serve AI Chat's `tuicommander` MCP server to ego over a loopback HTTP
+    /// listener (127.0.0.1, `/mcp` only, one bearer token per ACP connection)
+    /// instead of the default stdio `tuic-bridge`. Off by default; read when
+    /// the service starts (security change confirmed by Boss, story 3236-3918).
+    #[serde(default)]
+    #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"service_restart","effect":"Starts a loopback HTTP MCP listener for AI Chat at the next service start.","operations":["get","set"],"confirmationClass":"execution_authority"}))]
+    pub(crate) ai_chat_mcp_http: bool,
     /// URL patterns every `net:http` plugin may reach without an account,
     /// localhost and LAN included (#2659-b083). Same syntax as a manifest
     /// `allowedUrls` entry. Account requests keep the account host rule.
@@ -1014,6 +1030,10 @@ pub(crate) struct AppConfig {
     #[serde(default = "default_attachment_retention_days")]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Updates attachment retention days for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
     pub(crate) attachment_retention_days: u32,
+    /// Days closed or dead records stay in the databases (0 keeps them forever).
+    #[serde(default)]
+    #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Used by the next database cleanup, at startup or on the daily timer.","operations":["get","set"],"confirmationClass":"ordinary"}))]
+    pub(crate) retention: RetentionConfig,
     #[serde(default)]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Updates services for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
     pub(crate) services: ServicesConfig,
@@ -1240,6 +1260,10 @@ pub(crate) struct AppConfig {
     #[serde(default = "default_true")]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Updates inline blame enabled for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
     pub(crate) inline_blame_enabled: bool,
+    /// Read the github.com token from the gh CLI login when no environment token is set; on by default.
+    #[serde(default = "default_true")]
+    #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Uses the gh CLI login as a GitHub token source before OAuth.","operations":["get","set"],"confirmationClass":"ordinary"}))]
+    pub(crate) github_use_gh_cli: bool,
 }
 
 /// A user-defined launcher for the "Open in" menu. The executable is spawned
@@ -1383,6 +1407,7 @@ impl Default for AppConfig {
             theme: "commander".to_string(),
             mcp_server_enabled: true,
             mcp_work_item_writes: false,
+            ai_chat_mcp_http: false,
             plugin_http_destinations: Vec::new(),
             mcp_call_audit_enabled: default_mcp_call_audit_enabled(),
             mcp_usage_rollup_enabled: true,
@@ -1400,6 +1425,7 @@ impl Default for AppConfig {
             default_font_size: 13,
             attachment_max_bytes: default_attachment_max_bytes(),
             attachment_retention_days: default_attachment_retention_days(),
+            retention: RetentionConfig::default(),
             services: ServicesConfig::default(),
             confirm_before_quit: true,
             close_behavior: Default::default(),
@@ -1450,6 +1476,7 @@ impl Default for AppConfig {
             standby_timeout_minutes: default_standby_timeout(),
             custom_launchers: Vec::new(),
             inline_blame_enabled: true,
+            github_use_gh_cli: true,
         }
     }
 }
@@ -2077,12 +2104,38 @@ pub(crate) struct AgentRunConfig {
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"next_session","effect":"Used when the next session or process starts; existing sessions retain their launch configuration.","operations":["get","set"],"confirmationClass":"ordinary"}))]
     #[schemars(extend("x-choice-resolver" = "agent_models"))]
     pub(crate) model: Option<String>,
+    /// Optional guidance for selecting this launch profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Updates the usage note for this run configuration.","operations":["get","set"],"confirmationClass":"ordinary"}))]
+    pub(crate) when_to_use: Option<String>,
     #[serde(default)]
     #[schemars(extend("x-setting" = {"sensitivity":"secret","apply":"next_session","effect":"Used when the next session or process starts; existing sessions retain their launch configuration.","operations":["get","set_secret","clear_secret"],"confirmationClass":"ordinary"}))]
     pub(crate) env: HashMap<String, String>,
     #[serde(default)]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Updates is default for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
     pub(crate) is_default: bool,
+}
+
+/// Launch-independent fields safe to use in a run configuration summary.
+#[derive(Serialize)]
+pub(crate) struct AgentRunConfigSummary {
+    agent: String,
+    name: String,
+    model: Option<String>,
+    is_default: bool,
+    when_to_use: Option<String>,
+}
+
+impl From<(&str, &AgentRunConfig)> for AgentRunConfigSummary {
+    fn from((agent, profile): (&str, &AgentRunConfig)) -> Self {
+        Self {
+            agent: agent.to_owned(),
+            name: profile.name.clone(),
+            model: profile.model.clone(),
+            is_default: profile.is_default,
+            when_to_use: profile.when_to_use.clone(),
+        }
+    }
 }
 
 pub(crate) const DEFAULT_IDLE_CLOSE_MINUTES: u32 = 15;
@@ -3004,7 +3057,7 @@ where
     {
         let _guard = CONFIG_WRITE_LOCK.lock();
         let _file_lock = self.acquire_file_lock()?;
-        let mut value = load_json_config_from_path(&self.path);
+        let mut value = load_json_config_strict_from_path(&self.path)?;
         let (result, changed) = mutate(&mut value)?;
         if changed {
             self.write_atomic(&value)?;
@@ -3102,14 +3155,22 @@ where
     /// Apply only the fields changed by this caller to the latest locked file.
     /// Arrays are replaced as values; a null delta removes an object key.
     pub(crate) fn save_delta(&self, base: &T, desired: &T) -> Result<(), String> {
+        self.save_delta_changed(base, desired).map(|_| ())
+    }
+
+    /// `save_delta` that reports whether the document on disk changed. An identical
+    /// save returns `false` without rewriting the file.
+    pub(crate) fn save_delta_changed(&self, base: &T, desired: &T) -> Result<bool, String> {
         let base = serde_json::to_value(base).map_err(|e| e.to_string())?;
         let desired = serde_json::to_value(desired).map_err(|e| e.to_string())?;
         let Some(delta) = json_merge_delta(&base, &desired) else {
-            return Ok(());
+            return Ok(false);
         };
         self.update_with(move |latest: &mut T| {
+            let before = serde_json::to_value(&*latest).map_err(|e| e.to_string())?;
             apply_typed_json_merge_delta(latest, &delta)?;
-            Ok(((), true))
+            let changed = serde_json::to_value(&*latest).map_err(|e| e.to_string())? != before;
+            Ok((changed, changed))
         })
     }
 
@@ -3274,6 +3335,7 @@ fn commit_config_change_locked(
     let chat_selection_changed = cached.ai_chat_sessions != next.ai_chat_sessions
         || cached.ai_chat_workspace != next.ai_chat_workspace;
     *state.config.write() = next;
+    crate::github_auth::sync_gh_cli_setting(state);
     if chat_selection_changed {
         crate::ai_chat_selection::publish(state);
     }
@@ -3450,10 +3512,14 @@ fn read_app_config_unlocked_for_version(
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(path = %path.display(), "Could not read config: {e}");
-            return Err(AppConfigReadError::Unreadable(format!(
-                "Could not read {}: {e}",
-                path.display()
-            )));
+            let message = format!("Could not read {}: {e}", path.display());
+            // `InvalidData` (non-UTF-8 bytes) is a property of the file, not a transient
+            // I/O failure: it will never read, so it is as corrupt as unparseable JSON.
+            return Err(if e.kind() == std::io::ErrorKind::InvalidData {
+                AppConfigReadError::Corrupt(message)
+            } else {
+                AppConfigReadError::Unreadable(message)
+            });
         }
     };
     #[cfg(test)]
@@ -3732,7 +3798,11 @@ fn load_app_config_for_version(version: &str) -> AppConfig {
                     ),
                 }
             }
-            (AppConfig::default(), false)
+            // Defaults carry `*_exists = false`, so the save that follows would delete
+            // every vault secret. Read them back so a failed load never wipes the vault.
+            let mut defaults = AppConfig::default();
+            let _ = hydrate_app_config_secrets(&mut defaults);
+            (defaults, false)
         }
     };
     if migrated {
@@ -3770,6 +3840,18 @@ pub(crate) fn save_app_config(config: AppConfig) -> Result<(), String> {
 /// Persist `config`. Precondition: the caller MUST already hold `CONFIG_WRITE_LOCK`
 /// — enforced by the `&ConfigWriteGuard` parameter.
 fn save_app_config_locked(config: AppConfig, guard: &ConfigWriteGuard) -> Result<(), String> {
+    // A failed load hands callers defaults, and boot / persist_session_token / set-password
+    // then save the whole document. Never replace a file that exists but cannot be read.
+    let path = config_dir().join(APP_CONFIG_FILE);
+    if path.exists()
+        && let Err(e) = std::fs::File::open(&path)
+    {
+        tracing::error!(source = "config", path = %path.display(), "Refusing to overwrite unreadable config: {e}");
+        return Err(format!(
+            "Refusing to overwrite unreadable {}: {e}",
+            path.display()
+        ));
+    }
     save_app_config_with(config, |disk_config| {
         ConfigFile::<AppConfig>::new(APP_CONFIG_FILE).write_holding_lock(guard, disk_config)
     })
@@ -3817,9 +3899,10 @@ pub(crate) fn load_ui_prefs() -> UIPrefsConfig {
     load_json_config(UI_PREFS_FILE)
 }
 
-pub(crate) fn save_ui_prefs(base: UIPrefsConfig, config: UIPrefsConfig) -> Result<(), String> {
+/// Returns whether the file on disk changed; an identical save is a no-op.
+pub(crate) fn save_ui_prefs(base: UIPrefsConfig, config: UIPrefsConfig) -> Result<bool, String> {
     let file: ConfigFile<UIPrefsConfig> = ConfigFile::new(UI_PREFS_FILE);
-    file.save_delta(&base, &config)
+    file.save_delta_changed(&base, &config)
 }
 
 // Repo settings
@@ -4039,7 +4122,7 @@ pub(crate) fn save_repo_local_config(repo_path: String) -> Result<(), String> {
     let defaults = load_repo_defaults();
     // Share the local settings adapter's lock so export cannot overwrite a concurrent patch.
     let file = repo_local_file::<RepoLocalConfig>(&config_dir(), dir);
-    file.update_with_strict(|config| {
+    file.update_preserving_invalid(|config| {
         let base = fill_repo_local_defaults(config.clone(), &defaults);
         *config = match entry.as_ref() {
             Some(entry) => overlay_repo_local_config(base, entry),
@@ -4635,6 +4718,27 @@ pub(crate) fn retract_removed_workspace(
     })
 }
 
+/// Reply of a repositories save, identical over IPC and `PUT /config/repositories`.
+/// `generation` is the settings generation the write was announced under, so the
+/// writer can recognise the echo of its own save; `None` when nothing changed and
+/// nothing was announced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RepositorySaveReply {
+    pub(crate) generation: Option<u64>,
+}
+
+/// Save a mutation batch and announce it when it changed the document — the one
+/// path both transports take, so their replies and announcements cannot drift.
+pub(crate) fn save_and_announce_repositories(
+    state: &crate::state::AppState,
+    config: serde_json::Value,
+) -> Result<RepositorySaveReply, RepositorySaveError> {
+    let changed = save_repositories_request(config)?;
+    Ok(RepositorySaveReply {
+        generation: changed.then(|| state.notify_repositories_changed()),
+    })
+}
+
 /// Desktop IPC twin of `PUT /config/repositories`.
 ///
 /// Takes `AppState` only to announce the write: one backend serves the desktop
@@ -4646,13 +4750,8 @@ pub(crate) fn retract_removed_workspace(
 pub(crate) fn save_repositories(
     state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>,
     config: serde_json::Value,
-) -> Result<(), String> {
-    let changed = save_repositories_request(config).map_err(|error| error.to_string())?;
-    if changed {
-        state.notify_repositories_changed();
-        crate::settings::api::publish_change(&state, "repositories_registration", true);
-    }
-    Ok(())
+) -> Result<RepositorySaveReply, String> {
+    save_and_announce_repositories(&state, config).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -5055,14 +5154,32 @@ pub(crate) fn save_keybindings(
 }
 
 // Agents config
+pub(crate) fn read_agent_run_configs() -> Vec<AgentRunConfigSummary> {
+    // Discovery reads saved profiles without running launch configuration migrations.
+    let config: AgentsConfig = load_json_config(AGENTS_CONFIG_FILE);
+    config
+        .saved_run_configs()
+        .into_iter()
+        .map(AgentRunConfigSummary::from)
+        .collect()
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub(crate) async fn list_agent_run_configs() -> Result<Vec<AgentRunConfigSummary>, String> {
+    tokio::task::spawn_blocking(read_agent_run_configs)
+        .await
+        .map_err(|error| format!("Agent run configuration listing failed: {error}"))
+}
+
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn load_agents_config() -> AgentsConfig {
     let file: ConfigFile<AgentsConfig> = ConfigFile::new(AGENTS_CONFIG_FILE);
-    match file.update_with_strict(|config| {
+    let stamp = config_dir().join("codex-bypass-migrated");
+    let mut stamp_pending = false;
+    let loaded = file.update_with_strict(|config| {
         let launch_changed = crate::launch_instructions::migrate_additions(config);
         // Older typed agents.json writers discard unknown fields. Keep the
         // durable migration bit outside their document, under the existing lock.
-        let stamp = config_dir().join("codex-bypass-migrated");
         if stamp.try_exists().map_err(|error| error.to_string())? {
             let settings = config.agents.entry("codex".into()).or_default();
             let changed = !settings.codex_bypass_migrated;
@@ -5070,10 +5187,18 @@ pub(crate) fn load_agents_config() -> AgentsConfig {
             return Ok((config.clone(), changed || launch_changed));
         }
         let changed = migrate_codex_bypass(config) || launch_changed;
-        persist_atomic(&stamp, b"1")?;
+        stamp_pending = true;
         Ok((config.clone(), changed))
-    }) {
-        Ok(config) => config,
+    });
+    match loaded {
+        Ok(config) => {
+            // Only after `agents.json` is durable: a stamp written first would make a
+            // failed document write skip the migration for good.
+            if stamp_pending && let Err(error) = persist_atomic(&stamp, b"1") {
+                tracing::error!(source = "config", "Codex bypass stamp not written: {error}");
+            }
+            config
+        }
         Err(error) => {
             tracing::error!(source = "config", "Codex args migration failed: {error}");
             load_json_config(AGENTS_CONFIG_FILE)
@@ -5093,6 +5218,7 @@ fn migrate_codex_bypass(config: &mut AgentsConfig) -> bool {
             name: "Codex Default".into(),
             command: "codex".into(),
             args: vec![CODEX_BYPASS_ARG.into()],
+            when_to_use: None,
             model: None,
             env: HashMap::new(),
             is_default: true,
@@ -5321,9 +5447,60 @@ pub(crate) fn get_note_images_dir() -> String {
         .to_string()
 }
 
+/// File name of the global scratchpad inside the config directory.
+const SCRATCHPAD_FILE: &str = "scratchpad.md";
+
+/// Return the absolute path of the global scratchpad, one Markdown file shared
+/// by every repository. Creates it empty when missing and never truncates it,
+/// so the editor tab always opens an existing file.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub(crate) fn get_scratchpad_path() -> Result<String, String> {
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create config dir: {e}"))?;
+    let path = dir.join(SCRATCHPAD_FILE);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("Failed to create scratchpad: {e}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+pub(crate) mod run_config_test_fixture {
+    use super::AgentsConfig;
+    use serde_json::{Value, json};
+
+    /// Isolated source configuration; the launch fields are deliberate leakage sentinels.
+    pub(crate) fn agents() -> AgentsConfig {
+        serde_json::from_value(json!({
+            "agents": {"claude": {"run_configs": [
+                {
+                    "name": "Legacy", "command": "private-legacy-command",
+                    "args": ["private-legacy-argument"], "env": {"PRIVATE_LEGACY_KEY": "private-legacy-value"}
+                },
+                {
+                    "name": "Review", "command": "private-review-command", "model": "review-model",
+                    "args": ["private-review-argument"], "env": {"PRIVATE_REVIEW_KEY": "private-review-value"},
+                    "is_default": true, "when_to_use": "Independent review\nCheck edge cases"
+                }
+            ]}}
+        })).unwrap()
+    }
+
+    /// Literal wire contract, independent of the production summary serializer.
+    pub(crate) fn expected_summaries() -> Value {
+        json!([
+            {"agent":"claude", "name":"Legacy", "model":null, "is_default":false, "when_to_use":null},
+            {"agent":"claude", "name":"Review", "model":"review-model", "is_default":true,
+                "when_to_use":"Independent review\nCheck edge cases"}
+        ])
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -5933,6 +6110,96 @@ mod tests {
         );
     }
 
+    /// One non-UTF-8 byte makes `read_to_string` fail with `InvalidData`. That is a
+    /// property of the bytes, not a transient I/O error, so the file is as corrupt as a
+    /// truncated one — and the boot save that follows must not destroy it, nor the
+    /// vault secrets its defaults would otherwise delete.
+    #[test]
+    #[serial_test::serial]
+    fn non_utf8_app_config_survives_the_boot_save_and_keeps_vault_secrets() {
+        crate::credentials::reset_test_faults();
+        let dir = TempDir::new().expect("temp dir");
+        let _guard = set_config_dir_override(dir.path().to_path_buf());
+        use crate::credentials::Credential::RelayToken;
+        crate::credentials::set(RelayToken, "relay-secret").expect("seed vault");
+        let path = dir.path().join(APP_CONFIG_FILE);
+        let mut original = br#"{"font_size": 18, "note": ""#.to_vec();
+        original.push(0xFF);
+        original.extend_from_slice(br#""}"#);
+        fs::write(&path, &original).unwrap();
+
+        // Exactly what lib.rs does at boot: load, then save the whole document.
+        let loaded = load_app_config();
+        save_app_config(loaded).expect("boot save");
+
+        let preserved = corrupt_backups(dir.path());
+        assert_eq!(
+            preserved.len(),
+            1,
+            "the unreadable config must be kept aside"
+        );
+        assert_eq!(fs::read(&preserved[0]).unwrap(), original);
+        assert_eq!(
+            crate::credentials::get(RelayToken).expect("vault readable"),
+            Some("relay-secret".to_string()),
+            "a failed load must not delete vault entries"
+        );
+        let _ = crate::credentials::delete(RelayToken);
+    }
+
+    /// `update`/`save_delta` used to load leniently: a trailing comma in an owner file
+    /// became defaults plus the delta, written over the user's other entries.
+    #[test]
+    fn update_over_a_corrupt_owner_file_keeps_it_aside_instead_of_writing_defaults() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("repo-settings.json");
+        let original = r#"{"repo-a": {"label": "x"},}"#;
+        fs::write(&path, original).unwrap();
+        let file = ConfigFile::<serde_json::Value>::at_path(path.clone());
+
+        let result = file.update(|_| true);
+
+        assert!(
+            result.is_err(),
+            "a corrupt store must not be updated from defaults"
+        );
+        let backups = corrupt_backups(dir.path());
+        assert_eq!(backups.len(), 1, "the corrupt file must be kept aside");
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), original);
+        assert!(!path.exists(), "no defaults document may replace it");
+    }
+
+    /// A permission error is transient, so the file is not moved aside — but the
+    /// whole-document saves that follow a failed load (boot, session token, set-password)
+    /// must not replace it with defaults while it cannot be read.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn whole_document_save_refuses_to_overwrite_an_unreadable_app_config() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::credentials::reset_test_faults();
+        let dir = TempDir::new().expect("temp dir");
+        let _guard = set_config_dir_override(dir.path().to_path_buf());
+        let path = dir.path().join(APP_CONFIG_FILE);
+        let original = r#"{"font_size": 18}"#;
+        fs::write(&path, original).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&path).is_ok() {
+            return; // running as root: mode 000 does not make the file unreadable
+        }
+
+        let mut boot = load_app_config();
+        boot.services.auth.session_token = uuid::Uuid::new_v4().to_string();
+        let saved = save_app_config(boot);
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            saved.is_err(),
+            "a save over an unreadable config must be refused"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
     /// The preservation must not be the loss it replaces: a fixed backup name would let
     /// the second corrupt load erase the first user's document, which is the same data
     /// loss one indirection further out.
@@ -6159,6 +6426,7 @@ mod tests {
             theme: "dark".to_string(),
             mcp_server_enabled: true,
             mcp_work_item_writes: false,
+            ai_chat_mcp_http: false,
             plugin_http_destinations: Vec::new(),
             mcp_call_audit_enabled: false,
             mcp_usage_rollup_enabled: true,
@@ -6191,6 +6459,7 @@ mod tests {
             default_font_size: 18,
             attachment_max_bytes: default_attachment_max_bytes(),
             attachment_retention_days: default_attachment_retention_days(),
+            retention: RetentionConfig::default(),
             services: ServicesConfig {
                 server: ServerConfig {
                     enabled: true,
@@ -6264,6 +6533,7 @@ mod tests {
             standby_timeout_minutes: 5,
             custom_launchers: Vec::new(),
             inline_blame_enabled: true,
+            github_use_gh_cli: true,
         };
         let loaded: AppConfig = round_trip_in_dir(dir.path(), "config.json", &cfg);
         assert_eq!(loaded.shell.as_deref(), Some("/bin/zsh"));
@@ -7511,6 +7781,7 @@ mod tests {
                         name: "Default".to_string(),
                         command: "claude".to_string(),
                         args: vec![],
+                        when_to_use: None,
                         model: None,
                         env: HashMap::new(),
                         is_default: true,
@@ -7523,6 +7794,7 @@ mod tests {
                             "sonnet".to_string(),
                             "--print".to_string(),
                         ],
+                        when_to_use: None,
                         model: None,
                         env,
                         is_default: false,
@@ -7579,6 +7851,93 @@ mod tests {
         let configs = &saved["agents"]["claude"]["run_configs"];
         assert_eq!(configs[0]["model"], "sonnet");
         assert_eq!(configs[1]["args"], serde_json::json!(["--model", "opus"]));
+    }
+
+    // Catches requiring a usage note on older profiles or writing one back by default.
+    #[test]
+    fn legacy_run_config_round_trips_without_a_usage_note() {
+        let legacy = serde_json::json!({
+            "name": "Legacy",
+            "command": "synthetic-launcher",
+            "args": ["--fixture", "with spaces"],
+            "env": {"FIXTURE_MODE": "legacy"},
+            "is_default": true
+        });
+        let input = serde_json::json!({"agents": {"claude": {"run_configs": [legacy]}}});
+        let parsed: AgentsConfig = serde_json::from_str(&input.to_string()).unwrap();
+        let saved = serde_json::to_value(parsed).unwrap();
+        let profile = &saved["agents"]["claude"]["run_configs"][0];
+        assert!(profile.get("when_to_use").is_none());
+        assert_eq!(
+            profile, &legacy,
+            "the legacy launch settings must not change"
+        );
+    }
+
+    // Catches dropping a saved usage note or altering its free-text content.
+    #[test]
+    fn run_config_usage_note_survives_config_round_trip() {
+        let note = "Planning and trade-offs\nIndependent review";
+        let input = serde_json::json!({"agents": {"claude": {"run_configs": [{
+            "name": "Planning", "command": "synthetic-launcher", "when_to_use": note
+        }]}}});
+        let parsed: AgentsConfig = serde_json::from_value(input).unwrap();
+        assert_eq!(
+            parsed.agents["claude"].run_configs[0]
+                .when_to_use
+                .as_deref(),
+            Some(note)
+        );
+        let saved = serde_json::to_value(parsed).unwrap();
+        assert_eq!(
+            saved["agents"]["claude"]["run_configs"][0]["when_to_use"],
+            note
+        );
+    }
+
+    // Catches leaking private launch fields or dropping public summary fields.
+    #[test]
+    fn run_config_summaries_exclude_launch_fields() {
+        let configs = run_config_test_fixture::agents();
+        let profiles = &configs.agents["claude"].run_configs;
+        let summaries: Vec<_> = profiles
+            .iter()
+            .map(|profile| AgentRunConfigSummary::from(("claude", profile)))
+            .collect();
+        assert_eq!(
+            serde_json::to_value(summaries).unwrap(),
+            run_config_test_fixture::expected_summaries()
+        );
+    }
+
+    // Catches listing a retired agent or losing a uniquely named launchable profile.
+    #[test]
+    fn saved_run_configs_agree_with_named_lookup_for_unique_known_profiles() {
+        let configs: AgentsConfig = serde_json::from_value(serde_json::json!({
+            "agents": {
+                "claude": {"run_configs": [{"name": "Review", "command": "review-fixture"}]},
+                "codex": {"run_configs": [{"name": "Build", "command": "build-fixture"}]},
+                "aider": {"run_configs": [{"name": "Retired", "command": "retired-fixture"}]}
+            }
+        }))
+        .unwrap();
+        let saved = configs.saved_run_configs();
+        let identities: Vec<_> = saved
+            .iter()
+            .map(|(agent, p)| (*agent, p.name.as_str()))
+            .collect();
+        assert_eq!(identities, [("codex", "Build"), ("claude", "Review")]);
+        for (name, expected_agent, expected_command) in [
+            ("bUiLd", "codex", "build-fixture"),
+            ("rEvIeW", "claude", "review-fixture"),
+        ] {
+            let (agent, profile) = configs.named_run_config(name).expect("known profile");
+            assert_eq!(
+                (agent, profile.command.as_str()),
+                (expected_agent, expected_command)
+            );
+        }
+        assert!(configs.named_run_config("Retired").is_none());
     }
 
     #[test]
@@ -8298,6 +8657,25 @@ mod tests {
             result.ends_with("note-images"),
             "Should end with note-images, got: {result}"
         );
+    }
+
+    /// Catches: reopening the scratchpad truncates the notes already written.
+    #[test]
+    #[serial_test::serial]
+    fn get_scratchpad_path_creates_the_file_and_keeps_its_content() {
+        let dir = TempDir::new().unwrap();
+        let _guard = set_config_dir_override(dir.path().to_path_buf());
+
+        let path = get_scratchpad_path().unwrap();
+        assert_eq!(
+            std::path::Path::new(&path),
+            dir.path().join("scratchpad.md")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+
+        std::fs::write(&path, "- remember this\n").unwrap();
+        assert_eq!(get_scratchpad_path().unwrap(), path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "- remember this\n");
     }
 
     #[cfg(unix)]

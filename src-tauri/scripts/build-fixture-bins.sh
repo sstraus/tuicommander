@@ -12,6 +12,16 @@
 # feature unification: cargo build --profile test alone does not include it.
 # Integration targets build the normal fixture executables, not test harnesses.
 set -eu
+if [ -n "${TUIC_PREBUILT_FIXTURE_DIR:-}" ]; then
+    for fixture in tuic-acp-fixture-agent tuic-mcp-fixture-server; do
+        path="$TUIC_PREBUILT_FIXTURE_DIR/$fixture"
+        if [ ! -f "$path" ] || [ ! -x "$path" ]; then
+            printf 'Missing executable fixture: %s\n' "$path" >&2
+            exit 1
+        fi
+    done
+    exit 0
+fi
 # llvm-cov passes --target-dir to nextest, not to this nested Cargo build.
 # Its LLVM_PROFILE_FILE lives in that exact artifact root (also for custom
 # coverage target directories). Keep fixtures beside the instrumented tests.

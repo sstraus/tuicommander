@@ -258,6 +258,15 @@ pub(super) async fn run_child(
     cwd: &std::path::Path,
     environment: &BTreeMap<String, FormValue>,
 ) -> Result<serde_json::Value, String> {
+    run_child_within(argv, cwd, environment, tuic_ipc::SECRET_CHILD_TIMEOUT).await
+}
+
+async fn run_child_within(
+    argv: &[String],
+    cwd: &std::path::Path,
+    environment: &BTreeMap<String, FormValue>,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value, String> {
     use std::process::Stdio;
     let mut command = tokio::process::Command::new(&argv[0]);
     command.env_clear();
@@ -305,6 +314,7 @@ pub(super) async fn run_child(
     let mut child = command
         .spawn()
         .map_err(|_| "Secret command could not start")?;
+    let pid = child.id();
     let stdout = child.stdout.take().ok_or("Missing child stdout")?;
     let stderr = child.stderr.take().ok_or("Missing child stderr")?;
     let capture = async {
@@ -315,14 +325,16 @@ pub(super) async fn run_child(
                 .map_err(|_| "Secret command wait failed".to_string())
         })
     };
-    let captured = tokio::time::timeout(tuic_ipc::SECRET_CHILD_TIMEOUT, capture).await;
+    let captured = tokio::time::timeout(timeout, capture).await;
     let (stdout, stderr, status) = match captured {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
+            kill_group(pid);
             let _ = child.kill().await;
             return Err(error);
         }
         Err(_) => {
+            kill_group(pid);
             let _ = child.kill().await;
             return Err("Secret command timed out; output withheld".into());
         }
@@ -334,6 +346,20 @@ pub(super) async fn run_child(
     Ok(
         serde_json::json!({"status": "completed", "exit_code": status.code(), "stdout": mask::mask_bytes(&stdout, &needles), "stderr": mask::mask_bytes(&stderr, &needles)}),
     )
+}
+
+/// The child is its own session and group leader (setsid): signal the whole group so
+/// descendants holding the capture pipes die with it (review #152).
+fn kill_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        // SAFETY: plain signal delivery to a process group id we created.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 async fn read_capped(
@@ -350,4 +376,52 @@ async fn read_capped(
         return Err("Secret output limit exceeded; output withheld".into());
     }
     Ok(bytes)
+}
+
+#[cfg(all(test, unix))]
+mod child_timeout_tests {
+    use super::*;
+
+    fn alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes for existence.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// Catches (review #152): the timeout killing only the direct child, so a
+    /// descendant it started keeps running with the injected secrets.
+    #[tokio::test]
+    async fn a_timed_out_command_takes_its_descendants_down_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!("sleep 60 & echo $! > '{}'; wait", pid_file.display());
+        let argv = vec!["/bin/sh".to_owned(), "-c".to_owned(), script];
+
+        let outcome = run_child_within(
+            &argv,
+            dir.path(),
+            &BTreeMap::new(),
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        assert!(outcome.unwrap_err().contains("timed out"));
+
+        let grandchild: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut gone = false;
+        for _ in 0..50 {
+            if !alive(grandchild) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if !gone {
+            // SAFETY: clean up the leaked sleep so the test run leaves nothing behind.
+            unsafe { libc::kill(grandchild, libc::SIGKILL) };
+        }
+        assert!(gone, "the descendant survived the timeout");
+    }
 }

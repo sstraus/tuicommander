@@ -6,3 +6,8 @@
 
 .modelControls { display: flex; flex-wrap: wrap; gap: 8px; }
 .modelControls > select { width: 100%; min-width: 0; }
+
+.page .promptDefaults { margin: 0 0 16px; }
+.promptDefaults summary { cursor: pointer; }
+.promptDefaults pre { font: inherit; line-height: 1.5; }
+.promptEditor { width: 100%; }

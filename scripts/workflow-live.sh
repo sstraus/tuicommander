@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Opt-in live suite for the workflow engine. Docs: docs/workflows/testing/live.md
-# Writes ~/Gits/.tmp/wf-live/<stamp>/evidence.json. Absent credentials make a
+# Writes <checkout>/.tmp/wf-live/<stamp>/evidence.json (WF_LIVE_OUT_ROOT overrides). Absent credentials make a
 # test report skipped/unavailable with the missing variable names; nothing is mocked.
 # Usage: scripts/workflow-live.sh [--list]
 # Env:   WF_LIVE_RUNNER  command prefix, e.g. "build-slot.sh --remote" (default: run here)
 #        RB_SECRET_ENV_FILE  env file sourced for credentials (never printed)
 #        TUIC_LIVE_BUDGET_FILE  persistent real-model-run counter
+#        WF_LIVE_OUT_ROOT  evidence root (default: <checkout>/.tmp/wf-live)
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 export PATH="$HOME/Library/Application Support/mbx/bin:/opt/homebrew/bin:$PATH"
@@ -14,7 +15,7 @@ if [ -n "${RB_SECRET_ENV_FILE:-}" ]; then
   set -a; . "$RB_SECRET_ENV_FILE"; set +a
 fi
 
-root="$HOME/Gits/.tmp/wf-live"
+root="${WF_LIVE_OUT_ROOT:-$PWD/.tmp/wf-live}"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 out="$root/$stamp"
 mkdir -p "$out"

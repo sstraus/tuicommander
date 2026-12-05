@@ -366,6 +366,9 @@ pub struct WorkflowCatalog {
     descriptors: BTreeMap<DescriptorId, ActivityDescriptor>,
 }
 
+/// Existing reusable script invocation cap, also used to bound file capture.
+pub(super) const MAX_REUSABLE_SCRIPT_BYTES: usize = 32_768;
+
 impl WorkflowCatalog {
     pub fn new() -> Self {
         Self::default()
@@ -406,7 +409,7 @@ impl WorkflowCatalog {
                     && !program.is_empty()
                     && !script.is_empty()
                     && program.len() <= 32_768
-                    && script.len() <= 32_768
+                    && script.len() <= MAX_REUSABLE_SCRIPT_BYTES
                     && !program.contains('\0')
                     && !script.contains('\0') => {}
                 _ => {

@@ -386,6 +386,20 @@ pub fn get_fresh(cred: Credential<'_>) -> Result<Option<String>, String> {
     Ok(vault.get(&cred.vault_key()).cloned())
 }
 
+/// The blob a one-key change must start from: the keyring entry as it is now, so a
+/// credential another process wrote since this cache loaded (`tuic-remote --relay-pair`)
+/// is not erased by persisting the cache. The cache answers when the entry is absent
+/// or unparsable, which `load` already recovered from.
+fn fresh_base(cached: &Vault) -> Result<Vault, String> {
+    let instance = crate::app_instance::current_app_instance();
+    Ok(
+        match read_keyring_entry(instance.vault_service(), instance.vault_user())? {
+            Some(json) => serde_json::from_str(&json).unwrap_or_else(|_| cached.clone()),
+            None => cached.clone(),
+        },
+    )
+}
+
 pub fn set(cred: Credential<'_>, value: &str) -> Result<(), String> {
     let key = cred.vault_key();
     let trimmed = value.trim().to_string();
@@ -398,7 +412,7 @@ pub fn set(cred: Credential<'_>, value: &str) -> Result<(), String> {
     }
     let mut guard = lock();
     load(&mut guard)?;
-    let mut next = guard.as_ref().unwrap().clone();
+    let mut next = fresh_base(guard.as_ref().unwrap())?;
     next.insert(key, trimmed);
     persist(&next)?;
     *guard = Some(next);
@@ -413,7 +427,7 @@ pub fn delete(cred: Credential<'_>) -> Result<(), String> {
     }
     let mut guard = lock();
     load(&mut guard)?;
-    let mut next = guard.as_ref().unwrap().clone();
+    let mut next = fresh_base(guard.as_ref().unwrap())?;
     next.remove(&key);
     persist(&next)?;
     *guard = Some(next);
@@ -1011,6 +1025,36 @@ mod tests {
         circuit_record_success();
         assert!(circuit_check().is_ok());
 
+        reset_circuit_breaker();
+    }
+
+    // Catches: set/delete persisting the process cache as the whole blob, erasing a
+    // credential another process (`tuic-remote --relay-pair`) wrote in between.
+    #[test]
+    fn set_keeps_a_credential_another_process_wrote_to_the_keyring() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_circuit_breaker();
+        reset_vault();
+        set(Credential::AiChatApiKey, "ours").unwrap();
+
+        // Another process adds a key behind this process's cache.
+        let mut theirs: Vault = HashMap::new();
+        theirs.insert(Credential::AiChatApiKey.vault_key(), "ours".into());
+        theirs.insert(Credential::LlmApiKey.vault_key(), "paired".into());
+        persist(&theirs).unwrap();
+
+        set(Credential::CircleCiToken, "later").unwrap();
+        assert_eq!(
+            get_fresh(Credential::LlmApiKey).unwrap(),
+            Some("paired".to_string()),
+            "set must not erase another process's credential"
+        );
+        delete(Credential::CircleCiToken).unwrap();
+        assert_eq!(
+            get_fresh(Credential::LlmApiKey).unwrap(),
+            Some("paired".to_string()),
+            "delete must not erase another process's credential"
+        );
         reset_circuit_breaker();
     }
 

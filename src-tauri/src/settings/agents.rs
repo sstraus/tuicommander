@@ -28,6 +28,30 @@ impl AgentsSettingsStore {
     }
 }
 
+/// The same empty owner that Settings > Agents creates for a first run config.
+/// This changes only the candidate document, after the record has been validated.
+pub(super) fn prepare_first_run_config(
+    store: &str,
+    path: &[String],
+    candidate: &mut Value,
+) -> Result<(), Failure> {
+    let [agents, agent, configs] = path else {
+        return Ok(());
+    };
+    if store != ID || agents != "agents" || configs != "run_configs" {
+        return Ok(());
+    }
+    let owners = candidate["agents"]
+        .as_object_mut()
+        .ok_or_else(|| Error::new(ID, "store_failed"))?;
+    if !owners.contains_key(agent) && crate::agent::is_known_agent_type(agent) {
+        let empty = serde_json::to_value(crate::config::AgentSettings::default())
+            .map_err(|_| Error::new(ID, "store_failed"))?;
+        owners.insert(agent.clone(), empty);
+    }
+    Ok(())
+}
+
 /// Launches use the first `is_default` run config, so promoting one must demote the rest;
 /// the settings UI keeps the same single-default invariant.
 fn single_default(latest: &AgentsConfig, next: &mut AgentsConfig) {

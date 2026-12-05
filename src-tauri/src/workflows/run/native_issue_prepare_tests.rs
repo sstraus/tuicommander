@@ -1,5 +1,6 @@
 //! Controlled provider observations, real source admission and backend writes.
 use super::native_issue_prepare::*;
+use super::native_issue_source::IssueSource;
 use super::native_issue_tests::{admission_with_issue, api};
 use super::native_test_support::Fixture;
 use super::neutral_effects::{EffectCommand, EffectObservation, EffectOutcome, NeutralEffect};
@@ -323,5 +324,34 @@ async fn prepare_material_case(body: Option<String>, outcome: TriageOutcome) {
             .unwrap()
             .len(),
         1
+    );
+}
+
+// Catches the story origin link hard-coding github.com: an issue on a GitHub
+// Enterprise host would point at a different or missing github.com issue.
+#[test]
+fn issue_url_keeps_the_host_the_provider_reported() {
+    let source = |repository: &str| IssueSource {
+        receipt: "0".repeat(64),
+        account: "ghe".into(),
+        repository: repository.into(),
+        number: 7,
+        generation: "g".into(),
+        material_digest: "d".into(),
+    };
+    let ghe = json!({"html_url": "https://ghe.example.com/octo/example/issues/7"});
+    assert_eq!(
+        issue_url(&source("octo/example"), &ghe),
+        "https://ghe.example.com/octo/example/issues/7"
+    );
+    assert_eq!(
+        issue_url(&source("octo/example"), &json!({})),
+        "https://github.com/octo/example/issues/7"
+    );
+    // A provider URL for another issue is never trusted.
+    let other = json!({"html_url": "https://ghe.example.com/octo/other/issues/9"});
+    assert_eq!(
+        issue_url(&source("octo/example"), &other),
+        "https://github.com/octo/example/issues/7"
     );
 }

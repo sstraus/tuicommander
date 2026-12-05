@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS activity_presets (
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS activity_presets (
     project TEXT NOT NULL,
     id TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK(revision > 0),

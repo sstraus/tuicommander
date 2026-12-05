@@ -103,6 +103,70 @@ fn on_disk(f: &Fixture) -> Value {
         .unwrap()
 }
 
+/// Catches: the first profile requires a GUI-created owner, or a failed batch leaves a partial record.
+#[tokio::test]
+async fn create_first_agent_run_configs_is_atomic() {
+    let f = fixture(Some(initial()));
+    let create = |agent: &str, name: &str, model: &str| Edit::Create {
+        path: format!("/agents/{agent}/run_configs"),
+        id: name.into(),
+        value: json!({"name": name, "command": "ego", "model": model}),
+    };
+    let patch = |expected_revision, operations| Request::Patch {
+        target: Target::Machine,
+        store: "agents".into(),
+        expected_revision,
+        operations,
+    };
+    let rev = revision(&f).await;
+    let before = on_disk(&f);
+    let sol = || create("ego", "Sol Medium", "openai-codex/gpt-6.2-sol");
+    let opus = || create("ego", "Opus", "anthropic/claude-opus-5-5");
+    for (edits, code) in [
+        (
+            vec![sol(), create("unknown-agent", "Opus", "other/model")],
+            "not_found",
+        ),
+        (vec![sol(), sol()], "conflict"),
+    ] {
+        let failure = f
+            .registry
+            .execute(patch(rev.clone(), edits))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(failure.code, code);
+        assert_eq!(on_disk(&f), before);
+    }
+    let reply = f
+        .registry
+        .execute(patch(rev, vec![sol(), opus()]))
+        .await
+        .unwrap();
+    assert!(matches!(reply, Reply::Commit(commit) if commit.persisted));
+    let disk = on_disk(&f);
+    assert_eq!(disk["agents"]["codex"], before["agents"]["codex"]);
+    assert_eq!(disk["agents"]["claude"], before["agents"]["claude"]);
+    assert_eq!(
+        disk["agents"]["ego"]["run_configs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let sol_path = "/agents/ego/run_configs/Sol Medium/model";
+    let opus_path = "/agents/ego/run_configs/Opus/model";
+    let read = serde_json::to_value(get(&f, &[sol_path, opus_path]).await.unwrap()).unwrap();
+    assert_eq!(
+        read["values"][sol_path]["stored"],
+        "openai-codex/gpt-6.2-sol"
+    );
+    assert_eq!(
+        read["values"][opus_path]["stored"],
+        "anthropic/claude-opus-5-5"
+    );
+}
+
 /// Catches: a patch to one run config replacing the whole launch collection, losing the
 /// sibling run config, its secret env, or another agent's configs.
 #[tokio::test]

@@ -1,7 +1,83 @@
-//! Opt-in measurement: source stays outside the repository and is read at runtime.
+//! Opt-in measurements for chat view parsing and snapshot replay.
 
-#[cfg(unix)]
 use super::*;
+use std::time::Duration;
+
+// Measures replay on an already-bound view; excludes transcript I/O and HTTP transport.
+#[test]
+#[ignore = "Opt-in full-ring snapshot latency measurement"]
+fn chat_view_ring_snapshot_measurement() {
+    const WARMUPS: usize = 5;
+    const SAMPLES: usize = 50;
+    const UPDATE_BYTES: usize = 2_096;
+
+    let mut log = ViewLog::new(MAX_LOG_ENTRIES, MAX_LOG_BYTES);
+    for seq in 0..=MAX_LOG_ENTRIES {
+        let prefix = format!("{seq:04} ");
+        let update = |text: String| {
+            serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": text }
+            })
+        };
+        let overhead = update(prefix.clone()).to_string().len();
+        log.push(update(prefix + &"x".repeat(UPDATE_BYTES - overhead)));
+    }
+    assert_eq!(log.entries.len(), MAX_LOG_ENTRIES);
+    assert_eq!(log.bytes, MAX_LOG_ENTRIES * UPDATE_BYTES);
+    assert_eq!(log.first_seq, 1);
+
+    let (epoch, tail) = (log.epoch, log.next_seq);
+    let log = Mutex::new(log);
+    let cases = [
+        ("attach", None, 0, true, MAX_LOG_ENTRIES),
+        ("reconnect_tail", Some(epoch), tail, false, 0),
+        ("reconnect_suffix", Some(epoch), tail - 100, false, 100),
+        ("reconnect_stale", Some(epoch), 0, true, MAX_LOG_ENTRIES),
+    ];
+    for (case, client_epoch, from_seq, expected_reset, expected_updates) in cases {
+        let (mut waits, mut holds, mut totals) = (Vec::new(), Vec::new(), Vec::new());
+        let mut response_bytes = 0;
+        for i in 0..WARMUPS + SAMPLES {
+            let start = Instant::now();
+            let guard = log.lock();
+            let acquired = Instant::now();
+            let (reset, updates) = guard.since(client_epoch, from_seq);
+            let snapshot = ChatViewSnapshot {
+                epoch: guard.epoch,
+                next_seq: guard.next_seq,
+                reset,
+                updates,
+                unknown_rows: 0,
+                malformed_rows: 0,
+                pending_texts: Vec::new(),
+            };
+            drop(guard);
+            let released = Instant::now();
+            let encoded = serde_json::to_vec(&snapshot).expect("serialize snapshot");
+            let total = start.elapsed();
+            assert_eq!(snapshot.reset, expected_reset);
+            assert_eq!(snapshot.updates.len(), expected_updates);
+            response_bytes = encoded.len();
+            if i >= WARMUPS {
+                waits.push(acquired.duration_since(start));
+                holds.push(released.duration_since(acquired));
+                totals.push(total);
+            }
+        }
+        for (metric, mut values) in [("wait", waits), ("hold", holds), ("replay", totals)] {
+            values.sort_unstable();
+            let micros = |duration: Duration| duration.as_secs_f64() * 1_000_000.0;
+            let percentile = |p: usize| micros(values[(SAMPLES * p).div_ceil(100) - 1]);
+            println!(
+                "CHAT_RING case={case} metric={metric} samples={SAMPLES} response_bytes={response_bytes} p50_us={:.3} p95_us={:.3} max_us={:.3}",
+                percentile(50),
+                percentile(95),
+                micros(values[SAMPLES - 1]),
+            );
+        }
+    }
+}
 
 #[cfg(unix)]
 fn peak_rss_bytes() -> u64 {

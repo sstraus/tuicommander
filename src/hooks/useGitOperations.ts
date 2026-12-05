@@ -4,6 +4,7 @@ import { appLogger } from "../stores/appLogger";
 import { diffTabsStore } from "../stores/diffTabs";
 import { editorTabsStore } from "../stores/editorTabs";
 import { clearForRepo as clearFocusForRepo } from "../stores/focusRegistry";
+import { globalWorkspaceStore, MANUAL_SCOPE } from "../stores/globalWorkspace";
 import { mdTabsStore } from "../stores/mdTabs";
 import { repoSettingsStore } from "../stores/repoSettings";
 import { repositoriesStore } from "../stores/repositories";
@@ -152,7 +153,7 @@ export interface GitOperationsDeps {
 			branchName: string,
 			status: import("../stores/workspaceIdentity").WorkspaceLifecycleStatus,
 			deleteBranch: boolean,
-		) => Promise<boolean | "delete" | "archive">;
+		) => Promise<boolean | "delete" | "archive" | "remove_keep_branch">;
 		confirmRemoveLockedWorktree?: (branchName: string, deleteBranch?: boolean) => Promise<boolean>;
 		confirmStashAndSwitch?: (branchName: string) => Promise<boolean>;
 		confirmOrphanCleanup?: (
@@ -384,7 +385,12 @@ export function useGitOperations(deps: GitOperationsDeps) {
 					}
 				}
 			}
-			const orphanTerminals = findOrphanTerminals(terminalsStore.getIds(), branchTerminalMap);
+			// A tab parked in the Global Workspace (no registered repo owned its cwd) is in no
+			// workspace.terminals by design; reconcileTerminalOwnership re-homes it below.
+			const parkedIds = new Set(globalWorkspaceStore.getScopeMembers(MANUAL_SCOPE));
+			const orphanTerminals = findOrphanTerminals(terminalsStore.getIds(), branchTerminalMap).filter(
+				(id) => !(parkedIds.has(id) && terminalsStore.get(id)?.repoPath == null),
+			);
 
 			for (const id of orphanTerminals) {
 				await deps.closeTerminal(id, true);
@@ -553,6 +559,7 @@ export function useGitOperations(deps: GitOperationsDeps) {
 		const activeCwd = activeTerminal?.cwd ?? null;
 
 		if (activeCwd) {
+			let cwdMatch: { repoPath: string; branchName: string } | undefined;
 			for (const repoPath of repositoriesStore.getPaths()) {
 				const repo = repositoriesStore.get(repoPath);
 				if (!repo) continue;
@@ -569,8 +576,11 @@ export function useGitOperations(deps: GitOperationsDeps) {
 
 				// Linked worktree: unique worktreePath per branch, unambiguous match
 				const match = Object.values(repo.workspaces).find((b) => b.worktreePath && b.worktreePath === activeCwd);
-				if (match) return { repoPath, branchName: match.branchName };
+				if (match && !cwdMatch && repo.connectionId === (activeTerminal?.connectionId ?? undefined)) {
+					cwdMatch = { repoPath, branchName: match.branchName };
+				}
 			}
+			if (cwdMatch) return cwdMatch;
 		}
 
 		// Fall back to store's active branch (no active terminal or no CWD match)

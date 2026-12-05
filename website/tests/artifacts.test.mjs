@@ -28,7 +28,7 @@ test('website build retains area pages, published posts, shared markup and local
   const sitemap = read('website/dist/sitemap.xml');
   for (const page of pages) {
     const html = read(`website/dist/${page}`);
-    assert.doesNotMatch(html, /<!-- @include|%DISCORD_URL%|%FILM_SRC%/, page);
+    assert.doesNotMatch(html, /<!-- @include|%DISCORD_URL%|%FILM_(?:SRC|PLAYBACK)%/, page);
     assert.match(html, /<nav\b/, page);
     assert.match(html, /<footer\b/, page);
     assert.ok(sitemap.includes(`https://tuicommander.com/${page === 'index.html' ? '' : page}`), page);
@@ -37,7 +37,11 @@ test('website build retains area pages, published posts, shared markup and local
     }
   }
   // Catch the home film reverting to the 2.0 cut or replacing the chaptered 2.0 film.
-  assert.match(read('website/dist/index.html'), /<source src="https:\/\/dl\.straus\.it\/tuicommander\/tuicommander-2\.1-home\.mp4" type="video\/mp4"/);
+  const home = read('website/dist/index.html');
+  assert.match(home, /<source src="https:\/\/dl\.straus\.it\/tuicommander\/tuicommander-2\.1-home-720p\.mp4\?v=720" type="video\/mp4"/);
+  // Catch autoplay blocked by an audible start or a forced full-screen player.
+  assert.match(home, /<video controls autoplay muted playsinline\b/);
+  assert.match(read('website/dist/2.0.html'), /<video controls preload="none" playsinline\b/);
   assert.match(read('website/dist/2.0.html'), /<source src="\/video\/tuicommander-2\.0\.mp4" type="video\/mp4"/);
   assert.match(read('website/dist/download.html'), /data-download="macos"/);
   assert.match(read('website/dist/download.html'), /data-download="windows"/);

@@ -38,7 +38,7 @@ async fn final_reply_and_done_notice_retire_previous_button_mail() {
                 .clone();
         if notice {
             runtime
-                .event(crate::state::AppEvent::ProgressRecorded {
+                .event(&crate::state::AppEvent::ProgressRecorded {
                     repo_path: "repo".into(),
                     payload: json!({"entry":{"ptyId":PEER,"type":"done","text":"Finished"}}),
                 })

@@ -115,10 +115,15 @@ const QUEUE_KIND_LABEL: Record<QueuedCommand["kind"], string> = {
 const queueItemLabel = (item: QueuedCommand) =>
 	item.kind === "user_command" ? item.text : `${QUEUE_KIND_LABEL[item.kind]} — ${item.text}`;
 
+const queueHoldLabel = (item: QueuedCommand) =>
+	item.held_reason === "codex_verified_thread_unavailable"
+		? "Held: automatic delivery to Codex is unavailable."
+		: undefined;
+
 const queueItemTitle = (item: QueuedCommand) =>
 	item.kind === "user_command"
 		? item.text
-		: `${QUEUE_KIND_LABEL[item.kind]} (parked by TUICommander; removing it only skips the notice)\n\n${item.text}`;
+		: `${queueHoldLabel(item) ?? QUEUE_KIND_LABEL[item.kind]} (parked by TUICommander; removing it only skips the notice)\n\n${item.text}`;
 
 export const ComposePanel: Component<ComposePanelProps> = (props) => {
 	const { ref, editorView, createExtension } = createCodeMirror({
@@ -422,7 +427,7 @@ export const ComposePanel: Component<ComposePanelProps> = (props) => {
 					<Show when={queueOpen() && props.queuedCount() > 0}>
 						<div class={s.queueList}>
 							<div class={s.queueListHeader}>
-								<span>Waiting for the agent to go idle</span>
+								<span>Queued inputs</span>
 								<Button variant="ghost" class={s.queueClearAll} onClick={() => props.onClearQueue()}>
 									Clear all
 								</Button>
@@ -431,6 +436,7 @@ export const ComposePanel: Component<ComposePanelProps> = (props) => {
 								{(item) => (
 									<div class={s.queueItem}>
 										<div class={s.queueItemText} title={queueItemTitle(item)}>
+											<Show when={queueHoldLabel(item)}>{(label) => <span>{label()} </span>}</Show>
 											<PromptContent text={queueItemLabel(item)} />
 										</div>
 										<div class={s.queueItemActions}>
@@ -502,7 +508,7 @@ export const ComposePanel: Component<ComposePanelProps> = (props) => {
 							// blurs, the unfocused panel clips the list and the shortcut is dead.
 							onMouseDown={(e) => e.preventDefault()}
 							onClick={() => setQueueOpen(!queueOpen())}
-							title="Waiting for the agent to go idle — click to review"
+							title="Review queued inputs"
 							aria-expanded={queueOpen()}
 						>
 							{props.queuedCount()} queued

@@ -330,19 +330,25 @@ function hasLiveTerminals(repo: RepositoryState | undefined): boolean {
 
 /**
  * Branch fields a window caches rather than intends: every client recomputes them
- * from the repository itself, on its own refresh cadence. Mirrors
- * `DERIVED_BRANCH_FIELDS` in `config.rs` — the backend already excludes them from
- * its compare-and-swap, for the same reason this file excludes them from the
- * "does this window have unsaved intent" test.
+ * from the repository itself, or from its own focus, on its own cadence. Mirrors
+ * `DERIVED_BRANCH_FIELDS` in `config.rs` exactly — the backend excludes them from
+ * its compare-and-swap. A change to these alone is never saved; the values ride
+ * along with the next real edit or the periodic terminal snapshot.
  */
-const DERIVED_BRANCH_FIELDS = [
+const CAS_DERIVED_BRANCH_FIELDS = [
 	"additions",
 	"deletions",
 	"isMerged",
-	"lifecycleStatus",
-	"cleanup",
 	"lastActiveTerminal",
 	"lastCommitTs",
+	"lifecycleStatus",
+	"cleanup",
+] as const;
+
+/** `CAS_DERIVED_BRANCH_FIELDS` plus session state, for the "does this window have
+ *  unsaved intent" test. */
+const DERIVED_BRANCH_FIELDS = [
+	...CAS_DERIVED_BRANCH_FIELDS,
 	// Persisted, but session state all the same: it suppresses auto-spawn after the
 	// user closes every pane, and `hydrate` recomputes it from `savedTerminals` on
 	// the next start. Another window's copy is not an edit to defend.
@@ -411,15 +417,16 @@ function withLiveBranchFields(fresh: RepositoryState, live: RepositoryState | un
 	return { ...incoming, workspaces };
 }
 
-/** Branch fields that only mirror `git`: recomputed on every refresh, never an edit. */
-const GIT_STAT_FIELDS = ["additions", "deletions", "isMerged", "lastCommitTs", "lifecycleStatus", "cleanup"] as const;
-
-function withoutGitStats(record: RepositoryState): unknown {
+function withoutCasDerivedFields(record: RepositoryState): unknown {
 	const view = cloneJson(record);
 	for (const branch of Object.values(view.workspaces ?? {})) {
-		for (const field of GIT_STAT_FIELDS) delete (branch as unknown as Record<string, unknown>)[field];
+		for (const field of CAS_DERIVED_BRANCH_FIELDS) delete (branch as unknown as Record<string, unknown>)[field];
 	}
 	return view;
+}
+
+function isCasDerivedField(field: string): boolean {
+	return (CAS_DERIVED_BRANCH_FIELDS as readonly string[]).includes(field);
 }
 
 function keyedMutations<T extends RepositoryState | RepoGroup>(
@@ -449,7 +456,9 @@ function repositoryMutationBatch(before: RepositorySnapshot, after: RepositorySn
 			before.repos,
 			after.repos,
 			(previous, next) =>
-				previous !== null && next !== null && jsonEqual(withoutGitStats(previous), withoutGitStats(next)),
+				previous !== null &&
+				next !== null &&
+				jsonEqual(withoutCasDerivedFields(previous), withoutCasDerivedFields(next)),
 		),
 		groups: keyedMutations(before.groups, after.groups),
 	};
@@ -562,6 +571,20 @@ let saveInFlight = false;
 let saveCompletion: Promise<void> = Promise.resolve();
 let saveError: unknown;
 
+/** Settings generations this client's own saves were announced under. Their
+ *  `repositories-changed`/`settings-changed` echo needs no read: the store already
+ *  holds what was written. */
+const ownSaveGenerations = new Set<number>();
+
+/** The save reply names the generation the backend announced the write under;
+ *  null when the document did not change and nothing was announced. */
+type RepositorySaveReply = { generation?: number | null } | null | undefined;
+
+async function saveRepositoryMutation(config: RepositoryMutationBatch): Promise<void> {
+	const reply = await invoke<RepositorySaveReply>("save_repositories", { config });
+	if (typeof reply?.generation === "number") ownSaveGenerations.add(reply.generation);
+}
+
 /** Set by the store so an adoption that arrived mid-save can run once the baseline
  *  is settled. A save writes `persistedSnapshot` when its request resolves, which
  *  would otherwise overwrite a baseline an adoption moved while it was in flight. */
@@ -610,7 +633,7 @@ function drainRepositorySaveQueue(): void {
  */
 async function persistRepositoryMutation(mutation: RepositoryMutationBatch, next: RepositorySnapshot): Promise<void> {
 	try {
-		await invoke("save_repositories", { config: mutation });
+		await saveRepositoryMutation(mutation);
 	} catch (err) {
 		if (!isRepositoryConflict(err)) throw err;
 		const fresh = await loadPersistedSnapshot();
@@ -618,7 +641,7 @@ async function persistRepositoryMutation(mutation: RepositoryMutationBatch, next
 		const rebased = rebaseMutationBatch(mutation, fresh);
 		// An empty rebase means disk already holds what we wanted; nothing left to write.
 		if (hasRepositoryMutations(rebased)) {
-			await invoke("save_repositories", { config: rebased });
+			await saveRepositoryMutation(rebased);
 		}
 	}
 	// `next`, not the document just read. The baseline must stay in step with this
@@ -648,18 +671,14 @@ function saveReposImmediate(
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
-/** Debounced save — coalesces rapid mutations into a single IPC call */
-function saveRepos(
-	repositories: Record<string, RepositoryState>,
-	repoOrder: string[],
-	activeRepoPath: string | null | undefined,
-	groups: Record<string, RepoGroup>,
-	groupOrder: string[],
-): void {
+/** Debounced save — coalesces rapid mutations into a single IPC call.
+ *  `read` runs when the timer fires, never when it is armed: a remote adoption in
+ *  between replaces the order arrays, and a captured one would write the old order back. */
+function saveRepos(read: () => Parameters<typeof saveReposImmediate>): void {
 	if (saveTimer) clearTimeout(saveTimer);
 	saveTimer = setTimeout(() => {
 		saveTimer = null;
-		saveReposImmediate(repositories, repoOrder, activeRepoPath, groups, groupOrder);
+		saveReposImmediate(...read());
 	}, SAVE_DEBOUNCE_MS);
 }
 
@@ -694,7 +713,7 @@ function createRepositoriesStore() {
 
 	/** Debounced save shorthand using current state */
 	const save = () =>
-		saveRepos(state.repositories, state.repoOrder, state.activeRepoPath, state.groups, state.groupOrder);
+		saveRepos(() => [state.repositories, state.repoOrder, state.activeRepoPath, state.groups, state.groupOrder]);
 
 	/** Immediate save shorthand using current state (for app exit) */
 	const saveNow = () =>
@@ -764,6 +783,11 @@ function createRepositoriesStore() {
 			const mine = baseline.repos[id] ?? null;
 			const incoming = fresh.repos[id] ?? null;
 			if (jsonEqual(mine, incoming)) continue;
+			// Disk differs only in derived fields — this window's own echo, whose baseline
+			// keeps the live diffstat disk no longer stores. Adopting would hand back the
+			// same intent plus this window's own stats, yet replace the record and
+			// re-render its sidebar section on every save.
+			if (jsonEqual(repositoryIntentView(mine), repositoryIntentView(incoming))) continue;
 			// Unsaved local intent for this repo — leave it to the save path. Derived
 			// fields are excluded: a diffstat that moved under us is not an edit.
 			// Only inspect live intent for records that actually changed on disk.
@@ -854,6 +878,24 @@ function createRepositoriesStore() {
 
 	let remoteSyncStarted = false;
 	let remoteSyncPending = false;
+	/** Generations announced while a save was in flight. The reply naming this
+	 *  client's own generation may arrive after its echo, so they are judged once the
+	 *  save settles. */
+	const generationsDuringSave = new Set<number>();
+
+	/** Whether a fresh generation needs a read now. Its own save's echo never does;
+	 *  any generation during a save waits for the save to settle. */
+	const acceptGeneration = (generation: number): boolean => {
+		const own = ownSaveGenerations.delete(generation);
+		// An echo lost on the way (a dropped SSE frame) must not pin its entry forever.
+		for (const pending of ownSaveGenerations) if (pending < generation) ownSaveGenerations.delete(pending);
+		if (own) return false;
+		if (saveInFlight) {
+			generationsDuringSave.add(generation);
+			return false;
+		}
+		return true;
+	};
 
 	/**
 	 * Re-read disk and merge whatever another client wrote.
@@ -884,6 +926,7 @@ function createRepositoriesStore() {
 		const stopSettings = settingsRefresh.register({
 			section: "repositories_registration",
 			read: loadPersistedSnapshot,
+			accept: acceptGeneration,
 			apply: (fresh) => {
 				if (!fresh) return;
 				// A save may have started while this read was in flight. Its reply
@@ -898,9 +941,19 @@ function createRepositoriesStore() {
 		});
 		window.addEventListener("beforeunload", stopSettings, { once: true });
 		onSaveSettled = () => {
+			for (const generation of generationsDuringSave) {
+				if (!ownSaveGenerations.delete(generation)) remoteSyncPending = true;
+			}
+			generationsDuringSave.clear();
 			if (remoteSyncPending) syncFromDisk();
 		};
-		listen("repositories-changed", syncFromDisk).catch((err) => {
+		listen<{ generation?: number } | null>("repositories-changed", (event) => {
+			const generation = event.payload?.generation;
+			// A backend that predates the generation sends `{}`: re-read unconditionally.
+			if (typeof generation === "number")
+				settingsRefresh.invalidate("repositories_registration", undefined, generation);
+			else syncFromDisk();
+		}).catch((err) => {
 			remoteSyncStarted = false;
 			onSaveSettled = null;
 			appLogger.error("store", "Failed to register the repositories-changed listener", err);
@@ -1177,6 +1230,9 @@ function createRepositoriesStore() {
 					...patch,
 				});
 			}
+			// A focus switch or a diffstat tick alone is no edit: the delta would be empty,
+			// and serializing the whole document to find that out costs the main thread.
+			if (existing && Object.keys(patch).every(isCasDerivedField)) return;
 			save();
 		},
 
