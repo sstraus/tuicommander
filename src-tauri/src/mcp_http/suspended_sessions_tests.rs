@@ -239,7 +239,7 @@ async fn suspended_shell_resumes_from_disk_with_the_same_identity() {
 #[tokio::test]
 async fn resumed_idle_shell_can_suspend_again_without_inheriting_the_old_exit() {
     async fn wait_for_idle(
-        events: &mut tokio::sync::broadcast::Receiver<crate::state::AppEvent>,
+        events: &mut crate::app_event_bus::AppEventReceiver,
         id: &str,
     ) {
         // Setup readiness, not the behavior's timing: Resume starts the reader

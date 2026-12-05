@@ -11,7 +11,7 @@ import { effectiveMergeMethod, isMergeHeadChanged, isMergeMethodNotAllowed } fro
 import { reportActionError } from "../../utils/reportActionError";
 import { type AgentSeed, buildAgentSeed } from "./agentSeed";
 import type { PendingCreation } from "./createRepositoryRefreshCoordinator";
-import { bindStartWork, createStartWork } from "./startWork";
+import { bindStartWork, createStartWork, deliverWhenReady } from "./startWork";
 
 interface WorktreeWorkflowCoordinatorDeps {
 	repo: {
@@ -150,7 +150,8 @@ export function createWorktreeWorkflowCoordinator(deps: WorktreeWorkflowCoordina
 				return;
 			}
 
-			await setupNewWorktree(
+			const seed = await buildAgentSeed(result.prompt, repoPath);
+			const termId = await setupNewWorktree(
 				repoPath,
 				{
 					name: result.branch,
@@ -164,8 +165,12 @@ export function createWorktreeWorkflowCoordinator(deps: WorktreeWorkflowCoordina
 					base_repo: repoPath,
 				},
 				result.branch,
-				await buildAgentSeed(result.prompt, repoPath),
+				seed,
 			);
+			if (seed.deferredPrompt !== undefined) {
+				if (termId) void deliverWhenReady(termId, seed.deferredPrompt, true, deps);
+				else deps.setStatusInfo("Conflict assist: no terminal was opened, so the resolution prompt was not delivered");
+			}
 		} catch (err) {
 			appLogger.error("git", `Failed to start conflict assist for PR #${prNumber}`, err);
 			deps.setStatusInfo(`Failed to resolve conflicts for PR #${prNumber}: ${err}`);

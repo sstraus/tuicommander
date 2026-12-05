@@ -181,7 +181,7 @@ describe.each([
 	// without the open request being sent, for a multi-segment relative path.
 	it("opens the file at the cwd-resolved absolute path and keeps the press from the app", async () => {
 		click(canvas, PATH_COL);
-		await waitFor(() => expect(onOpen).toHaveBeenCalledWith(`${SESSION_CWD}/${REL}`, undefined, undefined));
+		await waitFor(() => expect(onOpen).toHaveBeenCalledWith(`${SESSION_CWD}/${REL}`, undefined, undefined, undefined));
 		expect(onOpen).toHaveBeenCalledTimes(1);
 		if (mouseMode !== 0) expect(ptyWrites()).toEqual([]);
 	});
@@ -193,7 +193,7 @@ describe.each([
 		const resolves = invoke.mock.calls.filter(([c]) => c === "resolve_terminal_path");
 		expect(resolves.map(([, a]) => a)).toContainEqual({ cwd: SESSION_CWD, candidate: REL });
 		for (const [, a] of resolves) expect(a).toMatchObject({ cwd: SESSION_CWD });
-		expect(onOpen).toHaveBeenCalledWith(`${SESSION_CWD}/${REL}`, undefined, undefined);
+		expect(onOpen).toHaveBeenCalledWith(`${SESSION_CWD}/${REL}`, undefined, undefined, undefined);
 	});
 
 	// Catches: the open firing for a click beside the path.

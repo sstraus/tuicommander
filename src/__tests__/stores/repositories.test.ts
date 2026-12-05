@@ -271,6 +271,26 @@ describe("repositoriesStore", () => {
 			});
 		});
 
+		// Catches: a terminal focus switch (lastActiveTerminal) or a diffstat tick
+		// rewriting repositories.json and echoing a re-read to every window.
+		it("setWorkspace with only derived fields does not write repositories.json", async () => {
+			await testInScopeAsync(async () => {
+				store.add({ path: "/repo", displayName: "test" });
+				store.setWorkspace("/repo", "main");
+				await vi.advanceTimersByTimeAsync(500);
+				mockInvoke.mockClear();
+
+				store.setWorkspace("/repo", "main", { lastActiveTerminal: "term-2", additions: 4, deletions: 1 });
+				await vi.advanceTimersByTimeAsync(500);
+				expect(mockInvoke.mock.calls.filter((call: unknown[]) => call[0] === "save_repositories")).toHaveLength(0);
+				expect(store.get("/repo")!.workspaces["main"].lastActiveTerminal).toBe("term-2");
+
+				store.setWorkspace("/repo", "main", { worktreePath: "/repo/wt" });
+				await vi.advanceTimersByTimeAsync(500);
+				expect(lastRepositoryMutation().repos.map((entry) => entry.id)).toEqual(["/repo"]);
+			});
+		});
+
 		it("setActiveBranch sets the active branch", () => {
 			testInScope(() => {
 				store.add({ path: "/repo", displayName: "test" });

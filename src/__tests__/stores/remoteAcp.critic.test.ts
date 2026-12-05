@@ -28,7 +28,7 @@ const permission = (requestId: string): AcpPendingInteraction => ({
 	kind: "permission",
 	requestId,
 	sessionId: "chat",
-	request: { sessionId: "chat", toolCall: {}, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] },
+	request: { sessionId: "chat", title: "Permission", options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] },
 });
 function notice(kind: string, requestId: string) {
 	io.handlers.get("acp-notice")?.({

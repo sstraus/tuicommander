@@ -572,7 +572,32 @@ pub(crate) async fn providers_in(
     if refresh {
         models_args.push("--refresh".into());
     }
-    let raw = context.run(&models_args).await?;
+    let mut catalogue_note = None;
+    let raw = match context.run(&models_args).await {
+        Err(error)
+            if error.code == EgoCliErrorCode::CommandFailed
+                && error.exit_code == Some(2)
+                && error
+                    .stderr
+                    .contains("multiple accounts match; specify the provider") =>
+        {
+            let configured = config_string(&listing, "model");
+            let Some(provider) = configured
+                .as_deref()
+                .and_then(|slug| validate_model(slug).ok())
+                .and_then(provider_of)
+            else {
+                return Err(error);
+            };
+            models_args.push(format!("--provider={provider}"));
+            let raw = context.run(&models_args).await?;
+            catalogue_note = Some(format!(
+                "Multiple accounts match the full catalogue; showing only {provider}, the default model's provider."
+            ));
+            raw
+        }
+        result => result?,
+    };
     let catalogue: CatalogueSnapshot =
         serde_json::from_str(&raw).map_err(|error| unreadable("ego models --json", raw, error))?;
     let args = ["doctor".into(), "--json".into()];
@@ -605,7 +630,10 @@ pub(crate) async fn providers_in(
             }
         }
     }
-    answer.diagnostic = diagnostic;
+    answer.diagnostic = match (catalogue_note, diagnostic) {
+        (Some(catalogue), Some(health)) => Some(format!("{catalogue} {health}")),
+        (catalogue, health) => catalogue.or(health),
+    };
     Ok(answer)
 }
 
@@ -799,6 +827,57 @@ esac
             answer.providers[0].credential,
             EgoCredential::Stored { .. }
         ));
+    }
+
+    /// Catches: an ambiguous account hides the configured model, or Refresh loses its flag on retry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn providers_retries_account_ambiguity_for_the_default_provider() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let program = dir.path().join("ego");
+        std::fs::write(&program, r#"#!/bin/sh
+case "$*" in
+'config ls --json') printf '%s' '{"values":{"model":"openai-codex/gpt-6.2-sol"}}' ;;
+'models --json'|'models --json --refresh')
+    printf '%s\n' 'εgo: multiple accounts match; specify the provider with --model PROVIDER/MODEL' >&2
+    exit 2 ;;
+'models --json --provider=openai-codex'|'models --json --refresh --provider=openai-codex')
+    printf '%s' '{"models":[{"slug":"openai-codex/gpt-6.2-sol","availability":{"status":"available"}}],"sources":[{"provider":"openai-codex"}]}'
+    printf '%s\n' "$*" > retry ;;
+'doctor --json') printf '%s' '{"sections":[]}' ;;
+*) exit 99 ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let context = ConfigContext {
+            program,
+            workspace: dir.path().to_owned(),
+            profile: None,
+        };
+        for refresh in [false, true] {
+            let answer = providers_in(&context, refresh).await.unwrap();
+            assert_eq!(
+                answer.default_model.as_deref(),
+                Some("openai-codex/gpt-6.2-sol")
+            );
+            assert_eq!(
+                answer.providers[0].models[0].slug,
+                "openai-codex/gpt-6.2-sol"
+            );
+            assert!(
+                answer
+                    .diagnostic
+                    .unwrap()
+                    .contains("showing only openai-codex")
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("retry"))
+                    .unwrap()
+                    .contains("--refresh"),
+                refresh
+            );
+        }
     }
 
     #[cfg(unix)]

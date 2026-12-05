@@ -69,6 +69,11 @@ export interface DetachedWorktree {
 	state: "detached";
 }
 
+export type DetachedWorktreeOutcome =
+	| { outcome: "reattached" }
+	| { outcome: "removed" }
+	| { outcome: "head_not_on_any_ref"; head: string };
+
 /** Read-only inventory entries that cannot safely use a branch workspace identity. */
 export interface WorktreeDiagnostic {
 	path: string;
@@ -505,6 +510,22 @@ export function useRepository() {
 		await invoke("resolve_worktree_diagnostic_cmd", { repoPath, worktreePath, action });
 	}
 
+	/** Reattach (branch in place) or remove one detached checkout. Removal of a
+	 *  commit no ref contains returns `head_not_on_any_ref` and removes nothing. */
+	async function resolveDetachedWorktree(
+		repoPath: string,
+		worktreePath: string,
+		action: "reattach" | "remove",
+		options: { branch?: string; allowUnreferencedHead?: boolean } = {},
+	): Promise<DetachedWorktreeOutcome> {
+		return invoke<DetachedWorktreeOutcome>("resolve_detached_worktree_cmd", {
+			repoPath,
+			worktreePath,
+			action,
+			...options,
+		});
+	}
+
 	/** Merge a PR via GitHub REST API. merge_method: "merge" | "squash" | "rebase" */
 	async function mergePrViaGithub(
 		repoPath: string,
@@ -578,6 +599,7 @@ export function useRepository() {
 		clearOrphanCleanup,
 		removeOrphanWorktree,
 		resolveWorktreeDiagnostic,
+		resolveDetachedWorktree,
 		mergePrViaGithub,
 		listLocalBranches,
 		switchBranch,

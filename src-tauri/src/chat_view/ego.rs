@@ -140,8 +140,10 @@ impl EgoAdapter {
                 let name = clean(event["name"].as_str().unwrap_or("tool"), 120);
                 let input = serde_json::from_str::<Value>(text)
                     .unwrap_or_else(|_| json!({"arguments": text}));
-                vec![json!({"sessionUpdate": "tool_call", "toolCallId": id,
-                    "title": name, "kind": "other", "status": "in_progress", "rawInput": cap_strings(&input)})]
+                vec![
+                    json!({"sessionUpdate": "tool_call_update", "toolCallId": id,
+                    "title": name, "kind": "other", "status": "in_progress", "rawInput": cap_strings(&input)}),
+                ]
             }
             (Some("item_completed"), Some("tool")) if !id.is_empty() => {
                 vec![

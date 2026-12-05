@@ -23,8 +23,8 @@ impl IssueServices for ChildOwner {
         _: &'a EffectKey,
         _: &'a super::native_issue_read::IssueReadReceipt,
         _: &'a IssueProfile,
-    ) -> IssueFuture<'a, ScopedTriage> {
-        Box::pin(async { Err("no triage in child lifecycle scenario".into()) })
+    ) -> TriageFuture<'a> {
+        Box::pin(async { Err(String::from("no triage in child lifecycle scenario").into()) })
     }
     fn handoff<'a>(
         &'a self,

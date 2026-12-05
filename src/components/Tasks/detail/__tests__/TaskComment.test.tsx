@@ -45,7 +45,7 @@ describe("review authors and outdated threads", () => {
 
 	// Catches: the PR Files tab drops the backend `bot` flag and shows a bot login as a reviewer.
 	it("pr_files_thread_marks_bot_author", () => {
-		const session = { busyThread: () => null } as unknown as ReviewSession;
+		const session = { busyThreads: () => new Set() } as unknown as ReviewSession;
 		const node = (login: string, bot: boolean) => ({
 			id: login,
 			body: "text",

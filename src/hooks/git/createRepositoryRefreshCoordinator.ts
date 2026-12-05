@@ -4,9 +4,14 @@ import { appLogger } from "../../stores/appLogger";
 import { repoDefaultsStore } from "../../stores/repoDefaults";
 import { repoSettingsStore } from "../../stores/repoSettings";
 import { type RepositoryState, repositoriesStore } from "../../stores/repositories";
-import { closeWorktreeTerminals, removeWorktreeWorkspace } from "../../stores/terminalOwnership";
+import {
+	closeWorktreeTerminals,
+	getDeclaredTerminalWorkspace,
+	removeWorktreeWorkspace,
+} from "../../stores/terminalOwnership";
 import { terminalsStore } from "../../stores/terminals";
 import type { WorkspaceCleanupRecord } from "../../stores/workspaceIdentity";
+import { pathStartsWith } from "../../utils/pathUtils";
 import { timeBatch } from "../../utils/perfTrace";
 import { keptReasonFromError, keptRecord, recordWorkspaceCleanup } from "./workspaceCleanupDecision";
 
@@ -16,6 +21,29 @@ const ARCHIVE_ATTEMPTS = 2;
 /** A kept merged worktree (ignored build output, a lock, a live session) stays kept
  *  across refreshes; its preflight walks the whole checkout, so repeat it at this pace. */
 const KEPT_REINSPECT_MS = 10 * 60_000;
+
+const ORPHAN_KEEP_STORAGE_KEY = "tuic.orphanCleanup.kept";
+const ORPHAN_KEEP_MS = 24 * 60 * 60_000;
+type OrphanKeep = { fingerprint?: string; expiresAt: number };
+
+function loadOrphanKeeps(): Map<string, OrphanKeep> {
+	try {
+		const value = JSON.parse(localStorage.getItem(ORPHAN_KEEP_STORAGE_KEY) ?? "{}");
+		return new Map(Object.entries<OrphanKeep>(value));
+	} catch {
+		return new Map();
+	}
+}
+
+function saveOrphanKeeps(keeps: Map<string, OrphanKeep>): boolean {
+	try {
+		if (keeps.size === 0) localStorage.removeItem(ORPHAN_KEEP_STORAGE_KEY);
+		else localStorage.setItem(ORPHAN_KEEP_STORAGE_KEY, JSON.stringify(Object.fromEntries(keeps)));
+		return true;
+	} catch {
+		return false;
+	}
+}
 
 const keptRecently = (record: WorkspaceCleanupRecord | undefined): boolean =>
 	record !== undefined && !record.decision.eligible && Date.now() - record.proof.inspectedAt < KEPT_REINSPECT_MS;
@@ -664,12 +692,19 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 
 	/** Detect orphaned linked worktrees and act based on the orphanCleanup setting. */
 	let orphanDialogOpen = false;
-	// Orphans the user chose to "Keep" this session, with the fingerprint they had:
-	// a Keep holds until the checkout changes, then the orphan is judged afresh. (#65)
-	// Session-scoped (re-detected on next launch).
-	const keptOrphans = new Map<string, string | undefined>();
-	const isKept = (entry: OrphanAssessment) =>
-		keptOrphans.has(entry.path) && keptOrphans.get(entry.path) === entry.dirty_fingerprint;
+	const keepFallback = new Map<string, OrphanKeep>();
+	const failedOrphans = new Map<string, string | undefined>();
+	const orphanKey = (repoPath: string, entry: OrphanAssessment) =>
+		JSON.stringify([repositoriesStore.getConnectionId(repoPath), repoPath, entry.path]);
+	const currentOrphanKeeps = () => {
+		const keeps = loadOrphanKeeps();
+		const now = Date.now();
+		for (const [key, keep] of keepFallback) {
+			if (keep.expiresAt <= now) keepFallback.delete(key);
+			else if ((keeps.get(key)?.expiresAt ?? 0) < keep.expiresAt) keeps.set(key, keep);
+		}
+		return keeps;
+	};
 	/** Remove one orphan, then close its terminals. Resolves with how many terminals could not be closed. The backend verdict comes first: a session
 	 *  that started after the assessment makes the backend refuse, and its terminal must survive.
 	 *  A review-confirmed entry carries the session ids the user saw; the backend refuses if
@@ -718,7 +753,7 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 				} catch (err) {
 					appLogger.warn("git", `${failure} ${entry.path}`, err);
 					if (!entry.safe) {
-						keptOrphans.set(entry.path, entry.dirty_fingerprint);
+						failedOrphans.set(orphanKey(repoPath, entry), entry.dirty_fingerprint);
 						tally.failures.push(`${failure} ${entry.path}: ${err instanceof Error ? err.message : String(err)}`);
 					}
 					return null;
@@ -731,31 +766,48 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 			tally.unclosedTerminals += result.value;
 		}
 	};
-	/** One status line for the whole sweep, whichever phase removed the checkouts. */
-	const handleOrphanCleanup = async (repoPath: string) => {
-		const tally: OrphanRemovalTally = { removed: 0, unclosedTerminals: 0, failures: [] };
-		try {
-			await sweepOrphans(repoPath, tally);
-		} finally {
-			if (tally.removed > 0 || tally.failures.length > 0) {
-				const unclosed =
-					tally.unclosedTerminals > 0 ? `; ${tally.unclosedTerminals} terminal(s) could not be closed` : "";
-				const removed = tally.removed > 0 ? `Removed ${tally.removed} orphaned worktree(s)${unclosed}` : "";
-				deps.setStatusInfo([removed, ...tally.failures].filter(Boolean).join("; "));
-			}
+	/** One status line for a sweep or a review, whichever phase removed the checkouts. */
+	const reportOrphanTally = (tally: OrphanRemovalTally) => {
+		if (tally.removed > 0 || tally.failures.length > 0) {
+			const unclosed =
+				tally.unclosedTerminals > 0 ? `; ${tally.unclosedTerminals} terminal(s) could not be closed` : "";
+			const removed = tally.removed > 0 ? `Removed ${tally.removed} orphaned worktree(s)${unclosed}` : "";
+			deps.setStatusInfo([removed, ...tally.failures].filter(Boolean).join("; "));
 		}
 	};
-	const sweepOrphans = async (repoPath: string, tally: OrphanRemovalTally) => {
+	/** Auto-remove the safe orphans inside the refresh pass. The review dialog has no timeout, so it
+	 *  runs detached: awaiting it here would hold the repo's single-flight refresh, and every caller
+	 *  that awaits it (add-repo, branch switch), until the user answers. */
+	const handleOrphanCleanup = async (repoPath: string) => {
+		const tally: OrphanRemovalTally = { removed: 0, unclosedTerminals: 0, failures: [] };
+		let pending: OrphanAssessment[] = [];
+		try {
+			pending = await sweepOrphans(repoPath, tally);
+		} finally {
+			reportOrphanTally(tally);
+		}
+		const reportedOutcomes = tally.removed + tally.failures.length;
+		if (pending.length === 0 || orphanDialogOpen) return; // No duplicate dialogs from concurrent refreshes
+		orphanDialogOpen = true;
+		// The review adds to the same tally, so the last status line sums both phases.
+		void reviewOrphans(repoPath, pending, tally)
+			.catch((err) => appLogger.warn("git", `Orphan cleanup review failed for ${repoPath}`, err))
+			.finally(() => {
+				if (tally.removed + tally.failures.length !== reportedOutcomes) reportOrphanTally(tally);
+			});
+	};
+	/** Remove the backend-safe orphans; return the unsafe ones that still need the user's review. */
+	const sweepOrphans = async (repoPath: string, tally: OrphanRemovalTally): Promise<OrphanAssessment[]> => {
 		const orphanCleanup = repoSettingsStore.getEffective(repoPath)?.orphanCleanup ?? "ask";
-		if (orphanCleanup === "off") return;
+		if (orphanCleanup === "off") return [];
 
 		let assessments: OrphanAssessment[];
 		try {
 			assessments = await deps.repo.assessOrphanCleanup(repoPath);
 		} catch {
-			return; // Detection failure is non-fatal
+			return []; // Detection failure is non-fatal
 		}
-		if (assessments.length === 0) return;
+		if (assessments.length === 0) return [];
 
 		// A checkout the backend judged safe (clean, reachable from a branch, no live
 		// session) is removed without asking, in both modes: the same rule as any
@@ -771,13 +823,18 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 		const reviewable =
 			orphanCleanup === "on" ? unsafe.filter((entry) => (entry.live_sessions?.length ?? 0) > 0) : unsafe;
 
-		// Skip orphans the user already chose to keep until their fingerprint moves —
-		// otherwise the dialog re-fires on every refresh. (#65)
-		const pending = reviewable.filter((entry) => !isKept(entry));
-		if (pending.length === 0) return;
-
-		if (orphanDialogOpen) return; // Prevent duplicate dialogs from concurrent refreshes
-		orphanDialogOpen = true;
+		const keeps = currentOrphanKeeps();
+		return reviewable.filter((entry) => {
+			const key = orphanKey(repoPath, entry);
+			const keep = keeps.get(key);
+			return !(
+				(keep && keep.expiresAt > Date.now() && keep.fingerprint === entry.dirty_fingerprint) ||
+				(failedOrphans.has(key) && failedOrphans.get(key) === entry.dirty_fingerprint)
+			);
+		});
+	};
+	/** Ask the user about `pending` orphans and remove the confirmed ones. Owns `orphanDialogOpen`. */
+	const reviewOrphans = async (repoPath: string, pending: OrphanAssessment[], tally: OrphanRemovalTally) => {
 		let confirmed: boolean | undefined;
 		let poll: ReturnType<typeof setInterval> | undefined;
 		let dialogActive = true;
@@ -824,8 +881,18 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 			}
 		}
 		if (!confirmed) {
-			// User chose "Keep" — remember these so we don't prompt again this session.
-			for (const entry of pending) keptOrphans.set(entry.path, entry.dirty_fingerprint);
+			const keeps = currentOrphanKeeps();
+			const now = Date.now();
+			for (const [key, keep] of keeps) {
+				if (!(keep?.expiresAt > now)) keeps.delete(key);
+			}
+			for (const entry of pending) {
+				const key = orphanKey(repoPath, entry);
+				const keep = { fingerprint: entry.dirty_fingerprint, expiresAt: now + ORPHAN_KEEP_MS };
+				keeps.set(key, keep);
+				keepFallback.set(key, keep);
+			}
+			if (saveOrphanKeeps(keeps)) keepFallback.clear();
 			return;
 		}
 
@@ -880,6 +947,18 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 						current.branchName !== ws.branchName
 					) {
 						throw new Error("Workspace identity changed during automatic archive preview");
+					}
+					// The allocation age guard expires; a live owner does not. Either its cwd is
+					// inside the checkout or it declared the checkout as its workspace.
+					const hasOwner = terminalsStore.getIds().some((id) => {
+						const cwd = terminalsStore.get(id)?.cwd;
+						if (cwd && ws.worktreePath && pathStartsWith(cwd, ws.worktreePath)) return true;
+						const declared = getDeclaredTerminalWorkspace(id);
+						return declared?.repoPath === repoPath && declared.workspaceId === ws.workspaceId;
+					});
+					if (hasOwner) {
+						kept.push(`${ws.branchName}: live session`);
+						return;
 					}
 					// By workspaceId, never branchName: with two workspaces on one branch the
 					// branch cannot say which checkout to archive (#726-5ac7). The fingerprint

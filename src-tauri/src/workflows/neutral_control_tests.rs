@@ -49,6 +49,7 @@ fn fixture() -> (NeutralDefinition, WorkflowCatalog, ControlGraph) {
         collections: BTreeMap::new(),
         loops: BTreeMap::new(),
         forks: BTreeMap::new(),
+        end_output_bindings: BTreeMap::new(),
         output_bindings: BTreeMap::new(),
         subflows: vec![],
     };

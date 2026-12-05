@@ -6,27 +6,7 @@ fn invoke(
     webview: &tauri::WebviewWindow<tauri::test::MockRuntime>,
     body: Value,
 ) -> Result<Value, Value> {
-    tauri::test::get_ipc_response(
-        webview,
-        tauri::webview::InvokeRequest {
-            cmd: "settings_action".into(),
-            callback: tauri::ipc::CallbackFn(0),
-            error: tauri::ipc::CallbackFn(1),
-            // Tauri's native local origin differs by platform (test module example).
-            // The Windows spelling is remote content on macOS, correctly denied by ACL.
-            url: if cfg!(any(windows, target_os = "android")) {
-                "http://tauri.localhost"
-            } else {
-                "tauri://localhost"
-            }
-            .parse()
-            .unwrap(),
-            body: tauri::ipc::InvokeBody::Json(body),
-            headers: Default::default(),
-            invoke_key: tauri::test::INVOKE_KEY.to_owned(),
-        },
-    )
-    .map(|body| body.deserialize().unwrap())
+    crate::mcp_http::tests::invoke_generated(webview, "settings_action", body)
 }
 
 // Catches: generated IPC argument extraction dropping the request envelope or

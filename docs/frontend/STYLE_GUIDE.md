@@ -2,6 +2,8 @@
 
 Reference for all UI/CSS/layout work. Every visual change MUST follow this guide.
 
+Detail panels that show one item and its actions use the UI v3 layout: [ui-v3.md](ui-v3.md).
+
 ## Design Philosophy
 
 **VS Code Dark theme** adapted for a terminal-first, developer-focused interface. The UI is a frame for terminal content — chrome recedes, content dominates. No bright whites. Muted UI elements, vivid status colors. Everything monospace except UI labels.
@@ -307,9 +309,11 @@ Located inside `#toolbar`, center section. Background matches toolbar (`--bg-pri
 ```
 
 Tab anatomy: `[agent badge?] [name, truncated] [close × on hover]`
-- Agent badge: small colored prefix (e.g. `C claude`, `G gemini`)
+- Agent badge: small colored prefix (e.g. `C claude`, `G agy`)
 - Close button: invisible by default, `opacity: 1` on tab hover
+- Top-edge progress bar: display a reported percentage only. The activity dot already shows when an agent is working.
 - New-tab and scroll actions use shared stretch `Button` geometry with square edges (22px toolbar density, 44px at touch widths). The tab-bar container grows with these controls. Close and global-workspace actions use shared compact Buttons; inline rename uses a shared compact Input.
+- Scroll arrows overlay the tab list. Their opaque `--bg-secondary` surface must take precedence over the shared ghost-button background so tab labels cannot show through the arrows. Hover uses `--bg-highlight`.
 
 ### Status Bar
 

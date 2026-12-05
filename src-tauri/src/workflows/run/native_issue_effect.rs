@@ -3,7 +3,7 @@ use super::native_git::NativeFailure;
 use super::native_host::NativeBinding;
 use super::native_issue_source::IssueSource;
 use super::neutral_effects::EffectKey;
-use crate::agent_capabilities::Capability;
+use crate::github::Origin;
 use crate::github_pr_api::{PrApi, RepoApi};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,6 +19,7 @@ pub(super) struct IssueEffectRequest {
 pub(super) enum IssueAction {
     Comment { body: String },
     AddLabel { label: String },
+    RemoveLabel { label: String },
     RejectionComment { triage: EffectKey },
     QuestionComment { triage: EffectKey },
     EvidenceComment { child: EffectKey },
@@ -32,7 +33,7 @@ impl IssueEffectRequest {
         self.source.validate()?;
         let valid = match &self.action {
             IssueAction::Comment { body } => !body.trim().is_empty() && body.len() <= 32_768,
-            IssueAction::AddLabel { label } => {
+            IssueAction::AddLabel { label } | IssueAction::RemoveLabel { label } => {
                 !label.trim().is_empty()
                     && label.len() <= 256
                     && !label.chars().any(char::is_control)
@@ -54,6 +55,9 @@ impl IssueEffectRequest {
             }
             IssueAction::AddLabel { label } => {
                 format!("Add the label \"{label}\" to issue {issue}?")
+            }
+            IssueAction::RemoveLabel { label } => {
+                format!("Remove the label \"{label}\" from issue {issue}?")
             }
             IssueAction::RejectionComment { .. } => {
                 format!("Post the triage rejection comment on issue {issue}?")
@@ -88,6 +92,10 @@ pub(super) struct IssueEffectReceipt {
     pub provider: Value,
 }
 
+/// An operator-approved write: never shed by gateway admission.
+pub(super) const PUBLISH_ORIGIN: Origin =
+    Origin::interactive("workflow.native_issue_effect.publish");
+
 pub(super) async fn publish(
     bound: &NativeBinding,
     key: &EffectKey,
@@ -95,14 +103,16 @@ pub(super) async fn publish(
 ) -> Result<IssueEffectReceipt, NativeFailure> {
     request.validate()?;
     request.source.require(bound, key)?;
-    let state = bound.context.authorize(
-        &bound.store,
-        key,
-        "native.issue.effect",
-        request,
-        Some(Capability::Push),
-    )?;
-    let api = RepoApi::resolve(&state, &bound.context.workspace_path().to_string_lossy()).await?;
+    let state = bound
+        .context
+        .authorize(&bound.store, key, "native.issue.effect", request, None)?;
+    let origin = PUBLISH_ORIGIN;
+    let api = RepoApi::resolve(
+        &state,
+        &bound.context.workspace_path().to_string_lossy(),
+        origin,
+    )
+    .await?;
     if api.account.id != request.source.account
         || format!("{}/{}", api.owner, api.repo).to_ascii_lowercase() != request.source.repository
     {
@@ -123,28 +133,18 @@ pub(super) async fn publish_with(
 ) -> Result<IssueEffectReceipt, NativeFailure> {
     request.validate()?;
     request.source.require(bound, key)?;
-    bound.context.authorize(
-        &bound.store,
-        key,
-        "native.issue.effect",
-        request,
-        Some(Capability::Push),
-    )?;
+    bound
+        .context
+        .authorize(&bound.store, key, "native.issue.effect", request, None)?;
     let number = request.source.number;
-    let current = api
-        .rest("GET", &format!("issues/{number}"), Value::Null)
-        .await?;
+    let current = api.read_current(&format!("issues/{number}")).await?;
     request.source.require_live(&current)?;
     // Recheck after the network read: revocation/cancellation while awaiting GET
     // must not turn a previously approved intent into a fresh write.
     request.source.require(bound, key)?;
-    bound.context.authorize(
-        &bound.store,
-        key,
-        "native.issue.effect",
-        request,
-        Some(Capability::Push),
-    )?;
+    bound
+        .context
+        .authorize(&bound.store, key, "native.issue.effect", request, None)?;
     let write = super::native_issue_policy::resolve(bound, key, request)?;
     let (endpoint, body) = match &write {
         super::native_issue_policy::IssueWrite::Comment(body) => {
@@ -152,6 +152,17 @@ pub(super) async fn publish_with(
         }
         super::native_issue_policy::IssueWrite::AddLabel(label) => {
             (format!("issues/{number}/labels"), json!({"labels":[label]}))
+        }
+        super::native_issue_policy::IssueWrite::RemoveLabel(label) => {
+            // GitHub answers 404 for a label the issue does not carry; the
+            // fresh read above already shows the wanted end state.
+            if !has_label(&current, label) {
+                return Ok(receipt(request, key, current["labels"].clone()));
+            }
+            (
+                format!("issues/{number}/labels/{}", path_segment(label)),
+                Value::Null,
+            )
         }
     };
     let claim = match &write {
@@ -166,13 +177,23 @@ pub(super) async fn publish_with(
             )?;
             Some(label.as_str())
         }
-        super::native_issue_policy::IssueWrite::Comment(_) => None,
+        super::native_issue_policy::IssueWrite::Comment(_)
+        | super::native_issue_policy::IssueWrite::RemoveLabel(_) => None,
     };
-    let provider = match api.rest("POST", &endpoint, body).await {
+    let method = match &write {
+        super::native_issue_policy::IssueWrite::RemoveLabel(_) => "DELETE",
+        _ => "POST",
+    };
+    let provider = match api.rest(method, &endpoint, body).await {
         Ok(provider) => provider,
         Err(error) => {
             release_unwritten_claim(bound, request, api, claim).await;
-            return Err(NativeFailure::Uncertain(error));
+            // A 4xx refusal wrote nothing; any other failure may have written.
+            return Err(if crate::github::is_definite_refusal(&error) {
+                NativeFailure::Refused(error)
+            } else {
+                NativeFailure::Uncertain(error)
+            });
         }
     };
     let valid = match &write {
@@ -187,6 +208,9 @@ pub(super) async fn publish_with(
                     .any(|item| item["name"].as_str() == Some(label.as_str()))
             })
         }
+        super::native_issue_policy::IssueWrite::RemoveLabel(label) => {
+            provider.is_array() && !has_label(&json!({"labels": provider}), label)
+        }
     };
     if !valid {
         release_unwritten_claim(bound, request, api, claim).await;
@@ -194,12 +218,34 @@ pub(super) async fn publish_with(
             "issue write reply lacks matching provider evidence".into(),
         ));
     }
-    Ok(IssueEffectReceipt {
+    Ok(receipt(request, key, provider))
+}
+
+fn receipt(request: &IssueEffectRequest, key: &EffectKey, provider: Value) -> IssueEffectReceipt {
+    IssueEffectReceipt {
         source: request.source.clone(),
         action: request.action.clone(),
         effect: key.clone(),
         provider,
+    }
+}
+
+/// GitHub label names compare without case.
+fn has_label(issue: &Value, label: &str) -> bool {
+    issue["labels"].as_array().is_some_and(|labels| {
+        labels.iter().any(|item| {
+            item["name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(label))
+        })
     })
+}
+
+/// One percent-encoded URL path segment ("needs triage" -> "needs%20triage").
+fn path_segment(text: &str) -> String {
+    let mut url = url::Url::parse("https://host/").expect("static URL");
+    url.path_segments_mut().expect("base URL").push(text);
+    url.path().trim_start_matches('/').to_owned()
 }
 
 /// A failed label write gives its self-event claim back only when the issue
@@ -213,11 +259,7 @@ async fn release_unwritten_claim(
 ) {
     let Some(label) = label else { return };
     let issue = match api
-        .rest(
-            "GET",
-            &format!("issues/{}", request.source.number),
-            Value::Null,
-        )
+        .read_current(&format!("issues/{}", request.source.number))
         .await
     {
         Ok(issue) => issue,
@@ -226,14 +268,7 @@ async fn release_unwritten_claim(
             return;
         }
     };
-    let present = issue["labels"].as_array().is_some_and(|labels| {
-        labels.iter().any(|item| {
-            item["name"]
-                .as_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(label))
-        })
-    });
-    if !present
+    if !has_label(&issue, label)
         && let Err(error) = bound
             .store
             .release_self_label(&request.source.receipt, label)

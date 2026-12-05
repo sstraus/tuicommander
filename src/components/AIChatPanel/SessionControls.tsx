@@ -14,7 +14,7 @@ import { Select } from "../ui/Select";
  * rather than a button that fails.
  */
 
-import { type Component, createSignal, For, Show } from "solid-js";
+import { type Component, createSignal, For, onCleanup, Show } from "solid-js";
 import { detachPanel, reattachPanel } from "../../panelRouter";
 import type { AcpListedSession } from "../../services/acpClient";
 import { acpTranscript } from "../../stores/acpTranscript";
@@ -49,38 +49,60 @@ function choices(option: SelectOption): AcpSessionConfigSelectOption[] {
 	return [...flat(option), ...groups(option).flatMap((group) => group.options)];
 }
 
-function choiceName(option: SelectOption): string {
-	return choices(option).find((choice) => choice.value === option.currentValue)?.name ?? option.currentValue;
+// ego advertises speed as part of the model ID; the submitted ID is unchanged.
+function optionLabel(option: SelectOption, choice: AcpSessionConfigSelectOption): string {
+	if (option.configId !== "model" || choice.name !== choice.value) return choice.name;
+	const speed = /-(ultrafast|fast)$/.exec(choice.value)?.[1];
+	if (!speed) return choice.name;
+	return `${choice.name.slice(0, -speed.length - 1)} (${speed === "fast" ? "Fast" : "Ultrafast"})`;
 }
 
-export function conversationLabel(session: Pick<AcpListedSession, "sessionId" | "title" | "updatedAt">): string {
+function choiceName(option: SelectOption): string {
+	const choice = choices(option).find((item) => item.value === option.currentValue);
+	return choice ? optionLabel(option, choice) : option.currentValue;
+}
+
+export function conversationLabel(
+	session: Pick<AcpListedSession, "sessionId" | "title" | "updatedAt">,
+	promptLimit = 48,
+): string {
 	const title = acpTranscript.title(session.sessionId) || session.title;
 	if (title?.trim() && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(title.trim())) return title.trim();
 	const firstPrompt = acpTranscript.entries(session.sessionId).find((entry) => entry.kind === "user");
-	if (firstPrompt?.kind === "user" && firstPrompt.text.trim()) return firstPrompt.text.trim().slice(0, 48);
+	if (firstPrompt?.kind === "user" && firstPrompt.text.trim()) return firstPrompt.text.trim().slice(0, promptLimit);
 	const updated = session.updatedAt ? new Date(session.updatedAt) : null;
 	return updated && !Number.isNaN(updated.getTime())
 		? `Conversation · ${updated.toLocaleString()}`
 		: "Untitled conversation";
 }
 
-const ConfigSelect: Component<{ option: SelectOption; chat: AcpChat }> = (props) => (
+const ConfigSelect: Component<{ option: SelectOption; chat: AcpChat; onModelApplied: () => void }> = (props) => (
 	<Select
 		class={s.sessionSettingSelect}
 		aria-label={props.option.name}
 		disabled={props.chat.busy()}
 		onChange={(event) => {
 			const select = event.currentTarget;
-			void props.chat.setOption(props.option.id, { value: select.value }).then(() => {
-				const latest = props.chat.configOptions().find((option) => option.id === props.option.id);
+			const configId = props.option.configId;
+			const requested = select.value;
+			void props.chat.setOption(configId, { type: "id", value: requested }).then(() => {
+				const latest = props.chat.configOptions().find((option) => option.configId === configId);
 				select.value = latest?.type === "select" ? latest.currentValue : props.option.currentValue;
+				if (
+					configId === "model" &&
+					latest?.type === "select" &&
+					latest.currentValue === requested &&
+					!props.chat.error()
+				) {
+					props.onModelApplied();
+				}
 			});
 		}}
 	>
 		<For each={flat(props.option)}>
 			{(choice) => (
 				<option value={choice.value} selected={choice.value === props.option.currentValue}>
-					{choice.name}
+					{optionLabel(props.option, choice)}
 				</option>
 			)}
 		</For>
@@ -90,7 +112,7 @@ const ConfigSelect: Component<{ option: SelectOption; chat: AcpChat }> = (props)
 					<For each={group.options}>
 						{(choice) => (
 							<option value={choice.value} selected={choice.value === props.option.currentValue}>
-								{choice.name}
+								{optionLabel(props.option, choice)}
 							</option>
 						)}
 					</For>
@@ -102,6 +124,10 @@ const ConfigSelect: Component<{ option: SelectOption; chat: AcpChat }> = (props)
 
 export const SessionSettingsDialog: Component<{ chat: AcpChat; onClose: () => void }> = (props) => {
 	registerModal(props.onClose);
+	let active = true;
+	onCleanup(() => {
+		active = false;
+	});
 	props.chat.clearError();
 	return (
 		<div class={d.overlay} onClick={props.onClose}>
@@ -121,7 +147,13 @@ export const SessionSettingsDialog: Component<{ chat: AcpChat; onClose: () => vo
 							<div class={s.sessionSettingRow}>
 								<label class={s.sessionSettingLabel}>
 									{option.name}
-									<ConfigSelect option={option} chat={props.chat} />
+									<ConfigSelect
+										option={option}
+										chat={props.chat}
+										onModelApplied={() => {
+											if (active) props.onClose();
+										}}
+									/>
 								</label>
 								<Show when={option.description}>
 									<p class={s.sessionSettingDescription}>{option.description}</p>
@@ -338,7 +370,11 @@ export const SessionControls: Component<{
 						aria-label="Session settings"
 						title={selectOptions().length > 0 ? "Session settings" : SESSION_SETTINGS_UNAVAILABLE}
 						disabled={selectOptions().length === 0}
-						onClick={props.onSessionSettings}
+						onClick={(event) => {
+							const menu = event.currentTarget.closest("details");
+							if (menu) menu.open = false;
+							props.onSessionSettings();
+						}}
 					>
 						Session settings — model, reasoning and mode
 					</Button>
@@ -424,12 +460,16 @@ export const SessionControls: Component<{
 };
 
 export function sessionSummary(chat: AcpChat): string {
+	if (chat.configOptions().length === 0) {
+		if (chat.configFailure?.()) return "Settings unavailable";
+		if (chat.configPending?.()) return "Settings loading…";
+	}
 	return (
 		chat
 			.configOptions()
 			.filter((option): option is SelectOption => option.type === "select")
-			.filter((option) => option.id === "model" || option.id === "effort" || option.id === "mode")
-			.map((option) => (option.id === "model" ? choiceName(option).split("/").at(-1) : choiceName(option)))
+			.filter((option) => option.configId === "model" || option.configId === "effort" || option.configId === "mode")
+			.map((option) => (option.configId === "model" ? choiceName(option).split("/").at(-1) : choiceName(option)))
 			.join(" · ") || "Model: pending · Mode: pending"
 	);
 }

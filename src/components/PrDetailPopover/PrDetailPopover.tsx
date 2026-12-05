@@ -8,19 +8,17 @@ import { agentConfigsStore } from "../../stores/agentConfigs";
 import { appLogger } from "../../stores/appLogger";
 import { githubStore } from "../../stores/github";
 import { mdTabsStore } from "../../stores/mdTabs";
-import type { SavedPrompt } from "../../stores/promptLibrary";
 import { repoSettingsStore } from "../../stores/repoSettings";
 import { repositoriesStore } from "../../stores/repositories";
 import { terminalsStore } from "../../stores/terminals";
 import { toastsStore } from "../../stores/toasts";
+import { parseLimitError } from "../../transport/limitError";
 import { cx } from "../../utils";
 import { prepareAgentLaunchCommand } from "../../utils/agentSession";
 import { handleOpenUrl } from "../../utils/openUrl";
 import { isAlreadyMerged, mergeWithFallback } from "../../utils/prMerge";
 import { preferredMergeStrategy } from "../../utils/prMergeStrategy";
-import { prContextVariables } from "../../utils/promptContext";
 import { getRepoTextColor } from "../../utils/repoColor";
-import { interpolateTemplate } from "../../utils/templateInterpolation";
 import {
 	type CleanupStep,
 	PostMergeCleanupDialog,
@@ -28,8 +26,10 @@ import {
 	type StepStatus,
 } from "../PostMergeCleanupDialog/PostMergeCleanupDialog";
 import { canMergePr, effectiveMergeMethod } from "../Sidebar/RepoSection";
-import { SmartButtonStrip } from "../SmartButtonStrip/SmartButtonStrip";
+import { PanelToolbar, ToolbarIcons } from "../shared/PanelToolbar";
 import { Button } from "../ui/Button";
+import { GatewayNotice } from "../ui/GatewayNotice";
+import { ciAutoHealMenuItem } from "./ciAutoHeal";
 import { PrDetailContent } from "./PrDetailContent";
 import s from "./PrDetailPopover.module.css";
 
@@ -74,6 +74,7 @@ export const PrDetailPopover: Component<PrDetailPopoverProps> = (props) => {
 		branchName: string;
 		baseBranch: string;
 		hasDirtyFiles: boolean;
+		isCrossRepository: boolean;
 	} | null>(null);
 	const [cleanupExecuting, setCleanupExecuting] = createSignal(false);
 	const [cleanupStepStatuses, setCleanupStepStatuses] = createSignal<Partial<Record<StepId, StepStatus>>>({});
@@ -110,15 +111,11 @@ export const PrDetailPopover: Component<PrDetailPopoverProps> = (props) => {
 		const vars = {
 			pr_number: String(p.number),
 			branch: props.branch,
-			base_branch: p.base_ref_name ?? null,
-			repo: extractGithubRepo(p.url) ?? null,
-			pr_url: p.url ?? null,
+			base_branch: p.base_ref_name ?? "",
+			repo: extractGithubRepo(p.url) ?? "",
+			pr_url: p.url ?? "",
 		};
-		const args = reviewCfg.args.map((a) => interpolateTemplate(a, vars)).join(" ");
-		return {
-			agentType,
-			command: `${reviewCfg.command}${args ? " " + args : ""}`,
-		};
+		return { agentType, command: reviewCfg.command, args: reviewCfg.args, vars };
 	});
 
 	const isOnBaseBranch = () => {
@@ -162,12 +159,13 @@ export const PrDetailPopover: Component<PrDetailPopoverProps> = (props) => {
 		setCleanupStepErrors({});
 		setCleanupStepNotes({});
 
-		await executeCleanup({
+		const cleaned = await executeCleanup({
 			repoPath: props.repoPath,
 			// A PR names its head branch, so the workspace is resolved through the
 			// single documented branch->id seam; the id addresses the row and the
 			// checkout, the branch stays the ref to delete.
 			workspaceId: repositoriesStore.workspaceIdOnBranch(props.repoPath, ctx.branchName) ?? ctx.branchName,
+			isCrossRepository: ctx.isCrossRepository,
 			branchName: ctx.branchName,
 			baseBranch: ctx.baseBranch,
 			steps: steps.map((s) => ({ id: s.id, checked: s.checked })),
@@ -184,6 +182,8 @@ export const PrDetailPopover: Component<PrDetailPopoverProps> = (props) => {
 		});
 
 		setCleanupExecuting(false);
+		// A failed step keeps the dialog open so its error stays visible; Skip dismisses it.
+		if (!cleaned) return;
 		// Auto-close after a short delay so user can see final statuses
 		setTimeout(() => {
 			setCleanupCtx(null);
@@ -232,7 +232,7 @@ export const PrDetailPopover: Component<PrDetailPopoverProps> = (props) => {
 			} catch {
 				/* ignore — assume clean */
 			}
-			setCleanupCtx({ branchName: props.branch, baseBranch, hasDirtyFiles });
+			setCleanupCtx({ branchName: props.branch, baseBranch, hasDirtyFiles, isCrossRepository: pr.is_cross_repository });
 			// Poll AFTER cleanup state is established — polling earlier could trigger
 			// reactive store updates that attempt to close the popover before the
 			// cleanup dialog is mounted.
@@ -355,6 +355,7 @@ export const PrDetailPopover: Component<PrDetailPopoverProps> = (props) => {
 						isDefaultBranch={false}
 						hasTerminals={hasTerminals()}
 						hasDirtyFiles={ctx().hasDirtyFiles}
+						isCrossRepository={ctx().isCrossRepository}
 						onExecute={handleCleanupExecute}
 						onSkip={handleCleanupSkip}
 						executing={cleanupExecuting()}
@@ -400,62 +401,83 @@ export const PrDetailPopover: Component<PrDetailPopoverProps> = (props) => {
 									</Button>
 								</div>
 
-								{/* Shared body content: status pills, labels, meta, CI, checks, open link */}
-								<PrDetailContent repoPath={props.repoPath} branch={props.branch} onConversationOpen={props.onClose}>
-									<div class={s.actions}>
-										<Button onClick={handleViewDiff} disabled={diffLoading()}>
-											{diffLoading() ? t("prDetail.loadingDiff", "Loading...") : t("prDetail.viewDiff", "View Diff")}
-										</Button>
-										<Show when={reviewCommand()}>
-											<Button
-												onClick={async () => {
-													const launch = reviewCommand();
-													if (launch && props.onReview) {
-														const command = await prepareAgentLaunchCommand(
-															launch.command,
-															null,
-															launch.agentType,
-															props.repoPath,
-														);
-														props.onReview(props.repoPath, props.branch, command);
-														props.onClose();
-													}
-												}}
-											>
-												{t("prDetail.review", "Review")}
-											</Button>
-										</Show>
-										<Show when={canMergePr(pr())}>
-											<Button variant="primary" class={s.mergeBtn} onClick={() => handleMerge()} disabled={merging()}>
-												{merging() ? t("prDetail.merging", "Merging...") : mergeLabel()}
-											</Button>
-										</Show>
-										<Show when={pr().url}>
-											<Button
-												onClick={() => handleOpenUrl(pr().url)}
-												title={t("prDetail.openOnGithub", "Open on GitHub")}
-											>
-												GitHub {"\u2197"}
-											</Button>
-										</Show>
-										<SmartButtonStrip
-											placement="pr-popover"
-											repoPath={props.repoPath}
-											defaultPromptId="smart-review-pr"
-											extraFilter={(p: SavedPrompt) => {
-												const cs = githubStore.getCheckSummary(props.repoPath, props.branch);
-												if (p.id === "smart-fix-ci") return (cs?.failed ?? 0) > 0;
-												if (p.id === "smart-resolve-conflicts") return pr().mergeable === "CONFLICTING";
-												if (p.id === "smart-review-comments") return pr().review_decision === "CHANGES_REQUESTED";
-												return true;
-											}}
-											contextVariables={() => prContextVariables(pr())}
+								<div class={s.body}>
+									{/* Shared body content: status pills, labels, meta, CI, checks, open link */}
+									<PrDetailContent
+										repoPath={props.repoPath}
+										branch={props.branch}
+										onConversationOpen={props.onClose}
+										onMerge={canMergePr(pr()) ? () => handleMerge() : undefined}
+										merging={merging()}
+										mergeLabel={mergeLabel()}
+									>
+										<PanelToolbar
+											menuLabel={t("sidebar.moreActions", "More actions")}
+											actions={[
+												{
+													id: "diff",
+													label: diffLoading() ? t("prDetail.loadingDiff", "Loading...") : t("sidebar.diff", "Diff"),
+													icon: <ToolbarIcons.diff />,
+													onClick: handleViewDiff,
+													disabled: diffLoading(),
+													tooltip: t("prDetail.viewDiff", "View Diff"),
+												},
+												...(reviewCommand()
+													? [
+															{
+																id: "review",
+																label: t("prDetail.review", "Review"),
+																icon: <ToolbarIcons.tasks />,
+																onClick: async () => {
+																	const launch = reviewCommand();
+																	if (launch && props.onReview) {
+																		// PR-controlled values (branch names) reach a shell: quote them in the backend.
+																		const args = (
+																			await Promise.all(
+																				launch.args.map((a) =>
+																					invoke<string>("process_prompt_content_shell_safe", {
+																						content: a,
+																						variables: launch.vars,
+																					}),
+																				),
+																			)
+																		).join(" ");
+																		const command = await prepareAgentLaunchCommand(
+																			`${launch.command}${args ? " " + args : ""}`,
+																			null,
+																			launch.agentType,
+																			props.repoPath,
+																		);
+																		props.onReview(props.repoPath, props.branch, command);
+																		props.onClose();
+																	}
+																},
+															},
+														]
+													: []),
+												...(pr().url
+													? [
+															{
+																id: "github",
+																label: "GitHub",
+																icon: <ToolbarIcons.external />,
+																onClick: () => handleOpenUrl(pr().url),
+																tooltip: t("prDetail.openOnGithub", "Open on GitHub"),
+															},
+														]
+													: []),
+											]}
+											menu={[ciAutoHealMenuItem(props.repoPath, props.branch)]}
 										/>
-									</div>
-									<Show when={mergeError()}>
-										<div class={s.errorMsg}>{mergeError()}</div>
-									</Show>
-								</PrDetailContent>
+										<Show when={mergeError()}>
+											<div class={s.errorMsg}>
+												<Show when={parseLimitError(mergeError())} fallback={mergeError()}>
+													{(limit) => <GatewayNotice limit={{ until: limit().retry_at }} />}
+												</Show>
+											</div>
+										</Show>
+									</PrDetailContent>
+								</div>
 							</>
 						)}
 					</Show>

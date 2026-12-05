@@ -7,10 +7,12 @@ import { repositoriesStore } from "../../stores/repositories";
 import { paneLayoutKey, savedPaneLayouts } from "../../stores/savedPaneLayouts";
 import { reconcileTerminalOwnership } from "../../stores/terminalOwnership";
 import { terminalsStore } from "../../stores/terminals";
+import { getRepoConnection } from "../../transportRuntime";
 import type { SavedTerminal } from "../../types";
 import { resolveAgentResume, verifyAndBuildResumeCommand } from "../../utils/agentSession";
 import { assignTabToActiveGroup } from "../../utils/paneTabAssign";
 import { markPerf } from "../../utils/perfTrace";
+import { randomUuid } from "../../utils/randomId";
 import { filterValidTerminals } from "../../utils/terminalFilter";
 import { disarmEagerResume, isEagerResumeArmed } from "../../utils/updateRestart";
 
@@ -72,7 +74,7 @@ export function createBranchSelectionCoordinator(deps: BranchSelectionCoordinato
 			// worktree has its own path, everything else is the repo checkout.
 			cwd: branch?.worktreePath || repoPath,
 			awaitingInput: null,
-			tuicSession: crypto.randomUUID(),
+			tuicSession: randomUuid(),
 		});
 		if (label) terminalsStore.update(id, { nameIsCustom: true });
 
@@ -140,7 +142,7 @@ export function createBranchSelectionCoordinator(deps: BranchSelectionCoordinato
 				name: terminal.name,
 				cwd: terminal.cwd,
 				awaitingInput: null,
-				tuicSession: terminal.tuicSession ?? crypto.randomUUID(),
+				tuicSession: terminal.tuicSession ?? randomUuid(),
 				restoredIdentity: Boolean(terminal.tuicSession),
 				agentType: terminal.agentType ?? null,
 				agentSessionId: terminal.agentSessionId ?? null,
@@ -357,6 +359,17 @@ export function createBranchSelectionCoordinator(deps: BranchSelectionCoordinato
 						terminalsStore.setActive(validTerminals[0]);
 					}
 				}
+			} else if (branch?.savedTerminals?.length && getRepoConnection(repoPath)) {
+				// A remote repo's tabs come back from its live sessions when the
+				// connection is up (useAppInit adopts them). Recreating one here is
+				// always refused: the remote daemon cannot know an identity this
+				// desktop saved, so a restored create answers 403. Keep the snapshot
+				// for that adoption and show the empty state meanwhile.
+				// DEFERRED (2026-11-25) — a saved remote tab whose session died with its
+				// daemon gets no resume banner. Offering one needs the remote to accept a
+				// desktop-saved identity, which is a security-layer change.
+				paneLayoutStore.reset();
+				terminalsStore.setActive(null);
 			} else if (branch?.savedTerminals && branch.savedTerminals.length > 0) {
 				// Only restore agent tabs with resumable sessions — plain shell tabs
 				// have nothing meaningful to resume and would just be empty shells.
@@ -443,6 +456,8 @@ export function createBranchSelectionCoordinator(deps: BranchSelectionCoordinato
 			try {
 				if (!isEagerResumeArmed()) return;
 				for (const repoPath of repositoriesStore.getPaths()) {
+					// Remote tabs return from live sessions, never from a recreate.
+					if (getRepoConnection(repoPath)) continue;
 					for (const [workspaceId, workspace] of Object.entries(repositoriesStore.get(repoPath)?.workspaces ?? {})) {
 						const saved = workspace.savedTerminals ?? [];
 						if (workspace.terminals.length > 0) continue;

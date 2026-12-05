@@ -293,6 +293,109 @@ async fn restart_after_a_lost_script_reply_asks_the_operator_before_any_rerun() 
     }
 }
 
+// Catches: the model slots of a fork end uncertain and the run waits silently until its
+// deadline with nothing surfaced (run ffacdc58 on sstraus/tuicommander#166), or a slot
+// runs again without an operator decision. Each slot asks run again / abandon, naming
+// the activity and the diagnostic; run again dispatches that slot exactly once more;
+// abandon ends the run before its deadline.
+#[tokio::test]
+async fn uncertain_model_slots_of_a_fork_each_ask_the_operator() {
+    use super::run::neutral_effects::EffectOutcome;
+    use super::run::neutral_execution::NeutralStatus;
+    let patience = std::time::Duration::from_millis(2500);
+    let open = |run: &super::run::neutral_execution::NeutralExecution| {
+        run.effects
+            .values()
+            .filter(|e| e.question.is_some() && e.answer.is_none())
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let rig = build_model_fork();
+    let started = std::time::Instant::now();
+    let id = (rig.start)(&rig);
+    let run = rig.settle_unanswered(&id, patience).await;
+    assert_eq!(run.status, NeutralStatus::Running, "{run:?}");
+    assert_eq!(
+        rig.calls.entries.lock().len(),
+        2,
+        "rerun without a decision"
+    );
+    let questions = open(&run);
+    assert_eq!(
+        questions.len(),
+        2,
+        "one question per uncertain slot: {run:?}"
+    );
+    for effect in &questions {
+        let title = &effect.question.as_ref().unwrap().title;
+        let Some(EffectOutcome::Uncertain { diagnostic }) =
+            effect.observation.as_ref().map(|o| &o.outcome)
+        else {
+            panic!("question on a slot that is not uncertain: {effect:?}");
+        };
+        assert!(
+            title.contains("model.request")
+                && title.contains(diagnostic.as_str())
+                && diagnostic.contains("model unavailable"),
+            "question must name the activity and the original diagnostic: {title:?} / {diagnostic:?}"
+        );
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "questions surfaced only after {:?}",
+        started.elapsed()
+    );
+    // The operator sees these questions only through the run list and the run
+    // view. A question on an uncertain observation once passed neither filter,
+    // so the run looked busy until it expired (run b1637a5f, 2026-11-28).
+    let listed = rig.owner.store.neutral_run_views(&rig.project).unwrap();
+    let summary = listed
+        .iter()
+        .find(|r| r["id"] == id.as_str())
+        .unwrap_or_else(|| panic!("run {id} not listed: {listed:?}"));
+    assert_eq!(summary["waiting_on_approval"], true, "{summary}");
+    let inspected = rig
+        .owner
+        .store
+        .neutral_inspection_view(&id, 0, 500)
+        .unwrap();
+    assert_eq!(
+        inspected["progress"]["approvals"].as_array().map(Vec::len),
+        Some(2),
+        "{}",
+        inspected["progress"]
+    );
+    rig.answer_open(&id, true);
+    let run = rig.settle_unanswered(&id, patience).await;
+    assert_eq!(rig.calls.entries.lock().len(), 3, "run again: {run:?}");
+    let retried = run
+        .effects
+        .values()
+        .find(|e| e.reruns == 1)
+        .expect("one rerun");
+    assert_eq!(
+        retried.question.as_ref().map(|q| q.revision),
+        Some(2),
+        "the rerun ended uncertain again and asks again: {retried:?}"
+    );
+    assert_eq!(open(&run).len(), 2, "{run:?}");
+    let mut run = run;
+    while run.status == NeutralStatus::Running && !open(&run).is_empty() {
+        rig.answer_open(&id, false);
+        run = rig.settle_unanswered(&id, patience).await;
+    }
+    assert_ne!(
+        run.status,
+        NeutralStatus::Running,
+        "abandon left the run: {run:?}"
+    );
+    assert_eq!(
+        rig.calls.entries.lock().len(),
+        3,
+        "abandon dispatched: {run:?}"
+    );
+}
+
 // Catches: an operator "run again" starts the script while the process group of the
 // original attempt still runs (it survived a TUIC kill), so two copies run at once; or
 // the refusal leaves the run Running with no question and no failure until its deadline.
@@ -434,4 +537,29 @@ async fn a_stale_process_record_neither_blocks_a_rerun_nor_outlives_the_effect()
     );
     assert_eq!(runs_of(&rig), 2);
     assert!(!record.exists(), "the record outlived the settled effect");
+}
+
+// Catches: a script child that inherits no instance identity, so `tuic` in the step
+// resolves the default instance socket and reads or mutates another TUIC instance.
+#[cfg(unix)]
+#[tokio::test]
+async fn script_step_tuic_reaches_its_own_instance() {
+    use super::run::neutral_execution::NeutralStatus;
+    let rig = build_script_marker(false);
+    let project = std::path::Path::new(&rig.project);
+    let socket = project.join("own-instance.sock");
+    *rig.state.bound_socket_path.write() = socket.clone();
+    let id = (rig.start)(&rig);
+    let run = rig
+        .settle(&id, std::time::Duration::from_millis(2500))
+        .await;
+    assert!(
+        matches!(run.status, NeutralStatus::Completed { .. }),
+        "{run:?}"
+    );
+    assert_eq!(runs_of(&rig), 1);
+    assert_eq!(
+        std::fs::read_to_string(project.join("script-socket")).unwrap(),
+        socket.to_str().unwrap()
+    );
 }

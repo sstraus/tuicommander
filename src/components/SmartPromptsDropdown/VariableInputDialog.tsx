@@ -1,4 +1,4 @@
-import { type Component, createSignal, For, onCleanup, onMount } from "solid-js";
+import { type Component, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { VARIABLE_DESCRIPTIONS } from "../../data/smartPromptsBuiltIn";
 import { registerModal } from "../../stores/modalStack";
 import { Button, Input } from "../ui";
@@ -11,6 +11,8 @@ export interface VariableInputDialogProps {
 	suggestions?: Record<string, string>;
 	/** Prompt name for context */
 	promptName: string;
+	/** Why the last run failed; shown while the dialog stays open for a retry. */
+	error?: string | null;
 	onSubmit: (values: Record<string, string>) => void;
 	onCancel: () => void;
 }
@@ -83,6 +85,12 @@ export const VariableInputDialog: Component<VariableInputDialogProps> = (props) 
 						}}
 					</For>
 				</div>
+
+				<Show when={props.error}>
+					<p class={s.error} role="alert">
+						{props.error}
+					</p>
+				</Show>
 
 				<div class={s.actions}>
 					<Button type="button" onClick={props.onCancel}>

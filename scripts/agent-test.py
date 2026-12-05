@@ -58,6 +58,12 @@ def build_runner() -> list[str]:
     return [slot] if slot and Path(slot).is_file() else []
 
 
+def cargo_path_prefix() -> "str | None":
+    """Keep the managed build path when mbx is installed; allow public checkouts without it."""
+    shim_dir = Path.home() / "Library/Application Support/mbx/bin"
+    return str(shim_dir) if (shim_dir / "cargo").exists() or shutil.which("mbx") else None
+
+
 def plan(instance: str, port: str, speech_output: bool = False) -> dict:
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", instance) or instance == "default":
         raise ValueError("instance must be a non-default lowercase DNS label")
@@ -107,7 +113,7 @@ def plan(instance: str, port: str, speech_output: bool = False) -> dict:
                         **({"_RJEM_MALLOC_CONF": os.environ.get("_RJEM_MALLOC_CONF", "prof:true,prof_active:false")} if os.environ.get("AGENT_TEST_HEAP_PROFILE") == "1" else {})},
         "cargo": cargo,
         "frontend": ["pnpm", "exec", "vite", "build"],
-        "build_environment": {"PATH_prefix": str(Path.home() / "Library/Application Support/mbx/bin"), "TAURI_CONFIG": json.dumps(override)},
+        "build_environment": {"PATH_prefix": cargo_path_prefix(), "TAURI_CONFIG": json.dumps(override)},
         "launch": [str(executable)],
         "disabled": ["global shortcuts", "microphone" if speech_output else "dictation/microphone", "Telegram", "updater", "global MCP install", "global CLI mutations", "global agent hooks", "deep links", "sleep inhibition"],
     }
@@ -160,12 +166,14 @@ def start(launch: dict, reuse_sha256=None) -> int:
         # rustc can itself embed jemalloc without profiling: diagnostic options
         # belong to the app process, never mbx/rustc or frontend build tools.
         env.pop("_RJEM_MALLOC_CONF", None)
-        env["PATH"] = str(Path.home() / "Library/Application Support/mbx/bin") + os.pathsep + env["PATH"]
-        shim = Path.home() / "Library/Application Support/mbx/bin/cargo"
-        if shutil.which("cargo", path=env["PATH"]) != str(shim):
-            raise RuntimeError("cargo must resolve to the mbx shim")
+        prefix = launch["build_environment"]["PATH_prefix"]
+        if prefix:
+            env["PATH"] = prefix + os.pathsep + env.get("PATH", os.defpath)
+            if shutil.which("cargo", path=env["PATH"]) != str(Path(prefix) / "cargo"):
+                raise RuntimeError("cargo must resolve to the mbx shim")
         if reuse_sha256 is None:
-            subprocess.run(["mbx", "doctor"], env=env, cwd=ROOT, check=True)
+            if prefix:
+                subprocess.run(["mbx", "doctor"], env=env, cwd=ROOT, check=True)
             runner = build_runner()
             subprocess.run([*runner, *launch["frontend"]], env=env, cwd=ROOT, check=True)
             # Embedded assets, separate application identity, no dev server or bundle writes.

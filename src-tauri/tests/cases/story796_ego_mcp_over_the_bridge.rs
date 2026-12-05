@@ -5,7 +5,7 @@
 //! here is the rule it shared with every transport: one the agent never
 //! advertised is refused.
 
-use agent_client_protocol::schema::{ProtocolVersion, v1};
+use tuicommander_lib::acp::schema as acp;
 
 /// Advertising stdio must not become a free pass for the other transports.
 ///
@@ -15,20 +15,28 @@ use agent_client_protocol::schema::{ProtocolVersion, v1};
 /// tools, with nothing saying why.
 #[test]
 fn an_unadvertised_transport_is_still_refused() {
-    let snapshot = tuicommander_lib::acp::capability_snapshot(&initialize_response(false, false))
-        .expect("a v1 response must produce a snapshot");
+    let snapshot = tuicommander_lib::acp::capability_snapshot(&initialize_response(false))
+        .expect("a v2 response must produce a snapshot");
     assert!(!snapshot.mcp_http);
+    // v2 has no SSE transport, so it is never available.
     assert!(!snapshot.mcp_sse);
 
-    let advertised = tuicommander_lib::acp::capability_snapshot(&initialize_response(true, true))
-        .expect("a v1 response must produce a snapshot");
+    let advertised = tuicommander_lib::acp::capability_snapshot(&initialize_response(true))
+        .expect("a v2 response must produce a snapshot");
     assert!(advertised.mcp_http);
-    assert!(advertised.mcp_sse);
+    assert!(!advertised.mcp_sse);
 }
 
-fn initialize_response(http: bool, sse: bool) -> v1::InitializeResponse {
-    let mut response = v1::InitializeResponse::new(ProtocolVersion::V1);
-    response.agent_capabilities.mcp_capabilities.http = http;
-    response.agent_capabilities.mcp_capabilities.sse = sse;
-    response
+fn initialize_response(http: bool) -> acp::InitializeResponse {
+    let mcp = if http {
+        serde_json::json!({ "http": {} })
+    } else {
+        serde_json::json!({})
+    };
+    serde_json::from_value(serde_json::json!({
+        "protocolVersion": 2,
+        "info": { "name": "agent", "version": "0" },
+        "capabilities": { "session": { "mcp": mcp } },
+    }))
+    .expect("a v2 initialize response")
 }

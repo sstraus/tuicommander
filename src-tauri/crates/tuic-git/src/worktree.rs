@@ -179,6 +179,17 @@ pub struct WorktreeResult {
     pub branch: Option<String>,
 }
 
+/// Directory name for a task, refusing names that would resolve to the worktrees
+/// root itself (empty, or sanitizing to nothing): that root has no `.git`, so
+/// stale-directory cleanup would delete every linked checkout under it.
+fn worktree_dir_name(task_name: &str) -> Result<String, String> {
+    let name = sanitize_name(task_name);
+    if name.is_empty() || name.chars().all(|c| c == '-') {
+        return Err(format!("Invalid worktree name '{task_name}'"));
+    }
+    Ok(name)
+}
+
 /// Sanitize task name for use as directory name
 pub fn sanitize_name(name: &str) -> String {
     name.chars()
@@ -223,7 +234,7 @@ pub fn create_worktree_internal(
     } else {
         None
     };
-    let worktree_name = sanitize_name(&config.task_name);
+    let worktree_name = worktree_dir_name(&config.task_name)?;
     let worktree_path = worktrees_dir.join(&worktree_name);
 
     // Check if worktree already exists (idempotent return — stale cleanup is caller's responsibility).
@@ -467,7 +478,7 @@ pub fn create_worktree_with_stale_recovery(
     match create_worktree_internal(worktrees_dir, config, base_ref) {
         Ok(wt) => Ok(wt),
         Err(ref e) if e.starts_with(STALE_DIR_PREFIX) => {
-            let stale_path = worktrees_dir.join(sanitize_name(&config.task_name));
+            let stale_path = worktrees_dir.join(worktree_dir_name(&config.task_name)?);
             tracing::warn!(
                 source = "worktree",
                 stale = %stale_path.display(),
@@ -712,8 +723,15 @@ fn workspace_safety_at(
             .run()
             .map_err(|e| format!("Cannot inspect submodule {submodule_path}: {e}"))?;
         digest.update(refs.stdout.as_bytes());
-        let count = git_cmd(&module)
-            .args(["rev-list", "--count", "HEAD", "--all", "--not", "--remotes"])
+        let mut count_cmd =
+            git_cmd(&module).args(["rev-list", "--count", "HEAD", "--all", "--not", "--remotes"]);
+        if let Some((objects, tips)) = local_origin_tips(&module) {
+            digest.update(tips.join("\n").as_bytes());
+            count_cmd = count_cmd
+                .args(&tips)
+                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects);
+        }
+        let count = count_cmd
             .run()
             .map_err(|e| format!("Cannot count submodule commits in {submodule_path}: {e}"))?
             .stdout
@@ -728,6 +746,74 @@ fn workspace_safety_at(
         }
     }
     Ok((dirty_files, hex::encode(digest.finalize()), unpushed, tip))
+}
+
+/// The object directory and branch tips of a submodule's origin, when that
+/// origin is a local repository.
+///
+/// A worktree clones each submodule from the parent checkout, so its
+/// remote-tracking refs are the parent's local branches, which lag a detached
+/// parent HEAD after a submodule bump. A commit on any branch or
+/// remote-tracking ref of the origin survives the removal of this clone.
+/// `None` keeps the stricter count against the copied refs.
+fn local_origin_tips(module: &Path) -> Option<(String, Vec<String>)> {
+    let url = git_cmd(module)
+        .args(["config", "-z", "--get", "remote.origin.url"])
+        .run_bytes_with_input(b"")
+        .ok()?;
+    let url = url.strip_suffix(b"\0")?;
+    #[cfg(unix)]
+    let origin = {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(url))
+    };
+    #[cfg(not(unix))]
+    let origin = Path::new(std::str::from_utf8(url).ok()?);
+    if !origin.is_absolute() || !origin.is_dir() {
+        return None;
+    }
+    let objects = git_cmd(origin)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ])
+        .run_bytes_with_input(b"")
+        .ok()?;
+    let objects = quote_git_alternate(objects.strip_suffix(b"\n")?);
+    let tips = git_cmd(origin)
+        .args([
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/heads",
+            "refs/remotes",
+        ])
+        .run()
+        .ok()?;
+    let mut tips: Vec<String> = tips.stdout.lines().map(str::to_owned).collect();
+    tips.sort();
+    tips.dedup();
+    Some((objects, tips))
+}
+
+/// Git splits unquoted alternate directories at `:` (Unix) or `;` (Windows).
+/// Always quote the whole entry and use Git's three-digit octal byte escapes.
+fn quote_git_alternate(path: &[u8]) -> String {
+    let mut quoted = String::with_capacity(path.len() + 2);
+    quoted.push('"');
+    for &byte in path {
+        match byte {
+            b'"' | b'\\' => {
+                quoted.push('\\');
+                quoted.push(char::from(byte));
+            }
+            b' '..=b'~' => quoted.push(char::from(byte)),
+            _ => write!(quoted, "\\{byte:03o}").unwrap(),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 fn initialized_main_submodule(base_repo: &Path, destination: &Path) -> bool {
@@ -1724,6 +1810,7 @@ fn decide_branch_merge(
         source == "HEAD"
             || source == default_branch
             || source == format!("refs/heads/{default_branch}")
+            || (entries.is_empty() && source == tip)
     });
     let pull_upstream_is_default = entries.iter().any(|entry| entry == "pull: Fast-forward")
         && crate::git_reads::cached_repo(repo)
@@ -1738,6 +1825,15 @@ fn decide_branch_merge(
     let follows_default = entries.iter().all(|message| {
         message == &format!("merge {default_branch}: Fast-forward")
             || message == &format!("reset: moving to {default_branch}")
+            || message == &format!("reset: moving to origin/{default_branch}")
+            || message
+                .strip_prefix("reset: moving to ")
+                .is_some_and(|target| {
+                    // Git logs the target as typed, often abbreviated (4+ hex digits).
+                    (4..=64).contains(&target.len())
+                        && target.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        && is_ancestor_of_any(repo, target, bases).unwrap_or(false)
+                })
             || (message.starts_with("pull ")
                 && message.ends_with(&format!(" {default_branch}: Fast-forward")))
             || (message == "pull: Fast-forward" && pull_upstream_is_default)
@@ -3034,6 +3130,32 @@ pub fn reserve_worktree(base_repo: &Path, checkout: &Path) -> Result<(), String>
     write_allocation(base_repo, checkout, "reserved")
 }
 
+/// Refuse unattended cleanup during the first five minutes of an allocation.
+/// The marker is rewritten on reuse, unlike the checkout directory's birth time.
+/// Call while holding `allocation_guard` until the cleanup effect is complete.
+/// A checkout TUIC never allocated (plain `git worktree add`, e.g. an agent's own
+/// worktree) has no marker; its age is the `gitdir` file Git writes at creation.
+pub fn guard_recent_allocation(base_repo: &Path, checkout: &Path) -> Result<(), String> {
+    let marker = allocation_marker(base_repo, checkout)?;
+    let metadata = match std::fs::metadata(&marker) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::metadata(marker.with_file_name("gitdir"))
+        }
+        other => other,
+    }
+    .map_err(|error| format!("Cannot verify allocation age for automatic cleanup: {error}"))?;
+    let modified = metadata
+        .modified()
+        .map_err(|error| format!("Cannot read allocation age for automatic cleanup: {error}"))?;
+    let age = modified
+        .elapsed()
+        .map_err(|error| format!("Allocation timestamp is in the future: {error}"))?;
+    if age < std::time::Duration::from_secs(300) {
+        return Err("Automatic cleanup waits five minutes after allocation".into());
+    }
+    Ok(())
+}
+
 fn write_allocation(base_repo: &Path, checkout: &Path, state: &str) -> Result<(), String> {
     let marker = allocation_marker(base_repo, checkout)?;
     let mut file = tempfile::NamedTempFile::new_in(marker.parent().unwrap())
@@ -3126,7 +3248,7 @@ fn create_workspace_recycling_locked(
         .clone()
         .unwrap_or_else(|| sanitize_name(&config.task_name));
     ensure_branch_has_no_workspace(repo, &branch)?;
-    let destination = worktrees_dir.join(sanitize_name(&config.task_name));
+    let destination = worktrees_dir.join(worktree_dir_name(&config.task_name)?);
     if let Some(restored) =
         restore_archived_checkout(repo, &branch, &destination, worktrees_dir, &available)?
     {
@@ -3566,7 +3688,10 @@ pub fn remove_worktree_internal(worktree: &WorktreeInfo, force: bool) -> Result<
     remove_worktree_internal_with_lock(worktree, force, false, None, None)
 }
 
-fn registered_worktree_admin_dir(base_repo: &Path, path: &Path) -> Result<Option<PathBuf>, String> {
+pub(crate) fn registered_worktree_admin_dir(
+    base_repo: &Path,
+    path: &Path,
+) -> Result<Option<PathBuf>, String> {
     let admin_root = base_repo
         .join(rev_at(base_repo, "--git-common-dir")?)
         .join("worktrees");
@@ -3893,17 +4018,7 @@ fn remove_worktree_internal_with_lock(
     match head_ref.status.code() {
         Some(0) => {}
         Some(1) => {
-            let head = rev_at(&worktree.path, "HEAD")?;
-            let containing = git_cmd(&worktree.base_repo)
-                .args([
-                    "for-each-ref",
-                    &format!("--contains={head}"),
-                    "--count=1",
-                    "--format=%(refname)",
-                ])
-                .run()
-                .map_err(|error| format!("Cannot check detached HEAD reachability: {error}"))?;
-            if containing.stdout.trim().is_empty() {
+            if !detached_head_has_durable_ref(&worktree.base_repo, &worktree.path)? {
                 return Err(
                     "Cannot remove worktree: detached HEAD commit has no durable ref".into(),
                 );
@@ -4578,10 +4693,23 @@ pub fn delete_local_branch_impl(
                         wt_path.display()
                     )
                 })?;
-            git_cmd(&base_repo)
+            if let Err(e) = git_cmd(&base_repo)
                 .args(["branch", "-d", "--", branch_name])
                 .run()
-                .map_err(|e| format!("git branch -d {branch_name} failed: {e}"))?;
+            {
+                // The branch still exists: put the worktree back on it so later
+                // commits do not land on a detached HEAD that belongs to no branch.
+                let restored = git_cmd(&wt_path)
+                    .args(["checkout", branch_name, "--"])
+                    .run()
+                    .is_ok();
+                let note = if restored {
+                    "the worktree stays on the branch"
+                } else {
+                    "the worktree is left on a detached HEAD"
+                };
+                return Err(format!("git branch -d {branch_name} failed ({note}): {e}"));
+            }
         }
         (Some(_), false) => {
             // Remove worktree + branch in one go
@@ -4636,7 +4764,7 @@ pub(crate) fn delete_local_branch_with_archive(repo: &Path, branch: &str) -> Res
     let tip = rev_at(repo, &branch_ref)?;
     preserve_archive_tip(repo, branch, &tip)?;
     git_cmd(repo)
-        .args(["update-ref", "-d", &branch_ref, &tip])
+        .args(["update-ref", "--no-deref", "-d", &branch_ref, &tip])
         .run()
         .map_err(|error| {
             format!("Cannot delete '{branch}': local ref moved or deletion failed: {error}")
@@ -4696,6 +4824,21 @@ fn require_integration_archive(
         ));
     }
     Ok(())
+}
+
+impl WorkspaceLifecycleStatus {
+    /// The content proof when the branch's changes reached the default branch
+    /// while its own commits did not (squash or rebase merge). Branch deletion
+    /// accepts exactly these proofs; ancestry proofs are excluded because their
+    /// commits are already counted as integrated.
+    pub fn content_integration_proof(&self, repo: &Path, branch: &str) -> Option<&str> {
+        let proof = self.merge_proof.as_deref()?;
+        let tip = self.tip.as_deref()?;
+        (self.commit_status == WorkspaceCommitStatus::Merged
+            && !matches!(proof, "ancestry" | "integration_ancestry")
+            && require_integration_archive(repo, branch, tip, proof).is_ok())
+        .then_some(proof)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -4944,7 +5087,7 @@ pub(crate) struct WorktreeEntry {
     pub(crate) bare: bool,
 }
 
-fn parse_worktree_entries(porcelain: &str) -> Vec<WorktreeEntry> {
+pub(crate) fn parse_worktree_entries(porcelain: &str) -> Vec<WorktreeEntry> {
     let mut entries = Vec::new();
 
     let nul = porcelain.contains('\0');
@@ -6206,7 +6349,35 @@ fn archive_worktree_at(
     archive_script: Option<&str>,
     clock: impl FnOnce() -> Result<u64, String>,
 ) -> Result<String, String> {
+    archive_worktree_at_impl(base_repo, workspace_id, archive_script, clock, false)
+}
+
+pub fn archive_worktree_automatic(
+    base_repo: &Path,
+    workspace_id: &str,
+    archive_script: Option<&str>,
+) -> Result<String, String> {
+    archive_worktree_at_impl(
+        base_repo,
+        workspace_id,
+        archive_script,
+        archive_clock_seconds,
+        true,
+    )
+}
+
+fn archive_worktree_at_impl(
+    base_repo: &Path,
+    workspace_id: &str,
+    archive_script: Option<&str>,
+    clock: impl FnOnce() -> Result<u64, String>,
+    automatic: bool,
+) -> Result<String, String> {
     let _allocation_guard = allocation_guard(base_repo)?;
+    if automatic {
+        let workspace = resolve_workspace(base_repo, workspace_id)?;
+        guard_recent_allocation(base_repo, Path::new(&workspace.path))?;
+    }
     // Resolve the checkout by id — the archive directory name is derived from the
     // record's branch, so a same-branch sibling can never be the one moved away.
     let workspace = resolve_workspace(base_repo, workspace_id)?;
@@ -6286,7 +6457,7 @@ fn archive_worktree_at(
 
 /// Status and non-force removal both overlook local edits hidden by skip-worktree
 /// or assume-unchanged, so every removal guard asks the index directly.
-fn reject_index_flagged_files(path: &Path) -> Result<(), String> {
+pub(crate) fn reject_index_flagged_files(path: &Path) -> Result<(), String> {
     let index = git_cmd(path)
         .args(["ls-files", "-v", "-z"])
         .run()
@@ -6307,6 +6478,86 @@ fn reject_index_flagged_files(path: &Path) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Directory names whose Git-ignored content is regenerable build output, matched
+/// at any depth. The retention sweep deletes an expired archive only when every
+/// ignored path is under one of them, is an unmodified copy-on-write clone or
+/// is identical to the same path in the main checkout: any other ignored file (`.env.local`, a local database, local configuration)
+/// keeps the archive (Boss, 2026-11-29).
+pub(crate) const REGENERABLE_BUILD_DIRS: [&str; 5] =
+    ["target", "node_modules", "dist", "build", ".tmp"];
+
+/// A trailing slash marks a directory: a file that only shares a build
+/// directory's name is not build output.
+fn is_regenerable_build_path(ignored: &str) -> bool {
+    let directories = ignored.rsplit_once('/').map_or("", |(dirs, _)| dirs);
+    directories
+        .split('/')
+        .any(|name| REGENERABLE_BUILD_DIRS.contains(&name))
+}
+
+/// A link to a shared store of the main checkout holds no data of its own.
+fn is_shared_store_link(checkout: &Path, ignored: &str) -> bool {
+    let name = ignored.trim_end_matches('/');
+    SHARED_WORKTREE_STORES.contains(&name)
+        && std::fs::symlink_metadata(checkout.join(name))
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
+/// Sorted Git-ignored paths of a checkout that no build regenerates. Git
+/// collapses a fully ignored directory into one entry.
+pub(crate) fn non_build_ignored_paths(checkout: &Path) -> Result<Vec<String>, String> {
+    let status = git_cmd(checkout)
+        .args(["status", "--porcelain", "-z", "--ignored=matching"])
+        .run()
+        .map_err(|error| format!("Cannot inspect ignored files: {error}"))?;
+    let mut paths: Vec<String> = status
+        .stdout
+        .split('\0')
+        .filter_map(|entry| entry.strip_prefix("!! "))
+        .filter(|ignored| !is_regenerable_build_path(ignored))
+        .filter(|ignored| !is_shared_store_link(checkout, ignored))
+        .map(str::to_owned)
+        .collect();
+    paths.sort();
+    Ok(paths)
+}
+
+/// The main checkout of a parsed `git worktree list`. Git derives it from the
+/// common directory and lists it first. `None` for a bare repository.
+pub(crate) fn main_checkout(entries: &[WorktreeEntry]) -> Option<PathBuf> {
+    entries
+        .first()
+        .filter(|entry| !entry.bare)
+        .map(|entry| PathBuf::from(&entry.path))
+}
+
+/// What removing the ignored path `ignored` of `checkout` would lose, with the
+/// same path in the main checkout as the content counterpart.
+pub(crate) fn ignored_own_data(
+    checkout: &Path,
+    main: Option<&Path>,
+    ignored: &str,
+) -> crate::cow_shared::OwnData {
+    let counterpart = main.map(|main| main.join(ignored));
+    crate::cow_shared::own_data(&checkout.join(ignored), counterpart.as_deref())
+}
+
+/// The first of `paths` (relative to `checkout`) that holds data of its own, so
+/// that removing it may lose data. Plain files go first: one filesystem query
+/// each, while an unmodified cloned directory must be walked to its end.
+fn first_unique_ignored<'a>(
+    checkout: &Path,
+    main: Option<&Path>,
+    paths: &'a [String],
+) -> Option<&'a String> {
+    let (directories, files): (Vec<&String>, Vec<&String>) =
+        paths.iter().partition(|path| path.ends_with('/'));
+    files
+        .into_iter()
+        .chain(directories)
+        .find(|path| ignored_own_data(checkout, main, path) == crate::cow_shared::OwnData::Unique)
 }
 
 /// Presentation-ready outcome shared by IPC and HTTP, including each retained reason.
@@ -6333,7 +6584,9 @@ pub fn sweep_archived_worktrees(
         .args(["worktree", "list", "--porcelain", "-z"])
         .run()
         .map_err(|error| error.to_string())?;
-    for entry in parse_worktree_entries(&listed.stdout) {
+    let entries = parse_worktree_entries(&listed.stdout);
+    let main = main_checkout(&entries);
+    for entry in entries {
         let path = Path::new(&entry.path);
         if entry.bare || !is_archived_checkout(path) {
             continue;
@@ -6378,7 +6631,6 @@ pub fn sweep_archived_worktrees(
                     "status",
                     "--porcelain",
                     "--untracked-files=all",
-                    "--ignored",
                     "--ignore-submodules=none",
                 ])
                 .run()
@@ -6387,6 +6639,16 @@ pub fn sweep_archived_worktrees(
                 // DEFERRED (2026-10-29) — archive records preserve commits, not dirty
                 // file snapshots. Never treat a branch-tip ref as file recovery.
                 return Err("uncommitted files have no archive-time recovery ref".into());
+            }
+            // A non-force `git worktree remove` deletes every ignored file, so only
+            // regenerable build output, unmodified copy-on-write clones (they
+            // share every block) and files the main checkout holds byte for byte
+            // may go without a person confirming it.
+            let non_build = non_build_ignored_paths(path)?;
+            if let Some(unique) = first_unique_ignored(path, main.as_deref(), &non_build) {
+                return Err(format!(
+                    "ignored files are not build output, unmodified clones or identical to the main checkout: {unique}"
+                ));
             }
             if rev_at(path, "HEAD")? != record.tip
                 || !archived_at_tip(base_repo, &record.branch, &record.tip)
@@ -7838,6 +8100,87 @@ mod tests {
         assert!(reused_again.is_none());
     }
 
+    // Catches: an unattended archive removes a newly allocated checkout before its agent starts.
+    #[test]
+    fn automatic_archive_waits_for_allocation_age_but_explicit_archive_does_not() {
+        let repo = setup_test_repo();
+        let directory = tempfile::tempdir().unwrap();
+        let (first, _) = create_workspace_recycling(
+            directory.path(),
+            &recycle_config(repo.path(), "first"),
+            None,
+            |_| true,
+        )
+        .unwrap();
+        assert!(archive_worktree_automatic(repo.path(), "first", None).is_err());
+        assert!(first.path.exists());
+        archive_worktree(repo.path(), "first", None).unwrap();
+
+        let (second, reused) = create_workspace_recycling(
+            directory.path(),
+            &recycle_config(repo.path(), "second"),
+            None,
+            |_| true,
+        )
+        .unwrap();
+        assert!(reused.is_some());
+        assert!(archive_worktree_automatic(repo.path(), "second", None).is_err());
+        assert!(second.path.exists());
+
+        let marker = allocation_marker(repo.path(), &second.path).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(marker)
+            .unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(301);
+        file.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        let archived = archive_worktree_automatic(repo.path(), "second", None).unwrap();
+        assert!(Path::new(&archived).exists());
+        assert!(!second.path.exists());
+    }
+
+    // Catches: an automatic archive that read the allocation age before a concurrent
+    // reallocation finished, removing the checkout its new agent was about to use.
+    #[test]
+    fn automatic_archive_waiting_on_a_reallocation_sees_the_fresh_marker() {
+        let repo = setup_test_repo();
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, _) = create_workspace_recycling(
+            directory.path(),
+            &recycle_config(repo.path(), "shared"),
+            None,
+            |_| true,
+        )
+        .unwrap();
+        let marker = allocation_marker(repo.path(), &workspace.path).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(301);
+        let age = |when| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&marker)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(when))
+                .unwrap()
+        };
+        age(old);
+
+        let lock = allocation_guard(repo.path()).unwrap();
+        let base = repo.path().to_path_buf();
+        let archive = std::thread::spawn(move || archive_worktree_automatic(&base, "shared", None));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !archive.is_finished(),
+            "archive must wait for the allocation lock"
+        );
+        reserve_worktree(repo.path(), &workspace.path).unwrap();
+        drop(lock);
+
+        let error = archive.join().unwrap().unwrap_err();
+        assert!(error.contains("five minutes"), "{error}");
+        assert!(workspace.path.exists());
+    }
+
     // Catches: recycle creates the branch from a SHA, so the reflog says "Created from <sha>"
     // and the classifier reads the fresh branch as Merged and the auto-archive sweep drops it.
     #[test]
@@ -8184,6 +8527,62 @@ mod tests {
             assert!(submodule_admin_dir_at(repo.path(), &admin, Path::new(path)).is_err());
             fs::remove_file(repo.path().join(".gitmodules")).unwrap();
         }
+    }
+
+    #[test]
+    fn empty_task_name_never_targets_the_worktrees_root() {
+        let repo = setup_test_repo();
+        let worktrees_dir = repo.path().join("worktrees");
+        let linked = worktrees_dir.join("keep-me");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(linked.join("work.txt"), "unsaved").unwrap();
+
+        for (task_name, branch) in [("", None), ("", Some("")), ("///", None)] {
+            let config = WorktreeConfig {
+                task_name: task_name.to_string(),
+                base_repo: repo.path().to_string_lossy().to_string(),
+                branch: branch.map(str::to_string),
+                create_branch: true,
+            };
+            let err = create_worktree_with_stale_recovery(&worktrees_dir, &config, None)
+                .expect_err("empty name must be rejected");
+            assert!(!err.starts_with(STALE_DIR_PREFIX), "{err}");
+            assert!(
+                linked.join("work.txt").exists(),
+                "checkout deleted for {task_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn force_delete_of_a_symbolic_branch_ref_keeps_its_target() {
+        let repo = setup_test_repo();
+        let main = git_cmd(repo.path())
+            .args(["symbolic-ref", "--short", "HEAD"])
+            .run()
+            .unwrap()
+            .stdout
+            .trim()
+            .to_string();
+        git_cmd(repo.path())
+            .args(["checkout", "-q", "--detach"])
+            .run()
+            .unwrap();
+        git_cmd(repo.path())
+            .args([
+                "symbolic-ref",
+                "refs/heads/alias",
+                &format!("refs/heads/{main}"),
+            ])
+            .run()
+            .unwrap();
+
+        let _ = delete_local_branch_with_archive(repo.path(), "alias");
+
+        git_cmd(repo.path())
+            .args(["rev-parse", "--verify", &format!("refs/heads/{main}")])
+            .run()
+            .expect("target branch must survive deleting the alias");
     }
 
     #[test]
@@ -9962,22 +10361,6 @@ mod tests {
         let dirty = PathBuf::from(
             archive_worktree_at(repo.path(), "retention-dirty", None, || Ok(100)).unwrap(),
         );
-        let ignored = make("retention-ignored");
-        let exclude = git_cmd(&ignored.path)
-            .args([
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-path",
-                "info/exclude",
-            ])
-            .run()
-            .unwrap()
-            .stdout;
-        fs::write(Path::new(exclude.trim()), "ignored-secret.txt\n").unwrap();
-        fs::write(ignored.path.join("ignored-secret.txt"), "ignored work").unwrap();
-        let ignored = PathBuf::from(
-            archive_worktree_at(repo.path(), "retention-ignored", None, || Ok(100)).unwrap(),
-        );
         // A later directory write must not reset the recorded archive age.
         fs::create_dir(clean.join("later-empty-directory")).unwrap();
         assert_eq!(
@@ -10008,16 +10391,6 @@ mod tests {
                 .any(|entry| entry.contains("retention-dirty") && entry.contains("recovery"))
         );
         assert!(!clean.exists());
-        assert!(
-            report
-                .kept
-                .iter()
-                .any(|entry| entry.contains("retention-ignored") && entry.contains("recovery"))
-        );
-        assert_eq!(
-            fs::read_to_string(ignored.join("ignored-secret.txt")).unwrap(),
-            "ignored work"
-        );
         assert_eq!(
             fs::read_to_string(dirty.join("precious.txt")).unwrap(),
             "uncommitted work"
@@ -10033,6 +10406,302 @@ mod tests {
             .stdout;
         assert!(!listed_worktree_contains_path(&listed, &clean));
         assert!(listed_worktree_contains_path(&listed, &dirty));
+    }
+
+    // Catches: the sweep keeps an expired archive forever because its only
+    // leftovers are ignored build output (target/, node_modules/), while an
+    // untracked file beside that output must still keep its archive.
+    #[test]
+    fn archive_retention_removes_archives_holding_only_ignored_build_output() {
+        let repo = setup_test_repo();
+        fs::write(repo.path().join(".gitignore"), "target/\nnode_modules/\n").unwrap();
+        git_cmd(repo.path())
+            .args(["add", ".gitignore"])
+            .run()
+            .unwrap();
+        git_cmd(repo.path())
+            .args(["commit", "-m", "ignore build output"])
+            .run()
+            .unwrap();
+        let archive_with_build_output = |branch: &str, untracked: bool| {
+            let created = create_worktree_internal(
+                &repo.path().join("worktrees"),
+                &WorktreeConfig {
+                    task_name: branch.into(),
+                    base_repo: repo.path().to_string_lossy().into_owned(),
+                    branch: Some(branch.into()),
+                    create_branch: true,
+                },
+                None,
+            )
+            .unwrap();
+            for dir in ["target/debug", "node_modules/pkg"] {
+                fs::create_dir_all(created.path.join(dir)).unwrap();
+                fs::write(created.path.join(dir).join("artifact"), "regenerable").unwrap();
+            }
+            if untracked {
+                fs::write(created.path.join("notes.txt"), "not ignored").unwrap();
+            }
+            let tip = rev_at(&created.path, "HEAD").unwrap();
+            let archived =
+                PathBuf::from(archive_worktree_at(repo.path(), branch, None, || Ok(100)).unwrap());
+            (archived, tip)
+        };
+        let (build, tip) = archive_with_build_output("retention-build", false);
+        let (untracked, _) = archive_with_build_output("retention-build-notes", true);
+
+        let report = sweep_archived_worktrees(repo.path(), 1, 86500, |_| true).unwrap();
+
+        assert_eq!(report.deleted, vec!["retention-build"], "{report:?}");
+        assert!(!build.exists());
+        assert_eq!(
+            rev_at(repo.path(), "refs/heads/retention-build").unwrap(),
+            tip,
+            "the sweep removes the checkout, never the branch"
+        );
+        assert!(
+            report
+                .kept
+                .iter()
+                .any(|entry| entry.starts_with("retention-build-notes:")),
+            "{report:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(untracked.join("notes.txt")).unwrap(),
+            "not ignored"
+        );
+    }
+
+    // Catches: the sweep deletes an ignored file that no build regenerates
+    // (.env.local, a local database) with an expired archive, or keeps an
+    // archive for build output nested in a package or for a shared-store link.
+    #[test]
+    fn archive_retention_keeps_archives_holding_ignored_files_that_are_not_build_output() {
+        let repo = setup_test_repo();
+        fs::write(
+            repo.path().join(".gitignore"),
+            "target/\nnode_modules/\ndist/\n.env.local\n*.sqlite\nstories\n",
+        )
+        .unwrap();
+        git_cmd(repo.path())
+            .args(["add", ".gitignore"])
+            .run()
+            .unwrap();
+        git_cmd(repo.path())
+            .args(["commit", "-m", "ignore build output and local files"])
+            .run()
+            .unwrap();
+        fs::create_dir(repo.path().join("stories")).unwrap();
+        let archive_with = |branch: &str, files: &[&str]| {
+            let created = create_worktree_internal(
+                &repo.path().join("worktrees"),
+                &WorktreeConfig {
+                    task_name: branch.into(),
+                    base_repo: repo.path().to_string_lossy().into_owned(),
+                    branch: Some(branch.into()),
+                    create_branch: true,
+                },
+                None,
+            )
+            .unwrap();
+            for file in files {
+                let file = created.path.join(file);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, "content").unwrap();
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(repo.path().join("stories"), created.path.join("stories"))
+                .unwrap();
+            PathBuf::from(archive_worktree_at(repo.path(), branch, None, || Ok(100)).unwrap())
+        };
+        let build = archive_with(
+            "retention-build-only",
+            &[
+                "target/debug/artifact",
+                "node_modules/pkg/index.js",
+                "packages/app/dist/bundle.js",
+            ],
+        );
+        let local = archive_with(
+            "retention-local-files",
+            &["target/debug/artifact", ".env.local", "data/cache.sqlite"],
+        );
+
+        let report = sweep_archived_worktrees(repo.path(), 1, 86500, |_| true).unwrap();
+
+        assert_eq!(report.deleted, vec!["retention-build-only"], "{report:?}");
+        assert!(!build.exists());
+        assert_eq!(
+            report.kept,
+            vec![
+                "retention-local-files: ignored files are not build output, unmodified clones or identical to the main checkout: .env.local"
+            ]
+        );
+        assert_eq!(
+            fs::read_to_string(local.join(".env.local")).unwrap(),
+            "content"
+        );
+        assert!(local.join("data/cache.sqlite").exists());
+    }
+
+    // Catches: a file that only shares a build directory's name passes as build
+    // output.
+    #[test]
+    fn archive_retention_names_the_first_ignored_files_that_are_not_build_output() {
+        assert!(is_regenerable_build_path("target/"));
+        assert!(is_regenerable_build_path("packages/app/.tmp/run.log"));
+        assert!(!is_regenerable_build_path("build"));
+        assert!(!is_regenerable_build_path("config/target.json"));
+    }
+
+    // Catches: an expired archive with only cloned or identical ignored data
+    // being kept, or a modified clone or copy being deleted.
+    #[test]
+    fn archive_retention_removes_unmodified_clones_and_keeps_modified_ones() {
+        use crate::cow_shared::tests::{clone_like_warming, payload};
+        let repo = setup_test_repo();
+        fs::write(repo.path().join(".gitignore"), ".mdkb/\n").unwrap();
+        git_cmd(repo.path())
+            .args(["add", ".gitignore"])
+            .run()
+            .unwrap();
+        git_cmd(repo.path())
+            .args(["commit", "-m", "ignore the local index"])
+            .run()
+            .unwrap();
+        fs::create_dir(repo.path().join(".mdkb")).unwrap();
+        let original = payload();
+        let change = b"changed";
+        fs::write(repo.path().join(".mdkb/index.bin"), &original).unwrap();
+        let archive_with_clone = |branch: &str, modify: bool| {
+            let created = create_worktree_internal(
+                &repo.path().join("worktrees"),
+                &WorktreeConfig {
+                    task_name: branch.into(),
+                    base_repo: repo.path().to_string_lossy().into_owned(),
+                    branch: Some(branch.into()),
+                    create_branch: true,
+                },
+                None,
+            )
+            .unwrap();
+            clone_like_warming(&repo.path().join(".mdkb"), &created.path.join(".mdkb"));
+            if modify {
+                let index = created.path.join(".mdkb/index.bin");
+                let mut file = fs::OpenOptions::new().write(true).open(index).unwrap();
+                std::io::Write::write_all(&mut file, change).unwrap();
+                file.sync_all().unwrap();
+            }
+            PathBuf::from(archive_worktree_at(repo.path(), branch, None, || Ok(100)).unwrap())
+        };
+        let unmodified = archive_with_clone("retention-clone", false);
+        let modified = archive_with_clone("retention-clone-modified", true);
+
+        let report = sweep_archived_worktrees(repo.path(), 1, 86500, |_| true).unwrap();
+
+        let modified_kept = "retention-clone-modified: ignored files are not build output, unmodified clones or identical to the main checkout: .mdkb/";
+        assert_eq!(report.deleted, vec!["retention-clone"], "{report:?}");
+        assert!(!unmodified.exists());
+        assert_eq!(report.kept, vec![modified_kept]);
+        assert_eq!(
+            fs::read(repo.path().join(".mdkb/index.bin")).unwrap(),
+            original
+        );
+        let mut expected = original;
+        expected[..change.len()].copy_from_slice(change);
+        assert_eq!(
+            fs::read(modified.join(".mdkb/index.bin")).unwrap(),
+            expected
+        );
+    }
+
+    type IgnoredFile<'a> = (&'a str, &'a [u8]);
+
+    /// A repository that ignores `.env.local` and `local.db`, with `.env.local`
+    /// present in the main checkout, and an archiver that writes plain (non-clone)
+    /// ignored files into a new worktree before archiving it.
+    fn repo_with_ignored_env(
+        main_env: &[u8],
+    ) -> (TempDir, impl Fn(&str, &[IgnoredFile<'_>]) -> PathBuf) {
+        let repo = setup_test_repo();
+        fs::write(repo.path().join(".gitignore"), ".env.local\nlocal.db\n").unwrap();
+        git_cmd(repo.path())
+            .args(["add", ".gitignore"])
+            .run()
+            .unwrap();
+        git_cmd(repo.path())
+            .args(["commit", "-m", "ignore local files"])
+            .run()
+            .unwrap();
+        fs::write(repo.path().join(".env.local"), main_env).unwrap();
+        let base = repo.path().to_path_buf();
+        let archive_with = move |branch: &str, files: &[(&str, &[u8])]| {
+            let created = create_worktree_internal(
+                &base.join("worktrees"),
+                &WorktreeConfig {
+                    task_name: branch.into(),
+                    base_repo: base.to_string_lossy().into_owned(),
+                    branch: Some(branch.into()),
+                    create_branch: true,
+                },
+                None,
+            )
+            .unwrap();
+            for (name, bytes) in files {
+                // Not `fs::copy`: on macOS it clones.
+                fs::write(created.path.join(name), bytes).unwrap();
+            }
+            PathBuf::from(archive_worktree_at(&base, branch, None, || Ok(100)).unwrap())
+        };
+        (repo, archive_with)
+    }
+
+    // Catches: an expired archive kept although its only ignored file outside
+    // build output is a plain copy, byte for byte the file the main checkout holds.
+    #[test]
+    fn archive_retention_removes_plain_copies_identical_to_the_main_checkout() {
+        let payload = crate::cow_shared::tests::payload();
+        let (repo, archive_with) = repo_with_ignored_env(&payload);
+        let identical = archive_with("retention-identical", &[(".env.local", &payload)]);
+
+        let report = sweep_archived_worktrees(repo.path(), 1, 86500, |_| true).unwrap();
+
+        assert_eq!(report.deleted, vec!["retention-identical"], "{report:?}");
+        assert!(!identical.exists());
+        assert_eq!(fs::read(repo.path().join(".env.local")).unwrap(), payload);
+    }
+
+    // Catches: an ignored file deleted because it has the size of the main
+    // checkout's file (one byte differs), or because its path is ignored in main
+    // although main holds no such file.
+    #[test]
+    fn archive_retention_keeps_ignored_files_that_differ_from_or_miss_in_the_main_checkout() {
+        let payload = crate::cow_shared::tests::payload();
+        let (repo, archive_with) = repo_with_ignored_env(&payload);
+        let mut one_byte_off = payload.clone();
+        *one_byte_off.last_mut().unwrap() ^= 0x01;
+        let differing = archive_with("retention-differing", &[(".env.local", &one_byte_off)]);
+        let missing = archive_with(
+            "retention-missing-in-main",
+            &[(".env.local", &payload), ("local.db", &payload)],
+        );
+
+        let report = sweep_archived_worktrees(repo.path(), 1, 86500, |_| true).unwrap();
+
+        assert!(report.deleted.is_empty(), "{report:?}");
+        let reason = "ignored files are not build output, unmodified clones or identical to the main checkout";
+        assert_eq!(
+            report.kept,
+            vec![
+                format!("retention-differing: {reason}: .env.local"),
+                format!("retention-missing-in-main: {reason}: local.db"),
+            ]
+        );
+        assert_eq!(
+            fs::read(differing.join(".env.local")).unwrap(),
+            one_byte_off
+        );
+        assert_eq!(fs::read(missing.join("local.db")).unwrap(), payload);
     }
 
     // Catches: deleting legacy archives, active/locked archives, or a live checkout.
@@ -10868,6 +11537,34 @@ branch refs/heads/feat
             !branches.contains(&wt.name),
             "Branch ref should have been deleted"
         );
+    }
+
+    // Catches: a refused `branch -d` leaving the kept worktree on a detached HEAD.
+    #[test]
+    fn refused_branch_delete_with_kept_worktree_reattaches_the_branch() {
+        let repo = setup_test_repo();
+        let repo_path = repo.path().to_string_lossy().to_string();
+        let wt_path = crate::test_fixtures::worktree_with(repo.path(), "feat-unmerged", true);
+        // Upstream without the branch's commits makes `branch -d` refuse.
+        git_cmd(repo.path())
+            .args(["branch", "--set-upstream-to=main", "feat-unmerged"])
+            .run()
+            .or_else(|_| {
+                git_cmd(repo.path())
+                    .args(["branch", "--set-upstream-to=master", "feat-unmerged"])
+                    .run()
+            })
+            .expect("set upstream");
+
+        let err = delete_local_branch_impl(&repo_path, "feat-unmerged", "feat-unmerged", true)
+            .expect_err("branch -d must refuse an unmerged branch");
+
+        assert!(err.contains("stays on the branch"), "{err}");
+        let head = git_cmd(&wt_path)
+            .args(["symbolic-ref", "--short", "HEAD"])
+            .run()
+            .expect("worktree HEAD must still be on a branch");
+        assert_eq!(head.stdout.trim(), "feat-unmerged");
     }
 
     // --- list_local_branches tests ---
@@ -13926,6 +14623,109 @@ branch refs/heads/feat
     }
 
     #[test]
+    fn submodule_commits_held_by_the_parent_checkout_are_not_reported_unpushed() {
+        let (_temp, repo, _workspaces) = workspace_fixture();
+        add_populated_submodule(&repo);
+        // After a submodule bump the parent's module sits on a detached, pushed
+        // commit ahead of its local branch.
+        let parent_module = repo.join("modules/local");
+        for (key, value) in [("user.email", "test@test.com"), ("user.name", "Test")] {
+            git_cmd(&parent_module)
+                .args(["config", key, value])
+                .run()
+                .unwrap();
+        }
+        git_cmd(&parent_module)
+            .args(["checkout", "--detach"])
+            .run()
+            .unwrap();
+        commit_file(&parent_module, "bump.txt", "bump\n");
+        git_cmd(&parent_module)
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "push",
+                "origin",
+                "HEAD:refs/heads/published",
+            ])
+            .run()
+            .unwrap();
+        git_cmd(&repo)
+            .args(["commit", "-am", "bump submodule"])
+            .run()
+            .unwrap();
+        let worktree = add_worktree(&repo, "bumped-module");
+        assert_eq!(
+            initialize_submodules_with_allowed_protocol(&repo, &worktree, None),
+            Vec::<String>::new()
+        );
+
+        let status = inspect_workspace_lifecycle(&repo, "bumped-module");
+        assert!(status.submodule_unpushed_commits.is_empty(), "{status:?}");
+    }
+
+    #[test]
+    fn submodule_counts_commits_with_a_quoted_local_origin_alternate() {
+        let temp = TempDir::new_in(tuic_test_support::test_temp_root()).unwrap();
+        let (temp, repo, _) = workspace_fixture_at(temp);
+        add_populated_submodule(&repo);
+        let worktree = add_worktree(&repo, "quoted-module-origin");
+        assert_eq!(
+            initialize_submodules_with_allowed_protocol(&repo, &worktree, None),
+            Vec::<String>::new()
+        );
+        let module = worktree.join("modules/local");
+        let commit = |checkout: &Path, message: &str| {
+            git_cmd(checkout)
+                .args([
+                    "-c",
+                    "user.email=test@test.com",
+                    "-c",
+                    "user.name=Test",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    message,
+                ])
+                .run()
+                .unwrap();
+        };
+        git_cmd(&module)
+            .args(["checkout", "-b", "published"])
+            .run()
+            .unwrap();
+        commit(&module, "published submodule commit");
+        let origin = temp.path().join(if cfg!(windows) {
+            "origin; has space é"
+        } else {
+            "origin: has space é, quote\", slash\\, tab\t and \x1b"
+        });
+        git_cmd(temp.path())
+            .args(["clone", "--no-local"])
+            .args([&module, &origin])
+            .run()
+            .unwrap();
+        commit(&origin, "origin advanced after clone");
+        let tip = rev_at(&origin, "HEAD").unwrap();
+        assert!(
+            git_cmd(&module)
+                .args(["cat-file", "-e", &tip])
+                .run()
+                .is_err()
+        );
+        git_cmd(&module)
+            .args(["remote", "set-url", "origin"])
+            .args([&origin])
+            .run()
+            .unwrap();
+
+        // The local commit is published, but proving it requires walking the
+        // origin-only tip through a single alternate, not a split path list.
+        let (_, _, unpushed, _) = workspace_safety_at(&worktree).unwrap();
+        assert!(unpushed.is_empty(), "{unpushed:?}");
+    }
+
+    #[test]
     fn local_submodule_commit_blocks_non_force_removal_and_keeps_gitdir() {
         let (_temp, repo, _workspaces) = workspace_fixture();
         add_populated_submodule(&repo);
@@ -14494,6 +15294,29 @@ branch refs/heads/feat
         assert_eq!(status.removal_safety, WorkspaceRemovalSafety::Safe);
     }
 
+    // Catches: an explicit SHA for the default tip marks a new branch as merged.
+    #[test]
+    fn a_workspace_created_from_default_tip_sha_is_in_sync() {
+        let (_temp, repo, workspaces) = workspace_fixture();
+        let tip = rev_at(&repo, "HEAD").unwrap();
+        let config = WorktreeConfig {
+            task_name: "sha-origin".into(),
+            base_repo: repo.to_string_lossy().into_owned(),
+            branch: Some("sha-origin".into()),
+            create_branch: true,
+        };
+        let workspace = create_workspace_unwarmed(&workspaces, &config, Some(&tip)).unwrap();
+        let status = inspect_workspace_lifecycle(&repo, "sha-origin");
+        assert_eq!(status.commit_status, WorkspaceCommitStatus::InSync);
+        assert_eq!(status.dirty_files, Some(0));
+        commit_file(&repo, "default-advanced.txt", "new default work\n");
+        assert_eq!(
+            inspect_workspace_lifecycle(&repo, "sha-origin").commit_status,
+            WorkspaceCommitStatus::InSync
+        );
+        assert!(workspace.path.exists());
+    }
+
     // Catches: a shared HEAD/config read is repeated once per workspace on every refresh.
     #[test]
     fn monitoring_refresh_reads_shared_files_once_not_per_worktree() {
@@ -15005,6 +15828,63 @@ branch refs/heads/feat
         let status = inspect_workspace_lifecycle(&repo, "fast-forwarded");
 
         assert_eq!(status.commit_status, WorkspaceCommitStatus::Merged);
+    }
+
+    // Catches: a reset to a default-branch ancestor by SHA being treated as completed work.
+    #[test]
+    fn branch_reset_to_default_ancestor_by_sha_stays_in_sync() {
+        let (_temp, repo, _workspaces) = workspace_fixture();
+        let ancestor = quick_commit(&repo, "HEAD").unwrap().to_string();
+        commit_file(&repo, "new.txt", "main moved\n");
+        let worktree = add_worktree(&repo, "reset-ancestor");
+        git_cmd(&worktree)
+            .args(["reset", "--hard", &ancestor])
+            .run()
+            .unwrap();
+        let status = inspect_workspace_lifecycle(&repo, "reset-ancestor");
+        assert_eq!(status.commit_status, WorkspaceCommitStatus::InSync);
+    }
+
+    // Catches: only a full 40/64-hex SHA being accepted, while Git records the reset
+    // target as typed (`reset: moving to 80ad624a8` in the 2026-11-23 incident).
+    #[test]
+    fn branch_reset_to_default_ancestor_by_short_sha_stays_in_sync() {
+        let (_temp, repo, _workspaces) = workspace_fixture();
+        let ancestor = quick_commit(&repo, "HEAD").unwrap().to_string();
+        commit_file(&repo, "new.txt", "main moved\n");
+        let worktree = add_worktree(&repo, "reset-short");
+        git_cmd(&worktree)
+            .args(["reset", "--hard", &ancestor[..9]])
+            .run()
+            .unwrap();
+        let status = inspect_workspace_lifecycle(&repo, "reset-short");
+        assert_eq!(status.commit_status, WorkspaceCommitStatus::InSync);
+    }
+
+    // Catches: a reset to the remote default branch being treated as completed work.
+    #[test]
+    fn branch_reset_to_origin_default_stays_in_sync() {
+        let (_temp, repo, _workspaces) = workspace_fixture();
+        git_cmd(&repo)
+            .args(["remote", "add", "origin", &repo.to_string_lossy()])
+            .run()
+            .unwrap();
+        git_cmd(&repo)
+            .args(["fetch", "origin", &base_branch_of(&repo)])
+            .run()
+            .unwrap();
+        commit_file(&repo, "new.txt", "main moved\n");
+        let worktree = add_worktree(&repo, "reset-origin");
+        git_cmd(&worktree)
+            .args([
+                "reset",
+                "--hard",
+                &format!("origin/{}", base_branch_of(&repo)),
+            ])
+            .run()
+            .unwrap();
+        let status = inspect_workspace_lifecycle(&repo, "reset-origin");
+        assert_eq!(status.commit_status, WorkspaceCommitStatus::InSync);
     }
 
     #[test]
@@ -16287,6 +17167,36 @@ branch refs/heads/feat
         assert!(error.contains("detached"), "{error}");
         assert!(path.exists());
         assert_eq!(rev_at(&path, "HEAD").unwrap(), oid);
+    }
+
+    // Catches: worktree changes masking the commit that blocks removal, or a tag
+    // being ignored when deciding whether the commit is protected.
+    #[test]
+    fn orphan_assessment_explains_unreferenced_head_even_with_local_changes() {
+        let (_temp, repo, _workspaces) = orphan_workspace_fixture();
+        let path = add_worktree(&repo, "orphan-review-head");
+        git_cmd(&path).args(["checkout", "--detach"]).run().unwrap();
+        commit_file(&path, "detached.txt", "only at detached HEAD\n");
+        let assess = || {
+            assess_orphan_worktrees(&repo.to_string_lossy())
+                .unwrap()
+                .into_iter()
+                .find(|row| Path::new(&row.path) == path)
+                .unwrap()
+        };
+        assert!(assess().reason.unwrap().contains("no Git reference"));
+
+        fs::write(path.join("detached.txt"), "unsaved change\n").unwrap();
+        let dirty = assess();
+        assert!(!dirty.safe);
+        let reason = dirty.reason.unwrap();
+        assert!(reason.contains("no Git reference"), "{reason}");
+        assert!(reason.contains("uncommitted changes"), "{reason}");
+
+        git_cmd(&path).args(["tag", "rescue-head"]).run().unwrap();
+        let protected = assess();
+        assert!(!protected.safe);
+        assert_eq!(protected.reason.as_deref(), Some("uncommitted changes"));
     }
 
     #[test]
@@ -17977,6 +18887,20 @@ pub struct OrphanCleanupAssessment {
     pub dirty_fingerprint: Option<String>,
 }
 
+pub(crate) fn detached_head_has_durable_ref(repo: &Path, worktree: &Path) -> Result<bool, String> {
+    let head = rev_at(worktree, "HEAD")?;
+    let containing = git_cmd(repo)
+        .args([
+            "for-each-ref",
+            &format!("--contains={head}"),
+            "--count=1",
+            "--format=%(refname)",
+        ])
+        .run()
+        .map_err(|error| format!("Cannot check detached HEAD reachability: {error}"))?;
+    Ok(!containing.stdout.trim().is_empty())
+}
+
 /// Assess each current detached worktree. Only a clean checkout whose HEAD is
 /// reachable from a local or remote branch may be removed automatically.
 pub fn assess_orphan_worktrees(repo_path: &str) -> Result<Vec<OrphanCleanupAssessment>, String> {
@@ -17997,11 +18921,19 @@ pub fn assess_orphan_worktrees(repo_path: &str) -> Result<Vec<OrphanCleanupAsses
                         safe: true,
                         dirty_fingerprint,
                     },
-                    Err(reason) => OrphanCleanupAssessment {
-                        path,
-                        safe: false,
-                        reason: Some(reason),
-                        dirty_fingerprint,
+                    Err(reason) => {
+                        let reason = match detached_head_has_durable_ref(Path::new(repo_path), Path::new(&path)) {
+                            Ok(false) => format!(
+                                "Cannot remove: no Git reference preserves this checkout's HEAD commit. Create a branch or tag for the commit before retrying. Also detected: {reason}"
+                            ),
+                            _ => reason,
+                        };
+                        OrphanCleanupAssessment {
+                            path,
+                            safe: false,
+                            reason: Some(reason),
+                            dirty_fingerprint,
+                        }
                     },
                 }
             })

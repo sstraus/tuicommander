@@ -1,9 +1,7 @@
 # iOS standalone transcript measurement harness
 
 This opt-in harness measures the existing mobile session Chat view. It changes
-no application bundle. See the committed
-[measurement report](../../docs/evidence/mobile-cli-chat-1770-simulator/README.md)
-for accepted numbers and endpoint limits.
+no application bundle.
 
 ## Prerequisites and ownership
 

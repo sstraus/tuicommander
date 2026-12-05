@@ -37,8 +37,12 @@ export type WorkspaceRemovalSafety = "safe" | "requires_force" | "unknown";
 export interface ArchiveChecklist {
 	checks: Array<{ passed: boolean; label: string }>;
 	can_delete: boolean;
+	/** Clean, session-free checkout without integration proof: the folder can go, the branch stays. */
+	can_remove_keeping_branch?: boolean;
 	archive_explanation: string;
 	delete_explanation: string;
+	/** Empty unless can_remove_keeping_branch. */
+	remove_explanation?: string;
 }
 
 /** Backend-authored Git lifecycle verdict for one exact workspace id. */

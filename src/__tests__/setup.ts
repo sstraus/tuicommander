@@ -1,3 +1,5 @@
+import { afterEach } from "vitest";
+
 // Global test setup: signal to transport.ts/invoke.ts that we're in Tauri mode.
 //
 // `invoke` is stubbed rather than left absent. `isTauri()` only checks that the
@@ -45,6 +47,15 @@ if (typeof localStorage === "undefined" || typeof localStorage.clear !== "functi
 	};
 	Object.defineProperty(globalThis, "localStorage", { value: shim, writable: true, configurable: true });
 }
+
+// The mobile composer saves its draft per session id, and tests reuse ids such
+// as "disposable": one test's typed text must not seed the next test's composer.
+afterEach(() => {
+	for (let i = localStorage.length - 1; i >= 0; i--) {
+		const key = localStorage.key(i);
+		if (key?.startsWith("tuic-mobile-dictation-partial:")) localStorage.removeItem(key);
+	}
+});
 
 // happy-dom's EventSource and WebSocket open REAL TCP connections to the default
 // origin (http://localhost:3000). Browser-mode code paths — invoke.ts ensureSse()

@@ -62,7 +62,7 @@ struct ViewLog {
     /// Sequence of the oldest retained entry.
     first_seq: u64,
     next_seq: u64,
-    entries: VecDeque<(u64, Value, usize)>,
+    entries: VecDeque<(u64, Arc<Value>, usize)>,
     bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -83,7 +83,8 @@ impl ViewLog {
 
     fn push(&mut self, update: Value) {
         let size = update.to_string().len();
-        self.entries.push_back((self.next_seq, update, size));
+        self.entries
+            .push_back((self.next_seq, Arc::new(update), size));
         self.next_seq += 1;
         self.bytes += size;
         while self.entries.len() > self.max_entries
@@ -107,7 +108,7 @@ impl ViewLog {
 
     /// Entries from `from_seq` for a client that last saw `epoch`. A client on
     /// another epoch, or behind the ring, gets everything retained and `reset`.
-    fn since(&self, epoch: Option<u64>, from_seq: u64) -> (bool, Vec<Value>) {
+    fn since(&self, epoch: Option<u64>, from_seq: u64) -> (bool, Vec<Arc<Value>>) {
         let behind = from_seq < self.first_seq;
         let reset = epoch != Some(self.epoch) || behind;
         let from = if reset { self.first_seq } else { from_seq };
@@ -115,7 +116,7 @@ impl ViewLog {
             .entries
             .iter()
             .filter(|(seq, _, _)| *seq >= from)
-            .map(|(_, update, _)| update.clone())
+            .map(|(_, update, _)| Arc::clone(update))
             .collect();
         (reset, updates)
     }
@@ -259,7 +260,7 @@ pub struct ChatViewSnapshot {
     pub next_seq: u64,
     /// The client must drop what it holds and apply `updates` from scratch.
     pub reset: bool,
-    pub updates: Vec<Value>,
+    pub updates: Vec<Arc<Value>>,
     pub unknown_rows: u64,
     pub malformed_rows: u64,
     /// Submitted candidates cleaned exactly like native user messages, in request order.
@@ -554,3 +555,29 @@ mod tests;
 mod follow_http_fixture;
 #[cfg(test)]
 mod follow_tests;
+
+/// Test seam for other modules: bind a Claude transcript file to a terminal
+/// the way a discovered binding does, without a live process.
+#[cfg(test)]
+pub(crate) fn bind_claude_transcript_for_test(
+    state: &AppState,
+    session_id: &str,
+    path: PathBuf,
+    max_entries: usize,
+) {
+    state.chat_views.views.lock().insert(
+        session_id.to_owned(),
+        Arc::new(Mutex::new(View::for_agent(
+            Agent::Claude,
+            path,
+            max_entries,
+            MAX_LOG_BYTES,
+        ))),
+    );
+}
+
+/// One recorded Claude assistant row carrying `text`, for tests of other modules.
+#[cfg(test)]
+pub(crate) fn recorded_claude_row_for_test(id: &str, text: &str) -> String {
+    follow_tests::fixture_row(id, text)
+}

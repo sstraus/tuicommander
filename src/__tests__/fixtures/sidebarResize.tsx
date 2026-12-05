@@ -53,6 +53,7 @@ if (query.get("badges") === "1") {
 			viewer_did_approve: false,
 			labels: [],
 			base_ref_name: "main",
+			is_cross_repository: false,
 			head_ref_oid: "fixture",
 			created_at: "2026-11-02T00:00:00Z",
 			updated_at: "2026-11-02T00:00:00Z",

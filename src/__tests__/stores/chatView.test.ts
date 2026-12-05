@@ -14,7 +14,7 @@ vi.mock("../../invoke", () => ({
 vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn() } }));
 
 import { acpTranscript } from "../../stores/acpTranscript";
-import { chatViewAvailability, chatViewKey, chatViewStore } from "../../stores/chatView";
+import { chatViewAvailability, chatViewKey, chatViewStore, chatViewWakeFor } from "../../stores/chatView";
 
 const SID = "sess-1";
 const text = (t: string) => ({ type: "text", text: t });
@@ -32,19 +32,16 @@ beforeEach(() => {
 
 describe("chatViewAvailability", () => {
 	// Catches: a second frontend binding rule disabling a backend-readable ego transcript after reload.
-	it("defers ego binding to the backend but still rejects remote and missing PTYs", () => {
-		const ego = { agentType: "ego", agentSessionId: null, sessionId: "terminal", isRemote: false } as const;
+	it("defers ego binding to the backend but still rejects a missing PTY", () => {
+		const ego = { agentType: "ego", agentSessionId: null, sessionId: "terminal" } as const;
 		expect(chatViewAvailability(ego)).toEqual({ available: true });
-		for (const term of [
-			{ ...ego, isRemote: true },
-			{ ...ego, sessionId: null },
-		]) {
+		for (const term of [{ ...ego, sessionId: null }]) {
 			const result = chatViewAvailability(term);
 			expect(result.available).toBe(false);
 			expect("reason" in result && result.reason.length).toBeGreaterThan(0);
 		}
 	});
-	const bound = { agentType: "claude", agentSessionId: "uuid", sessionId: "s", isRemote: false } as const;
+	const bound = { agentType: "claude", agentSessionId: "uuid", sessionId: "s" } as const;
 
 	it("is available for a Claude agent bound to a session", () => {
 		expect(chatViewAvailability({ ...bound })).toEqual({ available: true });
@@ -70,12 +67,16 @@ describe("chatViewAvailability", () => {
 		expect(result).toEqual({ available: true });
 	});
 
-	it("names a reason for a shell tab, an agent without an adapter and a remote terminal", () => {
+	// Catches: the retired isRemote gate coming back and disabling the Chat toggle on a remote terminal.
+	it("is available for a remote terminal", () => {
+		expect(chatViewAvailability({ ...bound, isRemote: true } as never)).toEqual({ available: true });
+	});
+
+	it("names a reason for a shell tab, an agent without an adapter and a missing PTY", () => {
 		for (const term of [
 			undefined,
 			{ ...bound, agentType: null },
 			{ ...bound, agentType: "codex" },
-			{ ...bound, isRemote: true },
 			{ ...bound, sessionId: null },
 		] as const) {
 			const result = chatViewAvailability(term as never);
@@ -144,7 +145,13 @@ describe("chatViewStore.refresh", () => {
 					{ sessionUpdate: "user_message_chunk", messageId: "u1", content: text("question") },
 					{ sessionUpdate: "agent_message_chunk", messageId: "m1", content: text("first") },
 					{ sessionUpdate: "agent_message_chunk", messageId: "m1", content: text("\n\nsecond") },
-					{ sessionUpdate: "tool_call", toolCallId: "t1", title: "Bash: ls", kind: "execute", status: "in_progress" },
+					{
+						sessionUpdate: "tool_call_update",
+						toolCallId: "t1",
+						title: "Bash: ls",
+						kind: "execute",
+						status: "in_progress",
+					},
 					{ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "failed" },
 				],
 			}),
@@ -223,5 +230,30 @@ describe("chatViewStore.refresh", () => {
 		expect(invokeMock).not.toHaveBeenCalled();
 		listeners.get("chat-view-changed")?.({ payload: { session_id: SID } });
 		expect(invokeMock).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("chatViewWakeFor", () => {
+	const wake = vi.fn();
+	const origin = (connection: string) => ({ session_id: SID, __tuic_origin: { connection } });
+	beforeEach(() => wake.mockReset());
+
+	// Catches: one connection's mirrored wake refreshing another connection's view that shares a session id.
+	it("wakes a remote terminal only for its own connection", async () => {
+		await chatViewWakeFor("host-a")(SID, wake);
+		listeners.get("chat-view-changed")?.({ payload: origin("host-b") });
+		listeners.get("chat-view-changed")?.({ payload: { session_id: SID } });
+		expect(wake).not.toHaveBeenCalled();
+		listeners.get("chat-view-changed")?.({ payload: origin("host-a") });
+		expect(wake).toHaveBeenCalledTimes(1);
+	});
+
+	// Catches: a mirrored remote wake refreshing a local terminal with the same session id.
+	it("ignores a mirrored wake for a local terminal", async () => {
+		await chatViewWakeFor(null)(SID, wake);
+		listeners.get("chat-view-changed")?.({ payload: origin("host-a") });
+		expect(wake).not.toHaveBeenCalled();
+		listeners.get("chat-view-changed")?.({ payload: { session_id: SID } });
+		expect(wake).toHaveBeenCalledTimes(1);
 	});
 });

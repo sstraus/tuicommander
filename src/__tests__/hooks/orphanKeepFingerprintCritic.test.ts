@@ -26,6 +26,7 @@ describe("orphan Keep memory by path + fingerprint (critic-1367, story 1367-7d6e
 	const pendingOrphanCleanupAnswer = vi.fn();
 	let rows: Row[];
 	let refresh: (repoPath?: string) => Promise<void>;
+	let restartCoordinator: () => void;
 
 	const dirty = (path: string, fingerprint?: string): Row => ({
 		path,
@@ -36,6 +37,7 @@ describe("orphan Keep memory by path + fingerprint (critic-1367, story 1367-7d6e
 
 	beforeEach(() => {
 		vi.useFakeTimers();
+		localStorage.clear();
 		for (const path of repositoriesStore.getPaths()) repositoriesStore.remove(path);
 		for (const s of repoSettingsStore.getAll()) repoSettingsStore.remove(s.path);
 		setStatusInfo.mockReset();
@@ -61,14 +63,17 @@ describe("orphan Keep memory by path + fingerprint (critic-1367, story 1367-7d6e
 			getWorkspaceLifecycle: vi.fn(),
 			finalizeMergedWorktree: vi.fn(),
 		};
-		const c = createRepositoryRefreshCoordinator({
-			repo,
-			dialogs: { confirmOrphanCleanup },
-			closeTerminal: vi.fn(),
-			closeTerminalsInWorktree: vi.fn().mockResolvedValue(undefined),
-			setStatusInfo,
-		} as unknown as Parameters<typeof createRepositoryRefreshCoordinator>[0]);
-		refresh = c.refreshAllBranchStats;
+		restartCoordinator = () => {
+			const c = createRepositoryRefreshCoordinator({
+				repo,
+				dialogs: { confirmOrphanCleanup },
+				closeTerminal: vi.fn(),
+				closeTerminalsInWorktree: vi.fn().mockResolvedValue(undefined),
+				setStatusInfo,
+			} as unknown as Parameters<typeof createRepositoryRefreshCoordinator>[0]);
+			refresh = c.refreshAllBranchStats;
+		};
+		restartCoordinator();
 		repositoriesStore.add({ path: "/repo", displayName: "Repo" });
 		repositoriesStore.setWorkspace("/repo", "main", { worktreePath: "/repo" });
 		repoSettingsStore.getOrCreate("/repo", "Repo");
@@ -109,6 +114,25 @@ describe("orphan Keep memory by path + fingerprint (critic-1367, story 1367-7d6e
 
 		expect(confirmOrphanCleanup).toHaveBeenCalledTimes(1);
 		expect(removeOrphanWorktree).not.toHaveBeenCalled();
+	});
+
+	// Catches: a restart discarding Keep early, or a stored Keep never expiring.
+	it("remembers Keep after restarting and prompts again after 24 hours", async () => {
+		const start = Date.now();
+		rows = [dirty("/wt/a", "fp-1")];
+		await refresh("/repo");
+		expect(confirmOrphanCleanup).toHaveBeenCalledTimes(1);
+
+		vi.setSystemTime(start + 24 * 60 * 60 * 1000 - 1);
+		restartCoordinator();
+		await refresh("/repo");
+		expect(confirmOrphanCleanup).toHaveBeenCalledTimes(1);
+		expect(removeOrphanWorktree).not.toHaveBeenCalled();
+
+		vi.setSystemTime(start + 24 * 60 * 60 * 1000 + 1);
+		restartCoordinator();
+		await refresh("/repo");
+		expect(confirmOrphanCleanup).toHaveBeenCalledTimes(2);
 	});
 
 	// Catches: the Keep staying in force after the orphan was edited again, so new

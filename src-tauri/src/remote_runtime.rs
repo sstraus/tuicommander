@@ -1499,6 +1499,9 @@ async fn resolve_base_url(
             remote_daemon_port, ..
         } => {
             use crate::tunnels::profile::ForwardSpec;
+            // A tunnel left by an earlier attempt (failed probe) is never reused: its
+            // entry would be overwritten and the process orphaned (review #68).
+            stop_tunnel(state, &connection.id);
             let local_port = crate::tunnels::port::find_free_port()
                 .await
                 .map_err(|e| format!("No free local port for the tunnel: {e}"))?;
@@ -1576,11 +1579,11 @@ fn watch_relay(
         let current = {
             let _lifecycle = state.remote.lifecycle();
             let current = state.remote.generation(&id) == generation
-                && state
-                    .remote
-                    .entries
-                    .get(&id)
-                    .is_some_and(|e| e.base_url.as_deref() == Some(base_url.as_str()));
+                && state.remote.entries.get(&id).is_some_and(|e| {
+                    // A failed attempt took its session out of the entry: its
+                    // end must not overwrite the real error (review #75).
+                    e.relay.is_some() && e.base_url.as_deref() == Some(base_url.as_str())
+                });
             if current {
                 record_error(
                     &state,
@@ -3784,7 +3787,7 @@ mod tests {
     }
 
     /// The statuses announced on the bus since the last drain, in order.
-    fn drain_statuses(rx: &mut tokio::sync::broadcast::Receiver<AppEvent>) -> Vec<String> {
+    fn drain_statuses(rx: &mut crate::app_event_bus::AppEventReceiver) -> Vec<String> {
         let mut seen = Vec::new();
         while let Ok(event) = rx.try_recv() {
             if let AppEvent::RemoteConnectionStatusChanged { payload } = event {
@@ -3795,7 +3798,7 @@ mod tests {
     }
 
     /// The sessions announced closed on the bus since the last drain, in order.
-    fn drain_closed_sessions(rx: &mut tokio::sync::broadcast::Receiver<AppEvent>) -> Vec<String> {
+    fn drain_closed_sessions(rx: &mut crate::app_event_bus::AppEventReceiver) -> Vec<String> {
         let mut seen = Vec::new();
         while let Ok(event) = rx.try_recv() {
             if let AppEvent::RemoteMirrored { event, payload, .. } = event
@@ -4290,6 +4293,55 @@ mod tests {
             );
             assert_eq!(state.remote.status_of(&id), RemoteStatus::Error);
         }
+    }
+
+    /// A reconnect after a failed status probe must not orphan the tunnel the
+    /// failed attempt left in the entry (review #68).
+    ///
+    /// A probe failure leaves `tunnel_id` set on purpose, so a tunnel that
+    /// recovers on its own is noticed. When the supervisor reconnects instead,
+    /// `resolve_base_url` starts a new tunnel and overwrote that id, so the old
+    /// supervisor and its ssh child lived until the app exited.
+    #[tokio::test]
+    async fn reconnecting_over_ssh_stops_the_tunnel_a_failed_probe_left_behind() {
+        let state = test_state();
+        let connection =
+            crate::remote_connection::RemoteConnection::new_ssh("vps", "example.invalid", "boss");
+        let id = connection.id.clone();
+        let old_tunnel = stand_up_a_tunnel(&state).await;
+        update(&state, &id, |e| e.tunnel_id = Some(old_tunnel.clone()));
+
+        let _ = resolve_base_url(&state, &connection).await;
+
+        assert!(
+            state.tunnel_manager.get_status(&old_tunnel).is_none(),
+            "the previous attempt's tunnel is still registered after the reconnect started another"
+        );
+        state.tunnel_manager.shutdown_all_and_wait().await;
+    }
+
+    /// Catches (review #75): `watch_relay` reporting "link lost" for a session
+    /// that a failed attempt dropped itself, which replaced the real error and
+    /// turned `Unauthenticated` into a retryable `Error`.
+    #[tokio::test]
+    async fn a_dropped_failed_session_does_not_overwrite_the_real_error() {
+        let state = test_state();
+        let id = "vps";
+        update(&state, id, |e| {
+            e.base_url = Some("http://127.0.0.1:1".into());
+            e.status = Some(RemoteStatus::Unauthenticated);
+            e.error = Some("the daemon rejected the token".into());
+            // The failed attempt already took its session out of the entry.
+            e.relay = None;
+        });
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        watch_relay(&state, id, "http://127.0.0.1:1".into(), async move {
+            let _ = ended.await;
+            crate::relay_tunnel::desktop::RelayFailure::LinkLost
+        });
+        end.send(()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(state.remote.status_of(id), RemoteStatus::Unauthenticated);
     }
 
     /// Only one connect may claim a connection, and the claim is what says so.

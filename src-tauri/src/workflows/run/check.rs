@@ -264,6 +264,17 @@ pub(in crate::workflows) fn forget_process_group(db_path: &Path, run_id: &str) {
     let _ = (db_path, run_id);
 }
 
+/// Lose the in-memory registry the way a TUIC crash does: the process keeps running.
+#[cfg(test)]
+pub(in crate::workflows) fn drop_registry_entry(db_path: &Path, run_id: &str) {
+    let owner = (db_path.to_owned(), run_id.to_owned());
+    CHECKS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .active
+        .remove(&owner);
+}
+
 pub(in crate::workflows) fn cancel_checks(db_path: &Path, run_id: &str) {
     let owner = (db_path.to_owned(), run_id.to_owned());
     let mut registry = CHECKS.lock().unwrap_or_else(|error| error.into_inner());

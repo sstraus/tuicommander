@@ -88,6 +88,9 @@ pub(super) fn receipt_contract(
     {
         return Err(refused());
     }
+    if !definition.end_output_bindings.is_empty() {
+        return Err(refused());
+    }
     let Some(DataSource::ActivityOutput { activity, field }) =
         definition.output_bindings.get("receipt")
     else {

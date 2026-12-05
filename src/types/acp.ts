@@ -86,6 +86,10 @@ export interface AcpClientError {
 	sessionId: AcpSessionId | null;
 	operation: string | null;
 	retryable: boolean;
+	/** The agent's JSON-RPC error code, for an `agent_error`. Recognize a refusal by this and `agentData`, never by `message`. */
+	agentCode?: number;
+	/** The agent's JSON-RPC error data (`kind`, `sessionId`, ...). */
+	agentData?: unknown;
 }
 
 export interface AcpConnectionSettlement {
@@ -97,10 +101,12 @@ export interface AcpConnectionSettlement {
 /**
  * What the agent said it can do, reduced to the operations this client offers.
  *
- * `mcpStdio` is always `false` and `mcpAcp` always `true`: the client carries
- * one MCP server, `tuicommander`, on the ACP transport, by contract rather than
- * by omission. `clientBooleanConfig` is excluded the same way, so a boolean
- * config option is never rendered even though the wire type allows one.
+ * `mcpStdio`, `mcpHttp` and `mcpAcp` are what the agent advertised. An attended
+ * session gets one MCP server, `tuicommander`: over MCP-over-ACP when the agent
+ * advertises it, otherwise over stdio through the installed `tuic-bridge` by
+ * default, or over loopback `http` with a per-connection bearer token when that
+ * setting is on. `clientBooleanConfig` is excluded by contract,
+ * so a boolean config option is never rendered even though the wire type allows one.
  */
 export interface AcpCapabilitySnapshot {
 	protocol: unknown;
@@ -121,20 +127,18 @@ export interface AcpCapabilitySnapshot {
 	mcpAcp: boolean;
 	clientFormElicitation: boolean;
 	clientBooleanConfig: boolean;
-	/** Present only when ego advertised `_ego/pause` and `_ego/resume` as one pair. */
+	/** Present only when ego advertised `_it.straus.ego/pause` and `_it.straus.ego/resume` as one pair. */
 	egoHoldVersion: number | null;
-	egoSteerVersion?: number | null;
-	egoChildActivityVersion?: number | null;
-	/** Present only when ego advertised `_ego/compact`. */
+	/** Present only when ego advertised `_it.straus.ego/compact`. */
 	egoCompactVersion: number | null;
-	/** Present only when ego announces automatic compaction with `_meta.ego.compacted`. */
-	egoCompactedVersion?: number | null;
+	egoRetryVersion?: number | null;
 }
 
-/** ego's answer to `_ego/compact`: the compacted continuation is a new session. */
+/** ego's v2 answer to `_it.straus.ego/compact`: the session keeps its id and continues compacted. */
 export interface EgoCompactResponse {
-	sourceSessionId: AcpSessionId;
-	targetSessionId: AcpSessionId;
+	sessionId: AcpSessionId;
+	compactionId: string;
+	sourceSeq: number;
 	publication:
 		| { kind: "not_published"; diagnostic: string }
 		| { kind: "published_durably"; diagnostic: string | null }
@@ -151,6 +155,7 @@ export interface AcpTurnSnapshot {
 export interface AcpQueuedPrompt {
 	turnId: AcpTurnId;
 	summary: string;
+	steerable?: boolean;
 }
 
 export interface AcpUsageSnapshot {
@@ -171,10 +176,10 @@ export interface AcpActiveTool {
 	title: string;
 }
 
+/** A subagent working for this chat, from a standard `subagent_update`. */
 export interface AcpChildActivity {
-	turnId: string;
-	itemId: string;
-	child: unknown;
+	sessionId: string;
+	title: string | null;
 }
 
 /** What one chat is doing, as the backend derived it. A higher revision is newer. */
@@ -195,6 +200,8 @@ export interface AcpAttachmentSnapshot {
 	configOptions: AcpSessionConfigOption[];
 	/** Ego's reason when its latest config update reported a failed session setup. */
 	configFailure?: string;
+	/** ego is still measuring the session; one config update brings the offer or the failure. */
+	configPending?: boolean;
 	/** Latest complete ACP command offer, retained across snapshot refreshes. */
 	availableCommands?: AcpAvailableCommand[];
 	/** Authoritative ego clamp notices returned when a repo selects a profile. */
@@ -257,7 +264,8 @@ export interface AcpSessionConfigSelectGroup {
  * session already answers.
  */
 export type AcpSessionConfigOption = {
-	id: string;
+	/** ACP v2 names the option `configId` on the wire. */
+	configId: string;
 	name: string;
 	description?: string;
 	category?: string;
@@ -271,7 +279,7 @@ export type AcpSessionConfigOption = {
 );
 
 /** The value sent back to `set_config_option`. */
-export type AcpSessionConfigOptionValue = { type: "boolean"; value: boolean } | { value: string };
+export type AcpSessionConfigOptionValue = { type: "boolean"; value: boolean } | { type: "id"; value: string };
 
 // ---------------------------------------------------------------------------
 // Interactions
@@ -294,7 +302,15 @@ export interface AcpPermissionOption {
  */
 export interface AcpRequestPermissionRequest {
 	sessionId: AcpSessionId;
-	toolCall: unknown;
+	/** The prompt title, in plain text. */
+	title: string;
+	/** ACP v2: Markdown from the agent. Draw it through the sanitizer only. */
+	description?: string | null;
+	/**
+	 * ACP v2: what the permission is for — `tool_call`, `command`, or a type
+	 * this client has never seen, which gets the generic prompt.
+	 */
+	subject?: unknown;
 	options: AcpPermissionOption[];
 }
 
@@ -358,7 +374,20 @@ export type AcpClientEvent =
 	| { kind: "promptQueueChanged"; queuedPrompts: AcpQueuedPrompt[] }
 	| { kind: "sessionUpdate"; update: AcpSessionUpdate }
 	| { kind: "turnSettled"; stopReason: string; usage: unknown | null }
-	| { kind: "turnFailed"; message: string; state: AcpAttachmentState }
+	/** The agent answered `session/prompt`: the turn's message was inserted. It does not end the turn. */
+	| { kind: "promptAccepted"; messageId: string; idempotencyKey?: string }
+	/** The agent refused a prompt that joined a running turn; nothing was inserted and the turn goes on. */
+	| { kind: "promptRefused"; message: string; idempotencyKey?: string; code?: number; data?: unknown }
+	/** A replaying resume failed after part of the history and before `replay_complete`. */
+	| { kind: "replayTruncated"; message: string }
+	| {
+			kind: "turnFailed";
+			message: string;
+			state: AcpAttachmentState;
+			idempotencyKey?: string;
+			code?: number;
+			data?: unknown;
+	  }
 	| { kind: "permissionRequested"; requestId: AcpHostRequestId; request: AcpRequestPermissionRequest }
 	| { kind: "permissionSettled"; requestId: AcpHostRequestId; outcome: AcpRequestPermissionOutcome }
 	| { kind: "elicitationRequested"; requestId: AcpHostRequestId; request: AcpCreateElicitationRequest }
@@ -379,9 +408,19 @@ export type AcpSessionUpdate =
 	| { sessionUpdate: "user_message_chunk"; content: unknown }
 	| { sessionUpdate: "agent_message_chunk"; content: unknown }
 	| { sessionUpdate: "agent_thought_chunk"; content: unknown }
-	| { sessionUpdate: "tool_call"; [key: string]: unknown }
+	| { sessionUpdate: "user_message"; messageId: string; content: unknown[] }
+	| { sessionUpdate: "agent_message"; messageId: string; content: unknown[] }
+	| { sessionUpdate: "agent_thought"; messageId: string; content: unknown[] }
 	| { sessionUpdate: "tool_call_update"; [key: string]: unknown }
-	| { sessionUpdate: "plan"; [key: string]: unknown }
+	| { sessionUpdate: "plan_update"; plan: { type: "items" | "markdown"; planId: string; [key: string]: unknown } }
+	| { sessionUpdate: "plan_removed"; planId: string }
+	| { sessionUpdate: "notice"; severity: string; title: string; description?: string; [key: string]: unknown }
+	| { sessionUpdate: "compaction_update"; compactionId: string; status?: string | null; [key: string]: unknown }
+	| { sessionUpdate: "subagent_update"; sessionId: string; [key: string]: unknown }
+	| { sessionUpdate: "state_update"; state: string; stopReason?: string; [key: string]: unknown }
+	| { sessionUpdate: "replay_complete" }
+	| { sessionUpdate: "terminal_update"; terminalId: string; [key: string]: unknown }
+	| { sessionUpdate: "terminal_output_chunk"; terminalId: string; data: string; [key: string]: unknown }
 	| { sessionUpdate: "available_commands_update"; availableCommands: AcpAvailableCommand[] }
 	| { sessionUpdate: "config_option_update"; [key: string]: unknown }
 	| { sessionUpdate: "usage_update"; used: number; size: number; [key: string]: unknown }
@@ -407,8 +446,9 @@ export interface AcpEventEnvelope {
  *
  * `gap` and `end` are both terminal — the producer stops after either, and a
  * `gap` is never followed by an `end`. A gap is not a transport failure: it says
- * the journal no longer holds the sequence asked for, and the only recovery on
- * record is a fresh connection replaying history through `session/load`.
+ * the journal no longer holds the sequence asked for. The client reloads the
+ * snapshot and reads on from the journal floor with the hole marked; a fresh
+ * connection replaying history is the fallback when that reload fails.
  */
 export type AcpStreamFrame =
 	| ({ kind: "event" } & AcpEventEnvelope)
@@ -477,7 +517,8 @@ export type AcpToolKind =
 	| "switch_mode"
 	| "other";
 
-export type AcpToolCallStatus = "pending" | "in_progress" | "completed" | "failed";
+/** `paused` and `cancelled` are ACP v2 statuses; a v1 agent never sends them. */
+export type AcpToolCallStatus = "pending" | "in_progress" | "paused" | "completed" | "failed" | "cancelled";
 
 export interface AcpDiff {
 	path: string;
@@ -485,10 +526,44 @@ export interface AcpDiff {
 	newText: string;
 }
 
+/**
+ * One file an ACP v2 diff changed. `move` and `copy` also name the path the
+ * file came from. An operation this client does not know keeps its name.
+ */
+export interface AcpDiffChange {
+	operation: "add" | "delete" | "modify" | "move" | "copy" | (string & {});
+	path: string;
+	oldPath?: string;
+}
+
+/**
+ * The ACP v2 diff: `changes` is authoritative for the paths, and `patch` is
+ * optional renderable text. ego sends `changes` only.
+ */
+export interface AcpDiffChanges {
+	changes: AcpDiffChange[];
+	patch?: { format: string; text: string } | null;
+}
+
 export type AcpToolCallContent =
 	| { type: "content"; content: AcpContentBlock }
 	| { type: "diff"; path: string; oldText?: string | null; newText: string }
+	| ({ type: "diff" } & AcpDiffChanges)
 	| { type: "terminal"; terminalId: string };
+
+/**
+ * An agent-owned ACP v2 terminal, folded from `terminal_update` and
+ * `terminal_output_chunk`. `output` holds at most `TERMINAL_OUTPUT_BYTE_LIMIT`
+ * bytes; `truncated` says older output was dropped to keep that bound.
+ */
+export interface AcpTerminal {
+	command?: string;
+	cwd?: string;
+	output: string;
+	truncated: boolean;
+	/** Present when the process ended. ego sends an empty object. */
+	exitStatus?: { exitCode?: number | null; signal?: string | null };
+}
 
 export interface AcpToolCallLocation {
 	path: string;
@@ -505,6 +580,8 @@ export interface AcpToolCall {
 	locations?: AcpToolCallLocation[];
 	rawInput?: unknown;
 	rawOutput?: unknown;
+	/** ACP v2: `cancel` set means `tool_call/cancel` may stop this call alone. */
+	capabilities?: { cancel?: Record<string, unknown> | null } | null;
 }
 
 /** What one unattended ego turn produced — the whole answer of `acp_one_shot_prompt`.

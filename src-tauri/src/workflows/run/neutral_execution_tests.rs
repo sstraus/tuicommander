@@ -201,6 +201,7 @@ pub(super) fn fixture_with_concurrency(
         loops: BTreeMap::new(),
         forks: BTreeMap::new(),
         subflows: vec![],
+        end_output_bindings: BTreeMap::new(),
         output_bindings: BTreeMap::from([
             (
                 "result".into(),

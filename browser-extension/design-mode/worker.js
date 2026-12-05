@@ -6,6 +6,7 @@ import {reviewAgents} from './reviewAgents.js';
 import {connectNative, nativeRequest} from './native.js';
 import {HEARTBEAT_MS, heartbeatReply} from './heartbeat.js';
 import {grantHostConsent} from './consent.js';
+import {chatRequest} from './chatBackend.js';
 let connection = 'Connecting…';
 let bound;
 let agents = [];
@@ -104,11 +105,11 @@ const binding = fetch(chrome.runtime.getURL('binding.json')).then((response) => 
 binding.catch((error) => { connection = error.message; });
 chrome.sidePanel.setPanelBehavior({openPanelOnActionClick: true});
 const notify = () => chrome.runtime.sendMessage({kind: 'changed'}).catch(() => {});
-async function request(action, fields = {}) {
+async function request(action, fields = {}, timeoutMs) {
   const config = await binding;
   connectNative((error) => { connection = error; notify(); });
   if (!commandLoopStarted) { commandLoopStarted = true; void commands(); }
-  return nativeRequest({action, repoPath: config.repoPath, version: '2.0.0', ...fields});
+  return nativeRequest({action, repoPath: config.repoPath, version: '2.0.0', ...fields}, timeoutMs);
 }
 async function selectedSession(tabId) {
   return serverSession(draftForTab(await drafts(), tabId), agents, armed ?? bound.sessionId);
@@ -213,6 +214,13 @@ async function handle(message, sender) {
 }
 chrome.runtime.onMessage.addListener((message,sender,reply) => {
   if (message.kind === 'changed') return;
+  // chat_wait holds up to 25 s: it must not sit in the serial queue in front of picks, edits and sends.
+  if (typeof message.kind === 'string' && message.kind.startsWith('chat_')) {
+    const panel = !sender.tab && sender.url === chrome.runtime.getURL('panel.html');
+    (panel ? chatRequest(message, {request, chrome, activeTab}) : Promise.reject(new Error('Chat is available to the side panel only.')))
+      .then((result) => reply({ok:true,result}), (error) => reply({ok:false,error:error.message}));
+    return true;
+  }
   // One queue prevents frame picks, comment edits and deletes losing updates.
   const operation = serial.then(() => handle(message,sender));
   serial = operation.catch(() => {});

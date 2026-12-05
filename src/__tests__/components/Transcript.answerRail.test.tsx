@@ -76,6 +76,63 @@ it.each<[string, string, number]>([
 	if (name === "ordered") expect(rails[0].querySelector("ol")?.start).toBe(3);
 });
 
+// Catches: requiring a prefix marker or promoting neighbouring prose when an inline marker opens an answer.
+it("draws the green rail for inline prose markers without leaking them or changing literal examples", async () => {
+	const text = [
+		"Unmarked line.",
+		"The fix is **ready 💬 for review**. 💬 It passed.",
+		"The next line continues it.",
+		"",
+		"- **First** item 💬 is an answer.",
+		"- Unmarked item with `💬 inline code`.",
+		"",
+		"```text",
+		"💬 fenced example",
+		"```",
+		"",
+		"> A quoted 💬 example.",
+		"",
+		"Unmarked tail.",
+	].join("\n");
+	const { container } = render(() => (
+		<Transcript
+			entries={() => [
+				{ id: "u", kind: "user", text: "My 💬 question." },
+				{ id: "a", kind: "agent", text },
+				{ id: "tool", kind: "tool", call: { toolCallId: "tool", title: "Read", status: "completed" } },
+			]}
+			busy={() => false}
+			emptyMessage=""
+			terminalAgent="ego"
+			observeToolDuration={false}
+		/>
+	));
+	await Promise.resolve();
+	const paragraphs = Array.from(container.querySelectorAll("#markdown-content p"));
+	const answer = paragraphs.find((p) => p.textContent?.startsWith("The fix is"));
+	const rail = answer?.closest<HTMLElement>("[data-tuic-answer-region]");
+	expect(rail).toBeTruthy();
+	expect(getComputedStyle(rail!).borderLeft).toBe("3px solid rgb(0, 128, 0)");
+	expect(rail?.closest("[data-answer-card]")).toBeTruthy();
+	expect(answer?.textContent).toBe("The fix is ready for review. It passed.The next line continues it.");
+	expect(answer?.querySelector("strong")?.textContent).toBe("ready for review");
+	for (const text of ["Unmarked line.", "Unmarked tail."]) {
+		const paragraph = paragraphs.find((p) => p.textContent === text);
+		expect(paragraph).toBeTruthy();
+		expect(paragraph?.closest("[data-tuic-answer-region]")).toBeNull();
+	}
+	const items = Array.from(container.querySelectorAll("#markdown-content li"));
+	expect(items.map((item) => item.textContent)).toEqual([
+		"First item is an answer.",
+		"Unmarked item with 💬 inline code.",
+	]);
+	expect(items[0].hasAttribute("data-tuic-answer-start")).toBe(true);
+	expect(items[1].hasAttribute("data-tuic-answer-start")).toBe(false);
+	expect(container.querySelector("pre")?.textContent).toContain("💬 fenced example");
+	expect(container.querySelector("blockquote")?.textContent).toContain("A quoted 💬 example.");
+	expect(container.textContent).toContain("My 💬 question.");
+});
+
 // Catches: wrapping retained committed DOM a second time, or moving a live tail out of its renderer-owned segment.
 it("rebuilds outer rails after a streamed tail changes without retaining stale content", async () => {
 	const [entries, setEntries] = createSignal<AcpTranscriptEntry[]>([
