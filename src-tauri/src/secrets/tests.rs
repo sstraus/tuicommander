@@ -793,9 +793,9 @@ async fn task_secret_child_echo_is_masked_on_every_transport_2319() {
     // WS publication precedes the reader's diagnostic tap. Wait for that
     // consumer to receive this output, not merely for the earlier WS send.
     let diagnostic = loop {
-        let snapshot: Option<Vec<u8>> = state.grid.pty_raw_rings.get(&id).map(|entry| {
-            let bytes = entry.lock();
-            bytes.iter().copied().collect()
+        let snapshot: Option<Vec<u8>> = state.grid.pty_raw_rings.get(&id).and_then(|entry| {
+            let slot = entry.lock();
+            slot.as_ref().map(|bytes| bytes.iter().copied().collect())
         });
         if let Some(bytes) = snapshot
             && String::from_utf8_lossy(&bytes).contains("!after!")

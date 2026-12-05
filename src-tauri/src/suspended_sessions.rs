@@ -55,8 +55,7 @@ pub(crate) fn suspend_with_reason(
     if let Some(reason) = crate::mcp_http::mcp_transport_session_agent::suspend_refusal(&ss) {
         return Err(reason.into());
     }
-    let tuic_session = crate::mcp_http::session::live_tuic_sessions_by_pty(state)
-        .remove(session_id)
+    let tuic_session = crate::mcp_http::session::live_tuic_session_for_pty(state, session_id)
         .unwrap_or_else(|| session_id.into());
     let (cwd, worktree, name, shell) = {
         let session = state
@@ -87,7 +86,7 @@ pub(crate) fn suspend_with_reason(
     let mut record = SuspendedSession {
         tuic_session,
         session_id: session_id.into(),
-        agent_type: ss.agent_type.clone(),
+        agent_type: ss.agent_type.as_deref().map(str::to_owned),
         cwd,
         worktree,
         agent_session_id: value("agentSessionId"),

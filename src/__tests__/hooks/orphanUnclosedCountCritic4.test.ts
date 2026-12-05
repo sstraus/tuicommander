@@ -90,7 +90,10 @@ describe("orphan unclosed-terminal count (critic-1188 r4)", () => {
 
 		await refresh("/repo");
 
-		expect(setStatusInfo).toHaveBeenCalledWith("Removed 2 orphaned worktree(s); 2 terminal(s) could not be closed");
+		// The review dialog runs detached from the refresh pass.
+		await vi.waitFor(() =>
+			expect(setStatusInfo).toHaveBeenCalledWith("Removed 2 orphaned worktree(s); 2 terminal(s) could not be closed"),
+		);
 	});
 
 	// Catches: orphan A removed with a stuck terminal, orphan B's removal refused by the backend:

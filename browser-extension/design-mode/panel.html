@@ -1,6 +1,40 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Design Mode</title><link rel="stylesheet" href="panel.css"></head>
-<body><header><h1>Design Mode</h1><p id="repo">Connecting to TUICommander…</p><p id="connection" role="status"></p><div class="actions"><button id="pick" class="primary">Pick element</button><button id="multi">Multi-pick</button><button id="stop">Stop</button></div></header>
-<details id="servers" class="panel-section"><summary id="servers-title">Dev servers</summary><div id="server-list"></div></details><details class="panel-section"><summary>Agent actions</summary><div id="action-history"></div></details><section id="errors" aria-label="Page errors"></section><main id="cards"><p id="empty" class="muted">Pick an element on your page, then add a comment.</p></main>
-<section class="panel-section"><div class="actions"><button id="grant-host">Allow agents on this host</button></div><p id="grants" role="status"></p></section><footer><label for="agent">Send feedback to</label><select id="agent"><option value="">No agents connected</option></select><button id="send" class="primary" disabled>Send to agent</button><p id="status" role="status"></p></footer>
-<script type="module" src="panel.js"></script></body></html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>Design Mode</title><link rel="stylesheet" href="panel.css"></head>
+<body>
+<svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<symbol id="i-pick" viewBox="0 0 16 16"><path d="M2 2h5v1.5H3.5V7H2zm12 0v5h-1.5V3.5H9V2zM2 14V9h1.5v3.5H7V14zm7.2-6.8 5.3 2.1-2.2.9 2 2-1.1 1.1-2-2-.9 2.2z"/></symbol>
+<symbol id="i-multi" viewBox="0 0 16 16"><path d="M1 3h9v1.5H1zm0 4h9v1.5H1zm0 4h6v1.5H1zm11-6h1.5v2.5H16V9h-2.5v2.5H12V9H9.5V7.5H12z"/></symbol>
+<symbol id="i-stop" viewBox="0 0 16 16"><path d="M4 4h8v8H4z"/></symbol>
+<symbol id="i-gear" viewBox="0 0 16 16"><path d="M8 5.5A2.5 2.5 0 1 0 8 10.5 2.5 2.5 0 0 0 8 5.5zm6 3.3V7.2l-1.7-.4a4.7 4.7 0 0 0-.5-1.2l.9-1.5-1.1-1.1-1.5.9a4.7 4.7 0 0 0-1.2-.5L8.8 2H7.2l-.4 1.7a4.7 4.7 0 0 0-1.2.5l-1.5-.9L3 4.4l.9 1.5a4.7 4.7 0 0 0-.5 1.2L2 7.2v1.6l1.7.4c.1.4.3.8.5 1.2l-.9 1.5 1.1 1.1 1.5-.9c.4.2.8.4 1.2.5l.4 1.7h1.6l.4-1.7c.4-.1.8-.3 1.2-.5l1.5.9 1.1-1.1-.9-1.5c.2-.4.4-.8.5-1.2z"/></symbol>
+<symbol id="i-chev" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4-1-1 3-3-3-3z"/></symbol>
+<symbol id="i-down" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4-1-1-3 3-3-3z"/></symbol>
+<symbol id="i-trash" viewBox="0 0 16 16"><path d="M6 2h4v1h3v1.5H3V3h3zm-2 4h8l-.6 8H4.6z"/></symbol>
+<symbol id="i-send" viewBox="0 0 16 16"><path d="M1.5 2 15 8 1.5 14l1-5 6-1-6-1z"/></symbol>
+<symbol id="i-check" viewBox="0 0 16 16"><path d="M6.5 11.5 3 8l1-1 2.5 2.5L12 4l1 1z"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 16 16"><path d="M8 2.5a5.5 5.5 0 0 1 4.6 2.5H10.5v1.5H15V2h-1.5v1.9A7 7 0 1 0 15 8h-1.5A5.5 5.5 0 1 1 8 2.5z"/></symbol>
+<symbol id="i-play" viewBox="0 0 16 16"><path d="M4 2.5v11L13 8z"/></symbol>
+<symbol id="i-warn" viewBox="0 0 16 16"><path d="M8 1 15 14H1zm-.8 4.5v4.5h1.6V5.5zm0 5.5v1.5h1.6V11z"/></symbol>
+<symbol id="i-copy" viewBox="0 0 16 16"><path d="M5 1h9v10h-3v3H2V4h3zm1.5 1.5v7h6v-7zM3.5 5.5v7h6V11H5V5.5z"/></symbol>
+<symbol id="i-page" viewBox="0 0 16 16"><path d="M3 1h7l3 3v11H3zm6.5 1.5V5H12z"/></symbol>
+<symbol id="i-shot" viewBox="0 0 16 16"><path d="M2 4h3l1-2h4l1 2h3v10H2zm6 2.5a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></symbol>
+<symbol id="i-think" viewBox="0 0 16 16"><path d="M8 2a5 5 0 0 0-2.5 9.3V13h5v-1.7A5 5 0 0 0 8 2zM6 14h4v1H6z"/></symbol>
+<symbol id="i-q" viewBox="0 0 16 16"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm.8 11H7.2v-1.5h1.6zm1.3-5.2c-.4.6-1.3 1-1.3 1.8v.4H7.2v-.6c0-1.3 1.6-1.7 1.6-2.6 0-.5-.4-.9-.9-.9s-1 .4-1 1H5.4c0-1.5 1.2-2.5 2.6-2.5 1.5 0 2.5.9 2.5 2.1 0 .5-.2.9-.4 1.3z"/></symbol>
+<symbol id="i-chat" viewBox="0 0 16 16"><path d="M2 2h12v9H6l-3 3v-3H2zm1.5 1.5v6h1v1.4l1.4-1.4h7.6v-6z"/></symbol>
+</svg>
+<header class="hdr"><span id="connection-dot" class="dot" data-state="pending" role="img" aria-label="Connecting"></span><span id="repo" class="repo">Connecting to TUICommander…</span><span id="branch" class="branch" hidden></span><span class="spacer"></span><button id="settings-toggle" class="iconbtn" type="button" title="Settings" aria-label="Settings" aria-expanded="false" aria-controls="settings"><svg><use href="#i-gear"/></svg></button></header>
+<p id="connection" class="banner" role="status" hidden></p>
+<section id="settings" class="settings panel-section" aria-label="Settings" hidden><div class="section-title">Host access</div><p class="muted">Agents need your consent before they capture, inspect or run JavaScript on the current host.</p><div class="actions"><button id="grant-host" class="btn" type="button">Allow agents on this host</button></div><p id="grants" class="muted" role="status"></p></section>
+<nav class="tabs" role="tablist" aria-label="Panel view"><button id="tab-picks" class="seg" type="button" role="tab" aria-selected="true" aria-controls="picks-view">Picks <span id="picks-count" class="count">0</span></button><button id="tab-chat" class="seg" type="button" role="tab" aria-selected="false" aria-controls="chat-view">Chat <span id="chat-count" class="count" hidden></span></button></nav>
+<section id="picks-view" class="view" role="tabpanel" aria-labelledby="tab-picks">
+<div class="bar actions"><button id="pick" class="btn primary" type="button"><svg><use href="#i-pick"/></svg>Pick element</button><button id="multi" class="btn" type="button" title="Multi-pick"><svg><use href="#i-multi"/></svg>Multi</button><span class="spacer"></span><button id="stop" class="btn ghost" type="button" title="Stop picking" aria-label="Stop"><svg><use href="#i-stop"/></svg></button></div>
+<div class="body">
+<details id="servers" class="disclosure"><summary id="servers-title"><svg><use href="#i-chev"/></svg><span id="servers-label">Dev servers</span></summary><div id="server-list"></div></details>
+<section id="errors" aria-label="Page errors"></section>
+<div class="section-title">Picks</div>
+<main id="cards"><p id="empty" class="muted empty">Pick an element on your page, then add a comment.</p></main>
+<details id="actions" class="disclosure"><summary><svg><use href="#i-chev"/></svg><span id="actions-label">Agent actions</span></summary><div id="action-history"></div></details>
+</div>
+<footer class="footer"><label class="sr-only" for="agent">Send feedback to</label><div class="row"><div class="select"><select id="agent"><option value="">No agents connected</option></select><svg><use href="#i-down"/></svg></div><button id="send" class="btn primary" type="button" disabled><svg><use href="#i-send"/></svg><span id="send-label">Send</span></button></div><p id="status" class="status" role="status"><svg class="tone"><use href="#i-check"/></svg><span id="status-text"></span></p></footer>
+</section>
+<section id="chat-view" class="view" role="tabpanel" aria-labelledby="tab-chat" hidden></section>
+<script src="markdown.js"></script><script src="chatLog.js"></script><script src="chat.js"></script><script type="module" src="panel.js"></script></body></html>

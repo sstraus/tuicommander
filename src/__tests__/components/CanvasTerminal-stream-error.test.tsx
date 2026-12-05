@@ -82,7 +82,11 @@ describe("CanvasTerminal stream errors", () => {
 					),
 				).toBe(true),
 			);
-			expect(unsubscribe).toHaveBeenCalled();
+			// Catches: tearing the transport down on a failed first attach, which
+			// cancels the WebSocket reconnect and leaves the tab blank for good.
+			expect(unsubscribe).not.toHaveBeenCalled();
+			eventHandlers.get("recovered")?.();
+			expect(view.container.textContent).not.toContain("Terminal stream failed");
 		} finally {
 			view.unmount();
 			for (const toast of [...toastsStore.toasts]) toastsStore.remove(toast.id);

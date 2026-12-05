@@ -35,6 +35,7 @@ fn parent(
             resources: BTreeSet::new(),
             approval: None,
             model_tools: Some(policy),
+            hold_resources_for_run: false,
         },
     )
     .unwrap();

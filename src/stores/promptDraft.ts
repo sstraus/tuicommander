@@ -1,9 +1,10 @@
 import { createSignal } from "solid-js";
 import maxImageBytes from "../shared/acp-image-limit.json";
 import type { AcpContentBlock } from "../types/acp";
-import { openPromptDraftDatabase, PARKED_STORE } from "./promptDraftDatabase";
+import { ACTIVE_STORE, openPromptDraftDatabase, PARKED_STORE } from "./promptDraftDatabase";
 
 export const MAX_PASTED_IMAGE_BYTES = maxImageBytes;
+const ACTIVE_PERSIST_DELAY_MS = 400;
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
 export interface StagedImage {
@@ -25,10 +26,24 @@ export function createPromptDraft() {
 	 * active, parked and attachment state; persistence retains the existing AI Chat
 	 * keys and uses a terminal prefix for PTY drafts.
 	 */
-	const [text, setText] = createSignal("");
+	const [text, setTextNow] = createSignal("");
 	const [focusRequested, setFocusRequested] = createSignal<string | null>(null);
-	const [images, setImages] = createSignal<StagedImage[]>([]);
-	const [files, setFiles] = createSignal<StagedFile[]>([]);
+	const [images, setImagesNow] = createSignal<StagedImage[]>([]);
+	const [files, setFilesNow] = createSignal<StagedFile[]>([]);
+	// Edits save the active draft after a short pause; session switches and
+	// hydration use the `*Now` setters so they never overwrite a stored draft.
+	const setText = (value: string | ((current: string) => string)) => {
+		setTextNow(value);
+		scheduleActivePersist();
+	};
+	const setImages = (value: StagedImage[] | ((current: StagedImage[]) => StagedImage[])) => {
+		setImagesNow(value);
+		scheduleActivePersist();
+	};
+	const setFiles = (value: StagedFile[] | ((current: StagedFile[]) => StagedFile[])) => {
+		setFilesNow(value);
+		scheduleActivePersist();
+	};
 	interface DraftContent {
 		text: string;
 		images: StagedImage[];
@@ -46,6 +61,7 @@ export function createPromptDraft() {
 	let revision = 0;
 	let pendingBytes = 0;
 	let pasteNumber = 0;
+	let activePersistTimer: ReturnType<typeof setTimeout> | undefined;
 
 	function persistParked(session: string, draft: DraftContent | null): void {
 		void openPromptDraftDatabase().then((db) => {
@@ -88,6 +104,65 @@ export function createPromptDraft() {
 		});
 	}
 
+	function writeActive(session: string, draft: DraftContent | null): void {
+		void openPromptDraftDatabase().then((db) => {
+			if (!db) return;
+			try {
+				const store = db.transaction(ACTIVE_STORE, "readwrite").objectStore(ACTIVE_STORE);
+				if (draft && (draft.text.trim() || draft.images.length || draft.files.length)) {
+					const pastes = [...pastedText].filter(([marker]) => draft.text.includes(marker));
+					store.put({ ...draft, pastes, savedAt: Date.now() }, session);
+				} else {
+					store.delete(session);
+				}
+			} catch {
+				// Losing a background save keeps the in-memory draft; the next edit retries.
+			}
+		});
+	}
+
+	function flushActive(): void {
+		clearTimeout(activePersistTimer);
+		activePersistTimer = undefined;
+		writeActive(activeSession, { text: text(), images: images(), files: files() });
+	}
+
+	function scheduleActivePersist(): void {
+		clearTimeout(activePersistTimer);
+		activePersistTimer = setTimeout(flushActive, ACTIVE_PERSIST_DELAY_MS);
+	}
+
+	/** Restore a stored draft unless the person already typed into this session. */
+	function hydrateActive(session: string, atRevision: number): void {
+		void openPromptDraftDatabase().then((db) => {
+			if (!db) return;
+			const request = db.transaction(ACTIVE_STORE, "readonly").objectStore(ACTIVE_STORE).get(session);
+			request.onsuccess = () => {
+				const saved = request.result as (StoredDraft & { savedAt: number }) | undefined;
+				if (!saved || activeSession !== session || revision !== atRevision) return;
+				if (text() || images().length || files().length) return;
+				for (const [marker, value] of saved.pastes) {
+					pastedText.set(marker, value);
+					pasteNumber = Math.max(pasteNumber, Number(marker.match(/#(\d+)/)?.[1] ?? 0));
+				}
+				setTextNow(saved.text);
+				setImagesNow(saved.images);
+				setFilesNow(saved.files ?? []);
+			};
+		});
+	}
+
+	if (typeof document !== "undefined") {
+		// A hidden mobile page may be evicted without another event; save what is pending.
+		const flushPending = () => {
+			if (activePersistTimer !== undefined) flushActive();
+		};
+		globalThis.addEventListener?.("pagehide", flushPending);
+		document.addEventListener("visibilitychange", () => {
+			if (document.visibilityState === "hidden") flushPending();
+		});
+	}
+
 	function readImage(file: File): Promise<string> {
 		return new Promise((resolve, reject) => {
 			const reader = new FileReader();
@@ -121,23 +196,32 @@ export function createPromptDraft() {
 		activate(session: string): void {
 			if (session === activeSession) {
 				if (!session && !parked()) hydrateParked(session, revision);
+				if (!session && !text() && !images().length && !files().length) hydrateActive(session, revision);
 				return;
 			}
+			if (activePersistTimer !== undefined) flushActive();
 			const previousSession = activeSession;
 			const previous = { text: text(), images: images(), files: files() };
 			if (activeSession) drafts.set(activeSession, previous);
 			const next = drafts.get(session) ?? (activeSession === "" && session ? previous : undefined);
 			const nextParked = parkedDrafts.get(session) ?? (activeSession === "" && session ? parked() : null);
 			activeSession = session;
-			setText(next?.text ?? "");
-			setImages(next?.images ?? []);
-			setFiles(next?.files ?? []);
+			setTextNow(next?.text ?? "");
+			setImagesNow(next?.images ?? []);
+			setFilesNow(next?.files ?? []);
 			setParked(nextParked);
 			revision += 1;
 			if (!nextParked) hydrateParked(session, revision);
+			const nextHasContent = !!next && (!!next.text || next.images.length > 0 || next.files.length > 0);
+			if (!nextHasContent) hydrateActive(session, revision);
 			if (!previousSession && session && nextParked) {
 				persistParked(session, nextParked);
 				persistParked("", null);
+			}
+			// The first session takes over the draft typed before it started.
+			if (!previousSession && session && nextHasContent) {
+				writeActive(session, next);
+				writeActive("", null);
 			}
 		},
 		parkOrSwap(): void {
@@ -267,11 +351,15 @@ export function createPromptDraft() {
 			pasteNumber = 0;
 			activeSession = "";
 			revision += 1;
-			setText("");
-			setImages([]);
-			setFiles([]);
+			clearTimeout(activePersistTimer);
+			activePersistTimer = undefined;
+			setTextNow("");
+			setImagesNow([]);
+			setFilesNow([]);
 			void openPromptDraftDatabase().then((db) => {
-				if (db) db.transaction(PARKED_STORE, "readwrite").objectStore(PARKED_STORE).clear();
+				if (!db) return;
+				db.transaction(PARKED_STORE, "readwrite").objectStore(PARKED_STORE).clear();
+				db.transaction(ACTIVE_STORE, "readwrite").objectStore(ACTIVE_STORE).clear();
 			});
 		},
 	};

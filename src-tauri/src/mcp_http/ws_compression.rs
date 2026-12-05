@@ -125,6 +125,20 @@ impl WsCompression {
         }
     }
 
+    fn text_message(self, payload: String) -> Message {
+        match encode_text(self, &payload) {
+            Some(tagged) => Message::Binary(tagged.into()),
+            None => Message::Text(payload.into()),
+        }
+    }
+
+    pub(super) fn binary_message(self, payload: bytes::Bytes) -> Message {
+        match encode_binary(self, &payload) {
+            Some(tagged) => Message::Binary(tagged.into()),
+            None => Message::Binary(payload),
+        }
+    }
+
     /// Whether frames on this socket carry a tag byte.
     pub(super) fn is_tagged(self) -> bool {
         !matches!(self, Self::Off)
@@ -149,19 +163,13 @@ impl WsFrameSender {
     }
 
     /// Send one text frame — every JSON payload on every one of these sockets.
-    pub(super) async fn text(&mut self, payload: &str) -> Result<(), axum::Error> {
-        match encode_text(self.mode, payload) {
-            Some(tagged) => self.send(Message::Binary(tagged.into())).await,
-            None => self.send(Message::Text(payload.to_string().into())).await,
-        }
+    pub(super) async fn text(&mut self, payload: String) -> Result<(), axum::Error> {
+        self.send(self.mode.text_message(payload)).await
     }
 
     /// Send one binary frame — a grid frame, on the grid socket.
-    pub(super) async fn binary(&mut self, payload: Vec<u8>) -> Result<(), axum::Error> {
-        match encode_binary(self.mode, &payload) {
-            Some(tagged) => self.send(Message::Binary(tagged.into())).await,
-            None => self.send(Message::Binary(payload.into())).await,
-        }
+    pub(super) async fn binary(&mut self, payload: bytes::Bytes) -> Result<(), axum::Error> {
+        self.send(self.mode.binary_message(payload)).await
     }
 
     /// Close the socket. Never tagged: a close is the WebSocket's own frame,
@@ -425,18 +433,33 @@ mod tests {
     }
 
     #[test]
-    fn text_keeps_its_kind_through_both_encodings() {
-        let mode = WsCompression::negotiate(Some("deflate"), &remote());
+    fn text_message_preserves_utf8_and_opcode_in_each_mode() {
+        let small = r#"{"title":"café 🦀"}"#;
+        let large = format!(r#"{{"title":"{}"}}"#, "café 🦀 ".repeat(256));
+        let owned = small.to_owned();
+        let original_ptr = owned.as_ptr();
+        let Message::Text(text) = WsCompression::Off.text_message(owned) else {
+            panic!("untagged text must use the WebSocket Text opcode");
+        };
+        assert_eq!(text.as_str().as_ptr(), original_ptr);
+        assert_eq!(text.as_str().as_bytes(), small.as_bytes());
 
-        let small = encode_text(mode, "{\"type\":\"exit\"}").expect("negotiated");
-        assert_eq!(tag_of(&small), FrameTag::Text as u8);
-        assert_eq!(&small[1..], b"{\"type\":\"exit\"}");
+        for (mode, input) in [
+            (WsCompression::LoopbackIdentity, large.as_str()),
+            (WsCompression::Deflate, small),
+        ] {
+            let Message::Binary(frame) = mode.text_message(input.to_owned()) else {
+                panic!("tagged identity must use the WebSocket Binary opcode");
+            };
+            assert_eq!(frame[0], 0x02);
+            assert_eq!(&frame[1..], input.as_bytes());
+        }
 
-        let big = String::from_utf8(compressible(64 * 1024)).expect("ascii");
-        let large = encode_text(mode, &big).expect("negotiated");
-        // A client reading this must still end up with a string, so the tag has
-        // to survive compression rather than being inferred from the WS opcode.
-        assert_eq!(tag_of(&large), FrameTag::TextDeflate as u8);
+        let Message::Binary(frame) = WsCompression::Deflate.text_message(large.clone()) else {
+            panic!("DEFLATE text must use the WebSocket Binary opcode");
+        };
+        assert_eq!(frame[0], 0x03);
+        assert_eq!(inflated(&frame), large.as_bytes());
     }
 
     /// Inflate one deflated frame the way the browser does: over `frame[1..]`,

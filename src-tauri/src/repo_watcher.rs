@@ -225,16 +225,30 @@ impl EventCategory {
     }
 }
 
+/// A burst may postpone a category's emit by at most this many debounce
+/// delays. Without a cap, writes arriving closer together than the delay (a
+/// build, a log file) re-arm the timer forever and `repo-changed` never fires.
+const MAX_DEBOUNCE_FACTOR: u32 = 4;
+
+/// A scheduled emit and when its burst began.
+struct PendingEmit {
+    handle: tokio::task::AbortHandle,
+    burst_start: std::time::Instant,
+}
+
+type EmitSlot = Mutex<Option<PendingEmit>>;
+
 /// Per-category trailing debounce emitter.
 ///
 /// When an event arrives for a category, any pending timer for that category
 /// is cancelled and a new delayed emit is spawned. The event fires N ms
-/// after the *last* event in the burst.
+/// after the *last* event in the burst, but never later than
+/// `MAX_DEBOUNCE_FACTOR` delays after the *first* one.
 pub(crate) struct CategoryEmitter {
     rt: tokio::runtime::Handle,
-    head: Mutex<Option<tokio::task::AbortHandle>>,
-    git_state: Mutex<Option<tokio::task::AbortHandle>>,
-    working_tree: Mutex<Option<tokio::task::AbortHandle>>,
+    head: EmitSlot,
+    git_state: EmitSlot,
+    working_tree: EmitSlot,
 }
 
 impl CategoryEmitter {
@@ -263,14 +277,14 @@ impl CategoryEmitter {
     /// duplication — one logical change, two frontend cascades.
     pub(crate) fn cancel(&self, category: &EventCategory) {
         if let Some(slot) = self.slot(category)
-            && let Some(handle) = slot.lock().take()
+            && let Some(pending) = slot.lock().take()
         {
-            handle.abort();
+            pending.handle.abort();
         }
     }
 
     /// The pending-emit slot for a category. `Noise` has none — it never emits.
-    fn slot(&self, category: &EventCategory) -> Option<&Mutex<Option<tokio::task::AbortHandle>>> {
+    fn slot(&self, category: &EventCategory) -> Option<&EmitSlot> {
         match category {
             EventCategory::Head => Some(&self.head),
             EventCategory::GitState => Some(&self.git_state),
@@ -293,14 +307,29 @@ impl CategoryEmitter {
             return;
         };
         let mut guard = slot.lock();
-        if let Some(handle) = guard.take() {
-            handle.abort();
-        }
+        let now = std::time::Instant::now();
+        // A finished emit ends its burst; an unfinished one keeps the burst's
+        // start so the delay shrinks until the cap forces the emit out.
+        let burst_start = match guard.take() {
+            Some(pending) => {
+                let finished = pending.handle.is_finished();
+                pending.handle.abort();
+                if finished { now } else { pending.burst_start }
+            }
+            None => now,
+        };
+        let deadline = burst_start + delay * MAX_DEBOUNCE_FACTOR;
+        let delay = delay.min(deadline.saturating_duration_since(now));
         let join_handle = self.rt.spawn(async move {
             tokio::time::sleep(delay).await;
-            emit_fn();
+            // The emit runs `git status` and takes watcher locks: keep it off the
+            // async workers so a slow repository cannot stall IPC and HTTP.
+            let _ = tokio::task::spawn_blocking(emit_fn).await;
         });
-        *guard = Some(join_handle.abort_handle());
+        *guard = Some(PendingEmit {
+            handle: join_handle.abort_handle(),
+            burst_start,
+        });
     }
 }
 
@@ -553,6 +582,7 @@ fn repo_git_fingerprint(repo_root: &Path, git_dir: &Path) -> u64 {
     let head_target = resolve_head_target(git_dir).unwrap_or_default();
     let porcelain = crate::git_cli::git_cmd(repo_root)
         .args(["--no-optional-locks", "status", "--porcelain"])
+        .timeout(Duration::from_secs(30))
         .run_silent()
         .map(|o| o.stdout)
         .unwrap_or_default();
@@ -764,6 +794,15 @@ fn sync_worktree_watches(state: &Arc<AppState>, repo_path: &str, git_dir: &Path)
     *registered = desired;
 }
 
+/// A working-tree directory removal: its watches are stale and must be forgotten.
+#[cfg(target_os = "linux")]
+fn is_removed_watchable_dir(kind: &notify::EventKind, category: EventCategory) -> bool {
+    matches!(
+        kind,
+        notify::EventKind::Remove(notify::event::RemoveKind::Folder)
+    ) && category == EventCategory::WorkingTree
+}
+
 /// Whether a filesystem event denotes a newly created working-tree directory
 /// that needs its own non-recursive watch on Linux (issue #82). Pure so it can
 /// be unit-tested without a live inotify backend: gates on the event kind
@@ -949,23 +988,30 @@ pub(crate) fn start_watching(repo_path: &str, state: &Arc<AppState>) -> Result<(
                 // The task clones the handle `Arc` and drops the `DashMap` ref
                 // before locking, so `stop_watching` never stalls behind it.
                 #[cfg(target_os = "linux")]
-                if is_new_watchable_dir(&event.kind, category) {
+                if is_new_watchable_dir(&event.kind, category) || is_removed_watchable_dir(&event.kind, category) {
+                    let created = is_new_watchable_dir(&event.kind, category);
                     let st = Arc::clone(&state_cb);
                     let rp = repo_path_owned.clone();
-                    let new_dir = path.clone();
+                    let dir = path.clone();
                     rt_for_cb.spawn_blocking(move || {
                         let Some(h) = st.repo_watchers.get(&rp).map(|r| r.value().clone()) else {
                             return;
                         };
-                        // Dedupe create-event bursts: only the first request for a
-                        // dir schedules the syscall.
-                        if !h.watched_dirs.lock().insert(new_dir.clone()) {
-                            return;
-                        }
-                        if let Err(e) = h.watcher.lock().watch(&new_dir, RecursiveMode::NonRecursive)
-                        {
-                            h.watched_dirs.lock().remove(&new_dir);
-                            tracing::warn!(source = "repo_watcher", path = %new_dir.display(), "Failed to watch new dir: {e}");
+                        // `watched_dirs` before `watcher`, one pair at a time, like
+                        // `sync_worktree_watches`.
+                        let mut watched = h.watched_dirs.lock();
+                        let mut watcher = h.watcher.lock();
+                        if created {
+                            // Walk the whole new directory: a `cp -r` or checkout
+                            // creates its subtree before this watch lands. Already
+                            // watched dirs are skipped by the shared set.
+                            let failures = watch_working_tree_root(&mut watcher, &dir, &mut watched);
+                            if failures > 0 {
+                                tracing::warn!(source = "repo_watcher", path = %dir.display(), failures, "Failed to watch part of a new dir");
+                            }
+                        } else {
+                            // Forget the removed subtree so a recreation is watched again.
+                            unwatch_working_tree_root(&mut watcher, &dir, &mut watched);
                         }
                     });
                 }
@@ -1233,7 +1279,7 @@ pub(crate) fn stop_watching(repo_path: &str, state: &Arc<AppState>) {
     }
     state.repo_head_targets.remove(repo_path);
     state.repo_git_fingerprints.remove(repo_path);
-    state.content_indices.remove(repo_path);
+    crate::content_index::release_index(state, repo_path);
 }
 
 // --- Tauri commands ---
@@ -1996,6 +2042,31 @@ mod tests {
         assert_eq!(EventCategory::Noise.delay(), Duration::ZERO);
     }
 
+    // Catches: the debounced emit running a blocking closure (git status) on an async worker.
+    #[test]
+    fn emit_closure_does_not_park_the_async_worker() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let emitter = CategoryEmitter::new(tokio::runtime::Handle::current());
+            emitter.trigger_with_delay(&EventCategory::Head, Duration::ZERO, || {
+                std::thread::sleep(Duration::from_millis(600));
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let started = std::time::Instant::now();
+            tokio::spawn(async {}).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(
+                started.elapsed() < Duration::from_millis(300),
+                "the worker was parked by the emit closure: {:?}",
+                started.elapsed()
+            );
+        });
+    }
+
     #[tokio::test]
     async fn test_emitter_fires_after_delay() {
         let emitter = CategoryEmitter::new(tokio::runtime::Handle::current());
@@ -2012,6 +2083,29 @@ mod tests {
         // Wait for debounce + margin
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    // Catches: a steady write stream re-arming the trailing timer forever, so
+    // `repo-changed` never fires while the stream lasts (review #128).
+    #[tokio::test]
+    async fn test_emitter_steady_burst_still_fires_within_the_cap() {
+        let emitter = CategoryEmitter::new(tokio::runtime::Handle::current());
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delay = Duration::from_millis(100);
+
+        // Writes every 40 ms never leave a 100 ms quiet gap; the cap is 400 ms.
+        for _ in 0..30 {
+            let c = Arc::clone(&counter);
+            emitter.trigger_with_delay(&EventCategory::WorkingTree, delay, move || {
+                c.fetch_add(1, Ordering::Relaxed);
+            });
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        assert!(
+            counter.load(Ordering::Relaxed) >= 1,
+            "a 1.2 s burst must have emitted at least once"
+        );
     }
 
     #[tokio::test]
@@ -2808,6 +2902,98 @@ mod tests {
             &EventKind::Modify(ModifyKind::Any),
             EventCategory::WorkingTree
         ));
+    }
+
+    /// Poll `cond` until it holds; the inotify callback hands work to the blocking
+    /// pool, so the watch set moves a moment after the filesystem does.
+    #[cfg(target_os = "linux")]
+    fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // Catches (review #24): on Linux a copied subtree gets only its top directory
+    // watched, a removed directory stays in `watched_dirs`, and a recreated one is
+    // never watched again, so edits inside it raise no `repo-changed`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn linux_watch_dirs_walk_new_subtree_and_follow_recreation() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        let staged = scratch.path().join("staged");
+        std::fs::create_dir_all(repo.join("seed")).unwrap();
+        std::fs::create_dir_all(staged.join("d/e/f")).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let repo = std::fs::canonicalize(&repo).unwrap();
+        let repo_path = repo.to_string_lossy().into_owned();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        // A cold repo debounces working-tree emits for 15 s; a hot one for 1.5 s.
+        state.hot_repo_paths.write().insert(repo_path.clone());
+        let mut events = state.event_bus.subscribe();
+        start_watching(&repo_path, &state).unwrap();
+        let watched = |dir: &Path| {
+            let handle = state.repo_watchers.get(&repo_path).unwrap().value().clone();
+            handle.watched_dirs.lock().contains(dir)
+        };
+        let copy_in = || {
+            // `cp -r` creates the directory and fills it before our watch lands.
+            assert!(
+                std::process::Command::new("cp")
+                    .args(["-r"])
+                    .arg(staged.join("d"))
+                    .arg(&repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+
+        copy_in();
+        for sub in ["d", "d/e", "d/e/f"] {
+            wait_until(&format!("{sub} is watched after a copy"), || {
+                watched(&repo.join(sub))
+            });
+        }
+
+        std::fs::remove_dir_all(repo.join("d")).unwrap();
+        for sub in ["d", "d/e", "d/e/f"] {
+            wait_until(&format!("{sub} is forgotten after removal"), || {
+                !watched(&repo.join(sub))
+            });
+        }
+
+        copy_in();
+        wait_until("recreated d/e/f is watched", || {
+            watched(&repo.join("d/e/f"))
+        });
+        while events.try_recv().is_ok() {}
+        std::fs::write(repo.join("d/e/f/x.txt"), "x").unwrap();
+        let seen = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(crate::state::AppEvent::RepoChanged { repo_path: p, .. }) =
+                    events.recv().await
+                    && p == repo_path
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        stop_watching(&repo_path, &state);
+        assert!(
+            seen.is_ok(),
+            "an edit in the recreated subtree raised no repo-changed"
+        );
     }
 
     #[test]

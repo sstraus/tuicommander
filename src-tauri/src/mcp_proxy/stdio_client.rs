@@ -8,7 +8,8 @@
 //! - Env vars from the upstream config are merged with the inherited environment,
 //!   so PATH and other vars work correctly in release builds launched from Finder.
 
-use crate::mcp_proxy::http_client::UpstreamToolDef;
+use crate::mcp_proxy::http_client::{MAX_TOOL_LIST_PAGES, UpstreamToolDef, parse_tools_page};
+use serde::Serialize;
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::time::{Duration, Instant};
@@ -17,6 +18,13 @@ use crate::cli::expand_tilde;
 
 const MIN_RESPAWN_INTERVAL: Duration = Duration::from_secs(5);
 const PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// `timeout_secs = 0` means "no timeout" (see `UpstreamMcpServer::timeout_secs`);
+/// a year is a deadline no call reaches.
+const NO_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// How many trailing stderr lines a failed request quotes.
+const STDERR_TAIL_LINES: usize = 8;
 
 /// How many stdout lines the reader may hold ahead of the caller, and how many
 /// bytes those lines may weigh in total.
@@ -156,7 +164,10 @@ fn spawn_stdout_reader(stdout: impl std::io::Read + Send + 'static) -> std::sync
                 let available = match reader.fill_buf() {
                     Ok([]) => break, // EOF
                     Ok(buf) => buf,
-                    Err(_) => break,
+                    Err(e) => {
+                        tracing::warn!(source = "mcp_proxy", "stdout read failed: {e}");
+                        break;
+                    }
                 };
                 match available.iter().position(|b| *b == b'\n') {
                     Some(i) => {
@@ -193,6 +204,10 @@ fn spawn_stdout_reader(stdout: impl std::io::Read + Send + 'static) -> std::sync
             }
             // Invalid UTF-8 is not something the protocol can recover from.
             let Ok(text) = String::from_utf8(finished) else {
+                tracing::warn!(
+                    source = "mcp_proxy",
+                    "stdout line is not valid UTF-8; closing the reader"
+                );
                 break;
             };
             if !reader_queue.push(text) {
@@ -202,6 +217,33 @@ fn spawn_stdout_reader(stdout: impl std::io::Read + Send + 'static) -> std::sync
         reader_queue.close();
     });
     queue
+}
+
+/// Log each stderr line of an upstream and keep the last few for error messages.
+fn forward_stderr(
+    stderr: impl std::io::Read + Send + 'static,
+    upstream: String,
+    tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+) {
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            match line {
+                Ok(line) if !line.trim().is_empty() => {
+                    tracing::warn!(source = "mcp_proxy", upstream = %upstream, "stderr: {line}");
+                    let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
+                    if tail.len() == STDERR_TAIL_LINES {
+                        tail.pop_front();
+                    }
+                    tail.push_back(line);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(source = "mcp_proxy", upstream = %upstream, "stderr read failed: {e}");
+                    break;
+                }
+            }
+        }
+    });
 }
 
 /// One line to write to the child's stdin, plus the slot its outcome goes into.
@@ -305,6 +347,8 @@ pub(crate) struct StdioMcpClient {
     failed_health_probes: u8,
     /// JSON-RPC request counter.
     request_id: u64,
+    /// The last lines the current child wrote to stderr, quoted when it dies.
+    stderr_tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
 }
 
 impl StdioMcpClient {
@@ -318,6 +362,7 @@ impl StdioMcpClient {
             last_spawn: None,
             failed_health_probes: 0,
             request_id: 0,
+            stderr_tail: Default::default(),
         }
     }
 
@@ -339,7 +384,10 @@ impl StdioMcpClient {
                 args: args.clone(),
                 env: env.clone(),
                 cwd: cwd.clone(),
-                timeout: Duration::from_secs(timeout_secs.max(1) as u64),
+                timeout: match timeout_secs {
+                    0 => NO_TIMEOUT,
+                    secs => Duration::from_secs(secs as u64),
+                },
             })),
             crate::mcp_upstream_config::UpstreamTransport::Http { .. } => None,
         }
@@ -377,12 +425,9 @@ impl StdioMcpClient {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped());
 
-        // On Windows, CREATE_NO_WINDOW suppresses the console so Stdio::inherit()
-        // for stderr would go to a null handle. Pipe it and log instead.
-        #[cfg(target_os = "windows")]
+        // Pipe stderr on every platform and log it: Windows has no console to inherit
+        // (CREATE_NO_WINDOW), and elsewhere an inherited stderr never reaches the app log.
         cmd.stderr(std::process::Stdio::piped());
-        #[cfg(not(target_os = "windows"))]
-        cmd.stderr(std::process::Stdio::inherit());
 
         crate::cli::apply_no_window(&mut cmd);
 
@@ -461,27 +506,9 @@ impl StdioMcpClient {
             .take()
             .ok_or_else(|| format!("Upstream '{}': failed to get stdin", self.config.name))?;
 
-        // On Windows, forward the piped stderr to tracing so MCP server errors
-        // aren't silently lost (CREATE_NO_WINDOW means no console to inherit).
-        #[cfg(target_os = "windows")]
+        self.stderr_tail = Default::default();
         if let Some(stderr) = child.stderr.take() {
-            let upstream_name = self.config.name.clone();
-            std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines() {
-                    match line {
-                        Ok(l) if !l.is_empty() => {
-                            tracing::warn!(
-                                source = "mcp_proxy",
-                                upstream = %upstream_name,
-                                "stderr: {l}"
-                            );
-                        }
-                        Err(_) => break,
-                        _ => {}
-                    }
-                }
-            });
+            forward_stderr(stderr, self.config.name.clone(), self.stderr_tail.clone());
         }
 
         self.stdout_rx = Some(spawn_stdout_reader(stdout));
@@ -496,9 +523,9 @@ impl StdioMcpClient {
     /// Send the MCP initialize handshake and return tool definitions.
     fn do_initialize(&mut self) -> Result<Vec<UpstreamToolDef>, String> {
         // Send initialize
-        let init_resp = self.rpc(
+        self.rpc(
             "initialize",
-            serde_json::json!({
+            &serde_json::json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
                 "clientInfo": {
@@ -508,60 +535,68 @@ impl StdioMcpClient {
             }),
         )?;
 
-        if init_resp.get("error").is_some() {
-            return Err(format!(
-                "Upstream '{}' initialize error: {}",
-                self.config.name, init_resp["error"]
-            ));
-        }
-
         // Send notifications/initialized (fire-and-forget — no response expected)
         let _ = self.send_notification("notifications/initialized", serde_json::json!({}));
 
-        // Fetch tool list
-        let tools_resp = self.rpc("tools/list", serde_json::json!({}))?;
-        let tools_arr = match tools_resp["result"]["tools"].as_array() {
-            Some(arr) => arr.clone(),
-            None => {
-                tracing::warn!(
-                    upstream = %self.config.name,
-                    "tools/list response missing result.tools — got: {}",
-                    serde_json::to_string(&tools_resp).unwrap_or_default()
-                );
-                Vec::new()
+        self.list_tools()
+    }
+
+    /// Read every page of `tools/list`. An error reply or a reply without a
+    /// `result.tools` array fails the listing: an empty list would be stored and
+    /// the upstream marked Ready with no tools.
+    fn list_tools(&mut self) -> Result<Vec<UpstreamToolDef>, String> {
+        let mut tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_TOOL_LIST_PAGES {
+            let params = match &cursor {
+                Some(cursor) => serde_json::json!({ "cursor": cursor }),
+                None => serde_json::json!({}),
+            };
+            let resp = self.rpc("tools/list", &params)?;
+            let (page, next) = parse_tools_page(resp)
+                .map_err(|e| format!("Upstream '{}': {e}", self.config.name))?;
+            tools.extend(page);
+            match next {
+                Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
+                _ => return Ok(tools),
             }
-        };
-
-        let tools = tools_arr
-            .into_iter()
-            .filter_map(|tool| {
-                let original_name = tool["name"].as_str()?.to_string();
-                Some(UpstreamToolDef {
-                    original_name,
-                    definition: tool,
-                })
-            })
-            .collect();
-
+        }
+        tracing::warn!(
+            upstream = %self.config.name,
+            "tools/list still paginating after {MAX_TOOL_LIST_PAGES} pages; keeping what was read"
+        );
         Ok(tools)
     }
 
     /// Call a tool on the upstream server.
+    ///
+    /// A child that exited (crash, SIGTERM after a reinstall) is respawned here,
+    /// through the same throttle as every other spawn: at most one attempt per
+    /// `MIN_RESPAWN_INTERVAL`, and the registry's circuit breaker stops calls
+    /// from reaching a crash-looping upstream at all.
     pub(crate) fn call_tool(&mut self, tool_name: &str, args: Value) -> Result<Value, String> {
         if !self.is_alive() {
-            return Err(format!(
-                "Upstream '{}' process is not running",
-                self.config.name
-            ));
+            self.spawn_and_initialize().map_err(|e| {
+                format!(
+                    "Upstream '{}' process is not running and could not be restarted: {e}",
+                    self.config.name
+                )
+            })?;
         }
-        let resp = self.rpc(
+        #[derive(Serialize)]
+        struct ToolCall<'a> {
+            name: &'a str,
+            arguments: &'a Value,
+        }
+        let mut resp = self.rpc(
             "tools/call",
-            serde_json::json!({
-                "name": tool_name,
-                "arguments": args
-            }),
+            &ToolCall {
+                name: tool_name,
+                arguments: &args,
+            },
         )?;
-        Ok(resp.get("result").cloned().unwrap_or(resp))
+        let result = resp.as_object_mut().and_then(|body| body.remove("result"));
+        Ok(result.unwrap_or(resp))
     }
 
     /// Check if alive and refresh the tool list. Used for health checks.
@@ -571,10 +606,10 @@ impl StdioMcpClient {
             // Keep respawns under the same mutex and rate limit as initial setup.
             return self.spawn_and_initialize();
         }
-        let tools_resp = match self.rpc("tools/list", serde_json::json!({})) {
-            Ok(response) => {
+        match self.list_tools() {
+            Ok(tools) => {
                 self.failed_health_probes = 0;
-                response
+                Ok(tools)
             }
             Err(error) => {
                 self.failed_health_probes += 1;
@@ -589,24 +624,9 @@ impl StdioMcpClient {
                     );
                     self.shutdown_internal();
                 }
-                return Err(error);
+                Err(error)
             }
-        };
-        let tools_arr = tools_resp["result"]["tools"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let tools = tools_arr
-            .into_iter()
-            .filter_map(|tool| {
-                let original_name = tool["name"].as_str()?.to_string();
-                Some(UpstreamToolDef {
-                    original_name,
-                    definition: tool,
-                })
-            })
-            .collect();
-        Ok(tools)
+        }
     }
 
     /// Check if the child process is still running.
@@ -666,16 +686,22 @@ impl StdioMcpClient {
 
     /// Send a JSON-RPC request and read the response, matching by `id`.
     /// Server notifications (messages without an `id` field) are skipped.
-    fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    fn rpc(&mut self, method: &str, params: &impl Serialize) -> Result<Value, String> {
+        #[derive(Serialize)]
+        struct Request<'a, P> {
+            jsonrpc: &'static str,
+            id: u64,
+            method: &'a str,
+            params: &'a P,
+        }
         self.request_id += 1;
         let id = self.request_id;
-
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params
-        });
+        let body = Request {
+            jsonrpc: "2.0",
+            id,
+            method,
+            params,
+        };
 
         // One deadline for the whole exchange — the write and every line read
         // while waiting for the reply — rather than by a message count: counting
@@ -691,7 +717,15 @@ impl StdioMcpClient {
         loop {
             let msg = self.read_line(deadline)?;
             match msg.get("id") {
-                Some(resp_id) if resp_id.as_u64() == Some(id) => return Ok(msg),
+                Some(resp_id) if resp_id.as_u64() == Some(id) => {
+                    if let Some(error) = msg.get("error") {
+                        return Err(format!(
+                            "Upstream '{}' {method} error: {error}",
+                            self.config.name
+                        ));
+                    }
+                    return Ok(msg);
+                }
                 Some(_) => {
                     tracing::debug!(
                         upstream = %self.config.name,
@@ -724,7 +758,7 @@ impl StdioMcpClient {
     ///
     /// A write timeout tears the client down: the frame may be partial, and
     /// killing the child unblocks the writer thread still parked on the pipe.
-    fn write_line(&mut self, value: &Value, deadline: Instant) -> Result<(), String> {
+    fn write_line(&mut self, value: &impl Serialize, deadline: Instant) -> Result<(), String> {
         let tx = self
             .stdin_tx
             .clone()
@@ -775,37 +809,62 @@ impl StdioMcpClient {
             .as_ref()
             .ok_or_else(|| format!("Upstream '{}': stdout not available", self.config.name))?;
 
-        let line = match rx.recv_deadline(deadline) {
-            Ok(line) => line,
-            Err(ReadEnd::Timeout) => {
-                let dropped = rx.dropped();
-                let message = format!(
-                    "Upstream '{}': timed out after {}ms waiting for a response",
-                    self.config.name,
-                    self.config.timeout.as_millis()
-                );
-                tracing::warn!(
+        loop {
+            let line = match rx.recv_deadline(deadline) {
+                Ok(line) => line,
+                Err(ReadEnd::Timeout) => {
+                    let dropped = rx.dropped();
+                    let message = format!(
+                        "Upstream '{}': timed out after {}ms waiting for a response",
+                        self.config.name,
+                        self.config.timeout.as_millis()
+                    );
+                    tracing::warn!(
+                        source = "mcp_proxy",
+                        upstream = %self.config.name,
+                        dropped,
+                        "{message}"
+                    );
+                    return Err(message);
+                }
+                Err(ReadEnd::Closed) => {
+                    let message = format!(
+                        "Upstream '{}': server closed stdout (process may have crashed){}",
+                        self.config.name,
+                        self.stderr_summary()
+                    );
+                    // A child without stdout can never answer again. Retire it now,
+                    // so the next call sees it dead and respawns it, instead of
+                    // racing the exit and writing into a process that is going away.
+                    self.shutdown_internal();
+                    return Err(message);
+                }
+            };
+
+            // A server that prints a banner or a log line on stdout breaks the spec but
+            // still answers: skip what is not JSON and keep waiting for the reply.
+            match serde_json::from_str(line.trim()) {
+                Ok(value) => return Ok(value),
+                Err(e) if line.trim().is_empty() => drop(e),
+                Err(e) => tracing::warn!(
                     source = "mcp_proxy",
                     upstream = %self.config.name,
-                    dropped,
-                    "{message}"
-                );
-                return Err(message);
+                    "ignoring a non-JSON stdout line: {e} ({:.200})",
+                    line.trim()
+                ),
             }
-            Err(ReadEnd::Closed) => {
-                return Err(format!(
-                    "Upstream '{}': server closed stdout (process may have crashed)",
-                    self.config.name
-                ));
-            }
-        };
+        }
+    }
 
-        serde_json::from_str(line.trim()).map_err(|e| {
-            format!(
-                "Upstream '{}': invalid JSON from server: {e} (line: {line:?})",
-                self.config.name
-            )
-        })
+    /// The child's last stderr lines, as a suffix for an error message.
+    fn stderr_summary(&self) -> String {
+        let tail = self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
+        if tail.is_empty() {
+            String::new()
+        } else {
+            let lines: Vec<&str> = tail.iter().map(String::as_str).collect();
+            format!("; stderr: {}", lines.join(" | "))
+        }
     }
 }
 
@@ -934,6 +993,32 @@ mod tests {
         assert_ne!(old_pid, new_pid, "recovery must replace the stuck process");
     }
 
+    // Catches a dead stdio upstream answering every later call with "process is
+    // not running" until a health tick or an enabled toggle respawned it: the
+    // next call after the spawn throttle must respawn the child and be served.
+    #[test]
+    fn call_tool_respawns_an_exited_child() {
+        let mut client = StdioMcpClient::new(make_config_for_scenario("crash-on-call"));
+        client.spawn_and_initialize().expect("handshake");
+        let old_pid = client.call_tool("probe", serde_json::json!({})).unwrap();
+        let crash = client.call_tool("probe", serde_json::json!({"crash": true}));
+        assert!(crash.unwrap_err().contains("closed stdout"));
+
+        // Inside the spawn throttle the call is refused, not respawned in a loop.
+        let throttled = client
+            .call_tool("probe", serde_json::json!({}))
+            .unwrap_err();
+        assert!(throttled.contains("too fast"), "{throttled}");
+
+        // Wait out the real throttle interval rather than forging its state.
+        std::thread::sleep(MIN_RESPAWN_INTERVAL);
+        let new_pid = client
+            .call_tool("probe", serde_json::json!({}))
+            .expect("the call after the throttle must respawn the child");
+        assert_ne!(old_pid, new_pid, "the call must be served by a new process");
+        client.shutdown();
+    }
+
     #[test]
     fn successful_health_probe_resets_failure_streak() {
         // Catches cumulative rather than consecutive failures killing a healthy child.
@@ -971,6 +1056,42 @@ mod tests {
             .unwrap();
 
         assert_eq!(result["content"][0]["text"].as_str().unwrap(), "echoed");
+    }
+
+    // Catches dropped, flattened, or stringified arguments and a wrapped result.
+    #[test]
+    fn call_tool_preserves_nested_arguments_over_stdio() {
+        let mut client = StdioMcpClient::new(make_config_for_scenario("nested-arguments"));
+        client.spawn_and_initialize().unwrap();
+        let arguments = serde_json::json!({
+            "payload": {"rows": [null, false, 7, {"text": "caffè\n\"quoted\""}]},
+            "empty": []
+        });
+        let result = client.call_tool("echo", arguments.clone()).unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({"content": [], "structuredContent": arguments, "isError": false})
+        );
+    }
+
+    // Catches conflating an explicit null with the legacy missing-result fallback.
+    #[test]
+    fn call_tool_distinguishes_null_from_missing_result() {
+        let mut client = StdioMcpClient::new(make_config_for_scenario("result-compatibility"));
+        client.spawn_and_initialize().unwrap();
+
+        let null = client
+            .call_tool("probe", serde_json::json!({"reply": "null"}))
+            .unwrap();
+        assert_eq!(null, Value::Null);
+
+        let missing = client
+            .call_tool("probe", serde_json::json!({"reply": "missing"}))
+            .unwrap();
+        assert_eq!(
+            missing,
+            serde_json::json!({"jsonrpc": "2.0", "id": client.request_id, "legacy": {"kept": true}})
+        );
     }
 
     #[test]
@@ -1459,5 +1580,99 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].original_name, "gamma");
         client.shutdown();
+    }
+
+    // Catches: one non-JSON stdout line failing the handshake or the pending call.
+    #[test]
+    fn a_non_json_stdout_line_does_not_fail_the_request_in_flight() {
+        let mut client = StdioMcpClient::new(make_config_for_scenario("banner-on-stdout"));
+
+        let tools = client.spawn_and_initialize().unwrap();
+        let result = client.call_tool("echo", serde_json::json!({})).unwrap();
+
+        assert_eq!(tools[0].original_name, "echo");
+        assert_eq!(result["content"][0]["text"], "ok");
+        client.shutdown();
+    }
+
+    // Catches: a JSON-RPC error envelope returned as a successful tool result.
+    #[test]
+    fn a_json_rpc_error_from_tools_call_is_an_error() {
+        let mut client = StdioMcpClient::new(make_config_for_scenario("rpc-errors"));
+        client.spawn_and_initialize().unwrap();
+
+        let err = client.call_tool("echo", serde_json::json!({})).unwrap_err();
+
+        assert!(err.contains("tool exploded"), "{err}");
+        client.shutdown();
+    }
+
+    // Catches: an error reply to tools/list becoming an empty tool list that the registry marks Ready.
+    #[test]
+    fn an_error_reply_to_tools_list_is_not_an_empty_tool_list() {
+        let mut client = StdioMcpClient::new(make_config_for_scenario("rpc-errors"));
+        client.spawn_and_initialize().unwrap();
+
+        let err = client.health_check().unwrap_err();
+
+        assert!(err.contains("tools unavailable"), "{err}");
+        client.shutdown();
+    }
+
+    // Catches: tools/list reading only the first page.
+    #[test]
+    fn tools_list_follows_next_cursor() {
+        let mut client = StdioMcpClient::new(make_config_for_scenario("paginated-tools"));
+
+        let names: Vec<_> = client
+            .spawn_and_initialize()
+            .unwrap()
+            .into_iter()
+            .map(|tool| tool.original_name)
+            .collect();
+        let refreshed: Vec<_> = client
+            .health_check()
+            .unwrap()
+            .into_iter()
+            .map(|tool| tool.original_name)
+            .collect();
+
+        assert_eq!(names, ["alpha", "beta"]);
+        assert_eq!(refreshed, names);
+        client.shutdown();
+    }
+
+    // Catches: `timeout_secs = 0` ("no timeout") becoming a one-second deadline.
+    #[test]
+    fn a_zero_timeout_means_no_deadline() {
+        let transport = crate::mcp_upstream_config::UpstreamTransport::Stdio {
+            command: fixture_server().to_string_lossy().into_owned(),
+            args: vec!["delayed-tool-call".to_string()],
+            env: HashMap::new(),
+            cwd: None,
+        };
+        let mut client =
+            StdioMcpClient::from_upstream_config("slow".to_string(), &transport, 0).unwrap();
+        client.spawn_and_initialize().unwrap();
+
+        let result = client
+            .call_tool(
+                "echo",
+                serde_json::json!({"delay_ms": 1500, "message": "slow reply"}),
+            )
+            .unwrap();
+
+        assert_eq!(result["content"][0]["text"], "slow reply");
+        client.shutdown();
+    }
+
+    // Catches: child stderr lost on macOS/Linux, leaving a start failure with no cause.
+    #[test]
+    fn a_child_that_dies_at_start_reports_what_it_wrote_to_stderr() {
+        let mut client = StdioMcpClient::new(make_config_for_scenario("stderr-then-exit"));
+
+        let err = client.spawn_and_initialize().unwrap_err();
+
+        assert!(err.contains("fatal: bad config"), "{err}");
     }
 }

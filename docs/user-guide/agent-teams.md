@@ -98,7 +98,7 @@ Every PTY session gets a stable `TUIC_SESSION` UUID injected as an environment v
 
 Managed workers receive a payload-free terminal notice that tells them to read their inbox. If a worker is busy, TUICommander waits for a safe idle composer before submitting the notice. This includes Claude Code workers with an SSE stream: a channel notification during one turn cannot start a later turn for unread mail. External Claude Code clients without a managed terminal can receive MCP channel notifications (`notifications/claude/channel`). Every message also lands in a buffered inbox.
 
-A peer explicitly registered as an orchestrator keeps peer results and lifecycle payloads in its inbox. An idle/completed orchestrator receives only one coalesced notice that a message is available and should be read with `agent action=inbox` (`[TUIC] message available …`). The same safe notice may start a turn while background work keeps the task state `working`, but only when the shell is idle, the composer is confirmed ready and empty, and no question is active. Normal mail never injects or steers a genuinely busy or non-quiescent orchestrator. Explicit urgent mail uses the forced-steer flow described below. When that notice would cover nothing but child lifecycle events, it prints them instead (`[TUIC] child agent 8c261794 is now idle; child agent 8c261794 exited (exit 0)`) and no inbox read is needed — a peer message anywhere in the batch sends you back to the generic notice. An active `agent wait` receives the mail directly and suppresses that notice.
+A peer explicitly registered as an orchestrator keeps peer results and lifecycle payloads in its inbox. An idle/completed orchestrator receives only one coalesced notice that a message is available and should be read with `agent action=inbox` (`[TUIC] message available …`). The same safe notice may start a turn while background work keeps the task state `working`, but only when the shell is idle, the composer is confirmed ready and empty, and no question is active. Normal mail never injects or steers a genuinely busy or non-quiescent orchestrator. Explicit urgent mail uses the forced-steer flow described below. When that notice would cover nothing but child lifecycle events, it prints them instead (`[TUIC] child agent 8c261794 is now idle; child agent 8c261794 exited (exit 0)`) and no inbox read is needed — a peer message or `child_report` anywhere in the batch uses the generic notice so the coordinator can read the full payload. An active `agent wait` receives the mail directly and suppresses that notice.
 
 If writing that payload-free notice has an uncertain outcome, TUICommander retries it at most once after five seconds. A second uncertain result exhausts the wake budget for the whole unread-mail group; later and newly coalesced mail stays inbox-only until a successful `agent action=inbox` or `agent action=wait` observation clears the group. Later mail then receives a fresh initial wake and one-retry budget.
 
@@ -198,7 +198,8 @@ See the [HTTP API reference](../api/http-api.md#inbound-agent-webhook) for the f
 `agent_state` when the recipient is a managed PTY. External generated peers omit this field.
 
 Automatic lifecycle notifications contain state only (`idle`, `completed`, or `exited`). They do
-not contain the worker's result. Every worker reports completed output or a real blocker with
+not contain the worker's result, and a successful exit does not verify the coordinator's goal.
+The coordinator owns that verification. Every worker reports completed output or a real blocker with
 `agent action=send`; use `session action=output` only to investigate the anomaly where a child did
 not send that report.
 
@@ -207,14 +208,16 @@ not send that report.
 | Delivery | When | Latency | Requires |
 |----------|------|---------|----------|
 | **Channel push** | External Claude client has an SSE stream and no managed PTY | Real-time | `--dangerously-load-development-channels server:tuicommander` on the recipient's CC process |
-| **Managed wake** | Ordinary managed peer has a safe idle composer | Immediate or next idle transition | Managed PTY |
-| **Orchestrator wake** | Registered parent is idle/completed and not waiting | Real-time, coalesced | Managed PTY + authoritative lifecycle |
-| **Forced steer** | Managed Claude Code, Codex or ego has a safe composer | Interrupt, confirmed idle, then full message | `urgency="urgent"` (`interrupt` is an alias) |
+| **Managed wake** | Ordinary managed peer other than Codex has a safe idle composer | Immediate or next idle transition | Managed PTY |
+| **Orchestrator wake** | Registered parent other than Codex is idle/completed and not waiting | Real-time, coalesced | Managed PTY + authoritative lifecycle |
+| **Forced steer** | Managed Claude Code or ego has a safe composer | Interrupt, confirmed idle, then full message | `urgency="urgent"` (`interrupt` is an alias) |
 | **Inbox buffer** | Always | Poll-based | Registration only |
 
-Urgent mail uses the same forced-steer flow as Chat Send now and Compose Steer. It sends Escape, waits up to ten seconds for confirmed idle, then submits the full message, including to an orchestrator. A running Stop hook does not make urgent mail an ordinary busy-queue entry. A draft, native question, unsupported agent or idle timeout leaves the message in the inbox only and returns `delivered=false` with the reason. There is no fallback Enter or queued wake. An active waiter may already own delivery and needs no interruption. `interrupt_payload_and_inbox` reports a written input, not proof the model obeyed it. Interrupted tools may leave partial work, and child processes may continue.
+Urgent mail uses the same forced-steer flow as Chat Send now and Compose Steer. It sends Escape, waits up to ten seconds for confirmed idle, then submits the full message, including to an orchestrator. A running Stop hook does not make urgent mail an ordinary busy-queue entry. Codex has no automatic PTY mail fallback; `register` reports `terminal: true` and `mail_wake: "none"`. Explicit human Send now and Compose Steer remain supported. A draft, native question, unsupported agent or idle timeout leaves the message in the inbox only and returns `delivered=false` with the reason. There is no fallback Enter or queued wake. An active waiter may already own delivery and needs no interruption. `interrupt_payload_and_inbox` reports a written input, not proof the model obeyed it. Interrupted tools may leave partial work, and child processes may continue.
 
 Historical native-key probes are retained in `src-tauri/src/fixtures/agent_mail/urgent_cli_probe_2026_09_27.json`. They show why ordinary busy Enter is not steering: Claude and Codex deferred that input to a tool boundary. Those probes predate the forced-steer contract.
+
+A child lifecycle notice for an ordinary managed parent other than Codex that is busy waits in that parent's queue for its next idle transition. A parked notice of the same child with the same text already owes that wake, and the child's `closed` or `exited` notice replaces its earlier parked notices. Once TUIC records the child's close or exit, or the child's PTY is gone, no other notice of that child is typed into the parent. The inbox keeps every copy.
 
 Messages are always buffered in the inbox regardless of whether another delivery path succeeds. The inbox holds up to 100 messages per agent: it evicts safe lifecycle notices before peer mail, and rejects a peer send when only protected peer mail remains. Individual messages are capped at 64 KB.
 
@@ -348,35 +351,26 @@ stage mutation action exists.
 
 ### Agent capabilities
 
-A spawn fixes what the new agent may do. `agent action=spawn` (and
-`spawn.capabilities` on `agent action=launch`) takes `capabilities`, a list of
-`land`, `push`, `tag`, `children`, `progress` and `operator`. The `operator` capability permits the automation cutover, rollback and reconciliation actions. Uncapped roots have it; automation and workflow agents do not. TUIC saves an agent’s fixed set before launch and restores it with the session identity after restart. A legacy session without a record must be relaunched to use `operator`; desktop actions are unchanged. The local user can edit these files, so they are not a security boundary. A child, that is a spawn with a
-parent, gets none of them unless the list names them. A spawn without a parent
-and without the list stays uncapped, so hand-opened tabs keep their rights.
+A spawned agent may do what the session that spawned it may do: spawn its own
+agents, commit, push and tag. It still reports to its parent by mail: TUIC
+refuses `progress` from a managed child. What a worker should or should not do
+belongs in its brief. The per-agent `land`, `push`, `tag`, `children` and
+`progress` capabilities, their git shim and `TUIC_CAPABILITIES` were removed on
+2026-11-20; a brief that still names them spawns normally and they grant nothing.
 
-- `children` covers `agent action=spawn`, `agent action=launch` and
-  `workflow action=launch`. Plain terminal sessions are not children.
-- `progress` covers the `progress` tool.
-- `land`, `push` and `tag` have no MCP call. TUIC exports the set as
-  `TUIC_CAPABILITIES` (comma-separated, empty for none) and the repository
-  `pre-push` hook refuses a branch push without `push` and a tag push without
-  `tag`. For a capped agent TUIC also sets `core.hooksPath` (through
-  `GIT_CONFIG_COUNT`/`KEY`/`VALUE`) to a TUIC hooks directory, so a push is
-  refused in a repository that has no such hook, also from a login shell such
-  as the Claude Code Bash tool. Each hook there runs the repository's own hook
-  of the same name. A `git` shim first on `PATH` adds the `--no-verify` case,
-  but a login shell can move it behind `/usr/bin`. Enforcement is advisory and
-  holds only where TUIC starts the agent on macOS or Linux: `git push
-  --no-verify` in a login shell, an absolute path to git, `git -c
-  core.hooksPath=...`, `env -u GIT_CONFIG_COUNT`, a resumed tab (story 2757)
-  and Windows (repository hook only) are not covered.
+One capability remains, `operator`. It permits the automation cutover, rollback
+and reconciliation actions and answers to native workflow approval questions.
+Uncapped roots (hand-opened tabs) have it; a spawned child, an automation agent
+and a workflow agent do not, unless the spawn names it in `capabilities`
+(`spawn.capabilities` on `agent action=launch`). A capped agent can grant a
+child only what it holds; TUIC refuses a wider grant with
+`code: "capability_denied"`, `effect: "not_started"` and mails the parent once.
+TUIC saves the set before launch and restores it with the session identity after
+restart. Mail, prompts and the caller's `env` cannot widen it. The local user
+can edit these files, so this is not a security boundary.
 
-TUIC refuses a call outside the set with `code: "capability_denied"`, the
-`capability` it needs and `effect: "not_started"`. The parent gets one
-`capability_denied` mail per refused capability, however often the child
-retries. A capped agent can grant a child only capabilities it holds. The set is
-written only by the spawn and removed with the PTY: mail, prompts and the
-caller's `env` (which cannot set `TUIC_CAPABILITIES`) cannot widen it.
+Native workflow publication (push, pull requests, issue effects) needs no
+capability: each such effect waits for its approval question to be answered yes.
 
 ### Silent managed workers
 
@@ -415,9 +409,9 @@ managed PTYs; an ACP conversation without a PTY has no silence alarm here.
 ### Child reports at a silent stop
 
 Each parent mail or terminal submission to a managed child opens one report
-obligation (the spawn task opens the first). A mail from the child to its parent
-that starts with `RESULT` or `BLOCKED`, or any typed report except `progress`,
-closes it. When the child stops while the obligation is open, TUIC closes it and
+obligation (the spawn task opens the first). Any mail from the child to its
+parent closes it, except a typed `progress` report: the text is not parsed, so
+`REPORT …` or `DECISION NEEDED …` counts as much as `RESULT` or `BLOCKED`. When the child stops while the obligation is open, TUIC closes it and
 sends the parent one mail with `type: "child_report"` and subscription kind
 `report`. The same sweep handles Claude, Codex, ego and every other agent:
 

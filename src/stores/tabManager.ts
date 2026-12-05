@@ -1,4 +1,5 @@
 import { createStore, produce, type SetStoreFunction } from "solid-js/store";
+import { readTabOrderForReload, readTabsForReload, trackTabOrderForReload, trackTabsForReload } from "./tabReload";
 
 /**
  * Base constraint for tab data — every tab must have an id.
@@ -15,6 +16,8 @@ export interface BaseTab {
 	branchKey?: string;
 	/** Repo scope — when set, tab is only visible when the active branchKey belongs to this repo */
 	repoPath?: string;
+	/** Display scope for a file outside any registered repo. */
+	openingRepoPath?: string;
 	/** Per-tab font size override in pixels (used by zoom actions) */
 	fontSize?: number;
 }
@@ -65,7 +68,8 @@ export function orderedThenRemainder(
  * Lives in tabManager because every tab store already imports it and it imports none.
  */
 function createTabOrderingStore() {
-	const [state, setState] = createStore<{ order: string[] }>({ order: [] });
+	const [state, setState] = createStore<{ order: string[] }>({ order: readTabOrderForReload() });
+	trackTabOrderForReload(() => state.order);
 
 	return {
 		state,
@@ -194,11 +198,17 @@ export function activatePaneExclusively(storeName: string): void {
 }
 
 export function createTabManager<T extends BaseTab>(storeName: string = "unknown") {
+	const restored = readTabsForReload<T>(storeName);
 	const [state, setState] = createStore<TabStoreState<T>>({
-		tabs: {} as Record<string, T>,
+		tabs: restored?.tabs ?? ({} as Record<string, T>),
 		activeId: null,
-		counter: 0,
-		_order: [],
+		counter: restored?.counter ?? 0,
+		_order: restored?._order ?? [],
+	});
+	if (restored) tabOrderingStore.insertMany(restored._order);
+	trackTabsForReload(storeName, state, restored?.activeId ?? null, (id) => {
+		setState("activeId", id);
+		activatePaneExclusively(storeName);
 	});
 
 	registerPaneDeactivator(storeName, () => setState("activeId", null));
@@ -329,9 +339,8 @@ export function createTabManager<T extends BaseTab>(storeName: string = "unknown
 				// tabs generally would leak every repo's tabs into every tab bar.
 				if (includeActive && id === state.activeId) return true;
 				if (tab.pinned && tab.pinAcrossRepos) return true;
-				if (tab.repoPath) {
-					if (!currentBranchKey?.startsWith(tab.repoPath + "|")) return false;
-				}
+				const repoScope = tab.repoPath || tab.openingRepoPath;
+				if (repoScope && !currentBranchKey?.startsWith(repoScope + "|")) return false;
 				if (tab.pinned) return true;
 				if (!tab.branchKey) return true;
 				return tab.branchKey === currentBranchKey;

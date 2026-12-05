@@ -1,7 +1,7 @@
 mod native_catalog;
 mod native_child;
 pub(crate) use native_catalog::native_operation_catalog;
-mod activity_preset;
+pub(crate) mod activity_preset;
 pub mod catalog;
 pub mod command;
 pub(crate) mod connector;
@@ -36,6 +36,8 @@ pub(crate) mod fork_scope;
 mod fork_scope_tests;
 mod github_event;
 pub(crate) mod github_poll;
+#[cfg(test)]
+pub(crate) mod github_poll_bench;
 pub(crate) mod github_trigger;
 pub(crate) mod jira;
 pub(crate) mod loop_data;
@@ -48,7 +50,7 @@ pub(crate) mod neutral_control;
 #[cfg(test)]
 mod neutral_control_tests;
 pub(crate) mod neutral_publication;
-mod reusable_operation;
+pub(crate) mod reusable_operation;
 pub(crate) mod review_verdict;
 mod run;
 pub(crate) mod scheduled_trigger;
@@ -57,7 +59,7 @@ pub(crate) mod scope_data;
 mod scope_data_tests;
 mod store;
 pub(crate) mod trigger;
-mod trigger_bindings;
+pub(crate) mod trigger_bindings;
 mod trigger_state;
 
 pub use definition::*;

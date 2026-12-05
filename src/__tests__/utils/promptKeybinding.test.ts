@@ -12,14 +12,13 @@ describe("prompt keyboard model", () => {
 	);
 });
 
-// Catches: a composer added to the inventory bypasses the shared keyboard model.
-it("every inventoried prompt composer uses the shared keybinding owner", () => {
-	const inventory = readFileSync("docs/frontend/prompt-input-keyboard-inventory.md", "utf8");
-	const paths = [...inventory.matchAll(/<!-- prompt-composer: (.+?) -->/g)].map((match) => match[1]);
-	expect(paths.length).toBeGreaterThan(0);
-	for (const path of paths) {
-		const source = readFileSync(path, "utf8");
-		expect(source, path).toContain("promptKeyAction");
-		expect(source, path).toMatch(/import \{ promptKeyAction \} from/);
-	}
+// Catches: a prompt composer bypasses the shared keyboard model.
+it.each([
+	"src/components/ComposePanel/ComposePanel.tsx",
+	"src/components/AIChatPanel/Composer.tsx",
+	"src/mobile/components/CommandInput.tsx",
+])("%s uses the shared keybinding owner", (path) => {
+	const source = readFileSync(path, "utf8");
+	expect(source, path).toContain("promptKeyAction");
+	expect(source, path).toMatch(/import \{ promptKeyAction \} from/);
 });

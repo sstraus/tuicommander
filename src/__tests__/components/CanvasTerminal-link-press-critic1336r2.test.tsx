@@ -257,8 +257,8 @@ describe("CanvasTerminal link press, critic 1336 round 2", () => {
 		await hoverOsc8();
 		osc8Target = "other.md";
 		click(canvas, OSC8_COL, OSC8_COL);
-		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/other.md", undefined, undefined));
-		expect(onOpen).not.toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined);
+		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/other.md", undefined, undefined, undefined));
+		expect(onOpen).not.toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined, undefined);
 	});
 
 	// Catches: a middle press over a hover-only link being claimed or opening it; middle belongs to the app.
@@ -287,7 +287,7 @@ describe("CanvasTerminal link press, critic 1336 round 2", () => {
 		fire(canvas, "mousedown", col, { buttons: 1 });
 		fire(canvas, "mouseup", col);
 		await new Promise((r) => setTimeout(r, 100));
-		expect(onOpen).not.toHaveBeenCalledWith("/cwd/docs/followups.md", undefined, undefined);
+		expect(onOpen).not.toHaveBeenCalledWith("/cwd/docs/followups.md", undefined, undefined, undefined);
 		expect(ptyWrites().length).toBeGreaterThan(0);
 	});
 

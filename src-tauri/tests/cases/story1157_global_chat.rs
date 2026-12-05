@@ -25,8 +25,8 @@ async fn each_prompt_carries_the_viewed_repository_as_a_hint() {
         .expect("session/new")
         .session_id;
     let text = || {
-        vec![agent_client_protocol::schema::v1::ContentBlock::Text(
-            agent_client_protocol::schema::v1::TextContent::new("hi"),
+        vec![tuicommander_lib::acp::schema::ContentBlock::Text(
+            tuicommander_lib::acp::schema::TextContent::new("hi"),
         )]
     };
     fixture

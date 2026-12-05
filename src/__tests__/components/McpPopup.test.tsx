@@ -184,4 +184,24 @@ describe("McpPopup", () => {
 			expect(filteredBadges.length).toBe(0);
 		});
 	});
+
+	// Catches: the popup closes before the status listener finishes registering, so the late
+	// unlisten is never called and the listener leaks for the rest of the session (review #99).
+	it("releases the status listener that registers after the popup already closed", async () => {
+		const { mcpPopupStore } = await import("../../stores/mcpPopup");
+		const unlisten = vi.fn();
+		let registered!: (fn: () => void) => void;
+		vi.mocked(mcpPopupStore.listenForStatusChanges).mockReturnValueOnce(
+			new Promise<() => void>((resolve) => {
+				registered = resolve;
+			}),
+		);
+		const { unmount } = render(() => <McpPopup onOpenSettings={mockOnOpenSettings} />);
+		unmount();
+
+		registered(unlisten);
+		await Promise.resolve();
+
+		expect(unlisten).toHaveBeenCalledTimes(1);
+	});
 });

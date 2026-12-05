@@ -63,9 +63,16 @@ export interface CanvasScrollController {
 	 * Rows `[fromAbs, toAbs)` were live screen rows and are history now, their
 	 * content final. Whatever the cache or a fetch in flight holds for them was
 	 * read while they were still being redrawn (#1264-89c8), so drop it and let
-	 * the chunks that hold them be asked for again.
+	 * the chunks that hold them be asked for again. A chunk with a fetch in
+	 * flight stays requested: that fetch sees the commit when it lands and
+	 * releases the chunk itself (`cacheFetchedRows` returns false). Releasing it
+	 * here made every streaming frame ask for the same chunk again.
 	 */
 	commitLiveRows: (fromAbs: number, toAbs: number) => void;
+	/** A `terminal_styled_rows` read of `chunk` started; pair with `endChunkFetch`. */
+	beginChunkFetch: (chunk: number) => void;
+	/** The read of `chunk` settled, whatever its outcome. */
+	endChunkFetch: (chunk: number) => void;
 	/**
 	 * Cache a fetched chunk. When rows were committed while it was in flight, its
 	 * rows from `liveFromAbs` up are stale and are discarded. Returns false then,
@@ -101,6 +108,9 @@ export interface CanvasScrollController {
 export function createCanvasScrollController(): CanvasScrollController {
 	const rowCache = new Map<number, DecodedRow>();
 	const requestedChunks = new Set<number>();
+	// Reads in flight per chunk. A count, not a set: a cache reset can start a new
+	// read of a chunk while the stale one is still awaiting its answer.
+	const fetchingChunks = new Map<number, number>();
 	let position: number | null = null;
 	let pendingOffset: number | null = null;
 	let inFlight = false;
@@ -193,8 +203,16 @@ export function createCanvasScrollController(): CanvasScrollController {
 				chunk <= Math.floor((toAbs - 1) / ROW_CACHE_CHUNK);
 				chunk++
 			) {
-				requestedChunks.delete(chunk);
+				if (!fetchingChunks.has(chunk)) requestedChunks.delete(chunk);
 			}
+		},
+		beginChunkFetch(chunk) {
+			fetchingChunks.set(chunk, (fetchingChunks.get(chunk) ?? 0) + 1);
+		},
+		endChunkFetch(chunk) {
+			const count = (fetchingChunks.get(chunk) ?? 0) - 1;
+			if (count > 0) fetchingChunks.set(chunk, count);
+			else fetchingChunks.delete(chunk);
 		},
 		cacheFetchedRows(rows, startedAtEpoch, liveFromAbs) {
 			const current = startedAtEpoch === liveEpoch;

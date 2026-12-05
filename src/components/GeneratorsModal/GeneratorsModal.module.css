@@ -125,6 +125,12 @@
   flex: 1;
 }
 
+.error {
+  font-size: 12px;
+  color: var(--error);
+  margin: 0;
+}
+
 .note {
   font-size: 11px;
   color: var(--fg-muted);

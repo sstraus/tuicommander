@@ -5,6 +5,7 @@
 use super::neutral_effects::{EffectObservation, EffectOutcome, EffectPreparation, NeutralEffect};
 use super::neutral_execution::NeutralResult;
 use super::neutral_runtime::{NeutralHost, NeutralInvocation, ObservationFuture};
+use crate::github::Origin;
 use crate::github_pr_api::{PrApi, RepoApi};
 use crate::workflows::catalog::{
     ActivityDescriptor, ActivityInstance, DescriptorId, FieldSchema, HandlerRef, ObjectSchema,
@@ -16,6 +17,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+#[path = "neutral_github_checks.rs"]
+mod checks;
+
 /// Bound on the review context: PR text plus the exact base...head patch.
 const MAX_TEXT_BYTES: usize = 400_000;
 const MAX_BODY_BYTES: usize = 60_000;
@@ -26,14 +30,17 @@ const MAX_REVIEW_PAGES: u32 = 10;
 pub(crate) enum Operation {
     Snapshot,
     Review,
+    CheckGate,
 }
-pub(crate) const OPERATIONS: [Operation; 2] = [Operation::Snapshot, Operation::Review];
+pub(crate) const OPERATIONS: [Operation; 3] =
+    [Operation::Snapshot, Operation::Review, Operation::CheckGate];
 
 impl Operation {
     fn name(self) -> &'static str {
         match self {
             Self::Snapshot => "pull_request.snapshot",
             Self::Review => "pull_request.review",
+            Self::CheckGate => "pull_request.check_gate",
         }
     }
     fn mutation(self) -> bool {
@@ -64,8 +71,17 @@ pub(crate) fn descriptor(op: Operation) -> ActivityDescriptor {
                 ("title".into(), field(String, false)),
                 ("text".into(), field(String, false)),
             ]),
-            ["ok", "stale"],
+            &["ok", "stale"][..],
         ),
+        Operation::CheckGate => {
+            inputs.remove("base");
+            inputs.insert("required_checks".into(), field(ValueType::Array, true));
+            (
+                "Read exact-head GitHub Actions and CircleCI-reported GitHub checks; do not trigger jobs",
+                BTreeMap::from([("evidence".into(), field(ValueType::Object, true))]),
+                &["passed", "blocked", "stale", "unavailable", "timeout"][..],
+            )
+        }
         Operation::Review => {
             inputs.insert("body".into(), field(String, true));
             inputs.insert("event".into(), field(String, true));
@@ -75,7 +91,7 @@ pub(crate) fn descriptor(op: Operation) -> ActivityDescriptor {
                     ("review_id".into(), field(Integer, false)),
                     ("url".into(), field(String, false)),
                 ]),
-                ["published", "stale"],
+                &["published", "stale"][..],
             )
         }
     };
@@ -95,7 +111,7 @@ pub(crate) fn descriptor(op: Operation) -> ActivityDescriptor {
         inputs: ObjectSchema { fields: inputs },
         subject: None,
         outputs: ObjectSchema { fields: outputs },
-        outcomes: outcomes.into_iter().map(str::to_owned).collect(),
+        outcomes: outcomes.iter().copied().map(str::to_owned).collect(),
         required_capabilities: BTreeSet::new(),
         execution_policies: BTreeSet::from(["local".into()]),
     }
@@ -143,8 +159,14 @@ fn request(op: Operation, inputs: &BTreeMap<String, Value>) -> Result<Request<'_
         .and_then(Value::as_u64)
         .filter(|n| *n > 0)
         .ok_or("GitHub number requires a positive integer")?;
-    let (head, base) = (text(inputs, "head")?, text(inputs, "base")?);
-    if !sha(head) || !sha(base) {
+    let head = text(inputs, "head")?;
+    let base = if op == Operation::CheckGate {
+        checks::required(&inputs["required_checks"])?;
+        ""
+    } else {
+        text(inputs, "base")?
+    };
+    if !sha(head) || (op != Operation::CheckGate && !sha(base)) {
         return Err("GitHub head/base require full lowercase commit SHAs".into());
     }
     if op == Operation::Review {
@@ -200,9 +222,7 @@ fn failed(diagnostic: String) -> EffectObservation {
 
 /// The PR is current only while it is open at the exact captured head and base.
 async fn current(api: &impl PrApi, r: &Request<'_>) -> Result<(bool, Value), String> {
-    let pr = api
-        .rest("GET", &format!("pulls/{}", r.number), Value::Null)
-        .await?;
+    let pr = api.read_current(&format!("pulls/{}", r.number)).await?;
     let fresh = pr["state"] == "open" && pr["head"]["sha"] == r.head && pr["base"]["sha"] == r.base;
     Ok((fresh, pr))
 }
@@ -237,8 +257,9 @@ fn review_text(pr: &Value, r: &Request<'_>, compare: &Value) -> String {
 }
 
 /// Execute one owned effect against an account-bound API for `repository`.
-/// Errors before the review POST are definite failures; after it they stay
-/// uncertain so the owner reconciles through the effect marker.
+/// Errors before the review POST are definite failures, and so is a 4xx
+/// refusal of the POST; any other error after it stays uncertain so the owner
+/// reconciles through the effect marker.
 pub(super) async fn execute(
     api: &impl PrApi,
     repository: &str,
@@ -254,6 +275,9 @@ pub(super) async fn execute(
             "GitHub workflow repository differs from the project repository".into(),
         ));
     }
+    if op == Operation::CheckGate {
+        return checks::execute(api, &r, &effect.invocation.inputs["required_checks"]).await;
+    }
     let (fresh, pr) = match current(api, &r).await {
         Ok(found) => found,
         Err(error) => return Ok(failed(format!("GitHub PR read failed: {error}"))),
@@ -263,6 +287,7 @@ pub(super) async fn execute(
         return Ok(completed("stale", BTreeMap::new()));
     }
     match op {
+        Operation::CheckGate => unreachable!("handled by the read-only gate above"),
         Operation::Snapshot => {
             let compare = match api
                 .rest(
@@ -284,17 +309,54 @@ pub(super) async fn execute(
             ))
         }
         Operation::Review => {
+            // The PR view can lag a push. For a same-repository PR, check the
+            // published branch on the same account before sending any review.
+            if pr["head"]["repo"]["full_name"]
+                .as_str()
+                .is_some_and(|repo| repo.eq_ignore_ascii_case(repository))
+            {
+                let Some(branch) = pr["head"]["ref"].as_str() else {
+                    return Ok(failed("GitHub PR response lacks the head ref".into()));
+                };
+                let mut url = url::Url::parse("https://host/git/refs/heads").expect("static URL");
+                for part in branch.split('/') {
+                    if matches!(part, "" | "." | "..") {
+                        return Ok(failed("GitHub PR response has an invalid head ref".into()));
+                    }
+                    url.path_segments_mut().expect("base URL").push(part);
+                }
+                let published = match api.read_current(url.path().trim_start_matches('/')).await {
+                    Ok(published) => published,
+                    Err(error) => {
+                        return Ok(failed(format!("GitHub head ref read failed: {error}")));
+                    }
+                };
+                let Some(sha) = published["object"]["sha"].as_str() else {
+                    return Ok(failed("GitHub head ref response lacks the commit".into()));
+                };
+                if sha != r.head {
+                    return Ok(completed("stale", BTreeMap::new()));
+                }
+            }
             let event = text(&effect.invocation.inputs, "event")?;
             let body = marked_body(text(&effect.invocation.inputs, "body")?, &effect.key.digest);
             // commit_id pins the review to the captured head even when the head
             // moves between the read and this POST.
-            let created = api
+            let created = match api
                 .rest(
                     "POST",
                     &format!("pulls/{}/reviews", r.number),
                     json!({"commit_id": r.head, "body": body, "event": event}),
                 )
-                .await?;
+                .await
+            {
+                Ok(created) => created,
+                // GitHub refused the POST: no review exists, nothing to reconcile.
+                Err(error) if crate::github::is_definite_refusal(&error) => {
+                    return Ok(failed(format!("GitHub refused the review: {error}")));
+                }
+                Err(error) => return Err(error),
+            };
             let id = created["id"]
                 .as_u64()
                 .filter(|id| *id > 0)
@@ -343,12 +405,12 @@ pub(super) async fn reconcile(
     let event = text(&effect.invocation.inputs, "event")?;
     let body = marked_body(text(&effect.invocation.inputs, "body")?, &effect.key.digest);
     for page in 1..=MAX_REVIEW_PAGES {
+        // A cached page could miss the review and prove a false absence.
         let reviews = api
-            .rest(
-                "GET",
-                &format!("pulls/{}/reviews?per_page=100&page={page}", r.number),
-                Value::Null,
-            )
+            .read_current(&format!(
+                "pulls/{}/reviews?per_page=100&page={page}",
+                r.number
+            ))
             .await?;
         let reviews = reviews
             .as_array()
@@ -451,9 +513,21 @@ impl NeutralHost for GitHubHost {
         let state = self.state.clone();
         Box::pin(async move {
             ready?;
-            let api = match RepoApi::resolve(&state, &effect.invocation.publication.project).await {
+            let api = match RepoApi::resolve(
+                &state,
+                &effect.invocation.publication.project,
+                Origin::background("workflow.neutral_github_review.invoke_effect"),
+            )
+            .await
+            {
                 Ok(api) => api,
                 // No request was sent: the account or repository is unresolved.
+                Err(_)
+                    if effect.invocation.descriptor.id == descriptor(Operation::CheckGate).id =>
+                {
+                    let r = request(Operation::CheckGate, &effect.invocation.inputs)?;
+                    return checks::unavailable(&r, &effect.invocation.inputs["required_checks"]);
+                }
                 Err(error) => return Ok(failed(format!("GitHub account unavailable: {error}"))),
             };
             let repository = format!("{}/{}", api.owner, api.repo);
@@ -463,7 +537,12 @@ impl NeutralHost for GitHubHost {
     fn reconcile(&self, effect: NeutralEffect) -> ObservationFuture {
         let state = self.state.clone();
         Box::pin(async move {
-            let api = RepoApi::resolve(&state, &effect.invocation.publication.project).await?;
+            let api = RepoApi::resolve(
+                &state,
+                &effect.invocation.publication.project,
+                Origin::background("workflow.neutral_github_review.reconcile"),
+            )
+            .await?;
             let repository = format!("{}/{}", api.owner, api.repo);
             let r = request(
                 operation(&effect.invocation.descriptor)?,
@@ -493,5 +572,6 @@ pub(super) fn prepare(invocation: &NeutralInvocation) -> Result<EffectPreparatio
         // The graph decides when an operator answers; a review needs no second gate.
         approval: None,
         model_tools: None,
+        hold_resources_for_run: false,
     })
 }

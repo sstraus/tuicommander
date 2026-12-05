@@ -185,7 +185,9 @@ function createGitHubStore() {
 			});
 			return;
 		}
-		setState("repos", repoPath, "issues", issues);
+		// Keyed by number: a poll that only updates an issue keeps its row, so the
+		// expanded issue and its reply draft are not remounted on every poll.
+		setState("repos", repoPath, "issues", reconcile(issues, { key: "number" }));
 		setState("repos", repoPath, "issuesLastPolled", Date.now());
 	}
 
@@ -209,7 +211,14 @@ function createGitHubStore() {
 				else setState("checkoutStatus", path, remoteStatus);
 			}
 		} catch {
-			// Remote status is best-effort — ignore failures
+			// Best-effort. A checkout that can no longer be read (removed worktree) must leave
+			// `checkoutStatus`, or every github-pr-update re-polls it and shows its stale value.
+			if (!state.repos[path] && state.checkoutStatus[path]) {
+				setState(
+					"checkoutStatus",
+					produce((all) => delete all[path]),
+				);
+			}
 		}
 	}
 

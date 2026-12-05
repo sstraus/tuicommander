@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { filePathRegex } from "../../components/Terminal/linkProvider";
 import { editorTabsStore } from "../../stores/editorTabs";
 import { mdTabsStore } from "../../stores/mdTabs";
-import { repositoriesStore } from "../../stores/repositories";
+import { currentBranchKey, repositoriesStore } from "../../stores/repositories";
 import { openTerminalFilePath } from "../../utils/filePreview";
 import { testInScope } from "../helpers/store";
 import "../mocks/tauri";
@@ -37,6 +37,36 @@ describe("terminal file opening", () => {
 			});
 			openTerminalFilePath("/repo/docs/readme.md");
 			expect(mdTabsStore.getActive()).toMatchObject({ repoPath: "/repo", filePath: "docs/readme.md" });
+		});
+	});
+
+	// Catches: resolving an external path creates an unpinned editor visible in every repo.
+	it("keeps an external editor opened from the terminal in its opening repo", () => {
+		testInScope(() => {
+			for (const repo of ["/first", "/second"]) {
+				repositoriesStore.add({ path: repo, displayName: repo });
+			}
+			const visible = () => {
+				const repo = repositoriesStore.state.activeRepoPath;
+				return editorTabsStore.getVisibleIds(currentBranchKey() ?? `${repo}|`);
+			};
+			const filePath = "/external/filter.py";
+			repositoriesStore.setActive("/first");
+			openTerminalFilePath(filePath);
+			const first = editorTabsStore.getActive()!.id;
+			expect(visible()).toEqual([first]);
+
+			// An inactive tab must pass the same scope check used on a repo switch.
+			editorTabsStore.setActive(null);
+			repositoriesStore.setActive("/second");
+			expect(visible()).toEqual([]);
+			openTerminalFilePath(filePath);
+			const second = editorTabsStore.getActive()!.id;
+			expect(visible()).toEqual([second]);
+
+			editorTabsStore.setActive(null);
+			repositoriesStore.setActive("/first");
+			expect(visible()).toEqual([first]);
 		});
 	});
 

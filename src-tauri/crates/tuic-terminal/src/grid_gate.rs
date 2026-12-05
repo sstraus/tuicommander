@@ -230,7 +230,7 @@ pub struct GridWatchFrame {
     /// can be delivered to the desktop and to nobody here, and a reader that
     /// treated the two as one number would see a gap where none exists.
     pub order: u64,
-    pub frame: Vec<u8>,
+    pub frame: bytes::Bytes,
 }
 
 /// Claim `order` and update the latest frame when bytes are present.
@@ -253,7 +253,7 @@ pub fn claim_grid_frame(
     slot.order = order;
     if let Some(bytes) = frame {
         slot.seq += 1;
-        slot.frame = bytes;
+        slot.frame = bytes.into();
     }
     FrameOrder::Newest
 }
@@ -269,7 +269,7 @@ pub fn claim_grid_frame(
 /// compares against to tell a delta from a gap, and rewinding it would make the
 /// next real frame look like a replay.
 pub fn release_grid_frame(slot: &mut GridWatchFrame) {
-    slot.frame.clear();
+    slot.frame = bytes::Bytes::new();
 }
 
 /// Did the watch channel drop frames between `last_seq` and `seq`?
@@ -522,7 +522,7 @@ mod tests {
             FrameOrder::Stale,
             "an order claimed by the other transport must still reject an older frame"
         );
-        assert_eq!(tx.frame, [] as [u8; 0]);
+        assert!(tx.frame.is_empty());
     }
 
     #[test]

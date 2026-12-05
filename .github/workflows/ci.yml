@@ -6,7 +6,6 @@ on:
     branches:
       - main
       - 'release/**'
-      - 'fix/release-*-public'
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -109,6 +108,12 @@ jobs:
       - name: Remote daemon release workflow contracts
         run: python3 .github/workflows/tests/test-remote-daemon-release.py
 
+      - name: Discord changelog workflow contracts
+        run: python3 .github/workflows/tests/test-discord-changelog.py
+
+      - name: Nightly cleanup rerun workflow contracts
+        run: python3 .github/workflows/tests/test-nightly-release-cleanup.py
+
       - name: Linux desktop release workflow contracts
         run: |
           python3 .github/workflows/tests/test-linux-desktop-release.py
@@ -185,8 +190,7 @@ jobs:
 
   # Always runs: clippy + tests on Linux (fastest, catches most issues)
   rust:
-    # Leave headroom for cold builds and the post-job cache upload.
-    timeout-minutes: 80
+    timeout-minutes: 60
     name: Rust (Linux-x64)
     runs-on: ubuntu-22.04
     steps:
@@ -388,8 +392,7 @@ jobs:
   # - Windows: this compile check is CPU-only; releases add --features vulkan.
   #   CUDA support is optional (add Jimver/cuda-toolkit + --features cuda if needed).
   rust-cross:
-    # Separate macOS checks from the full native suite so each has its own budget.
-    timeout-minutes: ${{ matrix.timeout }}
+    timeout-minutes: 90
     name: Rust (${{ matrix.label }})
     # Runs on pull_request too, not just push. Gating it on push meant macOS and
     # Windows breakage was only ever discovered after a merge to main.
@@ -399,18 +402,21 @@ jobs:
         include:
           - platform: macos-latest
             label: macOS-ARM
-            lane: tests
-            timeout: 120
-          - platform: macos-latest
-            label: macOS-ARM Clippy
-            lane: checks
-            timeout: 60
           - platform: windows-latest
             label: Windows-x64
-            lane: all
-            timeout: 120
 
     runs-on: ${{ matrix.platform }}
+    # Use the same compiler cache and native flags for the early checks,
+    # Clippy, and test builds. Feature and profile differences still apply.
+    env:
+      SCCACHE_GHA_ENABLED: 'true'
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: '0'
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+      # Git Bash converts /Z7 into a Windows path before native Cargo.
+      CMAKE_C_FLAGS: ${{ matrix.label == 'macOS-ARM' && '-march=armv8.4-a' || '-Z7' }}
+      CMAKE_CXX_FLAGS: ${{ matrix.label == 'macOS-ARM' && '-march=armv8.4-a' || '-Z7' }}
     steps:
       # Git for Windows defaults to core.autocrlf=true, which rewrites every
       # checked-out file to CRLF. The suite compares file bytes it wrote itself
@@ -419,7 +425,7 @@ jobs:
       # checkout, because the test fixtures create their own repositories in
       # temp directories, which no .gitattributes of ours would reach.
       - name: Keep line endings verbatim (Windows)
-        if: matrix.label == 'Windows-x64'
+        if: matrix.platform == 'windows-latest'
         shell: bash
         run: git config --global core.autocrlf false
 
@@ -429,6 +435,15 @@ jobs:
           # See the rust job: include_str! reaches into the `plugins` submodule.
           submodules: recursive
 
+      # MSVC 14.52 (VS 18) rejects any Clang older than 22 with a static_assert
+      # (STL1000) in yvals_core.h, so bindgen's libclang parse of the
+      # webrtc-audio-processing headers fails. bindgen only reads declarations:
+      # use MSVC's documented opt-out for that check.
+      - name: Let bindgen parse the VS 18 STL (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: bash
+        run: echo "BINDGEN_EXTRA_CLANG_ARGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" >> "$GITHUB_ENV"
+
       # Keep the Windows build/target dir short (C:/t): whisper.cpp's nested
       # CMake TryCompile paths can exceed the 260-char MAX_PATH that MSBuild's
       # FileTracker enforces (it ignores LongPathsEnabled). The bundled WebRTC
@@ -436,15 +451,9 @@ jobs:
       # hashtablez_sampler_force_weak_definition.cc resolves one character past
       # 260 from the meson build dir under a normal target path.
       - name: Short CARGO_TARGET_DIR (Windows)
-        if: matrix.label == 'Windows-x64'
+        if: matrix.platform == 'windows-latest'
         shell: bash
         run: echo "CARGO_TARGET_DIR=C:/t" >> $GITHUB_ENV
-
-      # VS 2026's STL requires Clang 22. Bindgen loads libclang, not clang.exe.
-      - name: Install LLVM 22 for bindgen (Windows)
-        if: matrix.label == 'Windows-x64'
-        shell: pwsh
-        run: ./.github/scripts/install-ci-llvm.ps1
 
       - uses: actions/setup-python@v5
         with:
@@ -476,17 +485,15 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
-          key: ${{ matrix.lane == 'checks' && 'macos-checks' || '' }}
           # On Windows the real target dir is CARGO_TARGET_DIR=C:/t (MAX_PATH workaround).
           # rust-cache's `workspaces` input joins target with root, so it can't point at
           # an absolute path — use `cache-directories` instead.
-          cache-directories: ${{ matrix.label == 'Windows-x64' && 'C:/t' || '' }}
+          cache-directories: ${{ matrix.platform == 'windows-latest' && 'C:/t' || '' }}
           # A failed/cancelled test run must not discard an hour of compilation.
           # sccache cannot cache linked test/binary targets; retain C:/t too.
-          cache-on-failure: ${{ matrix.label == 'Windows-x64' }}
+          cache-on-failure: ${{ matrix.platform == 'windows-latest' }}
 
       - name: Install nextest
-        if: matrix.lane != 'checks'
         uses: taiki-e/install-action@nextest
 
       # A restored Windows build cache (C:/t) may hold a CMakeCache.txt from an
@@ -496,7 +503,7 @@ jobs:
       # reconfigures against the current toolchain (sccache still caches the
       # actual compiles, so the rebuild cost is minimal).
       - name: Clear stale CMake cache (Windows)
-        if: matrix.label == 'Windows-x64'
+        if: matrix.platform == 'windows-latest'
         shell: pwsh
         run: |
           if (Test-Path C:/t) {
@@ -526,48 +533,28 @@ jobs:
           fi
 
       - name: Desktop frontend embedding
-        if: matrix.lane != 'tests'
         shell: bash
         run: bash scripts/check-desktop-embedding.sh
 
       - name: Windows library compile check
-        if: matrix.label == 'Windows-x64'
+        if: matrix.platform == 'windows-latest'
         # Reject platform-only source errors before building test targets.
         run: cargo check --locked --manifest-path src-tauri/Cargo.toml --lib --target x86_64-pc-windows-msvc
 
       - name: Clippy
-        if: matrix.lane != 'tests'
         working-directory: src-tauri
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-          CARGO_INCREMENTAL: "0"
-          CMAKE_C_COMPILER_LAUNCHER: "sccache"
-          CMAKE_CXX_COMPILER_LAUNCHER: "sccache"
-          # Use -Z7: Git Bash converts /Z7 into a Windows path before native Cargo.
-          CMAKE_C_FLAGS: ${{ matrix.platform == 'macos-latest' && '-march=armv8.4-a' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
-          CMAKE_CXX_FLAGS: ${{ matrix.platform == 'macos-latest' && '-march=armv8.4-a' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
         # bm25 is a vendored third-party patch (patches/bm25): not ours to lint.
         run: cargo clippy --workspace --exclude bm25 --all-targets --features dictation -- -D warnings
 
       # Windows runs the suite too. It used to be skipped, which is why Windows
       # regressions only ever surfaced in a user's build.
       - name: Tests
-        if: matrix.lane != 'checks'
         working-directory: src-tauri
         env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-          CARGO_INCREMENTAL: "0"
           # Windows d27aa1739 spent 45m36s compiling tests before the fixture
           # setup rebuilt dev for 18m15s. As on macOS, skip optimizing workspace
           # harnesses; Cargo.toml keeps dependencies and tuic-terminal at O1.
           CARGO_PROFILE_TEST_OPT_LEVEL: "0"
           # The setup build must share nextest's profile and feature graph.
           TUIC_FIXTURE_FEATURES: dictation,test-fixtures
-          CMAKE_C_COMPILER_LAUNCHER: "sccache"
-          CMAKE_CXX_COMPILER_LAUNCHER: "sccache"
-          # Use -Z7: Git Bash converts /Z7 into a Windows path before native Cargo.
-          CMAKE_C_FLAGS: ${{ matrix.platform == 'macos-latest' && '-march=armv8.4-a' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
-          CMAKE_CXX_FLAGS: ${{ matrix.platform == 'macos-latest' && '-march=armv8.4-a' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
         run: bash ../scripts/with-test-tmp.sh cargo nextest run --workspace --features dictation,test-fixtures --profile ci

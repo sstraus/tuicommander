@@ -18,10 +18,11 @@ export interface IdeasPanelProps {
 	visible: boolean;
 	repoPath: string | null;
 	onClose: () => void;
-	onSendToTerminal: (text: string) => void;
+	/** Returning false, or a promise of false, means nothing was sent: the idea is then not marked as used. */
+	onSendToTerminal: (text: string) => unknown;
 	/** Leave the idea in the agent's Compose queue instead of typing it now.
 	 *  Absent when the host cannot queue (no agent session). */
-	onQueueToTerminal?: (text: string) => void;
+	onQueueToTerminal?: (text: string) => unknown;
 	mode?: "inline" | "detached";
 }
 
@@ -151,15 +152,16 @@ export const IdeasPanel: Component<IdeasPanelProps> = (props) => {
 		setReassigningId(null);
 	};
 
-	const handleSend = (idea: { text: string; images: string[]; id: string }) => {
-		props.onSendToTerminal(buildTerminalText(idea.text, idea.images));
-		ideasStore.markUsed(idea.id);
+	/** A host that reports `false` refused or failed the delivery: the idea stays unused. */
+	const markUsedUnlessRefused = async (id: string, delivery: unknown) => {
+		if ((await delivery) !== false) ideasStore.markUsed(id);
 	};
 
-	const handleQueue = (idea: { text: string; images: string[]; id: string }) => {
-		props.onQueueToTerminal?.(buildTerminalText(idea.text, idea.images));
-		ideasStore.markUsed(idea.id);
-	};
+	const handleSend = (idea: { text: string; images: string[]; id: string }) =>
+		markUsedUnlessRefused(idea.id, props.onSendToTerminal(buildTerminalText(idea.text, idea.images)));
+
+	const handleQueue = (idea: { text: string; images: string[]; id: string }) =>
+		markUsedUnlessRefused(idea.id, props.onQueueToTerminal?.(buildTerminalText(idea.text, idea.images)));
 
 	return (
 		<div id="notes-panel" class={cx(s.panel, mode() === "detached" && s.detached, !props.visible && s.hidden)}>

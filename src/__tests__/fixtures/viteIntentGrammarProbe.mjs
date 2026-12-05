@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, loadConfigFromFile, transformWithOxc } from "vite";
@@ -11,7 +11,10 @@ const grammarPath = "src-tauri/crates/tuic-terminal/src/intent_marker.json";
 // outside the checkout (the temp dir).
 const scratchRoot = testTmpRoot();
 mkdirSync(scratchRoot, { recursive: true });
-const scratch = mkdtempSync(join(scratchRoot, "vite-intent-"));
+// The watcher reports real paths: on macOS the OS temp dir is /var/folders/..., a
+// symlink to /private/var/..., and the unresolved name never matches the grammar's
+// `add` event, so the probe waited until its caller killed it (#3184-1edf).
+const scratch = realpathSync(mkdtempSync(join(scratchRoot, "vite-intent-")));
 let server;
 try {
 	const loaded = await loadConfigFromFile({ command: "serve", mode: "development" }, join(repo, "vite.config.ts"));

@@ -3,6 +3,33 @@ use super::SubscriptionKey;
 use std::path::Path;
 use std::sync::Arc;
 
+/// Include host-default CLI accounts even when their agents are not running.
+pub(super) fn host_keys() -> Vec<SubscriptionKey> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let home = home.to_string_lossy();
+    let overrides = [
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "GROK_HOME",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+    ];
+    let values = overrides.map(|name| std::env::var(name).ok());
+    let mut env = vec![("HOME", home.as_ref())];
+    env.extend(
+        overrides
+            .into_iter()
+            .zip(values.iter())
+            .filter_map(|(name, value)| value.as_deref().map(|value| (name, value))),
+    );
+    ["claude", "codex", "grok"]
+        .into_iter()
+        .filter_map(|agent| resolve(agent, &env, None, None))
+        .collect()
+}
+
 pub(super) fn resolve(
     agent: &str,
     env: &[(&str, &str)],
@@ -136,12 +163,13 @@ mod ego_account_tests {
         let session = "0198c7f4-9c1f-7a2b-8c3d-4e5f60718293";
         let directory = home.path().join("sessions").join(session);
         std::fs::create_dir_all(&directory).unwrap();
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "read -r line"])
-            .env("EGO_HOME", home.path())
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child =
+            std::process::Command::new(crate::test_support::env_readable_system_binary("bash"))
+                .args(["-c", "read -r line"])
+                .env("EGO_HOME", home.path())
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
         // The shell blocks on its owned stdin; no timing sleeps or live ego data.
         let pid = child.id();
         let lease = directory.join("lease");
@@ -238,7 +266,7 @@ fn log_binding_failure(session_id: &str, agent: &str, reason: &str) {
 /// Reconcile only live PTY agents. A missing process/environment is not a
 /// license to substitute the host's credentials.
 pub(super) async fn reconcile(state: Arc<crate::AppState>) {
-    let snapshot: Vec<(String, Option<String>)> = state
+    let snapshot: Vec<_> = state
         .session_maps
         .session_states
         .iter()
