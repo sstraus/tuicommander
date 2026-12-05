@@ -1,4 +1,5 @@
 import { type Component, createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
+import defaultInstructions from "../../../data/ai-chat-instructions.txt?raw";
 import { t } from "../../../i18n";
 import { type EgoCliClient, egoCli } from "../../../services/egoCli";
 import { startEgoLogin } from "../../../services/egoLogin";
@@ -11,6 +12,7 @@ import { asEgoCliError } from "../../../types/ego";
 import { Button } from "../../ui/Button";
 import { Select } from "../../ui/Select";
 import { Textarea } from "../../ui/Textarea";
+import { SettingField } from "../fields/SettingField";
 import s from "../Settings.module.css";
 import { ListRow, SectionCard, SettingPageHeader, SettingRow } from "../SettingsPrimitives";
 import layout from "./AiChatTab.module.css";
@@ -296,30 +298,33 @@ export const AiChatTab: Component<{
 				</Show>
 			</SectionCard>
 			<SectionCard title="Chat behavior">
-				<SettingRow
+				<details class={layout.promptDefaults}>
+					<summary>Built-in instructions</summary>
+					<pre>{defaultInstructions.trim()}</pre>
+				</details>
+				<SettingField
 					label="Master prompt"
-					hint="Extra instructions for new AI Chat conversations. Added to the existing TUIC rules. Leave empty for no extra instructions. Maximum 8192 UTF-8 bytes."
+					data-setting-id="app.ai_chat_master_prompt"
+					hint="Optional instructions for new conversations. These are added after the built-in instructions. Maximum 8192 UTF-8 bytes."
+					error={
+						promptError()
+							? "Master prompt must be at most 8192 UTF-8 bytes and must not contain NUL characters. This edit was not saved."
+							: undefined
+					}
 				>
-					{(id, descriptionId) => (
-						<div>
-							<Textarea
-								id={id}
-								data-setting-id="app.ai_chat_master_prompt"
-								aria-describedby={descriptionId()}
-								aria-invalid={promptError()}
-								rows={6}
-								value={settingsStore.state.aiChatMasterPrompt}
-								onInput={(event) => setPromptError(!settingsStore.setAiChatMasterPrompt(event.currentTarget.value))}
-							/>
-							<Show when={promptError()}>
-								<p class={s.warning} role="alert">
-									Master prompt must be at most 8192 UTF-8 bytes and must not contain NUL characters. This edit was not
-									saved.
-								</p>
-							</Show>
-						</div>
+					{(id, _hintId, descriptionId) => (
+						<Textarea
+							id={id}
+							data-setting-id="app.ai_chat_master_prompt"
+							class={layout.promptEditor}
+							aria-describedby={descriptionId()}
+							aria-invalid={promptError()}
+							rows={10}
+							value={settingsStore.state.aiChatMasterPrompt}
+							onInput={(event) => setPromptError(!settingsStore.setAiChatMasterPrompt(event.currentTarget.value))}
+						/>
 					)}
-				</SettingRow>
+				</SettingField>
 			</SectionCard>
 			<EgoPerimeterSection />
 		</div>

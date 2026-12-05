@@ -133,11 +133,14 @@ fn batch_query_viewer_is_not_cross_contaminated() {
 // (b) Token candidate fallback ORDER (pure seam)
 // ---------------------------------------------------------------------------
 
+// Catches: the opt-in gh CLI token ranking above an env token, or below the OAuth
+// token it exists to replace for org-restricted repositories (#3165-147e).
 #[test]
-fn candidate_order_is_env_env_oauth() {
+fn candidate_order_is_env_env_ghcli_oauth() {
     let got = github_auth::order_token_candidates(
         Some("gh".into()),
         Some("github".into()),
+        Some("ghcli".into()),
         Some("oauth".into()),
     );
     assert_eq!(
@@ -145,6 +148,7 @@ fn candidate_order_is_env_env_oauth() {
         vec![
             ("gh".to_string(), TokenSource::Env),
             ("github".to_string(), TokenSource::Env),
+            ("ghcli".to_string(), TokenSource::GhCli),
             ("oauth".to_string(), TokenSource::OAuth),
         ]
     );
@@ -156,6 +160,7 @@ fn candidate_order_dedupes_by_value_keeping_earliest() {
     let got = github_auth::order_token_candidates(
         Some("same".into()),
         Some("same".into()),
+        None,
         Some("other".into()),
     );
     assert_eq!(
@@ -169,14 +174,18 @@ fn candidate_order_dedupes_by_value_keeping_earliest() {
 
 #[test]
 fn candidate_order_collapses_identical_across_all_sources() {
-    let got =
-        github_auth::order_token_candidates(Some("x".into()), Some("x".into()), Some("x".into()));
+    let got = github_auth::order_token_candidates(
+        Some("x".into()),
+        Some("x".into()),
+        Some("x".into()),
+        Some("x".into()),
+    );
     assert_eq!(got, vec![("x".to_string(), TokenSource::Env)]);
 }
 
 #[test]
 fn candidate_order_empty_when_no_sources() {
-    let got = github_auth::order_token_candidates(None, None, None);
+    let got = github_auth::order_token_candidates(None, None, None, None);
     assert_eq!(
         got,
         [] as [(std::string::String, tuic_git::github_auth::TokenSource); 0]

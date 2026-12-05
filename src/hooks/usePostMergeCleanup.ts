@@ -11,6 +11,8 @@ export interface CleanupConfig {
 	 *  operation touching two different objects takes two parameters (#726-5ac7). */
 	workspaceId: string;
 	branchName: string;
+	/** Fork pull request: `origin/<branchName>` is not the PR's branch, so it is never deleted. */
+	isCrossRepository?: boolean;
 	baseBranch: string;
 	steps: { id: StepId; checked: boolean }[];
 	onStepStart: (id: StepId) => void;
@@ -25,8 +27,9 @@ export interface CleanupConfig {
 	unstash?: boolean;
 }
 
-/** Execute post-merge cleanup steps sequentially via Rust backend commands. */
-export async function executeCleanup(config: CleanupConfig): Promise<void> {
+/** Execute post-merge cleanup steps sequentially via Rust backend commands.
+ *  Resolves true when no step failed, so a caller can keep the dialog open to show the errors. */
+export async function executeCleanup(config: CleanupConfig): Promise<boolean> {
 	const { repoPath, workspaceId, branchName, baseBranch, steps, onStepStart, onStepDone } = config;
 	let didDeleteLocal = false;
 	let hadError = false;
@@ -42,6 +45,7 @@ export async function executeCleanup(config: CleanupConfig): Promise<void> {
 
 	for (const step of steps) {
 		if (!step.checked) continue;
+		if (step.id === "delete-remote" && config.isCrossRepository) continue;
 		if (hadError) break;
 
 		onStepStart(step.id);
@@ -161,4 +165,5 @@ export async function executeCleanup(config: CleanupConfig): Promise<void> {
 		removeWorktreeWorkspace(repoPath, workspaceId);
 	}
 	repositoriesStore.bumpGitRevision(repoPath);
+	return !hadError;
 }

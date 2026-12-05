@@ -170,9 +170,24 @@ pub(super) async fn repo_merged_branches(
     let path = q.path;
     // Coalesced + cached load (same cache + TTL as the Tauri command).
     let cache = state.git_cache.merged_branches.clone();
+    #[cfg(all(test, target_os = "macos"))]
+    let probe = state
+        .git_cache
+        .fanout_probe
+        .as_ref()
+        .filter(|probe| probe.matches(&path))
+        .cloned();
+    #[cfg(all(test, target_os = "macos"))]
+    if let Some(probe) = &probe {
+        probe.merged_branches.record_request();
+    }
     let p = path.clone();
     match tokio::task::spawn_blocking(move || {
         cache.try_get_with(p.clone(), || {
+            #[cfg(all(test, target_os = "macos"))]
+            if let Some(probe) = &probe {
+                probe.merged_branches.record_load();
+            }
             crate::git::get_merged_branches_impl(std::path::Path::new(&p)).map(std::sync::Arc::new)
         })
     })

@@ -24,7 +24,6 @@ vi.mock("../../hooks/usePty", () => ({
 		resize,
 		sendCommand,
 		close: vi.fn(),
-		getKittyFlags: vi.fn().mockResolvedValue(0),
 	}),
 }));
 vi.mock("../../transport", async (importOriginal) => ({

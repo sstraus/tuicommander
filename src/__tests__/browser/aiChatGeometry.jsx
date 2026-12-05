@@ -31,7 +31,7 @@ const entries = [
   { id: 'notice', kind: 'notice', text: 'Review the result', action: { kind: 'open_result', path: '/geometry/result.md' } },
 ];
 const interactions = [
-  { kind: 'permission', requestId: 'permission', request: { toolCall: { title: 'Permission geometry' }, options: [{ optionId: 'allow', name: 'Allow once', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] } },
+  { kind: 'permission', requestId: 'permission', request: { title: 'Permission geometry', options: [{ optionId: 'allow', name: 'Allow once', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] } },
   { kind: 'elicitation', requestId: 'form', request: { mode: 'form', message: 'Form geometry', requestedSchema: { type: 'object', properties: { name: { type: 'string', title: 'Name' }, amount: { type: 'number', title: 'Amount' }, enabled: { type: 'boolean', title: 'Enabled' }, choice: { type: 'string', title: 'Choice', enum: ['one', 'two'] } } } } },
 ];
 aiChatDraft.activate('geometry-chat');

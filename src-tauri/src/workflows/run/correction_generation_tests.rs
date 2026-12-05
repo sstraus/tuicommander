@@ -110,6 +110,7 @@ fn correction_stale_effect_settles_without_advancing_old_generation() {
             resources: ["correction-resource".into()].into(),
             approval: None,
             model_tools: None,
+            hold_resources_for_run: false,
         },
     )
     .unwrap();

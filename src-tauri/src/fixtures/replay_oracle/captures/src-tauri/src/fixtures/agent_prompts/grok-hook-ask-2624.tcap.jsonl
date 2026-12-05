@@ -27,6 +27,7 @@
 {"record":25,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":true}}
 {"record":26,"event":{"type":"status-line","task_name":"Waiting for response","full_line":"⠙ Waiting for response… 0.0s                                                                           0.0s [stop]","time_info":null,"token_info":null,"_turn_epoch":0}}
 {"record":26,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":true}}
+{"record":27,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
 {"record":27,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":true}}
 {"record":28,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":true}}
 {"record":29,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":true}}
@@ -71,6 +72,7 @@
 {"record":68,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":true}}
 {"record":69,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":true}}
 {"record":70,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":true}}
+{"record":71,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
 {"record":71,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":true}}
 {"record":72,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":true}}
 {"record":73,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":true}}
@@ -179,7 +181,8 @@
 {"record":170,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which colour do you prefer?","confident":true,"last_question":"Which colour do you prefer?","choice_sig":null,"fullscreen":true}}
 {"record":171,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which colour do you prefer?","confident":true,"last_question":"Which colour do you prefer?","choice_sig":null,"fullscreen":true}}
 {"record":172,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which colour do you prefer?","confident":true,"last_question":"Which colour do you prefer?","choice_sig":null,"fullscreen":true}}
+{"record":173,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
 {"record":173,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which colour do you prefer?","confident":true,"last_question":"Which colour do you prefer?","choice_sig":null,"fullscreen":true}}
 {"record":174,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which colour do you prefer?","confident":true,"last_question":"Which colour do you prefer?","choice_sig":null,"fullscreen":true}}
 {"record":175,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which colour do you prefer?","confident":true,"last_question":"Which colour do you prefer?","choice_sig":null,"fullscreen":true}}
-{"ring_len":33866}
+{"ring_len":33870}

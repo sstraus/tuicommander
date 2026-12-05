@@ -88,6 +88,7 @@ impl NeutralHost for Host {
     ) -> Result<super::neutral_effects::EffectPreparation, String> {
         Ok(super::neutral_effects::EffectPreparation {
             model_tools: None,
+            hold_resources_for_run: false,
             mutation: false,
             resources: Default::default(),
             approval: None,
@@ -493,6 +494,7 @@ pub(super) fn subflow_fixture_with_ancestor(
                 loops: BTreeMap::new(),
                 forks: BTreeMap::new(),
                 subflows: Vec::new(),
+                end_output_bindings: BTreeMap::new(),
                 output_bindings: BTreeMap::from([
                     (
                         "next".into(),

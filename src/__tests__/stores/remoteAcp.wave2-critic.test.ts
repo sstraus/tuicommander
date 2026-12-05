@@ -24,7 +24,7 @@ it("retains a remote permission refresh when a card arrives before the response"
 			sessionId: "chat-1",
 			request: {
 				sessionId: "chat-1",
-				toolCall: { title: "Run tests" },
+				title: "Run tests",
 				options: [{ optionId: "allow", name: "Allow", kind: "allow_once" as const }],
 			},
 		},

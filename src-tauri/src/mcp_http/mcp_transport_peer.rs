@@ -772,6 +772,31 @@ pub(super) fn call_session_context(
     Some(format!("managed-call:{peer}"))
 }
 
+/// Peers whose registered name contains the unresolved recipient, or is contained
+/// in it, so the repair needs no separate `list_peers` call. The same rows
+/// `list_peers` shows; at most five.
+fn recipient_candidates(state: &AppState, requested: &str) -> Vec<serde_json::Value> {
+    const MAX_CANDIDATES: usize = 5;
+    let wanted = requested.trim().to_lowercase();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let mut rows: Vec<(String, String)> = state
+        .peer_agents
+        .iter()
+        .filter(|entry| {
+            let name = entry.value().name.to_lowercase();
+            !name.is_empty() && (name.contains(&wanted) || wanted.contains(&name))
+        })
+        .map(|entry| (entry.value().name.clone(), entry.key().clone()))
+        .collect();
+    rows.sort();
+    rows.into_iter()
+        .take(MAX_CANDIDATES)
+        .map(|(name, tuic_session)| serde_json::json!({"to": tuic_session, "name": name}))
+        .collect()
+}
+
 /// Missing identity is not an argument typo. Repeating unchanged inbox/register
 /// calls cannot repair host context; callers must stop until that context changes.
 fn missing_identity_context(mcp_session_id: Option<&str>) -> serde_json::Value {
@@ -813,6 +838,7 @@ pub(super) fn refresh_mcp_session(
                     last_activity: std::time::Instant::now(),
                     is_claude_code,
                     requires_meta_tools: false,
+                    client_kind: None,
                     has_sse_stream: false,
                     sse_generation: 0,
                     repo_path: None,
@@ -1258,6 +1284,84 @@ pub(crate) async fn local_peer_call_with_message_id(
     }
 }
 
+/// A tracked reply commits before the advisory inbox notification. Receipt replay
+/// never sends a second wake. Restart reconciliation of a committed-but-notified
+/// receipt belongs to the tracked request observer, not to ordinary mail retry.
+fn accept_tracked_reply(
+    state: &AppState,
+    address: &str,
+    mut msg: crate::state::AgentMessage,
+) -> Result<serde_json::Value, String> {
+    use crate::agent_report::ReportState;
+    use crate::tracked_delegation as tracked;
+    use serde_json::json;
+
+    let ids: Vec<_> = address.split(':').collect();
+    let [request_id, attempt_id, receipt_id] = ids.as_slice() else {
+        return Err("Expected tracked-request:<request UUID>:<attempt UUID>:<receipt UUID>".into());
+    };
+    if ids.iter().any(|id| uuid::Uuid::parse_str(id).is_err()) {
+        return Err("Tracked reply IDs must be UUIDs".into());
+    }
+    let report = msg
+        .report
+        .as_ref()
+        .ok_or("Tracked reply requires a typed report")?;
+    let question = report.question.is_some();
+    if !question
+        && !matches!(
+            report.state,
+            ReportState::Ready | ReportState::Blocked | ReportState::Failed
+        )
+    {
+        return Err("Tracked reply must be a question or a ready/blocked/failed report".into());
+    }
+    let handle = tracked::Handle {
+        request_id: request_id.to_string(),
+        attempt_id: attempt_id.to_string(),
+    };
+    let mut db = crate::db::open(&state.data_dir.join(crate::db::MAIL_DB))?;
+    tracked::initialize(&db).map_err(|error| error.to_string())?;
+    let requester = tracked::reply_destination(&db, &msg.from_tuic_session, &handle)
+        .map_err(|error| error.to_string())?;
+    // Preserve the typed report and body in the durable receipt, including options
+    // and artifacts. A retry changing either is a conflict, not the same reply.
+    let payload = json!({"message":msg.content,"report":report}).to_string();
+    let receipt_id = uuid::Uuid::parse_str(receipt_id)
+        .expect("checked UUID")
+        .to_string();
+    let reply = if question {
+        tracked::Reply::Question(&payload)
+    } else {
+        tracked::Reply::Report(&payload)
+    };
+    let outcome = tracked::receive(
+        &mut db,
+        &msg.from_tuic_session,
+        &handle,
+        &receipt_id,
+        reply,
+        i64::try_from(msg.timestamp).unwrap_or(i64::MAX),
+    )
+    .map_err(|error| error.to_string())?;
+    let message_id = format!("tracked-reply:{}:{receipt_id}", handle.attempt_id);
+    let outcome = match outcome {
+        tracked::ReceiptOutcome::QuestionRecorded | tracked::ReceiptOutcome::ReportRecorded => {
+            msg.id = message_id.clone();
+            // Do not let an obligation-specific reply alter global peer report/hold state.
+            state.store_agent_inbox(&requester, msg);
+            if question {
+                "question_recorded"
+            } else {
+                "report_recorded"
+            }
+        }
+        tracked::ReceiptOutcome::Duplicate => "duplicate",
+        tracked::ReceiptOutcome::LateReportRecorded => "late_report_recorded",
+    };
+    Ok(json!({"message_id":message_id,"outcome":outcome,"delivery_path":"tracked_ledger"}))
+}
+
 /// Resolve the reserved role address from managed ancestry, then repository scope.
 /// Names are not roles: a peer named "orchestrator" cannot capture this address.
 fn resolve_orchestrator_recipient(
@@ -1380,6 +1484,63 @@ pub(super) async fn webhook_send(
         handle_messaging_with_message_id(&state, &args, None, None, Some(WEBHOOK_SENDER))
     })
     .await
+}
+
+/// The human replies to a recorded identity; names and focused repositories are
+/// never recipient selectors here. Reuse normal mail and its message-id dedup.
+pub(crate) fn progress_reply_mail(
+    state: &Arc<AppState>,
+    author: Option<&str>,
+    pty: Option<&str>,
+    message: &str,
+    message_id: &str,
+) -> Result<crate::progress::ProgressReplyDelivery, String> {
+    if !state.config.read().mcp_capabilities.allows("agent", None) {
+        return Err("Tool 'agent' is disabled by configuration".into());
+    }
+    let author = author.ok_or("progress reply author is unavailable")?;
+    // A resumed author keeps its identity but can have a new terminal address.
+    if pty.is_some_and(|pty| !state.session_maps.sessions.contains_key(pty))
+        && state.live_pty_for_peer(author).is_none()
+    {
+        return Err("progress reply author terminal is closed".into());
+    }
+    if !state.peer_agents.contains_key(author) {
+        return Err("progress reply author is no longer registered".into());
+    }
+    let recipient = author.to_string();
+    if state.live_pty_for_peer(&recipient).is_none()
+        && crate::session_wake::retained(&recipient)?.is_some()
+    {
+        return Err("progress reply author terminal is closed".into());
+    }
+    let result = handle_messaging_with_message_id(
+        state,
+        &serde_json::json!({
+            "action": "send", "to": recipient, "message": message, "urgency": "normal"
+        }),
+        None,
+        Some(message_id),
+        Some("user"),
+    );
+    if let Some(error) = result.get("error") {
+        return Err(error
+            .as_str()
+            .unwrap_or("progress reply delivery failed")
+            .to_string());
+    }
+    if result
+        .get("message_id")
+        .and_then(|id| id.as_str())
+        .is_none()
+    {
+        return Err("progress reply was not accepted by the recipient inbox".into());
+    }
+    Ok(if result["delivered"].as_bool() == Some(true) {
+        crate::progress::ProgressReplyDelivery::Delivered
+    } else {
+        crate::progress::ProgressReplyDelivery::Queued
+    })
 }
 
 fn handle_messaging_with_message_id(
@@ -1555,17 +1716,17 @@ fn handle_messaging_with_message_id(
             // implying the peer is addressable in the usual sense. That silence is
             // how a self-registered identity with no PTY (headerless bridge, agent
             // launched outside TUIC, invented UUID) ended up losing every reply.
-            let has_terminal = state.live_pty_for_peer(&tuic_session).is_some();
-            let has_managed_lifecycle = state
-                .live_pty_for_peer(&tuic_session)
-                .and_then(|session_id| {
-                    state
-                        .session_maps
-                        .session_states
-                        .get(&session_id)
-                        .map(|session| session.agent_type.is_some())
-                })
-                .unwrap_or(false);
+            let live_pty = state.live_pty_for_peer(&tuic_session);
+            let has_terminal = live_pty.is_some();
+            let agent_type = live_pty.and_then(|session_id| {
+                state
+                    .session_maps
+                    .session_states
+                    .get(&session_id)
+                    .and_then(|session| session.agent_type.clone())
+            });
+            let has_managed_lifecycle =
+                matches!(agent_type.as_deref(), Some(agent) if agent != "codex");
             let wake_capability = if orchestrator && has_managed_lifecycle {
                 "managed_pty_lifecycle"
             } else {
@@ -1582,6 +1743,8 @@ fn handle_messaging_with_message_id(
                 "mail_wake": wake_capability,
                 "identity": if !has_terminal {
                     "This identity has NO terminal behind it: nothing can be typed into it and no message can wake it. Incoming mail only lands in your inbox, so you MUST consume it yourself — `agent action=wait` (blocking) or `agent action=inbox`. To be reachable through a terminal, run inside a TUIC-managed PTY so the bridge asserts its $TUIC_SESSION, or let TUIC spawn you with agent action=spawn."
+                } else if agent_type.as_deref() == Some("codex") {
+                    "This identity has a managed Codex terminal, but incoming mail does not wake or type into it. Read mail with `agent action=wait` or `agent action=inbox`."
                 } else if generated_identity {
                     "This headerless caller now has an MCP-scoped UUID. It is stable for this MCP connection. Supply an explicit UUID on a future connection when cross-reconnect identity stability is required."
                 } else {
@@ -1592,7 +1755,7 @@ fn handle_messaging_with_message_id(
                     "spawn_isolated": "repo action=worktree_create path=<repo> branch=<name> spawn_session=true — worktree + PTY in one call.",
                     "monitor": "Use blocking waits instead of polling: agent action=wait (wakes on new mail; the cursor is kept server-side) or session action=wait session_id=<id> until=idle|exited. Task results arrive through agent send/inbox. Use session output only as an anomaly fallback when a child failed to send.",
                     "auto_state_change": "Spawned peers auto-post state only: {type:state_change, state:idle|completed|exited|awaiting_input, session_id, exit_code?, prompt?}. This is not task output. awaiting_input means the child hit an interactive prompt and is parked with nobody at its keyboard — it will NOT progress until you answer it with session action=input (the `prompt` field carries the question). Every child must report its result or blocker with agent action=send; use session output only when a child anomalously failed to send.",
-                    "send": "agent action=send to=<orchestrator | peer tuic_session | its registered name | its PTY id | that terminal's alias, e.g. tu-1> message=<text, max 64KB> [urgency=normal|urgent|interrupt]. Normal is the default and keeps peer payloads in the inbox. urgency=urgent (interrupt is an alias) forces the shared steer flow: send Esc to a safe working Claude Code, Codex or ego, waits up to 5 seconds for confirmed idle, then submits the full message as one new input (including for an orchestrator). An already idle recipient needs no Esc. A dialog/approval or draft blocks both Esc and payload. Unsupported agents, no PTY and idle timeout stay inbox-only; no busy Enter or ordinary queue fallback. The result adds interrupt_delivered and interrupt_fallback_reason; delivery_path=interrupt_payload_and_inbox means the full input was written, not that the model acted. Interrupted tools can leave partial work; child processes may continue. An active waiter owns delivery and needs no interrupt. A peer explicitly registered with orchestrator=true keeps payloads out of its active turn and composer; managed idle/completed lifecycle, or a confirmed-ready empty composer held working only by background work, may submit one coalesced, payload-free wake instructing `agent action=inbox`. Busy, questioning, partially typed, external without a subscribed ACP inbox, or unknown state stays inbox-only. An active agent wait owns delivery and suppresses that wake. Check `delivered` and `delivery_path` (the only route field); a message reaching the inbox is not delivery.",
+                    "send": "agent action=send to=<orchestrator | peer tuic_session | its registered name | its PTY id | that terminal's alias, e.g. tu-1> message=<text, max 64KB> [urgency=normal|urgent|interrupt]. Normal is the default and keeps peer payloads in the inbox. urgency=urgent (interrupt is an alias) forces the shared steer flow: send Esc to a safe working Claude Code or ego, waits up to 5 seconds for confirmed idle, then submits the full message as one new input (including for an orchestrator). An already idle recipient needs no Esc. A dialog/approval or draft blocks both Esc and payload. Codex mail stays inbox-only unless an active reader takes it; it never wakes or steers the PTY. Unsupported agents, no PTY and idle timeout stay inbox-only; no busy Enter or ordinary queue fallback. The result adds interrupt_delivered and interrupt_fallback_reason; delivery_path=interrupt_payload_and_inbox means the full input was written, not that the model acted. Interrupted tools can leave partial work; child processes may continue. An active waiter owns delivery and needs no interrupt. A peer explicitly registered with orchestrator=true keeps payloads out of its active turn and composer; managed idle/completed lifecycle, or a confirmed-ready empty composer held working only by background work, may submit one coalesced, payload-free wake instructing `agent action=inbox`. Busy, questioning, partially typed, external without a subscribed ACP inbox, or unknown state stays inbox-only. An active agent wait owns delivery and suppresses that wake. Check `delivered` and `delivery_path` (the only route field); a message reaching the inbox is not delivery.",
                     "list_peers": "agent action=list_peers path=<optional filter> — see who else is connected.",
                     "conflict_control": "Use send/inbox to serialize shared-file edits: child sends 'claim <path>', orchestrator replies 'ack'/'deny'; child sends 'release <path>' on commit. Orchestrator is the arbiter — children never ack each other directly.",
                     "script_callback": "Write a script that ends with `tuic notify <your tuic_session> -` (text on stdin; exit 0 only when delivered), hand it to the user to run, and its result reaches you as mail; an idle agent is woken. Example: #!/bin/sh; make check > /tmp/check.log 2>&1; code=$?; { echo \"make check exit $code\"; tail -20 /tmp/check.log; } | tuic notify <your tuic_session> -",
@@ -1722,37 +1885,6 @@ fn handle_messaging_with_message_id(
                     return serde_json::json!({"error": "Action 'send' requires 'to' — the recipient's tuic_session, registered name, the id of the PTY it runs in, or that terminal's alias (e.g. 'tu-1')"});
                 }
             };
-            // Mail is filed under the peer key, so an address that names the
-            // terminal has to be walked back to the peer that owns it — otherwise
-            // "notify tu-1" is a dead letter with a valid-looking address.
-            let retained_to = if requested_to == "orchestrator" {
-                match resolve_orchestrator_recipient(state, mcp_session_id) {
-                    Ok(recipient) => Some(recipient),
-                    Err(error) => return serde_json::json!({"error": error}),
-                }
-            } else {
-                match crate::session_wake::retained(requested_to) {
-                    Ok(record) => record.map(|record| record.tuic_session),
-                    Err(error) => return serde_json::json!({"error": error}),
-                }
-            };
-            let resolved_to = match state
-                .resolve_peer_ref_checked(retained_to.as_deref().unwrap_or(requested_to))
-            {
-                Ok(resolved) => resolved,
-                Err(error) => return serde_json::json!({"error": error}),
-            };
-            let to = resolved_to.as_deref().unwrap_or(requested_to);
-            let keep_open = match args.get("keep_open") {
-                None => None,
-                Some(value) => match value.as_bool() {
-                    Some(value) => Some(value),
-                    None => return serde_json::json!({"error": "keep_open must be a boolean"}),
-                },
-            };
-            if keep_open.is_some() && !state.session_maps.session_parent.contains_key(to) {
-                return serde_json::json!({"error": "keep_open applies only to managed child sessions"});
-            }
             let message = match args["message"].as_str() {
                 Some(s) if !s.is_empty() => s,
                 _ => return serde_json::json!({"error": "Action 'send' requires 'message'"}),
@@ -1812,6 +1944,60 @@ fn handle_messaging_with_message_id(
                 report,
                 delivered_via_channel: false,
             };
+            if let Some(address) = requested_to.strip_prefix("tracked-request:") {
+                if urgent
+                    || args.get("keep_open").is_some()
+                    || forwarded_message_id.is_some()
+                    || system_sender.is_some()
+                {
+                    return serde_json::json!({"error":"Tracked replies require local normal mail from the bound recipient"});
+                }
+                return match accept_tracked_reply(state, address, msg) {
+                    Ok(outcome) => outcome,
+                    Err(error) => serde_json::json!({"error":error}),
+                };
+            }
+            if let Some(attempt) =
+                requested_to.strip_prefix(super::launch_transaction::WORKER_ADDRESS_PREFIX)
+            {
+                return match super::launch_transaction::accept_worker_report(state, attempt, msg) {
+                    Ok(id) => {
+                        serde_json::json!({"message_id":id,"delivered":true,"delivery_path":"workflow_ledger"})
+                    }
+                    Err(error) => serde_json::json!({"error":error}),
+                };
+            }
+            // Mail is filed under the peer key, so an address that names the
+            // terminal has to be walked back to the peer that owns it — otherwise
+            // "notify tu-1" is a dead letter with a valid-looking address.
+            let retained_to = if requested_to == "orchestrator" {
+                match resolve_orchestrator_recipient(state, mcp_session_id) {
+                    Ok(recipient) => Some(recipient),
+                    Err(error) => return serde_json::json!({"error": error}),
+                }
+            } else {
+                match crate::session_wake::retained(requested_to) {
+                    Ok(record) => record.map(|record| record.tuic_session),
+                    Err(error) => return serde_json::json!({"error": error}),
+                }
+            };
+            let resolved_to = match state
+                .resolve_peer_ref_checked(retained_to.as_deref().unwrap_or(requested_to))
+            {
+                Ok(resolved) => resolved,
+                Err(error) => return serde_json::json!({"error": error}),
+            };
+            let to = resolved_to.as_deref().unwrap_or(requested_to);
+            let keep_open = match args.get("keep_open") {
+                None => None,
+                Some(value) => match value.as_bool() {
+                    Some(value) => Some(value),
+                    None => return serde_json::json!({"error": "keep_open must be a boolean"}),
+                },
+            };
+            if keep_open.is_some() && !state.session_maps.session_parent.contains_key(to) {
+                return serde_json::json!({"error": "keep_open applies only to managed child sessions"});
+            }
             let msg_id = msg.id.clone();
 
             // Buffer first, then assign exactly one wake-up owner. Assignment preserves
@@ -1825,9 +2011,13 @@ fn handle_messaging_with_message_id(
             let message_timestamp = {
                 let _bind_guard = PEER_IDENTITY_BIND_LOCK.lock();
                 if !state.peer_agents.contains_key(to) {
-                    return serde_json::json!({"error": format!(
-                        "Recipient '{requested_to}' is not registered — it matched no tuic_session, registered name, PTY id or terminal alias. Use list_peers to find valid targets."
-                    )});
+                    return serde_json::json!({
+                        "error": format!(
+                            "Recipient '{requested_to}' is not registered — it matched no tuic_session, registered name, PTY id or terminal alias. Retry with one of `candidates`, or use list_peers."
+                        ),
+                        "code": "unknown_recipient", "effect": "not_started", "retryable": false,
+                        "candidates": recipient_candidates(state, requested_to),
+                    });
                 }
                 if let Some(id) = forwarded_message_id {
                     match super::remote_peer::enqueue_forwarded(state, to, msg) {
@@ -1866,16 +2056,21 @@ fn handle_messaging_with_message_id(
             // `$TUIC_SESSION`, which is not the key its PTY was filed under, so the
             // old `sessions.contains_key(to)` answered "no terminal" for every peer
             // that had not been spawned by the server itself.
-            let live_pty = match crate::session_wake::retained(to) {
-                Ok(Some(_)) => match crate::session_wake::ensure_live(state, to) {
-                    Ok(live) => Some(live),
+            let live_pty = if system_sender == Some("user") {
+                // Contextual human replies never create or resume a closed terminal.
+                state.live_pty_for_peer(to)
+            } else {
+                match crate::session_wake::retained(to) {
+                    Ok(Some(_)) => match crate::session_wake::ensure_live(state, to) {
+                        Ok(live) => Some(live),
+                        Err(error) => {
+                            return serde_json::json!({"message_id": msg_id, "delivered": false, "delivery_path": "inbox_only", "resume_error": error});
+                        }
+                    },
+                    Ok(None) => state.live_pty_for_peer(to),
                     Err(error) => {
-                        return serde_json::json!({"message_id": msg_id, "delivered": false, "delivery_path": "inbox_only", "resume_error": error});
+                        return serde_json::json!({"message_id": msg_id, "delivered": false, "resume_error": error});
                     }
-                },
-                Ok(None) => state.live_pty_for_peer(to),
-                Err(error) => {
-                    return serde_json::json!({"message_id": msg_id, "delivered": false, "resume_error": error});
                 }
             };
             let managed_recipient = live_pty.is_some();
@@ -1972,10 +2167,10 @@ fn handle_messaging_with_message_id(
                         .expect("send response is an object");
                     object.insert(
                         "warning".to_string(),
-                        serde_json::json!(if managed_recipient {
-                            "The orchestrator has no active wait or safely claimable composer. The message remains inbox-only until it reads the inbox."
+                        serde_json::json!(if let Some(pty_session) = live_pty.as_deref() {
+                            crate::pty::agent_mail_wake_detail(state, pty_session)
                         } else {
-                            "Recipient has NO terminal and no active wait: nothing will wake it. The message stays in its inbox until it calls agent action=wait/inbox. If you need an answer, do not block on it."
+                            "Recipient has NO terminal and no active wait: nothing will wake it. The message stays in its inbox until it calls agent action=wait/inbox. If you need an answer, do not block on it.".to_string()
                         }),
                     );
                 }

@@ -8,6 +8,7 @@ import re
 import shutil
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -23,6 +24,31 @@ class AgentTestPlanTests(unittest.TestCase):
             cwd=ROOT, env=env, text=True, capture_output=True, check=True,
         )
         return json.loads(result.stdout)
+
+    def test_dry_run_uses_plain_cargo_only_when_mbx_is_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            shim_dir = home / "Library/Application Support/mbx/bin"
+            tools = home / "tools"
+            tools.mkdir()
+            env = {**os.environ, "HOME": tmp, "PATH": str(tools)}
+            env.pop("CARGO_TARGET_DIR", None)
+
+            def prefix():
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "scripts/agent-test.py"), "start", "--dry-run"],
+                    cwd=ROOT, env=env, text=True, capture_output=True, check=True,
+                )
+                return json.loads(result.stdout)["build_environment"]["PATH_prefix"]
+
+            self.assertIsNone(prefix())
+            mbx = tools / "mbx"
+            mbx.touch(mode=0o700)
+            self.assertEqual(prefix(), str(shim_dir))  # Installed but broken still requires the shim.
+            mbx.unlink()
+            shim_dir.mkdir(parents=True)
+            (shim_dir / "cargo").touch(mode=0o700)
+            self.assertEqual(prefix(), str(shim_dir))
 
     def test_profiler_configuration_cannot_abort_the_build_toolchain(self):
         # Catches: rustc's non-profiling jemalloc aborts on inherited prof:true.

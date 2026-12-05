@@ -136,10 +136,13 @@ export function useConfirmDialog() {
 		branchName: string,
 		status: import("../stores/workspaceIdentity").WorkspaceLifecycleStatus,
 		deleteBranch: boolean,
-	): Promise<boolean | "delete" | "archive"> {
+	): Promise<boolean | "delete" | "archive" | "remove_keep_branch"> {
 		if (deleteBranch && !status.missingCheckout && status.archiveChecklist) {
 			const checklist = status.archiveChecklist;
-			return new Promise<boolean | "delete" | "archive">((resolve) => {
+			// Without integration proof the branch stays: the middle action removes
+			// only the folder. The backend rechecks this verdict before removal.
+			const keepBranch = !checklist.can_delete && checklist.can_remove_keeping_branch === true;
+			return new Promise<boolean | "delete" | "archive" | "remove_keep_branch">((resolve) => {
 				queue.push({
 					options: {
 						title: "Archive workspace?",
@@ -147,12 +150,20 @@ export function useConfirmDialog() {
 						workspaceName: branchName,
 						archiveChecklist: checklist,
 						okLabel: "Archive",
-						discardLabel: "Delete",
-						discardDanger: true,
-						discardDisabled: !checklist.can_delete,
+						discardLabel: keepBranch ? "Remove, keep branch" : "Delete",
+						discardDanger: !keepBranch,
+						discardDisabled: !checklist.can_delete && !keepBranch,
 					},
 					resolve: (value) =>
-						resolve(value === "confirm" ? "archive" : value === "discard" && checklist.can_delete ? "delete" : false),
+						resolve(
+							value === "confirm"
+								? "archive"
+								: value === "discard" && checklist.can_delete
+									? "delete"
+									: value === "discard" && keepBranch
+										? "remove_keep_branch"
+										: false,
+						),
 				});
 				if (queue.length === 1) showHead();
 			});

@@ -3,6 +3,7 @@ import { invoke } from "../../invoke";
 import { ChoicePromptOverlay } from "../../mobile/components/ChoicePromptOverlay";
 import { appLogger } from "../../stores/appLogger";
 import { chatViewAvailability, chatViewStore } from "../../stores/chatView";
+import { settingsStore } from "../../stores/settings";
 import { terminalsStore } from "../../stores/terminals";
 import { openFileLinkHere, resolveFileLink } from "../../utils/openFileLink";
 import { sendNativeChoice } from "../../utils/sendNativeChoice";
@@ -22,6 +23,7 @@ export const TerminalChatView: Component<{
 	terminalId: string;
 	sessionId: string;
 	onSearchRef?: (ref: TranscriptSearchRef | undefined) => void;
+	onRegisterScrollToBottom?: (jump: (() => void) | undefined) => void;
 }> = (props) => {
 	let disposed = false;
 	onCleanup(() => {
@@ -33,6 +35,11 @@ export const TerminalChatView: Component<{
 		chatViewAvailability(term()).available &&
 		chatViewStore.unavailableReason(props.sessionId) === null;
 	const prompt = () => (bound() && term()?.awaitingInput === "question" ? term()?.choicePrompt : null);
+	const canDraftSuggestion = () =>
+		settingsStore.state.suggestFollowups && bound() && term()?.viewMode === "chat" && !term()?.lastError;
+	const draftSuggestion = (text: string) => {
+		if (canDraftSuggestion()) term()?.ref?.openComposeWithText(text);
+	};
 	const signature = createMemo(() =>
 		JSON.stringify([
 			props.sessionId,
@@ -113,14 +120,17 @@ export const TerminalChatView: Component<{
 		<>
 			<TerminalChatTranscript
 				sessionId={props.sessionId}
+				connectionId={term()?.connectionId}
 				busy={bound() && term()?.shellState === "busy"}
 				awaitingInput={!!term()?.awaitingInput}
 				activityRevision={`${term()?.shellStateRevision}:${term()?.lastDataAt}`}
 				fontSize={term()?.fontSize}
 				terminalAgent={terminalsStore.get(props.terminalId)?.agentType ?? undefined}
 				onSearchRef={props.onSearchRef}
+				onRegisterScrollToBottom={props.onRegisterScrollToBottom}
 				onOpenFile={openFile}
 				onQuote={(text) => term()?.ref?.quoteIntoCompose(text)}
+				onSuggestion={canDraftSuggestion() ? draftSuggestion : undefined}
 				onUnavailable={() => terminalsStore.setViewMode(props.terminalId, "cli")}
 			/>
 			<Show when={bound() && term()?.awaitingInput === "question"}>

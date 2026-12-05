@@ -4,6 +4,7 @@ import source from "../CanvasTerminal.tsx?raw";
 import {
 	createCanvasMarkerPlanner,
 	MARKER_PREFIX_BUDGET,
+	markerPromptReadAction,
 	markerPromptStart,
 	type planCanvasMarkers,
 	readMarkerPromptBoundary,
@@ -38,6 +39,7 @@ function harness(read: typeof readMarkerPromptBoundary = readMarkerPromptBoundar
 		terminalsStore: { get: () => ({ userPromptLines: [0] }) },
 		props: { terminalId: "test" },
 		markerPromptStart,
+		markerPromptReadAction,
 		cachedPlanCanvasMarkers: createCanvasMarkerPlanner(),
 		MARKER_PREFIX_BUDGET,
 		readMarkerPromptBoundary: read,
@@ -63,6 +65,7 @@ function harness(read: typeof readMarkerPromptBoundary = readMarkerPromptBoundar
 		const markerPromptReads = new Set();
 		let markerPromptGeneration = -1;
 		let fullRepaintNeeded = false;
+		let markerPlanStale = false;
 		${planner}
 		return { plan: planMarkers, repaint: scheduleRepaint, acceptGeometry: () => { const geomChanged = true; ${geometry} } };
 	`,

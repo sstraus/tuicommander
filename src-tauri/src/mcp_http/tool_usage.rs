@@ -16,7 +16,7 @@ use tokio::sync::broadcast;
 use crate::state::{AppEvent, AppState};
 
 /// The line the instructions keep when a state-gated tool is hidden.
-pub(super) const HIDDEN_LINE: &str = "- `workflow` is listed for a bound project with an installed neutral catalog, or when this repository has a workflow definition or an active run; `automations` is listed only when an automation exists. Create one in the Workflow Designer or the Automations panel; a client that ignores `notifications/tools/list_changed` sees it after an MCP reconnect.\n";
+pub(super) const HIDDEN_LINE: &str = "- First workflow: see https://tuicommander.com/docs/user-guide/issue-to-plan.html even before `workflow` appears. Bind a managed session to a project with the neutral catalog; reconnect if discovery is stale. `automations` is listed only when an automation exists; create one in the Automations panel.\n";
 
 /// What the state-gated tools depend on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -99,13 +99,13 @@ pub(crate) fn refresh_soon(state: &Arc<AppState>) {
 pub(crate) fn spawn_updater(state: Arc<AppState>) {
     use broadcast::error::RecvError;
     // Subscribe first so a change during the initial read is not lost.
-    let mut events = state.event_bus.subscribe();
+    let mut events = state.event_bus.subscribe_shared();
     let mut definitions = DEFINITIONS_CHANGED.subscribe();
     refresh_soon(&state);
     tokio::spawn(async move {
         loop {
             let relevant = tokio::select! {
-                event = events.recv() => match event {
+                event = events.recv() => match event.as_ref().map(|shared| &shared.event) {
                     Ok(AppEvent::WorkflowRunChanged { .. } | AppEvent::AutomationRunChanged { .. })
                     | Err(RecvError::Lagged(_)) => true,
                     Ok(_) => false,

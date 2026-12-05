@@ -11,6 +11,7 @@ import { formatRelativeTime } from "../../utils/time";
 import b from "../shared/branch.module.css";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
+import { ArchivedWorktrees } from "./ArchivedWorktrees";
 import s from "./WorktreeManager.module.css";
 
 /** Row data derived from repo/branch state */
@@ -421,6 +422,12 @@ export const WorktreeManager: Component<{ actions?: WorktreeActions }> = (props)
 								</div>
 							)}
 						</For>
+
+						<ArchivedWorktrees
+							repos={repoOptions().filter(
+								(repo) => !worktreeManagerStore.state.repoFilter || repo.path === worktreeManagerStore.state.repoFilter,
+							)}
+						/>
 					</div>
 
 					<div class={s.footer}>

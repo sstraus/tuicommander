@@ -73,10 +73,12 @@ export interface TabBarProps {
 	onCloseToRight: (id: string) => void;
 	onNewTab: () => void;
 	/** Agents the + button offers; each opens a new tab running that agent. */
-	getNewAgentMenuItems?: () => AgentLaunchMenuItem[];
+	getNewAgentMenuItems?: () => AgentLaunchMenuItem[] | Promise<AgentLaunchMenuItem[]>;
 	onReorder?: (fromIndex: number, toIndex: number) => void;
 	onDetachTab?: (id: string) => void;
 	onReattachTab?: (id: string) => void;
+	/** Merge every split pane back into one. Offered while a split is on. */
+	onUnsplit?: () => void;
 	onFocusDetachedTab?: (id: string) => void;
 	onMoveToWorktree?: (terminalId: string, worktreePath: string) => void;
 	getWorktreeTargets?: (terminalId: string) => Array<{ branchName: string; path: string }>;
@@ -131,11 +133,27 @@ export const TabBar: Component<TabBarProps> = (props) => {
 		return root ? computeLeafRects(root) : [];
 	});
 	// Reuse the long-press/right-click menu for the primary click as well.
-	const newAgentMenu = createAgentLaunchMenu(() => {
-		const agents = props.getNewAgentMenuItems?.() ?? [];
+	const terminalMenuItem = { label: "Terminal", action: () => props.onNewTab(), separator: true };
+	const browserMenuItem = {
+		label: t("tabBar.newBrowser", "Browser"),
+		action: () => mdTabsStore.addBrowser("", repositoriesStore.state.activeRepoPath ?? undefined),
+	};
+	const withTerminal = (agents: AgentLaunchMenuItem[]) => {
 		const items = agents.length === 1 && agents[0].children ? agents[0].children : agents;
-		return [...items, { label: "Terminal", action: props.onNewTab, separator: items.length > 0 }];
-	});
+		return [...items, { ...terminalMenuItem, separator: items.length > 0 }, browserMenuItem];
+	};
+	const newAgentMenu = createAgentLaunchMenu(
+		() => {
+			const agents = props.getNewAgentMenuItems?.() ?? [];
+			return Array.isArray(agents)
+				? withTerminal(agents)
+				: agents.then(
+						(resolved) => [terminalMenuItem, { ...browserMenuItem, separator: true }, ...resolved],
+						() => [terminalMenuItem, browserMenuItem],
+					);
+		},
+		{ pendingItems: [terminalMenuItem, browserMenuItem] },
+	);
 
 	const handleNewTabClick = (event: MouseEvent) => {
 		if (newAgentMenu.consumeClick()) return;
@@ -354,6 +372,17 @@ export const TabBar: Component<TabBarProps> = (props) => {
 						disabled: !term || suspendRefusal(term) !== null,
 					},
 		];
+		if (paneLayoutStore.isSplit()) {
+			if (paneLayoutStore.getGroupForTab(id)) {
+				items.push({
+					label: t("tabBar.removeFromSplit", "Remove from Split"),
+					action: () => paneLayoutStore.removeTabFromSplit(id),
+				});
+			}
+			if (props.onUnsplit) {
+				items.push({ label: t("tabBar.unsplitPanes", "Unsplit Panes"), action: props.onUnsplit });
+			}
+		}
 		if (worktreeTargets.length > 0) {
 			items.push(
 				{ label: "", separator: true, action: () => {} },
@@ -706,12 +735,8 @@ export const TabBar: Component<TabBarProps> = (props) => {
 						const fromGroup = paneLayoutStore.getGroupForTab(sourceId);
 						if (fromGroup && fromGroup !== targetGroup) {
 							paneLayoutStore.moveTab(fromGroup, targetGroup, sourceId);
-							const srcGroup = paneLayoutStore.state.groups[fromGroup];
-							if (srcGroup && srcGroup.tabs.length === 0) {
-								paneLayoutStore.reset();
-							} else {
-								paneLayoutStore.setActiveGroup(targetGroup);
-							}
+							paneLayoutStore.closePaneIfEmpty(fromGroup);
+							paneLayoutStore.setActiveGroup(targetGroup);
 							resetDragState();
 							return;
 						}
@@ -735,10 +760,7 @@ export const TabBar: Component<TabBarProps> = (props) => {
 					const fromGroup = paneLayoutStore.getGroupForTab(sourceId);
 					if (fromGroup) {
 						paneLayoutStore.removeTab(fromGroup, sourceId);
-						const groups = Object.values(paneLayoutStore.state.groups);
-						if (groups.some((g) => g.tabs.length === 0)) {
-							paneLayoutStore.reset();
-						}
+						paneLayoutStore.closePaneIfEmpty(fromGroup);
 						resetDragState();
 						return;
 					}

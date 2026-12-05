@@ -352,6 +352,18 @@ describe("notificationsStore", () => {
 			});
 		});
 
+		// Catches: deleting the only copy of the legacy config after a failed backend save.
+		it("keeps the legacy localStorage copy when the backend save fails", async () => {
+			localStorage.setItem("tui-commander-notifications", JSON.stringify({ enabled: false, volume: 0.7 }));
+			mockInvoke.mockImplementation((cmd: string) =>
+				cmd === "save_notification_config" ? Promise.reject(new Error("io error")) : Promise.resolve(undefined),
+			);
+			await testInScopeAsync(async () => {
+				await store.hydrate();
+				expect(localStorage.getItem("tui-commander-notifications")).not.toBeNull();
+			});
+		});
+
 		it("handles corrupt localStorage data gracefully", async () => {
 			localStorage.setItem("tui-commander-notifications", "not-json{{{");
 

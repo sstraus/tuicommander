@@ -48,6 +48,7 @@ fn definition(instances: Vec<ActivityInstance>) -> NeutralDefinition {
         collections: BTreeMap::new(),
         loops: BTreeMap::new(),
         forks: BTreeMap::new(),
+        end_output_bindings: BTreeMap::new(),
         output_bindings: BTreeMap::new(),
         subflows: vec![],
     }
@@ -140,6 +141,58 @@ fn fixture() -> (
         },
     };
     (dir, workflows, catalog, handlers, request)
+}
+
+// Catches an in-memory-only association, retry replacement, and late recipient enrollment.
+#[test]
+fn neutral_start_keeps_the_first_verified_initiator_after_reopen() {
+    let (dir, workflows, catalog, handlers, request) = fixture();
+    let path = dir.path().join("runs.sqlite3");
+    let owner = RuntimeOwner::acquire(&path).unwrap();
+    let initiator = super::NativeCaller::Agent("original-session".into());
+    let other = super::NativeCaller::Agent("other-session".into());
+    let run = owner
+        .start_neutral_for_caller(&workflows, &request, &catalog, &handlers, Some(&initiator))
+        .unwrap();
+    let mut owner_request = request.clone();
+    owner_request.request_id = "owner-start".into();
+    let unassociated = owner
+        .start_neutral_for_caller(
+            &workflows,
+            &owner_request,
+            &catalog,
+            &handlers,
+            Some(&super::NativeCaller::Owner),
+        )
+        .unwrap();
+    let mut unattended_request = request.clone();
+    unattended_request.request_id = "unattended-start".into();
+    let unattended = owner
+        .start_neutral(&workflows, &unattended_request, &catalog, &handlers)
+        .unwrap();
+    drop(owner);
+
+    let owner = RuntimeOwner::acquire(&path).unwrap();
+    for (request, id, expected) in [
+        (&request, &run.id, Some("original-session")),
+        (&owner_request, &unassociated.id, None),
+        (&unattended_request, &unattended.id, None),
+    ] {
+        let reopened = owner.store.neutral_run(id).unwrap();
+        assert_eq!(reopened.initiating_session.as_deref(), expected);
+        let retry = owner
+            .start_neutral_for_caller(
+                &workflows,
+                request,
+                &WorkflowCatalog::new(),
+                &BTreeSet::new(),
+                Some(&other),
+            )
+            .unwrap();
+        assert_eq!(&retry.id, id);
+        assert_eq!(retry.initiating_session.as_deref(), expected);
+        assert_eq!(owner.store.neutral_run(id).unwrap(), reopened);
+    }
 }
 
 // Catches: replay reading a changed draft/catalog, lost normalized values or inline

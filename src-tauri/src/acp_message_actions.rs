@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1;
+use crate::acp::schema as acp;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
@@ -78,7 +78,7 @@ fn prompt(request: &MessageActionRequest) -> Result<String, AcpClientError> {
 pub(crate) async fn send(
     state: &Arc<AppState>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
     request: MessageActionRequest,
 ) -> Result<MessageActionReceipt, AcpClientError> {
     let text = prompt(&request)?;
@@ -89,7 +89,7 @@ pub(crate) async fn send(
         .prompt(
             connection_id,
             session_id.clone(),
-            vec![v1::ContentBlock::Text(v1::TextContent::new(text))],
+            vec![acp::ContentBlock::Text(acp::TextContent::new(text))],
         )
         .await?;
     if let MessageAction::Reaction { reaction, remove } = &request.action {
@@ -186,7 +186,7 @@ mod tests {
     async fn conversational_reactions_persist_remove_and_refuse_offline_without_mutation() {
         let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
         let _config = crate::config::set_config_dir_override(dir.path().join("config"));
-        for file in ["ego-initialize.json", "prompt-second-turn.jsonl"] {
+        for file in ["ego-0.4.23-v2-initialize.json", "prompt-second-turn.jsonl"] {
             std::fs::copy(
                 format!("tests/fixtures/acp/{file}"),
                 dir.path().join(if file.ends_with("jsonl") {

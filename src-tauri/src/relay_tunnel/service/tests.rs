@@ -194,3 +194,51 @@ fn a_pairing_deleted_by_another_process_is_no_longer_loaded() {
         "the daemon still loads a pairing deleted from the keyring"
     );
 }
+
+// Catches `relay_pair` replacing the stored pairing before it knows the bundle
+// file can be created: a failed write loses the new secret and locks out the
+// desktop that held the old one (review #137).
+#[tokio::test]
+async fn a_failed_bundle_file_leaves_the_stored_pairing_untouched() {
+    let upstream: SocketAddr = "127.0.0.1:9877".parse().unwrap();
+    let first = PairingBundle::parse(&pair("wss://relay.example", bearer()).unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("bundle");
+    std::fs::write(&out, b"already here").unwrap();
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("TUIC_RELAY_TOKEN", "R") };
+    let result = relay_pair(RelayPairOptions {
+        relay_url: "wss://relay.example".into(),
+        register: false,
+        out: Some(out),
+    })
+    .await;
+    assert!(result.is_err(), "an existing bundle file must be refused");
+    let stored = load_agent(upstream, "D").unwrap().expect("stored pairing");
+    assert_eq!(stored.bundle.pairing_id, first.pairing_id);
+    assert_eq!(stored.bundle.secret.as_bytes(), first.secret.as_bytes());
+}
+
+// Catches (review #134): `--relay-pair` under `--credential-file` storing the
+// pairing in the process-local vault only, then printing a bundle and a success
+// line for a pairing no daemon will ever hold.
+#[tokio::test]
+async fn pairing_is_refused_when_the_credentials_are_process_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("credentials.json");
+    std::fs::write(&vault, b"{}").unwrap();
+    crate::credentials::select_credential_file(&vault).unwrap();
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("TUIC_RELAY_TOKEN", "R") };
+    let result = relay_pair(RelayPairOptions {
+        relay_url: "wss://relay.example".into(),
+        register: false,
+        out: Some(dir.path().join("bundle")),
+    })
+    .await;
+    assert!(
+        result.is_err(),
+        "a pairing that cannot persist was accepted"
+    );
+    assert!(!dir.path().join("bundle").exists(), "a bundle was written");
+}

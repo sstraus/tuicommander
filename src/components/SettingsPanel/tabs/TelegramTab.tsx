@@ -63,7 +63,10 @@ export const TelegramTab: Component = () => {
 	const [chat, setChat] = createSignal("");
 	const [code, setCode] = createSignal("");
 	const [error, setError] = createSignal("");
+	const [loadError, setLoadError] = createSignal("");
 	const [busy, setBusy] = createSignal(false);
+	// A setup error stays until the next action; a load error clears with the next good poll.
+	const shownError = () => error() || loadError();
 	let disposed = false;
 	let timer: ReturnType<typeof setInterval> | undefined;
 	async function refresh() {
@@ -71,10 +74,11 @@ export const TelegramTab: Component = () => {
 			const result = await invoke<TelegramSettings>("telegram_settings");
 			if (!disposed) {
 				setSettings(result);
+				setLoadError("");
 				if (!result.pairing_pending) setCode("");
 			}
 		} catch {
-			if (!disposed) setError("Telegram settings unavailable");
+			if (!disposed) setLoadError("Telegram settings unavailable");
 		}
 	}
 	async function change(value: Record<string, unknown>) {
@@ -118,9 +122,9 @@ export const TelegramTab: Component = () => {
 					<>
 						<StatusSummary
 							label={connectionLabel(data())}
-							tone={data().last_error || error() ? "error" : data().connected ? "success" : "warning"}
+							tone={data().last_error || shownError() ? "error" : data().connected ? "success" : "warning"}
 							source={
-								error() ||
+								shownError() ||
 								data().last_error ||
 								`Polling owner: ${{ this_app: "This app", tuic_remote: "tuic-remote", desktop: "Desktop app", another_process: "Another process", none: "Not connected" }[data().polling_owner ?? "none"] ?? "Not connected"} · Agent: ${data().registered_agent_name ?? "Not registered"}`
 							}
@@ -296,9 +300,9 @@ export const TelegramTab: Component = () => {
 					</>
 				)}
 			</Show>
-			<Show when={error()}>
+			<Show when={shownError()}>
 				<p role="alert" class={s.warning}>
-					{error()}
+					{shownError()}
 				</p>
 			</Show>
 		</div>

@@ -61,6 +61,8 @@ struct Record {
     prompt_handoff: bool,
     reason: Option<String>,
     revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker: Option<WorkerEvidence>,
 }
 
 fn hash(text: &[u8]) -> String {
@@ -68,6 +70,10 @@ fn hash(text: &[u8]) -> String {
 }
 
 // Sort object keys recursively: JSON member ordering is not a contract change.
+fn launch_key(peer: bool, owner: &str, attempt: &str) -> String {
+    hash(&serde_json::to_vec(&(if peer { "peer" } else { "host" }, owner, attempt)).unwrap())
+}
+
 fn canonical(value: Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -79,14 +85,14 @@ fn canonical(value: Value) -> Value {
     }
 }
 
+/// Managed launch records in `tuic.sqlite3`.
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS launches (key TEXT PRIMARY KEY, record TEXT NOT NULL, revision INTEGER NOT NULL, updated_ms INTEGER NOT NULL);";
+
 struct Journal(PathBuf);
 impl Journal {
     fn open(&self) -> Result<Connection, String> {
-        std::fs::create_dir_all(self.0.parent().unwrap()).map_err(|e| e.to_string())?;
-        let db = Connection::open(&self.0).map_err(|e| e.to_string())?;
-        db.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(|e| e.to_string())?;
-        db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS launches (key TEXT PRIMARY KEY, record TEXT NOT NULL, revision INTEGER NOT NULL);")
+        let db = crate::db::open_with(&self.0, &crate::db::TUIC_SCHEMA)?;
+        db.pragma_update(None, "synchronous", "FULL")
             .map_err(|e| e.to_string())?;
         Ok(db)
     }
@@ -94,8 +100,8 @@ impl Journal {
         let db = self.open()?;
         let text = serde_json::to_string(&record).map_err(|e| e.to_string())?;
         db.execute(
-            "INSERT OR IGNORE INTO launches VALUES (?1, ?2, 0)",
-            params![key, text],
+            "INSERT OR IGNORE INTO launches VALUES (?1, ?2, 0, ?3)",
+            params![key, text, crate::db::retention::now_ms()],
         )
         .map_err(|e| e.to_string())?;
         let text: String = db
@@ -104,6 +110,17 @@ impl Journal {
             })
             .map_err(|e| e.to_string())?;
         serde_json::from_str(&text).map_err(|e| e.to_string())
+    }
+    fn by_key(&self, key: &str) -> Result<Option<Record>, String> {
+        let text: Option<String> = self
+            .open()?
+            .query_row("SELECT record FROM launches WHERE key=?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|e| e.to_string())?;
+        text.map(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
+            .transpose()
     }
     fn get(&self, id: &str) -> Result<Option<Record>, String> {
         let text: Option<String> = self
@@ -125,8 +142,8 @@ impl Journal {
         let changed = self
             .open()?
             .execute(
-                "UPDATE launches SET record=?1, revision=?2 WHERE key=?3 AND revision=?4",
-                params![text, record.revision, key, revision],
+                "UPDATE launches SET record=?1, revision=?2, updated_ms=?5 WHERE key=?3 AND revision=?4",
+                params![text, record.revision, key, revision, crate::db::retention::now_ms()],
             )
             .map_err(|e| e.to_string())?;
         if changed != 1 {
@@ -162,7 +179,7 @@ async fn execute_inner(
     args: &Value,
     fault: Fault,
 ) -> Result<Value, String> {
-    execute_scoped(state, caller, args, fault, true).await
+    execute_scoped(state, caller, args, fault, true, false).await
 }
 
 /// Database-owned automation/workflow runs have an owner scope, not a fake peer.
@@ -172,7 +189,7 @@ pub(super) async fn execute_owned(
     caller: CallerAuthority,
     args: &Value,
 ) -> Value {
-    execute_scoped(state, caller, args, Fault::None, false)
+    execute_scoped(state, caller, args, Fault::None, false, false)
         .await
         .unwrap_or_else(|error| json!({"error":error}))
 }
@@ -183,6 +200,7 @@ async fn execute_scoped(
     args: &Value,
     fault: Fault,
     require_peer: bool,
+    worker: bool,
 ) -> Result<Value, String> {
     if !caller.is_owner() {
         return Err(
@@ -198,7 +216,7 @@ async fn execute_scoped(
             return Err("launch_id reads cannot include launch mutations".into());
         }
         let _guard = state.launch_transaction_lock.lock().await;
-        let record = Journal(state.data_dir.join("managed-launches.sqlite"))
+        let record = Journal(state.data_dir.join(crate::db::TUIC_DB))
             .get(id)?
             .ok_or("Unknown launch_id")?;
         return Ok(receipt(state, &record));
@@ -238,16 +256,13 @@ async fn execute_scoped(
     }
     let digest =
         hash(&serde_json::to_vec(&canonical(serde_json::to_value(&request).unwrap())).unwrap());
-    let key = hash(
-        &serde_json::to_vec(&(
-            if require_peer { "peer" } else { "host" },
-            &request.parent_session_id,
-            &request.idempotency_key,
-        ))
-        .unwrap(),
+    let key = launch_key(
+        require_peer,
+        &request.parent_session_id,
+        &request.idempotency_key,
     );
     let _guard = state.launch_transaction_lock.lock().await;
-    let journal = Journal(state.data_dir.join("managed-launches.sqlite"));
+    let journal = Journal(state.data_dir.join(crate::db::TUIC_DB));
     let mut record = journal.reserve(
         &key,
         Record {
@@ -262,6 +277,7 @@ async fn execute_scoped(
             prompt_handoff: false,
             reason: None,
             revision: 0,
+            worker: worker.then(WorkerEvidence::new),
         },
     )?;
     if record.digest != digest {
@@ -316,12 +332,15 @@ async fn execute_scoped(
                 journal.save(&key, &mut record)?;
                 match super::worktree_routes::create_worktree_shared(
                     state,
-                    new.repo_path.clone(),
-                    new.branch.clone(),
-                    new.base_ref.clone(),
-                    Some(request.parent_session_id.clone()),
-                    true,
-                    Some(request.parent_session_id.clone()),
+                    super::worktree_routes::CreateWorktreeOptions {
+                        base_repo: new.repo_path.clone(),
+                        branch_name: new.branch.clone(),
+                        base_ref: new.base_ref.clone(),
+                        creator_session: Some(request.parent_session_id.clone()),
+                        spawn_session: true,
+                        creator_peer: Some(request.parent_session_id.clone()),
+                        create_branch: true,
+                    },
                 )
                 .await
                 {
@@ -358,7 +377,8 @@ async fn execute_scoped(
     let mut spawn = request.spawn.clone();
     spawn["action"] = json!("spawn");
     if !require_peer {
-        spawn["capabilities"] = json!(["land", "push", "tag", "children", "progress"]);
+        // Workflow agents never hold `operator`; an explicit empty set records that.
+        spawn["capabilities"] = json!([]);
     }
     spawn["name"] = json!(request.name);
     spawn["keep_open"] = json!(request.keep_open);
@@ -518,3 +538,6 @@ pub(crate) async fn managed_agent_launch(
 #[cfg(test)]
 #[path = "launch_transaction_tests.rs"]
 mod tests;
+
+mod worker;
+pub(crate) use worker::*;

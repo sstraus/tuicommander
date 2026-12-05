@@ -1,3 +1,45 @@
+/// Catches: a reader caches its first agent identity or copies its text on every chunk.
+#[test]
+fn chunk_identity_snapshot_shares_storage_and_tracks_foreground_changes() {
+    let sid = "chunk-foreground-identity";
+    let (state, silence) = chunk_trace_state(sid);
+    let mut processor = ChunkProcessor::new(None, None);
+
+    for (generation, foreground, shell, expected) in [
+        (1, Some("claude"), false, Some("claude")),
+        (2, Some("grok"), false, Some("grok")),
+        (3, None, true, None),
+    ] {
+        apply_foreground_agent_observation(
+            &state,
+            sid,
+            generation,
+            foreground.map(str::to_owned),
+            shell,
+            false,
+            foreground.unwrap_or("zsh").into(),
+        );
+        let stored = state
+            .session_maps
+            .session_states
+            .get(sid)
+            .unwrap()
+            .agent_type
+            .clone();
+        processor.after_identity_sample = Some(Box::new(move |sample| {
+            assert_eq!(sample.map(Arc::as_ref), expected);
+            if let Some(stored) = stored.as_ref() {
+                assert!(Arc::ptr_eq(sample.unwrap(), stored));
+            }
+        }));
+        assert!(processor.process_chunk("output\r\n", &silence, sid, &state));
+        assert!(
+            processor.after_identity_sample.is_none(),
+            "chunk did not sample identity"
+        );
+    }
+}
+
 /// Replay real PTY input as well as output; snapshots are the accumulator state
 /// consumed by both desktop and mobile, not merely emitted parser events.
 fn replay_native_question(
@@ -63,9 +105,9 @@ fn replay_native_question_with_hooks(
                 std::str::from_utf8(&record.data).unwrap(),
             );
         } else {
-            let data = escapes.push(&utf8.push(&record.data));
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
-            processor.process_chunk(&clean, &silence, sid, &state);
+            let data = escapes.push(utf8.push(&record.data));
+            let clean: &str = &data;
+            processor.process_chunk(clean, &silence, sid, &state);
         }
         while let Ok(event) = rx.try_recv() {
             crate::state::tests_support::apply_replay_event(&state, &event);
@@ -124,9 +166,9 @@ async fn question_not_rearmed_from_scrollback_after_agent_exit() {
             }
             crate::mcp_http::session::apply_input_bookkeeping(&state, sid, input);
         } else {
-            let data = escapes.push(&utf8.push(&record.data));
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
-            processor.process_chunk(&clean, &silence, sid, &state);
+            let data = escapes.push(utf8.push(&record.data));
+            let clean: &str = &data;
+            processor.process_chunk(clean, &silence, sid, &state);
             shell_result |= shell_command && clean.contains("POST_EXIT_2091");
         }
         while let Ok(event) = rx.try_recv() {
@@ -233,9 +275,9 @@ async fn foreground_agent_exit_clears_captured_question_before_shell_input() {
                 std::str::from_utf8(&record.data).unwrap(),
             );
         } else {
-            let data = escapes.push(&utf8.push(&record.data));
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
-            processor.process_chunk(&clean, &silence, sid, &state);
+            let data = escapes.push(utf8.push(&record.data));
+            let clean: &str = &data;
+            processor.process_chunk(clean, &silence, sid, &state);
         }
         while let Ok(event) = rx.try_recv() {
             crate::state::tests_support::apply_replay_event(&state, &event);
@@ -332,9 +374,9 @@ async fn late_captured_repaint_cannot_rearm_question_after_agent_exit() {
                 std::str::from_utf8(&record.data).unwrap(),
             );
         } else {
-            let data = escapes.push(&utf8.push(&record.data));
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
-            processor.process_chunk(&clean, &silence, sid, &state);
+            let data = escapes.push(utf8.push(&record.data));
+            let clean: &str = &data;
+            processor.process_chunk(clean, &silence, sid, &state);
         }
         while let Ok(event) = rx.try_recv() {
             crate::state::tests_support::apply_replay_event(&state, &event);
@@ -374,7 +416,7 @@ async fn late_captured_repaint_cannot_rearm_question_after_agent_exit() {
     // Pause this reader immediately after it samples Claude. Commit and apply
     // shell return before allowing the retained captured dialog to be examined.
     let exit_state = Arc::clone(&state);
-    processor.after_identity_sample = Some(Box::new(move || {
+    processor.after_identity_sample = Some(Box::new(move |_| {
         let mut exit_rx = exit_state.event_bus.subscribe();
         apply_foreground_agent_observation(&exit_state, sid, 2, None, true, false, "bash".into());
         while let Ok(event) = exit_rx.try_recv() {

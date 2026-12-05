@@ -80,7 +80,7 @@ beforeEach(() => {
 	transport.invoke
 		.mockReset()
 		.mockImplementation(async (command: string, args: { query?: string }) =>
-			command === "terminal_search" ? (args.query === "f" ? matches : []) : undefined,
+			command === "terminal_search" ? { matches: args.query === "f" ? matches : [], truncated: false } : undefined,
 		);
 	Object.defineProperty(document, "fonts", {
 		configurable: true,
@@ -148,12 +148,13 @@ async function open(query = "f", terminalId = "search-flicker") {
 }
 
 function holdRefresh() {
-	let release: ((value: typeof matches) => void) | undefined;
-	const pending = new Promise<typeof matches>((resolve) => {
+	type Found = { matches: typeof matches; truncated: boolean };
+	let release: ((value: Found) => void) | undefined;
+	const pending = new Promise<Found>((resolve) => {
 		release = resolve;
 	});
 	transport.invoke.mockImplementation(async (command: string) => (command === "terminal_search" ? pending : undefined));
-	return () => release?.(matches);
+	return () => release?.({ matches, truncated: false });
 }
 
 describe("terminal search highlight continuity", () => {
@@ -290,4 +291,20 @@ it.each([false, true])("repaints scrollbar history marks immediately when enable
 			),
 		).toBe(true);
 	}
+});
+
+describe("terminal search result cap", () => {
+	// Catches: a backend-capped match list reaches the search bar as an exact count, so
+	// "10,000" reads as the true total.
+	it("tells the caller when the backend cut the match list", async () => {
+		const terminal = await open();
+		try {
+			transport.invoke.mockImplementation(async (command: string) =>
+				command === "terminal_search" ? { matches, truncated: true } : undefined,
+			);
+			expect(await terminal.ref.searchFind("f")).toMatchObject({ count: matches.length, truncated: true });
+		} finally {
+			terminal.view.unmount();
+		}
+	});
 });

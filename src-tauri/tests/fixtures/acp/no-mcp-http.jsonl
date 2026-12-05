@@ -1,0 +1,7 @@
+// An ego that does not advertise `capabilities.session.mcp.http`: it would
+// answer session/new with a session id while dropping the http server, so the
+// chat would open with no tuicommander tools and no error. Nothing may be sent
+// to it after initialize.
+{"step":"expect","method":"initialize","params":{"protocolVersion":2},"capture":"init"}
+{"step":"respond","to":"init","result":{"protocolVersion":2,"info":{"name":"ego","version":"0.1.0"},"capabilities":{"session":{"prompt":{},"mcp":{"stdio":{}}}}}}
+{"step":"expect_no_frame"}

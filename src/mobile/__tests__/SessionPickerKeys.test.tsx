@@ -85,3 +85,45 @@ it("does not send picker navigation to an ended session", async () => {
 	fireEvent.click(view.getByRole("button", { name: "↓" }));
 	expect(rpc).not.toHaveBeenCalled();
 });
+
+// Parsed AskUserQuestion: choice_prompt present, so the composer is not an atomic reply.
+// Catches: history replacement importing the picker row into the draft when choice_prompt exists.
+it.each([
+	["↑", "\x1b[A"],
+	["↓", "\x1b[B"],
+])("keeps the draft when keybar %s moves a parsed picker", async (label, data) => {
+	const base = capturedSessions[0] as SessionInfo;
+	const session: SessionInfo = {
+		...base,
+		state: {
+			...base.state!,
+			choice_prompt: {
+				title: "Which color?",
+				selection_mode: "navigate-enter",
+				options: [
+					{ key: "1", label: "Red", highlighted: true, destructive: false },
+					{ key: "2", label: "Green", highlighted: false, destructive: false },
+				],
+			},
+		},
+	};
+	const view = render(() => (
+		<SessionDetailScreen
+			subscribeChatWake={() => () => {}}
+			session={session}
+			sessionExists={true}
+			onBack={() => {}}
+			onOpenFiles={() => {}}
+		/>
+	));
+	await waitFor(() => expect(rpc).toHaveBeenCalledWith("list_open_markdown_tabs", expect.any(Object)));
+	vi.mocked(rpc).mockClear();
+	const composer = view.getByRole("textbox") as HTMLTextAreaElement;
+	fireEvent.input(composer, { target: { value: "half typed answer" } });
+	vi.mocked(rpc).mockClear();
+	fireEvent.click(view.getByRole("button", { name: label }));
+	await waitFor(() => expect(rpc).toHaveBeenCalledWith("write_pty", { sessionId: session.session_id, data }));
+	await Promise.resolve();
+	receiveLine!("5. Chat about this");
+	expect(composer.value).toBe("half typed answer");
+});

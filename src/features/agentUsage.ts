@@ -119,7 +119,8 @@ export function formatAgentUsage(snapshot: QuotaView["snapshot"], now: number): 
 	};
 }
 
-const keyId = (key: SubscriptionKey) => JSON.stringify([key.owner, key.provider, key.credential, key.profile ?? null]);
+const keyId = (key: SubscriptionKey) =>
+	JSON.stringify([key.owner, key.provider, key.credential, key.profile ?? null, key.connection ?? null]);
 
 let disposeEffect: (() => void) | null = null;
 
@@ -152,10 +153,24 @@ export function initAgentUsage(): void {
 				const formatted = formatAgentUsage(view.snapshot, Date.now());
 				if (formatted) lastGood.set(account, formatted);
 				const keep = view.state === "stale" || view.state === "backoff" ? lastGood.get(account) : undefined;
+				const stateText: AgentUsageText = {
+					text: view.state === "backoff" ? "updating" : view.state.replaceAll("_", " "),
+					priority: priorityOf(0),
+				};
+				const base: AgentUsageText | null =
+					view.state === "auth_invalid" || view.state === "contract_error"
+						? stateText
+						: (formatted ?? keep ?? (view.snapshot ? null : stateText));
 				const shown =
-					formatted ??
-					keep ??
-					(view.snapshot ? null : { text: view.state.replaceAll("_", " "), priority: priorityOf(0) });
+					view.retry_warning && (view.state === "backoff" || view.state === "fresh" || view.state === "stale")
+						? {
+								text: base && base.text !== "updating" ? `${base.text} · retry` : "retry",
+								tooltip: [base?.tooltip, "Quota refresh failed repeatedly; retry is automatic."]
+									.filter(Boolean)
+									.join("\n"),
+								priority: Math.max(base?.priority ?? 0, 50),
+							}
+						: base;
 				if (!shown) return retract();
 				const label = usageLabel(view.key.provider, agent);
 				const signature = JSON.stringify([sessionId, agent, label, shown.text, shown.tooltip, shown.priority]);

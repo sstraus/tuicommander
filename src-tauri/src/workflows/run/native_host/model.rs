@@ -1,7 +1,23 @@
+use super::super::neutral_effects::{EffectObservation, EffectOutcome};
 use super::*;
 
 impl NativeHost {
     pub(super) fn reconcile_model(&self, effect: NeutralEffect) -> ObservationFuture {
+        if effect.model_session.is_none() {
+            // The session binds before the prompt: nothing was sent, so there is
+            // nothing to continue. Keep the original diagnostic for the operator.
+            let observation = effect
+                .observation
+                .clone()
+                .filter(|o| matches!(o.outcome, EffectOutcome::Uncertain { .. }))
+                .unwrap_or(EffectObservation {
+                    outcome: EffectOutcome::Uncertain {
+                        diagnostic: "model request ended before its session was bound".into(),
+                    },
+                    stopped: false,
+                });
+            return Box::pin(async move { Ok(observation) });
+        }
         let binding = self.binding(&effect.invocation);
         let preparation = self.prepare(&effect.invocation);
         Box::pin(async move {

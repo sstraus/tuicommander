@@ -115,7 +115,7 @@ pub(super) fn transition(
         }
         return backend
             .reopen_for_workflow(&request.story, request.revision, &key.fence.run)
-            .map_err(NativeFailure::Uncertain);
+            .map_err(|error| store_failure(backend, error));
     }
     // Actor is retained backend provenance. Never use None (human authority) for
     // a managed caller; the native backend enforces claims and self-review rules.
@@ -126,7 +126,16 @@ pub(super) fn transition(
             request.command.clone(),
             context.actor(),
         )
-        .map_err(NativeFailure::Uncertain)
+        .map_err(|error| store_failure(backend, error))
+}
+
+/// A native-store error is a definite refusal; an adapter's stays uncertain.
+fn store_failure(backend: &dyn StoryBackend, error: String) -> NativeFailure {
+    if backend.is_native() {
+        NativeFailure::Refused(error)
+    } else {
+        NativeFailure::Uncertain(error)
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
