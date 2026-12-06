@@ -143,6 +143,7 @@ impl NeutralHost for GitLabHost {
             resources,
             approval: op.mutation().then(|| self.approval.clone()).flatten(),
             model_tools: None,
+            hold_resources_for_run: false,
         })
     }
     fn invoke_effect(&self, effect: NeutralEffect) -> ObservationFuture {

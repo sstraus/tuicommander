@@ -288,6 +288,29 @@ describe("useMobileNotifications", () => {
 		expect(playCompletion).toHaveBeenCalledOnce();
 		dispose();
 	});
+
+	// Catches: a deferred "Completed" chime firing while the agent works again or waits for the user.
+	it.each([
+		["goes busy again", { shell_state: "busy" as const }],
+		["asks a question", { awaiting_input: true }],
+		["hits an error", { last_error: "failed" }],
+	])("cancels the deferred completion when the agent %s", (_label, change) => {
+		vi.setSystemTime(10_000);
+		let set!: (next: SessionInfo[]) => void;
+		const dispose = createRoot((d) => {
+			const [sessions, setSessions] = createSignal([session({ shell_state: "busy", agent_type: "codex" })]);
+			set = setSessions;
+			useMobileNotifications(sessions, () => true);
+			return d;
+		});
+		vi.setSystemTime(20_000);
+		set([session({ shell_state: "idle", agent_type: "codex" })]);
+		vi.advanceTimersByTime(3_000);
+		set([session({ shell_state: "idle", agent_type: "codex", ...change })]);
+		vi.advanceTimersByTime(10_000);
+		expect(playCompletion).not.toHaveBeenCalled();
+		dispose();
+	});
 });
 
 describe("mobile notification host hydration", () => {

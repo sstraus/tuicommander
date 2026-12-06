@@ -50,7 +50,13 @@ benchmarks
 .mdkb
 scripts/*
 !scripts/workflow-e2e.sh
+!scripts/release-workflow.mjs
+!scripts/release-workflow-step.py
+!scripts/cleanup.sh
 !scripts/workflow-e2e/
+!scripts/acp-fixtures/
+!scripts/acp-hmr.mjs
+!scripts/acp-hmr.test.mjs
 !scripts/test-headless-github.py
 !scripts/backend-build-identity.mjs
 !scripts/backend-build-identity.test.mjs
@@ -60,6 +66,7 @@ scripts/*
 !scripts/agent-test-visible.py
 !scripts/workflow-palette-layout.py
 !scripts/agent-test-tests.py
+!scripts/discord-changelog.py
 !scripts/test-agent-test.sh
 !scripts/test-with-test-tmp-git-fence.sh
 !scripts/check-desktop-embedding.sh
@@ -72,6 +79,8 @@ scripts/*
 !scripts/plugin-review-desktop-e2e.mjs
 !scripts/jira-cloud-desktop-e2e.mjs
 !scripts/observe-github-volume-1995.py
+!scripts/provider-gateway-bench-before.sh
+!scripts/provider-gateway-bench/
 !scripts/observe-github-volume-1995.vite.ts
 !scripts/check-mobile-session-chat-layout.mjs
 !scripts/check-mobile-jump-layout.mjs
@@ -202,7 +211,8 @@ ORCHESTRATOR.md
 # Vitest run cache
 .vitest/
 
-# Mutation test artifacts
+# Mutation test artifacts (Stryker writes reports/). The tracked files under
+# reports/agent-hooks/ are force-added ConPTY evidence that pty/core_tests.rs loads.
 /reports/
 /.stryker-tmp/
 !scripts/audit-control-styles.mjs
@@ -215,3 +225,6 @@ website/.review/
 !/plans/
 /plans/*
 !/plans/workflow-engine-rework.md
+plans/
+.codex/
+.mutation-registry/

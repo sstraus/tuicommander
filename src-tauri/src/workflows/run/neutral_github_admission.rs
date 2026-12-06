@@ -65,10 +65,25 @@ impl RuntimeOwner {
             self.store
                 .complete_trigger_baseline(project, &binding.draft.id, binding.revision)?;
         }
+        // Outbox: only events this project has not yet admitted. The marker is
+        // written after the admission, which is idempotent per receipt, so a
+        // crash in between retries the event and never starts a second run.
+        let pending = self.store.pending_github_events(&repo, kind, project)?;
         let mut admitted = Vec::new();
-        for event in self.store.retained_github_events(&repo, kind, false)? {
-            admitted
-                .extend(self.admit_trigger_locked(workflows, catalog, handlers, project, event)?);
+        for event in &pending {
+            admitted.extend(self.admit_trigger_locked(
+                workflows,
+                catalog,
+                handlers,
+                project,
+                event.clone(),
+            )?);
+        }
+        self.store.mark_github_admitted(project, &pending)?;
+        // Intents left pending by a failed start are retried every tick, as
+        // before; without a pending event nothing else would flush them.
+        if pending.is_empty() {
+            self.flush_trigger_intents(workflows, catalog, handlers, project, false)?;
         }
         Ok(admitted)
     }

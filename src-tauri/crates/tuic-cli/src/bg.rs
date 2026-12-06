@@ -266,8 +266,10 @@ pub fn run(log: &str, caller: &str, command: &[String]) -> Result<(), String> {
         }
     };
     let exit_file = format!("{log}.exit");
-    fs::write(&exit_file, format!("{code}\n"))
-        .map_err(|e| format!("Cannot write exit file {exit_file}: {e}"))?;
+    // Bookkeeping must never stop the wake: the agent is waiting for BG DONE.
+    if let Err(e) = fs::write(&exit_file, format!("{code}\n")) {
+        let _ = writeln!(output, "tuic bg: Cannot write exit file {exit_file}: {e}");
+    }
     let first_line = full_command.split(['\r', '\n']).next().unwrap_or_default();
     let mut label: String = first_line.chars().take(120).collect();
     if first_line.len() < full_command.len() || first_line.chars().nth(120).is_some() {
@@ -302,22 +304,27 @@ pub fn run(log: &str, caller: &str, command: &[String]) -> Result<(), String> {
                 // launch capability through the queue's stop/delivery gate.
                 if queue_error.retryable && attempt < WAKE_ATTEMPTS {
                     let status = serde_json::json!({"status": "retrying", "tuic_session": caller, "attempts": attempt, "error": queue_error.message, "completion": wake});
-                    write_marker(caller, &status)?;
-                    write_wake_status(&wake_file, &status)?;
+                    record_wake_status(&mut output, caller, &wake_file, &status);
                     sleep_before_wake_retry(attempt, std::thread::sleep);
                     continue;
                 }
                 serde_json::json!({"status": if acceptance_uncertain { "uncertain" } else { "retained" }, "tuic_session": caller, "attempts": attempt, "error": queue_error.message, "completion": wake})
             }
         };
-        write_marker(caller, &wake_status)?;
-        write_wake_status(&wake_file, &wake_status).map_err(|message| {
-            let _ = writeln!(output, "tuic bg: {message}");
-            message
-        })?;
+        record_wake_status(&mut output, caller, &wake_file, &wake_status);
         break;
     }
     Ok(())
+}
+
+// Persist the marker and the status file; a failure is reported on the log, not returned.
+fn record_wake_status(output: &mut impl Write, caller: &str, wake_file: &str, status: &Value) {
+    if let Err(message) = write_marker(caller, status) {
+        let _ = writeln!(output, "tuic bg: {message}");
+    }
+    if let Err(message) = write_wake_status(wake_file, status) {
+        let _ = writeln!(output, "tuic bg: {message}");
+    }
 }
 
 // The retry schedule is private; accepting the sleeper keeps tests off wall-clock time.
@@ -414,6 +421,34 @@ fn queue_wake(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Catches: a failed exit-file write returning before the completion wake, so the
+    // agent waiting for BG DONE is never told (the runner's stderr is null).
+    #[cfg(unix)]
+    #[test]
+    fn exit_file_write_failure_still_records_the_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("job.log");
+        let log = log.to_str().unwrap();
+        // A directory where the exit file belongs makes only that write fail.
+        fs::create_dir(format!("{log}.exit")).unwrap();
+        // SAFETY: no other test in this crate reads or writes these variables.
+        unsafe {
+            std::env::set_var("TUIC_BG_WAKE_DIR", dir.path());
+            std::env::remove_var("TUIC_BG_COMPLETION_ORIGIN");
+        }
+
+        let result = run(log, "caller-1", &["true".to_string()]);
+
+        assert!(
+            result.is_ok(),
+            "bookkeeping failure must not abort: {result:?}"
+        );
+        assert!(
+            std::path::Path::new(&format!("{log}.wake")).exists(),
+            "the wake status must still be written"
+        );
+    }
 
     // Catches: an unbound runner falls back to ordinary queue/mail authority.
     #[test]

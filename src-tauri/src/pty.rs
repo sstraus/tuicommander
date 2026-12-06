@@ -11,9 +11,9 @@ use uuid::Uuid;
 use crate::input_line_buffer::{InputAction, InputLineBuffer};
 use crate::output_parser::{OutputParser, ParsedEvent};
 use crate::state::{
-    AppState, ChangedRow, EscapeAwareBuffer, KittyAction, KittyKeyboardState,
-    MAX_CONCURRENT_SESSIONS, OUTPUT_RING_BUFFER_CAPACITY, OrchestratorStats, OutputRingBuffer,
-    PtyConfig, PtySession, Utf8ReadBuffer, VT_LOG_BUFFER_CAPACITY, strip_kitty_sequences,
+    AppState, ChangedRow, EscapeAwareBuffer, MAX_CONCURRENT_SESSIONS, OUTPUT_RING_BUFFER_CAPACITY,
+    OrchestratorStats, OutputRingBuffer, PendingReplies, PtyConfig, PtySession, Utf8ReadBuffer,
+    VT_LOG_BUFFER_CAPACITY,
 };
 use crate::worktree::{
     WorktreeConfig, WorktreeResult, create_worktree_with_stale_recovery, remove_worktree_internal,
@@ -165,13 +165,7 @@ fn emit_watcher_lines(
     #[cfg(feature = "desktop")]
     {
         if let Some(app) = state.app_handle.read().as_ref() {
-            let _ = app.emit(
-                &format!("pty-watcher-lines-{session_id}"),
-                crate::output_watchers::WatcherLines {
-                    session_id: session_id.to_string(),
-                    lines: lines.clone(),
-                },
-            );
+            let _ = emit_desktop_watcher_lines(app, session_id, &lines);
         }
     }
     // The bus carries the same batch to browser/PWA clients over their session
@@ -182,8 +176,20 @@ fn emit_watcher_lines(
     // watcher is best-effort where a desktop one is not.
     state.emit_pty_event(crate::state::AppEvent::PluginWatcherLines {
         session_id: session_id.to_string(),
-        lines,
+        lines: lines.into(),
     });
+}
+
+#[cfg(feature = "desktop")]
+fn emit_desktop_watcher_lines<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    session_id: &str,
+    lines: &[crate::output_watchers::WatcherLine],
+) -> tauri::Result<()> {
+    app.emit(
+        &format!("pty-watcher-lines-{session_id}"),
+        crate::output_watchers::WatcherLines { session_id, lines },
+    )
 }
 
 /// Assemble the lines of one PTY chunk and match them against the plugin
@@ -400,6 +406,16 @@ struct TimerIdleTransition {
         expect(dead_code, reason = "test-observed transition provenance")
     )]
     evidence: Option<Evidence>,
+    /// Terminal wake for the parent. The caller queues it on the injection
+    /// worker: it sleeps the Enter gaps, which must not block a timer task.
+    parent_dispatch: Option<injection::ParentLifecycleDispatch>,
+}
+
+/// Did this chunk produce real output rather than repaint rows already there?
+/// Alternate-screen and inline-TUI sessions skip log capture, so their total is
+/// frozen and "did not grow" is not evidence of a repaint (review #33).
+fn vt_output_grew(vt: &crate::state::VtLogBuffer, total: usize, last_total: usize) -> bool {
+    vt.is_alternate_screen() || vt.is_mouse_reporting() || total > last_total
 }
 
 fn try_timer_idle_transition(
@@ -437,6 +453,7 @@ fn try_timer_idle_transition(
                 screen_confirms_idle: false,
                 screen_newly_confirms_idle: false,
                 evidence: None,
+                parent_dispatch: None,
             };
         }
 
@@ -446,15 +463,16 @@ fn try_timer_idle_transition(
         // release the transport claim while the native producer remains idle.
         let native_idle_claim = silence.native_state.activity() == Some(SHELL_IDLE)
             && silence.busy_source_is("user-submit");
-        // Codex does not send its hook Stop when Esc cancels a turn. Its
-        // recorded interrupt banner confirms the interrupt we requested.
-        let codex_interrupted = agent_type == Some("codex")
+        // Neither Codex nor Claude sends its Stop hook when Esc cancels a turn
+        // or a permission dialog is rejected. Their recorded interrupt banner
+        // confirms the interrupt or dialog answer we saw written.
+        let banner_interrupted = matches!(agent_type, Some("codex" | "claude"))
             && screen_activity == AgentScreenActivity::Interrupted
-            && silence.interrupt_pending();
+            && (silence.interrupt_pending() || silence.dialog_answer_pending());
         if agent_type.is_some()
             && silence.native_state.activity().is_some()
             && !native_idle_claim
-            && !codex_interrupted
+            && !banner_interrupted
         {
             if agent_type == Some("ego")
                 && screen_activity == AgentScreenActivity::Ready
@@ -468,6 +486,7 @@ fn try_timer_idle_transition(
                 screen_confirms_idle: silence.idle_confirmed(),
                 screen_newly_confirms_idle: false,
                 evidence: None,
+                parent_dispatch: None,
             };
         }
         let idle_was_confirmed = silence.idle_confirmed();
@@ -544,6 +563,7 @@ fn try_timer_idle_transition(
                 screen_confirms_idle,
                 screen_newly_confirms_idle,
                 evidence: None,
+                parent_dispatch: None,
             };
         }
 
@@ -576,6 +596,7 @@ fn try_timer_idle_transition(
                 screen_confirms_idle,
                 screen_newly_confirms_idle,
                 evidence: None,
+                parent_dispatch: None,
             };
         }
         if native_idle_claim {
@@ -638,15 +659,13 @@ fn try_timer_idle_transition(
             parent_dispatch,
         )
     };
-    if let Some(dispatch) = parent_dispatch {
-        dispatch_parent_lifecycle(state, dispatch);
-    }
     TimerIdleTransition {
         transitioned,
         force_cleared_subtasks,
         screen_confirms_idle,
         screen_newly_confirms_idle,
         evidence,
+        parent_dispatch,
     }
 }
 
@@ -807,6 +826,10 @@ fn spawn_silence_timer(
             {
                 refresh_background_work(&state, &session_id);
             }
+            if confirm_codex_stop(&state, &silence, &session_id, screen_activity) {
+                // As after a hook idle in the reader: queued input may now go out.
+                flush_pending_injections(&state, &session_id);
+            }
             if screen_activity == AgentScreenActivity::Working {
                 apply_working_evidence(&state, &silence, &session_id, epoch_now, "working-screen");
             } else {
@@ -814,7 +837,7 @@ fn spawn_silence_timer(
                 // one lifecycle transaction. A new submitted epoch therefore
                 // wins before any stale Ready/Interrupted/Unknown evidence can
                 // alter its SilenceState.
-                let transition = try_timer_idle_transition(
+                let mut transition = try_timer_idle_transition(
                     &state,
                     &silence,
                     &session_id,
@@ -822,12 +845,15 @@ fn spawn_silence_timer(
                     agent_type.as_deref(),
                     idle_evidence_turn_epoch,
                 );
+                if let Some(dispatch) = transition.parent_dispatch.take() {
+                    let state = Arc::clone(&state);
+                    injection::spawn_injection_job(move || {
+                        injection::dispatch_parent_lifecycle(&state, dispatch)
+                    });
+                }
                 if transition.transitioned {
                     if transition.force_cleared_subtasks {
                         emit_active_subtasks(&state, &session_id, 0, "");
-                    }
-                    if let Some(vt) = state.grid.vt_log_buffers.get(&session_id) {
-                        vt.lock().process_local(b"\x1b[?25h");
                     }
                     emit_shell_state(&state, &session_id, "idle");
                     reevaluate_orchestrator_mail_wake(&state, &session_id);
@@ -860,9 +886,16 @@ fn spawn_silence_timer(
                 }
             }
 
-            // Tool-error turn-end: `Error: Exit code N` + silence = fire playError.
-            // Checked before question detection — a tool error is not a question.
-            if let Some(text) = silence.lock().check_tool_error() {
+            // Tool-error turn-end: `Error: Exit code N` + silence + idle shell =
+            // fire playError. Re-read the shell state: the idle transition above
+            // may have happened in this tick. Checked before question detection —
+            // a tool error is not a question.
+            let turn_ended = state
+                .session_maps
+                .shell_states
+                .get(&session_id)
+                .is_some_and(|shell| shell.load(Ordering::Acquire) != SHELL_BUSY);
+            if let Some(text) = silence.lock().check_tool_error(turn_ended) {
                 let parsed = ParsedEvent::ToolError { matched_text: text };
                 if let Ok(json) = serde_json::to_value(&parsed) {
                     #[cfg(feature = "desktop")]
@@ -907,13 +940,15 @@ fn spawn_silence_timer(
                             .vt_log_buffers
                             .get(&session_id)
                             .is_some_and(|vt| {
-                                match current_chat_question(&vt.lock().screen_rows()) {
-                                    CurrentChatQuestion::PromptAnchored(Some(current)) => {
-                                        current.trim() == active_question.trim()
+                                vt.lock().with_screen_rows(|rows| {
+                                    match current_chat_question(rows) {
+                                        CurrentChatQuestion::PromptAnchored(Some(current)) => {
+                                            current.trim() == active_question.trim()
+                                        }
+                                        CurrentChatQuestion::PromptAnchored(None) => false,
+                                        CurrentChatQuestion::NoPromptAnchor => false,
                                     }
-                                    CurrentChatQuestion::PromptAnchored(None) => false,
-                                    CurrentChatQuestion::NoPromptAnchor => false,
-                                }
+                                })
                             });
                     if !still_current {
                         emit_question_cleared_if_stale(&state, &session_id);
@@ -954,6 +989,7 @@ fn spawn_silence_timer(
             // This is robust to trailing non-question text between the question
             // and the prompt box (e.g. "(stopping here — waiting for your answer)").
             let current_question = state.grid.vt_log_buffers.get(&session_id).map(|vt| {
+                // Keep an owned snapshot so the question scan and trace run without the VT lock.
                 let rows = vt.lock().screen_rows();
                 let question = current_chat_question(&rows);
                 tracing::trace!(
@@ -984,11 +1020,9 @@ fn spawn_silence_timer(
                                 .vt_log_buffers
                                 .get(&session_id)
                                 .map(|vt| {
-                                    verify_question_on_screen(
-                                        &vt.lock().screen_rows(),
-                                        text,
-                                        SCREEN_VERIFY_ROWS,
-                                    )
+                                    vt.lock().with_screen_rows(|rows| {
+                                        verify_question_on_screen(rows, text, SCREEN_VERIFY_ROWS)
+                                    })
                                 })
                                 .unwrap_or(false);
                             tracing::debug!(
@@ -1085,8 +1119,8 @@ fn ego_owns_work(state: &AppState, session_id: &str) -> bool {
 }
 
 /// Record what ego's coarse `state=` frame says about its owned work: busy
-/// holds it, idle and error settle it. The snapshot reads it only after the
-/// turn ended, so republish when it changes.
+/// holds it, idle and error settle it. The only writer of
+/// `native_owned_work`; a change pulses the publisher.
 fn note_ego_owned_work(state: &AppState, session_id: &str, payload: &str) {
     let owned = match payload {
         "busy" => true,
@@ -1102,7 +1136,7 @@ fn note_ego_owned_work(state: &AppState, session_id: &str, payload: &str) {
             std::mem::replace(&mut silence.native_owned_work, owned) != owned
         });
     if changed {
-        state.republish_session_state(session_id);
+        state.touch_session_inputs(session_id);
     }
 }
 
@@ -1538,6 +1572,9 @@ fn answer_managed_first_run_dialog(
     Ok(())
 }
 
+#[cfg(test)]
+type AfterIdentitySample = Box<dyn FnOnce(Option<&Arc<str>>) + Send>;
+
 /// Per-session mutable state for processing PTY output chunks.
 /// Holds dedup state, parser, and session CWD for PlanFile resolution.
 /// Used by `spawn_reader_thread`.
@@ -1612,13 +1649,8 @@ struct ChunkProcessor {
     startup_deadline: std::time::Instant,
     /// The startup toast is shown once per PTY.
     alt_screen_toasted: bool,
-    /// TUIC_SESSION UUID for this PTY — used to create flag files that
-    /// signal the shell wrapper to stop injecting `--session-id`.
+    /// TUIC_SESSION UUID for this PTY, passed to the agent hook receivers.
     tuic_session: Option<String>,
-    /// Last time we created a no-session-inject flag file in response to
-    /// an `AgentSessionConflict` event. Gates subsequent marks so a single
-    /// burst of conflict output fires the mitigation exactly once.
-    last_session_conflict_mark: Option<std::time::Instant>,
     /// Absolute buffer line of the last heuristic agent-block start.
     /// Used to emit AgentBlock end when the next block starts or agent exits.
     last_agent_block_line: Option<usize>,
@@ -1641,7 +1673,7 @@ struct ChunkProcessor {
     screen_buf: Vec<String>,
     /// Deterministically interleave foreground retirement after reader sampling.
     #[cfg(test)]
-    after_identity_sample: Option<Box<dyn FnOnce() + Send>>,
+    after_identity_sample: Option<AfterIdentitySample>,
 }
 
 /// A terminal that enters the alternate screen this soon after spawn is treated
@@ -1847,7 +1879,6 @@ impl ChunkProcessor {
             startup_deadline: std::time::Instant::now() + ALT_SCREEN_STARTUP_WINDOW,
             alt_screen_toasted: false,
             tuic_session,
-            last_session_conflict_mark: None,
             last_agent_block_line: None,
             title_awaiting: false,
             codex_approval_question: None,
@@ -1970,48 +2001,6 @@ impl ChunkProcessor {
         }
     }
 
-    /// Create a flag file that tells the shell wrapper to stop injecting
-    /// `--session-id $TUIC_SESSION` into `claude` invocations. This is the
-    /// safe alternative to writing `export TUIC_SESSION=…` into the PTY,
-    /// which can corrupt fullscreen TUI output or race with user input.
-    ///
-    /// Guarded by a 3-second cooldown: Claude prints the error line multiple
-    /// times as it exits, and we want exactly one flag per conflict burst.
-    fn mark_session_no_inject(&mut self, kind: &str) {
-        const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(3);
-        let now = std::time::Instant::now();
-        if self
-            .last_session_conflict_mark
-            .is_some_and(|t| now.duration_since(t) < COOLDOWN)
-        {
-            return;
-        }
-        self.last_session_conflict_mark = Some(now);
-
-        let Some(ref tuic_session) = self.tuic_session else {
-            return;
-        };
-
-        let flag_path =
-            crate::config::config_dir().join(format!("no-session-inject.{tuic_session}"));
-        match std::fs::write(&flag_path, b"") {
-            Ok(()) => {
-                tracing::info!(
-                    tuic_session = %tuic_session,
-                    kind = %kind,
-                    "Created no-session-inject flag after agent-session-conflict"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    tuic_session = %tuic_session,
-                    error = %e,
-                    "Failed to create no-session-inject flag"
-                );
-            }
-        }
-    }
-
     /// Drain pending plan files: emit event for files that now exist, drop expired ones.
     fn check_pending_planfiles(&mut self, session_id: &str, state: &AppState) {
         if self.pending_planfiles.is_empty() {
@@ -2055,7 +2044,7 @@ impl ChunkProcessor {
         }
     }
 
-    /// Process a chunk of PTY output after kitty-sequence stripping.
+    /// Process a chunk of PTY output.
     /// Handles: VT log buffer, ring buffer, WebSocket broadcast, event parsing,
     /// dedup, resize-grace filtering, PlanFile resolution, event emission,
     /// silence state, last_output_ms, and shell state transitions.
@@ -2117,9 +2106,8 @@ impl ChunkProcessor {
         // Check pending plan files: emit if file appeared, drop if deadline expired.
         self.check_pending_planfiles(session_id, state);
 
-        // Read once, before the vt_log lock: the screen classifier needs it inside
-        // that lock, and taking a session_states shard while holding the vt_log
-        // mutex would introduce a lock order this file does not otherwise have.
+        // Take a fresh shared identity before the vt_log lock, without copying
+        // its text or holding a session_states shard during screen classification.
         let agent_type = state
             .session_maps
             .session_states
@@ -2128,7 +2116,7 @@ impl ChunkProcessor {
 
         #[cfg(test)]
         if let Some(after_sample) = self.after_identity_sample.take() {
-            after_sample();
+            after_sample(agent_type.as_ref());
         }
 
         // The screen snapshot is refilled in place: `screen_rows()` is
@@ -2141,7 +2129,7 @@ impl ChunkProcessor {
         let mut startup_alt_screen = false;
         let mut choice_changed_rows = Vec::new();
 
-        // Feed raw data (post-kitty-strip) into VT100 log buffer.
+        // Feed raw data into the VT100 log buffer (Kitty keyboard sequences included).
         // `total_lines` comes back with it: a chunk that grew the buffer produced
         // real output, a chunk that did not merely repainted the screen.
         let (
@@ -2186,7 +2174,7 @@ impl ChunkProcessor {
             // re-armed the grace on every chunk, so a single resize suppressed
             // low-confidence questions, rate-limit and API-error events and the
             // BUSY transition until the agent paused for a full second.
-            let vt_output_grew = vt.is_alternate_screen() || total > self.last_vt_log_total;
+            let vt_output_grew = vt_output_grew(&vt, total, self.last_vt_log_total);
             self.last_vt_log_total = self.last_vt_log_total.max(total);
             // Grid is the source of truth for mouse DECSET (including combined
             // `?1000;1002;1006h`). String-matching the chunk would miss grok.
@@ -2234,10 +2222,9 @@ impl ChunkProcessor {
                 && let Some(screen) = screen_ref
                 && !changed.is_empty()
             {
-                let refs: Vec<&str> = screen.iter().map(String::as_str).collect();
                 // Fails OPEN by contract: no anchor found is `None`, and `None`
                 // must mean "parse everything", never "parse nothing".
-                crate::chrome::find_agent_chrome_cutoff(&refs, agent_type.as_deref())
+                crate::chrome::find_agent_chrome_cutoff(screen, agent_type.as_deref())
             } else {
                 None
             };
@@ -2550,10 +2537,8 @@ impl ChunkProcessor {
                         write_terminal_reply(state, session_id, response.as_bytes(), "PtyWrite");
                     }
                     TermEvent::Title(title) => {
-                        state.emit_pty_event(crate::state::AppEvent::PtyTitle {
-                            session_id: session_id.to_string(),
-                            title: title.clone(),
-                        });
+                        #[cfg(test)]
+                        tests::OSC_TITLE_ALLOCATION.with(|slot| slot.set(title.as_ptr()));
                         #[cfg(feature = "desktop")]
                         if let Some(a) = state.app_handle.read().as_ref() {
                             let _ = a.emit(&format!("pty-title-{session_id}"), &title);
@@ -2584,6 +2569,10 @@ impl ChunkProcessor {
                             });
                         }
                         self.title_awaiting = title_awaiting;
+                        state.emit_pty_event(crate::state::AppEvent::PtyTitle {
+                            session_id: session_id.to_string(),
+                            title,
+                        });
                     }
                     TermEvent::ResetTitle => {
                         state.emit_pty_event(crate::state::AppEvent::PtyTitle {
@@ -2886,7 +2875,10 @@ impl ChunkProcessor {
                             if ego_turns {
                                 note_ego_owned_work(state, session_id, &payload);
                             }
-                            if !(ego_turns && payload == "busy") {
+                            // A Codex Stop-hook idle only requests the stop (#3160-8006).
+                            let held_stop =
+                                payload == "idle" && defer_codex_stop(state, session_id);
+                            if !(held_stop || ego_turns && payload == "busy") {
                                 self.handle_tuic_state(&payload, session_id, state);
                             }
                             if matches!(payload.as_str(), "busy" | "idle" | "error")
@@ -3023,7 +3015,19 @@ impl ChunkProcessor {
         }
 
         if terminal_output {
-            raw_stream_events(&mut self.raw_carry, data, &mut events);
+            let mut raw = Vec::new();
+            raw_stream_events(&mut self.raw_carry, data, &mut raw);
+            // A desktop notification (OSC 777 or OSC 9) only names that the
+            // agent waits. When a native dialog or another confident wait is
+            // already live, the screen or a hook owns it with the real title;
+            // the generic body must not relabel it (claude-narrow-2093: "Pick a
+            // colour?" became "Claude needs your permission").
+            if self.last_choice_prompt_sig.is_some()
+                || silence.lock().awaiting_rank() == Some(EvidenceRank::Protocol)
+            {
+                raw.retain(|e| !matches!(e, ParsedEvent::Question { .. }));
+            }
+            events.extend(raw);
         }
         let agent_active_for_parse = state
             .session_maps
@@ -3197,10 +3201,10 @@ impl ChunkProcessor {
         let suggest_floor = suggest_prompt_glyph
             .filter(|_| screen_present)
             .and_then(|glyph| {
-                let refs: Vec<&str> = screen_buf.iter().map(String::as_str).collect();
-                let end = crate::chrome::find_agent_chrome_cutoff(&refs, agent_type.as_deref())
-                    .unwrap_or(refs.len());
-                refs[..end].iter().rposition(|row| {
+                let end =
+                    crate::chrome::find_agent_chrome_cutoff(&screen_buf, agent_type.as_deref())
+                        .unwrap_or(screen_buf.len());
+                screen_buf[..end].iter().rposition(|row| {
                     row.strip_prefix(glyph)
                         .is_some_and(|draft| !draft.trim().is_empty())
                 })
@@ -3331,6 +3335,8 @@ impl ChunkProcessor {
                             .then(|| crate::output_parser::parse_choice_prompt(screen))
                             .flatten()
                     })
+            } else if agent_type.as_deref() == Some("agy") {
+                crate::output_parser::parse_agy_dialog(screen)
             } else {
                 crate::output_parser::parse_choice_prompt(screen)
             };
@@ -3507,13 +3513,14 @@ impl ChunkProcessor {
                 _ => {}
             }
 
-            if let ParsedEvent::AgentSessionConflict { kind, .. } = event
+            // A session conflict printed at the shell prompt is the agent's
+            // own exit message, not agent output to forward.
+            if matches!(event, ParsedEvent::AgentSessionConflict { .. })
                 && matches!(
                     self.terminal_mode,
                     crate::ai_agent::tui_detect::TerminalMode::Shell
                 )
             {
-                self.mark_session_no_inject(kind);
                 continue;
             }
 
@@ -4148,8 +4155,8 @@ impl ChunkProcessor {
         // Update terminal mode in SessionState when it changes.
         // Detect TUI app from visible screen rows while in alternate buffer.
         if self.terminal_mode.is_fullscreen() {
-            let row_texts: Vec<&str> = changed_rows.iter().map(|r| r.text.as_str()).collect();
-            if let Some(app) = crate::ai_agent::tui_detect::detect_app_from_rows(&row_texts) {
+            let row_texts = changed_rows.iter().map(|row| row.text.as_str());
+            if let Some(app) = crate::ai_agent::tui_detect::detect_app_from_rows(row_texts) {
                 self.terminal_mode = self.terminal_mode.with_app_hint(app.to_string());
             }
         }
@@ -4167,36 +4174,6 @@ impl ChunkProcessor {
         self.screen_buf = screen_buf;
         self.queued_idle_flush |= explicit_idle_in_chunk;
         true
-    }
-}
-
-/// Process kitty keyboard actions (push/pop/query) shared by both reader threads.
-fn process_kitty_actions(kitty_actions: &[KittyAction], session_id: &str, state: &AppState) {
-    if kitty_actions.is_empty() {
-        return;
-    }
-    let entry = state
-        .session_maps
-        .kitty_states
-        .entry(session_id.to_string())
-        .or_insert_with(|| Mutex::new(KittyKeyboardState::new()));
-    let mut ks = entry.lock();
-    for action in kitty_actions {
-        match action {
-            KittyAction::Push(flags) => ks.push(*flags),
-            KittyAction::Pop => ks.pop(),
-            KittyAction::Query => {
-                let flags = ks.current_flags();
-                let response = format!("\x1b[?{}u", flags);
-                write_terminal_reply(state, session_id, response.as_bytes(), "kitty query");
-            }
-        }
-    }
-    let flags = ks.current_flags();
-    drop(ks);
-    #[cfg(feature = "desktop")]
-    if let Some(app) = state.app_handle.read().as_ref() {
-        let _ = app.emit(&format!("kitty-keyboard-{session_id}"), flags);
     }
 }
 
@@ -4256,7 +4233,14 @@ fn write_terminal_reply(state: &AppState, session_id: &str, response: &[u8], kin
         .entry(session_id.to_string())
         .or_default();
     let mut pending = entry.lock();
-    pending.extend_from_slice(response);
+    let foreground = foreground_pgid(state, session_id);
+    if !pending.bytes.is_empty() && pending.owner_pgid != foreground {
+        pending.bytes.clear();
+    }
+    if pending.bytes.is_empty() {
+        pending.owner_pgid = foreground;
+    }
+    pending.bytes.extend_from_slice(response);
     drain_terminal_replies(state, session_id, &mut pending, kind);
 }
 
@@ -4265,14 +4249,38 @@ fn flush_terminal_replies(state: &AppState, session_id: &str) {
         return;
     };
     let mut pending = entry.lock();
-    if !pending.is_empty() {
+    if !pending.bytes.is_empty() {
         drain_terminal_replies(state, session_id, &mut pending, "queued reply");
     }
 }
 
-fn drain_terminal_replies(state: &AppState, session_id: &str, pending: &mut Vec<u8>, kind: &str) {
+/// Foreground process group of the session's tty, when the platform reports one.
+#[cfg(not(windows))]
+fn foreground_pgid(state: &AppState, session_id: &str) -> Option<i32> {
+    let entry = state.session_maps.sessions.get(session_id)?;
+    entry.value().lock().master.process_group_leader()
+}
+
+/// ConPTY has no process groups, so Windows never reports a foreground group.
+#[cfg(windows)]
+fn foreground_pgid(_state: &AppState, _session_id: &str) -> Option<i32> {
+    None
+}
+
+fn drain_terminal_replies(
+    state: &AppState,
+    session_id: &str,
+    pending: &mut PendingReplies,
+    kind: &str,
+) {
     #[cfg(not(windows))]
     if tty_would_swallow_reply(state, session_id) {
+        // The asking program is gone once the foreground group changed; what is
+        // left would be typed into whatever owns the tty next.
+        if pending.owner_pgid.is_some() && foreground_pgid(state, session_id) != pending.owner_pgid
+        {
+            pending.bytes.clear();
+        }
         return;
     }
     // Terminal protocol replies are not replacement user input.
@@ -4282,17 +4290,20 @@ fn drain_terminal_replies(state: &AppState, session_id: &str, pending: &mut Vec<
         .and_then(|writer| {
             let mut writer = writer.lock();
             writer
-                .write_all(pending)
+                .write_all(&pending.bytes)
                 .and_then(|()| writer.flush())
                 .map_err(|error| format!("Write failed: {error}"))
         });
-    if let Err(error) = result {
-        tracing::warn!(source = "terminal", session_id = %session_id, %kind, %error,
-            "Terminal reply failed");
+    match result {
+        // Its own capture direction: a `.tcap` then proves which queries TUIC
+        // answered, without passing the reply off as typed input.
+        Ok(()) => crate::pty_capture::record_reply(session_id, &pending.bytes),
+        Err(error) => tracing::warn!(source = "terminal", session_id = %session_id, %kind, %error,
+            "Terminal reply failed"),
     }
     // A failed write may have delivered a prefix; replaying it would duplicate
     // protocol bytes. Keep the existing failure reporting instead of retrying IO.
-    pending.clear();
+    pending.bytes.clear();
 }
 
 /// Flush remaining bytes at EOF through the normal publication sanitizer.
@@ -4309,7 +4320,7 @@ fn flush_eof(
     let esc_remaining = if utf8_tail.is_empty() {
         esc_buf.flush()
     } else {
-        let mut flushed = esc_buf.push(&utf8_tail);
+        let mut flushed = esc_buf.push(utf8_tail);
         flushed.push_str(&esc_buf.flush());
         flushed
     };
@@ -4382,18 +4393,6 @@ fn grid_send_min_interval_ms(input_recent: bool, dirty_run: u32) -> u64 {
     }
 }
 
-/// The ticker's rate policy, separate from OS thread scheduling. A ready
-/// reader-applied input hint may bypass a floor or wake between periodic ticks;
-/// synchronized-update expiry is a protocol deadline and never waits either.
-fn grid_send_must_wait(
-    sync_timeout_flush: bool,
-    floor_pending: bool,
-    periodic_tick: bool,
-    priority_due: bool,
-) -> bool {
-    !sync_timeout_flush && (floor_pending || !periodic_tick) && !priority_due
-}
-
 /// Stamp the per-session last-input timestamp (epoch ms). Read by the grid
 /// ticker to throttle frame sends while the user types under CPU saturation,
 /// keeping the WebView/browser main thread free for keystroke dispatch + echo.
@@ -4435,6 +4434,7 @@ pub(crate) fn record_submitted_line(
     line: i64,
 ) {
     note_submitted_input(state, session_id);
+    state.automation_runtime.note_submitted_input(session_id);
     // A submitted line is user input: it lifts a refused turn's block on
     // automated input before the UserInput event republishes the state. The
     // turn is already busy, so no automated wake can claim the composer first.
@@ -4478,11 +4478,27 @@ pub(crate) fn spawn_reader_thread(
     // TUIC_SESSION before starting this reader. Use that same live identity
     // when the caller has no explicit one, including restored stable identities
     // that differ from the PTY key. Native hook ownership stays fail-closed.
-    let tuic_session = tuic_session.or_else(|| {
-        crate::mcp_http::session::live_tuic_sessions_by_pty(&state).remove(&session_id)
-    });
+    let tuic_session = tuic_session
+        .or_else(|| crate::mcp_http::session::live_tuic_session_for_pty(&state, &session_id));
     let silence = Arc::new(Mutex::new(SilenceState::new()));
     let running = Arc::new(AtomicBool::new(true));
+
+    // The map owns this reader's ring through the tombstone lifetime. A late
+    // read cannot reinsert it or reach a replacement ring for the same ID.
+    let ring = Arc::new(crate::state::PtyRawRing::new(None));
+    let ring_ref = Arc::downgrade(&ring);
+    state.grid.pty_raw_rings.insert(session_id.clone(), ring);
+    let append_raw_ring = move |bytes: &[u8]| {
+        if let Some(ring) = ring_ref.upgrade() {
+            let mut slot = ring.lock();
+            let ring = slot.get_or_insert_with(Default::default);
+            ring.extend(bytes);
+            if ring.len() > PTY_RAW_RING_CAP {
+                let excess = ring.len() - PTY_RAW_RING_CAP;
+                ring.drain(..excess);
+            }
+        }
+    };
 
     state
         .session_maps
@@ -4554,7 +4570,8 @@ pub(crate) fn spawn_reader_thread(
         const MAX_IN_FLIGHT_MS: u64 = 500;
         // Send-rate floors live in grid_send_min_interval_ms() (unit-tested).
         // How long after a keystroke the typing-throttle stays armed.
-        const INPUT_THROTTLE_WINDOW_MS: u64 = 150;
+        // The echo exemption in frame_priority expires with the same window.
+        const INPUT_THROTTLE_WINDOW_MS: u64 = frame_priority::INPUT_WINDOW_MS;
         const LOAD_SATURATION_RATIO: f64 = 1.0; // 1-min load >= cores
         const LOAD_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
         let mut stuck_since: Option<std::time::Instant> = None;
@@ -4580,7 +4597,7 @@ pub(crate) fn spawn_reader_thread(
                     .session_maps
                     .terminal_replies
                     .get(&ticker_sid)
-                    .is_some_and(|pending| !pending.lock().is_empty()),
+                    .is_some_and(|pending| !pending.lock().bytes.is_empty()),
                 priority_retry,
             };
             match debt.wake_at(next_tick) {
@@ -4602,7 +4619,11 @@ pub(crate) fn spawn_reader_thread(
                 // A child can change termios and wait without writing again.
                 // Retry before dirty/subscriber guards, including hidden PTYs.
                 flush_terminal_replies(&ticker_state, &ticker_sid);
-            } else if ticker_priority.request(now, last_sent).is_none() {
+            } else if ticker_priority
+                .request(now, last_sent)
+                .and_then(|request| request.wake_at())
+                .is_none()
+            {
                 // Spurious/late notifications do not accelerate background output.
                 continue;
             }
@@ -4774,10 +4795,11 @@ pub(crate) fn spawn_reader_thread(
                     })
                     .unwrap_or(false)
             };
-            // DEFERRED (2026-10-23) — native echo still exceeds one frame when
-            // the rolling input budget is spent. Receipt/repair and retry fixes
-            // preserve the deliberate bulk-protection floors; changing that
-            // budget needs a separate latency/throughput/heartbeat trade-off.
+            // Output applied after a keystroke (its echo) is exempt from both
+            // floors on the periodic tick, so it waits at most one tick even
+            // when other output spent the rolling off-tick quota. The floors
+            // still pace output read before the key; the ack gate protects
+            // the WebView from the extra frames.
             // Pick the send-rate floor: typing-under-load (~20 fps) wins, else the
             // sustained-animation floor (~30 fps), else full 60 fps for short bursts.
             // A sync-timeout flush is a protocol deadline, not animation — the
@@ -4792,20 +4814,22 @@ pub(crate) fn spawn_reader_thread(
                     now.duration_since(last).as_millis() < min_interval as u128
                 });
             let priority_request = ticker_priority.request(now, last_sent);
-            let priority_due = priority_request.is_some_and(|request| request.ready_at <= now);
-            if grid_send_must_wait(
+            let frame_priority::FrameSend::Send {
+                bypass: priority_bypass,
+            } = frame_priority::frame_send(
                 sync_timeout_flush,
                 floor_pending,
                 periodic_tick,
-                priority_due,
-            ) {
+                priority_request,
+                now,
+            )
+            else {
                 // Retry only a coalescing deadline, never a closed gate. The
                 // periodic tick still owns gate/sync maintenance and background frames.
-                priority_retry = priority_request.map(|request| request.ready_at);
+                priority_retry = priority_request.and_then(|request| request.wake_at());
                 ticker_dirty.store(true, Ordering::Relaxed);
                 continue;
-            }
-            let priority_bypass = !sync_timeout_flush && (floor_pending || !periodic_tick);
+            };
             // The WebView missed frames while its gate was closed and has caught
             // up: those rows went to the WebSocket subscribers and left the shared
             // damage, so a delta now would land on a row map with holes in it.
@@ -4905,41 +4929,16 @@ pub(crate) fn spawn_reader_thread(
                         // (pre-transform) so a wild rendering corruption can be
                         // dumped and replayed offline (story 056-7545).
                         if !has_secret_mask {
-                            let ring = state
-                                .grid
-                                .pty_raw_rings
-                                .entry(session_id.clone())
-                                .or_default();
-                            let mut ring = ring.lock();
-                            ring.extend(&buf[..n]);
-                            if ring.len() > PTY_RAW_RING_CAP {
-                                let excess = ring.len() - PTY_RAW_RING_CAP;
-                                ring.drain(..excess);
-                            }
+                            append_raw_ring(&buf[..n]);
                         }
                         let utf8_data = utf8_buf.push(&buf[..n]);
-                        let esc_data = esc_buf.push(&utf8_data);
-                        let (kitty_clean, kitty_actions) = strip_kitty_sequences(&esc_data);
-                        // Diagnostic-only substring scan over the whole chunk. It ran
-                        // on every PTY read to catch a DECRST leak that has not been
-                        // seen since; behind the Diagnostics toggle it costs one
-                        // relaxed atomic load instead of two passes over 64 KB.
-                        // Enable with POST /diagnostics {"enabled":true} to get it back.
-                        if !has_secret_mask
-                            && crate::cpu_watchdog::diagnostic_mode()
-                            && kitty_clean.contains("1049l")
-                            && !kitty_clean.contains("\x1b[?1049l")
-                        {
-                            tracing::error!(source = "terminal", session_id = %session_id,
-                            "DECRST leak: kitty_clean has bare '1049l' without ESC[? prefix. \
-                             esc_data({} bytes)={:?}, kitty_clean({} bytes)={:?}, actions={:?}",
-                            esc_data.len(), esc_data.as_bytes().iter().take(200).collect::<Vec<_>>(),
-                            kitty_clean.len(), kitty_clean.as_bytes().iter().take(200).collect::<Vec<_>>(),
-                            kitty_actions);
-                        }
-                        let data = kitty_clean;
-
-                        process_kitty_actions(&kitty_actions, &session_id, &state);
+                        let esc_data = esc_buf.push(utf8_data);
+                        // Kitty keyboard sequences (CSI > flags u push, CSI < u pop,
+                        // CSI = flags ; mode u set, CSI ? u query) stay in the stream:
+                        // the VT owns the flag stack, answers the query through
+                        // `TermEvent::PtyWrite`, and publishes the active flags in
+                        // every frame's `keyboard_flags` for the key encoder.
+                        let data = esc_data;
 
                         if processor.process_chunk(&data, &silence, &session_id, &state) {
                             // The diagnostic ring and watchers must consume the same
@@ -4947,17 +4946,7 @@ pub(crate) fn spawn_reader_thread(
                             let safe_data = processor.masked_data.take();
                             let data = safe_data.as_deref().unwrap_or(&data);
                             if has_secret_mask {
-                                let ring = state
-                                    .grid
-                                    .pty_raw_rings
-                                    .entry(session_id.clone())
-                                    .or_default();
-                                let mut ring = ring.lock();
-                                ring.extend(data.as_bytes());
-                                if ring.len() > PTY_RAW_RING_CAP {
-                                    let excess = ring.len() - PTY_RAW_RING_CAP;
-                                    ring.drain(..excess);
-                                }
+                                append_raw_ring(data.as_bytes());
                             }
                             processor.observe_alt_buffer(data);
 
@@ -5239,9 +5228,8 @@ fn send_grid_frame_to_consumers(
         return;
     }
     let crate::grid_gate::GridFrame { order, bytes } = frame;
-    // Clone only when both consumers want the frame. A browser-only session has
-    // no desktop channel, so the watch can take the original; cloning first and
-    // then finding nothing to hand the original to was pure copy.
+    // Give the watch the producer buffer when it has readers. Only dual
+    // delivery needs a separate Vec for the desktop's raw IPC response.
     #[cfg(feature = "desktop")]
     let desktop_wants_it = send_desktop && desktop_grid_visible(state, session_id);
     #[cfg(not(feature = "desktop"))]
@@ -5251,7 +5239,10 @@ fn send_grid_frame_to_consumers(
         Some(watch_tx) => {
             let watched = watch_tx.receiver_count() > 0;
             let (for_watch, for_desktop) = match (watched, desktop_wants_it) {
-                (true, true) => (Some(bytes.clone()), Some(bytes)),
+                (true, true) => {
+                    let desktop_bytes = bytes.clone();
+                    (Some(bytes), Some(desktop_bytes))
+                }
                 (true, false) => (Some(bytes), None),
                 (false, _) => (None, Some(bytes)),
             };
@@ -5355,16 +5346,18 @@ fn send_desktop_grid_frame(state: &AppState, session_id: &str, bytes: Vec<u8>) {
 // Same reordering objection as below — two concurrent calls could leave some
 // buffers on the old palette — and it fires once, when the user picks a theme.
 
-// DEFERRED (2026-08-18) — the four grid commands that *mutate* before serializing
-// (`terminal_scroll`, `terminal_scroll_to`, `terminal_request_frame`,
-// `terminal_exit_alt_screen`) still take the vt lock inline on the IPC thread.
-// They carry the same stall as the reads, but not the same safety: two
-// `spawn_blocking` hops for the same session can run in either order, and
-// `terminal_scroll_to(line)` is absolute — reordering two of them lands the
-// viewport on the wrong line. The reads are idempotent, so they moved (F95);
-// these need the coalescing `terminal_scroll_to_offset` already has, which is
-// also why they are the low-frequency path: the wheel and the scrollbar drag go
-// through the offset command and never touch this lock.
+// `terminal_request_frame`, `terminal_scroll` and `terminal_exit_alt_screen`
+// mutate on the blocking pool (`grid_full_frame`, `grid_scroll`). A live sample
+// caught `terminal_request_frame` serializing on the macOS main thread while
+// the reader held the lock. Two hops for one session can run in either order:
+// a full frame and the alt-screen exit are idempotent, and two relative scrolls
+// in the same direction commute.
+//
+// DEFERRED (2026-11-24) — `terminal_scroll_to(line)` still takes the vt lock
+// inline on the IPC thread. It is absolute, so two reordered hops land the
+// viewport on the wrong line; it needs the coalescing
+// `terminal_scroll_to_offset` already has. It is the low-frequency path: the
+// wheel and the scrollbar drag go through the offset command.
 
 /// Run a read against a session's VT buffer on the blocking pool.
 ///
@@ -5427,6 +5420,51 @@ where
     vt_try_read(state, session_id, f)
         .await
         .map(Option::unwrap_or_default)
+}
+
+/// Mutate a session's grid on the blocking pool, cut the frame that change
+/// produced and publish it. `false` when the session has no grid.
+///
+/// The frame is sent after the lock is released, like every other producer;
+/// `send_grid_frame` repairs a frame that loses that ordering race.
+async fn vt_mutate_and_send<F>(
+    state: &Arc<AppState>,
+    session_id: String,
+    f: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(&mut crate::state::VtLogBuffer) -> crate::grid_gate::GridFrame + Send + 'static,
+{
+    let frame = vt_try_read(state, session_id.clone(), f).await?;
+    Ok(frame
+        .map(|frame| send_grid_frame(state, &session_id, frame))
+        .is_some())
+}
+
+/// Repaint every row of a session's grid as one full frame. Shared by the
+/// desktop command and the HTTP route.
+pub(crate) async fn grid_full_frame(
+    state: &Arc<AppState>,
+    session_id: String,
+) -> Result<bool, String> {
+    vt_mutate_and_send(state, session_id, |vt| {
+        vt.grid_force_full_damage();
+        vt.serialize_dirty_rows()
+    })
+    .await
+}
+
+/// Scroll a session's viewport by `delta` lines. Shared by both transports.
+pub(crate) async fn grid_scroll(
+    state: &Arc<AppState>,
+    session_id: String,
+    delta: i32,
+) -> Result<bool, String> {
+    vt_mutate_and_send(state, session_id, move |vt| {
+        vt.grid_scroll(delta);
+        vt.serialize_dirty_rows()
+    })
+    .await
 }
 
 // --- Search command ---

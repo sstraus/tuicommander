@@ -29,17 +29,25 @@ export async function sendTextToSession(sessionId: string, text: string, submit 
  *
  *  Shared by the Notes panel "Send to Terminal" action in both its attached
  *  (PanelOrchestrator) and detached (notes panel adapter) forms so the two
- *  paths can never drift. No-op when there is no active PTY session. */
-export async function sendTextToActiveTerminal(text: string): Promise<void> {
+ *  paths can never drift. Returns false, after telling the user, when there is no
+ *  active PTY session or the write failed, so a caller does not treat the text as sent. */
+export async function sendTextToActiveTerminal(text: string): Promise<boolean> {
 	const active = terminalsStore.getActive();
 	const sessionId = active?.sessionId;
-	if (!sessionId) return;
+	if (!sessionId) {
+		toastsStore.add("Nothing to send to", "There is no active terminal session.", "error");
+		return false;
+	}
 	try {
 		await sendTextToSession(sessionId, text);
 	} catch (err) {
-		appLogger.error("network", `Send to terminal failed: ${err instanceof Error ? err.message : String(err)}`);
+		const message = err instanceof Error ? err.message : String(err);
+		appLogger.error("network", `Send to terminal failed: ${message}`);
+		toastsStore.add("Could not send to the terminal", message, "error");
+		return false;
 	}
 	requestAnimationFrame(() => active?.ref?.focus());
+	return true;
 }
 
 /** True when the active terminal runs a detected agent, the only kind of

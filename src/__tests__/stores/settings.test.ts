@@ -599,6 +599,25 @@ describe("settingsStore", () => {
 			});
 		});
 
+		// Catches: deleting the legacy IDE choice after the migration write failed.
+		it("keeps the legacy IDE in localStorage when the migration write fails", async () => {
+			localStorage.setItem("tui-commander-default-ide", "cursor");
+			mockInvoke.mockRejectedValueOnce(new Error("load_config failed")); // migration read
+			mockInvoke.mockResolvedValueOnce({
+				shell: null,
+				font_family: "JetBrains Mono",
+				font_size: 14,
+				theme: "tokyo-night",
+				mcp_server_enabled: false,
+				ide: "vscode",
+				default_font_size: 12,
+			});
+			await testInScopeAsync(async () => {
+				await store.hydrate();
+				expect(localStorage.getItem("tui-commander-default-ide")).toBe("cursor");
+			});
+		});
+
 		it("falls back to defaults for invalid values from config", async () => {
 			mockInvoke.mockResolvedValueOnce({
 				shell: null,

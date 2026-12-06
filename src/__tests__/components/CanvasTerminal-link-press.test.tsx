@@ -191,7 +191,7 @@ describe("CanvasTerminal link press under mouse reporting", () => {
 	// Catches: the underlined name being dead under mouse reporting (press forwarded, no hover probe ran).
 	it("opens an underlined name on a plain click and keeps the press from the app", async () => {
 		click(canvas, NAME_COL, NAME_COL);
-		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined));
+		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined, undefined));
 		expect(ptyWrites()).toEqual([]);
 	});
 
@@ -237,7 +237,7 @@ describe("CanvasTerminal link press under mouse reporting", () => {
 	// Catches: Shift losing its documented bypass of mouse reporting over a link.
 	it("opens with Shift held and sends nothing to the app", async () => {
 		click(canvas, NAME_COL, NAME_COL, { shiftKey: true });
-		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined));
+		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined, undefined));
 		expect(ptyWrites()).toEqual([]);
 	});
 
@@ -260,7 +260,7 @@ describe("CanvasTerminal link press under mouse reporting", () => {
 			await waitFor(() => expect(invoke.mock.calls.filter(([c]) => c === "resolve_terminal_paths")).toHaveLength(2));
 			await new Promise((r) => setTimeout(r, 50));
 			click(canvas, NAME_COL, NAME_COL);
-			await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/later.txt", undefined, undefined));
+			await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/later.txt", undefined, undefined, undefined));
 		} finally {
 			vi.useRealTimers();
 		}
@@ -279,7 +279,7 @@ describe("CanvasTerminal link press under mouse reporting", () => {
 		fire(document.body, "mousemove", OSC8_COL);
 		await waitFor(() => expect(canvas.getAttribute("style") ?? "").toContain("pointer"));
 		click(canvas, OSC8_COL, OSC8_COL);
-		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined));
+		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined, undefined));
 		expect(ptyWrites()).toEqual([]);
 	});
 

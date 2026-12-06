@@ -60,6 +60,7 @@ export const GeneratorsModal: Component<{ onClose: () => void }> = (props) => {
 	const [copied, setCopied] = createSignal(false);
 	const [copiedExtra, setCopiedExtra] = createSignal(false);
 	const [loading, setLoading] = createSignal(false);
+	const [error, setError] = createSignal("");
 
 	// Password options
 	const [pwLen, setPwLen] = createSignal(32);
@@ -97,12 +98,18 @@ export const GeneratorsModal: Component<{ onClose: () => void }> = (props) => {
 		setExtra("");
 		setCopied(false);
 		setCopiedExtra(false);
+		setError("");
 		setLoading(true);
 		try {
 			// SECURITY: do not log result
 			const result = await invoke<GeneratorResult>("generate_value", { request: buildRequest() });
 			setValue(result.value);
 			setExtra(result.extra ?? "");
+		} catch (err) {
+			// The backend rejects an unusable request, e.g. a password with every character class off.
+			const message = err instanceof Error ? err.message : String(err);
+			appLogger.error("app", "Failed to generate value", message);
+			setError(message);
 		} finally {
 			setLoading(false);
 		}
@@ -225,6 +232,12 @@ export const GeneratorsModal: Component<{ onClose: () => void }> = (props) => {
 									/>
 								</div>
 							</div>
+						</Show>
+
+						<Show when={error()}>
+							<p class={s.error} role="alert">
+								{error()}
+							</p>
 						</Show>
 
 						{/* Single value output */}

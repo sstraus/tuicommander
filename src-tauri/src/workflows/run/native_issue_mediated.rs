@@ -1,9 +1,11 @@
 //! Production IssueServices owner. Triage runs one turn on the shared mediated
 //! model path; child dispatch belongs to graph composition, never to this owner.
+use super::native_git::NativeFailure;
 use super::native_host::NativeBinding;
 use super::native_issue_read::IssueReadReceipt;
 use super::native_issue_service::{
     IssueChildReceipt, IssueChildRequest, IssueFuture, IssueProfile, IssueServices, ScopedTriage,
+    TriageFuture,
 };
 use super::neutral_effects::{EffectCommand, EffectKey};
 use super::neutral_model_request::{ModelLimits, ModelRequest, UnavailablePolicy};
@@ -50,6 +52,12 @@ fn triage_request(
     })
 }
 
+/// A field of a model answer; a malformed one leaves the turn's result unknown.
+fn parsed<T: serde::de::DeserializeOwned>(value: Value, name: &str) -> Result<T, NativeFailure> {
+    serde_json::from_value(value)
+        .map_err(|e| NativeFailure::Uncertain(format!("triage {name}: {e}")))
+}
+
 impl IssueServices for MediatedIssueServices {
     fn triage<'a>(
         &'a self,
@@ -57,7 +65,8 @@ impl IssueServices for MediatedIssueServices {
         key: &'a EffectKey,
         issue: &'a IssueReadReceipt,
         profile: &'a IssueProfile,
-    ) -> IssueFuture<'a, ScopedTriage> {
+    ) -> TriageFuture<'a> {
+        // Every `?` before the model turn is a refusal; nothing was dispatched.
         Box::pin(async move {
             profile.validate()?;
             let state = bound.context.current(None)?;
@@ -85,18 +94,17 @@ impl IssueServices for MediatedIssueServices {
                         .map(|_| ())
                 },
             )
-            .await?;
+            .await
+            .map_err(NativeFailure::Uncertain)?;
             let field = |name: &str| output.get(name).cloned().unwrap_or(Value::Null);
-            let decision = TriageDecision {
-                outcome: serde_json::from_value(field("outcome"))
-                    .map_err(|e| format!("triage outcome: {e}"))?,
-                reason: serde_json::from_value(field("reason")).map_err(|e| e.to_string())?,
-            };
             Ok(ScopedTriage {
                 source: issue.source.clone(),
                 profile: profile.clone(),
-                decision,
-                report: serde_json::from_value(field("report")).map_err(|e| e.to_string())?,
+                decision: TriageDecision {
+                    outcome: parsed(field("outcome"), "outcome")?,
+                    reason: parsed(field("reason"), "reason")?,
+                },
+                report: parsed(field("report"), "report")?,
             })
         })
     }

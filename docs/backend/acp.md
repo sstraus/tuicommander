@@ -1,8 +1,10 @@
 # ACP Client for ego
 
-TUICommander speaks the Agent Client Protocol (v1) as a **client**, to
+TUICommander speaks the Agent Client Protocol **v2** as a **client**, to
 [ego](https://github.com/sstraus/ego) as the agent. Two repositories, no shared
 crate: both pin `agent-client-protocol` and agree on the wire, not on types.
+The client asks for protocol v2 with `info` and refuses an agent that answers a
+lower version with `unsupported_protocol` before anything else is sent.
 
 AI Chat uses this backend through `acp_*` Tauri commands and, identically,
 through `/acp` HTTP routes.
@@ -15,8 +17,10 @@ through `/acp` HTTP routes.
 | `src-tauri/src/acp/manager.rs` | `AcpClientManager` — one supervised child per connection, and every operation a caller can ask for |
 | `src-tauri/src/acp/connection.rs` | The per-connection actor: decides and writes serially, waits concurrently |
 | `src-tauri/src/acp/events.rs` | `AcpEventJournal` — the ordered, bounded record every subscriber reads from |
-| `src-tauri/src/acp/ego_ext.rs` | `_ego/pause`, `_ego/resume`, `_ego/compact` |
-| `src-tauri/src/acp/mcp_host.rs` | MCP-over-ACP: the host contract and the per-connection channel |
+| `src-tauri/src/acp/ego_ext.rs` | `_it.straus.ego/pause`, `_it.straus.ego/resume`, `_it.straus.ego/compact` |
+| `src-tauri/src/acp/mcp_bridge.rs` | The host contract and the per-connection bearer credentials |
+| `src-tauri/src/acp/mcp_over_acp.rs` | `tuicommander` over MCP-over-ACP (`mcp/message`), the priority channel |
+| `src-tauri/src/mcp_http/mcp_bridge_listener.rs` | The loopback `/mcp` listener that honours those credentials |
 | `src-tauri/src/mcp_http/acp_mcp.rs` | The host: `tuicommander` served through the `/mcp` handler |
 | `src-tauri/src/acp_commands.rs` | The Tauri surface: one command per manager method, nothing else |
 | `src-tauri/src/mcp_http/acp_routes.rs` | The HTTP surface, calling the same cores |
@@ -25,59 +29,26 @@ through `/acp` HTTP routes.
 
 `acp_message_actions` is the shared IPC/HTTP service for AI Chat reactions and comments.
 It sends the native source message ID, a quote capped at 4000 characters, and the action
-through the original attachment's prompt queue. The text states that the action is
+as a prompt of the original attachment. The text states that the action is
 conversational, not an evaluation or authorization. No provider-specific feedback path,
 permission response, reconnect, or PTY fallback is used.
 
 Accepted reactions are stored by session and native message ID in configuration deltas.
-The service serializes acceptance through persistence; failed queue acceptance does not
+The service serializes acceptance through persistence; a refused prompt does not
 change marks. A persistence error after acceptance explicitly tells the client not to
-resend. Marks mean queue acceptance, not model consumption. Removing a mark sends a
+resend. Marks mean prompt acceptance, not model consumption. Removing a mark sends a
 new conversational turn and cannot retract earlier context. Clients reread marks after
 settings invalidation, reconnect, and action receipts.
 
-## MCP over ACP
+## MCP for an attended session
 
-Every attended session is given one MCP server,
-`{"type":"acp","name":"tuicommander","serverId":"tuicommander"}` (schema 1.5.0,
-`unstable_mcp_over_acp`). ego reaches it on this connection:
-
-| ego sends | TUIC answers |
-|-----------|--------------|
-| `mcp/connect {serverId}` | `{connectionId}`; any other `serverId` is `-32602` |
-| `mcp/message {connectionId, method, params}` request | the inner MCP `result`, or the inner MCP error as the ACP error |
-| `mcp/message` notification | accepted, nothing sent back |
-| `$/cancel_request {requestId}` for a pending `mcp/message` | that request answers `-32800` and its handler future is dropped |
-| `mcp/disconnect {connectionId}` | `{}` |
-
-TUIC sends `mcp/message` notifications on the same `connectionId` for what the
-HTTP SSE stream carries: `notifications/tools/list_changed` and channel
-notifications. An unknown `connectionId` is `-32602` and never reaches the host.
-
-The connection layer only routes; `McpOverAcpHost` is injected with
-`set_mcp_host` because the handler needs the application state the manager must
-not hold. `AcpMcpHost` opens one MCP protocol session per `mcp/connect`, bound to
-the peer id ego was launched under (its `TUIC_SESSION`), and sends every request
-through `mcp_post` — the same handler, tool registry and collapsed surface as
-HTTP `/mcp`. `mcp/disconnect` and the end of the ACP connection both run
-`end_mcp_session`, the teardown DELETE `/mcp` uses. There is no `tuic-bridge`
-process and no HTTP round trip for ego.
-
-Two resources exist only on this channel (its `initialize`/`server/discover`
-add `"resources":{"subscribe":true}`; HTTP `/mcp` does not):
-
-| URI | Contents |
-|-----|----------|
-| `tuic://workspace` | `{repos:[{name,path,branch,liveAgents:[{sessionId,name,agentType}]}],viewedRepo}` — `repositories.json` order, agents by PTY cwd, `activeRepoPath` |
-| `tuic://inbox` | `{messages:[{id,from:{session,name},body,timestamp}],nextSince}` — unread mail after the peer's cursor; reading does not advance it, `agent action=inbox` does |
-
-`resources/subscribe {uri}` opts in; a subscribed resource gets one
-`notifications/resources/updated {uri}` per 250 ms burst, and the workspace only
-when its content changed. Mail also wakes an **idle** ego: two seconds after the
-first message of a burst, if any of it is still unread and no turn is running on
-the connection, `wake_idle_peer` sends one `session/prompt` carrying
-`PEER_MAIL_WAKE`. A busy ego hears about mail at its next tool boundary through
-`resources/updated` instead.
+Every attended session is given one MCP server named `tuicommander`: over
+MCP-over-ACP (`mcp/message` on the ACP connection) when the agent advertises
+`capabilities.session.mcp.acp`, otherwise over stdio
+through the installed `tuic-bridge` by default, or over a loopback `http`
+listener with a per-connection bearer token when the opt-in `ai_chat_mcp_http`
+setting is on. Transports, credentials, the listener and its resources:
+[ACP MCP transport](acp-mcp.md).
 
 ## The actor
 
@@ -99,6 +70,12 @@ the responder is carried out of the callback and parked. What the tests pin is
 that it is always answered exactly once: by the person, by the cancel that took
 the question away, or immediately when there was no seat to offer.
 
+**The agent can take a question back.** A seated request is watched for
+`$/cancel_request` (`Interaction::cancellation`). When the agent sends it, the
+seat closes with the answer that grants nothing — `cancelled` for a permission,
+`cancel` for a form — the request still gets that response, and hosts read the
+ordinary `permissionSettled` / `elicitationSettled` event and drop the card.
+
 **Capabilities are checked on the way in too.** `initialize` advertises
 `elicitation.form` and nothing else, so an `elicitation/create` in `url` mode —
 or in one from a version this client has never seen — is declined on arrival
@@ -109,7 +86,8 @@ understand. A URL elicitation drawn as a form is worse than a refusal, because
 the address it is actually asking about is what a form has nowhere to put.
 
 **A bad answer never costs the person their question.** An answer is validated
-before the seat is taken, so a permission option the agent never offered, or an
+before the seat is taken, so a permission option the agent never offered, a
+permission outcome outside `selected` and `cancelled`, or an
 elicitation action outside the protocol's three, is refused with `invalid_input`
 and the question stays open for a real answer. Forwarding either would spend the
 seat on something the agent cannot read, and nobody could then try again.
@@ -125,8 +103,14 @@ It is bounded (1024 events). A subscriber asking for a cursor that has fallen
 off the end is told `stream_gap` rather than being resumed past the hole: the
 missing chunks exist nowhere in this client, and a stream that silently skipped
 them would render as a turn where part of what the model said never happened.
-Recovery is a fresh connection and `session/load`, which replays from ego — the
-only place that still knows.
+The client recovers on its own without replacing the process, because the
+connection is shared by every window and a reconnect would end their running
+turns: it reloads the connection snapshot and the pending interactions, adds a
+notice to each conversation it shows to mark the hole, and subscribes again
+from `0` (everything the journal still holds, which cannot gap). Only when that
+reload fails, or the floor itself gaps before a frame arrives, does the gap stay
+on screen, with a fresh connection and a replaying `session/resume` (Recover)
+as the fallback.
 
 Nothing in `append` can block the SDK reader: an uncontended lock and a
 broadcast send that drops the slowest subscriber's view rather than waiting for
@@ -153,6 +137,14 @@ generation egresses to. Model, effort and mode arrive instead as
 picks from what the agent offered rather than from a list this client made up.
 
 A `config_option_update` may arrive after `session/new`, before any prompt.
+When ego is still measuring the session it answers `session/new` (or
+`session/resume`) without `configOptions` and with
+`_meta["it.straus.ego/configOptions"].state = "pending"`; the attachment then
+carries `configPending: true` and the composer shows **Settings loading…** until
+exactly one `config_option_update` brings the offer (`state: ready`) or the
+failure (`state: failed`, kept as `configFailure` and shown as **Settings
+unavailable** with the reason). This is ego 1233's contract; ego 0.4.23 sends no
+offer at all until the first `set_config_option` (`recordings/config.rec.jsonl`).
 It replaces the matching attachment’s complete option set and publishes the
 connection snapshot before the update enters the journal. The frontend refreshes
 that snapshot on the update, using the same path as an explicit set-config reply.
@@ -165,14 +157,69 @@ thing this client knows about it is no longer true. The caller is answered with
 `protocol_violation`, and only then does the connection settle as failed: a host
 that asked deserves to be told why, not just that the connection is gone.
 
-When ego answers a prompt with its dedicated `-32011` pause error, the client
-settles that turn and records the attachment as `paused`. The AI Chat control
-bar therefore keeps Resume available until `_ego/resume` reports `running`.
-Other prompt errors settle the attachment to `idle`, even if their message
-mentions a pause; the numeric error code is the state signal.
-Each prompt error also emits `turnFailed` with the agent's diagnostic and the
-resulting attachment state. The event carries the turn ID in its envelope so
-every subscribed view can show the failure in the conversation.
+## Turns (ACP v2)
+
+A turn ends only when the agent reports `state_update` `idle`. The answer to
+`session/prompt` names the message the agent inserted (`messageId`) and nothing
+more: it is journaled as `promptAccepted` and never settles the turn, because v2
+does not order it against the updates. An `idle` settles the turn when the turn
+has shown it is the agent's — the agent reported it was working, or it inserted
+the prompt that opened the turn. An earlier `idle` (a repeated snapshot from
+before the prompt) is held until the insertion arrives, and settles the turn
+only if it names a stop reason.
+
+- `requires_action` shows the chat as waiting on a person; `running`, `unknown`
+  and any state a later protocol adds count as busy, never as idle.
+- A prompt typed while a turn runs is sent at once. ego inserts it at the running
+  turn's next safe boundary, so the client keeps no prompt queue and sends no
+  steering request (ego serves `_it.straus.ego/steer` on v1 only). The prompt is
+  journaled under the running turn; there is no second `turnStarted`.
+- Every submission carries an `idempotencyKey`. A fresh UUID is minted per
+  submission; a caller retrying one submission passes the key it used
+  (`idempotencyKey` on `acp_session_prompt` and `POST .../prompt`), and ego
+  answers the same `messageId` without inserting the prompt twice.
+- A refused prompt that opened the turn ends it with `turnFailed`; one that
+  joined a running turn is reported as `promptRefused` and the turn goes on.
+- `idle` with `stopReason: error` is `turnFailed` with the agent's `code` and
+  `data` (ego's `1020` with `data.kind`).
+- A session resumed while it was working gets a turn the client did not start,
+  which ends on the agent's `idle` like any other.
+
+### Pause
+
+A pause (`_it.straus.ego/pause`) answers `pending` until the hold lands at the
+turn's next boundary; ego then ends the turn with the `_it.straus.ego/paused`
+stop reason and the attachment becomes `paused`. If the client handles the
+boundary first, a late `pending` reply still reaches its caller but does not
+publish `pause_pending` or change the `paused` attachment. The stream reports
+`paused` after `turnSettled`, so the AI Chat control bar keeps Resume available
+until `_it.straus.ego/resume` reports `running`. A prompt ego refuses with its
+`1011` (`data.kind: "session_held"`) code also leaves the attachment `paused`;
+other errors leave it `idle`, whatever their message says.
+Each failure emits `turnFailed` with the agent's diagnostic, the resulting
+attachment state, and the agent's error `code` and `data`, under the turn's id.
+
+### Agent errors are read by code and `data.kind`, never by text
+
+ego's extension errors (ego story 1214) use reverse-DNS names and codes:
+`1010` `session_busy`, `1011` `session_held`, `1012` `effect_uncertain`, each with
+`data.kind`. A session ego does not have is `-32002` with `data.sessionId`
+(a deleted session carries string data instead). An `AcpClientError` of code
+`agent_error` keeps the agent's `agentCode` and `agentData`, so the frontend
+decides from them:
+
+- `-32002` on a replaying `session/resume`, with no `sessionId` or this
+  session's, replaces the saved tab with a fresh conversation (`useAcpChat.ts`
+  `missingSavedSession`).
+- `data.kind: "effect_uncertain"` offers only "Start new chat" (`chatError.ts`).
+- `turnFailed.data.kind: "context_overflow"` (an `idle` with `stopReason: error`)
+  compacts and replays the prompt once, under a new idempotency key; the text is
+  never matched.
+
+The client opts in to `it.straus.ego/sessionFork` in `clientCapabilities._meta`;
+ego serves `session/fork` only to clients that send it. ego's `$/cancel_request`
+after `session/cancel` needs no client handling: the client already sweeps its
+permission seats before it sends the cancel.
 
 ## Two transports, one set of judgements
 
@@ -198,7 +245,7 @@ deliberately does not have:
   through launch and initialization, then reuse the registered connection.
   Connects for different peers remain independent.
 - **A connection id is not public until initialization has succeeded.** It is
-  minted inside `connect` and does not escape until v1 is negotiated, so there
+  minted inside `connect` and does not escape until v2 is negotiated, so there
   is no `starting` or `initializing` state — nothing that is still coming up can
   be named, listed, subscribed to, or asked about. Launch and negotiation are
   phases of the `connect` operation, not states of a connection.
@@ -228,9 +275,8 @@ deliberately does not have:
   `invalid_input`, not merged and not re-run. The attachment is where the
   running turn, the usage totals and the ids of the questions a person has open
   live, and attaching writes a fresh one — so a second attach would blank the
-  turn, and the response that settles it would arrive for a turn nothing names
-  any more and be dropped as stale, leaving a host watching a turn that never
-  ends. The seats, meanwhile, outlive the overwrite, so the two views would then
+  turn, and the idle that settles it would arrive for a turn nothing names any
+  more, leaving a host watching a turn that never ends. The seats, meanwhile, outlive the overwrite, so the two views would then
   disagree about what is being asked. A host that wants the history replayed
   detaches first, which says what it means. A fork is not affected: it names the
   session it forks *from* and comes back with an id of its own. A `load` or
@@ -245,11 +291,27 @@ deliberately does not have:
   existing transcript while the request is pending or refused. On a genuine
   replay, it clears the projection before subscribing to the returned journal;
   an already attached conversation keeps chunks received during the request.
-- **A replay starts before the load response.** Ego may send `session/update`
-  chunks while `session/load` is pending. The requested session ID is already
-  known, so those updates enter the ordered journal before the attachment is
-  published. Updates for other unattached sessions are still discarded. Usage
-  received during the replay is included in the resulting attachment snapshot.
+- **Reopening a tab is a replaying resume.** v2 has no `session/load`: a load
+  sends `session/resume` with `replayFrom: {type: "start"}`, and a plain resume
+  sends none. ego replays the transcript, ends it with one `replay_complete`,
+  then sends its current `state_update` — all before the answer. The requested
+  session ID is already known, so those updates enter the ordered journal before
+  the attachment is published; updates for other unattached sessions are still
+  discarded. Usage and the state received during the replay are applied when the
+  attachment is recorded; the resume answer never resets the state to idle.
+- **A replay cut short is reported, not hidden.** A replaying resume that fails
+  before `replay_complete` answers with `replayTruncated: true` on the error and
+  journals `replayTruncated`; the frontend keeps the prefix it already received
+  and marks the history as incomplete instead of putting back the old copy.
+- **A fork attaches its child by replay.** `session/fork` answers the child's id
+  and no history, so the client sends a replaying `session/resume` for the child
+  and attaches it when that is answered; nothing is copied from the parent on
+  the client. While the parent's turn runs, a fork without a cutoff names the
+  last turn this client saw complete, live or in the replay of a load
+  (`it.straus.ego/atMessageId`); without one it is refused before the wire.
+- **Attachments are listed in attach order.** Ids from one agent need not sort
+  the way sessions were opened, and the last attachment is read as the session
+  most recently opened.
 
 Changing the first two means a different, asynchronous connect API — one that
 hands back an id before there is a connection behind it, with its own
@@ -287,29 +349,14 @@ apart by whether the notice names a session, not by a fifth kind.
 
 ## Tests
 
-`src-tauri/tests/story092_*.rs`, against `tuic-acp-fixture-agent` — a
-non-bundled binary that replays a `tests/fixtures/acp/*.jsonl` scenario through
-the exact production launch path. `tests/fixtures/acp/ego-initialize.json` is a
-recording of what real ego answers, copied from ego's own committed golden;
-editing it to make a test pass would turn the recording into a wish.
-
-### Mid-turn text steering
-
-The shared Rust connection actor routes text-only `acp_session_prompt` submissions
-through advertised `agentCapabilities._meta.ego.steer` v1 (`_ego/steer`, text
-content). Only a running, prompting attachment with an empty FIFO qualifies. Accepted input returns
-the existing turn ID, emits no `PromptSent`, and appears through ego's
-`user_message_chunk`. Steering reserves its submission position in the existing
-FIFO until the response arrives; later submissions queue behind it and cannot drain
-past it. Accepted or uncertain outcomes consume the reservation. `not-busy` and
-`rejected` retain it for normal prompt serialization;
-attachments and absent or mismatched capabilities retain the queue. An uncertain
-transport outcome is reported without retry because acceptance may be durable.
-Only the `_ego/steer` request has a 10-second deadline (`EGO_STEER_TIMEOUT`):
-this is a durable append that ego normally acknowledges in milliseconds. A timeout
-reports that delivery is uncertain, releases the FIFO reservation through the
-existing error settlement, and never resends the text. Other ACP requests retain
-their existing behavior.
+`src-tauri/tests/cases/story092_*.rs`, `acp_v2_*.rs` and their siblings run against
+`tuic-acp-fixture-agent` — a non-bundled binary that replays a
+`tests/fixtures/acp/*.jsonl` scenario through the exact production launch path.
+Every agent frame a scenario replays comes from a recording of a real ego 0.4.23
+v2 session (`tests/fixtures/acp/recordings/`, recorded by
+`scripts/acp-fixtures/record_ego_v2.py`); `scripts/acp-fixtures/build_fixtures.py`
+builds the scenarios from them, and `--check` fails on a hand edit. The few
+derived or fault steps are listed in `recordings/README.md`.
 
 ## Repository profile ceiling
 
@@ -317,7 +364,7 @@ Desktop `acp_session_new`, HTTP session creation and new conversation-specific
 chat launches call the same
 `acp_commands::session_new` core. The manager reads `.tuic.json` at the canonical
 session cwd. If it contains `ego_profile`, the request includes
-`_meta.ego.profile` and the machine Settings selection as `ceilingProfile`.
+`_meta["it.straus.ego/profile"]` and the machine Settings selection as `ceilingProfile`.
 An empty machine selection refuses creation. TUIC does not calculate policy.
 Ego resolves and restricts mode, sandbox, roots and executable paths.
 
@@ -332,7 +379,7 @@ Load, resume, fork and compact rely on ego's durable ceiling, rather than sendin
 a replacement authority from the current repository file.
 
 When ego reports a failed session setup (`config_option_update` with
-`_meta.ego.configOptions.state = "failed"`), the attachment snapshot keeps ego's
+`_meta["it.straus.ego/configOptions"].state = "failed"`), the attachment snapshot keeps ego's
 reason as `configFailure` on both transports until a later config update
 replaces it. The managed-launch readiness wait and the workflow model adapter
 read it from the snapshot, so a failure sent before a wait subscribes ends that

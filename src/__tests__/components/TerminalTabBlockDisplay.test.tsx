@@ -17,6 +17,8 @@ vi.mock("../../stores/appLogger", () => ({
 
 import { TerminalTab } from "../../components/SettingsPanel/tabs/TerminalTab";
 import { settingsStore } from "../../stores/settings";
+import { terminalsStore } from "../../stores/terminals";
+import { makeTerminal, testInScope } from "../helpers/store";
 
 /** Follow the visible label association, not the layout around the switch. */
 function toggleFor(container: HTMLElement, text: string): HTMLInputElement {
@@ -94,6 +96,20 @@ describe("TerminalTab block display toggles", () => {
 
 		expect(toggleFor(container, TIMESTAMPS).checked).toBe(false);
 		expect(toggleFor(container, FOLDING).checked).toBe(false);
+	});
+
+	// The terminals store reads the setting through a gate the settings store
+	// registers; without the registration the toggle would show off while the
+	// fold shortcut kept folding.
+	it("disables block folding in the terminals store when the loaded config turns it off", async () => {
+		mockInvoke.mockImplementation(invokeImpl({ block_folding_enabled: false }));
+		await settingsStore.hydrate();
+		testInScope(() => {
+			const id = terminalsStore.add(makeTerminal());
+			terminalsStore.toggleBlockFold(id, 42);
+			expect([...terminalsStore.get(id)!.foldedBlocks]).toEqual([]);
+			terminalsStore.remove(id);
+		});
 	});
 
 	it("defaults every toggle on when the config carries none of the fields", async () => {

@@ -185,6 +185,7 @@ impl CorrectionRegion {
             )]),
             collections: BTreeMap::new(),
             forks: BTreeMap::new(),
+            end_output_bindings: BTreeMap::new(),
             output_bindings: BTreeMap::from([
                 ("state".into(), scope_output("state")),
                 ("repeat".into(), scope_output("repeat")),

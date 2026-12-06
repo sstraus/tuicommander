@@ -177,7 +177,7 @@ describe("CanvasTerminal link context menu, critic 1336 round 5", () => {
 		await new Promise((r) => setTimeout(r, SLOW_MS * 3));
 		for (const el of openItems()) el.click();
 		await waitFor(() => expect(onOpen).toHaveBeenCalledTimes(1));
-		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/other.md", undefined, undefined));
+		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/other.md", undefined, undefined, undefined));
 	});
 
 	// Catches: a lookup that resolves after the user dismissed the intent (left click elsewhere) and

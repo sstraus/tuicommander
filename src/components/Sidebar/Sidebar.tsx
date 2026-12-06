@@ -1,4 +1,14 @@
-import { type Accessor, type Component, createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import {
+	type Accessor,
+	batch,
+	type Component,
+	createEffect,
+	createMemo,
+	createSignal,
+	For,
+	onCleanup,
+	Show,
+} from "solid-js";
 import { t } from "../../i18n";
 import { togglePanel } from "../../panelRouter";
 import { githubStore } from "../../stores/github";
@@ -19,9 +29,10 @@ import { Button } from "../ui/Button";
 import { CountBadge } from "../ui/CountBadge";
 import { GlobalWorkspaceEntry } from "./GlobalWorkspaceEntry";
 import { GroupSection } from "./GroupSection";
-import { hasLiveHarness } from "./liveHarness";
+import { NeedsYouBanner } from "./NeedsYouBanner";
 import { ParkedReposPopover } from "./ParkedReposPopover";
 import { RepoSection } from "./RepoSection";
+import { clearRepoFilters, repoIsActive, sidebarRepoFilter } from "./repoFilter";
 import s from "./Sidebar.module.css";
 import { StaleTempRepairPopover } from "./StaleTempRepairPopover";
 import { sidebarTextStep } from "./sidebarTextStep";
@@ -76,22 +87,10 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 		return layout.ungrouped.length > 0 || layout.groups.some((g) => g.repos.length > 0);
 	});
 
-	// Repo filter lives in uiStore (session-only). When active, only repos with at
-	// least one open terminal are shown. The toggle is the toolbar filter icon next
-	// to the sidebar collapse button; here we only read + render the filtered list.
-	const repoIsActive = (repo: RepositoryState) => Object.values(repo.workspaces).some((b) => b.terminals.length > 0);
-
-	// Layout after applying the repo filter. In "active" mode, empty groups are
-	// dropped entirely so no orphaned group header is left behind.
-	const repoHasHarness = (repo: RepositoryState) =>
-		Object.values(repo.workspaces).some((b) => hasLiveHarness(b.terminals));
+	// Drop empty groups when filtering so no orphaned header is left behind.
 	const filteredLayout = createMemo(() => {
 		const layout = groupedLayout();
-		const keep = uiStore.state.repoFilterHarnessOnly
-			? repoHasHarness
-			: uiStore.state.repoFilterActiveOnly
-				? repoIsActive
-				: null;
+		const keep = sidebarRepoFilter();
 		if (!keep) return layout;
 		// Re-spreading unconditionally would throw away the wrapper identity
 		// getGroupedLayout works to preserve, rebuilding every row the filter
@@ -112,11 +111,6 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 		const layout = filteredLayout();
 		return layout.ungrouped.length > 0 || layout.groups.some((g) => g.repos.length > 0);
 	});
-
-	const clearRepoFilters = () => {
-		uiStore.setRepoFilterActiveOnly(false);
-		uiStore.setRepoFilterHarnessOnly(false);
-	};
 
 	const countRepos = (layout: { groups: Array<{ repos: unknown[] }>; ungrouped: unknown[] }) =>
 		layout.ungrouped.length + layout.groups.reduce((n, g) => n + g.repos.length, 0);
@@ -175,10 +169,21 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 	const [staleTempPopoverVisible, setStaleTempPopoverVisible] = createSignal(false);
 	const parkedCount = createMemo(() => repositoriesStore.getParkedRepos().length);
 
-	// Reset manual flag whenever target is cleared (prevents orphaned flag)
-	createEffect(() => {
-		if (!prDetailTarget()) setPrDetailIsManual(false);
+	const activePrWorkspaceKey = createMemo(() => {
+		const active = repositoriesStore.getActive();
+		return active?.activeWorkspaceId ? JSON.stringify([active.path, active.activeWorkspaceId]) : null;
 	});
+	// A new visit starts only when the selected repo or workspace changes.
+	const activePrVisit = createMemo(() => ({ workspace: activePrWorkspaceKey() }));
+	const [dismissedPrVisit, setDismissedPrVisit] = createSignal<ReturnType<typeof activePrVisit>>();
+
+	const dismissPrDetail = () => {
+		batch(() => {
+			setDismissedPrVisit(activePrVisit());
+			setPrDetailTarget(null);
+			setPrDetailIsManual(false);
+		});
+	};
 
 	// Auto-show PR popover when active branch has PR data.
 	// The decision logic reads reactive signals synchronously (for SolidJS tracking),
@@ -187,10 +192,19 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 	createEffect(() => {
 		if (!settingsStore.state.autoShowPrPopover) return;
 		// Don't override manually-triggered popovers (e.g. badge click on non-active repo)
-		if (prDetailIsManual()) return;
+		if (prDetailIsManual() || dismissedPrVisit() === activePrVisit()) return;
+		let cancelled = false;
+		onCleanup(() => {
+			cancelled = true;
+		});
+		const showLater = (target: ReturnType<typeof prDetailTarget>) => {
+			queueMicrotask(() => {
+				if (!cancelled) setPrDetailTarget(target);
+			});
+		};
 		const active = repositoriesStore.getActive();
 		if (!active?.activeWorkspaceId) {
-			queueMicrotask(() => setPrDetailTarget(null));
+			showLater(null);
 			return;
 		}
 		const prStatus = githubStore.getPrStatus(active.path, active.activeWorkspaceId);
@@ -201,7 +215,7 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 		// `prStatus.is_draft === false` then.
 		if (prStatus && prState !== "CLOSED" && prState !== "MERGED" && !prStatus.is_draft) {
 			const target = { repoPath: active.path, branch: active.activeWorkspaceId };
-			queueMicrotask(() => setPrDetailTarget(target));
+			showLater(target);
 		} else {
 			const current = prDetailTarget();
 			if (!current) return; // nothing to close
@@ -210,7 +224,7 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 			// may be mid-merge or interacting with the cleanup dialog. Destroying the
 			// popover kills cleanupCtx and aborts post-merge operations.
 			if (current.branch !== active.activeWorkspaceId) {
-				queueMicrotask(() => setPrDetailTarget(null));
+				showLater(null);
 			}
 		}
 	});
@@ -369,14 +383,17 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 		<Show when={density() === "rich"} fallback={<For each={repos()}>{(repo) => renderRepoSection(repo)}</For>}>
 			<For each={repos().filter(repoIsActive)}>{(repo) => renderRepoSection(repo)}</For>
 			<Show when={repos().some((repo) => !repoIsActive(repo))}>
-				<div class={s.idleReposHeading} data-testid="idle-repos-heading">
-					{t("sidebar.idleRepos", "Idle")}
+				<div class={s.sectionHeader} data-testid="idle-repos-heading">
+					<span class={s.groupName}>{t("sidebar.idleRepos", "Idle")}</span>
+					<span class={s.groupRule} aria-hidden="true" />
+					<span class={s.groupCount}>{repos().filter((repo) => !repoIsActive(repo)).length}</span>
 				</div>
 				<For each={repos().filter((repo) => !repoIsActive(repo))}>{(repo) => renderRepoSection(repo, true)}</For>
 			</Show>
 		</Show>
 	);
 
+	let contentRef: HTMLDivElement | undefined;
 	return (
 		<SidebarDensityContext.Provider value={density}>
 			<aside
@@ -386,8 +403,9 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 				data-density={density()}
 				data-text-step={sidebarTextStep(uiStore.state.sidebarWidth)}
 			>
+				<NeedsYouBanner scroller={() => contentRef} />
 				{/* Content */}
-				<div class={s.content}>
+				<div class={s.content} ref={contentRef}>
 					{/* Repo filter status — only rendered while the "active only" filter is
 				    engaged (toggled from the toolbar icon). Keeps it unmistakable that
 				    repos are hidden, so nobody panics, while taking zero space at rest. */}
@@ -747,6 +765,7 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 				<Show when={parkedPopoverVisible()}>
 					<ParkedReposPopover
 						onClose={() => setParkedPopoverVisible(false)}
+						onRemove={(repoPath) => props.onRemoveRepo(repoPath)}
 						onUnpark={(repoPath) => {
 							repositoriesStore.setPark(repoPath, false);
 							setParkedPopoverVisible(false);
@@ -769,10 +788,7 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 						<PrDetailPopover
 							repoPath={target().repoPath}
 							branch={target().branch}
-							onClose={() => {
-								setPrDetailTarget(null);
-								setPrDetailIsManual(false);
-							}}
+							onClose={dismissPrDetail}
 							onReview={props.onReviewPr}
 						/>
 					)}

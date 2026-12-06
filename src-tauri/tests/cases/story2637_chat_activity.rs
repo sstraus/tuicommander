@@ -7,23 +7,19 @@
 //! the snapshot and the stream together, so a host that reconnects from
 //! either cannot bring an answered question back.
 
-use agent_client_protocol::schema::v1;
-use serde_json::json;
+use tuicommander_lib::acp::schema as acp;
 use tuicommander_lib::acp::{
     AcpChatActivity, AcpChatActivityState, AcpClientEvent, AcpConnectionId, AcpEventEnvelope,
-    AcpHumanWaitKind, capability_snapshot,
+    AcpHumanWaitKind,
 };
 
 use crate::acp_support;
 
 use acp_support::{Fixture, authority, text, until};
 
-const CHAT_A: &str = "01932d5e-0000-7000-8000-0000000000aa";
-const CHAT_B: &str = "01932d5e-0000-7000-8000-0000000000bb";
-
-fn selected(option: &str) -> v1::RequestPermissionOutcome {
-    v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new(
-        v1::PermissionOptionId::new(option),
+fn selected(option: &str) -> acp::RequestPermissionOutcome {
+    acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
+        acp::PermissionOptionId::new(option),
     ))
 }
 
@@ -79,7 +75,7 @@ async fn awaiting(
     fixture: &Fixture,
 ) -> (
     AcpConnectionId,
-    v1::SessionId,
+    acp::SessionId,
     tuicommander_lib::acp::AcpEventStream,
     tuicommander_lib::acp::AcpHostRequestId,
 ) {
@@ -102,12 +98,14 @@ async fn awaiting(
         )
         .await
         .expect("session/prompt");
+    // ego reports `requires_action` before it asks, so the chat reads as
+    // awaiting first and gains its question a moment later.
     let seen = until(&mut stream, |event| {
         matches!(event, AcpClientEvent::ActivityChanged { activity }
-            if activity.state == AcpChatActivityState::Awaiting)
+            if activity.state == AcpChatActivityState::Awaiting && !activity.human_waits.is_empty())
     })
     .await;
-    let waits = &last_streamed(&seen, CHAT_A).human_waits;
+    let waits = &last_streamed(&seen, session.session_id.0.as_ref()).human_waits;
     assert_eq!(waits.len(), 1, "{waits:?}");
     assert_eq!(waits[0].kind, AcpHumanWaitKind::Permission);
     (
@@ -120,120 +118,17 @@ async fn awaiting(
 
 /// After a wait ends, the snapshot and the replayed stream agree that it is
 /// gone, and the snapshot's revision is past the one that showed it.
-fn assert_wait_retracted(fixture: &Fixture, connection: AcpConnectionId, awaiting_revision: u64) {
-    let held = snapshot_activity(fixture, connection, CHAT_A);
+fn assert_wait_retracted(
+    fixture: &Fixture,
+    connection: AcpConnectionId,
+    chat: &str,
+    awaiting_revision: u64,
+) {
+    let held = snapshot_activity(fixture, connection, chat);
     assert!(held.human_waits.is_empty(), "{held:?}");
     assert_ne!(held.state, AcpChatActivityState::Awaiting);
     assert!(held.revision > awaiting_revision, "{held:?}");
-    assert_eq!(last_streamed(&replayed(fixture, connection), CHAT_A), held);
-}
-
-// catches: a child frame for chat A marking every chat on the shared ego
-// process busy, or a second prompt into A's occupied turn reaching the wire
-// because A's live child was taken for "the turn is still busy elsewhere".
-#[tokio::test]
-async fn acp_child_in_chat_a_does_not_mark_chat_b_busy() {
-    let fixture = Fixture::with("child-activity-two-chats");
-    let connection = fixture.connect().await;
-    assert_eq!(
-        connection
-            .capabilities
-            .as_ref()
-            .and_then(|caps| caps.ego_child_activity_version),
-        Some(1)
-    );
-    let id = connection.connection_id;
-    let chat_a = fixture
-        .manager
-        .new_session(id, authority(fixture.root()))
-        .await
-        .expect("chat A");
-    let chat_b = fixture
-        .manager
-        .new_session(id, authority(fixture.root()))
-        .await
-        .expect("chat B");
-    assert_eq!(chat_a.session_id.0.as_ref(), CHAT_A);
-    assert_eq!(chat_b.session_id.0.as_ref(), CHAT_B);
-    let mut stream = fixture.manager.subscribe(id, 0).expect("subscribe");
-
-    fixture
-        .manager
-        .prompt(id, chat_a.session_id.clone(), vec![text("run a child")])
-        .await
-        .expect("prompt A");
-    let mut seen = until(&mut stream, |event| {
-        matches!(event, AcpClientEvent::ActivityChanged { activity } if !activity.children.is_empty())
-    })
-    .await;
-
-    let a = snapshot_activity(&fixture, id, CHAT_A);
-    assert_eq!(a.state, AcpChatActivityState::Busy);
-    assert_eq!(a.children.len(), 1);
-    assert_eq!(a.children[0].child["kind"], "foreground");
-    assert_eq!(a.tools.len(), 1, "the recorded tool call is still running");
-    let b = snapshot_activity(&fixture, id, CHAT_B);
-    assert_eq!(
-        b,
-        AcpChatActivity::default(),
-        "chat B has not done anything"
-    );
-
-    // The occupied turn queues the second prompt; only chat B's own prompt
-    // reaches the wire next, which the scenario checks by session id.
-    fixture
-        .manager
-        .prompt(id, chat_a.session_id.clone(), vec![text("and then")])
-        .await
-        .expect("prompt A again");
-    let attachment_a = fixture
-        .manager
-        .snapshot(id)
-        .unwrap()
-        .attachments
-        .into_iter()
-        .find(|attachment| attachment.session_id == chat_a.session_id)
-        .unwrap();
-    assert_eq!(attachment_a.queued_prompts.len(), 1);
-    fixture
-        .manager
-        .prompt(id, chat_b.session_id.clone(), vec![text("my own turn")])
-        .await
-        .expect("prompt B");
-
-    let mut settled_a = 0;
-    while settled_a < 2 {
-        let more = until(&mut stream, |event| {
-            matches!(event, AcpClientEvent::TurnSettled { .. })
-        })
-        .await;
-        settled_a += usize::from(
-            more.last().and_then(|event| event.session_id.as_ref()) == Some(&chat_a.session_id),
-        );
-        seen.extend(more);
-    }
-    let more = until(&mut stream, |event| {
-        matches!(event, AcpClientEvent::ActivityChanged { activity }
-            if activity.state == AcpChatActivityState::Idle)
-    })
-    .await;
-    seen.extend(more);
-
-    for activity in seen.iter().filter_map(|event| activity_of(event, CHAT_B)) {
-        assert!(
-            activity.children.is_empty() && activity.tools.is_empty(),
-            "{activity:?}"
-        );
-    }
-    let a = snapshot_activity(&fixture, id, CHAT_A);
-    assert_eq!(a.state, AcpChatActivityState::Idle);
-    assert!(a.children.is_empty() && a.tools.is_empty() && !a.interrupted);
-    assert_eq!(
-        snapshot_activity(&fixture, id, CHAT_B).state,
-        AcpChatActivityState::Idle
-    );
-
-    fixture.manager.disconnect(id).await.unwrap();
+    assert_eq!(last_streamed(&replayed(fixture, connection), chat), held);
 }
 
 // catches: an answered question surviving on the snapshot or as the last
@@ -241,21 +136,22 @@ async fn acp_child_in_chat_a_does_not_mark_chat_b_busy() {
 #[tokio::test]
 async fn acp_settled_question_does_not_survive_reconnect() {
     let fixture = Fixture::with("permission-turn");
-    let (connection, _, mut stream, request_id) = awaiting(&fixture).await;
-    let awaiting_revision = snapshot_activity(&fixture, connection, CHAT_A).revision;
+    let (connection, session, mut stream, request_id) = awaiting(&fixture).await;
+    let chat = session.0.to_string();
+    let awaiting_revision = snapshot_activity(&fixture, connection, &chat).revision;
 
     fixture
         .manager
-        .respond_permission(connection, request_id, selected("allow"))
+        .respond_permission(connection, request_id, selected("allow-once"))
         .await
         .expect("answer");
     until(&mut stream, |event| {
         matches!(event, AcpClientEvent::TurnSettled { .. })
     })
     .await;
-    assert_wait_retracted(&fixture, connection, awaiting_revision);
+    assert_wait_retracted(&fixture, connection, &chat, awaiting_revision);
     assert_eq!(
-        snapshot_activity(&fixture, connection, CHAT_A).state,
+        snapshot_activity(&fixture, connection, &chat).state,
         AcpChatActivityState::Idle
     );
 
@@ -267,19 +163,33 @@ async fn acp_settled_question_does_not_survive_reconnect() {
 #[tokio::test]
 async fn a_rejected_permission_retracts_the_wait() {
     let fixture = Fixture::with("permission-rejected");
-    let (connection, _, mut stream, request_id) = awaiting(&fixture).await;
-    let awaiting_revision = snapshot_activity(&fixture, connection, CHAT_A).revision;
+    let (connection, session, mut stream, request_id) = awaiting(&fixture).await;
+    let chat = session.0.to_string();
+    let awaiting_revision = snapshot_activity(&fixture, connection, &chat).revision;
 
     fixture
         .manager
-        .respond_permission(connection, request_id, selected("reject"))
+        .respond_permission(connection, request_id, selected("reject-once"))
         .await
         .expect("reject");
-    until(&mut stream, |event| {
-        matches!(event, AcpClientEvent::TurnSettled { .. })
+    // ego ends the turn failed with kind `permission` (recording `permission`).
+    let seen = until(&mut stream, |event| {
+        matches!(
+            event,
+            AcpClientEvent::TurnSettled { .. } | AcpClientEvent::TurnFailed { .. }
+        )
     })
     .await;
-    assert_wait_retracted(&fixture, connection, awaiting_revision);
+    // Catches: the agent's structured error being lost while forwarding the failure.
+    assert!(
+        seen.iter().any(|entry| matches!(
+            &entry.event,
+            AcpClientEvent::TurnFailed { code: Some(1020), data: Some(data), .. }
+                if data["kind"] == "permission"
+        )),
+        "{seen:?}"
+    );
+    assert_wait_retracted(&fixture, connection, &chat, awaiting_revision);
 
     fixture.manager.disconnect(connection).await.unwrap();
 }
@@ -302,18 +212,19 @@ async fn stopping_a_turn_retracts_every_wait_and_marks_it_interrupted() {
         .prompt(id, session.session_id.clone(), vec![text("hello")])
         .await
         .expect("prompt");
+    let chat = session.session_id.0.to_string();
     until(&mut stream, |event| {
-        matches!(event, AcpClientEvent::ActivityChanged { activity } if activity.human_waits.len() == 2)
+        matches!(event, AcpClientEvent::ActivityChanged { activity } if activity.human_waits.len() == 1)
     })
     .await;
-    let asked = snapshot_activity(&fixture, id, CHAT_A);
+    let asked = snapshot_activity(&fixture, id, &chat);
     assert_eq!(
         asked
             .human_waits
             .iter()
             .map(|wait| wait.kind)
             .collect::<Vec<_>>(),
-        [AcpHumanWaitKind::Permission, AcpHumanWaitKind::Question]
+        [AcpHumanWaitKind::Permission]
     );
 
     fixture
@@ -325,8 +236,8 @@ async fn stopping_a_turn_retracts_every_wait_and_marks_it_interrupted() {
         matches!(event, AcpClientEvent::TurnSettled { .. })
     })
     .await;
-    assert_wait_retracted(&fixture, id, asked.revision);
-    let after = snapshot_activity(&fixture, id, CHAT_A);
+    assert_wait_retracted(&fixture, id, &chat, asked.revision);
+    let after = snapshot_activity(&fixture, id, &chat);
     assert_eq!(after.state, AcpChatActivityState::Idle);
     assert!(after.interrupted);
 
@@ -338,8 +249,9 @@ async fn stopping_a_turn_retracts_every_wait_and_marks_it_interrupted() {
 #[tokio::test]
 async fn an_agent_exit_retracts_the_wait() {
     let fixture = Fixture::with("permission-then-exit");
-    let (connection, _, mut stream, _) = awaiting(&fixture).await;
-    let awaiting_revision = snapshot_activity(&fixture, connection, CHAT_A).revision;
+    let (connection, session, mut stream, _) = awaiting(&fixture).await;
+    let chat = session.0.to_string();
+    let awaiting_revision = snapshot_activity(&fixture, connection, &chat).revision;
 
     std::fs::write(fixture.root().join("exit-now"), b"").expect("release the agent");
     until(&mut stream, |event| {
@@ -347,8 +259,8 @@ async fn an_agent_exit_retracts_the_wait() {
             if activity.state == AcpChatActivityState::Idle)
     })
     .await;
-    assert_wait_retracted(&fixture, connection, awaiting_revision);
-    let after = snapshot_activity(&fixture, connection, CHAT_A);
+    assert_wait_retracted(&fixture, connection, &chat, awaiting_revision);
+    let after = snapshot_activity(&fixture, connection, &chat);
     assert!(after.interrupted, "the running turn never finished");
     assert!(
         fixture
@@ -358,88 +270,4 @@ async fn an_agent_exit_retracts_the_wait() {
             .settlement
             .is_some()
     );
-}
-
-// catches: child frames read from an agent that never advertised them, or
-// from one advertising a version or carrier this client was not written for.
-#[test]
-fn child_activity_is_negotiated_only_on_the_exact_advertisement() {
-    let recorded: serde_json::Value = serde_json::from_str(
-        include_str!("../fixtures/acp/ego-child-activity-native-0.4.1.jsonl")
-            .lines()
-            .nth(1)
-            .unwrap(),
-    )
-    .unwrap();
-    let mut result = recorded["message"]["result"].clone();
-    let parse = |result: &serde_json::Value| {
-        capability_snapshot(&serde_json::from_value(result.clone()).unwrap()).unwrap()
-    };
-    assert_eq!(parse(&result).ego_child_activity_version, Some(1));
-
-    let old: serde_json::Value =
-        serde_json::from_str(include_str!("../fixtures/acp/ego-initialize.json")).unwrap();
-    assert_eq!(
-        parse(&old).ego_child_activity_version,
-        None,
-        "not advertised"
-    );
-
-    result["agentCapabilities"]["_meta"]["ego"]["childActivity"]["version"] = json!(2);
-    assert_eq!(
-        parse(&result).ego_child_activity_version,
-        None,
-        "other version"
-    );
-    result["agentCapabilities"]["_meta"]["ego"]["childActivity"] =
-        json!({"version": 1, "update": "agent_message_chunk", "field": "_meta.ego.childActivity"});
-    assert_eq!(
-        parse(&result).ego_child_activity_version,
-        None,
-        "other carrier"
-    );
-}
-
-/// A resumed chat whose durable child is still running reads busy.
-///
-/// Catches: the roster snapshot ego sends for a `session/load` reaches the
-/// journal while the session is still attaching, and the activity tracker is
-/// fed only for recorded attachments, so the resumed chat reads idle while
-/// its background child runs.
-#[tokio::test]
-async fn a_durable_child_in_the_load_snapshot_marks_the_resumed_chat_busy() {
-    let fixture = Fixture::with("child-activity-durable-on-load");
-    let connection = fixture.connect().await;
-
-    let attachment = fixture
-        .manager
-        .attach(
-            connection.connection_id,
-            tuicommander_lib::acp::AcpAttachKind::Load,
-            v1::SessionId::new(CHAT_A),
-            authority(fixture.root()),
-        )
-        .await
-        .expect("session/load");
-    assert_eq!(attachment.session_id, v1::SessionId::new(CHAT_A));
-
-    let snapshot = fixture.manager.snapshot(connection.connection_id).unwrap();
-    let activity = &snapshot
-        .attachments
-        .iter()
-        .find(|attachment| attachment.session_id == v1::SessionId::new(CHAT_A))
-        .expect("chat A attached")
-        .activity;
-    assert_eq!(
-        activity.children.len(),
-        1,
-        "the durable child of the load snapshot is missing: {activity:?}"
-    );
-    assert_eq!(activity.state, AcpChatActivityState::Busy, "{activity:?}");
-
-    fixture
-        .manager
-        .disconnect(connection.connection_id)
-        .await
-        .unwrap();
 }

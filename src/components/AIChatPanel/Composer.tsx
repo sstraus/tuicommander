@@ -29,6 +29,8 @@ import { aiChatDraft } from "./draft";
 import { SESSION_SETTINGS_UNAVAILABLE, sessionSelectOptions, sessionSummary } from "./SessionControls";
 import type { AcpChat } from "./useAcpChat";
 
+const formatTokens = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format;
+
 const MIN_HEIGHT_PX = 36;
 const MAX_PANEL_FRACTION = 0.4;
 /** Used while the panel has no layout yet (hidden or not mounted). */
@@ -36,16 +38,33 @@ const FALLBACK_CAP_PX = 150;
 
 export const Composer: Component<{
 	chat: AcpChat;
+	onSend?: AcpChat["send"];
+	sendBlocked?: boolean;
 	mobileAttachments?: boolean;
 	onSessionSettings?: () => void;
 	sharedFile?: File | null;
 	onSharedFileConsumed?: () => void;
 }> = (props) => {
 	const keyboardCorrection = useKeyboardCorrection();
+	const [steering, setSteering] = createSignal(false);
+	const sendQueuedNow = async (turnId: string) => {
+		if (steering()) return;
+		setSteering(true);
+		try {
+			await props.chat.steerQueued(turnId);
+		} finally {
+			setSteering(false);
+		}
+	};
 	const [pasteError, setPasteError] = createSignal<string | null>(null);
 	const [uploading, setUploading] = createSignal(false);
 	const [resettingContext, setResettingContext] = createSignal(false);
 	const [commandNotice, setCommandNotice] = createSignal<string | null>(null);
+	let contextMenu!: HTMLDetailsElement;
+	const closeContextMenu = () => {
+		contextMenu.open = false;
+		contextMenu.querySelector("summary")?.focus();
+	};
 	const commandMenuId = createUniqueId();
 	const [commandIndex, setCommandIndex] = createSignal(0);
 	const [commandsDismissed, setCommandsDismissed] = createSignal(false);
@@ -77,7 +96,7 @@ export const Composer: Component<{
 				run: () => {
 					setResettingContext(true);
 					void chat
-						.startSession()
+						.startSession(undefined, true)
 						.catch((error: unknown) => setCommandNotice(error instanceof Error ? error.message : String(error)))
 						.finally(() => setResettingContext(false));
 				},
@@ -147,6 +166,12 @@ export const Composer: Component<{
 		if (hostNames.has("quit")) hostNames.add("q");
 		return [...host, ...(chat.availableCommands?.() ?? []).filter((command) => !hostNames.has(command.name))];
 	});
+	const clearCommand = () => commands().find((command) => command.name === "clear");
+	const runContextAction = (command: Command | undefined) => {
+		if (!command?.run || command.unavailable || resettingContext()) return;
+		closeContextMenu();
+		command.run();
+	};
 	const commandText = () => aiChatDraft.text().match(/^\/(\S*)(?:\s([\s\S]*))?$/);
 	const matchingCommands = createMemo(() => {
 		const typed = commandText();
@@ -180,6 +205,11 @@ export const Composer: Component<{
 	});
 	const hasContent = () =>
 		!!aiChatDraft.text().trim() || aiChatDraft.images().length > 0 || aiChatDraft.files().length > 0;
+	const sendLabel = () => {
+		if (!props.chat.busy()) return "Send";
+		// ACP v2 inserts a prompt sent during work into the running turn.
+		return props.chat.canSteer?.() ? "Steer" : "Send";
+	};
 	const parkLabel = () =>
 		!aiChatDraft.parked() ? "Park draft" : hasContent() ? "Swap parked draft" : "Restore parked draft";
 	createEffect(
@@ -228,7 +258,7 @@ export const Composer: Component<{
 	});
 	const send = () => {
 		// Compaction may refuse or lose selection. Keep the draft until it can be accepted.
-		if (props.chat.compacting?.() || resettingContext()) return;
+		if (props.sendBlocked || props.chat.compacting?.() || resettingContext()) return;
 		if (props.mobileAttachments && uploading()) return;
 		browserDictation.cancel();
 		setCommandNotice(null);
@@ -266,7 +296,7 @@ export const Composer: Component<{
 		aiChatDraft.restoreAfterSend();
 		queueMicrotask(resize);
 		setPasteError(null);
-		void props.chat.send(text, images, files);
+		void (props.onSend ?? props.chat.send)(text, images, files);
 	};
 
 	const stageImages = async (files: File[]): Promise<string | null> => {
@@ -461,36 +491,9 @@ export const Composer: Component<{
 				ref={inputArea}
 				class={props.mobileAttachments ? `${s.inputArea} ${s.mobileComposer} ${mobileInput.form}` : s.inputArea}
 			>
-				<Show when={props.chat.sendingPrompts().length > 0}>
-					<div class={s.queueList} aria-label="Sending prompts" aria-live="polite">
-						<For each={props.chat.sendingPrompts()}>
-							{(prompt) => (
-								<div class={s.queueRow}>
-									<div class={s.queueText}>
-										<span>
-											{prompt.failed
-												? `Send failed. ${prompt.failure ?? "Submission could not complete."} Check the conversation before retrying. `
-												: "Sending… "}
-										</span>
-										<PromptContent text={prompt.text || "Attachment"} />
-										<For each={prompt.files}>{(file) => <span>{file.name}</span>}</For>
-										<Show when={prompt.images.length}>{prompt.images.length} image(s)</Show>
-									</div>
-									<Show when={prompt.failed}>
-										<Button
-											type="button"
-											variant="ghost"
-											aria-label={`Retry sending ${prompt.text}`}
-											onClick={() => void props.chat.retrySending(prompt.localId)}
-										>
-											Retry
-										</Button>
-									</Show>
-								</div>
-							)}
-						</For>
-					</div>
-				</Show>
+				{/* DEFERRED (2026-11-29) — ACP v2 keeps no client prompt queue, so this
+				    list never shows; remove it with the queue surfaces of useAcpChat,
+				    the IPC/HTTP queue routes and AcpQueuedPrompt in one change. */}
 				<Show when={props.chat.queuedPrompts().length > 0}>
 					<div class={s.queueList} aria-label="Queued prompts">
 						<div class={s.queueHeader}>
@@ -504,6 +507,18 @@ export const Composer: Component<{
 										<div class={s.queueText}>
 											<PromptContent text={label} />
 										</div>
+										<Show when={queued.steerable && props.chat.canSteerTurn?.()}>
+											<Button
+												type="button"
+												variant="ghost"
+												disabled={steering()}
+												aria-label={`Send now: ${label}`}
+												title="Steer the current turn without stopping it"
+												onClick={() => void sendQueuedNow(queued.turnId)}
+											>
+												Send now
+											</Button>
+										</Show>
 										<Button
 											type="button"
 											shape="icon"
@@ -535,6 +550,7 @@ export const Composer: Component<{
 						onQueue={props.chat.busy() ? send : undefined}
 						onStop={props.chat.busy() ? () => void props.chat.cancel() : undefined}
 						queueDisabled={!hasContent()}
+						queueLabel={sendLabel() === "Steer" ? "Steer" : undefined}
 					/>
 				</Show>
 				<div class={s.inputBody}>
@@ -663,13 +679,19 @@ export const Composer: Component<{
 							</Show>
 							<Button
 								variant="primary"
-								shape="icon"
-								aria-label={props.chat.busy() ? "Queue" : "Send"}
-								title={props.chat.busy() ? "Queue" : "Send"}
-								disabled={!hasContent()}
+								shape={sendLabel() === "Steer" ? undefined : "icon"}
+								aria-label={sendLabel()}
+								title={
+									sendLabel() === "Steer"
+										? "Steer the current turn: the agent takes it at its next safe point"
+										: sendLabel()
+								}
+								disabled={props.sendBlocked || !hasContent()}
 								onClick={send}
 							>
-								<ComposeSendIcon />
+								<Show when={sendLabel() === "Steer"} fallback={<ComposeSendIcon />}>
+									Steer
+								</Show>
 							</Button>
 						</Show>
 						<Show when={props.mobileAttachments}>
@@ -682,9 +704,13 @@ export const Composer: Component<{
 						type="button"
 						shape="icon"
 						variant="primary"
-						aria-label="Send"
-						title={props.chat.busy() ? "Queue" : "Send"}
-						disabled={uploading() || !hasContent()}
+						aria-label={sendLabel()}
+						title={
+							sendLabel() === "Steer"
+								? "Steer the current turn: the agent takes it at its next safe point"
+								: sendLabel()
+						}
+						disabled={props.sendBlocked || uploading() || !hasContent()}
 						onClick={send}
 					>
 						<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
@@ -710,31 +736,78 @@ export const Composer: Component<{
 						</div>
 					)}
 				</Show>
-				<Show when={!props.mobileAttachments ? props.chat.usage?.() : null}>
-					{(usage) => (
-						<span class={s.contextUsage} aria-label="Context usage">
-							{t("aiChat.contextUsage", "Ctx {percent}% · {used}/{size} · ~{free} free", {
-								percent: String(Math.round((usage().used / usage().size) * 100)),
-								used: Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format(
-									usage().used,
-								),
-								size: Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format(
-									usage().size,
-								),
-								free: Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format(
-									Math.max(0, usage().size - usage().used),
-								),
-							})}
-							<Show when={usage().cost}>
-								{(cost) => (
-									<span>
-										{" "}
-										· {cost().currency} {cost().amount}
+				<Show when={props.chat.sessionId()}>
+					<details
+						class={s.contextDisclosure}
+						ref={contextMenu}
+						onFocusOut={(event) => {
+							if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) {
+								event.currentTarget.open = false;
+							}
+						}}
+						onKeyDown={(event) => {
+							if (event.key !== "Escape" || !event.currentTarget.open) return;
+							event.preventDefault();
+							event.stopPropagation();
+							closeContextMenu();
+						}}
+					>
+						<summary data-control-layout="disclosure" class={s.headerBtn} aria-label="Context menu">
+							<Show when={props.chat.usage?.()} fallback="Context">
+								{(usage) => (
+									<span aria-label="Context usage">
+										{Math.round((Math.max(0, usage().size - usage().used) / usage().size) * 100)}% free
 									</span>
 								)}
 							</Show>
-						</span>
-					)}
+						</summary>
+						<section class={s.contextPopup} aria-label="Context details">
+							<strong>Context</strong>
+							<Show when={props.chat.usage?.()} fallback={<span>No context usage reported yet.</span>}>
+								{(usage) => (
+									<>
+										<div class={s.contextFigures}>
+											<strong>{Math.round((usage().used / usage().size) * 100)}% used</strong>
+											<span>
+												{formatTokens(usage().used)} of {formatTokens(usage().size)} tokens
+											</span>
+										</div>
+										<progress aria-label="Context occupancy" max={usage().size} value={usage().used} />
+										<span>{formatTokens(Math.max(0, usage().size - usage().used))} tokens nominally remaining</span>
+										<Show when={usage().cost}>
+											{(cost) => (
+												<span>
+													{cost().currency} {cost().amount}
+												</span>
+											)}
+										</Show>
+									</>
+								)}
+							</Show>
+							<div class={s.contextActions}>
+								<Show when={commands().find((command) => command.name === "compact" && command.run)}>
+									{(compact) => (
+										<Button
+											type="button"
+											variant="ghost"
+											disabled={!!compact().unavailable || props.chat.held?.()}
+											onClick={() => runContextAction(compact())}
+										>
+											Compact context
+										</Button>
+									)}
+								</Show>
+								<Button
+									type="button"
+									variant="ghost"
+									disabled={resettingContext() || !!clearCommand()?.unavailable}
+									onClick={() => runContextAction(clearCommand())}
+								>
+									Fresh start
+								</Button>
+							</div>
+						</section>
+					</details>
 				</Show>
 				<Show
 					when={props.onSessionSettings}
@@ -744,6 +817,9 @@ export const Composer: Component<{
 						</span>
 					}
 				>
+					{/* DEFERRED (2026-11-30) — on the phone this button ellipsizes at 220px instead of
+					    wrapping like the inert `mobileSessionSummary` span; a wrapping summary needs a
+					    non-fixed-height control variant, not feature CSS on Button (#3264-66c4). */}
 					<Button
 						variant="ghost"
 						size="compact"
@@ -752,7 +828,7 @@ export const Composer: Component<{
 						title={
 							sessionSelectOptions(props.chat).length > 0
 								? "Change model, reasoning and mode"
-								: SESSION_SETTINGS_UNAVAILABLE
+								: (props.chat.configFailure?.() ?? SESSION_SETTINGS_UNAVAILABLE)
 						}
 						disabled={sessionSelectOptions(props.chat).length === 0}
 						onClick={props.onSessionSettings}

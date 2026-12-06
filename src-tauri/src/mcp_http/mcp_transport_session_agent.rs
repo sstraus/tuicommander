@@ -400,6 +400,104 @@ pub(super) async fn handle_session_wait(
     session_wait_response(state, &session_id, until, met)
 }
 
+/// Upper bound of `input` with `wait_ms`.
+pub(super) const INPUT_READ_MAX_MS: u64 = 30_000;
+/// Output silence that counts as "the command finished printing".
+const INPUT_READ_QUIET_MS: u64 = 400;
+const INPUT_READ_CHECK_MS: u64 = 50;
+/// Bytes of new output `input` with `wait_ms` returns at most.
+const INPUT_READ_MAX_BYTES: u64 = 64 * 1024;
+const INPUT_READ_ROWS: u16 = 50;
+const INPUT_READ_COLS: u16 = 200;
+
+/// `input` with `wait_ms`: type into a shell, wait until it stops printing, and
+/// return what it printed. Fuses the observed `input` → `wait` → `output` loop.
+/// Quiet output, not shell state, decides: right after the write the shell still
+/// reads idle, and a shell without integration never reports busy at all.
+pub(super) async fn handle_session_input_and_read(
+    state: &Arc<AppState>,
+    args: &serde_json::Value,
+    mcp_session_id: Option<&str>,
+) -> serde_json::Value {
+    let session_id = match require_session_id(state, args, "input") {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    let is_agent = state
+        .session_maps
+        .session_states
+        .get(&session_id)
+        .is_some_and(|session| session.agent_type.is_some());
+    if is_agent {
+        return serde_json::json!({
+            "error": "wait_ms reads a shell's output; an agent composer takes action=submit",
+            "code": "invalid_arguments", "effect": "not_started", "retryable": false
+        });
+    }
+    let wait_ms = args["wait_ms"]
+        .as_u64()
+        .unwrap_or(INPUT_READ_MAX_MS)
+        .clamp(1, INPUT_READ_MAX_MS);
+    // Everything the terminal prints after this offset answers the command.
+    let start = submission_output_offset(state, &session_id).unwrap_or(0);
+    let mut write = args.clone();
+    if let Some(object) = write.as_object_mut() {
+        object.remove("wait_ms");
+    }
+    let written = {
+        let state = state.clone();
+        let sid = mcp_session_id.map(str::to_owned);
+        crate::pty::run_bounded_pty_input(move || {
+            Ok(handle_session(&state, &write, sid.as_deref()))
+        })
+        .await
+        .unwrap_or_else(|error| serde_json::json!({"error": error}))
+    };
+    if written.get("error").is_some() {
+        return written;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    let quiet = std::time::Duration::from_millis(INPUT_READ_QUIET_MS);
+    let mut last = submission_output_offset(state, &session_id);
+    let mut last_change = std::time::Instant::now();
+    let mut settled = false;
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(INPUT_READ_CHECK_MS)).await;
+        let now = submission_output_offset(state, &session_id);
+        if now != last {
+            last = now;
+            last_change = std::time::Instant::now();
+        } else if last_change.elapsed() >= quiet {
+            settled = true;
+            break;
+        }
+    }
+    // A short command's output stays on screen and never reaches the scrollback a
+    // cursor delta reads, so render the new bytes (secret masking included) in a
+    // scratch terminal and return its text.
+    let raw = session_output(
+        state,
+        &serde_json::json!({"action": "output", "session_id": session_id, "format": "raw",
+            "from_byte": start, "limit": INPUT_READ_MAX_BYTES}),
+    );
+    let mut scratch = crate::state::VtLogBuffer::new(INPUT_READ_ROWS, INPUT_READ_COLS, 10_000);
+    scratch.process(raw["data"].as_str().unwrap_or_default().as_bytes());
+    let mut lines: Vec<String> = scratch.lines().iter().map(|line| line.text()).collect();
+    lines.extend(scratch.screen_rows());
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    let output = lines
+        .iter()
+        .map(|line| line.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n");
+    serde_json::json!({
+        "ok": true, "settled": settled, "output": output,
+        "truncated": raw["has_more"].as_bool().unwrap_or(false),
+    })
+}
+
 const SUBMIT_ACK_DEFAULT_MS: u64 = 3_000;
 pub(super) const SUBMIT_ACK_MIN_MS: u64 = 250;
 const SUBMIT_ACK_MAX_MS: u64 = 10_000;
@@ -742,30 +840,32 @@ fn mask_literal(state: &AppState, session_id: &str, text: &str) -> String {
 /// Secrets the terminal knows whole, so that a read showing only a fragment of
 /// one can still scrub it: the retained log (cached until it changes), and the
 /// screen with the history rows that wrap into it.
-fn terminal_secrets(buf: &mut crate::state::VtLogBuffer) -> Vec<String> {
+fn terminal_secrets(buf: &mut crate::state::VtLogBuffer) -> Arc<Vec<String>> {
     let mut secrets = buf.cached_log_secrets(|buf| {
-        let (log_lines, _) = buf.lines_since_owned(buf.oldest_offset(), usize::MAX);
         crate::redaction::secrets_in(&crate::redaction::join_wrapped_rows(
-            log_lines.iter().map(|ll| (ll.text(), ll.wrapped)),
+            buf.retained_text_rows(),
         ))
     });
-    let screen = crate::redaction::join_wrapped_rows(
-        buf.screen_rows().into_iter().zip(buf.screen_row_wraps()),
-    );
-    let screen_context = format!("{}{screen}", buf.screen_head_context());
-    secrets.extend(crate::redaction::secrets_in(&screen_context));
-    // A PEM footer can still be on screen while its header/body are in history.
-    // Join both only for that boundary; ordinary polling keeps the log cache.
-    if screen_context.contains("-----END ") && screen_context.contains("PRIVATE KEY-----") {
-        let (log_lines, _) = buf.lines_since_owned(buf.oldest_offset(), usize::MAX);
-        secrets.extend(crate::redaction::secrets_in(
-            &crate::redaction::join_wrapped_rows(
-                log_lines
-                    .iter()
-                    .map(|ll| (ll.text(), ll.wrapped))
-                    .chain(buf.screen_rows().into_iter().zip(buf.screen_row_wraps())),
-            ),
-        ));
+    let screen_secrets = buf.with_screen_rows(|rows| {
+        let wraps = buf.screen_row_wraps();
+        let screen_rows = rows
+            .iter()
+            .map(|row| std::borrow::Cow::Borrowed(row.as_str()))
+            .zip(wraps.iter().copied());
+        let screen = crate::redaction::join_wrapped_rows(screen_rows.clone());
+        let screen_context = format!("{}{screen}", buf.screen_head_context());
+        let mut screen_secrets = crate::redaction::secrets_in(&screen_context);
+        // A PEM footer can still be on screen while its header/body are in history.
+        // Join both only for that boundary; ordinary polling keeps the log cache.
+        if screen_context.contains("-----END ") && screen_context.contains("PRIVATE KEY-----") {
+            screen_secrets.extend(crate::redaction::secrets_in(
+                &crate::redaction::join_wrapped_rows(buf.retained_text_rows().chain(screen_rows)),
+            ));
+        }
+        screen_secrets
+    });
+    if !screen_secrets.is_empty() {
+        Arc::make_mut(&mut secrets).extend(screen_secrets);
     }
     secrets
 }
@@ -783,7 +883,8 @@ fn redact_raw_output(
     paged: bool,
 ) -> String {
     if let Some(vt) = state.grid.vt_log_buffers.get(session_id) {
-        known.extend(terminal_secrets(&mut vt.lock()));
+        let terminal_known = terminal_secrets(&mut vt.lock());
+        known.extend(terminal_known.iter().cloned());
     }
     if !paged {
         return state.secrets.mask(&crate::redaction::redact_secrets(
@@ -1379,7 +1480,16 @@ fn handle_session_unpaged(
                         });
                     }
                 };
+                #[cfg(all(test, not(feature = "heap-profile")))]
+                let start = super::output_poll_probe::before_lock();
                 let mut buf = vt_log.lock();
+                #[cfg(all(test, not(feature = "heap-profile")))]
+                let _probe = {
+                    if start.is_none() {
+                        super::output_poll_probe::after_lock();
+                    }
+                    start.map(super::output_poll_probe::held)
+                };
                 let total = buf.total_lines();
                 let oldest = buf.oldest_offset();
                 let scrollback_lines = total - oldest;
@@ -1431,19 +1541,20 @@ fn handle_session_unpaged(
                     log_lines.iter().map(|ll| (ll.text(), ll.wrapped)).collect();
                 // Only append screen rows when reading the tail (no from_line).
                 if args["from_line"].is_null() {
-                    let mut screen: Vec<(String, bool)> = buf
-                        .screen_rows()
-                        .into_iter()
-                        .zip(buf.screen_row_wraps())
-                        .collect();
-                    let cutoff = {
-                        let refs: Vec<&str> = screen.iter().map(|(row, _)| row.as_str()).collect();
-                        crate::chrome::find_empty_input_box_cutoff(&refs)
-                    };
-                    if let Some(cutoff) = cutoff {
-                        screen.truncate(cutoff);
-                    }
-                    all_lines.extend(screen.into_iter().filter(|(row, _)| !row.is_empty()));
+                    buf.with_screen_rows(|rows| {
+                        let wraps = buf.screen_row_wraps();
+                        // Apply the cutoff to the same rows that have wrap metadata.
+                        let rows = &rows[..rows.len().min(wraps.len())];
+                        let cutoff =
+                            crate::chrome::find_empty_input_box_cutoff(rows).unwrap_or(rows.len());
+                        all_lines.extend(
+                            rows[..cutoff]
+                                .iter()
+                                .zip(wraps)
+                                .filter(|(row, _)| !row.is_empty())
+                                .map(|(row, wrapped)| (row.clone(), wrapped)),
+                        );
+                    });
                 }
                 let data = if literal {
                     mask_literal(
@@ -1799,7 +1910,7 @@ fn handle_session_unpaged(
                     insert_optional_value(
                         object,
                         "agent_type",
-                        ss.agent_type.map(serde_json::Value::String),
+                        ss.agent_type.as_deref().map(serde_json::Value::from),
                     );
                     insert_optional_value(
                         object,
@@ -2280,7 +2391,10 @@ pub(super) fn spawn_with_identity(
                 Err(error) => return serde_json::json!({"error": error}),
             };
 
-            let mut cmd = CommandBuilder::new(&binary_path);
+            let mut cmd = CommandBuilder::new(crate::windows_launch::resolve_launch_program(
+                &binary_path,
+                std::env::var_os("PATH").as_deref(),
+            ));
             crate::pty::sanitize_pty_parent_env(&mut cmd);
 
             let mut screen_env = resolved
@@ -2294,10 +2408,7 @@ pub(super) fn spawn_with_identity(
                 }
             }
             for (k, v) in &caller_env {
-                if k == "TUIC_SESSION"
-                    || k == "TUIC_PARENT"
-                    || k == crate::agent_capabilities::ENV_VAR
-                {
+                if k == "TUIC_SESSION" || k == "TUIC_PARENT" {
                     continue;
                 }
                 cmd.env(k, v);
@@ -2320,22 +2431,9 @@ pub(super) fn spawn_with_identity(
             } else {
                 cmd.env_remove("TUIC_PARENT");
             }
+            // Every early return below leaves the bind behind unless disarmed.
+            let binding = crate::pty::PtyBindingGuard::new(state, &session_id);
             crate::pty::bind_pty_identity(state, &mut cmd, &session_id, None);
-            // The pre-push hook reads the fixed set here; land/push/tag have no
-            // MCP surface for TUIC to refuse.
-            match &capabilities {
-                Some(set) => {
-                    cmd.env(crate::agent_capabilities::ENV_VAR, set.env_value());
-                    // A repository without the hook is covered by the git shim;
-                    // a spawn that cannot install it must not run uncovered.
-                    if let Err(error) =
-                        crate::agent_capabilities::apply_git_shim(&mut cmd, &state.data_dir)
-                    {
-                        return serde_json::json!({"error": format!("Cannot enforce push capabilities: {error}")});
-                    }
-                }
-                None => cmd.env_remove(crate::agent_capabilities::ENV_VAR),
-            }
             crate::pty::apply_agent_screen_env(&mut cmd, &screen_env);
 
             // Initial prompt withheld from argv for prefill-only TUIs (codex):
@@ -2692,6 +2790,7 @@ pub(super) fn spawn_with_identity(
             // broadcast, sharing one helper with session::spawn_pty_session so the
             // VT screen can only ever be built at the geometry the PTY was opened
             // with.
+            binding.disarm();
             super::session::register_pty_session(
                 state,
                 &session_id,
@@ -2957,6 +3056,9 @@ pub(super) fn handle_agent_unified_with_parent_cwd(
         "spawn" => {
             handle_agent_with_parent_cwd(state, caller, args, mcp_session_id, managed_parent_cwd)
         }
+        "list_run_configs" => {
+            super::mcp_transport::to_json_or_error(crate::config::read_agent_run_configs())
+        }
         "register" | "list_peers" | "send" | "inbox" => {
             // Inter-agent messaging needs owner authority: a loopback caller or
             // one with verified credentials (Boss decision L03, 2026-11-01). Peer
@@ -3155,7 +3257,7 @@ pub(super) fn finalize_spawn_args(
 /// Returns Ok(merged args) or Err(conflict description).
 ///
 /// `agent_type` gates the Claude-only flags: `--print` and `--output-format` are
-/// understood only by the `claude` CLI. For any other agent (codex, gemini,
+/// understood only by the `claude` CLI. For any other agent (codex, agy,
 /// goose, …) they are DROPPED with a `warn` — injecting them makes the child
 /// clap-exit 2 and the spawn silently fails. `--model` is generic
 /// and passed through for every agent.

@@ -7,8 +7,9 @@ use std::{
     },
 };
 
-use agent_client_protocol::schema::v1;
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, ConnectionTo, Responder};
+use crate::acp::schema as acp;
+use agent_client_protocol::v2::{ConnectionTo, InitializeOutcome, Responder};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
 use parking_lot::Mutex;
 use tokio::{
     sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot},
@@ -21,21 +22,26 @@ use super::connection::{
     Accepted, Answer, Command, ConnectionActor, InFlight, Inbound, Interaction, Publish,
 };
 use super::events::{AcpEventJournal, AcpEventStream};
-use super::mcp_host::McpChannel;
+use super::mcp_over_acp::AcpMcpChannel;
 use super::{
     AcpAttachKind, AcpAttachmentSnapshot, AcpCapabilitySnapshot, AcpClientError, AcpClientEvent,
     AcpConnectRequest, AcpConnectionId, AcpConnectionSettlement, AcpConnectionSettlementReason,
     AcpConnectionSnapshot, AcpConnectionState, AcpDetachKind, AcpEventPage, AcpHostRequestId,
     AcpInteractionSettlement, AcpNotice, AcpPendingInteraction, AcpReconnectRequest,
     AcpSessionAuthority, AcpTurnId, AcpTurnState, EgoAcpConfig, EgoCompactRequest,
-    EgoCompactResponse, EgoHoldRequest, EgoHoldResponse, McpOverAcpHost, build_initialize_request,
-    capability_snapshot, launch_spec, tuicommander_acp_mcp_server,
+    EgoCompactResponse, EgoHoldRequest, EgoHoldResponse, McpBridge, McpBridgeHost, McpCredential,
+    McpLease, StdioBridge, build_initialize_request, capability_snapshot, launch_spec,
+    tuicommander_acp_mcp_server, tuicommander_http_mcp_server, tuicommander_stdio_mcp_server,
 };
+
+/// Resolves the installed bridge and the instance it reaches, or `None` when
+/// this machine has no usable bridge.
+pub type StdioBridgeSource = Arc<dyn Fn() -> Option<StdioBridge> + Send + Sync>;
 
 const INITIAL_GENERATION: u64 = 1;
 
 /// Where a prompt names the repository on screen (agreed with ego, #1157-1e54).
-pub const VIEWED_REPO_META_KEY: &str = "tuicommander/viewedRepo";
+pub const VIEWED_REPO_META_KEY: &str = "it.straus.tuicommander/viewedRepo";
 
 /// How many wake signals the shared notice bus holds for a slow subscriber.
 ///
@@ -93,9 +99,15 @@ pub struct AcpClientManager {
     peer_connect_locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     next_generation: AtomicU64,
     notices: broadcast::Sender<AcpNotice>,
-    /// What serves `tuicommander` to ego over MCP-over-ACP, once the
+    /// What serves `tuicommander` to ego over loopback http, once the
     /// application has one to offer.
-    mcp_host: Mutex<Option<Arc<dyn McpOverAcpHost>>>,
+    mcp_host: Mutex<Option<Arc<dyn McpBridgeHost>>>,
+    /// The bearer credentials the loopback listener honours, one per connection.
+    mcp_bridge: Arc<McpBridge>,
+    /// Where an attended session's default stdio `tuicommander` server comes
+    /// from, once the application can say: read at each session, because the
+    /// bridge is installed and the socket bound after the manager exists.
+    stdio_bridge: Mutex<Option<StdioBridgeSource>>,
 }
 
 impl Default for AcpClientManager {
@@ -107,6 +119,15 @@ impl Default for AcpClientManager {
 struct ConnectionHandle {
     snapshot: AcpConnectionSnapshot,
     peer_id: Option<String>,
+    /// The credential this connection's sessions are given. Never printed: see
+    /// `McpCredential`'s `Debug`.
+    mcp_credential: Option<McpCredential>,
+    /// The peer a stdio `tuicommander` server names, for an attended
+    /// connection; a workflow-mediated one is given no stdio server.
+    stdio_peer: Option<String>,
+    /// The agent advertised `session.mcp.acp` and a host serves it: sessions
+    /// get `tuicommander` over MCP-over-ACP and nothing else.
+    mcp_acp: bool,
     root: PathBuf,
     attachment_directories: HashMap<String, (PathBuf, String)>,
     viewed_repos: HashMap<String, String>,
@@ -117,7 +138,7 @@ struct ConnectionHandle {
 }
 
 struct InitializedConnection {
-    agent_info: Option<v1::Implementation>,
+    agent_info: Option<acp::Implementation>,
     capabilities: AcpCapabilitySnapshot,
 }
 
@@ -146,13 +167,28 @@ impl AcpClientManager {
             next_generation: AtomicU64::new(INITIAL_GENERATION),
             notices,
             mcp_host: Mutex::new(None),
+            mcp_bridge: McpBridge::new(),
+            stdio_bridge: Mutex::new(None),
         }
     }
 
     /// Serve the `tuicommander` MCP server on every connection opened from now
     /// on through `host`.
-    pub fn set_mcp_host(&self, host: Arc<dyn McpOverAcpHost>) {
+    pub fn set_mcp_host(&self, host: Arc<dyn McpBridgeHost>) {
         *self.mcp_host.lock() = Some(host);
+    }
+
+    /// Give attended sessions the stdio `tuicommander` server through
+    /// `bridge` — the default transport; the loopback http listener, when the
+    /// opt-in setting starts it, takes precedence.
+    pub fn set_stdio_bridge(&self, source: Option<StdioBridgeSource>) {
+        *self.stdio_bridge.lock() = source;
+    }
+
+    /// The credentials the loopback listener honours, for it to serve.
+    #[must_use]
+    pub fn mcp_bridge(&self) -> Arc<McpBridge> {
+        Arc::clone(&self.mcp_bridge)
     }
 
     pub fn has_acp_inbox_subscriber(&self, peer_id: &str) -> bool {
@@ -171,8 +207,49 @@ impl AcpClientManager {
     /// at any endpoint it liked. `deny_unknown_fields` refuses such a body one
     /// layer up; this is the layer that makes a Rust caller unable to do it
     /// either.
-    fn granted(&self, mut authority: AcpSessionAuthority) -> AcpSessionAuthority {
-        authority.mcp_servers = vec![tuicommander_acp_mcp_server()];
+    ///
+    /// The one entry is MCP-over-ACP when the agent advertised
+    /// `session.mcp.acp` (the priority channel, Boss 2026-11-29). Otherwise it
+    /// is the loopback listener with this connection's own bearer credential
+    /// when the opt-in http transport runs, or, for an attended connection with
+    /// a peer, the installed `tuic-bridge` over stdio (the default). A
+    /// connection with none of them is given no server at all rather than one
+    /// ego cannot reach.
+    fn granted(
+        &self,
+        connection_id: AcpConnectionId,
+        mut authority: AcpSessionAuthority,
+    ) -> AcpSessionAuthority {
+        let (credential, stdio_peer, mcp_acp) = self
+            .connections
+            .lock()
+            .get(&connection_id)
+            .map(|handle| {
+                (
+                    handle.mcp_credential.clone(),
+                    handle.stdio_peer.clone(),
+                    handle.mcp_acp,
+                )
+            })
+            .unwrap_or_default();
+        if mcp_acp {
+            authority.mcp_servers = vec![tuicommander_acp_mcp_server()];
+            return authority;
+        }
+        authority.mcp_servers = match (credential, stdio_peer) {
+            (Some(credential), _) => vec![tuicommander_http_mcp_server(
+                &credential.url,
+                &credential.token,
+            )],
+            (None, Some(peer)) => {
+                let source = self.stdio_bridge.lock().clone();
+                source
+                    .and_then(|source| source())
+                    .map(|bridge| vec![tuicommander_stdio_mcp_server(&bridge, &peer)])
+                    .unwrap_or_default()
+            }
+            (None, None) => Vec::new(),
+        };
         authority
     }
 
@@ -236,7 +313,7 @@ impl AcpClientManager {
         request: AcpConnectRequest,
         initialize_timeout: std::time::Duration,
         peer_id: String,
-        host: Arc<dyn McpOverAcpHost>,
+        host: Arc<dyn McpBridgeHost>,
     ) -> Result<AcpConnectionSnapshot, AcpClientError> {
         self.connect_within_with_peer(
             config,
@@ -254,7 +331,7 @@ impl AcpClientManager {
         request: AcpConnectRequest,
         initialize_timeout: std::time::Duration,
         peer_id: Option<String>,
-        mediated_host: Option<Arc<dyn McpOverAcpHost>>,
+        mediated_host: Option<Arc<dyn McpBridgeHost>>,
     ) -> Result<AcpConnectionSnapshot, AcpClientError> {
         let peer_lock = if let Some(peer_id) = peer_id.as_deref() {
             validate_peer_id(peer_id)?;
@@ -357,6 +434,25 @@ impl AcpClientManager {
             generation,
             self.notices.clone(),
         ));
+        // One credential per connection: one ego process, one peer. The lease
+        // owns its revocation, so every exit of the supervisor — including an
+        // abort — ends the token. It is minted after `initialize`, and only
+        // when the session will be offered the http entry.
+        let mediated = mediated_host.is_some();
+        let mcp_host = mediated_host.or_else(|| self.mcp_host.lock().clone());
+        let origin = super::AcpMcpOrigin {
+            peer_id: peer_id.clone(),
+            connection_id,
+            generation,
+        };
+        let mcp_lease = McpLease::new(Arc::clone(&self.mcp_bridge));
+        let mcp_minter = mcp_lease.minter();
+        // The same host and identity over the ACP connection itself, served
+        // only if the agent advertises it.
+        let mcp_channel = mcp_host
+            .clone()
+            .map(|host| AcpMcpChannel::new(host, peer_id.clone(), origin.clone()));
+        let serves_mcp_acp = mcp_channel.is_some();
 
         let supervisor = tokio::spawn(supervise_connection(
             connection_id,
@@ -371,11 +467,8 @@ impl AcpClientManager {
                 updates: updates_rx,
                 shutdown: shutdown_rx,
                 journal: Arc::clone(&journal),
-                mcp: McpChannel::new(
-                    mediated_host.or_else(|| self.mcp_host.lock().clone()),
-                    peer_id.clone(),
-                )
-                .with_origin(connection_id, generation),
+                mcp: mcp_lease,
+                mcp_channel,
             },
             Arc::clone(&self.connections),
         ));
@@ -407,6 +500,14 @@ impl AcpClientManager {
                 state: AcpConnectionState::Ready,
             },
         );
+        // MCP-over-ACP wins over both standard transports (`granted`), so such
+        // a connection never has an http credential at all.
+        let mcp_acp = serves_mcp_acp && initialized.capabilities.mcp_acp;
+        let mcp_credential = if mcp_acp {
+            None
+        } else {
+            mcp_host.and_then(|host| mcp_minter.mint(host, peer_id.clone(), Some(origin)))
+        };
         let (earliest_sequence, latest_sequence) = journal.bounds();
         let snapshot = AcpConnectionSnapshot {
             connection_id,
@@ -423,7 +524,10 @@ impl AcpClientManager {
             connection_id,
             ConnectionHandle {
                 snapshot: snapshot.clone(),
+                stdio_peer: if mediated { None } else { peer_id.clone() },
+                mcp_acp,
                 peer_id,
+                mcp_credential,
                 root,
                 attachment_directories: HashMap::new(),
                 viewed_repos: HashMap::new(),
@@ -495,7 +599,7 @@ impl AcpClientManager {
         connection_id: AcpConnectionId,
         authority: AcpSessionAuthority,
     ) -> Result<AcpAttachmentSnapshot, AcpClientError> {
-        let authority = self.granted(authority);
+        let authority = self.granted(connection_id, authority);
         self.dispatch(connection_id, |reply| Command::NewSession {
             authority,
             profiles: None,
@@ -529,7 +633,7 @@ impl AcpClientManager {
             ));
         }
         let profiles = serde_json::json!({"profile": profile, "ceilingProfile": machine_profile});
-        let authority = self.granted(authority);
+        let authority = self.granted(connection_id, authority);
         self.dispatch(connection_id, |reply| Command::NewSession {
             authority,
             profiles: Some(profiles),
@@ -572,7 +676,7 @@ impl AcpClientManager {
         &self,
         connection_id: AcpConnectionId,
         kind: AcpAttachKind,
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
         authority: AcpSessionAuthority,
     ) -> Result<AcpAttachmentSnapshot, AcpClientError> {
         self.attach_at_message(connection_id, kind, session_id, authority, None)
@@ -583,11 +687,11 @@ impl AcpClientManager {
         &self,
         connection_id: AcpConnectionId,
         kind: AcpAttachKind,
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
         authority: AcpSessionAuthority,
         at_message_id: Option<String>,
     ) -> Result<AcpAttachmentSnapshot, AcpClientError> {
-        let authority = self.granted(authority);
+        let authority = self.granted(connection_id, authority);
         self.dispatch(connection_id, |reply| Command::Attach {
             at_message_id,
             kind,
@@ -602,7 +706,7 @@ impl AcpClientManager {
         &self,
         connection_id: AcpConnectionId,
         kind: AcpDetachKind,
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
     ) -> Result<(), AcpClientError> {
         let attachment_id = session_id.to_string();
         self.dispatch(connection_id, |reply| Command::Detach {
@@ -625,8 +729,8 @@ impl AcpClientManager {
     pub async fn list_sessions(
         &self,
         connection_id: AcpConnectionId,
-        request: v1::ListSessionsRequest,
-    ) -> Result<v1::ListSessionsResponse, AcpClientError> {
+        request: acp::ListSessionsRequest,
+    ) -> Result<acp::ListSessionsResponse, AcpClientError> {
         self.dispatch(connection_id, |reply| Command::ListSessions {
             request,
             reply,
@@ -638,8 +742,8 @@ impl AcpClientManager {
     pub async fn list_sessions_for_display(
         &self,
         connection_id: AcpConnectionId,
-        mut request: v1::ListSessionsRequest,
-    ) -> Result<v1::ListSessionsResponse, AcpClientError> {
+        mut request: acp::ListSessionsRequest,
+    ) -> Result<acp::ListSessionsResponse, AcpClientError> {
         let mut response = self.list_sessions(connection_id, request.clone()).await?;
         while let Some(cursor) = response.next_cursor.take() {
             request.cursor = Some(cursor);
@@ -655,7 +759,7 @@ impl AcpClientManager {
     pub fn set_viewed_repo(
         &self,
         connection_id: AcpConnectionId,
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
         viewed_repo: Option<String>,
     ) -> Result<(), AcpClientError> {
         let mut connections = self.connections.lock();
@@ -682,7 +786,7 @@ impl AcpClientManager {
     pub fn viewed_repo(
         &self,
         connection_id: AcpConnectionId,
-        session_id: &v1::SessionId,
+        session_id: &acp::SessionId,
     ) -> Option<String> {
         self.connections
             .lock()
@@ -697,18 +801,36 @@ impl AcpClientManager {
     /// The outcome is an event, because a turn outlives the call that started
     /// it and more than one reader needs to know how it ended.
     /// [`prompt`](Self::prompt) with the repository on screen as a hint for
-    /// this turn only, as `_meta.tuicommander/viewedRepo`. The session's cwd is
+    /// this turn only, as `_meta.it.straus.tuicommander/viewedRepo`. The session's cwd is
     /// untouched: the hint names what a person is looking at, never what ego
     /// may reach.
     pub async fn prompt_with_context(
         &self,
         connection_id: AcpConnectionId,
-        session_id: v1::SessionId,
-        prompt: Vec<v1::ContentBlock>,
+        session_id: acp::SessionId,
+        prompt: Vec<acp::ContentBlock>,
         viewed_repo: Option<String>,
     ) -> Result<AcpTurnId, AcpClientError> {
+        self.prompt_submission(connection_id, session_id, prompt, viewed_repo, None)
+            .await
+    }
+
+    /// [`prompt_with_context`](Self::prompt_with_context) for one submission
+    /// a person may retry.
+    ///
+    /// A retry of the same submission passes the `idempotency_key` it was
+    /// first sent with, so the agent answers the same `messageId` and inserts
+    /// nothing twice. `None` mints a fresh key.
+    pub async fn prompt_submission(
+        &self,
+        connection_id: AcpConnectionId,
+        session_id: acp::SessionId,
+        prompt: Vec<acp::ContentBlock>,
+        viewed_repo: Option<String>,
+        idempotency_key: Option<String>,
+    ) -> Result<AcpTurnId, AcpClientError> {
         let meta = viewed_repo.map(|path| {
-            let mut meta = v1::Meta::new();
+            let mut meta = acp::Meta::new();
             meta.insert(VIEWED_REPO_META_KEY.to_owned(), path.into());
             meta
         });
@@ -716,6 +838,7 @@ impl AcpClientManager {
             session_id,
             prompt,
             meta,
+            idempotency_key,
             reply,
         })
         .await
@@ -724,8 +847,8 @@ impl AcpClientManager {
     pub async fn prompt(
         &self,
         connection_id: AcpConnectionId,
-        session_id: v1::SessionId,
-        prompt: Vec<v1::ContentBlock>,
+        session_id: acp::SessionId,
+        prompt: Vec<acp::ContentBlock>,
     ) -> Result<AcpTurnId, AcpClientError> {
         self.prompt_with_context(connection_id, session_id, prompt, None)
             .await
@@ -735,7 +858,7 @@ impl AcpClientManager {
     pub async fn cancel(
         &self,
         connection_id: AcpConnectionId,
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
     ) -> Result<(), AcpClientError> {
         self.dispatch(connection_id, |reply| Command::Cancel {
             session_id,
@@ -749,7 +872,7 @@ impl AcpClientManager {
     pub(crate) async fn cancel_turn(
         &self,
         connection_id: AcpConnectionId,
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
         turn: AcpTurnId,
     ) -> Result<(), AcpClientError> {
         self.dispatch(connection_id, |reply| Command::Cancel {
@@ -760,33 +883,51 @@ impl AcpClientManager {
         .await
     }
 
-    pub async fn cancel_queued(
+    /// Stop one tool call that advertised `capabilities.cancel` (ACP v2).
+    pub async fn cancel_tool_call(
         &self,
         connection_id: AcpConnectionId,
-        session_id: v1::SessionId,
-        turn_id: AcpTurnId,
+        session_id: acp::SessionId,
+        tool_call_id: String,
     ) -> Result<(), AcpClientError> {
-        self.dispatch(connection_id, |reply| Command::CancelQueued {
+        self.dispatch(connection_id, |reply| Command::CancelToolCall {
             session_id,
-            turn_id,
+            tool_call_id,
             reply,
         })
         .await
     }
 
-    /// Withdraw and return a text-only prompt in the connection actor's queue.
-    pub async fn recall_queued(
+    // DEFERRED (2026-11-29) — ACP v2 sends a prompt typed during work to the
+    // agent, which inserts it at the running turn's next safe boundary, so this
+    // client keeps no prompt queue (plan acp-v2-client Step 4) and ego serves
+    // no steering on v2. The three queue operations stay only until their IPC,
+    // HTTP and panel surfaces are removed with the frontend queue UI.
+    pub fn cancel_queued(
         &self,
-        connection_id: AcpConnectionId,
-        session_id: v1::SessionId,
-        turn_id: AcpTurnId,
-    ) -> Result<String, AcpClientError> {
-        self.dispatch(connection_id, |reply| Command::RecallQueued {
-            session_id,
-            turn_id,
-            reply,
-        })
-        .await
+        _connection_id: AcpConnectionId,
+        _session_id: acp::SessionId,
+        _turn_id: AcpTurnId,
+    ) -> impl Future<Output = Result<(), AcpClientError>> + Send {
+        futures_util::future::lazy(|_| Err(no_prompt_queue()))
+    }
+
+    pub fn steer_queued(
+        &self,
+        _connection_id: AcpConnectionId,
+        _session_id: acp::SessionId,
+        _turn_id: AcpTurnId,
+    ) -> impl Future<Output = Result<bool, AcpClientError>> + Send {
+        futures_util::future::lazy(|_| Err(no_prompt_queue()))
+    }
+
+    pub fn recall_queued(
+        &self,
+        _connection_id: AcpConnectionId,
+        _session_id: acp::SessionId,
+        _turn_id: AcpTurnId,
+    ) -> impl Future<Output = Result<String, AcpClientError>> + Send {
+        futures_util::future::lazy(|_| Err(no_prompt_queue()))
     }
 
     /// Set one config option and take the full set back.
@@ -797,8 +938,8 @@ impl AcpClientManager {
     pub async fn set_config_option(
         &self,
         connection_id: AcpConnectionId,
-        request: v1::SetSessionConfigOptionRequest,
-    ) -> Result<Vec<v1::SessionConfigOption>, AcpClientError> {
+        request: acp::SetSessionConfigOptionRequest,
+    ) -> Result<Vec<acp::SessionConfigOption>, AcpClientError> {
         self.dispatch(connection_id, |reply| Command::SetConfigOption {
             request,
             reply,
@@ -838,6 +979,19 @@ impl AcpClientManager {
         .await
     }
 
+    /// Wake the already-running turn's provider backoff.
+    pub async fn retry_provider(
+        &self,
+        connection_id: AcpConnectionId,
+        session_id: acp::SessionId,
+    ) -> Result<super::EgoRetryResponse, AcpClientError> {
+        self.dispatch(connection_id, |reply| Command::RetryProvider {
+            session_id,
+            reply,
+        })
+        .await
+    }
+
     /// Compact a session into a successor.
     ///
     /// The receipt's publication is the part that matters: a target that may
@@ -857,7 +1011,7 @@ impl AcpClientManager {
         &self,
         connection_id: AcpConnectionId,
         request_id: AcpHostRequestId,
-        outcome: v1::RequestPermissionOutcome,
+        outcome: acp::RequestPermissionOutcome,
     ) -> Result<AcpInteractionSettlement, AcpClientError> {
         self.dispatch(connection_id, |reply| Command::Respond {
             request_id,
@@ -872,7 +1026,7 @@ impl AcpClientManager {
         &self,
         connection_id: AcpConnectionId,
         request_id: AcpHostRequestId,
-        action: v1::ElicitationAction,
+        action: acp::ElicitationAction,
     ) -> Result<AcpInteractionSettlement, AcpClientError> {
         self.dispatch(connection_id, |reply| Command::Respond {
             request_id,
@@ -958,6 +1112,9 @@ impl AcpClientManager {
                     settlement: None,
                 },
                 peer_id: Some(peer.into()),
+                mcp_credential: None,
+                stdio_peer: None,
+                mcp_acp: false,
                 root,
                 attachment_directories: HashMap::new(),
                 viewed_repos: HashMap::new(),
@@ -1052,7 +1209,10 @@ impl AcpClientManager {
         self.connections.lock().values().any(|connection| {
             connection.snapshot.settlement.is_none()
                 && connection.snapshot.attachments.iter().any(|attachment| {
-                    attachment.active_turn.is_some()
+                    attachment
+                        .active_turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.state != AcpTurnState::Settled)
                         || !attachment.queued_prompts.is_empty()
                         || !attachment.activity.children.is_empty()
                 })
@@ -1095,7 +1255,7 @@ impl AcpClientManager {
 
     /// Resolve only live ACP connections. A settled connection must never
     /// route a blocked report to a conversation that no longer has a seat.
-    pub fn peer_conversation(&self, peer_id: &str) -> Option<(PathBuf, v1::SessionId)> {
+    pub fn peer_conversation(&self, peer_id: &str) -> Option<(PathBuf, acp::SessionId)> {
         self.connections
             .lock()
             .values()
@@ -1144,7 +1304,7 @@ impl AcpClientManager {
         let Some((connection_id, session_id)) = target else {
             return Ok(None);
         };
-        let notice = v1::ContentBlock::Text(v1::TextContent::new(notice));
+        let notice = acp::ContentBlock::Text(acp::TextContent::new(notice));
         // Admission belongs to the actor: a snapshot can still look idle
         // while an owner prompt or another forwarder's wake is in its mailbox.
         self.dispatch(connection_id, |reply| Command::WakeIdle {
@@ -1275,6 +1435,15 @@ impl AcpClientManager {
         }
         if let Some(supervisor) = supervisor {
             let _ = supervisor.await;
+        } else {
+            // A concurrent disconnect owns the supervisor: wait for its settlement
+            // instead of reporting a failure it did not have (review #135).
+            for _ in 0..500 {
+                if self.snapshot(connection_id)?.settlement.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
         }
 
         self.snapshot(connection_id)?.settlement.ok_or_else(|| {
@@ -1368,7 +1537,11 @@ struct SupervisorWiring {
     updates: mpsc::Receiver<Inbound>,
     shutdown: oneshot::Receiver<()>,
     journal: Arc<AcpEventJournal>,
-    mcp: McpChannel,
+    /// Revokes this connection's MCP credential when the supervisor ends, however
+    /// it ends — including `kill()` aborting the task (review #67).
+    mcp: McpLease,
+    /// `tuicommander` over MCP-over-ACP, when a host serves MCP at all.
+    mcp_channel: Option<Arc<AcpMcpChannel>>,
 }
 
 async fn supervise_connection(
@@ -1388,6 +1561,7 @@ async fn supervise_connection(
         shutdown,
         journal,
         mcp,
+        mcp_channel,
     } = wiring;
     let ready = Arc::new(AtomicBool::new(false));
     let closure_ready = Arc::clone(&ready);
@@ -1399,14 +1573,17 @@ async fn supervise_connection(
     let updates_in = inbound.clone();
     let permissions_in = inbound.clone();
     let elicitations_in = inbound;
-    let (mcp_connect, mcp_message, mcp_notified, mcp_disconnect) =
-        (mcp.clone(), mcp.clone(), mcp.clone(), mcp.clone());
+    let (mcp_messages, mcp_notifications, mcp_ready) = (
+        mcp_channel.clone(),
+        mcp_channel.clone(),
+        mcp_channel.clone(),
+    );
     let outcome = Client
-        .builder()
+        .v2()
         // Deliberately short, because it holds the SDK's dispatch loop: the
         // update is handed to the actor and nothing else happens here.
         .on_receive_notification(
-            async move |notification: v1::SessionNotification, _connection| {
+            async move |notification: acp::UpdateSessionNotification, _connection| {
                 updates_in
                     .try_send(Inbound::Update(Box::new(notification)))
                     .map_err(|error| {
@@ -1425,8 +1602,8 @@ async fn supervise_connection(
         // would stop every other message on the connection — including the
         // updates that say what the agent is asking about.
         .on_receive_request(
-            async move |request: v1::RequestPermissionRequest,
-                        responder: Responder<v1::RequestPermissionResponse>,
+            async move |request: acp::RequestPermissionRequest,
+                        responder: Responder<acp::RequestPermissionResponse>,
                         _connection| {
                 queue_interaction(
                     &permissions_in,
@@ -1439,8 +1616,8 @@ async fn supervise_connection(
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: v1::CreateElicitationRequest,
-                        responder: Responder<v1::CreateElicitationResponse>,
+            async move |request: acp::CreateElicitationRequest,
+                        responder: Responder<acp::CreateElicitationResponse>,
                         _connection| {
                 queue_interaction(
                     &elicitations_in,
@@ -1454,51 +1631,30 @@ async fn supervise_connection(
         )
         // MCP-over-ACP. Answered here rather than by the actor, because none
         // of it touches attachment state: it is the `tuicommander` server
-        // reached over this connection. A request is answered off the dispatch
-        // loop, since a tool call can take as long as the tool does.
+        // reached over this connection.
         .on_receive_request(
-            async move |request: v1::ConnectMcpRequest,
-                        responder: Responder<v1::ConnectMcpResponse>,
-                        connection: ConnectionTo<Agent>| {
-                responder.respond_with_result(mcp_connect.connect(&request, connection))
-            },
-            agent_client_protocol::on_receive_request!(),
-        )
-        .on_receive_request(
-            async move |request: v1::MessageMcpRequest,
-                        responder: Responder<v1::MessageMcpResponse>,
+            async move |request: agent_client_protocol::v1::schema::MessageMcpRequest,
+                        responder: Responder<agent_client_protocol::v1::schema::MessageMcpResponse>,
                         _connection| {
-                match mcp_message.message(request) {
-                    // `$/cancel_request` names this request by its ACP id, the
-                    // only id it has; the reply future is dropped, which stops
-                    // the call at its next await.
-                    Ok(reply) => {
-                        let cancellation = responder.cancellation();
-                        tokio::spawn(async move {
-                            let outcome = cancellation.run_until_cancelled(reply).await;
-                            let _ = responder.respond_with_result(outcome);
-                        });
-                        Ok(())
-                    }
-                    Err(error) => responder.respond_with_error(error),
+                match &mcp_messages {
+                    Some(channel) => channel.message(request, responder),
+                    None => responder.respond_with_error(
+                        agent_client_protocol::Error::method_not_found()
+                            .data("this client serves no MCP over ACP"),
+                    ),
                 }
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_notification(
-            async move |notification: v1::MessageMcpNotification, _connection| {
-                mcp_notified.notification(notification);
+            async move |notification: agent_client_protocol::v1::schema::MessageMcpNotification,
+                        _connection| {
+                if let Some(channel) = &mcp_notifications {
+                    channel.notification(notification);
+                }
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
-        )
-        .on_receive_request(
-            async move |request: v1::DisconnectMcpRequest,
-                        responder: Responder<v1::DisconnectMcpResponse>,
-                        _connection| {
-                responder.respond_with_result(mcp_disconnect.disconnect(&request))
-            },
-            agent_client_protocol::on_receive_request!(),
         )
         .connect_with(agent, move |connection: ConnectionTo<Agent>| async move {
             // Budgeted here rather than at the caller, because only here can
@@ -1507,11 +1663,28 @@ async fn supervise_connection(
             // drop a future that is not holding the process.
             let initialize = tokio::time::timeout(
                 initialize_timeout,
-                connection.send_request(build_initialize_request()).block_task(),
+                connection
+                    .send_initialize(build_initialize_request())
+                    .block_task(),
             )
             .await;
             let response = match initialize {
-                Ok(Ok(response)) => response,
+                Ok(Ok(InitializeOutcome::Initialized(response))) => *response,
+                // The client is v2 only (plan acp-v2-client): an agent that
+                // answers a lower version is refused, never spoken to in it.
+                Ok(Ok(outcome)) => {
+                    let version = match &outcome {
+                        InitializeOutcome::LowerVersion(mismatch) => {
+                            format!("{}", mismatch.response.protocol_version())
+                        }
+                        _ => "an unknown version".to_owned(),
+                    };
+                    let _ = initialized.send(Err(AcpClientError::unsupported_protocol(format!(
+                        "the agent answered ACP protocol version {version}; this client speaks ACP v2 only"
+                    ))
+                    .with_connection_id(connection_id)));
+                    return Ok(SupervisorExit::NotReady);
+                }
                 Ok(Err(error)) => {
                     let initialization_error = AcpClientError::initialization_failed(
                         connection_id,
@@ -1541,8 +1714,14 @@ async fn supervise_connection(
                     return Ok(SupervisorExit::NotReady);
                 }
             };
+            if let Some(channel) = &mcp_ready
+                && capabilities.mcp_acp
+            {
+                channel.declare();
+                channel.forward_notifications(connection.clone());
+            }
             let ready = InitializedConnection {
-                agent_info: response.agent_info,
+                agent_info: Some(response.info),
                 capabilities: AcpCapabilitySnapshot::clone(&capabilities),
             };
             if initialized.send(Ok(ready)).is_err() {
@@ -1576,12 +1755,11 @@ async fn supervise_connection(
                     biased;
                     _ = &mut shutdown => return Ok(SupervisorExit::Disconnected),
                     () = connection.incoming_closed() => return Ok(SupervisorExit::Eof),
-                    // Updates come first, and specifically before the answers
-                    // in flight. The SDK hands us an update before it routes
-                    // the response that follows it on the wire, so an update
-                    // waiting here is one the agent sent *before* whatever is
-                    // now settling. Taking the settlement first would file a
-                    // turn's last words after the record of it ending.
+                    // Updates are read before the answers in flight only to keep
+                    // the journal in the order frames were taken. Nothing relies
+                    // on it: protocol v2 gives no order between a response and the
+                    // updates around it, and a turn ends on the agent's idle
+                    // `state_update`, never on the position of a response.
                     inbound = updates.recv() => match inbound {
                         Some(inbound) => Step::Accept(Accepted::Inbound(Box::new(inbound))),
                         None => return Ok(SupervisorExit::Disconnected),
@@ -1598,7 +1776,19 @@ async fn supervise_connection(
                 };
 
                 match step {
-                    Step::Command(command) => actor.handle(command, &connection, &in_flight),
+                    Step::Command(command) => {
+                        let cancelled = match &command {
+                            Command::Cancel { session_id, .. } => Some(session_id.0.to_string()),
+                            _ => None,
+                        };
+                        actor.handle(command, &connection, &in_flight);
+                        // The tool calls of a cancelled turn end with it, so
+                        // their `mcp/message` calls are stopped too. After the
+                        // cancel went out, so the agent reads it first.
+                        if let (Some(channel), Some(session)) = (&mcp_ready, cancelled) {
+                            channel.cancel_session(&session);
+                        }
+                    }
                     Step::Accept(accepted) => actor.accept(accepted, &connection, &in_flight),
                 }
                 actor.flush_activity();
@@ -1613,8 +1803,20 @@ async fn supervise_connection(
             }
         })
         .await;
-    mcp.close_all();
+    // Revoked before the settlement is published, so a token ego still holds is
+    // dead by the time anyone is told the connection ended.
+    drop(mcp);
+    if let Some(channel) = &mcp_channel {
+        channel.close();
+    }
 
+    if let Err(error) = &outcome {
+        tracing::warn!(
+            source = "acp",
+            connection = ?connection_id,
+            "ACP connection ended with an error: {error}"
+        );
+    }
     let reason = match outcome {
         Ok(SupervisorExit::Disconnected) => AcpConnectionSettlementReason::Disconnected,
         Ok(SupervisorExit::Eof) => AcpConnectionSettlementReason::Eof,
@@ -1666,6 +1868,12 @@ fn forget_stale_settled(connections: &mut HashMap<AcpConnectionId, ConnectionHan
     for (_, id) in &settled[..settled.len() - SETTLED_RETAINED] {
         connections.remove(id);
     }
+}
+
+fn no_prompt_queue() -> AcpClientError {
+    AcpClientError::invalid_input(
+        "ACP v2 sends every prompt to the agent at once; this client keeps no prompt queue",
+    )
 }
 
 fn settle_connection(
@@ -1788,6 +1996,60 @@ mod tests {
 
     use super::*;
 
+    /// Catches (review #136): a settled turn, which stays recorded on the
+    /// attachment, counting as work and holding sleep prevention for an idle chat.
+    #[test]
+    fn a_settled_turn_is_not_active_work() {
+        let state = crate::state::tests_support::make_test_app_state();
+        state.acp.test_peer_journal("idle-chat-peer");
+        let id = state.acp.connection_ids().pop().unwrap();
+        let attachment = AcpAttachmentSnapshot {
+            session_id: acp::SessionId::new("idle-chat"),
+            state: crate::acp::AcpAttachmentState::Idle,
+            cwd: crate::test_support::test_temp_root(),
+            additional_directories: vec![],
+            config_options: vec![],
+            config_failure: None,
+            config_pending: false,
+            available_commands: vec![],
+            profile_warnings: vec![],
+            usage: None,
+            active_turn: Some(super::super::AcpTurnSnapshot {
+                turn_id: AcpTurnId::new(),
+                state: super::super::AcpTurnState::Settled,
+                stop_reason: None,
+                usage: None,
+            }),
+            queued_prompts: vec![],
+            pending_permission_ids: vec![],
+            pending_elicitation_ids: vec![],
+            activity: Default::default(),
+        };
+        state
+            .acp
+            .connections
+            .lock()
+            .get_mut(&id)
+            .unwrap()
+            .snapshot
+            .attachments
+            .push(attachment);
+        assert!(!state.acp.has_active_work());
+        state
+            .acp
+            .connections
+            .lock()
+            .get_mut(&id)
+            .unwrap()
+            .snapshot
+            .attachments[0]
+            .active_turn
+            .as_mut()
+            .unwrap()
+            .state = super::super::AcpTurnState::Running;
+        assert!(state.acp.has_active_work());
+    }
+
     #[cfg(feature = "dictation")]
     fn voice_chat() -> (
         Arc<crate::state::AppState>,
@@ -1803,12 +2065,13 @@ mod tests {
             let connection = connections.get_mut(&snapshot.connection_id).unwrap();
             connection.commands = commands;
             connection.snapshot.attachments.push(AcpAttachmentSnapshot {
-                session_id: v1::SessionId::new("voice-chat"),
+                session_id: acp::SessionId::new("voice-chat"),
                 state: crate::acp::AcpAttachmentState::Idle,
                 cwd: crate::test_support::test_temp_root(),
                 additional_directories: vec![],
                 config_options: vec![],
                 config_failure: None,
+                config_pending: false,
                 available_commands: vec![],
                 profile_warnings: vec![],
                 usage: None,
@@ -1849,7 +2112,7 @@ mod tests {
         assert_eq!(session_id.to_string(), "voice-chat");
         assert_eq!(
             prompt,
-            vec![v1::ContentBlock::Text(v1::TextContent::new(
+            vec![acp::ContentBlock::Text(acp::TextContent::new(
                 "Read the current diff"
             ))]
         );
@@ -1880,7 +2143,7 @@ mod tests {
                 .acp
                 .set_viewed_repo(
                     snapshot.connection_id,
-                    v1::SessionId::new("voice-chat"),
+                    acp::SessionId::new("voice-chat"),
                     repo.map(str::to_owned),
                 )
                 .unwrap();
@@ -1951,7 +2214,7 @@ mod tests {
             let mut connections = state.acp.connections.lock();
             let connection = connections.get_mut(&snapshot.connection_id).unwrap();
             let mut other = connection.snapshot.attachments[0].clone();
-            other.session_id = v1::SessionId::new("another-conversation");
+            other.session_id = acp::SessionId::new("another-conversation");
             other.active_turn = Some(super::super::AcpTurnSnapshot {
                 turn_id: AcpTurnId::new(),
                 state: super::super::AcpTurnState::Running,
@@ -2032,7 +2295,10 @@ mod tests {
             additional_directories: vec![PathBuf::from("/repo/docs")],
             // The real one, built the way `granted` builds it — an invented
             // server would prove only that some list was emptied.
-            mcp_servers: vec![tuicommander_acp_mcp_server()],
+            mcp_servers: vec![tuicommander_http_mcp_server(
+                "http://127.0.0.1:1/mcp",
+                "tuic_test",
+            )],
         };
         assert_eq!(
             authority.mcp_servers.len(),
@@ -2047,7 +2313,7 @@ mod tests {
         // whatever the caller asked for.
         assert_eq!(
             unattended.mcp_servers,
-            [] as [agent_client_protocol::schema::v1::McpServer; 0]
+            [] as [crate::acp::schema::McpServer; 0]
         );
         // And nothing else moves: the directories are what the prompt runs on.
         assert_eq!(unattended.cwd, PathBuf::from("/repo"));

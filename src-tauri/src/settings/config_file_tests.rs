@@ -38,3 +38,31 @@ fn normalized_noop_preserves_file_bytes_and_clears_effects() {
     assert_eq!(reply.restart, [] as [std::string::String; 0]);
     assert_ne!(reply.revision, "stale");
 }
+
+// Catches: a plain read of a repository's tracked `.tuic.json` renaming it to
+// `.tuic.corrupt-<uuid>` in the working tree when a merge left conflict markers.
+#[test]
+fn preserving_store_leaves_an_unparsable_file_in_place_on_read() {
+    let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let path = dir.path().join(".tuic.json");
+    let original = "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> branch\n";
+    std::fs::write(&path, original).unwrap();
+    let store = ConfigFileStore::new_preserving_invalid(
+        "fixture",
+        ConfigFile::<serde_json::Value>::at_path_locked_at(
+            path.clone(),
+            dir.path().join("locks").join("fixture.lock"),
+        ),
+    );
+
+    assert!(
+        store.read().is_err(),
+        "an invalid file must not read as defaults"
+    );
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let renamed = std::fs::read_dir(dir.path())
+        .unwrap()
+        .any(|e| e.unwrap().file_name().to_string_lossy().contains("corrupt"));
+    assert!(!renamed, "no .corrupt copy may appear in the working tree");
+}

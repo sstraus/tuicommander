@@ -1,7 +1,8 @@
 import { EditorView } from "@codemirror/view";
-import { render, waitFor } from "@solidjs/testing-library";
+import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodeEditorTab } from "../../components/CodeEditorPanel/CodeEditorTab";
+import { mdTabsStore } from "../../stores/mdTabs";
 import { uiStore } from "../../stores/ui";
 import { nextAnimationFrame } from "../helpers/animationFrame";
 
@@ -27,8 +28,8 @@ afterEach(async () => {
 	document.body.innerHTML = "";
 });
 
-async function mountEditor(id: string) {
-	const view = render(() => <CodeEditorTab id={id} repoPath="/repo" filePath="notes.txt" />);
+async function mountEditor(id: string, filePath = "notes.txt", fsRoot?: string) {
+	const view = render(() => <CodeEditorTab id={id} repoPath="/repo" filePath={filePath} fsRoot={fsRoot} />);
 	await waitFor(() => expect(view.container.querySelector(".cm-editor")).not.toBeNull());
 	const cm = EditorView.findFromDOM(view.container.querySelector<HTMLElement>(".cm-editor")!)!;
 	await waitFor(() => expect(cm.state.doc.length).toBeGreaterThan(0));
@@ -44,7 +45,30 @@ describe("editor toolbar affordances", () => {
 		expect(wrap.textContent?.trim()).toBe("Wrap");
 		expect(lock.textContent?.trim()).toBe("Lock");
 		expect(diff.textContent?.trim()).toBe("Diff");
+		expect(container.querySelector('button[title="Open rendered Markdown"]')).toBeNull();
 		unmount();
+	});
+
+	it("opens the saved Markdown from the same worktree and does not preview unsaved edits", async () => {
+		const { cm, getByRole, unmount } = await mountEditor("aff-markdown", "notes.mdx", "/repo-worktree");
+		try {
+			const preview = getByRole("button", { name: "Markdown" }) as HTMLButtonElement;
+			fireEvent.click(preview);
+			const active = mdTabsStore.state.activeId;
+			expect(active && mdTabsStore.get(active)).toMatchObject({
+				type: "file",
+				repoPath: "/repo",
+				fsRoot: "/repo-worktree",
+				filePath: "notes.mdx",
+			});
+			mdTabsStore.setActive(null);
+			cm.dispatch({ changes: { from: 0, insert: "x" } });
+			expect(preview.disabled).toBe(true);
+			expect(mdTabsStore.state.activeId).toBeNull();
+		} finally {
+			unmount();
+			mdTabsStore.clearAll();
+		}
 	});
 
 	it("keeps Save neutral while clean and marks it ready once the buffer is dirty", async () => {

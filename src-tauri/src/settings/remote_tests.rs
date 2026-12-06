@@ -797,3 +797,56 @@ async fn tunnel_forwards_rejects_invalid_records_and_numeric_descendants_without
     );
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }
+
+/// Catches: a tunnel commit that saved profile A and then failed on B reporting
+/// `persisted:false`, so no change event goes out for a document that already changed.
+#[tokio::test]
+async fn partial_tunnel_commit_failure_reports_the_write_that_landed() {
+    let f = fixture();
+    let mut a = TunnelProfile::new("a", "a.example", "bob");
+    a.id = "00000000-0000-4000-8000-00000000000a".into();
+    let mut b = TunnelProfile::new("b", "b.example", "bob");
+    b.id = "00000000-0000-4000-8000-00000000000b".into();
+    ProfileStore::save(f.dir.path(), &a).unwrap();
+    ProfileStore::save(f.dir.path(), &b).unwrap();
+    // The temp path of B's save is a directory, so only B's write can fail.
+    std::fs::create_dir(
+        f.dir
+            .path()
+            .join("tunnels")
+            .join(".00000000-0000-4000-8000-00000000000b.tmp"),
+    )
+    .unwrap();
+    let probe = "/profiles/00000000-0000-4000-8000-00000000000a/name".to_string();
+    let rev = revision(&f, "tunnels", &probe).await;
+
+    let error = patch(
+        &f,
+        "tunnels",
+        rev,
+        vec![
+            Edit::Set {
+                path: "/profiles/00000000-0000-4000-8000-00000000000a/name".into(),
+                value: json!("a2"),
+            },
+            Edit::Set {
+                path: "/profiles/00000000-0000-4000-8000-00000000000b/name".into(),
+                value: json!("b2"),
+            },
+        ],
+    )
+    .await
+    .unwrap_err();
+
+    let on_disk = ProfileStore::load_all(f.dir.path(), None).unwrap();
+    assert!(
+        on_disk
+            .iter()
+            .any(|p| p.id == "00000000-0000-4000-8000-00000000000a" && p.name == "a2"),
+        "{error:?} / {on_disk:?}"
+    );
+    assert!(
+        error.persisted,
+        "profile A is already on disk; the reply must say so"
+    );
+}

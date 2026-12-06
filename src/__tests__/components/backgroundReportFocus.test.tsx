@@ -74,10 +74,18 @@ beforeEach(() => {
 			disconnect() {}
 		},
 	);
+	// A browser delivers an initial entry for every observed target. The terminal
+	// pane is on screen, and CanvasTerminal measures only once it is seen visible.
 	vi.stubGlobal(
 		"IntersectionObserver",
 		class {
-			observe() {}
+			constructor(private callback: IntersectionObserverCallback) {}
+			observe(target: Element) {
+				this.callback(
+					[{ target, isIntersecting: true, time: performance.now() } as IntersectionObserverEntry],
+					this as unknown as IntersectionObserver,
+				);
+			}
 			disconnect() {}
 		},
 	);

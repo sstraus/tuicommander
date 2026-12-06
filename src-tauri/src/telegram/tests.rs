@@ -48,6 +48,7 @@ fn public_update() -> Value {
 struct ServerState {
     responses: VecDeque<(StatusCode, Value)>,
     send_message_responses: VecDeque<(StatusCode, Value)>,
+    reaction_refusal: Option<StatusCode>,
     requests: Vec<(String, Value)>,
 }
 pub(super) struct FakeServer {
@@ -91,7 +92,10 @@ impl FakeServer {
             let (status, value) = if let Some(response) = send_response {
                 response
             } else if uri.path().ends_with("setMessageReaction") {
-                (StatusCode::OK, fallback)
+                match state.reaction_refusal {
+                    Some(status) => (status, json!({"ok":false,"error_code":status.as_u16()})),
+                    None => (StatusCode::OK, fallback),
+                }
             } else {
                 state
                     .responses
@@ -121,6 +125,10 @@ impl FakeServer {
     }
     pub(super) fn requests(&self) -> Vec<(String, Value)> {
         self.state.lock().unwrap().requests.clone()
+    }
+    /// Answer every `setMessageReaction` with this status from now on.
+    pub(super) fn refuse_reactions(&self, status: StatusCode) {
+        self.state.lock().unwrap().reaction_refusal = Some(status);
     }
 }
 impl Drop for FakeServer {
@@ -252,8 +260,41 @@ async fn redirects_and_connection_failures_do_not_expose_credentials() {
         .get_updates(0, 0)
         .await
         .unwrap_err();
-    assert_eq!(error, Error::Transport);
+    assert_eq!(error.to_string(), "telegram_request_failed");
     assert!(!format!("{error} {error:?}").contains("fake-one"));
+}
+
+// Catches: a truncated response after the server replied is reported as a request failure.
+#[tokio::test]
+async fn truncated_response_reports_interrupted_body() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let (_dir, paths) = setup();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = BotApi::loopback(paths, listener.local_addr().unwrap());
+    let (result, ()) = tokio::join!(api.request("sendMessage", json!({})), async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        loop {
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            line.clear();
+        }
+        reader.read_exact(&mut [0; 2]).await.unwrap();
+        let mut socket = reader.into_inner();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\nConnection: close\r\n\r\n{")
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+    });
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "telegram_response_interrupted"
+    );
 }
 
 #[cfg(unix)]

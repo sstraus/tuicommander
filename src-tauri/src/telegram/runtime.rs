@@ -42,6 +42,9 @@ pub(super) enum Command {
     },
 }
 
+/// A draft refresh that keeps failing raises one toast per interval, not one per tick.
+const REFRESH_ALERT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub(super) struct Runtime {
     pub state: Arc<AppState>,
     pub config: Config,
@@ -53,6 +56,8 @@ pub(super) struct Runtime {
     pub(super) sender_limits: std::collections::HashMap<String, tokio::time::Instant>,
     pub adapter_sid: String,
     pub(super) registration: Option<super::registration::Registration>,
+    /// Quiet period after a draft-refresh alert; a failing refresh retries every tick.
+    refresh_alert_until: Option<tokio::time::Instant>,
 }
 impl Runtime {
     pub fn new(
@@ -75,6 +80,7 @@ impl Runtime {
             sender_limits: Default::default(),
             adapter_sid,
             registration: None,
+            refresh_alert_until: None,
         })
     }
     pub fn live(&self, peer: &str, pty: &str, epoch: u64) -> bool {
@@ -394,15 +400,19 @@ impl Runtime {
         if !self.stop_acp(&value).await? {
             self.stop(&value)?;
         }
-        let callback = match workflow_callback {
-            Some(accepted) => Ok(accepted),
-            None => self.callback(&value).await,
+        // A workflow ledger failure is consumed (the poller must advance) but shown
+        // as a failure, not as an authorization rejection (review #144).
+        let (callback, ledger_failure) = match workflow_callback {
+            Some(Ok(accepted)) => (Ok(accepted), None),
+            Some(Err(error)) => (Ok(false), Some(error)),
+            None => (self.callback(&value).await, None),
         };
         if value.get("callback_query").is_some() {
-            let outcome = match &callback {
-                Ok(true) => "delivered".into(),
-                Ok(false) => "rejected: not authorized".into(),
-                Err(error) => format!("failed: {error}"),
+            let outcome = match (&callback, ledger_failure) {
+                (_, Some(error)) => format!("failed: {error}"),
+                (Ok(true), None) => "delivered".into(),
+                (Ok(false), None) => "rejected: not authorized".into(),
+                (Err(error), None) => format!("failed: {error}"),
             };
             self.state
                 .telegram_recent
@@ -415,7 +425,7 @@ impl Runtime {
     pub(super) fn enabled(&self) -> bool {
         self.config_watch.enabled(&self.config.bot_alias)
     }
-    pub async fn event(&mut self, event: AppEvent) {
+    pub async fn event(&mut self, event: &AppEvent) {
         self.retire_registration();
         if !self.enabled() {
             self.outbound.active = None;
@@ -427,12 +437,12 @@ impl Runtime {
         else {
             return;
         };
-        if let Some(text) = super::notifications::notice(&event, &pty) {
+        if let Some(text) = super::notifications::notice(event, &pty) {
             if let Some(request) = self.requests.iter().find(|r| {
                 r.completed.is_none()
                     && r.working
                     && r.peer == self.recipient_peer().unwrap_or_default()
-            }) && let AppEvent::ProgressRecorded { payload, .. } = &event
+            }) && let AppEvent::ProgressRecorded { payload, .. } = event
             {
                 if payload["entry"]["type"] == "done" {
                     let id = request.id.clone();
@@ -467,7 +477,7 @@ impl Runtime {
         }
         if let AppEvent::PtyParsed { session_id, parsed } = event
             && let Some(a) = &self.outbound.active
-            && session_id == a.pty
+            && *session_id == a.pty
             && parsed["_turn_epoch"].as_u64() == Some(a.epoch)
             && parsed["type"] == "intent"
             && let Some(text) = parsed["text"].as_str()
@@ -485,8 +495,15 @@ impl Runtime {
             return;
         }
         self.stream_tick().await;
-        if let Err(error) = self.outbound.refresh().await {
-            alert(&self.state, error);
+        match self.outbound.refresh().await {
+            Ok(()) => self.refresh_alert_until = None,
+            Err(error) => {
+                let now = tokio::time::Instant::now();
+                if self.refresh_alert_until.is_none_or(|until| now >= until) {
+                    alert(&self.state, error);
+                    self.refresh_alert_until = Some(now + REFRESH_ALERT_INTERVAL);
+                }
+            }
         }
     }
     pub(super) fn events_lagged(&mut self) {
@@ -502,7 +519,7 @@ impl Runtime {
         self.run_ref(&mut commands).await;
     }
     pub async fn run_ref(mut self, commands: &mut mpsc::Receiver<Command>) {
-        let mut events = self.state.event_bus.subscribe();
+        let mut events = self.state.event_bus.subscribe_shared();
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             tokio::select! {
@@ -532,7 +549,7 @@ impl Runtime {
                     let _ = reply.send(result);
                 },
                 event = events.recv() => match event {
-                    Ok(event) => self.event(event).await,
+                    Ok(event) => self.event(&event.event).await,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         self.events_lagged();
                     },

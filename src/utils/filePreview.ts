@@ -1,7 +1,7 @@
 import { filePreviewRegistry } from "../plugins/filePreviewRegistry";
 import { editorTabsStore } from "../stores/editorTabs";
 import { mdTabsStore } from "../stores/mdTabs";
-import { locateFile } from "../stores/repositories";
+import { locateFile, repositoriesStore } from "../stores/repositories";
 
 /** Classification of how a file should be opened in the UI. */
 export type FileOpenTarget = "markdown" | "preview" | "editor";
@@ -61,6 +61,7 @@ export function openFileAction(
 	line?: number | null,
 	onEditorTab?: (tabId: string) => void,
 	col?: number,
+	openingRepoPath?: string,
 ): void {
 	const hasLine = line != null;
 	if (!hasLine) {
@@ -82,6 +83,7 @@ export function openFileAction(
 		const tabId = editorTabsStore.add(repoPath, filePath, line ?? undefined, {
 			fsRoot: fsRoot || repoPath,
 			initialCol: col,
+			openingRepoPath,
 		});
 		onEditorTab?.(tabId);
 	}
@@ -93,7 +95,8 @@ export function openTerminalFilePath(
 	onEditorTab?: (tabId: string) => void,
 	line?: number,
 	col?: number,
+	openingRepoPath = repositoriesStore.state.activeRepoPath ?? undefined,
 ): void {
 	const { repoPath, fsRoot, filePath } = locateFile(absolutePath);
-	openFileAction(filePath, repoPath, fsRoot, line, onEditorTab, col);
+	openFileAction(filePath, repoPath, fsRoot, line, onEditorTab, col, openingRepoPath);
 }

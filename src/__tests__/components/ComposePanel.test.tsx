@@ -623,6 +623,25 @@ describe("Compose queue actions", () => {
 		expect(screen.getByRole("button", { name: "Clear all" })).toBeTruthy();
 	});
 
+	it("explains why a held completion will not send on idle and keeps it readable and cancellable", async () => {
+		const held = {
+			id: 8,
+			text: "BG DONE exit=0 log=fixture",
+			kind: "notice",
+			held_reason: "codex_verified_thread_unavailable",
+		} as const;
+		const screen = renderPanel({ queuedCount: () => 1, onLoadQueue: async () => [held], onSteerQueued: vi.fn() });
+		const badge = screen.getByText("1 queued");
+		expect(badge.title).not.toContain("idle");
+		fireEvent.click(badge);
+		const cancel = await screen.findByRole("button", { name: /Cancel:.*BG DONE exit=0 log=fixture/ });
+		expect(screen.getByText("Held: automatic delivery to Codex is unavailable.")).toBeTruthy();
+		expect(screen.queryByText("Waiting for the agent to go idle")).toBeNull();
+		expect(screen.queryByRole("button", { name: /^Steer:/ })).toBeNull();
+		fireEvent.click(cancel);
+		expect(screen.props.onRemoveQueued).toHaveBeenCalledWith(8);
+	});
+
 	it("shows interrupt mode and blocks Steer while a dialog waits — catches steering into a question", async () => {
 		const [allowed, setAllowed] = createSignal(true);
 		const screen = renderPanel({

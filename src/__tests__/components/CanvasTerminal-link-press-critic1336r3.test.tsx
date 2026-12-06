@@ -222,8 +222,8 @@ describe("CanvasTerminal link press, critic 1336 round 3", () => {
 		expect(ev.defaultPrevented).toBe(true);
 		await waitFor(() => expect(document.body.textContent ?? "").toContain("Copy link"));
 		clickMenuItem("Open");
-		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/other.md", undefined, undefined));
-		expect(onOpen).not.toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined);
+		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/other.md", undefined, undefined, undefined));
+		expect(onOpen).not.toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined, undefined);
 	});
 
 	// Catches: starting against the focused tab instead of the terminal that owns the link,
@@ -277,7 +277,7 @@ describe("CanvasTerminal link press, critic 1336 round 3", () => {
 		contextMenu(OSC8_COL);
 		await waitFor(() => expect(document.body.textContent ?? "").toContain("Copy link"));
 		clickMenuItem("Open");
-		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined));
+		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined, undefined));
 	});
 
 	// Catches: the hover branch firing for a cell outside the hovered link, so a right press next to

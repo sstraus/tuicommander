@@ -124,8 +124,8 @@ impl super::super::hidden::Windows for DesktopWindows<'_> {
     fn minimize(&self, label: &str) -> Result<(), String> {
         self.window(label)?.minimize().map_err(|e| e.to_string())
     }
-    fn tray_status(&self, text: &str, attention: bool) {
-        super::super::tray::desktop::render(self.0, text, attention);
+    fn tray_status(&self, text: &str, attention: bool, visible: bool) {
+        super::super::tray::desktop::render(self.0, text, attention, visible);
     }
     fn background_resources(&self, hidden: bool) {
         #[cfg(target_os = "macos")]

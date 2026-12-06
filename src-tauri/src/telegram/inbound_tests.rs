@@ -128,3 +128,73 @@ async fn retry_delay_prevents_immediate_repoll_and_preserves_offset() {
         assert_eq!(server.requests()[1].1["offset"], 0);
     }
 }
+
+/// A mail port whose setup reply is refused, as Telegram does with a 403 for a
+/// user who blocked the bot.
+struct RefusedSetupReply;
+impl crate::telegram::mail::MailPort for RefusedSetupReply {
+    fn offer(
+        &mut self,
+        _mail: &crate::telegram::mail::PendingMail,
+    ) -> impl Future<Output = Result<bool, Error>> {
+        std::future::ready(Ok(true))
+    }
+    fn setup_reply(
+        &mut self,
+        _chat: i64,
+        _reply: crate::telegram::settings::SetupReply,
+    ) -> impl Future<Output = Result<(), Error>> {
+        std::future::ready(Err(Error::Rejected(403)))
+    }
+}
+
+// Catches (review #73): a stranger's /start whose reply gets 403 is redelivered
+// forever and latches the whole adapter stopped, because the cursor only moves
+// after the reply succeeds.
+#[tokio::test]
+async fn a_refused_setup_reply_does_not_stop_polling_or_replay_the_update() {
+    let (_dir, paths) = setup();
+    let server = FakeServer::start(vec![
+        updates(vec![]),
+        updates(vec![text_update(20, 2222222, "/start")]),
+        updates(vec![text_update(21, 1111111, "real mail")]),
+    ])
+    .await;
+    let mut adapter = crate::telegram::inbound::Inbound::with_loopback(
+        paths.clone(),
+        server.address,
+        RefusedSetupReply,
+    )
+    .unwrap();
+    adapter.poll().await.unwrap();
+    assert!(matches!(adapter.poll().await, Ok(Poll::Accepted(0))));
+    assert_eq!(crate::telegram::offset::read(&paths), Some(21));
+    assert!(matches!(adapter.poll().await, Ok(Poll::Accepted(1))));
+    assert_eq!(server.requests()[2].1["offset"], 21);
+}
+
+// Catches (review #139): transport, 5xx and 429 failures collapsing into a silent
+// backoff, so Settings shows "not connected" with an empty last error.
+#[tokio::test]
+async fn a_transport_failure_is_reported_until_polling_recovers() {
+    let (_dir, paths) = setup();
+    let server = FakeServer::start(vec![
+        updates(vec![]),
+        (StatusCode::BAD_GATEWAY, json!({})),
+        updates(vec![]),
+    ])
+    .await;
+    let mut adapter = Inbound::loopback(paths, server.address).unwrap();
+    adapter.poll().await.unwrap();
+    assert!(matches!(adapter.poll().await, Ok(Poll::Backoff(_))));
+    assert_eq!(
+        adapter
+            .last_failure()
+            .map(|error| error.to_string())
+            .as_deref(),
+        Some("telegram_upstream_failure: status 502")
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+    assert!(matches!(adapter.poll().await, Ok(Poll::Accepted(0))));
+    assert_eq!(adapter.last_failure(), None);
+}

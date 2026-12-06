@@ -1,8 +1,8 @@
 import { invoke } from "../../invoke";
 import { HttpRpcError } from "../../transport";
-import type { ActivityDescriptor, ActivityInstance, JsonValue, ObjectSchema } from "./catalogTypes";
+import type { ActivityDescriptor, ActivityInstance, DescriptorId, JsonValue, ObjectSchema } from "./catalogTypes";
 import type { InputBindings } from "./MappingFields";
-import type { Inspection, Preview } from "./neutralInspectionTypes";
+import type { Approval, Inspection, Preview, RunView } from "./neutralInspectionTypes";
 import type {
 	NeutralTriggerBinding,
 	TriggerAdmission,
@@ -110,14 +110,42 @@ export interface NeutralReplies {
 	validation: { valid: boolean; diagnostics: Diagnostic[] };
 	publication: NeutralPublication;
 	preset: ActivityPreset;
+	operation: ActivityDescriptor;
 	preview: Preview;
 	inspection: Inspection;
+	runs: RunView[];
 	schema: ObjectSchema;
 	trigger_bindings: NeutralTriggerBinding[];
 	trigger_binding: NeutralTriggerBinding;
 	trigger_preview: TriggerPreview;
 	trigger_admission: TriggerAdmission[];
 }
+export interface ScriptRegistration {
+	id: DescriptorId;
+	purpose: string;
+	program: string;
+	source: { type: "text"; text: string } | { type: "file"; path: string };
+	inputs: ObjectSchema;
+	outputs: ObjectSchema;
+	outcomes: string[];
+	// The Designer authors the bounded, structured, read-only policy only.
+	policy: {
+		version: 1;
+		timeout_secs: number;
+		input_bytes: number;
+		stdout_bytes: number;
+		stderr_bytes: number;
+		artifact_limit: 0;
+		resources: [];
+		environment_refs: Record<string, never>;
+		secret_refs: Record<string, never>;
+		mutation: false;
+		retry: "never";
+		reconciliation: { type: "read_only" };
+		output: { type: "structured" };
+	};
+}
+
 export type NeutralAction =
 	| { action: "correction_region"; region: CorrectionRegion }
 	| { action: "trigger_schema"; source: TriggerSource; kind: string }
@@ -131,7 +159,7 @@ export type NeutralAction =
 			acknowledged_overlaps: Record<string, number>;
 	  }
 	| { action: "preview_trigger_mapping"; draft: TriggerBindingDraft; snapshot: TriggerEvent }
-	| { action: "replay_trigger"; binding_id: string; resource: string; generation: string; replay_id: string }
+	| { action: "replay_trigger"; binding_id: string; resource: string; generation?: string; replay_id: string }
 	| { action: "catalog" | "list_drafts" | "templates" }
 	| { action: "get_draft"; id: string }
 	| { action: "create_draft"; name: string; definition: NeutralDefinition; editor?: EditorMetadata }
@@ -155,7 +183,40 @@ export type NeutralAction =
 	| { action: "clone_publication"; id: string; revision: number; name: string }
 	| { action: "save_preset"; id: string; expected_revision: number; instance: ActivityInstance }
 	| { action: "get_preset"; id: string; revision: number }
-	| { action: "inspect"; run_id: string; after_sequence: number; limit: number };
+	| { action: "inspect"; run_id: string; after_sequence: number; limit: number }
+	| { action: "list_runs" }
+	| {
+			action: "answer";
+			run_id: string;
+			command_id: string;
+			expected_sequence: number;
+			key: Approval["key"];
+			revision: number;
+			approved: boolean;
+	  }
+	| {
+			action: "operator_answer";
+			run_id: string;
+			command_id: string;
+			expected_sequence: number;
+			key: Approval["key"];
+			revision: number;
+			answer: { request: JsonValue; accept: boolean; reason: string };
+	  }
+	| { action: "save_script"; expected_version: number; script: ScriptRegistration }
+	/** The backend reads the publication and pins its digest; the caller never sends one. */
+	| { action: "save_subflow"; expected_version: number; id: DescriptorId; publication: PublicationRef }
+	| {
+			action: "start";
+			request: {
+				publication: PublicationRef;
+				/** A fresh id per click; the backend returns the same run for a retried id. */
+				request_id: string;
+				inputs: Record<string, JsonValue>;
+				subject: Record<string, JsonValue> | null;
+				limits: { max_activations: number; max_concurrency: number; max_duration_ms: number };
+			};
+	  };
 export function neutralClient(project: () => string) {
 	return async <K extends keyof NeutralReplies>(action: NeutralAction, expected: K): Promise<NeutralReplies[K]> => {
 		const reply = await invoke<{ type: string; value: NeutralReplies[K] }>("workflow_neutral_action", {
