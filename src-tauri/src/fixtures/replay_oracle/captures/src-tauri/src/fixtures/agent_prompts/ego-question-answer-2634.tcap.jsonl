@@ -29,4 +29,4 @@
 {"record":16,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
 {"record":16,"state":{"shell":2,"agent":"idle","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
 {"record":17,"state":{"shell":2,"agent":"idle","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
-{"ring_len":5034}
+{"ring_len":5038}

@@ -1,0 +1,27 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/ego-single-0.4.18-3187.tcap","agent":"ego","geometry":[35,120]}
+{"record":0,"event":{"type":"shell-state","state":"busy","agent_type":"ego"}}
+{"record":0,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":1,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":2,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":3,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":4,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":5,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":6,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":8,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":9,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":9,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":10,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":10,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":11,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":12,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":13,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":14,"event":{"type":"tool-activity","name":"ask_question","_turn_epoch":0}}
+{"record":14,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":15,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":16,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":17,"event":{"type":"question","prompt_text":"","confident":true,"_turn_epoch":0}}
+{"record":17,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which fruit?","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":18,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which fruit?","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":19,"event":{"type":"choice-prompt","title":"Which fruit?","options":[{"key":"1","label":"Apple a long description of the apple option here","highlighted":true,"destructive":false},{"key":"2","label":"Banana a long description of the banana option here","highlighted":false,"destructive":false}],"selection_mode":"navigate-enter","dismiss_key":"cancel","_turn_epoch":0}}
+{"record":19,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which fruit?","confident":true,"last_question":"","choice_sig":"Which fruit?|1,2","fullscreen":false}}
+{"ring_len":4497}

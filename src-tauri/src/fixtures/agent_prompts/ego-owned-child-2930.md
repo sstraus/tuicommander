@@ -62,8 +62,10 @@ The replay golden follows these recorded boundaries (#3073-bad7):
 - Record 31 (10.580 s) contains coarse `state=busy`, then native `turn_end`.
   The coarse frame retains owned-work activity; the turn end emits shell idle
   before the existing input-clear event. Snapshots 31–90 therefore have
-  `shell=2` (idle), while `agent=working` remains unchanged. The composer can
-  accept queued mail without reporting the child as finished.
+  `shell=2` (idle) and `agent=idle`: since #3185-fa22 a ready ego composer
+  reports idle while the owned child stays published as `background_work`
+  (Background badge, suspend safety). The composer can accept queued mail
+  without reporting the child as finished.
 - Record 91 (60.341 s) contains coarse `state=busy`, then native `turn_start`
   for automatic collection. The turn start emits shell busy before the existing
   input-clear event. Snapshots from this record remain busy/working.
@@ -73,7 +75,8 @@ The replay golden follows these recorded boundaries (#3073-bad7):
 These two added shell-state events raise the corpus entry from 123 to 125.
 No event is removed, no child/outcome/input assertion changes, and terminal
 bytes and ring length stay unchanged. The focused recorded-capture test checks
-input readiness plus continued working activity; the native event tests cover
+input readiness, idle agent state and published `background_work`; the
+golden trace does not record `background_work`. The native event tests cover
 owned exec settlement, no owned work, compaction, and foreign/stale frames.
 
 ## Harness correction and evidence limits

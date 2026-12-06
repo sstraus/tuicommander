@@ -184,7 +184,19 @@ pub(super) async fn sse_events(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SseQuery>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let mut rx = state.event_bus.subscribe();
+    sse_events_with_serializer(state, query, serialize_event_payload)
+}
+
+fn serialize_event_payload(event: &AppEvent) -> serde_json::Result<String> {
+    serde_json::to_string(&event_payload(event))
+}
+
+fn sse_events_with_serializer(
+    state: Arc<AppState>,
+    query: SseQuery,
+    serialize: impl Fn(&AppEvent) -> serde_json::Result<String> + Send + 'static,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let mut rx = state.event_bus.subscribe_shared();
     let client_guard = SseClientGuard::new(state.clone());
     let watch = crate::background_mode::hidden::RemoteWatch::new(state.clone(), None);
     let initial_types: Option<Vec<String>> = query.types.map(|t| {
@@ -215,11 +227,12 @@ pub(super) async fn sse_events(
 
         loop {
             match rx.recv().await {
-                Ok(event) => {
+                Ok(shared) => {
+                    let event = &shared.event;
                     if matches!(event, AppEvent::GitHubIntakeIssuesUpdate { .. }) {
                         continue;
                     }
-                    let event_name = event_type_name(&event);
+                    let event_name = event_type_name(event);
                     let allowed = match filter_rx {
                         Some(ref live) => allows(&live.borrow(), event_name),
                         None => allows(&initial_types, event_name),
@@ -228,9 +241,8 @@ pub(super) async fn sse_events(
                         continue;
                     }
                     let id = state.event_counter.fetch_add(1, Ordering::Relaxed);
-                    let payload = match serde_json::to_string(&event_payload(&event)) {
-                        Ok(json) => json,
-                        Err(_) => continue,
+                    let Some(payload) = shared.sse_payload.get_or_init(|| serialize(event).ok()) else {
+                        continue;
                     };
                     yield Ok(
                         Event::default()
@@ -315,11 +327,13 @@ fn event_type_name(event: &AppEvent) -> &str {
         AppEvent::SettingsChanged(_) => "settings-changed",
         AppEvent::ProviderQuotaChanged(_) => "provider-quota-changed",
         AppEvent::ProviderQuotaBindingChanged(_) => "provider-quota-binding-changed",
-        AppEvent::RepositoriesChanged => "repositories-changed",
+        AppEvent::RepositoriesChanged { .. } => "repositories-changed",
         AppEvent::IdeasChanged => "ideas-changed",
         AppEvent::BossAttentionChanged => "boss-attention-changed",
         AppEvent::AiChatSelectionChanged => "ai-chat-selection-changed",
         AppEvent::OpenMarkdownTabsChanged => "open-markdown-tabs-changed",
+        AppEvent::BrowserTab { .. } => "browser-tab",
+        AppEvent::BrowserTabOpened { .. } => "browser-tab-opened",
         AppEvent::DirChanged { .. } => "dir-changed",
         AppEvent::SessionWorktreeDeclared { .. } => "session-worktree-declared",
         AppEvent::WorktreeCreated { .. } => "worktree-created",
@@ -369,6 +383,14 @@ fn event_payload(event: &AppEvent) -> serde_json::Value {
     match event {
         AppEvent::AiChatSelectionChanged | AppEvent::BossAttentionChanged => serde_json::json!({}),
         AppEvent::OpenMarkdownTabsChanged => serde_json::json!({}),
+        AppEvent::BrowserTab { tab_id, event } => {
+            serde_json::json!({ "tabId": tab_id.to_string(), "event": event })
+        }
+        AppEvent::BrowserTabOpened {
+            tab_id,
+            repo_path,
+            url,
+        } => serde_json::json!({ "tabId": tab_id.to_string(), "repoPath": repo_path, "url": url }),
         AppEvent::WorkItemProviderRequest {
             request_id,
             request,
@@ -523,7 +545,10 @@ fn event_payload(event: &AppEvent) -> serde_json::Value {
         AppEvent::SettingsChanged(notice) => serde_json::json!(notice),
         AppEvent::ProviderQuotaChanged(payload)
         | AppEvent::ProviderQuotaBindingChanged(payload) => payload.clone(),
-        AppEvent::RepositoriesChanged | AppEvent::IdeasChanged => serde_json::json!({}),
+        AppEvent::RepositoriesChanged { generation } => {
+            serde_json::json!({ "generation": generation })
+        }
+        AppEvent::IdeasChanged => serde_json::json!({}),
         AppEvent::DirChanged { dir_path } => {
             serde_json::json!({ "dir_path": dir_path })
         }
@@ -637,6 +662,55 @@ mod tests {
         }
     }
 
+    // Measures JSON construction and encoding only, not the bus or network.
+    #[test]
+    #[ignore = "Opt-in synthetic SSE serialization measurement"]
+    fn sse_payload_serialization_measurement() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const BATCH: usize = 32;
+        const SAMPLES: usize = 30;
+        let mirrored = |bytes: usize| AppEvent::RemoteMirrored {
+            connection_id: "synthetic".into(),
+            event: "pty-parsed".into(),
+            payload: serde_json::json!({
+                "session_id": "synthetic",
+                "lines": vec!["x".repeat(253); bytes / 256],
+            }),
+        };
+        for (case, event) in [
+            ("repo_changed", repo_changed()),
+            ("mirrored_4k", mirrored(4 * 1024)),
+            ("mirrored_64k", mirrored(64 * 1024)),
+        ] {
+            let bytes = serialize_event_payload(&event).unwrap().len();
+            for clients in [1, 2, 4] {
+                let mut samples = [0.0; SAMPLES];
+                for sample in 0..SAMPLES + 3 {
+                    let start = Instant::now();
+                    for _ in 0..BATCH {
+                        let payload = std::sync::OnceLock::new();
+                        for _ in 0..clients {
+                            black_box(payload.get_or_init(|| {
+                                serialize_event_payload(black_box(&event)).unwrap()
+                            }));
+                        }
+                    }
+                    if sample >= 3 {
+                        samples[sample - 3] = start.elapsed().as_secs_f64() * 1e6 / BATCH as f64;
+                    }
+                }
+                samples.sort_by(f64::total_cmp);
+                println!(
+                    "SSE_JSON_SHARED case={case} clients={clients} bytes={bytes} samples={SAMPLES} p50_us={:.3} p95_us={:.3}",
+                    samples[(SAMPLES * 50).div_ceil(100) - 1],
+                    samples[(SAMPLES * 95).div_ceil(100) - 1],
+                );
+            }
+        }
+    }
+
     // Catches: unfiltered internal intake snapshots leaking onto an unfiltered SSE stream.
     #[tokio::test]
     async fn intake_snapshots_never_reach_client_streams() {
@@ -693,6 +767,116 @@ mod tests {
 
         drop(response);
         assert_eq!(state.sse_client_count.load(Ordering::Relaxed), 0);
+    }
+
+    // Catches JSON byte changes that a decoded payload comparison would miss.
+    #[tokio::test]
+    async fn watcher_lines_sse_route_preserves_json_payload_bytes() {
+        use axum::{body::Body, extract::ConnectInfo, http::Request};
+        use tower::ServiceExt;
+
+        let state = crate::mcp_http::tests::test_state();
+        let mut request = Request::get("/events?types=plugin-watcher-lines")
+            .header("host", "127.0.0.1:9876")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0))));
+        let response = crate::mcp_http::build_router(state.clone(), false, true)
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let retry = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .expect("SSE retry directive timed out")
+            .expect("SSE stream closed")
+            .unwrap();
+        assert!(retry.starts_with(b"retry:"));
+
+        use crate::output_watchers::WatcherLine;
+        state
+            .event_bus
+            .send(AppEvent::PluginWatcherLines {
+                session_id: "watcher-wire".into(),
+                lines: [
+                    WatcherLine {
+                        text: "Build finished ".into(),
+                        matched_ids: vec!["client/build".into(), "client/all".into()],
+                    },
+                    WatcherLine {
+                        text: "No Rust match".into(),
+                        matched_ids: vec![],
+                    },
+                ]
+                .into(),
+            })
+            .unwrap();
+
+        let frame = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .expect("SSE watcher event timed out")
+            .expect("SSE stream closed")
+            .unwrap();
+        assert!(frame.starts_with(b"event: plugin-watcher-lines\n"));
+        let payload = frame
+            .split(|&byte| byte == b'\n')
+            .find_map(|line| line.strip_prefix(b"data: "))
+            .expect("SSE watcher JSON data line");
+        assert_eq!(
+            payload,
+            br#"{"session_id":"watcher-wire","lines":[{"text":"Build finished ","matched_ids":["client/build","client/all"]},{"text":"No Rust match","matched_ids":[]}]}"#,
+        );
+    }
+
+    // Catches per-client serialization, reuse across distinct emissions, and wire drift.
+    #[tokio::test]
+    async fn two_sse_clients_receive_the_same_filtered_repo_change() {
+        let state = crate::mcp_http::tests::test_state();
+        state.event_counter.store(40, Ordering::Relaxed);
+        let serializations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let serializations = Arc::clone(&serializations);
+            let response = sse_events_with_serializer(
+                state.clone(),
+                SseQuery {
+                    types: Some("repo-changed".into()),
+                    stream_id: None,
+                },
+                move |event| {
+                    serializations.fetch_add(1, Ordering::Relaxed);
+                    serde_json::to_string(&event_payload(event))
+                },
+            )
+            .into_response();
+            let mut body = response.into_body().into_data_stream();
+            assert!(next_chunk(&mut body).await.unwrap().contains("retry:"));
+            clients.push(body);
+        }
+
+        state.event_bus.send(dir_changed()).unwrap();
+        state.event_bus.send(repo_changed()).unwrap();
+        state.event_bus.send(repo_changed()).unwrap();
+
+        for (expected_serializations, expected_ids) in [(1, [40, 41]), (2, [42, 43])] {
+            for (body, id) in clients.iter_mut().zip(expected_ids) {
+                let frame = next_chunk(body).await.expect("repo change frame");
+                assert_eq!(
+                    frame,
+                    format!(
+                        "event: repo-changed\nid: {id}\ndata: {{\"repo_path\":\"/repo\",\"kind\":\"working-tree\"}}\n\n"
+                    )
+                );
+            }
+            assert_eq!(
+                serializations.load(Ordering::Relaxed),
+                expected_serializations
+            );
+        }
+        assert_eq!(state.event_counter.load(Ordering::Relaxed), 44);
     }
 
     /// A panel that mounts late adds an event type the stream was not opened
@@ -998,7 +1182,7 @@ mod tests {
     fn session_state_changed_carries_a_list_active_sessions_entry() {
         let event = AppEvent::SessionStateChanged {
             session_id: "sess-1".into(),
-            state: Box::new(crate::state::SessionState {
+            state: std::sync::Arc::new(crate::state::SessionState {
                 awaiting_input: true,
                 question_confident: true,
                 shell_state: Some("idle".into()),
@@ -1049,7 +1233,7 @@ mod tests {
         let event = AppEvent::AcpNotice(crate::acp::AcpNotice {
             connection_id,
             generation: 3,
-            session_id: Some(agent_client_protocol::schema::v1::SessionId::new("sess-1")),
+            session_id: Some(crate::acp::schema::SessionId::new("sess-1")),
             request_id: Some(request_id),
             sequence: 42,
             kind: crate::acp::AcpNoticeKind::InteractionPending,

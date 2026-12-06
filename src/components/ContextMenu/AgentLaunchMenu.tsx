@@ -1,5 +1,5 @@
 import type { Component } from "solid-js";
-import { Show } from "solid-js";
+import { mapArray, Show } from "solid-js";
 import type { AgentType } from "../../agents";
 import { AgentIcon } from "../ui/AgentIcon";
 import { ContextMenu, type ContextMenuItem, type ContextMenuProps } from "./ContextMenu";
@@ -15,11 +15,10 @@ export interface AgentLaunchMenuItem extends ContextMenuItem {
 /** Rich presentation is restricted to the new-tab agent picker. */
 export const AgentLaunchMenu: Component<Omit<ContextMenuProps, "items" | "size"> & { items: AgentLaunchMenuItem[] }> = (
 	props,
-) => (
-	<ContextMenu
-		{...props}
-		size="large"
-		items={props.items.map((item) => ({
+) => {
+	const items = mapArray(
+		() => props.items,
+		(item) => ({
 			...item,
 			icon: item.agentType ? (
 				<AgentIcon agent={item.agentType} size={20} />
@@ -34,13 +33,14 @@ export const AgentLaunchMenu: Component<Omit<ContextMenuProps, "items" | "size">
 					<Show when={item.configName}>
 						<span class={s.configName}>{item.configName}</span>
 					</Show>
-					<Show when={item.isDefault}>
+					<Show when={item.configName && item.isDefault}>
 						<span class={s.defaultMark} title="Default configuration" aria-hidden="true">
-							✓
+							default
 						</span>
 					</Show>
 				</span>
 			),
-		}))}
-	/>
-);
+		}),
+	);
+	return <ContextMenu {...props} size="large" items={items()} />;
+};

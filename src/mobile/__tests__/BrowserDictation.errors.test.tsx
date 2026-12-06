@@ -16,6 +16,7 @@ class Recognition {
 	continuous = false;
 	interimResults = false;
 	onresult: ((event: { results: { 0: { transcript: string }; isFinal: boolean }[] }) => void) | null = null;
+	onaudiostart: (() => void) | null = null;
 	onerror: ((event: { error: string }) => void) | null = null;
 	onend: (() => void) | null = null;
 	constructor() {
@@ -145,6 +146,56 @@ it.each([
 it("falls back to the raw code for a code it does not know", () => {
 	dictate().onerror?.({ error: "bad-grammar" });
 	expect(vi.mocked(toastsStore.add).mock.calls[0][1]).toContain("bad-grammar");
+});
+
+// Catches: the server trace confusing Submit's abort with explicit mic Stop, or carrying audio-start evidence into the next take.
+it("distinguishes Submit abort from mic Stop in the end and error trace", async () => {
+	const now = vi.spyOn(performance, "now").mockReturnValue(100);
+	const first = dictate();
+	const audioStart = first.onaudiostart;
+	audioStart?.();
+	first.onresult?.({ results: [{ 0: { transcript: "synthetic draft" }, isFinal: true }] });
+	fireEvent.click(screen.getByRole("button", { name: "Send" }));
+	first.onerror?.({ error: "aborted" });
+	first.onend?.();
+	await flush(); // Let the composer's pending Submit finish before starting again.
+
+	now.mockReturnValue(500);
+	const second = dictate();
+	// A queued callback from the released recognizer cannot mark this take as having audio.
+	audioStart?.();
+	now.mockReturnValue(750);
+	fireEvent.click(screen.getByRole("button", { name: "Stop dictation" }));
+	now.mockReturnValue(900);
+	fireEvent.click(screen.getByRole("button", { name: "Stop dictation" }));
+	second.onerror?.({ error: "aborted" });
+	second.onend?.();
+
+	await flush();
+	const trace = serverLines()
+		.filter((line) => line.level === "debug")
+		.map((line) => JSON.parse(line.dataJson ?? "{}"));
+	expect(trace.map((entry) => entry.event)).toEqual([
+		"start",
+		"first-result",
+		"abort-requested",
+		"error",
+		"end",
+		"ownership-release",
+		"start",
+		"error",
+		"abort-requested",
+		"end",
+		"ownership-release",
+	]);
+	for (const entry of [trace[3], trace[4]]) {
+		expect(entry).toMatchObject({ discarding: true, stopRequestedAtMs: null, audioStarted: true });
+	}
+	expect(trace[7].discarding).toBe(false);
+	for (const entry of [trace[7], trace[9]]) {
+		expect(entry).toMatchObject({ stopRequestedAtMs: 250, audioStarted: false });
+	}
+	expect(JSON.stringify(trace)).not.toContain("synthetic draft");
 });
 
 // Catches: mobile lifecycle debug records never reach the owner, lose their order/identity,

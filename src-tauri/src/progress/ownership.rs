@@ -80,6 +80,11 @@ fn follow_workspace_parents(
     canonical_existing_dir(&current)
 }
 
+/// A repository of a remote connection is a path on another host, not here.
+fn is_remote_repo(repo: &serde_json::Value) -> bool {
+    repo.get("connectionId").is_some_and(|id| !id.is_null())
+}
+
 fn workspace_parents_of(repositories: &serde_json::Value) -> HashMap<PathBuf, PathBuf> {
     let mut workspace_parents = HashMap::<PathBuf, PathBuf>::new();
     let Some(repos) = repositories
@@ -92,7 +97,7 @@ fn workspace_parents_of(repositories: &serde_json::Value) -> HashMap<PathBuf, Pa
         // A repository of a remote connection is a path on another host. It owns
         // no local journal, and resolving it here can stall on a local automount
         // (`/home` on macOS costs about 40 ms per lookup).
-        if repo.get("connectionId").is_some_and(|id| !id.is_null()) {
+        if is_remote_repo(repo) {
             continue;
         }
         // Registrations can repeat the same shared Git inventory from a linked
@@ -160,6 +165,9 @@ pub(crate) fn registered_workspace_for_path_in(
         .get("repos")?
         .as_object()?
         .values()
+        // Same rule as `workspace_parents_of`: a remote workspace owns no local
+        // path and canonicalizing it can stall on an automount.
+        .filter(|repo| !is_remote_repo(repo))
         .filter_map(|repo| repo.get("workspaces")?.as_object())
         .flat_map(|workspaces| workspaces.values())
         .filter_map(|workspace| workspace.get("worktreePath")?.as_str())
@@ -230,6 +238,24 @@ mod tests {
             registered_workspace_for_path_in(Path::new("/tmp"), &json!({})),
             None
         );
+    }
+
+    /// Catches: a remote connection's workspace (a path on another host) claiming a
+    /// local terminal and costing a canonicalize per entry (review #65).
+    #[test]
+    fn a_remote_workspace_never_owns_a_local_path() {
+        let local = tempfile::tempdir().unwrap();
+        let doc = json!({
+            "repos": {
+                "/srv/remote-repo": {
+                    "connectionId": "conn-1",
+                    "workspaces": {
+                        "w": { "worktreePath": local.path() }
+                    }
+                }
+            }
+        });
+        assert_eq!(registered_workspace_for_path_in(local.path(), &doc), None);
     }
 
     /// Recorded duplicate inventories must not redirect the main checkout to a sibling.

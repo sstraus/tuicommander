@@ -2,44 +2,57 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol::JsonRpcResponse;
-use agent_client_protocol::schema::{ProtocolVersion, v1};
+use agent_client_protocol::schema::ProtocolVersion;
+/// The ACP schema this client speaks. Every module imports it from here, so
+/// moving the client to another protocol version is one line.
+pub use agent_client_protocol::v2::schema;
+use schema as acp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const EGO_PAUSE_METHOD: &str = "_ego/pause";
-const EGO_RESUME_METHOD: &str = "_ego/resume";
-const EGO_COMPACT_METHOD: &str = "_ego/compact";
-const EGO_STEER_METHOD: &str = "_ego/steer";
+const EGO_PAUSE_METHOD: &str = "_it.straus.ego/pause";
+const EGO_RESUME_METHOD: &str = "_it.straus.ego/resume";
+const EGO_RETRY_METHOD: &str = "_it.straus.ego/retry";
+const EGO_COMPACT_METHOD: &str = "_it.straus.ego/compact";
 
 /// The extension metadata ego attaches to its advertised capabilities.
 ///
-/// It hangs off `agentCapabilities`, not off the initialize response, because
-/// it *is* a capability. Pause and resume arrive together under `hold` with one
-/// version covering both method names — they are two halves of one extension,
-/// and separate versions could disagree in a way no agent can actually be in.
-const EGO_EXTENSIONS: &str = "ego";
+/// Each extension is one flat `_meta` key under ego's namespace
+/// (`it.straus.ego/<name>`, see `ego_ext::meta_key`). It hangs off
+/// `agentCapabilities`, not off the initialize response, because it *is* a
+/// capability. Pause and resume arrive together under `hold` with one version
+/// covering both method names — they are two halves of one extension, and
+/// separate versions could disagree in a way no agent can actually be in.
 const EGO_HOLD_EXTENSION: &str = "hold";
 const EGO_COMPACT_EXTENSION: &str = "compact";
-const EGO_CHILD_ACTIVITY_EXTENSION: &str = "childActivity";
-const EGO_COMPACTED_EXTENSION: &str = "compacted";
+/// Opt-in for ego's durable notice cards during a v2 replay (plan acp-v2-client Step 7).
+const EGO_CARD_REPLAY_EXTENSION: &str = "cardReplay";
+/// Opt-in for the unstable `session/fork`: ego serves fork only to a client
+/// that declares it (ego 1220).
+const EGO_SESSION_FORK_EXTENSION: &str = "sessionFork";
 
 mod activity;
 mod connection;
 mod ego_ext;
 mod events;
 mod manager;
-mod mcp_host;
+mod mcp_bridge;
+mod mcp_over_acp;
 pub(crate) mod oneshot;
 
+pub use crate::mcp_http::mcp_bridge_listener::serve_mcp_bridge;
 pub use activity::{
     AcpActiveTool, AcpChatActivity, AcpChatActivityState, AcpChildActivity, AcpHumanWait,
     AcpHumanWaitKind,
 };
 pub use events::{AcpEventJournal, AcpEventStream};
+pub use manager::StdioBridgeSource;
 pub use manager::{AcpClientManager, INITIALIZE_TIMEOUT};
-pub use mcp_host::{
-    McpNotify, McpOverAcpError, McpOverAcpHost, McpReply, TUICOMMANDER_MCP_SERVER_ID,
+pub use mcp_bridge::{
+    McpBridge, McpBridgeError, McpBridgeHost, McpGrant, McpNotify, McpReply, McpServerFrame,
 };
+pub(crate) use mcp_bridge::{McpCredential, McpLease};
+pub use mcp_over_acp::TUICOMMANDER_MCP_SERVER_ID;
 
 /// The three ways a connection attaches to a session ego already owns.
 ///
@@ -87,7 +100,8 @@ impl AcpAttachKind {
     #[must_use]
     pub fn method(self) -> &'static str {
         match self {
-            Self::Load => "session/load",
+            // v2 has no `session/load`: a load is a resume that replays.
+            Self::Load => "session/resume",
             Self::Fork => "session/fork",
             Self::Resume => "session/resume",
         }
@@ -127,7 +141,7 @@ pub struct AcpSessionAuthority {
     pub cwd: PathBuf,
     pub additional_directories: Vec<PathBuf>,
     #[serde(skip_deserializing)]
-    pub mcp_servers: Vec<v1::McpServer>,
+    pub mcp_servers: Vec<acp::McpServer>,
 }
 
 /// The name TUICommander's own MCP server carries in every ego session.
@@ -137,28 +151,87 @@ pub struct AcpSessionAuthority {
 pub const TUICOMMANDER_MCP_SERVER_NAME: &str = "tuicommander";
 
 /// The one MCP server an attended ego session is given: `tuicommander`, served
-/// by this process on the ACP connection itself (MCP-over-ACP).
+/// by this process on a loopback `http` listener and reached with the bearer
+/// credential minted for the connection.
 ///
 /// Synthesised here rather than accepted from a caller — see
 /// `AcpSessionAuthority` for why a request body must not be able to name one.
 ///
-/// It used to be a stdio `tuic-bridge` command line, and before that an HTTP
-/// URL built from the TCP port. The bridge opened a fresh HTTP MCP session for
-/// every ego tool operation (13,409 initializes from one peer on 2026-09-28),
-/// and it had to be told which socket to reach and which identity to assert.
-/// Over ACP there is no process, no socket and no identity to pass along: the
-/// connection is the identity (Boss, 2026-09-28).
+/// It used to be a stdio `tuic-bridge` command line, then an HTTP URL built from
+/// the TCP port, then MCP-over-ACP. The bridge opened a fresh HTTP MCP session
+/// for every ego tool operation (13,409 initializes from one peer on
+/// 2026-09-28); MCP-over-ACP stayed outside the ACP baseline. The standard
+/// `http` entry carries no identity of its own, so the bearer value is the
+/// identity: it maps to the peer and origin this host issued, and it dies with
+/// the connection.
 ///
 /// Ego still names itself in the `_meta` `clientInfo` of every MCP request, so
 /// `client_requires_meta_tools` gives it the collapsed tool surface, worth
 /// 35.104 tokens a turn against 615 at 190 tools. Ego speaks the stateless
 /// 2026-07-28 lifecycle, so `initialize` is not on its path.
 #[must_use]
-pub fn tuicommander_acp_mcp_server() -> v1::McpServer {
-    v1::McpServer::Acp(v1::McpServerAcp::new(
+pub fn tuicommander_http_mcp_server(url: &str, bearer: &str) -> acp::McpServer {
+    let mut server = acp::McpServerHttp::new(TUICOMMANDER_MCP_SERVER_NAME, url);
+    server.headers = vec![acp::HttpHeader::new(
+        "Authorization",
+        format!("Bearer {bearer}"),
+    )];
+    acp::McpServer::Http(server)
+}
+
+/// The `tuicommander` server served on the ACP connection itself, for an agent
+/// that advertises `capabilities.session.mcp.acp`: the priority channel
+/// (Boss, 2026-11-29). No process, no listener and no credential; the agent
+/// addresses it by `serverId` on every `mcp/message`.
+#[must_use]
+pub fn tuicommander_acp_mcp_server() -> acp::McpServer {
+    acp::McpServer::Acp(acp::McpServerAcp::new(
         TUICOMMANDER_MCP_SERVER_NAME,
         TUICOMMANDER_MCP_SERVER_ID,
     ))
+}
+
+/// Where the stdio `tuicommander` server comes from: the installed
+/// `tuic-bridge` and the TUICommander instance it must reach.
+///
+/// The default MCP transport for ego (Boss, 2026-11-29): the same bridge
+/// Claude Code and a managed ego child use, so a session opens no network
+/// surface of its own. The bridge finds this instance through the socket and
+/// config directory, and names its caller with `TUIC_SESSION`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StdioBridge {
+    /// Absolute path of the installed bridge executable.
+    pub command: PathBuf,
+    /// The socket this instance bound, when it listens on one.
+    pub socket: Option<PathBuf>,
+    pub config_dir: PathBuf,
+    /// The named instance, when this is not the default one.
+    pub app_instance: Option<String>,
+}
+
+/// The stdio `tuicommander` server for the peer `peer_id`.
+#[must_use]
+pub fn tuicommander_stdio_mcp_server(bridge: &StdioBridge, peer_id: &str) -> acp::McpServer {
+    let mut env = vec![acp::EnvVariable::new("TUIC_SESSION", peer_id)];
+    if let Some(socket) = &bridge.socket {
+        env.push(acp::EnvVariable::new(
+            "TUIC_SOCKET",
+            socket.to_string_lossy().into_owned(),
+        ));
+    }
+    if let Some(instance) = &bridge.app_instance {
+        env.push(acp::EnvVariable::new("TUIC_APP_INSTANCE", instance.clone()));
+    }
+    env.push(acp::EnvVariable::new(
+        "TUIC_CONFIG_DIR",
+        bridge.config_dir.to_string_lossy().into_owned(),
+    ));
+    let mut server = acp::McpServerStdio::new(
+        TUICOMMANDER_MCP_SERVER_NAME,
+        acp::AbsolutePath::from(bridge.command.clone()),
+    );
+    server.env = env;
+    acp::McpServer::Stdio(server)
 }
 
 /// The bridge header accepts only the canonical UUID form used for TUIC peers.
@@ -175,7 +248,8 @@ pub struct EgoAcpConfig {
     pub ai_chat: bool,
 }
 
-pub(crate) const AI_CHAT_PRESENTATION_INSTRUCTIONS: &str = "AI Chat presentation instructions:\nAI Chat renders fenced code blocks with the `mermaid` language tag. When a diagram helps explain architecture, flows, or relationships, prefer Mermaid over ASCII diagrams. Use diagrams only when useful.";
+pub(crate) const AI_CHAT_DEFAULT_INSTRUCTIONS: &str =
+    include_str!("../../../src/data/ai-chat-instructions.txt");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchSpec {
@@ -216,7 +290,7 @@ pub fn launch_spec(config: &EgoAcpConfig, root: &Path) -> Result<LaunchSpec, Acp
 
     validate_master_prompt(&config.master_prompt).map_err(AcpClientError::invalid_input)?;
     let mut instructions = if config.ai_chat {
-        AI_CHAT_PRESENTATION_INSTRUCTIONS.to_owned()
+        AI_CHAT_DEFAULT_INSTRUCTIONS.to_owned()
     } else {
         String::new()
     };
@@ -252,33 +326,37 @@ pub(crate) fn validate_master_prompt(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn build_initialize_request() -> v1::InitializeRequest {
-    let client_capabilities = v1::ClientCapabilities::new()
-        .fs(v1::FileSystemCapabilities::new())
-        .terminal(false)
+pub fn build_initialize_request() -> acp::InitializeRequest {
+    let client_capabilities = acp::ClientCapabilities::new()
         // Form elicitation is advertised because this client seats an
         // `elicitation/create` and lets a person answer it. Ego treats the
         // absence of this as "no one to ask" and settles its questions
         // `Unavailable` without ever sending one, so leaving it off would make
         // the seat unreachable rather than merely unused.
         .elicitation(
-            v1::ElicitationCapabilities::new().form(v1::ElicitationFormCapabilities::new()),
+            acp::ElicitationCapabilities::new().form(acp::ElicitationFormCapabilities::new()),
         );
-    // Opt in to ego's extension frames. Ego sends each only to a client that
-    // asked for this exact version, so an older client sees no
-    // `session_info_update` it cannot read: child activity (ego story
-    // 772-d55a) and the compaction transition update
-    // (`session_info_update._meta.ego.compacted`).
+    // Subagent and compaction progress are standard v2 updates
+    // (`subagent_update`, `compaction_update`), so they need no opt-in. The
+    // two extensions left are ego's durable card replay and `session/fork`,
+    // which ego serves only to a client that declares `sessionFork`.
     let mut client_capabilities = client_capabilities;
-    client_capabilities.meta = Some(serde_json::Map::from_iter([(
-        EGO_EXTENSIONS.to_owned(),
-        serde_json::json!({
-            EGO_CHILD_ACTIVITY_EXTENSION: { "version": activity::CHILD_ACTIVITY_VERSION },
-            EGO_COMPACTED_EXTENSION: { "version": 1 }
-        }),
-    )]));
+    client_capabilities.meta = Some(serde_json::Map::from_iter([
+        (
+            ego_ext::meta_key(EGO_CARD_REPLAY_EXTENSION),
+            serde_json::json!({ "version": 1 }),
+        ),
+        (
+            ego_ext::meta_key(EGO_SESSION_FORK_EXTENSION),
+            serde_json::json!({}),
+        ),
+    ]));
 
-    v1::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(client_capabilities)
+    acp::InitializeRequest::new(
+        ProtocolVersion::V2,
+        acp::Implementation::new("tuicommander", env!("CARGO_PKG_VERSION")),
+    )
+    .capabilities(client_capabilities)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -302,6 +380,7 @@ pub enum AcpOperation {
     ClientBooleanConfig,
     Pause,
     ResumeTurn,
+    RetryProvider,
     Compact,
 }
 
@@ -471,15 +550,15 @@ pub enum AcpTurnState {
 /// What this attachment knows about token usage, from two independent signals.
 ///
 /// Both are optional because the agent owes neither. `context` arrives on a
-/// `session/update` and `end_turn` on the prompt response, and an agent may
+/// `session/update` and `end_turn` on the idle `state_update`, and an agent may
 /// send one, the other, or both. Requiring `context` meant the snapshot could
 /// only exist once a `UsageUpdate` had arrived, so an agent that reports usage
-/// only on the response had every figure dropped from the durable aggregate.
+/// only on the idle frame had every figure dropped from the durable aggregate.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpUsageSnapshot {
-    pub context: Option<v1::UsageUpdate>,
-    pub end_turn: Option<v1::Usage>,
+    pub context: Option<acp::UsageUpdate>,
+    pub end_turn: Option<acp::Usage>,
 }
 
 /// One frame on a subscriber's stream, whichever transport carries it.
@@ -525,7 +604,7 @@ pub struct AcpEventEnvelope {
     pub connection_id: AcpConnectionId,
     pub generation: u64,
     pub sequence: u64,
-    pub session_id: Option<v1::SessionId>,
+    pub session_id: Option<acp::SessionId>,
     pub turn_id: Option<AcpTurnId>,
     pub event: AcpClientEvent,
 }
@@ -586,16 +665,52 @@ pub enum AcpClientEvent {
     /// either side. Pinned by
     /// `a_tool_call_kind_does_not_overwrite_the_event_kind`.
     SessionUpdate {
-        update: Box<v1::SessionUpdate>,
+        update: Box<acp::SessionUpdate>,
     },
+    /// The agent reported idle. An idle frame that names no stop reason is an
+    /// `end_turn`. A stop reason of `error` is reported as `TurnFailed`.
     TurnSettled {
-        stop_reason: v1::StopReason,
-        usage: Option<v1::Usage>,
+        #[serde(with = "stop_reason_name")]
+        stop_reason: acp::StopReason,
+        usage: Option<acp::Usage>,
+    },
+    /// The agent answered `session/prompt`: the turn's message was inserted.
+    /// This does not end the turn; an idle `state_update` does.
+    PromptAccepted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
+        message_id: String,
+    },
+    /// The agent refused a prompt that joined a running turn. Nothing was
+    /// inserted and the turn goes on; a refused prompt that opened a turn is
+    /// `TurnFailed` instead. `code` and `data` are the agent's error fields.
+    /// A replaying resume failed after part of the history and before
+    /// `replay_complete`: what a host shows of the session is a prefix.
+    ReplayTruncated {
+        message: String,
+    },
+    PromptRefused {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<Value>,
     },
     /// The prompt answered with an ACP error; preserve its diagnostic for every viewer.
+    ///
+    /// `code` and `data` are the agent's JSON-RPC error fields. A host decides
+    /// what happened from them (`data.kind`), never from `message`.
     TurnFailed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
         message: String,
         state: AcpAttachmentState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<Value>,
     },
     /// The agent is waiting on a person, and this is what it asked.
     ///
@@ -604,19 +719,19 @@ pub enum AcpClientEvent {
     /// one at the keyboard, and may not be listening at all by now.
     PermissionRequested {
         request_id: AcpHostRequestId,
-        request: Box<v1::RequestPermissionRequest>,
+        request: Box<acp::RequestPermissionRequest>,
     },
     PermissionSettled {
         request_id: AcpHostRequestId,
-        outcome: v1::RequestPermissionOutcome,
+        outcome: acp::RequestPermissionOutcome,
     },
     ElicitationRequested {
         request_id: AcpHostRequestId,
-        request: Box<v1::CreateElicitationRequest>,
+        request: Box<acp::CreateElicitationRequest>,
     },
     ElicitationSettled {
         request_id: AcpHostRequestId,
-        action: v1::ElicitationAction,
+        action: acp::ElicitationAction,
     },
     /// What the session is doing changed: busy, waiting on a person, or idle.
     ///
@@ -664,7 +779,7 @@ pub enum AcpNoticeKind {
 pub struct AcpNotice {
     pub connection_id: AcpConnectionId,
     pub generation: u64,
-    pub session_id: Option<v1::SessionId>,
+    pub session_id: Option<acp::SessionId>,
     pub request_id: Option<AcpHostRequestId>,
     /// The sequence of the event this notice was derived from, so a host can
     /// resume its stream from exactly here rather than from the beginning.
@@ -702,13 +817,7 @@ impl AcpNotice {
             | AcpClientEvent::ElicitationSettled { request_id, .. } => {
                 (AcpNoticeKind::InteractionSettled, Some(*request_id))
             }
-            AcpClientEvent::SessionUpdate { update }
-                if matches!(update.as_ref(), v1::SessionUpdate::AgentMessageChunk(chunk)
-                    if chunk.meta.as_ref()
-                        .and_then(|meta| meta.get("ego"))
-                        .and_then(|ego| ego.get("salience"))
-                        .and_then(serde_json::Value::as_str) == Some("card")) =>
-            {
+            AcpClientEvent::SessionUpdate { update } if is_ego_card(update) => {
                 (AcpNoticeKind::Card, None)
             }
             _ => return None,
@@ -722,6 +831,14 @@ impl AcpNotice {
             kind,
         })
     }
+}
+
+/// Whether an update is a notice card: the standard v2 `notice` update.
+///
+/// A replayed `_it.straus.ego/card` is a durable copy of an earlier notice
+/// and never raises one again.
+fn is_ego_card(update: &acp::SessionUpdate) -> bool {
+    matches!(update, acp::SessionUpdate::Notice(_))
 }
 
 /// One request the agent is waiting on an answer to.
@@ -738,13 +855,13 @@ impl AcpNotice {
 pub enum AcpPendingInteraction {
     Permission {
         request_id: AcpHostRequestId,
-        session_id: v1::SessionId,
-        request: Box<v1::RequestPermissionRequest>,
+        session_id: acp::SessionId,
+        request: Box<acp::RequestPermissionRequest>,
     },
     Elicitation {
         request_id: AcpHostRequestId,
-        session_id: v1::SessionId,
-        request: Box<v1::CreateElicitationRequest>,
+        session_id: acp::SessionId,
+        request: Box<acp::CreateElicitationRequest>,
     },
 }
 
@@ -759,7 +876,7 @@ impl AcpPendingInteraction {
     }
 
     #[must_use]
-    pub fn session_id(&self) -> &v1::SessionId {
+    pub fn session_id(&self) -> &acp::SessionId {
         match self {
             Self::Permission { session_id, .. } | Self::Elicitation { session_id, .. } => {
                 session_id
@@ -775,7 +892,7 @@ pub struct AcpInteractionSettlement {
     pub request_id: AcpHostRequestId,
 }
 
-/// What a `_ego/pause` or `_ego/resume` found or established.
+/// What a `_it.straus.ego/pause` or `_it.straus.ego/resume` found or established.
 ///
 /// The two are not distinguished, because ego does not distinguish them and
 /// the shared vocabulary is the better contract: a session told `paused` may
@@ -794,7 +911,7 @@ pub enum AcpHoldState {
     Paused,
 }
 
-/// One `_ego/pause` or `_ego/resume`, named by the caller.
+/// One `_it.straus.ego/pause` or `_it.straus.ego/resume`, named by the caller.
 ///
 /// The request id is the caller's, generated once and reused only to retrieve
 /// the same idempotent result. Ego rejects a nil UUID, so this client rejects
@@ -802,7 +919,7 @@ pub enum AcpHoldState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct EgoHoldRequest {
-    pub session_id: v1::SessionId,
+    pub session_id: acp::SessionId,
     pub request_id: uuid::Uuid,
 }
 
@@ -811,16 +928,25 @@ pub struct EgoHoldRequest {
 #[serde(rename_all = "camelCase")]
 pub struct EgoHoldResponse {
     pub v: u32,
-    pub session_id: v1::SessionId,
+    pub session_id: acp::SessionId,
     pub request_id: uuid::Uuid,
     pub state: AcpHoldState,
 }
 
-/// One `_ego/compact`, named by the caller.
+/// A receipt for waking a provider wait, not for a new prompt.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum EgoRetryResponse {
+    Accepted { v: u32 },
+    NotWaiting { v: u32 },
+    Rejected { v: u32, reason: String },
+}
+
+/// One `_it.straus.ego/compact`, named by the caller.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct EgoCompactRequest {
-    pub session_id: v1::SessionId,
+    pub session_id: acp::SessionId,
     pub request_id: uuid::Uuid,
 }
 
@@ -851,16 +977,19 @@ impl AcpTargetPublication {
     }
 }
 
-/// Ego's answer to a compaction, in ego's own field names.
+/// Ego's v2 answer to a compaction, in ego's own field names.
+///
+/// On v2 the session keeps its id: ego continues it in the compacted
+/// successor itself and reports the change as a `compaction_update` in the
+/// same session (recorded from ego 0.4.23, `recordings/compact.rec.jsonl`).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonRpcResponse)]
 #[serde(rename_all = "camelCase")]
 pub struct EgoCompactResponse {
     pub v: u32,
-    pub source_session_id: v1::SessionId,
+    pub session_id: acp::SessionId,
+    pub compaction_id: String,
     pub source_seq: u64,
-    pub target_session_id: v1::SessionId,
     pub publication: AcpTargetPublication,
-    pub successor_start_request_id: uuid::Uuid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -868,8 +997,63 @@ pub struct EgoCompactResponse {
 pub struct AcpTurnSnapshot {
     pub turn_id: AcpTurnId,
     pub state: AcpTurnState,
-    pub stop_reason: Option<v1::StopReason>,
-    pub usage: Option<v1::Usage>,
+    #[serde(default, with = "stop_reason_name_option")]
+    pub stop_reason: Option<acp::StopReason>,
+    pub usage: Option<acp::Usage>,
+}
+
+/// A stop reason travels to hosts as its plain name (`"end_turn"`), as it did
+/// before v2 made the type an object tagged `stopReason`. The detail an `error`
+/// stop reason carries reaches hosts as `TurnFailed`, never through this name.
+mod stop_reason_name {
+    use super::acp;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _, ser::Error as _};
+
+    pub fn name(reason: &acp::StopReason) -> Result<String, serde_json::Error> {
+        let value = serde_json::to_value(reason)?;
+        Ok(value
+            .get("stopReason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned())
+    }
+
+    pub fn serialize<S: Serializer>(reason: &acp::StopReason, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&name(reason).map_err(S::Error::custom)?)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<acp::StopReason, D::Error> {
+        let name = String::deserialize(d)?;
+        serde_json::from_value(serde_json::json!({ "stopReason": name })).map_err(D::Error::custom)
+    }
+}
+
+mod stop_reason_name_option {
+    use super::{acp, stop_reason_name};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _, ser::Error as _};
+
+    pub fn serialize<S: Serializer>(
+        reason: &Option<acp::StopReason>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        match reason {
+            Some(reason) => {
+                s.serialize_some(&stop_reason_name::name(reason).map_err(S::Error::custom)?)
+            }
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<acp::StopReason>, D::Error> {
+        Option::<String>::deserialize(d)?
+            .map(|name| {
+                serde_json::from_value(serde_json::json!({ "stopReason": name }))
+                    .map_err(D::Error::custom)
+            })
+            .transpose()
+    }
 }
 
 /// A prompt accepted by the host but not yet sent to the agent.
@@ -878,22 +1062,30 @@ pub struct AcpTurnSnapshot {
 pub struct AcpQueuedPrompt {
     pub turn_id: AcpTurnId,
     pub summary: String,
+    #[serde(default)]
+    pub steerable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpAttachmentSnapshot {
-    pub session_id: v1::SessionId,
+    pub session_id: acp::SessionId,
     pub state: AcpAttachmentState,
     pub cwd: PathBuf,
     pub additional_directories: Vec<PathBuf>,
-    pub config_options: Vec<v1::SessionConfigOption>,
+    pub config_options: Vec<acp::SessionConfigOption>,
     /// Ego's reason when its latest config update reported a failed session
     /// setup. No offer follows it; a later config update replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_failure: Option<String>,
+    /// Ego answered the session without its config offer because it is still
+    /// measuring the session (`_meta["it.straus.ego/configOptions"].state =
+    /// "pending"); exactly one config update follows with the offer or the
+    /// failure, and clears this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub config_pending: bool,
     #[serde(default)]
-    pub available_commands: Vec<v1::AvailableCommand>,
+    pub available_commands: Vec<acp::AvailableCommand>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profile_warnings: Vec<String>,
     pub usage: Option<AcpUsageSnapshot>,
@@ -906,14 +1098,23 @@ pub struct AcpAttachmentSnapshot {
 }
 
 impl AcpAttachmentSnapshot {
-    /// Whether an absolute select value is currently advertised by this session.
-    pub(crate) fn offers_config_value(&self, id: &str, wanted: &str) -> bool {
-        self.config_options.iter().any(|option| {
-            option.id.0.as_ref() == id
-                && matches!(&option.kind,
-                v1::SessionConfigKind::Select(select)
-                if connection::offers_value(select, &v1::SessionConfigValueId::new(wanted)))
-        })
+    /// `None` means the option has not been advertised. A present non-select
+    /// option has no absolute select values.
+    pub(crate) fn config_select_values(&self, id: &str) -> Option<impl Iterator<Item = &str>> {
+        let option = self
+            .config_options
+            .iter()
+            .find(|option| option.config_id.0.as_ref() == id)?;
+        let select = match &option.kind {
+            acp::SessionConfigKind::Select(select) => Some(select),
+            _ => None,
+        };
+        Some(
+            select
+                .into_iter()
+                .flat_map(connection::select_values)
+                .map(|value| value.0.as_ref()),
+        )
     }
 }
 
@@ -923,7 +1124,7 @@ pub struct AcpConnectionSnapshot {
     pub connection_id: AcpConnectionId,
     pub generation: u64,
     pub state: AcpConnectionState,
-    pub agent_info: Option<v1::Implementation>,
+    pub agent_info: Option<acp::Implementation>,
     pub capabilities: Option<AcpCapabilitySnapshot>,
     pub attachments: Vec<AcpAttachmentSnapshot>,
     pub earliest_sequence: u64,
@@ -998,11 +1199,21 @@ pub struct AcpClientError {
     pub code: AcpClientErrorCode,
     pub message: String,
     pub connection_id: Option<AcpConnectionId>,
-    pub session_id: Option<v1::SessionId>,
+    pub session_id: Option<acp::SessionId>,
     pub operation: Option<AcpOperation>,
     pub retryable: bool,
-    #[serde(skip)]
+    /// The agent's JSON-RPC error code and data, for an `agent_error`. A host
+    /// recognizes the refusal from these (`data.kind`, `data.sessionId`),
+    /// never from `message`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     agent_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_data: Option<Box<Value>>,
+    /// A replaying `session/resume` failed before `replay_complete` after part
+    /// of the history arrived: the replayed prefix stays, and a host shows it
+    /// as truncated instead of putting the old transcript back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) replay_truncated: bool,
 }
 
 impl AcpClientError {
@@ -1108,7 +1319,7 @@ impl AcpClientError {
     ///
     /// Distinct from an unknown connection: the connection is fine, and it is
     /// the session that was never attached here or has since been let go.
-    pub(super) fn not_attached(connection_id: AcpConnectionId, session_id: v1::SessionId) -> Self {
+    pub(super) fn not_attached(connection_id: AcpConnectionId, session_id: acp::SessionId) -> Self {
         Self::new(
             AcpClientErrorCode::NotFound,
             format!("ACP connection {connection_id} is not attached to session {session_id}"),
@@ -1129,7 +1340,7 @@ impl AcpClientError {
     /// again.
     pub(super) fn already_attached(
         connection_id: AcpConnectionId,
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
     ) -> Self {
         Self::new(
             AcpClientErrorCode::InvalidInput,
@@ -1146,7 +1357,7 @@ impl AcpClientError {
     /// it published, so a value it did not publish has no meaning to send.
     pub(super) fn not_offered(
         connection_id: AcpConnectionId,
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
         detail: impl std::fmt::Display,
     ) -> Self {
         Self::new(
@@ -1160,7 +1371,7 @@ impl AcpClientError {
     /// A cancel arrived for a session that has nothing running.
     pub(super) fn no_active_turn(
         connection_id: AcpConnectionId,
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
     ) -> Self {
         Self::new(
             AcpClientErrorCode::InvalidInput,
@@ -1214,8 +1425,8 @@ impl AcpClientError {
     /// not know is not a decision it can read.
     pub(super) fn unoffered_option(
         connection_id: AcpConnectionId,
-        session_id: v1::SessionId,
-        option: &v1::PermissionOptionId,
+        session_id: acp::SessionId,
+        option: &acp::PermissionOptionId,
     ) -> Self {
         Self::new(
             AcpClientErrorCode::InvalidInput,
@@ -1239,7 +1450,7 @@ impl AcpClientError {
     /// [`unoffered_option`]: Self::unoffered_option
     pub(super) fn undefined_action(
         connection_id: AcpConnectionId,
-        session_id: v1::SessionId,
+        session_id: acp::SessionId,
         action: &str,
     ) -> Self {
         Self::new(
@@ -1263,6 +1474,8 @@ impl AcpClientError {
             operation: None,
             retryable: false,
             agent_code: None,
+            agent_data: None,
+            replay_truncated: false,
         }
     }
 
@@ -1276,7 +1489,7 @@ impl AcpClientError {
         self
     }
 
-    fn with_session_id(mut self, session_id: v1::SessionId) -> Self {
+    fn with_session_id(mut self, session_id: acp::SessionId) -> Self {
         self.session_id = Some(session_id);
         self
     }
@@ -1320,18 +1533,15 @@ pub struct AcpCapabilitySnapshot {
     pub mcp_stdio: bool,
     pub mcp_http: bool,
     pub mcp_sse: bool,
+    /// MCP-over-ACP (`mcp/message`), the priority channel when advertised.
     pub mcp_acp: bool,
     pub client_form_elicitation: bool,
     pub client_boolean_config: bool,
-    /// One version for `_ego/pause` and `_ego/resume`, which arrive together.
+    /// One version for `_it.straus.ego/pause` and `_it.straus.ego/resume`, which arrive together.
     pub ego_hold_version: Option<u32>,
+    pub ego_retry_version: Option<u32>,
+    retry_availability: ExtensionAvailability,
     pub ego_compact_version: Option<u32>,
-    /// `_meta.ego.compacted` on `session_info_update`: the agent announces the
-    /// successor of an automatic compaction. Advertised, never inferred.
-    pub ego_compacted_version: Option<u32>,
-    pub ego_steer_version: Option<u32>,
-    /// Ego publishes child activity on `session_info_update`; see `activity`.
-    pub ego_child_activity_version: Option<u32>,
     hold_availability: ExtensionAvailability,
     compact_availability: ExtensionAvailability,
 }
@@ -1350,7 +1560,7 @@ impl AcpCapabilitySnapshot {
             AcpOperation::PromptImage => advertised(self.prompt_image),
             AcpOperation::PromptAudio => advertised(self.prompt_audio),
             AcpOperation::PromptEmbeddedContext => advertised(self.prompt_embedded_context),
-            AcpOperation::McpStdio => included(self.mcp_stdio),
+            AcpOperation::McpStdio => advertised(self.mcp_stdio),
             AcpOperation::McpHttp => advertised(self.mcp_http),
             AcpOperation::McpSse => advertised(self.mcp_sse),
             AcpOperation::McpAcp => advertised(self.mcp_acp),
@@ -1359,6 +1569,7 @@ impl AcpCapabilitySnapshot {
             AcpOperation::Pause | AcpOperation::ResumeTurn => {
                 extension_reason(self.hold_availability)
             }
+            AcpOperation::RetryProvider => extension_reason(self.retry_availability),
             AcpOperation::Compact => extension_reason(self.compact_availability),
         };
 
@@ -1371,52 +1582,57 @@ impl AcpCapabilitySnapshot {
 }
 
 pub fn capability_snapshot(
-    response: &v1::InitializeResponse,
+    response: &acp::InitializeResponse,
 ) -> Result<AcpCapabilitySnapshot, AcpClientError> {
-    if response.protocol_version != ProtocolVersion::V1 {
+    if response.protocol_version != ProtocolVersion::V2 {
         return Err(AcpClientError::unsupported_protocol(format!(
             "unsupported ACP protocol version {}",
             response.protocol_version
         )));
     }
 
-    let agent = &response.agent_capabilities;
-    let session = &agent.session_capabilities;
-    let prompt = &agent.prompt_capabilities;
-    let mcp = &agent.mcp_capabilities;
+    let agent = &response.capabilities;
+    // `session/resume`, `session/list` and `session/close` are baseline for an
+    // agent that advertises `capabilities.session`; only the extras carry
+    // their own capability object.
+    let session_capabilities = agent.session.as_ref();
+    let baseline = session_capabilities.is_some();
+    let session = session_capabilities.cloned().unwrap_or_default();
+    let prompt = session.prompt.clone().unwrap_or_default();
+    let mcp = session.mcp.clone().unwrap_or_default();
     let hold = hold_availability(agent);
-    let compact = compact_availability(agent);
+    let compact = method_availability(agent, EGO_COMPACT_EXTENSION, EGO_COMPACT_METHOD);
+    let retry = method_availability(agent, "retry", EGO_RETRY_METHOD);
 
     Ok(AcpCapabilitySnapshot {
         protocol: response.protocol_version,
-        load: agent.load_session,
-        list: session.list.is_some(),
-        resume: session.resume.is_some(),
+        load: baseline,
+        list: baseline,
+        resume: baseline,
         fork: session.fork.is_some(),
         fork_at_message: session
             .fork
             .as_ref()
-            .and_then(|fork| fork.meta.as_ref())
-            .and_then(|meta| meta.get("ego"))
-            .and_then(|ego| ego.get("atMessage"))
+            .and_then(|fork| ego_ext::meta_value(fork.meta.as_ref(), "atMessage"))
             .and_then(Value::as_bool)
             == Some(true),
         delete: session.delete.is_some(),
-        close: session.close.is_some(),
+        close: baseline,
         additional_directories: session.additional_directories.is_some(),
-        prompt_image: prompt.image,
-        prompt_audio: prompt.audio,
-        prompt_embedded_context: prompt.embedded_context,
-        // Stdio is a fact about this client: the bridge it used to carry is
-        // gone (Boss, 2026-09-28), so it is excluded by contract. The ACP
-        // transport is the agent's to advertise: an ego that predates
-        // `mcpCapabilities.acp` still answers `session/new` with a session id
-        // and silently drops the server, which would open a chat with no
+        prompt_image: prompt.image.is_some(),
+        prompt_audio: prompt.audio.is_some(),
+        prompt_embedded_context: prompt.embedded_context.is_some(),
+        // Both transports are the agent's to advertise: the default
+        // `tuicommander` server is stdio through the installed `tuic-bridge`
+        // (Boss, 2026-11-29), http over the loopback listener is the opt-in.
+        // An agent that drops a server it never advertised still answers
+        // `session/new` with a session id, which would open a chat with no
         // tuicommander tools and no error (#1270-6d4c).
-        mcp_stdio: false,
-        mcp_acp: mcp.acp,
-        mcp_http: mcp.http,
-        mcp_sse: mcp.sse,
+        mcp_stdio: mcp.stdio.is_some(),
+        mcp_http: mcp.http.is_some(),
+        // v2 has no SSE transport.
+        mcp_sse: false,
+        mcp_acp: mcp.acp.is_some(),
         // What this client can do, not what the agent said. It is here rather
         // than beside the request because a host asking "can a question be
         // answered on this connection?" reads one snapshot, and an answer that
@@ -1424,54 +1640,22 @@ pub fn capability_snapshot(
         client_form_elicitation: true,
         client_boolean_config: false,
         ego_hold_version: exact_extension_version(hold),
+        ego_retry_version: exact_extension_version(retry),
+        retry_availability: retry,
         ego_compact_version: exact_extension_version(compact),
-        ego_compacted_version: ego_extensions(agent)
-            .and_then(|ego| ego.get(EGO_COMPACTED_EXTENSION))
-            .filter(|compacted| {
-                compacted.get("version").and_then(Value::as_u64) == Some(1)
-                    && compacted.get("update").and_then(Value::as_str)
-                        == Some("session_info_update")
-                    && compacted.get("field").and_then(Value::as_str) == Some("_meta.ego.compacted")
-            })
-            .map(|_| 1),
-        ego_steer_version: ego_extensions(agent)
-            .and_then(|ego| ego.get("steer"))
-            .filter(|steer| {
-                steer.get("version").and_then(Value::as_u64) == Some(1)
-                    && steer.get("method").and_then(Value::as_str) == Some(EGO_STEER_METHOD)
-                    && steer
-                        .get("contentTypes")
-                        .and_then(Value::as_array)
-                        .is_some_and(|types| types.iter().any(|kind| kind.as_str() == Some("text")))
-            })
-            .map(|_| 1),
-        ego_child_activity_version: ego_extensions(agent)
-            .and_then(|ego| ego.get(EGO_CHILD_ACTIVITY_EXTENSION))
-            .filter(|child| {
-                child.get("version").and_then(Value::as_u64)
-                    == Some(activity::CHILD_ACTIVITY_VERSION)
-                    && child.get("update").and_then(Value::as_str) == Some("session_info_update")
-                    && child.get("field").and_then(Value::as_str) == Some("_meta.ego.childActivity")
-            })
-            .map(|_| 1),
         hold_availability: hold,
         compact_availability: compact,
     })
 }
 
-/// The one `ego` object under the agent's advertised capabilities.
-fn ego_extensions(agent: &v1::AgentCapabilities) -> Option<&serde_json::Map<String, Value>> {
-    agent.meta.as_ref()?.get(EGO_EXTENSIONS)?.as_object()
-}
-
-/// Whether `_ego/pause` and `_ego/resume` may be sent on this connection.
+/// Whether `_it.straus.ego/pause` and `_it.straus.ego/resume` may be sent on this connection.
 ///
 /// Both method names are checked, not just the one the caller happens to want:
 /// a `hold` that names a pause this client knows and a resume it does not is
 /// not half-available, it is an agent speaking a version of the extension this
 /// client was not written against.
-fn hold_availability(agent: &v1::AgentCapabilities) -> ExtensionAvailability {
-    let Some(hold) = ego_extensions(agent).and_then(|ego| ego.get(EGO_HOLD_EXTENSION)) else {
+fn hold_availability(agent: &acp::AgentCapabilities) -> ExtensionAvailability {
+    let Some(hold) = ego_ext::meta_value(agent.meta.as_ref(), EGO_HOLD_EXTENSION) else {
         return ExtensionAvailability::Absent;
     };
     let matches = hold.get("version").and_then(Value::as_u64) == Some(1)
@@ -1484,12 +1668,16 @@ fn hold_availability(agent: &v1::AgentCapabilities) -> ExtensionAvailability {
     }
 }
 
-fn compact_availability(agent: &v1::AgentCapabilities) -> ExtensionAvailability {
-    let Some(compact) = ego_extensions(agent).and_then(|ego| ego.get(EGO_COMPACT_EXTENSION)) else {
+fn method_availability(
+    agent: &acp::AgentCapabilities,
+    key: &str,
+    method: &str,
+) -> ExtensionAvailability {
+    let Some(metadata) = ego_ext::meta_value(agent.meta.as_ref(), key) else {
         return ExtensionAvailability::Absent;
     };
-    let matches = compact.get("version").and_then(Value::as_u64) == Some(1)
-        && compact.get("method").and_then(Value::as_str) == Some(EGO_COMPACT_METHOD);
+    let matches = metadata.get("version").and_then(Value::as_u64) == Some(1)
+        && metadata.get("method").and_then(Value::as_str) == Some(method);
     if matches {
         ExtensionAvailability::Available
     } else {
@@ -1518,11 +1706,11 @@ fn included(available: bool) -> Option<AcpUnavailableReason> {
 }
 
 /// Order durable conversations by ancestry for the host picker. Ego metadata is retained.
-pub(super) fn session_tree(mut sessions: Vec<v1::SessionInfo>) -> Vec<v1::SessionInfo> {
-    fn lineage(session: &v1::SessionInfo) -> Option<&Value> {
-        session.meta.as_ref()?.get("ego")?.get("lineage")
+pub(super) fn session_tree(mut sessions: Vec<acp::SessionInfo>) -> Vec<acp::SessionInfo> {
+    fn lineage(session: &acp::SessionInfo) -> Option<&Value> {
+        ego_ext::meta_value(session.meta.as_ref(), "lineage")
     }
-    fn parent(session: &v1::SessionInfo) -> Option<&str> {
+    fn parent(session: &acp::SessionInfo) -> Option<&str> {
         lineage(session)?.get("sourceSessionId")?.as_str()
     }
     sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -1538,11 +1726,11 @@ pub(super) fn session_tree(mut sessions: Vec<v1::SessionInfo>) -> Vec<v1::Sessio
             || sessions
                 .iter()
                 .chain(placeholders.iter())
-                .any(|row: &v1::SessionInfo| row.session_id.to_string() == source)
+                .any(|row: &acp::SessionInfo| row.session_id.to_string() == source)
         {
             continue;
         }
-        let mut placeholder = v1::SessionInfo::new(source.to_owned(), session.cwd.clone())
+        let mut placeholder = acp::SessionInfo::new(source.to_owned(), session.cwd.clone())
             .title("Deleted conversation");
         let mut meta = serde_json::Map::new();
         meta.insert(
@@ -1556,8 +1744,8 @@ pub(super) fn session_tree(mut sessions: Vec<v1::SessionInfo>) -> Vec<v1::Sessio
             .filter(|root| *root != source)
         {
             meta.insert(
-                "ego".to_owned(),
-                serde_json::json!({"lineage": {"sourceSessionId": root}}),
+                ego_ext::meta_key("lineage"),
+                serde_json::json!({"sourceSessionId": root}),
             );
         }
         placeholder.meta = Some(meta);
@@ -1567,9 +1755,9 @@ pub(super) fn session_tree(mut sessions: Vec<v1::SessionInfo>) -> Vec<v1::Sessio
     fn visit(
         index: usize,
         depth: usize,
-        rows: &[v1::SessionInfo],
+        rows: &[acp::SessionInfo],
         seen: &mut std::collections::HashSet<usize>,
-        ordered: &mut Vec<v1::SessionInfo>,
+        ordered: &mut Vec<acp::SessionInfo>,
     ) {
         if !seen.insert(index) {
             return;
@@ -1614,14 +1802,12 @@ mod session_tree_tests {
     use super::*;
 
     // Domain input for TUIC's projection; ego's wire contract is exercised in ego 246-a81d.
-    fn row(id: &str, source: Option<&str>, deleted: bool) -> v1::SessionInfo {
-        let mut row = v1::SessionInfo::new(id.to_owned(), "/workspace");
+    fn row(id: &str, source: Option<&str>, deleted: bool) -> acp::SessionInfo {
+        let mut row = acp::SessionInfo::new(id.to_owned(), "/workspace");
         if let Some(source) = source {
             row.meta = Some(serde_json::Map::from_iter([(
-                "ego".to_owned(),
-                serde_json::json!({
-                    "lineage": {"kind": "fork", "sourceSessionId": source, "rootSessionId": "root", "sourceDeleted": deleted}
-                }),
+                "it.straus.ego/lineage".to_owned(),
+                serde_json::json!({"kind": "fork", "sourceSessionId": source, "rootSessionId": "root", "sourceDeleted": deleted}),
             )]));
         }
         row
@@ -1653,7 +1839,7 @@ mod session_tree_tests {
             [Some(0), Some(1), Some(2)]
         );
         assert_eq!(
-            rows[2].meta.as_ref().unwrap()["ego"]["lineage"]["sourceSessionId"],
+            rows[2].meta.as_ref().unwrap()["it.straus.ego/lineage"]["sourceSessionId"],
             "child"
         );
     }
@@ -1684,52 +1870,137 @@ mod session_tree_tests {
 }
 
 #[cfg(test)]
-mod compacted_capability_tests {
+mod notice_card_tests {
+    use super::*;
+
+    fn notice_kind(update: Value) -> Option<AcpNoticeKind> {
+        let envelope = AcpEventEnvelope {
+            connection_id: AcpConnectionId::new(),
+            generation: 1,
+            sequence: 7,
+            session_id: Some(acp::SessionId::new("s1")),
+            turn_id: None,
+            event: AcpClientEvent::SessionUpdate {
+                update: Box::new(serde_json::from_value(update).unwrap()),
+            },
+        };
+        AcpNotice::from_envelope(&envelope).map(|notice| notice.kind)
+    }
+
+    // Frames recorded from ego 0.4.23 over v2 (tests/fixtures/acp/recordings/turn.rec.jsonl).
+    fn recorded_notice() -> Value {
+        serde_json::json!({"sessionUpdate": "notice", "severity": "warning",
+            "title": "Cost anomaly for anthropic/claude-opus-5-5: no usable price is available; any configured cap cannot cover this unpriced spend. Continuing.",
+            "_meta": {"it.straus.ego/noticeId": "cost-anomaly-TurnId(01a22645-3a5c-70d7-b241-c9dc9db142ad)-anthropic/claude-opus-5-5"}})
+    }
+
+    // Catches: a live v2 `notice` raising no Card notice, so the bell and
+    // needs-you never see what ego asked a person to look at.
+    #[test]
+    fn a_live_notice_raises_a_card() {
+        assert_eq!(notice_kind(recorded_notice()), Some(AcpNoticeKind::Card));
+    }
+
+    // Catches: a replayed card ringing the bell again for a notice the person
+    // already saw, or a title or chunk ringing it at all.
+    #[test]
+    fn replayed_cards_and_other_updates_raise_no_card() {
+        for update in [
+            serde_json::json!({"sessionUpdate": "_it.straus.ego/card",
+                "id": "cost-anomaly-TurnId(01a22645-3a5c-70d7-b241-c9dc9db142ad)-anthropic/claude-opus-5-5",
+                "text": "Cost anomaly", "severity": "warning", "action": null}),
+            serde_json::json!({"sessionUpdate": "session_info_update", "title": "Renamed"}),
+            serde_json::json!({"sessionUpdate": "agent_message_chunk", "messageId": "01a22645-4860-716f-af90-749f4ec3e48e",
+                "content": {"type": "text", "text": "ok"}}),
+        ] {
+            assert_eq!(notice_kind(update.clone()), None, "{update}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod v2_capability_tests {
     use super::*;
 
     #[test]
-    fn initialize_requests_the_compacted_update_version_one() {
-        // Catches: client never opts in, so ego withholds the compaction update.
-        let wire = serde_json::to_value(build_initialize_request()).unwrap();
-        assert_eq!(
-            wire["clientCapabilities"]["_meta"]["ego"]["compacted"],
-            serde_json::json!({"version": 1})
+    fn acp_client_error_layout_measurement() {
+        let bytes = std::mem::size_of::<AcpClientError>();
+        eprintln!("AcpClientError bytes: {bytes}");
+        assert!(
+            bytes < 128,
+            "error exceeds the Clippy large-error threshold"
         );
     }
 
-    fn snapshot(compacted: Option<Value>) -> AcpCapabilitySnapshot {
-        let mut wire: Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/acp/ego-compacted-initialize.json"
+    // Catches: boxing agent data changing its JSON shape or retryability on round-trip.
+    #[test]
+    fn agent_error_json_preserves_nested_data_and_retryability() {
+        let wire = serde_json::json!({
+            "code": "agent_error",
+            "message": "refused",
+            "connectionId": null,
+            "sessionId": null,
+            "operation": null,
+            "retryable": false,
+            "agentCode": -32002,
+            "agentData": {"kind": "missing", "detail": [1, {"nested": true}]}
+        });
+        let error: AcpClientError = serde_json::from_value(wire.clone()).unwrap();
+        assert!(!error.retryable);
+        assert_eq!(serde_json::to_value(error).unwrap(), wire);
+
+        let retry = AcpClientError::transport_closed(AcpConnectionId::new());
+        let retry_wire = serde_json::to_value(retry).unwrap();
+        assert_eq!(retry_wire["retryable"], true);
+        assert!(retry_wire.get("agentData").is_none());
+        assert!(retry_wire.get("agentCode").is_none());
+    }
+
+    fn recorded_initialize() -> acp::InitializeResponse {
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/acp/ego-0.4.23-v2-initialize.json"
         ))
-        .unwrap();
-        wire["agentCapabilities"]["_meta"]["ego"]["compacted"] = compacted.unwrap_or(Value::Null);
-        capability_snapshot(&serde_json::from_value(wire).unwrap()).unwrap()
+        .unwrap()
     }
 
-    // Catches: the recorded ego advertisement not being read, so TUIC never follows a successor.
+    // Catches: the real ego v2 advertisement read with v1 field names, so every
+    // capability reads absent and the chat opens with no resume, no hold, no compact.
     #[test]
-    fn the_recorded_ego_golden_advertises_compacted_version_one() {
-        let wire = include_str!("../../tests/fixtures/acp/ego-compacted-initialize.json");
-        let recorded = capability_snapshot(&serde_json::from_str(wire).unwrap()).unwrap();
-        assert_eq!(recorded.ego_compacted_version, Some(1));
+    fn the_recorded_ego_v2_initialize_is_read_by_its_v2_fields() {
+        let snapshot = capability_snapshot(&recorded_initialize()).unwrap();
+        assert_eq!(snapshot.protocol, ProtocolVersion::V2);
+        assert!(snapshot.resume && snapshot.list && snapshot.close);
+        assert!(snapshot.delete && snapshot.additional_directories);
+        assert!(snapshot.prompt_image && snapshot.prompt_embedded_context);
+        assert!(!snapshot.prompt_audio);
+        assert!(snapshot.mcp_http && !snapshot.mcp_sse);
+        assert_eq!(snapshot.ego_hold_version, Some(1));
+        assert_eq!(snapshot.ego_compact_version, Some(1));
+        // The recording was made by a client that declared `sessionFork`.
+        assert!(snapshot.fork && snapshot.fork_at_message);
     }
 
-    // Catches: a different version, update kind or field being treated as the v1 contract.
+    // Catches: a v1 agent accepted by a client that only handles v2 updates.
     #[test]
-    fn a_different_or_missing_compacted_advertisement_is_not_version_one() {
-        for advertised in [
-            None,
-            Some(
-                serde_json::json!({"version": 2, "update": "session_info_update", "field": "_meta.ego.compacted"}),
-            ),
-            Some(
-                serde_json::json!({"version": 1, "update": "other", "field": "_meta.ego.compacted"}),
-            ),
-            Some(
-                serde_json::json!({"version": 1, "update": "session_info_update", "field": "_meta.ego.other"}),
-            ),
-        ] {
-            assert_eq!(snapshot(advertised).ego_compacted_version, None);
-        }
+    fn a_v1_initialize_response_is_unsupported() {
+        let mut response = recorded_initialize();
+        response.protocol_version = ProtocolVersion::V1;
+        let error = capability_snapshot(&response).unwrap_err();
+        assert_eq!(error.code, AcpClientErrorCode::UnsupportedProtocol);
+    }
+
+    // Catches: initialize still asking for v1 or sending the removed opt-ins.
+    #[test]
+    fn initialize_asks_for_v2_with_the_standard_capabilities_and_namespaced_opt_ins() {
+        let request = build_initialize_request();
+        assert_eq!(request.protocol_version, ProtocolVersion::V2);
+        assert_eq!(request.info.name, "tuicommander");
+        let wire = serde_json::to_value(&request).unwrap();
+        assert!(wire["capabilities"]["elicitation"]["form"].is_object());
+        let meta = wire["capabilities"]["_meta"].as_object().unwrap();
+        assert!(meta.contains_key("it.straus.ego/cardReplay"));
+        assert!(meta.contains_key("it.straus.ego/sessionFork"));
+        assert!(!meta.contains_key("it.straus.ego/childActivity"));
+        assert!(!meta.contains_key("it.straus.ego/compacted"));
     }
 }

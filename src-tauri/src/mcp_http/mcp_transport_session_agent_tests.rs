@@ -64,7 +64,7 @@ async fn critic_codex_profile_named_review_keeps_task_submission() {
 async fn critic_named_wrappers_deliver_positional_task_for_every_agent() {
     use std::os::unix::fs::PermissionsExt;
     for agent in [
-        "claude", "codex", "gemini", "grok", "opencode", "amp", "cursor", "goose", "droid", "pi",
+        "claude", "codex", "agy", "grok", "opencode", "amp", "cursor", "goose", "droid", "pi",
         "ego",
     ] {
         let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
@@ -3421,7 +3421,7 @@ fn session_status_distinguishes_declared_completion_from_idle() {
     state.session_maps.session_states.insert(
         sid.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             suggested_actions: Some(vec!["Review result".to_string()]),
             ..Default::default()
         },
@@ -3585,6 +3585,7 @@ async fn parent_registration_after_spawn_links_existing_child() {
             last_activity: std::time::Instant::now(),
             is_claude_code: false,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: false,
             sse_generation: 0,
             repo_path: None,
@@ -3815,7 +3816,7 @@ async fn agent_send_includes_managed_recipient_shell_and_agent_state_only() {
     state.session_maps.session_states.insert(
         recipient.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             awaiting_input: true,
             ..Default::default()
         },
@@ -4047,6 +4048,7 @@ async fn managed_codex_wrapper_trusts_only_its_spawn_cwd_and_submits_prompt() {
                 name: "Custom Codex".into(),
                 command: wrapper.to_string_lossy().into_owned(),
                 args: vec![],
+                when_to_use: None,
                 model: None,
                 env: Default::default(),
                 is_default: true,
@@ -4122,6 +4124,7 @@ async fn managed_codex_wrapper_opt_out_leaves_trust_prompt() {
                 name: "Custom Codex".into(),
                 command: wrapper.to_string_lossy().into_owned(),
                 args: vec![],
+                when_to_use: None,
                 model: None,
                 env: Default::default(),
                 is_default: true,
@@ -4353,7 +4356,7 @@ fn saved_aider_settings_load_but_are_ignored_for_agent_spawns() {
             .is_none()
     );
     for agent in [
-        "claude", "codex", "gemini", "grok", "opencode", "amp", "cursor", "goose", "droid", "pi",
+        "claude", "codex", "agy", "grok", "opencode", "amp", "cursor", "goose", "droid", "pi",
         "ego",
     ] {
         assert_eq!(
@@ -4456,8 +4459,8 @@ async fn literal_codex_default_does_not_ignore_settings_or_restore_removed_bypas
 #[test]
 fn resolve_run_config_falls_back_to_agent_type() {
     let cfg = make_agents_config();
-    let resolved = resolve_run_config("gemini", &cfg);
-    assert_eq!(resolved.agent_type, "gemini");
+    let resolved = resolve_run_config("agy", &cfg);
+    assert_eq!(resolved.agent_type, "agy");
     assert!(resolved.command.is_none());
     assert!(resolved.args.is_none());
     assert!(resolved.env.is_empty());
@@ -4837,7 +4840,7 @@ fn merge_params_output_format_no_conflict() {
 }
 
 // Claude-only-param guard: --print / --output-format must be
-// dropped for non-claude agents (codex/gemini/goose die with clap error 2).
+// dropped for non-claude agents (codex/agy/goose die with a usage error).
 
 #[test]
 fn merge_params_codex_drops_print_mode() {
@@ -5181,6 +5184,29 @@ fn softwrap_1977_session_output_preserves_recorded_spaces() {
     }
 }
 
+/// Catches changing whitespace or soft-wrap joining when borrowing tail rows.
+#[test]
+fn session_output_tail_preserves_wrap_spaces_and_omits_empty_screen_rows() {
+    let state = test_state();
+    let sid = "tail-whitespace";
+    let mut vt = crate::state::VtLogBuffer::new(6, 8, 100);
+    vt.process(b"alpha   beta\r\n\r\nend   ");
+    state
+        .grid
+        .vt_log_buffers
+        .insert(sid.to_owned(), parking_lot::Mutex::new(vt));
+
+    let response = handle_session(
+        &state,
+        &serde_json::json!({"action": "output", "session_id": sid}),
+        None,
+    );
+
+    const EXPECTED: &str = "alpha   beta\nend";
+    assert_eq!(response["data"], EXPECTED);
+    assert_eq!(response["data_length"], EXPECTED.len());
+}
+
 // Catches: a lost launch reply creates a second PTY when the same key is retried.
 #[cfg(unix)]
 #[tokio::test]
@@ -5407,35 +5433,52 @@ async fn action_validation_description_only_updates_without_pty_input() {
     }
 }
 
-/// Catches: a parked server wake is absent from the MCP inventory, leaving an
-/// idle-looking recipient with no visible explanation for a blocked queue.
+/// Catches a held Codex runner completion with no session inventory explanation,
+/// or a held completion hiding a draft blocker for an explicit input behind it.
 #[cfg(unix)]
 #[test]
 fn session_list_reports_queued_wake_and_composer_blocker() {
     let state = test_state();
     let sid = "listed-queued-wake";
     let bytes = install_atomic_submit_test_session(&state, sid);
-    crate::mcp_http::session::apply_input_bookkeeping(&state, sid, "real draft");
     state
-        .pending_injections
-        .entry(sid.into())
-        .or_default()
-        .push_back(crate::state::PendingInjection::notice(
-            "BG DONE exit=0 log=listed-test",
-        ));
-    let result = handle_session(
-        &state,
-        &serde_json::json!({"action": "list", "session_id": sid}),
-        None,
-    );
-    let row = result
-        .as_array()
+        .session_maps
+        .session_states
+        .get_mut(sid)
         .unwrap()
-        .iter()
-        .find(|row| row["session_id"] == sid)
-        .unwrap();
-    assert_eq!(row["queued_commands"], 1);
-    assert_eq!(row["queue_blocker"], "partial_composer");
+        .background_wake_origin = crate::state::BackgroundWakeOrigin("listed-test".into());
+    crate::pty::enqueue_automatic_completion(
+        &state,
+        sid,
+        "BG DONE exit=0 log=listed-test",
+        Some("test-id"),
+        "listed-test",
+    )
+    .unwrap();
+    let inventory = || {
+        let result = handle_session(
+            &state,
+            &serde_json::json!({"action": "list", "session_id": sid}),
+            None,
+        );
+        result
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == sid)
+            .unwrap()
+            .clone()
+    };
+    let held = inventory();
+    assert_eq!(held["queued_commands"], 1);
+    assert_eq!(held["queue_blocker"], "codex_verified_thread_unavailable");
+
+    crate::mcp_http::session::apply_input_bookkeeping(&state, sid, "real draft");
+    let explicit = crate::pty::enqueue_user_command(&state, sid, "explicit input", None).unwrap();
+    assert!(explicit.accepted && !explicit.typed, "{explicit:?}");
+    let mixed = inventory();
+    assert_eq!(mixed["queued_commands"], 2);
+    assert_eq!(mixed["queue_blocker"], "partial_composer");
     assert!(bytes.lock().unwrap().is_empty());
 }
 

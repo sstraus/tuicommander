@@ -206,7 +206,7 @@ impl OAuthFlowManager {
             &state,
             &pkce,
             Some(server_url),
-        );
+        )?;
 
         // Store pending flow.
         let flow = PendingFlow {
@@ -398,9 +398,11 @@ fn build_authorization_url(
     state: &str,
     pkce: &PkceChallengePair,
     resource: Option<&str>,
-) -> String {
+) -> Result<String> {
+    // An unparsable endpoint used to become a placeholder host, sending the user to
+    // a page that cannot complete the flow while a pending flow leaked (review #151).
     let mut url = url::Url::parse(authorization_endpoint)
-        .unwrap_or_else(|_| url::Url::parse("https://invalid.example/").unwrap());
+        .map_err(|e| anyhow!("invalid authorization endpoint {authorization_endpoint:?}: {e}"))?;
     {
         let mut q = url.query_pairs_mut();
         q.append_pair("response_type", "code");
@@ -416,7 +418,7 @@ fn build_authorization_url(
             q.append_pair("resource", r);
         }
     }
-    url.to_string()
+    Ok(url.to_string())
 }
 
 /// Report whether the authorization server we are about to send the user to
@@ -561,7 +563,8 @@ mod tests {
             "state-xyz",
             &pkce,
             Some("https://api.example.com"),
-        );
+        )
+        .unwrap();
         assert!(url.contains("response_type=code"));
         assert!(url.contains("client_id=client-1"));
         assert!(url.contains("scope=read+write"));
@@ -736,6 +739,35 @@ mod tests {
                 .contains(&format!("state={}", out.state))
         );
         assert_eq!(m.pending_count(), 1);
+    }
+
+    /// Catches (review #151): an authorization endpoint that does not parse being
+    /// replaced by a dead placeholder URL the browser opens, with no error shown
+    /// and a pending flow nobody can finish.
+    #[tokio::test]
+    async fn start_flow_rejects_an_unparsable_authorization_endpoint() {
+        let m = mgr();
+        let auth = UpstreamAuth::OAuth2 {
+            client_id: "client-1".into(),
+            client_secret: None,
+            scopes: vec![],
+            authorization_endpoint: Some("not a url".into()),
+            token_endpoint: Some("https://auth.example.com/token".into()),
+        };
+        let outcome = m
+            .start_flow(
+                "test",
+                "https://api.example.com",
+                &auth,
+                "http://127.0.0.1:9999/oauth/callback",
+            )
+            .await;
+        assert!(
+            outcome.is_err(),
+            "{:?}",
+            outcome.map(|o| o.authorization_url)
+        );
+        assert_eq!(m.pending_count(), 0);
     }
 
     #[tokio::test]

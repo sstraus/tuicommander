@@ -11,6 +11,7 @@ use crate::workflows::review_verdict::TriageOutcome;
 pub(super) enum IssueWrite {
     Comment(String),
     AddLabel(String),
+    RemoveLabel(String),
 }
 fn child(
     bound: &NativeBinding,
@@ -70,6 +71,7 @@ pub(super) fn resolve(
     Ok(match &request.action {
         IssueAction::Comment { body } => IssueWrite::Comment(body.clone()),
         IssueAction::AddLabel { label } => IssueWrite::AddLabel(label.clone()),
+        IssueAction::RemoveLabel { label } => IssueWrite::RemoveLabel(label.clone()),
         IssueAction::RejectionComment { triage }
         | IssueAction::QuestionComment { triage }
         | IssueAction::AcceptedLabel { triage }

@@ -69,6 +69,63 @@ where
         self.embeddings.iter()
     }
 
+    /// Number of stored documents.
+    ///
+    /// TUICommander patch, with `document_frequency`, `embedding` and
+    /// `matches_with_idf`: a worktree index scores one corpus spread over two
+    /// scorers (the main checkout's and the worktree's own changed files). BM25's
+    /// IDF needs the corpus size and per-token document counts of the union, which
+    /// only the caller can combine.
+    pub fn len(&self) -> usize {
+        self.embeddings.len()
+    }
+
+    /// Whether the scorer holds no document.
+    pub fn is_empty(&self) -> bool {
+        self.embeddings.is_empty()
+    }
+
+    /// Number of stored documents that contain `token_index`.
+    pub fn document_frequency(&self, token_index: &D) -> usize {
+        self.inverted_token_index
+            .get(token_index)
+            .map_or(0, |documents| documents.len())
+    }
+
+    /// The stored embedding of one document.
+    pub fn embedding(&self, document_id: &K) -> Option<&Embedding<D>> {
+        self.embeddings.get(document_id)
+    }
+
+    /// Like `matches`, but with a caller-supplied IDF and with the documents for
+    /// which `skip` returns true left out.
+    pub fn matches_with_idf<F, S>(
+        &self,
+        query_embedding: &Embedding<D>,
+        idf: F,
+        skip: S,
+    ) -> Vec<ScoredDocument<K>>
+    where
+        F: Fn(&D) -> f32,
+        S: Fn(&K) -> bool,
+    {
+        let mut scores: Vec<_> = query_embedding
+            .indices()
+            .filter_map(|token_index| self.inverted_token_index.get(token_index))
+            .flat_map(|document_set| document_set.iter())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter(|document_id| !skip(document_id))
+            .filter_map(|document_id| self.embeddings.get(document_id).map(|e| (document_id, e)))
+            .map(|(document_id, document_embedding)| ScoredDocument {
+                id: document_id.clone(),
+                score: Self::score_with(document_embedding, query_embedding, &idf),
+            })
+            .collect();
+        scores.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
+        scores
+    }
+
     /// Removes a document embedding from the scorer if it exists.
     pub fn remove(&mut self, document_id: &K) {
         if let Some(embedding) = self.embeddings.remove(document_id) {
@@ -120,10 +177,20 @@ where
     }
 
     fn score_(&self, document_embedding: &Embedding<D>, query_embedding: &Embedding<D>) -> f32 {
+        Self::score_with(document_embedding, query_embedding, &|token_index| {
+            self.idf(token_index)
+        })
+    }
+
+    fn score_with(
+        document_embedding: &Embedding<D>,
+        query_embedding: &Embedding<D>,
+        idf: &impl Fn(&D) -> f32,
+    ) -> f32 {
         let mut document_score = 0f32;
 
         for token_index in query_embedding.indices() {
-            let token_idf = self.idf(token_index);
+            let token_idf = idf(token_index);
             let token_index_value = document_embedding
                 .iter()
                 .find(|token_embedding| token_embedding.index == *token_index)

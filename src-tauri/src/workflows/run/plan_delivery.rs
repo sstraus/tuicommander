@@ -14,6 +14,9 @@ use crate::workflows::neutral_publication::{
     NeutralDefinition, NeutralPublication, PublicationPin, PublicationRef,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::PathBuf;
 
 /// Draft name; the installer finds an existing installation by it.
 pub(crate) const NAME: &str = "Plan and story delivery";
@@ -50,80 +53,113 @@ impl Default for Commands {
     }
 }
 
-const PRELUDE: &str = r#"import hashlib,json,os,subprocess,sys
-q=json.load(sys.stdin)
-c=q['config'];i=q['inputs']
-def done(**data):
-    print(json.dumps(dict(version=1,identity=q['identity'],outcome='ok',data=data,artifacts={})))
-def tail(t):
-    return t[-6000:]
-def story():
-    s=i['story']
-    lines=['Story '+str(s.get('id',''))+': '+str(s.get('title',''))]
-    if s.get('problem'): lines+=['','Problem:',str(s['problem'])]
-    if s.get('criteria'): lines+=['','Acceptance criteria:']+['- '+str(x) for x in s['criteria']]
-    return '\n'.join(lines)
-def agent(prompt):
-    r=subprocess.run(c['command'],input=prompt,capture_output=True,text=True)
-    sys.stderr.write(tail(r.stderr))
-    if r.returncode: sys.exit(r.returncode)
-    return r.stdout
-def git(*a):
-    return subprocess.run(['git',*a],capture_output=True,text=True)
-def snapshot():
-    # Every path git reports as changed or untracked, with its content digest.
-    out=subprocess.run(['git','status','--porcelain=v1','-z','-uall','--no-renames'],capture_output=True).stdout
-    state={}
-    for e in out.decode('utf-8','surrogateescape').split('\0'):
-        if len(e)<4: continue
-        try:
-            with open(e[3:],'rb') as f: h=hashlib.sha256(f.read()).hexdigest()
-        except OSError: h='missing'
-        state[e[3:]]=e[:2]+h
-    return state
-"#;
+const SCRIPT_DIRECTORY: &str = "resources/workflow-scripts/plan-delivery";
+// The candidate verifier and publisher: a fresh run requires exactly these.
+const VERIFY_SHA256: &str = "e42b8697392597b97a7590eac2f6ecb6d3d6cbf06bef321f3404a2178e598bf7";
+const DELIVER_SHA256: &str = "2abdd0009ec5d47b8415134aee3674e0b55ae0acbfa62f8ea807ae6efb1b6b1f";
 
-const IMPLEMENT: &str = r#"p='Implement this story in the current repository. Edit files only; do not commit.\n\n'+story()
-if i['findings']: p+='\n\nThe previous attempt was rejected. Correct these findings:\n'+json.dumps(i['findings'],indent=2)
-before=snapshot()
-out=agent(p)
-after=snapshot()
-new={x for x in set(before)|set(after) if before.get(x)!=after.get(x)}
-done(summary=tail(out),changed=sorted(set(i['changed'])|new))
-"#;
+pub(super) enum ScriptSource {
+    Packaged(PathBuf),
+    // Temporary compatibility for the release channel that still installs a
+    // bare daemon. Desktop builds never carry or use this copy.
+    #[cfg(not(feature = "desktop"))]
+    LegacyBareDaemon,
+}
 
-const VERIFY: &str = r#"r=subprocess.run(c['command'],stdin=subprocess.DEVNULL,capture_output=True,text=True)
-done(passed=r.returncode==0,report=tail(r.stdout+r.stderr))
-"#;
+impl ScriptSource {
+    pub(super) fn for_runtime(state: &crate::state::AppState) -> Result<Self, String> {
+        #[cfg(feature = "desktop")]
+        {
+            use tauri::Manager;
+            let handle = state.app_handle.read();
+            // A unit test has no Tauri application; the crate holds the same files.
+            #[cfg(test)]
+            if handle.is_none() {
+                return Ok(Self::Packaged(
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(SCRIPT_DIRECTORY),
+                ));
+            }
+            let app = handle
+                .as_ref()
+                .ok_or("plan delivery needs the application resource directory")?;
+            let root = app
+                .path()
+                .resource_dir()
+                .map_err(|e| format!("plan delivery resource directory: {e}"))?;
+            Ok(Self::Packaged(root.join(SCRIPT_DIRECTORY)))
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            let _ = state;
+            let executable =
+                std::env::current_exe().map_err(|e| format!("locate plan delivery daemon: {e}"))?;
+            let directory = executable
+                .parent()
+                .ok_or("plan delivery daemon has no parent directory")?
+                .join(SCRIPT_DIRECTORY);
+            match std::fs::symlink_metadata(&directory) {
+                Ok(_) => Ok(Self::Packaged(directory)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::LegacyBareDaemon),
+                Err(e) => Err(format!(
+                    "inspect plan delivery resources {}: {e}",
+                    directory.display()
+                )),
+            }
+        }
+    }
 
-const REVIEW: &str = r#"v=i['verification']
-p=('Review the uncommitted change against the story. Reply APPROVE on the first line only when it satisfies every criterion; otherwise reply FIX on the first line, then the findings.\n\n'+story()
-  +'\n\nVerification passed: '+str(v['passed'])+'\n'+v['report']
-  +'\n\nChanged files:\n'+git('status','--porcelain').stdout+'\nDiff:\n'+tail(git('diff','HEAD').stdout))
-out=agent(p).strip()
-first=out.splitlines()[0].strip().upper() if out else ''
-done(approved=first.startswith('APPROVE'),findings=tail(out))
-"#;
+    fn capture(&self, step: &Step) -> Result<String, String> {
+        let (bytes, label) = match self {
+            Self::Packaged(directory) => {
+                let path = directory.join(format!("{}.py", step.name));
+                let label = path.display().to_string();
+                let error = |e: std::io::Error| format!("read plan delivery resource {label}: {e}");
+                if !std::fs::metadata(&path).map_err(error)?.is_file() {
+                    return Err(format!(
+                        "plan delivery resource {label} is not a regular file"
+                    ));
+                }
+                let mut bytes = Vec::new();
+                std::fs::File::open(&path)
+                    .map_err(error)?
+                    .take(crate::workflows::catalog::MAX_REUSABLE_SCRIPT_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(error)?;
+                (bytes, label)
+            }
+            #[cfg(not(feature = "desktop"))]
+            Self::LegacyBareDaemon => (
+                legacy::source(step.name).into_bytes(),
+                format!("legacy {}.py", step.name),
+            ),
+        };
+        if hex::encode(Sha256::digest(&bytes)) != step.sha256 {
+            return Err(format!(
+                "plan delivery resource {label} does not match the pinned version {VERSION} source"
+            ));
+        }
+        String::from_utf8(bytes)
+            .map_err(|e| format!("plan delivery resource {label} is not UTF-8: {e}"))
+    }
+}
 
-const DELIVER: &str = r#"s=i['story']
-# Only paths an attempt changed; files that were there before the run stay out.
-current=snapshot()
-paths=[x for x in i['changed'] if x in current]
-os.environ['GIT_LITERAL_PATHSPECS']='1'
-if paths: git('add','-A','--',*paths)
-if git('diff','--cached','--quiet').returncode==0:
-    sys.stderr.write('nothing to deliver'); sys.exit(1)
-r=git('commit','-q','-m',str(s.get('title') or 'Story delivery')+' (#'+str(s['id'])+')')
-if r.returncode:
-    sys.stderr.write(r.stderr); sys.exit(1)
-done(commit=git('rev-parse','HEAD').stdout.strip())
-"#;
+#[cfg(not(feature = "desktop"))]
+#[path = "plan_delivery_legacy.rs"]
+mod legacy;
+
+/// Saved reusable-operation versions are sequential, so a fresh project can
+/// only start at version 1.
+// DEFERRED (2026-11-28) — an installation saved before the candidate-tree
+// scripts keeps its old version 1 rows: a fresh start refuses its publication
+// (DELIVERY_LEGACY_PUBLICATION) and a partial install refuses the conflict.
+// Upgrading it needs a version 2 save over the existing version 1 rows.
+const VERSION: u32 = 1;
 
 fn id(name: &str) -> DescriptorId {
     DescriptorId {
         namespace: NAMESPACE.into(),
         name: name.into(),
-        version: 1,
+        version: VERSION,
     }
 }
 
@@ -138,16 +174,17 @@ fn workspace() -> Value {
 struct Step {
     name: &'static str,
     purpose: &'static str,
-    body: &'static str,
+    sha256: &'static str,
     inputs: Value,
     outputs: Value,
     command: Option<&'static [&'static str]>,
     /// Present for a step that writes the workspace: the manual recovery note.
     mutation: Option<&'static str>,
+    outcomes: &'static [&'static str],
     timeout_secs: u32,
 }
 
-fn script(project: &str, step: &Step) -> Result<ActivityDescriptor, String> {
+fn script(project: &str, step: &Step, source: &ScriptSource) -> Result<ActivityDescriptor, String> {
     let mut config = serde_json::Map::new();
     if let Some(command) = step.command {
         config.insert(
@@ -160,17 +197,23 @@ fn script(project: &str, step: &Step) -> Result<ActivityDescriptor, String> {
         "handler": {"name": "host.script", "version": 1}, "target": null,
         "config": {"fields": config}, "inputs": {"fields": step.inputs},
         "subject": workspace(), "outputs": {"fields": step.outputs},
-        "outcomes": ["ok"], "required_capabilities": [], "execution_policies": ["local"],
+        "outcomes": step.outcomes, "required_capabilities": [], "execution_policies": ["local"],
     }))
     .map_err(|e| e.to_string())?;
     let policy = serde_json::from_value(json!({
         "version": 1, "timeout_secs": step.timeout_secs, "input_bytes": 262_144,
         "stdout_bytes": 65_536, "stderr_bytes": 65_536, "artifact_limit": 0,
+        // The run holds the workspace from its first edit until it ends, so
+        // two story deliveries never interleave on one working tree.
+        // DEFERRED (2026-11-24) — parallel story delivery in one project needs
+        // an isolated checkout per run (batch template work); until then the
+        // runs of one project deliver one after another.
         "resources": if step.mutation.is_some() {
             json!([format!("plan-delivery:workspace:{project}")])
         } else {
             json!([])
         },
+        "hold_resources_for_run": step.mutation.is_some(),
         "environment_refs": {}, "secret_refs": {}, "mutation": step.mutation.is_some(),
         "retry": "never",
         "reconciliation": match step.mutation {
@@ -184,7 +227,7 @@ fn script(project: &str, step: &Step) -> Result<ActivityDescriptor, String> {
         contract,
         Invocation::Shell {
             program: if cfg!(windows) { "python" } else { "python3" }.into(),
-            script: format!("{PRELUDE}{}", step.body),
+            script: source.capture(step)?,
             version: 1,
         },
         &policy,
@@ -192,53 +235,68 @@ fn script(project: &str, step: &Step) -> Result<ActivityDescriptor, String> {
 }
 
 /// The four saved script operations of the workflow.
-pub(crate) fn operations(project: &str) -> Result<Vec<ActivityDescriptor>, String> {
+pub(super) fn operations(
+    project: &str,
+    source: &ScriptSource,
+) -> Result<Vec<ActivityDescriptor>, String> {
     [
         Step {
             name: "implement",
             purpose: "Implement the story in the workspace with an agent command",
-            body: IMPLEMENT,
+            sha256: "6804f3dfaebb28f3b07e25bf88b55a39ab665cc9f100f6449d8cad6edf7f9dd9",
             inputs: json!({
                 "story": field("object"), "findings": field("object"), "changed": field("array"),
             }),
             outputs: json!({"summary": field("string"), "changed": field("array")}),
             command: Some(EGO_WORKSPACE),
             mutation: Some("Inspect the workspace diff; the implementer may have changed files"),
+            outcomes: &["ok"],
             timeout_secs: 3600,
         },
         Step {
             name: "verify",
             purpose: "Run the project verification command; a nonzero exit fails the gate",
-            body: VERIFY,
-            inputs: json!({}),
-            outputs: json!({"passed": field("boolean"), "report": field("string")}),
+            sha256: VERIFY_SHA256,
+            inputs: json!({"changed": field("array")}),
+            outputs: json!({"passed": field("boolean"), "report": field("string"),
+                "candidate": field("object")}),
             command: Some(GIT_CHECK),
             mutation: None,
+            outcomes: &["ok"],
             timeout_secs: 1800,
         },
         Step {
             name: "review",
             purpose: "Review the uncommitted change against the story with an agent command",
-            body: REVIEW,
-            inputs: json!({"story": field("object"), "verification": field("object")}),
-            outputs: json!({"approved": field("boolean"), "findings": field("string")}),
+            sha256: "55d914a95d13ae05b7434ca32012655422207db879e4c89d33ed69378da4dbef",
+            inputs: json!({
+                "story": field("object"), "verification": field("object"), "changed": field("array"),
+            }),
+            outputs: json!({
+                "approved": field("boolean"), "findings": field("string"), "reviewed": field("object"),
+            }),
             command: Some(EGO_READ_ONLY),
             mutation: None,
+            outcomes: &["ok"],
             timeout_secs: 1800,
         },
         Step {
             name: "deliver",
-            purpose: "Commit the paths the attempts changed, once",
-            body: DELIVER,
-            inputs: json!({"story": field("object"), "changed": field("array")}),
-            outputs: json!({"commit": field("string")}),
+            purpose: "Commit the reviewed paths the attempts changed, once; refuse any other state",
+            sha256: DELIVER_SHA256,
+            inputs: json!({
+                "story": field("object"), "changed": field("array"), "reviewed": field("object"),
+                "candidate": field("object"),
+            }),
+            outputs: json!({"commit": field("string"), "diagnostic": field("string")}),
             command: None,
             mutation: Some("Read git log for the story delivery commit before any new run"),
+            outcomes: &["ok", "refused"],
             timeout_secs: 120,
         },
     ]
     .iter()
-    .map(|step| script(project, step))
+    .map(|step| script(project, step, source))
     .collect()
 }
 
@@ -261,13 +319,16 @@ fn input(field: &str) -> Value {
 /// One attempt: implement, verify, then review the uncommitted change.
 pub(crate) fn attempt(commands: &Commands) -> Result<NeutralDefinition, String> {
     serde_json::from_value(json!({
+        // `reviewed` is loop-carried state only; the attempt does not read it.
         "inputs": {"fields": {
             "story": field("object"), "findings": field("object"), "changed": field("array"),
+            "reviewed": field("object"), "candidate": field("object"),
         }},
         "subject": workspace(),
         "outputs": {"fields": {
             "passed": field("boolean"), "approved": field("boolean"), "findings": field("object"),
-            "changed": field("array"),
+            "changed": field("array"), "reviewed": field("object"),
+            "candidate": field("object"),
         }},
         "outcomes": ["attempted"],
         "instances": [
@@ -279,8 +340,9 @@ pub(crate) fn attempt(commands: &Commands) -> Result<NeutralDefinition, String> 
             "0": {
                 "story": input("story"), "findings": input("findings"), "changed": input("changed"),
             },
-            "1": {},
-            "2": {"story": input("story"), "verification": {"source": "object", "fields": {
+            "1": {"changed": output(0, "changed")},
+            "2": {"story": input("story"), "changed": output(0, "changed"),
+                "verification": {"source": "object", "fields": {
                 "passed": output(1, "passed"), "report": output(1, "report"),
             }}},
         },
@@ -288,6 +350,8 @@ pub(crate) fn attempt(commands: &Commands) -> Result<NeutralDefinition, String> 
             "passed": output(1, "passed"),
             "approved": output(2, "approved"),
             "changed": output(0, "changed"),
+            "reviewed": output(2, "reviewed"),
+            "candidate": output(1, "candidate"),
             "findings": {"source": "object", "fields": {
                 "verification": output(1, "report"), "review": output(2, "findings"),
             }},
@@ -332,18 +396,29 @@ pub(crate) fn root() -> Result<NeutralDefinition, String> {
             "1": {
                 "story": input("story"),
                 "changed": {"source": "scope_output", "scope": "correction", "field": "changed"},
+                "reviewed": {"source": "scope_output", "scope": "correction", "field": "reviewed"},
+                "candidate": {"source": "scope_output", "scope": "correction", "field": "candidate"},
             },
         },
         "output_bindings": {},
         "loops": {"correction": {
             "body": 0,
             "max_iterations": MAX_ATTEMPTS,
-            "carried": {"fields": {"findings": field("object"), "changed": field("array")}},
+            "carried": {"fields": {
+                "findings": field("object"), "changed": field("array"), "reviewed": field("object"),
+                "candidate": field("object"),
+            }},
             "initial": {
                 "findings": {"source": "constant", "value": {}},
                 "changed": {"source": "constant", "value": []},
+                "reviewed": {"source": "constant", "value": {}},
+                "candidate": {"source": "constant", "value": {}},
             },
-            "result": {"findings": output(0, "findings"), "changed": output(0, "changed")},
+            "result": {
+                "findings": output(0, "findings"), "changed": output(0, "changed"),
+                "reviewed": output(0, "reviewed"),
+                "candidate": output(0, "candidate"),
+            },
         }},
         "conditions": {"needs_correction": {
             "operator": "contains",
@@ -367,14 +442,14 @@ pub(crate) fn root() -> Result<NeutralDefinition, String> {
                     "complete": "deliver", "exhausted": "blocked",
                     "unknown": "blocked", "failed": "blocked",
                 },
-                "deliver": {"ok": "delivered"},
+                "deliver": {"ok": "delivered", "refused": "blocked"},
             },
         },
     }))
     .map_err(|e| e.to_string())
 }
 
-fn subflow(child: &NeutralPublication) -> Result<ActivityDescriptor, String> {
+pub(super) fn subflow(child: &NeutralPublication) -> Result<ActivityDescriptor, String> {
     let definition = &child.definition;
     Ok(ActivityDescriptor {
         id: id(ATTEMPT),
@@ -406,13 +481,14 @@ fn subflow(child: &NeutralPublication) -> Result<ActivityDescriptor, String> {
 /// Save the operations, publish the attempt subflow, then create and publish
 /// the editable root draft. An existing published installation is returned
 /// unchanged, so Designer edits are never overwritten.
-pub(crate) fn install(
+pub(super) fn install(
     store: &WorkflowStore,
     project: &str,
     installed: &WorkflowCatalog,
     registry: &HostRegistry<'_>,
     context: &dyn HostContext,
     commands: &Commands,
+    source: impl FnOnce() -> Result<ScriptSource, String>,
 ) -> Result<NeutralDraft, String> {
     let existing = store
         .list_neutral_drafts(project)?
@@ -424,8 +500,21 @@ pub(crate) fn install(
         return Ok(draft.clone());
     }
     let catalog = |store: &WorkflowStore| store.build_project_catalog(project, installed, registry);
-    for operation in operations(project)? {
-        let current = catalog(store)?;
+    // Read all four files and check all occupied IDs before persisting
+    // anything. Already published installations bypass this entire preflight.
+    let operations = operations(project, &source()?)?;
+    let current = catalog(store)?;
+    for operation in &operations {
+        if let Some(saved) = current.get(&operation.id)
+            && saved != operation
+        {
+            return Err(format!(
+                "plan delivery operation {} version {VERSION} conflicts with the saved descriptor",
+                operation.id.name
+            ));
+        }
+    }
+    for operation in operations {
         if current.get(&operation.id).is_none() {
             store.save_reusable_operation(project, 0, operation, &current, registry)?;
         }
@@ -468,6 +557,25 @@ pub(crate) fn install(
     store.get_neutral_draft(project, &draft.id)
 }
 
+/// Accept only the embedded candidate verifier and publisher for a fresh run.
+/// This checks the pinned script digests, not the draft name or authorship.
+pub(super) fn require_candidate_scripts(
+    closure: &super::neutral::RetainedClosure,
+) -> Result<(), String> {
+    for (name, digest) in [("verify", VERIFY_SHA256), ("deliver", DELIVER_SHA256)] {
+        if !closure.descriptors.iter().any(|descriptor| {
+            descriptor.id == id(name)
+                && matches!(&descriptor.target,
+                    Some(ReusableTarget::Script { invocation: Invocation::Shell { script, .. } })
+                        if hex::encode(Sha256::digest(script.as_bytes())) == digest)
+        }) {
+            use crate::workflows::neutral_api::refusal::DELIVERY_LEGACY_PUBLICATION;
+            return Err(format!("{DELIVERY_LEGACY_PUBLICATION}: {name}"));
+        }
+    }
+    Ok(())
+}
+
 /// The story snapshot a run receives: what the implementer and the reviewer read.
 pub(crate) fn story_input(project: &str, story: &str) -> Result<Value, String> {
     let backend = crate::stories::story_backend_for(project)?;
@@ -478,6 +586,6 @@ pub(crate) fn story_input(project: &str, story: &str) -> Result<Value, String> {
     }
     Ok(json!({
         "id": story.id, "title": story.title, "problem": story.problem.unwrap_or_default(),
-        "criteria": story.criteria, "plan": plan.id, "plan_title": plan.title,
+        "criteria": story.criteria, "file_scope": story.file_scope, "plan": plan.id, "plan_title": plan.title,
     }))
 }

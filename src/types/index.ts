@@ -142,6 +142,8 @@ export interface BranchPrStatus {
 	labels: PrLabel[];
 	is_draft: boolean;
 	base_ref_name: string;
+	/** The head branch lives in a fork: `origin/<branch>` is an unrelated base-repo branch, never delete it. */
+	is_cross_repository: boolean;
 	head_ref_oid: string;
 	created_at: string;
 	updated_at: string;

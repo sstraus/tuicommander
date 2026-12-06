@@ -92,7 +92,8 @@ without clearing your draft. When Find is open, Escape closes Find first.
 | `Cmd+C` | Copy selection |
 | `Cmd+V` | Paste to terminal |
 | `Cmd+Home` | Scroll to top |
-| `Cmd+End` | Scroll to bottom |
+| `Cmd+End` | Scroll to bottom (in the Chat view: the end of the conversation) |
+| `PageDown` (Chat view) | Go to the end of the conversation and follow new output, from the transcript or Compose. In the CLI view the key goes to the terminal |
 | `Down` (while scrolled back) | Scroll to bottom; the key is not sent to the terminal |
 | `Shift+PageUp` | Scroll page up |
 | `Shift+PageDown` | Scroll page down |
@@ -330,7 +331,9 @@ Hold `Cmd` alone (`Ctrl` on Windows/Linux) for 450 ms to show shortcut badges on
 | `open-secondary-window` | — | Open secondary window |
 | `command-overview` | — | Command overview |
 | `open-tasks` | — | Open Tasks (listed only while a work-item provider plugin is loaded) |
+| `open-browser` | — | Open a Browser tab (an installed Chrome, Edge or Chromium streamed into a canvas) |
 | `toggle-outline` | `Cmd+Alt+L` | Toggle outline panel |
+| `ask-side-question` | `Cmd+Alt+Q` | Open Progress on the active terminal with the side-question box focused |
 | `toggle-compose-panel` | `Cmd+I` | Toggle compose panel |
 | `detach-activity-dashboard` | — | Open Activity Dashboard in separate window |
 | `toggle-tunnels` | — | SSH Tunnels panel |

@@ -4,11 +4,11 @@ use super::neutral_model_request::ModelRequest;
 use super::neutral_model_tools::ModelSession;
 use super::runtime::RuntimeOwner;
 use crate::acp::oneshot::{Refusal, Step, TurnCollector};
+use crate::acp::schema as acp;
 use crate::acp::{
     AcpClientEvent, AcpClientManager, AcpConnectRequest, AcpSessionAuthority, EgoAcpConfig,
-    INITIALIZE_TIMEOUT, McpOverAcpHost,
+    INITIALIZE_TIMEOUT, McpBridgeHost,
 };
-use agent_client_protocol::schema::v1;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
@@ -53,7 +53,7 @@ pub(super) async fn run_request(
     request: &ModelRequest,
     runtime: &EgoAcpConfig,
     root: PathBuf,
-    host: Arc<dyn McpOverAcpHost>,
+    host: Arc<dyn McpBridgeHost>,
     bind: impl FnOnce(ModelSession) -> Result<(), String>,
 ) -> Result<BTreeMap<String, Value>, String> {
     request.validate(runtime)?;
@@ -99,9 +99,13 @@ pub(super) async fn run_request(
                 if let Some(error) = &attached.config_failure {
                     return Err(format!("model unavailable: {error}"));
                 }
-                if current(&attached.config_options, option, wanted)
-                    || attached.offers_config_value(option, wanted)
-                {
+                if let Some(offered) = attached.config_select_values(option) {
+                    let offered: Vec<_> = offered.collect();
+                    if !offered.contains(&wanted.as_str()) {
+                        return Err(format!(
+                            "model unavailable: config option {option:?} does not offer {wanted:?}; offered values: {offered:?}"
+                        ));
+                    }
                     break;
                 }
                 // Only a wake-up: the next snapshot holds what the event reports.
@@ -114,12 +118,12 @@ pub(super) async fn run_request(
             manager
                 .set_config_option(
                     id,
-                    v1::SetSessionConfigOptionRequest::new(
+                    acp::SetSessionConfigOptionRequest::new(
                         session.clone(),
-                        v1::SessionConfigId::new(option),
-                        v1::SessionConfigOptionValue::value_id(v1::SessionConfigValueId::new(
+                        acp::SessionConfigId::new(option),
+                        acp::SessionConfigOptionValue::Id { value: acp::SessionConfigValueId::new(
                             wanted.clone(),
-                        )),
+                        ) },
                     ),
                 )
                 .await
@@ -145,7 +149,7 @@ pub(super) async fn run_request(
             .prompt(
                 id,
                 session.clone(),
-                vec![v1::ContentBlock::Text(v1::TextContent::new(
+                vec![acp::ContentBlock::Text(acp::TextContent::new(
                     request.prompt()?,
                 ))],
             )
@@ -163,8 +167,8 @@ pub(super) async fn run_request(
                 continue;
             }
             if let AcpClientEvent::SessionUpdate { update } = &event.event
-                && let v1::SessionUpdate::AgentMessageChunk(chunk) = update.as_ref()
-                && let v1::ContentBlock::Text(text) = &chunk.content
+                && let acp::SessionUpdate::AgentMessageChunk(chunk) = update.as_ref()
+                && let acp::ContentBlock::Text(text) = &chunk.content
             {
                 bytes = bytes
                     .checked_add(text.text.len())
@@ -178,13 +182,19 @@ pub(super) async fn run_request(
                 Step::Done => break,
                 Step::Refuse(Refusal::Permission(request)) => {
                     manager
-                        .respond_permission(id, request, v1::RequestPermissionOutcome::Cancelled)
+                        .respond_permission(
+                            id,
+                            request,
+                            acp::RequestPermissionOutcome::Cancelled(
+                                acp::CancelledPermissionOutcome::new(),
+                            ),
+                        )
                         .await
                         .map_err(|e| e.message)?;
                 }
                 Step::Refuse(Refusal::Elicitation(request)) => {
                     manager
-                        .respond_elicitation(id, request, v1::ElicitationAction::Cancel)
+                        .respond_elicitation(id, request, acp::ElicitationAction::Cancel)
                         .await
                         .map_err(|e| e.message)?;
                 }
@@ -194,7 +204,7 @@ pub(super) async fn run_request(
             return Err(error.to_owned());
         }
         let turn = collector.finish().ok_or("model turn did not settle")?;
-        if turn.stop_reason != v1::StopReason::EndTurn || turn.declined != 0 {
+        if turn.stop_reason != acp::StopReason::EndTurn || turn.declined != 0 {
             return Err("model turn did not complete without refused requests".into());
         }
         request.output(&turn.text)
@@ -212,10 +222,11 @@ pub(super) async fn run_request(
     }
 }
 
-fn current(options: &[v1::SessionConfigOption], id: &str, wanted: &str) -> bool {
+fn current(options: &[acp::SessionConfigOption], id: &str, wanted: &str) -> bool {
     options.iter().any(|option| {
         serde_json::to_value(option)
-            .is_ok_and(|value| value["id"] == id && value["currentValue"] == wanted)
+            // ACP v2 names the option `configId` on the wire.
+            .is_ok_and(|value| value["configId"] == id && value["currentValue"] == wanted)
     })
 }
 

@@ -117,6 +117,7 @@ fn fixture() -> (WorkflowCatalog, BTreeSet<HandlerRef>, NeutralDefinition) {
             collections,
             loops: BTreeMap::new(),
             forks: BTreeMap::new(),
+            end_output_bindings: BTreeMap::new(),
             output_bindings: BTreeMap::new(),
             subflows: vec![],
         },

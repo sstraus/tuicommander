@@ -124,5 +124,6 @@ fn prepare_inner(
         resources: BTreeSet::new(),
         approval: None,
         model_tools: Some(tools),
+        hold_resources_for_run: false,
     })
 }

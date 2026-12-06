@@ -10,7 +10,9 @@ const UNCERTAIN_TEXT = "This conversation cannot be reopened: its last run ended
 /**
  * The HTTP transport turns a refusal into `RPC <command> failed: <status> <body>`
  * with the `AcpClientError` JSON as body. Read that body when it is there; any
- * other text is shown as it is and stays retryable.
+ * other text is shown as it is and stays retryable. ego refuses to reopen a
+ * conversation whose last run may have changed something with
+ * `data.kind: "effect_uncertain"`; that kind, never the text, means only a new chat helps.
  */
 export function chatErrorView(message: string): ChatErrorView {
 	const start = message.indexOf("{");
@@ -19,7 +21,8 @@ export function chatErrorView(message: string): ChatErrorView {
 			const body: unknown = JSON.parse(message.slice(start));
 			if (body && typeof body === "object" && "message" in body && typeof body.message === "string") {
 				const retryable = !("retryable" in body) || body.retryable !== false;
-				const startNew = !retryable && /start a new chat/i.test(body.message);
+				const kind = "agentData" in body ? (body.agentData as { kind?: unknown } | null)?.kind : undefined;
+				const startNew = kind === "effect_uncertain";
 				return { text: startNew ? UNCERTAIN_TEXT : body.message, retryable, startNew };
 			}
 		} catch {

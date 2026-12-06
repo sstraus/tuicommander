@@ -1,7 +1,7 @@
 use super::neutral_model_adapter::run_request;
 use super::neutral_model_request::{ModelLimits, ModelRequest, UnavailablePolicy};
 use crate::acp::{
-    AcpClientManager, EgoAcpConfig, McpNotify, McpOverAcpError, McpOverAcpHost, McpReply,
+    AcpClientManager, EgoAcpConfig, McpBridgeError, McpBridgeHost, McpNotify, McpReply,
 };
 use crate::workflows::catalog::{FieldSchema, ObjectSchema, ValueType};
 use serde_json::{Map, Value, json};
@@ -11,15 +11,15 @@ use std::sync::{Arc, Mutex};
 struct NoTools;
 /// A host whose ledger admits one tool, like the converted implementer's stage_files.
 struct StageTool;
-impl McpOverAcpHost for StageTool {
+impl McpBridgeHost for StageTool {
     fn has_inbox_subscriber(&self, _: &str) -> bool {
         false
     }
-    fn connect(&self, _: Option<&str>, _: McpNotify) -> Result<String, McpOverAcpError> {
+    fn connect(&self, _: Option<&str>, _: McpNotify) -> Result<String, McpBridgeError> {
         Ok("fixture".into())
     }
     fn message(&self, _: &str, _: String, _: Option<Map<String, Value>>) -> McpReply {
-        Box::pin(async { Err(McpOverAcpError::new(-32601, "no tools")) })
+        Box::pin(async { Err(McpBridgeError::new(-32601, "no tools")) })
     }
     fn notification(&self, _: &str, _: String, _: Option<Map<String, Value>>) {}
     fn disconnect(&self, _: &str) {}
@@ -27,15 +27,15 @@ impl McpOverAcpHost for StageTool {
         vec!["stage_files".into()]
     }
 }
-impl McpOverAcpHost for NoTools {
+impl McpBridgeHost for NoTools {
     fn has_inbox_subscriber(&self, _: &str) -> bool {
         false
     }
-    fn connect(&self, _: Option<&str>, _: McpNotify) -> Result<String, McpOverAcpError> {
+    fn connect(&self, _: Option<&str>, _: McpNotify) -> Result<String, McpBridgeError> {
         Ok("fixture".into())
     }
     fn message(&self, _: &str, _: String, _: Option<Map<String, Value>>) -> McpReply {
-        Box::pin(async { Err(McpOverAcpError::new(-32601, "no tools")) })
+        Box::pin(async { Err(McpBridgeError::new(-32601, "no tools")) })
     }
     fn notification(&self, _: &str, _: String, _: Option<Map<String, Value>>) {}
     fn disconnect(&self, _: &str) {}
@@ -67,9 +67,13 @@ pub(super) fn request() -> ModelRequest {
 }
 pub(super) fn fixture(output: &str, drift: bool) -> (tempfile::TempDir, EgoAcpConfig) {
     let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    // The initialize answer is the one recorded from ego 0.4.23 over v2; the
+    // option set and the model output are controlled, because what is under
+    // test is how the adapter reads them, and a real model does not produce a
+    // malformed or oversized answer on cue.
     std::fs::copy(
-        "tests/fixtures/acp/ego-initialize.json",
-        dir.path().join("ego-initialize.json"),
+        "tests/fixtures/acp/ego-0.4.23-v2-initialize.json",
+        dir.path().join("ego-0.4.23-v2-initialize.json"),
     )
     .unwrap();
     std::fs::write(dir.path().join("expected-profile.txt"), "exact-profile").unwrap();
@@ -77,23 +81,25 @@ pub(super) fn fixture(output: &str, drift: bool) -> (tempfile::TempDir, EgoAcpCo
     let session = "01932d5e-0000-7000-8000-0000000000aa";
     let options = |model: &str| {
         json!([
-            {"id":"model","name":"Model","type":"select","currentValue":model,
+            {"configId":"model","name":"Model","type":"select","currentValue":model,
              "options":[{"value":"fixture-model","name":"Fixture"}]},
-            {"id":"effort","name":"Effort","type":"select","currentValue":"high",
+            {"configId":"effort","name":"Effort","type":"select","currentValue":"high",
              "options":[{"value":"high","name":"High"}]}
         ])
     };
     let mut steps = vec![
-        json!({"step":"expect","method":"initialize","capture":"init"}),
-        json!({"step":"respond","to":"init","result_file":"ego-initialize.json"}),
+        json!({"step":"expect","method":"initialize","capture":"init","params":{"protocolVersion":2}}),
+        json!({"step":"respond","to":"init","result_file":"ego-0.4.23-v2-initialize.json"}),
+        // No MCP listener runs and a mediated session gets no stdio bridge,
+        // so the session names no server (v2 omits an empty list).
         json!({"step":"expect","method":"session/new","capture":"new",
-               "params":{"mcpServers":[{"name":"tuicommander","type":"acp","serverId":"tuicommander"}]}}),
+               "forbid_params":["mcpServers"]}),
         json!({"step":"respond","to":"new","result":{"sessionId":session,"configOptions":options("fixture-model")}}),
     ];
     for (id, value) in [("model", "fixture-model"), ("effort", "high")] {
         steps.push(
             json!({"step":"expect","method":"session/set_config_option","capture":"set",
-                          "params":{"configId":id,"value":value}}),
+                          "params":{"configId":id,"type":"id","value":value}}),
         );
         steps.push(
             json!({"step":"respond","to":"set","result":{"configOptions":options(
@@ -105,8 +111,13 @@ pub(super) fn fixture(output: &str, drift: bool) -> (tempfile::TempDir, EgoAcpCo
         steps.extend([
             json!({"step":"expect","method":"session/prompt","capture":"prompt","params":{"sessionId":session}}),
             json!({"step":"notify","method":"session/update","params":{"sessionId":session,
-                "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":output}}}}),
-            json!({"step":"respond","to":"prompt","result":{"stopReason":"end_turn"}}),
+                "update":{"sessionUpdate":"state_update","state":"running","background":[]}}}),
+            json!({"step":"respond","to":"prompt","result":{"messageId":"01a22645-3a8d-70d0-9141-f11bbee28e9c"}}),
+            json!({"step":"notify","method":"session/update","params":{"sessionId":session,
+                "update":{"sessionUpdate":"agent_message_chunk","messageId":"01a22645-4860-716f-af90-749f4ec3e48e",
+                          "content":{"type":"text","text":output}}}}),
+            json!({"step":"notify","method":"session/update","params":{"sessionId":session,
+                "update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[]}}}),
         ]);
     }
     steps.push(json!({"step":"await_stdin_eof"}));
@@ -139,6 +150,29 @@ pub(super) fn fixture(output: &str, drift: bool) -> (tempfile::TempDir, EgoAcpCo
             ai_chat: false,
         },
     )
+}
+
+// Catches waiting for an exact model value after the session advertised its options.
+#[tokio::test]
+async fn model_option_refuses_unoffered_value_without_waiting() {
+    let (dir, runtime) = fixture("{}", false);
+    let mut request = request();
+    request.model = "missing-provider/missing-model".into();
+    request.limits.timeout_ms = 5_000;
+    let error = run_request(
+        &AcpClientManager::new(),
+        &request,
+        &runtime,
+        dir.path().into(),
+        Arc::new(NoTools),
+        |_| panic!("unoffered settings must not bind"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "model unavailable: config option \"model\" does not offer \"missing-provider/missing-model\"; offered values: [\"fixture-model\"]"
+    );
 }
 
 // Catches accidental broad launch flags, settings drift and session binding after prompting.
@@ -288,15 +322,15 @@ async fn failed_configuration_case(ego_error: Value, reason: &str) {
     let session = "01932d5e-0000-7000-8000-0000000000aa";
     // Ego's deferred readiness shape (ego-acp serve.rs failed_config_options).
     let steps = [
-        json!({"step":"expect","method":"initialize","capture":"init"}),
-        json!({"step":"respond","to":"init","result_file":"ego-initialize.json"}),
+        json!({"step":"expect","method":"initialize","capture":"init","params":{"protocolVersion":2}}),
+        json!({"step":"respond","to":"init","result_file":"ego-0.4.23-v2-initialize.json"}),
         json!({"step":"expect","method":"session/new","capture":"new"}),
         json!({"step":"respond","to":"new","result":{"sessionId":session,
-            "_meta":{"ego":{"configOptions":{"state":"pending"}}}}}),
+            "_meta":{"it.straus.ego/configOptions":{"state":"pending"}}}}),
         json!({"step":"notify","method":"session/update","params":{"sessionId":session,
             "update":{"sessionUpdate":"config_option_update","configOptions":[],
-                "_meta":{"ego":{"configOptions":{"state":"failed"},
-                    "error":ego_error}}}}}),
+                "_meta":{"it.straus.ego/configOptions":{"state":"failed"},
+                    "it.straus.ego/error":ego_error}}}}),
         json!({"step":"await_stdin_eof"}),
     ];
     std::fs::write(
@@ -328,38 +362,47 @@ async fn failed_configuration_case(ego_error: Value, reason: &str) {
 // Catches setting effort before the model: ego offers only the efforts of the
 // current model (`ego-cli acp_controls.rs` `efforts(model, ..)`), so a valid
 // model/effort pair the profile default lacks waits for an offer that never
-// arrives and fails as a timeout instead of reaching the prompt.
+// arrives and fails as a timeout instead of reaching the prompt. Also catches
+// treating a pending session/new response as a refusal before options arrive.
 #[tokio::test]
 async fn effort_offered_only_by_requested_model_is_set_after_the_model() {
     let (dir, runtime) = fixture("{\"next\":7}", false);
     let session = "01932d5e-0000-7000-8000-0000000000aa";
     let options = |model: &str, effort: &str, efforts: &[&str]| {
         json!([
-            {"id":"model","name":"Model","type":"select","currentValue":model,
+            {"configId":"model","name":"Model","type":"select","currentValue":model,
              "options":[{"value":"default-model","name":"Default"},
                         {"value":"fixture-model","name":"Fixture"}]},
-            {"id":"effort","name":"Effort","type":"select","currentValue":effort,
+            {"configId":"effort","name":"Effort","type":"select","currentValue":effort,
              "options":efforts.iter().map(|e| json!({"value":e,"name":e})).collect::<Vec<_>>()}
         ])
     };
     let steps = [
-        json!({"step":"expect","method":"initialize","capture":"init"}),
-        json!({"step":"respond","to":"init","result_file":"ego-initialize.json"}),
+        json!({"step":"expect","method":"initialize","capture":"init","params":{"protocolVersion":2}}),
+        json!({"step":"respond","to":"init","result_file":"ego-0.4.23-v2-initialize.json"}),
         json!({"step":"expect","method":"session/new","capture":"new"}),
         json!({"step":"respond","to":"new","result":{"sessionId":session,
-            "configOptions":options("default-model","off",&["off"])}}),
+            "_meta":{"it.straus.ego/configOptions":{"state":"pending"}}}}),
+        json!({"step":"notify","method":"session/update","params":{"sessionId":session,
+            "update":{"sessionUpdate":"config_option_update",
+                "configOptions":options("default-model","off",&["off"])}}}),
         json!({"step":"expect","method":"session/set_config_option","capture":"model",
-               "params":{"configId":"model","value":"fixture-model"}}),
+               "params":{"configId":"model","type":"id","value":"fixture-model"}}),
         json!({"step":"respond","to":"model","result":{
             "configOptions":options("fixture-model","off",&["off","high"])}}),
         json!({"step":"expect","method":"session/set_config_option","capture":"effort",
-               "params":{"configId":"effort","value":"high"}}),
+               "params":{"configId":"effort","type":"id","value":"high"}}),
         json!({"step":"respond","to":"effort","result":{
             "configOptions":options("fixture-model","high",&["off","high"])}}),
         json!({"step":"expect","method":"session/prompt","capture":"prompt","params":{"sessionId":session}}),
         json!({"step":"notify","method":"session/update","params":{"sessionId":session,
-            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\"next\":7}"}}}}),
-        json!({"step":"respond","to":"prompt","result":{"stopReason":"end_turn"}}),
+            "update":{"sessionUpdate":"state_update","state":"running","background":[]}}}),
+        json!({"step":"respond","to":"prompt","result":{"messageId":"01a22645-3a8d-70d0-9141-f11bbee28e9c"}}),
+        json!({"step":"notify","method":"session/update","params":{"sessionId":session,
+            "update":{"sessionUpdate":"agent_message_chunk","messageId":"01a22645-4860-716f-af90-749f4ec3e48e",
+                      "content":{"type":"text","text":"{\"next\":7}"}}}}),
+        json!({"step":"notify","method":"session/update","params":{"sessionId":session,
+            "update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[]}}}),
         json!({"step":"await_stdin_eof"}),
     ];
     std::fs::write(

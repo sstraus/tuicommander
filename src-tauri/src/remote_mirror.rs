@@ -103,6 +103,16 @@ fn store_seed(state: &AppState, connection_id: &str, rows: Vec<SessionInfo>) {
         .insert(connection_id.to_string(), rows);
 }
 
+fn store_and_announce_seed(state: &Arc<AppState>, connection_id: &str, rows: Vec<SessionInfo>) {
+    store_seed(state, connection_id, rows);
+    republish(
+        state,
+        connection_id,
+        "remote-session-list-changed",
+        serde_json::json!({}),
+    );
+}
+
 // Cached report stages cease to be current when their authoritative refresh fails.
 fn invalidate_stages(state: &Arc<AppState>, connection_id: &str) {
     if let Some(mut rows) = state.remote_sessions.by_connection.get_mut(connection_id) {
@@ -180,9 +190,11 @@ pub(crate) const ORIGIN_MARKER: &str = "__tuic_origin";
 /// Repository changes additionally produce `remote-repo-changed`, whose consumer
 /// verifies the owning connection before refreshing through that connection.
 #[cfg_attr(all(not(feature = "desktop"), not(test)), allow(dead_code))]
-const WINDOW_MIRRORABLE_EVENTS: [&str; 18] = [
+const WINDOW_MIRRORABLE_EVENTS: [&str; 20] = [
     "boss-attention-changed",
+    "chat-view-changed",
     "remote-repo-changed",
+    "remote-session-list-changed",
     "session-state-changed",
     "settings-changed",
     "session-closed",
@@ -251,9 +263,27 @@ struct FrameDecoder {
     data: Vec<String>,
 }
 
+/// Most bytes one unfinished frame may hold: a partial line plus the `data:`
+/// lines already collected. A peer that never sends a newline or a blank line
+/// would otherwise grow the decoder without bound.
+const MAX_PENDING_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
 impl FrameDecoder {
-    /// Append a chunk and return every frame it completed.
-    fn push(&mut self, chunk: &[u8]) -> Vec<Frame> {
+    /// Append a chunk and return every frame it completed. Fails when the
+    /// unfinished frame outgrows [`MAX_PENDING_FRAME_BYTES`], so the caller
+    /// drops the stream and reconnects.
+    fn push(&mut self, chunk: &[u8]) -> Result<Vec<Frame>, String> {
+        let frames = self.push_chunk(chunk);
+        let pending = self.buffer.len() + self.data.iter().map(String::len).sum::<usize>();
+        if pending > MAX_PENDING_FRAME_BYTES {
+            return Err(format!(
+                "the daemon sent an event frame past {MAX_PENDING_FRAME_BYTES} bytes — treating the stream as broken"
+            ));
+        }
+        Ok(frames)
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) -> Vec<Frame> {
         self.buffer.extend_from_slice(chunk);
         let mut frames = Vec::new();
         // A frame ends at a blank line, so the last (possibly partial) line
@@ -523,11 +553,11 @@ async fn consume_stream(
         })?;
         let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|e| e.without_url().to_string())?;
-        for frame in decoder.push(&chunk) {
+        for frame in decoder.push(&chunk)? {
             if apply_frame(state, connection_id, &frame) {
                 match seed(client, base_url, token).await {
                     Ok(rows) => {
-                        store_seed(state, connection_id, rows);
+                        store_and_announce_seed(state, connection_id, rows);
                         // Wake after the authoritative rows replace the cache. Keep
                         // the remote origin stamp so this cannot echo around a hub.
                         republish(
@@ -571,7 +601,7 @@ async fn run(state: Arc<AppState>, connection_id: String, retry_delay: Duration)
         };
         let token = state.remote.token(&connection_id);
         match seed(&client, &base_url, token.as_deref()).await {
-            Ok(rows) => store_seed(&state, &connection_id, rows),
+            Ok(rows) => store_and_announce_seed(&state, &connection_id, rows),
             Err(e) => {
                 invalidate_stages(&state, &connection_id);
                 tracing::warn!(
@@ -639,6 +669,22 @@ mod tests {
     use super::*;
     use crate::state::tests_support::make_test_app_state;
 
+    /// Catches: a peer that never ends a line growing the decoder without bound
+    /// (review #175).
+    #[test]
+    fn decoder_refuses_an_unbounded_unfinished_frame() {
+        let mut decoder = FrameDecoder::default();
+        let chunk = vec![b'a'; 1024 * 1024];
+        let mut result = Ok(Vec::new());
+        for _ in 0..9 {
+            result = decoder.push(&chunk);
+            if result.is_err() {
+                break;
+            }
+        }
+        assert!(result.is_err());
+    }
+
     fn frames(chunks: &[&str]) -> Vec<(String, String)> {
         frame_bytes(&chunks.iter().map(|c| c.as_bytes()).collect::<Vec<_>>())
     }
@@ -647,7 +693,7 @@ mod tests {
         let mut decoder = FrameDecoder::default();
         let mut out = Vec::new();
         for chunk in chunks {
-            for frame in decoder.push(chunk) {
+            for frame in decoder.push(chunk).unwrap() {
                 out.push((frame.event, frame.data));
             }
         }
@@ -983,7 +1029,9 @@ mod tests {
     #[test]
     fn only_safe_mirrored_events_reach_the_desktop_window() {
         for event in [
+            "chat-view-changed",
             "remote-repo-changed",
+            "remote-session-list-changed",
             "session-state-changed",
             "session-closed",
             "progress-recorded",
@@ -1452,6 +1500,7 @@ mod tests {
             seen,
             vec![
                 "session-state-changed",
+                "remote-session-list-changed",
                 "boss-attention-changed",
                 "pty-activity"
             ]
@@ -1553,6 +1602,53 @@ mod tests {
         list.assert_async().await;
         stream.assert_async().await;
         assert_eq!(mirrored_rows(&state).len(), 1);
+    }
+
+    // Catches a missing initial wake, a wrong connection stamp, or an empty list at wake time.
+    #[tokio::test]
+    async fn initial_seed_announces_its_connection_with_rows_available() {
+        let mut server = mockito::Server::new_async().await;
+        let list = server
+            .mock("GET", "/sessions")
+            .with_header("content-type", "application/json")
+            .with_body(r#"[{"session_id":"initial-pty"}]"#)
+            .create_async()
+            .await;
+        let _stream = server
+            .mock("GET", "/events")
+            .with_header("content-type", "text/event-stream")
+            .with_body("")
+            .create_async()
+            .await;
+        let state = Arc::new(make_test_app_state());
+        state
+            .remote
+            .force_connected_for_test("vps", &server.url(), None);
+        let mut events = state.event_bus.subscribe();
+        assert!(mirrored_rows(&state).is_empty());
+        let mirror = run(Arc::clone(&state), "vps".into(), Duration::from_secs(60));
+        let wake = tokio::select! {
+            event = tokio::time::timeout(Duration::from_secs(5), events.recv()) => {
+                event.expect("the initial seed must announce itself").unwrap()
+            }
+            _ = mirror => panic!("the mirror exited before announcing its initial seed"),
+        };
+        let AppEvent::RemoteMirrored {
+            connection_id,
+            event,
+            payload,
+        } = wake
+        else {
+            panic!("expected a mirrored session list notification");
+        };
+        assert_eq!(event, "remote-session-list-changed");
+        assert_eq!(connection_id, "vps");
+        assert_eq!(payload["__tuic_origin"]["connection"], "vps");
+        let rows = mirrored_rows(&state);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, "initial-pty");
+        assert_eq!(rows[0].connection_id.as_deref(), Some("vps"));
+        list.assert_async().await;
     }
 
     /// A stream that stops speaking is dead, not quiet.

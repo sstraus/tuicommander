@@ -742,6 +742,10 @@ pub trait Handler {
 
     /// OSC 7770 — TUIC protocol event (verb=payload).
     fn osc7770(&mut self, _verb: &str, _payload: &str) {}
+
+    /// OSC 7501 — Program Status Protocol: a `key=value:…` report, or `?` for
+    /// the support query. `terminator` is the query's own terminator.
+    fn osc7501(&mut self, _report: &str, _terminator: &str) {}
 }
 
 bitflags! {
@@ -1571,6 +1575,15 @@ where
                         self.handler.osc7770(verb, payload);
                     }
                 }
+            },
+
+            // A report holds no `;`, so anything but one body is malformed.
+            b"7501" => match params {
+                [_, body] => match str::from_utf8(body) {
+                    Ok(report) => self.handler.osc7501(report, terminator),
+                    Err(_) => unhandled(params),
+                },
+                _ => unhandled(params),
             },
 
             _ => unhandled(params),

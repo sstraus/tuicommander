@@ -5,7 +5,7 @@ import { HttpRpcError, rpc } from "../../transport";
 import styles from "./QueuedPrompts.module.css";
 
 /** A view of the existing PTY FIFO, not a second client-side queue. */
-export function QueuedPrompts(props: { sessionId: string; count: number; revision: number }) {
+export function QueuedPrompts(props: { sessionId: string; count: number; revision: number; canSteer?: boolean }) {
 	let read: AbortController | undefined;
 	onCleanup(() => read?.abort());
 	const [pending, setPending] = createSignal(false);
@@ -57,6 +57,27 @@ export function QueuedPrompts(props: { sessionId: string; count: number; revisio
 			setPending(false);
 		}
 	}
+	const canSteerItem = (item: QueuedCommand) => props.canSteer && item.send_now === "interrupt" && !item.held_reason;
+	async function steer(item: QueuedCommand) {
+		if (pending() || !canSteerItem(item)) return;
+		setPending(true);
+		setActionError(null);
+		try {
+			const sent = await rpc<boolean>("send_queued_agent_command_now", {
+				sessionId: props.sessionId,
+				commandId: item.id,
+			});
+			if (!sent) setActionError("This prompt is no longer queued.");
+		} catch (error) {
+			setActionError(
+				(error instanceof HttpRpcError && error.detail) ||
+					"Could not steer this prompt. Check the queue before retrying.",
+			);
+		} finally {
+			await refetch();
+			setPending(false);
+		}
+	}
 	return (
 		<Show when={items().length > 0 || snapshot()?.error || actionError()}>
 			<section class={styles.queue} aria-label="Queued prompts">
@@ -92,6 +113,17 @@ export function QueuedPrompts(props: { sessionId: string; count: number; revisio
 							{(item) => (
 								<div class={styles.row}>
 									<div class={styles.text}>{item.text}</div>
+									<Show when={canSteerItem(item)}>
+										<Button
+											variant="ghost"
+											disabled={pending()}
+											aria-label={`Steer queued prompt ${item.text}`}
+											title="Send now: stop the current request"
+											onClick={() => void steer(item)}
+										>
+											Steer
+										</Button>
+									</Show>
 									<Button
 										variant="ghost"
 										disabled={pending()}

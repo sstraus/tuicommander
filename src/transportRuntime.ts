@@ -59,6 +59,25 @@ export function getRemoteBaseUrl(connectionId: string): string | undefined {
 	return remoteBaseUrlLookup(connectionId);
 }
 
+const remoteConnectionListeners = new Set<(connectionId: string) => void>();
+
+/**
+ * Follow status changes of remote connections. The listener receives only the
+ * connection id; it reads the new state through `getRemoteBaseUrl`. Returns the
+ * function that stops the listener.
+ */
+export function onRemoteConnectionChange(listener: (connectionId: string) => void): () => void {
+	remoteConnectionListeners.add(listener);
+	return () => {
+		remoteConnectionListeners.delete(listener);
+	};
+}
+
+/** Called by the store that owns remote status, after it applied a status push. */
+export function notifyRemoteConnectionChange(connectionId: string): void {
+	for (const listener of [...remoteConnectionListeners]) listener(connectionId);
+}
+
 export function getRemoteToken(connectionId: string): string | undefined {
 	return remoteTokenLookup(connectionId);
 }

@@ -171,6 +171,20 @@ describe("executeCleanup", () => {
 		});
 	});
 
+	// Catches review #167: a fork PR's head name is a base-repo branch name; pushing the
+	// delete to origin would remove an unrelated (possibly default) branch.
+	it("never pushes a branch delete for a fork pull request", async () => {
+		const config = makeConfig({
+			isCrossRepository: true,
+			steps: [{ id: "delete-remote", checked: true }],
+		});
+		expect(await executeCleanup(config)).toBe(true);
+		expect(mockInvoke).not.toHaveBeenCalledWith(
+			"run_git_command",
+			expect.objectContaining({ args: expect.arrayContaining(["--delete"]) }),
+		);
+	});
+
 	it("reports per-step status via callbacks", async () => {
 		const onStepStart = vi.fn();
 		const onStepDone = vi.fn();
@@ -209,6 +223,19 @@ describe("executeCleanup", () => {
 		expect(onStepDone).toHaveBeenCalledWith("switch", "error", "branch checkout conflict");
 		// pull should not have been attempted after switch error
 		expect(onStepStart).not.toHaveBeenCalledWith("pull");
+	});
+
+	// Catches: callers cannot tell a failed cleanup from a clean one and close the dialog on the errors (review #86).
+	it("resolves false when a step failed and true when every step succeeded", async () => {
+		const steps = [
+			{ id: "switch" as const, checked: true },
+			{ id: "pull" as const, checked: false },
+			{ id: "delete-local" as const, checked: false },
+			{ id: "delete-remote" as const, checked: false },
+		];
+		expect(await executeCleanup(makeConfig({ steps }))).toBe(true);
+		mockInvoke.mockRejectedValueOnce(new Error("branch checkout conflict"));
+		expect(await executeCleanup(makeConfig({ steps }))).toBe(false);
 	});
 
 	it("handles 'remote ref does not exist' as success", async () => {

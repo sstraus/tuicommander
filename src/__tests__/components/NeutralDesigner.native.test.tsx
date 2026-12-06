@@ -93,6 +93,7 @@ it("renders real binding-free native preparation and approval intent without dis
 	await waitFor(() => expect(sampleState?.busy()).toBe(false));
 	// Seed the user-authored sample after initial metadata loading.
 	sampleState?.edit(captured.preparation.definition as NeutralDefinition);
+	fireEvent.click(screen.getByRole("button", { name: "Dry run…" }));
 	fireEvent.input(screen.getByLabelText("Sample inputs (JSON)"), {
 		target: { value: JSON.stringify(captured.preparation.inputs) },
 	});
@@ -102,35 +103,42 @@ it("renders real binding-free native preparation and approval intent without dis
 	fireEvent.click(screen.getByRole("button", { name: "Preview sample IO and effect intents" }));
 	const result = await screen.findByRole("region", { name: "Resolved preview" });
 	const blocks = within(result).getAllByText((_, node) => node?.tagName === "PRE");
-	expect(JSON.parse(blocks[0].textContent ?? "null")).toEqual(captured.preparation.reply.value.activities[0].inputs);
-	expect(JSON.parse(blocks[1].textContent ?? "null")).toEqual(
+	const request = within(result).getByText("request", { selector: "dt" }).nextElementSibling;
+	expect(JSON.parse(request?.textContent ?? "null")).toEqual(captured.preparation.inputs.request);
+	expect(JSON.parse(blocks[0].textContent ?? "null")).toEqual(
 		captured.preparation.reply.value.activities[0].effect_intent,
 	);
 	expect(
-		requests.every((request) => ["catalog", "list_drafts", "templates", "preview"].includes(String(request.action))),
+		requests.every((request) =>
+			["catalog", "list_drafts", "list_runs", "templates", "preview"].includes(String(request.action)),
+		),
 	).toBe(true);
 });
 
 it("applies the actual admitted subflow and rejects its incompatible typed mapping before replacing the graph", async () => {
 	render(() => <NeutralDesigner project={captured.project} />);
-	await waitFor(() => expect(screen.getByRole("button", { name: "Save neutral draft" })).not.toBeDisabled());
+	await waitFor(() => expect(screen.getByRole("button", { name: "Save draft" })).not.toBeDisabled());
+	fireEvent.click(screen.getByRole("tab", { name: "Advanced" }));
+	fireEvent.click(screen.getByRole("button", { name: "Definition JSON" }));
 	const editor = screen.getByLabelText("Neutral definition JSON");
-	fireEvent.change(editor, { target: { value: JSON.stringify(captured.subflow.valid.definition) } });
+	fireEvent.input(editor, { target: { value: JSON.stringify(captured.subflow.valid.definition) } });
+	fireEvent.click(screen.getByRole("button", { name: "Apply" }));
 	await waitFor(() =>
 		expect(JSON.parse((editor as HTMLTextAreaElement).value)).toEqual(captured.subflow.valid.definition),
 	);
-	await waitFor(() => expect(screen.getByRole("button", { name: "Save neutral draft" })).not.toBeDisabled());
-	fireEvent.change(editor, { target: { value: JSON.stringify(captured.subflow.invalid.definition) } });
+	await waitFor(() => expect(screen.getByRole("button", { name: "Save draft" })).not.toBeDisabled());
+	fireEvent.input(editor, { target: { value: JSON.stringify(captured.subflow.invalid.definition) } });
+	fireEvent.click(screen.getByRole("button", { name: "Apply" }));
 	expect(await screen.findByRole("alert")).toHaveTextContent("binding.value: incompatible constant");
-	await waitFor(() => expect(screen.getByRole("button", { name: "Validate links and inputs" })).not.toBeDisabled());
-	fireEvent.click(screen.getByRole("button", { name: "Validate links and inputs" }));
+	await waitFor(() => expect(screen.getByRole("button", { name: "Validate" })).not.toBeDisabled());
+	fireEvent.click(screen.getByRole("button", { name: "Validate" }));
 	await waitFor(() => expect(requests.filter((request) => request.action === "validate")).toHaveLength(3));
 	expect(requests.filter((request) => request.action === "validate").map((request) => request.definition)).toEqual([
 		captured.subflow.valid.definition,
 		captured.subflow.invalid.definition,
 		captured.subflow.valid.definition,
 	]);
-	expect(screen.getByRole("button", { name: "Publish neutral draft" })).toBeDisabled();
+	expect(screen.getByRole("button", { name: "Publish" })).toBeDisabled();
 });
 
 it("renders the real correction contract and exact selected child without publication or mutable correction counters", async () => {
@@ -139,7 +147,6 @@ it("renders the real correction contract and exact selected child without public
 		return <CorrectionRegionEditor state={state} />;
 	}
 	render(() => <Sample />);
-	screen.getByText("Bounded correction region").closest("details")?.setAttribute("open", "");
 	await waitFor(() => expect(screen.getByLabelText("Correction region (JSON)")).not.toBeDisabled());
 	fireEvent.input(screen.getByLabelText("Correction region (JSON)"), {
 		target: { value: JSON.stringify(captured.correction_region.reply.value.region) },

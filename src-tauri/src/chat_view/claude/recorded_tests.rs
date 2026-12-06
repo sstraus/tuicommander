@@ -81,7 +81,7 @@ fn recorded_tool_results_keep_image_and_document_placeholders() {
         let updates = run(fixture);
         let result = updates
             .iter()
-            .find(|u| u["sessionUpdate"] == "tool_call_update")
+            .find(|u| u["sessionUpdate"] == "tool_call_update" && u.get("title").is_none())
             .expect("call completed");
         assert_eq!(result["status"], "completed", "{signature}");
         assert!(
@@ -110,7 +110,7 @@ fn recorded_model_fallback_is_a_card() {
     let updates = run(&fixture);
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0]["content"]["text"], "Model changed");
-    assert_eq!(updates[0]["_meta"]["ego"]["salience"], "card");
+    assert_eq!(updates[0]["_meta"]["it.straus.ego/salience"], "card");
 }
 
 // Catches: newer metadata pollutes unknown-row diagnostics; sidechain messages leak into the parent chat.
@@ -170,7 +170,7 @@ fn recorded_image_prompts_and_compaction_keep_their_conversation_role() {
             let updates = run(&fixture);
             assert_eq!(updates.len(), 1, "{shape}");
             assert_eq!(updates[0]["content"]["text"], "Conversation compacted");
-            assert_eq!(updates[0]["_meta"]["ego"]["salience"], "card");
+            assert_eq!(updates[0]["_meta"]["it.straus.ego/salience"], "card");
             summaries += 1;
         }
     }
@@ -189,25 +189,16 @@ fn recorded_queued_prompts_share_normal_prompt_safety() {
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .find(|r| r.pointer("/attachment/origin/kind") == Some(&json!("human")))
         .unwrap();
-    let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234567890";
-    let raw = format!("{secret} {}", "é".repeat(MAX_TEXT_CHARS));
+    // A deliberately invalid bearer value exercises redaction without a service key.
+    let sentinel = "not-a-real-credential";
+    let raw = format!("Bearer {sentinel} {}", "é".repeat(MAX_TEXT_CHARS));
     row["attachment"]["prompt"] = json!(raw);
     let updates = run(&row.to_string());
     assert_eq!(updates.len(), 1);
-    assert!(
-        !updates[0]["content"]["text"]
-            .as_str()
-            .unwrap()
-            .contains(secret)
-    );
-    assert_eq!(
-        updates[0]["content"]["text"]
-            .as_str()
-            .unwrap()
-            .chars()
-            .count(),
-        MAX_TEXT_CHARS
-    );
+    let projected = updates[0]["content"]["text"].as_str().unwrap();
+    assert!(projected.starts_with("[REDACTED] é"));
+    assert!(!projected.contains(sentinel));
+    assert_eq!(projected.chars().count(), MAX_TEXT_CHARS);
     for origin in [
         Value::Null,
         json!({"kind":"task-notification"}),

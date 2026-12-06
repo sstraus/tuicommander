@@ -6,9 +6,9 @@ use super::native_issue_service::{IssuePolicy, IssueProfile, IssueServices, Scop
 use super::native_issue_source::IssueSource;
 use super::neutral_effects::{EffectKey, EffectOutcome};
 use super::neutral_execution::{NeutralResult, NeutralStatus};
+use crate::github::Origin;
 use crate::github_pr_api::{PrApi, RepoApi};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,7 +63,12 @@ pub(super) async fn triage(
     request.validate()?;
     request.source.require(bound, key)?;
     let state = bound.context.current(None)?;
-    let api = RepoApi::resolve(&state, &bound.context.workspace_path().to_string_lossy()).await?;
+    let api = RepoApi::resolve(
+        &state,
+        &bound.context.workspace_path().to_string_lossy(),
+        Origin::background("workflow.native_issue_triage.triage"),
+    )
+    .await?;
     if api.account.id != request.source.account
         || format!("{}/{}", api.owner, api.repo).to_ascii_lowercase() != request.source.repository
     {
@@ -84,11 +89,7 @@ pub(super) async fn triage_with(
     request.source.require(bound, key)?;
     owned(bound, key, "native.issue.triage", request)?;
     let issue = api
-        .rest(
-            "GET",
-            &format!("issues/{}", request.source.number),
-            Value::Null,
-        )
+        .read_current(&format!("issues/{}", request.source.number))
         .await?;
     request.source.require_live(&issue)?;
     let assessment = services
@@ -98,8 +99,7 @@ pub(super) async fn triage_with(
             &IssueReadReceipt::new(request.source.clone(), issue),
             &request.profile,
         )
-        .await
-        .map_err(NativeFailure::Uncertain)?;
+        .await?;
     assessment.decision.validate()?;
     if assessment.source != request.source
         || assessment.profile != request.profile
@@ -112,11 +112,7 @@ pub(super) async fn triage_with(
     }
     // A model turn is not permission to publish requirements edited during it.
     let latest = api
-        .rest(
-            "GET",
-            &format!("issues/{}", request.source.number),
-            Value::Null,
-        )
+        .read_current(&format!("issues/{}", request.source.number))
         .await?;
     request.source.require_live(&latest)?;
     request.source.require(bound, key)?;

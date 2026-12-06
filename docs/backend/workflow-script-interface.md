@@ -31,6 +31,7 @@ object has these required fields; unknown fields are refused:
 | `stdout_bytes`, `stderr_bytes` | 1–1048575 each; larger captures fail |
 | `artifact_limit` | 0–64 named artifact output references |
 | `resources` | Up to 16 resolved resource names, each at most 4096 bytes |
+| `hold_resources_for_run` | Optional, default `false`; mutations only. The run keeps the claims from the first dispatch until the run ends, not only while the effect runs |
 | `environment_refs`, `secret_refs` | Combined maximum 32 environment-name-to-daemon-reference mappings; no literal values, no overlapping destinations |
 | `mutation` | Declares effect semantics, never a permission grant |
 | `retry` | `"never"`; no automatic replay or inferred idempotency |
@@ -48,6 +49,8 @@ The timeout stops the owned process tree. At most 1 MiB of serialized stdin and
 Environment references resolve immediately before entry and have nonempty
 values of at most 16384 bytes. The process starts with the command executor's
 existing limited daemon environment, execution PATH and explicit references.
+On Unix it also gets `TUIC_SOCKET` set to the IPC socket this TUIC process bound,
+so `tuic` inside a script reaches the same instance, never the default one.
 Only resolved secret-reference values use the shared capture redactor; ordinary
 environment-reference values remain unchanged in results and diagnostics. Neither
 reference map places resolved values in requests.
@@ -129,7 +132,8 @@ no adapter automatically retries or claims rollback.
 A read-only script (`mutation: false`) whose output is lost, for example by a
 restart between dispatch and result, ends in that uncertainty and then waits for an
 operator decision. The run raises one effect question on the dispatched effect:
-run the script again, or abandon the activity. This uses the existing effect
+run the script again, or abandon the activity. A `host.model` request without
+tools uses the same question. This uses the existing effect
 question and `Answer` action. "Run again" re-dispatches the original approved
 invocation under the same effect key (the dispatch count of the effect rises by one)
 and the new result completes the activity. "Abandon" fails the activity like any
@@ -161,3 +165,7 @@ comes from the published backend serializer. The targeted Rust test
 `published_custom_script_descriptor_matches_shared_renderer_fixture` checks
 that its complete wire value still matches. Capture provenance accompanies the
 fixture. Story 014 owns its rendering and visual verification.
+
+For an interactive agent, use the native [visible worker activity](workflows.md#visible-worker-activity)
+instead of spawning an agent from a script. Its managed launch and typed report
+remain bound to the workflow attempt across recovery.

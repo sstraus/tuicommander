@@ -138,6 +138,7 @@ Only `http://` and `https://` URLs are accepted. Other schemes (ftp, file, javas
 - Check the `Args` field for typos.
 - Use the error log (Cmd+Shift+E) to see the stderr output from the child process.
 - Note: the server cannot be respawned more than once every 5 seconds (rate limit).
+- A stdio server that exits after it was ready is restarted by the next tool call to it (within the same 5-second limit) or by the next 60-second health check, whichever comes first. A call inside the limit fails with `respawning too fast`; retry after a few seconds.
 
 ### Credential not found
 

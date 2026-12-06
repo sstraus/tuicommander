@@ -36,3 +36,26 @@ describe("randomId", () => {
 		expect(new Set(ids).size).toBeGreaterThan(1);
 	});
 });
+
+/// A bare `crypto.randomUUID()` throws on a plain-http LAN client, so a new call
+/// breaks only the remote and mobile clients nobody tests there.
+describe("frontend sources", () => {
+	it("generate client ids through randomId/randomUuid only", async () => {
+		const { readdirSync, readFileSync } = await import("node:fs");
+		const { join, relative } = await import("node:path");
+		const root = join(import.meta.dirname, "../..");
+		const offenders: string[] = [];
+		const walk = (directory: string) => {
+			for (const entry of readdirSync(directory, { withFileTypes: true })) {
+				const file = join(directory, entry.name);
+				if (entry.isDirectory()) {
+					if (entry.name !== "__tests__") walk(file);
+				} else if (/\.tsx?$/.test(entry.name) && file !== join(root, "utils/randomId.ts")) {
+					if (/crypto\.randomUUID\s*\(/.test(readFileSync(file, "utf8"))) offenders.push(relative(root, file));
+				}
+			}
+		};
+		walk(root);
+		expect(offenders).toEqual([]);
+	});
+});

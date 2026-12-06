@@ -6,7 +6,6 @@ vi.mock("../../../hooks/usePty", () => ({
 		createSession: vi.fn().mockResolvedValue("sess-toggle"),
 		resize: vi.fn(),
 		close: vi.fn(),
-		getKittyFlags: vi.fn().mockResolvedValue(0),
 	}),
 }));
 vi.mock("../../../transport", async (importOriginal) => ({
@@ -28,6 +27,7 @@ vi.mock("../../../components/Terminal/glyphCache", async (importOriginal) => ({
 const canvas = vi.hoisted(() => ({
 	focus: vi.fn(),
 	refresh: vi.fn(),
+	lostGrid: () => false,
 	searchClear: vi.fn(),
 	searchFind: vi.fn().mockResolvedValue({ index: 0, count: 1 }),
 	searchNext: vi.fn().mockReturnValue({ index: 0, count: 1 }),

@@ -76,6 +76,7 @@ impl NeutralHost for NativeHost {
                     resources: BTreeSet::new(),
                     approval: None,
                     model_tools: None,
+                    hold_resources_for_run: false,
                 });
             }
             if families::script_target(&invocation.descriptor) {
@@ -100,6 +101,7 @@ impl NeutralHost for NativeHost {
                     resources: BTreeSet::new(),
                     approval: Some(question),
                     model_tools: None,
+                    hold_resources_for_run: false,
                 });
             }
             return self
@@ -119,6 +121,7 @@ impl NeutralHost for NativeHost {
                     max_calls: 1,
                     max_concurrency: 1,
                 }),
+                hold_resources_for_run: false,
             });
         }
         if matches!(
@@ -126,6 +129,9 @@ impl NeutralHost for NativeHost {
             "native.review.bounded" | "native.correction.policy.assess"
         ) {
             super::super::native_review_policy::policy(&invocation.instance)?;
+        }
+        if invocation.descriptor.handler.name == super::super::native_worker::HANDLER {
+            return super::super::native_worker::prepare(invocation);
         }
         let mutation = matches!(
             invocation.descriptor.handler.name.as_str(),
@@ -146,7 +152,12 @@ impl NeutralHost for NativeHost {
             .and_then(|b| b.context.workspace.as_ref().map(|w| w.git_dir.clone()))
             .unwrap_or_else(|| invocation.publication.project.clone());
         let mut resources = BTreeSet::from([format!("native:workspace:{}", workspace)]);
-        let mut title = None;
+        let mut title =
+            if invocation.descriptor.handler.name == super::super::native_operator::HANDLER {
+                super::super::native_operator::request(&invocation.inputs)?.question
+            } else {
+                None
+            };
         if matches!(
             invocation.descriptor.handler.name.as_str(),
             "native.publication.github" | super::super::native_issue_publication::HANDLER
@@ -216,9 +227,13 @@ impl NeutralHost for NativeHost {
                 None
             },
             model_tools: None,
+            hold_resources_for_run: false,
         })
     }
     fn invoke_effect(&self, effect: NeutralEffect) -> ObservationFuture {
+        if super::super::native_worker::owns(&effect) {
+            return self.worker(effect, super::super::native_worker::Action::Launch);
+        }
         if matches!(
             effect.invocation.descriptor.handler.name.as_str(),
             "native.issue.triage" | "native.issue.handoff"
@@ -257,9 +272,10 @@ impl NeutralHost for NativeHost {
                 });
             }
             if families::script_target(&effect.invocation.descriptor) {
+                let instance_socket = self.instance_socket();
                 return Box::pin(async move {
                     let (bound, _) = prepared?;
-                    let adapter = Self::script(&bound)?;
+                    let adapter = Self::script_for(&bound, instance_socket)?;
                     tokio::task::spawn_blocking(move || {
                         bound
                             .context
@@ -294,6 +310,9 @@ impl NeutralHost for NativeHost {
     }
 
     fn reconcile(&self, effect: NeutralEffect) -> ObservationFuture {
+        if super::super::native_worker::owns(&effect) {
+            return self.worker(effect, super::super::native_worker::Action::Observe);
+        }
         if effect.invocation.descriptor.handler.name == super::super::native_operator::HANDLER {
             let binding = self.binding(&effect.invocation);
             return Box::pin(async move {
@@ -371,7 +390,7 @@ impl NeutralHost for NativeHost {
         if families::script_target(&effect.invocation.descriptor) {
             let adapter = self
                 .binding(&effect.invocation)
-                .and_then(|b| Self::script(&b));
+                .and_then(|b| self.script(&b));
             return Box::pin(async move { Ok(adapter?.reconcile(&effect)) });
         }
         if !self.native(&effect.invocation.descriptor)
@@ -394,20 +413,24 @@ impl NeutralHost for NativeHost {
         if !families::script_target(&effect.invocation.descriptor) {
             return Ok(());
         }
-        Self::script(&self.binding(&effect.invocation)?)?.original_stopped(effect)
+        self.script(&self.binding(&effect.invocation)?)?
+            .original_stopped(effect)
     }
 
     fn forget_original(&self, effect: &NeutralEffect) {
         if families::script_target(&effect.invocation.descriptor)
             && !effect.preparation.mutation
             && let Ok(bound) = self.binding(&effect.invocation)
-            && let Ok(adapter) = Self::script(&bound)
+            && let Ok(adapter) = self.script(&bound)
         {
             adapter.forget_original(effect);
         }
     }
 
     fn cancel(&self, effect: NeutralEffect) -> ObservationFuture {
+        if super::super::native_worker::owns(&effect) {
+            return self.worker(effect, super::super::native_worker::Action::Cancel);
+        }
         if effect.invocation.descriptor.handler.name == "native.issue.handoff" {
             return self.issue_observe(effect, true);
         }
@@ -419,7 +442,7 @@ impl NeutralHost for NativeHost {
         if families::script_target(&effect.invocation.descriptor) {
             let adapter = self
                 .binding(&effect.invocation)
-                .and_then(|b| Self::script(&b));
+                .and_then(|b| self.script(&b));
             return Box::pin(async move { Ok(adapter?.cancel(&effect)) });
         }
         if !self.native(&effect.invocation.descriptor)

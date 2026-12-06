@@ -65,7 +65,7 @@ it.each([
 	));
 	await Promise.resolve();
 	expect(container.querySelector("[data-tuic-answer]") !== null).toBe(answer);
-	if (text.includes("One")) expect(container.querySelector("[data-tuic-answer]")?.textContent).toBe("One 💬 two");
+	if (text.includes("One")) expect(container.querySelector("[data-tuic-answer]")?.textContent).toBe("One two");
 });
 
 // Catches: recovery working on a short synthetic line but dropping the original long answer.

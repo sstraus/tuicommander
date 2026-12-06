@@ -279,9 +279,7 @@ pub(super) fn render_mcp_instructions(
     // Keep inventory out of this cached prefix: it changes between handshakes.
     // The tools serve current peers and terminals when the caller needs them.
     out.push_str("## Multi-Agent Work\n\n");
-    if ctx.role == super::caller_role::CallerRole::ManagedChild {
-        out.push_str(super::caller_role::CHILD_MISSING_LINE);
-    } else if ctx.role == super::caller_role::CallerRole::Agent {
+    if ctx.role == super::caller_role::CallerRole::Agent {
         out.push_str(super::caller_role::AGENT_MISSING_LINE);
     } else if !launch_channel {
         out.push_str("- Delegate or parallelize via TUIC `agent action=spawn`/`launch`, not client-native subagents; peers stay visible, mailable and managed.\n");
@@ -418,12 +416,12 @@ pub(super) fn validate_mcp_repo_path(path: &str) -> Result<(), serde_json::Value
 pub(super) const SESSION_ACTIONS: &str = "list, create, submit, force_retry, input, output, resize, rename, keep_open, suspend, close, kill, pause, resume, status, wait, declare_worktree, help";
 pub(super) const WORKFLOW_ACTIONS: &str = "neutral";
 
-pub(super) const AGENT_ACTIONS: &str = "launch, spawn, register, list_peers, send, inbox, wait, subscribe, ack, unsubscribe, task_get, task_cancel, help";
-pub(super) const REPO_ACTIONS: &str = "list, add, active, status, branch_integrations, branch_integration, worktree_list, worktree_lifecycle, worktree_create, worktree_remove, orphan_cleanup_answer, branch_delete, progress_list, get_settings, set_settings, work_item, work_item_act, help";
+pub(super) const AGENT_ACTIONS: &str = "launch, spawn, list_run_configs, register, list_peers, send, inbox, wait, subscribe, ack, unsubscribe, task_get, task_cancel, help";
+pub(super) const REPO_ACTIONS: &str = "list, add, active, status, branch_integrations, branch_integration, worktree_list, worktree_lifecycle, worktree_create, worktree_remove, archived_list, archived_remove, orphan_cleanup_answer, branch_delete, progress_list, get_settings, set_settings, work_item, work_item_act, help";
 pub(super) const UI_ACTIONS: &str = "tab, toast, confirm, screenshot, design_start, design_stop, design_status, design_reload, design_navigate, design_screenshot, design_errors, design_eval, help";
 pub(super) const TASK_ACTIONS: &str = "get, cancel";
 pub(super) const DEBUG_ACTIONS: &str =
-    "agent_detection, logs, sessions, invoke_js, frame_workload_dump, help";
+    "agent_detection, logs, sessions, gateway, invoke_js, frame_workload_dump, help";
 pub(super) const VOICE_ACTIONS: &str = "speak, stop, status, help";
 pub(super) const REMOTE_ACTIONS: &str = "preview, update";
 
@@ -443,6 +441,7 @@ pub(super) const NATIVE_TOOL_SUMMARIES: &[(&str, &str)] = &[
         "Launch agents, exchange messages and track background outcomes.",
     ),
     ("remote", "Preview and deploy remote daemon updates."),
+    ("browser", "Read, click and fill pages in the Browser tab."),
     ("repo", "Inspect repositories and manage their worktrees."),
     ("story", "Read and update stories, plans and Ideas."),
     ("workflow", "Author, publish and run neutral workflows."),
@@ -530,6 +529,7 @@ fn native_reference_tool_definitions() -> serde_json::Value {
                 "input": { "type": "string", "description": "Non-empty command (action=submit) or raw text (action=input)" },
                 "pty_description": { "type": ["string", "null"], "description": "Short orchestrator-supplied description shown above the PTY (action=submit or input)" },
                 "special_key": { "type": "string", "description": "Special key: enter, tab, ctrl+c, ctrl+d, ctrl+z, ctrl+l, ctrl+a, ctrl+e, ctrl+k, ctrl+u, ctrl+w, ctrl+r, up, down, left, right, home, end, backspace, delete, escape (action=input)" },
+                "wait_ms": { "type": "integer", "minimum": 1, "maximum": 30000, "description": "action=input, shells only: after typing, wait until the terminal stops printing (or this many ms pass) and return the text it printed after the write as `output`, with `settled` and `truncated` (64 KiB). Saves a separate wait and output read." },
                 "rows": { "type": "integer", "description": "Terminal rows (action=create or resize)" },
                 "cols": { "type": "integer", "description": "Terminal cols (action=create or resize)" },
                 "shell": { "type": "string", "description": "Shell binary path (action=create)" },
@@ -545,13 +545,13 @@ fn native_reference_tool_definitions() -> serde_json::Value {
         },
         {
             "name": "agent",
-            "description": "Agent orchestration. Send to=orchestrator message=<text> reaches your registered coordinator; no list_peers needed.\n\nWorkflow:\n1. Managed PTYs auto-bind from $TUIC_SESSION. A headerless external caller calls register without tuic_session to receive an MCP-scoped UUID, or supplies an explicit stable UUID to reclaim it.\n2. Spawn: spawn name=worker prompt=<task> [agent_type=codex|gemini|...] → {session_id, name}.\n3. Wait: agent action=wait (new mail; omit since, the cursor is kept server-side) or session action=wait session_id=<id> until=idle|exited. Cheap blocking call — do NOT poll in a loop. Both cap at 300s: for work that runs longer, or across a reconnect, poll the spawn's task_id with agent action=task_get instead — the outcome is recorded even with nobody waiting.\n4. Send: send to=<peer> message=<text> [urgency=normal|urgent|interrupt]. Normal is the default; use urgent when the recipient must change course before its next step. Normal mail keeps the body in the inbox and may submit a payload-free idle wake. urgent (interrupt is an alias) interrupts a safe working Claude/Codex/ego, confirms idle, then submits the full message. It never falls back to busy Enter or an ordinary queue.\n5. Lifecycle notifications carry state only. Every worker must report task output or blockers with send; use session output only if a child anomalously failed to send.\n\nActions:\n- launch: One durable idempotent managed launch (loopback or authenticated caller). Requires idempotency_key, parent_session_id (registered peer), stable name, keep_open, workspace={existing_path} or {repo_path,branch,base_ref?}, and spawn={prompt,...spawn options}. Read a receipt with launch_id alone, or retry the identical request after a lost reply: the same launch_id/session_id returns, never another checkout or PTY. Conflicting key reuse errors explicitly. Receipt status=created|prompt_delivered|ready|blocked, prompt_delivery=queued|delivered|unknown and warm_artifacts are separate. Delivered proves argv handoff or PTY submission, not model acceptance; ready also requires native Ready-screen evidence. Interrupted uncertain creation blocks rather than spawning again; retain the handle and inspect the named resources. Model/account/brief policy remains caller-owned. Also POST /agents/launch and managed_agent_launch IPC, with identical validation.\n- spawn: Launch in new PTY (loopback or authenticated caller). Optional name is assigned before prompt delivery. Returns {session_id, name, task_id, poll_interval_ms, server_ts, parent_session_id?}.\n- task_get: Read a task_id owned by the spawning caller. Returns {task_id, status, status_message?, result?, error_detail?, poll_interval_ms}; optional fields are omitted. Status is working|input_required|completed|failed|cancelled; the last three are immutable. Poll no faster than poll_interval_ms. Outcomes survive client reconnects for up to 24h within this server process.\n- task_cancel: Mark an owned task_id cancelled (loopback or authenticated caller). Does NOT kill the PTY; use session action=kill for that. Already-final tasks return their unchanged status with cancelled=false.\n- wait: Block until new inbox mail. Not byte-bounded: byte_budget/continuation are rejected before mail consumption; use inbox for bounded payloads. Omit `since` — the server resumes from your last read position; pass it only to override (since=0 replays everything). Success inlines every retained fresh message (up to the 100-message inbox capacity) in chronological order. Every response carries next_since, timeout included. An active wait suppresses terminal wake.\n- register: Bind an external/headerless caller, or rename/set the repository path of an auto-bound managed peer. tuic_session is optional; omission generates a stable identity for this MCP connection. Reconnecting under a NEW uuid? Pass `replaces=<old_uuid>` or its inbox is stranded — the response reports superseded_identity, mail_migrated, and mail_stranded + identity_warning when the old identity still owns a live PTY (its mail is left alone). Check `terminal` in the response: false means no PTY notice can be typed into you; a subscribed ACP inbox can still notify you or wake idle ego. Otherwise consume mail with wait/inbox. Declare the orchestrator role with orchestrator=true and remove it with false; spawning a child never infers it, and omitting the field preserves the current role. The response reports mail_wake=managed_pty_lifecycle when a wake can reach you; external/headerless peers without a subscribed ACP inbox stay wait/inbox-only.\n- list_peers: Optional to scopes a recipient through the same resolver as send; compact=true returns identity, is_caller, state (unknown if absent), activity_age_ms (null if absent), and omitted_fields. List peers across the desktop mail hub and connected daemons. address is connection/peer_id (local/peer_id on the hub); connection_id selects one daemon. Returns tuic_session, name, orchestrator, is_caller (true only on your own row), plus alias and session_id for a peer that owns a live terminal. Optional: path filter. Absent fields are omitted.\n- send: Requires to/message. to=orchestrator selects registered roles in your parent chain, else a unique role sharing your registered path (all local roles if your path is unset); missing/multiple roles error. Other addresses reach local/remote peers. Use to=connection/peer_id or connection_id with a daemon-local address. The owning daemon performs inbox delivery and wake; replies return through the desktop hub. `to` accepts the peer's tuic_session, PTY id, or terminal alias. `urgency` is normal (default), urgent or interrupt (an alias for urgent). Urgent forces the same steering flow as Chat and Compose: interrupt, confirm idle, then submit the full message. `urgent_delivered` reports the completed input write or an owning waiter/subscribed ACP inbox, not model action; false adds `urgent_fallback_reason`. Failed forcing stays inbox-only, never a queued input. `delivered` and `delivery_path` describe the routing path; `recipient_state` appears only for a managed PTY. `turn_check: pending` marks mail from a parent to its idle child: when the child starts no turn and reads no mail within 20 s, the parent gets a `delivery_failed` notice with a reason. Urgent/interrupt sends Esc to a safe working Claude Code, Codex or ego, waits up to 5 seconds for confirmed idle, then submits the full message as one new input (including for an orchestrator). An already idle recipient needs no Esc. A dialog/approval or draft blocks both Esc and payload. Unsupported agents, no PTY and idle timeout stay inbox-only; no busy Enter or ordinary queue fallback. The result adds interrupt_delivered and interrupt_fallback_reason; delivery_path=interrupt_payload_and_inbox means the full input was written, not that the model acted. Interrupted tools can leave partial work; child processes may continue. An active waiter owns delivery and needs no interrupt.\n- inbox: Optional byte_budget=1024..65536 returns JSON-text chunks; the budget includes the compact page envelope, not MCP framing. Concatenate chunk values then parse JSON; continue with the opaque continuation and same action. Snapshots expire after 300s or cache eviction; errors require a fresh read. The server cursor advances only on the final chunk. Read up to 100 retained messages in FIFO order. Returns next_since and has_more; repeat while has_more is true. Optional: limit (default 100, max 100), since (omit to resume from the server-side cursor). On FIFO eviction, missed_count reports unread messages lost since the last inbox read.\n- subscribe: Create or resume a durable independent reader with subscription_id (1..64 ASCII letters/digits/_/-) and filter=actionable (default), all, exit or failure. Actionable excludes routine system lifecycle/idle traffic, not peer mail. A subscription does not consume legacy inbox or another reader.\n- inbox/wait with subscription_id: Return up to limit (1..100) matching journal messages, cursor, acknowledged_cursor, missed_count and has_more. No byte_budget/continuation; ACK then read has_more batches. Reads do not acknowledge. An unacknowledged batch is replayed unchanged while retained. wait returns only for matching mail or matching retention loss; routine traffic stays inside the server. For continuous event-driven delivery use GET /agent/subscriptions/{id}/events with your Mcp-Session-Id header, or over ACP subscribe to resource tuic://inbox/subscriptions/{id}.\n- ack: Acknowledge a processed subscription batch with subscription_id and its cursor. Acknowledged results never replay on reconnect under the same peer identity and subscription_id. Lost replies before ack can replay: deduplicate side effects by message id. Journal retains the newest 1000 messages per peer across restarts; missed_count counts matching unacknowledged evictions, not routine filtered events. since is legacy-only.\n- unsubscribe: Delete one subscription cursor; retained mail and other readers are unchanged.",
+            "description": "Agent orchestration. Send to=orchestrator message=<text> reaches your registered coordinator; no list_peers needed.\n\nWorkflow:\n1. Managed PTYs auto-bind from $TUIC_SESSION. A headerless external caller calls register without tuic_session to receive an MCP-scoped UUID, or supplies an explicit stable UUID to reclaim it.\n2. Spawn: spawn name=worker prompt=<task> [agent_type=codex|agy|...] → {session_id, name}.\n3. Wait: agent action=wait (new mail; omit since, the cursor is kept server-side) or session action=wait session_id=<id> until=idle|exited. Cheap blocking call — do NOT poll in a loop. Both cap at 300s: for work that runs longer, or across a reconnect, poll the spawn's task_id with agent action=task_get instead — the outcome is recorded even with nobody waiting.\n4. Send: send to=<peer> message=<text> [urgency=normal|urgent|interrupt]. Normal is the default; use urgent when the recipient must change course before its next step. Normal mail keeps the body in the inbox and may submit a payload-free idle wake. urgent (interrupt is an alias) interrupts a safe working Claude/ego, confirms idle, then submits the full message. It never falls back to busy Enter or an ordinary queue.\n5. Lifecycle notifications carry state only. Every worker must report task output or blockers with send; use session output only if a child anomalously failed to send.\n\nActions:\n- launch: One durable idempotent managed launch (loopback or authenticated caller). Requires idempotency_key, parent_session_id (registered peer), stable name, keep_open, workspace={existing_path} or {repo_path,branch,base_ref?}, and spawn={prompt,...spawn options}. Read a receipt with launch_id alone, or retry the identical request after a lost reply: the same launch_id/session_id returns, never another checkout or PTY. Conflicting key reuse errors explicitly. Receipt status=created|prompt_delivered|ready|blocked, prompt_delivery=queued|delivered|unknown and warm_artifacts are separate. Delivered proves argv handoff or PTY submission, not model acceptance; ready also requires native Ready-screen evidence. Interrupted uncertain creation blocks rather than spawning again; retain the handle and inspect the named resources. Model/account/brief policy remains caller-owned. Also POST /agents/launch and managed_agent_launch IPC, with identical validation.\n- spawn: Launch in new PTY (loopback or authenticated caller). Optional name is assigned before prompt delivery. Returns {session_id, name, task_id, poll_interval_ms, server_ts, parent_session_id?}.\n- task_get: Read a task_id owned by the spawning caller. Returns {task_id, status, status_message?, result?, error_detail?, poll_interval_ms}; optional fields are omitted. Status is working|input_required|completed|failed|cancelled; the last three are immutable. Poll no faster than poll_interval_ms. Outcomes survive client reconnects for up to 24h within this server process.\n- task_cancel: Mark an owned task_id cancelled (loopback or authenticated caller). Does NOT kill the PTY; use session action=kill for that. Already-final tasks return their unchanged status with cancelled=false.\n- wait: Block until new inbox mail. Not byte-bounded: byte_budget/continuation are rejected before mail consumption; use inbox for bounded payloads. Omit `since` — the server resumes from your last read position; pass it only to override (since=0 replays everything). Success inlines every retained fresh message (up to the 100-message inbox capacity) in chronological order. Every response carries next_since, timeout included. An active wait suppresses terminal wake.\n- register: Bind an external/headerless caller, or rename/set the repository path of an auto-bound managed peer. tuic_session is optional; omission generates a stable identity for this MCP connection. Reconnecting under a NEW uuid? Pass `replaces=<old_uuid>` or its inbox is stranded — the response reports superseded_identity, mail_migrated, and mail_stranded + identity_warning when the old identity still owns a live PTY (its mail is left alone). Check `terminal` in the response: false means no PTY notice can be typed into you; a subscribed ACP inbox can still notify you or wake idle ego. Otherwise consume mail with wait/inbox. Declare the orchestrator role with orchestrator=true and remove it with false; spawning a child never infers it, and omitting the field preserves the current role. The response reports mail_wake=managed_pty_lifecycle when a wake can reach you; Codex has a terminal but reports mail_wake=none. External/headerless peers without a subscribed ACP inbox stay wait/inbox-only.\n- list_peers: Optional to scopes a recipient through the same resolver as send; compact=true returns identity, is_caller, state (unknown if absent), activity_age_ms (null if absent), and omitted_fields. List peers across the desktop mail hub and connected daemons. address is connection/peer_id (local/peer_id on the hub); connection_id selects one daemon. Returns tuic_session, name, orchestrator, is_caller (true only on your own row), plus alias and session_id for a peer that owns a live terminal. Optional: path filter. Absent fields are omitted.\n- send: Requires to/message. to=orchestrator selects registered roles in your parent chain, else a unique role sharing your registered path (all local roles if your path is unset); missing/multiple roles error. Other addresses reach local/remote peers. Use to=connection/peer_id or connection_id with a daemon-local address. The owning daemon performs inbox delivery and wake; replies return through the desktop hub. `to` accepts the peer's tuic_session, PTY id, or terminal alias. `urgency` is normal (default), urgent or interrupt (an alias for urgent). Urgent forces the same steering flow as Chat and Compose: interrupt, confirm idle, then submit the full message. `urgent_delivered` reports the completed input write or an owning waiter/subscribed ACP inbox, not model action; false adds `urgent_fallback_reason`. Failed forcing stays inbox-only, never a queued input. `delivered` and `delivery_path` describe the routing path; `recipient_state` appears only for a managed PTY. `turn_check: pending` marks mail from a parent to its idle child: when the child starts no turn and reads no mail within 20 s, the parent gets a `delivery_failed` notice with a reason. Urgent/interrupt sends Esc to a safe working Claude Code or ego, waits up to 5 seconds for confirmed idle, then submits the full message as one new input (including for an orchestrator). An already idle recipient needs no Esc. A dialog/approval or draft blocks both Esc and payload. Codex mail stays inbox-only unless an active reader takes it; it never wakes or steers the PTY. Unsupported agents, no PTY and idle timeout stay inbox-only; no busy Enter or ordinary queue fallback. The result adds interrupt_delivered and interrupt_fallback_reason; delivery_path=interrupt_payload_and_inbox means the full input was written, not that the model acted. Interrupted tools can leave partial work; child processes may continue. An active waiter owns delivery and needs no interrupt.\n- inbox: Optional byte_budget=1024..65536 returns JSON-text chunks; the budget includes the compact page envelope, not MCP framing. Concatenate chunk values then parse JSON; continue with the opaque continuation and same action. Snapshots expire after 300s or cache eviction; errors require a fresh read. The server cursor advances only on the final chunk. Read up to 100 retained messages in FIFO order. Returns next_since and has_more; repeat while has_more is true. Optional: limit (default 100, max 100), since (omit to resume from the server-side cursor). On FIFO eviction, missed_count reports unread messages lost since the last inbox read.\n- subscribe: Create or resume a durable independent reader with subscription_id (1..64 ASCII letters/digits/_/-) and filter=actionable (default), all, exit or failure. Actionable excludes routine system lifecycle/idle traffic, not peer mail. A subscription does not consume legacy inbox or another reader.\n- inbox/wait with subscription_id: Return up to limit (1..100) matching journal messages, cursor, acknowledged_cursor, missed_count and has_more. No byte_budget/continuation; ACK then read has_more batches. Reads do not acknowledge. An unacknowledged batch is replayed unchanged while retained. wait returns only for matching mail or matching retention loss; routine traffic stays inside the server. For continuous event-driven delivery use GET /agent/subscriptions/{id}/events with your Mcp-Session-Id header, or over ACP subscribe to resource tuic://inbox/subscriptions/{id}.\n- ack: Acknowledge a processed subscription batch with subscription_id and its cursor. Acknowledged results never replay on reconnect under the same peer identity and subscription_id. Lost replies before ack can replay: deduplicate side effects by message id. Journal retains the newest 1000 messages per peer across restarts; missed_count counts matching unacknowledged evictions, not routine filtered events. since is legacy-only.\n- unsubscribe: Delete one subscription cursor; retained mail and other readers are unchanged.",
             "inputSchema": { "type": "object", "properties": {
                 "connection_id": { "type": "string", "description": "Remote connection qualifier (session list/output/submit; agent list_peers/send). Addresses also accept connection/id; local/id is the desktop hub." },
                 "compact": { "type": "boolean", "description": "Inventory only: identity, state, activity_age_ms and explicit omitted_fields." },
                 "byte_budget": { "type": "integer", "minimum":1024, "maximum":65536, "description": "Opt into byte-bounded JSON-text chunks (inbox/output). Includes the JSON page envelope, not MCP framing. Default on continuation: 4096." },
                 "continuation": { "type": "string", "description": "Opaque byte-budget page token; repeat with same action and target. Concatenate chunk values, then parse JSON. Expires after 300s or eviction." },
-                "action": { "type": "string", "description": "One of: launch, spawn, wait, register, list_peers, send, inbox, subscribe, ack, unsubscribe, task_get, task_cancel" },
+                "action": { "type": "string", "description": "One of: launch, spawn, list_run_configs, wait, register, list_peers, send, inbox, subscribe, ack, unsubscribe, task_get, task_cancel" },
                 "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 256, "description": "launch: stable retry key scoped to parent; do not change after a lost reply." },
                 "launch_id": { "type": "string", "description": "launch: read only a durable receipt by handle; omit all creation fields." },
                 "task_id": { "type": "string", "description": "Task handle returned by agent spawn (required for task_get/task_cancel)." },
@@ -567,7 +567,7 @@ fn native_reference_tool_definitions() -> serde_json::Value {
                 "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Child env overrides after run-config env; TUIC_SESSION/TUIC_PARENT stay protected (action=spawn)" },
                 "print_mode": { "type": "boolean", "description": "false (default): visible tab, observable via inbox; true: headless, no tab (action=spawn)" },
                 "output_format": { "type": "string", "description": "Output format, e.g. 'json' (action=spawn)" },
-                "agent_type": { "type": "string", "description": "Enabled run config name (checked first) or agent binary (claude, codex, ...); case-insensitive (action=spawn)" },
+                "agent_type": { "type": "string", "description": "Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive (action=spawn)" },
                 "binary_path": { "type": "string", "description": "Override agent binary path (action=spawn)" },
                 "args": { "type": "array", "items": { "type": "string" }, "description": "Extra CLI args after structured flags and agent defaults; scrollback follows per-agent prevent_alt_screen (action=spawn)." },
                 "rows": { "type": "integer", "description": "Terminal rows (action=spawn)" },
@@ -577,15 +577,15 @@ fn native_reference_tool_definitions() -> serde_json::Value {
                 "name": { "type": "string", "description": "Non-empty peer/session display name (optional for spawn/register; default 'agent')" },
                 "path": { "type": "string", "description": "Git repo root path (action=register optional, action=list_peers filter)" },
                 "orchestrator": { "type": "boolean", "description": "Enable or remove orchestrator inbox-only routing (action=register); omission keeps the role, spawning a child never infers it." },
-                "to": { "type": "string", "description": "Recipient (action=send, required): tuic_session UUID, PTY id, alias, unique short PTY-id prefix or unique display name" },
+                "to": { "type": "string", "description": "Recipient (action=send, required): tuic_session UUID, PTY id, alias, unique short PTY-id prefix, unique display name, or the workflow-worker address from the launch brief" },
                 "message": { "type": "string", "description": "Message content, max 64KB (action=send, required even with report)" },
                 "report": crate::agent_report::schema(),
-                "urgency": { "type": "string", "enum": ["normal", "urgent", "interrupt"], "description": "action=send: normal (default) keeps payloads in the inbox and uses safe idle wakes. urgent and interrupt force the same Esc, confirmed-idle (up to 5 s), full-message flow for Claude/Codex/ego. A refusal stays inbox-only; no busy Enter or queued fallback. See send for receipt fields." },
-                "capabilities": { "type": "array", "uniqueItems": true, "items": { "type": "string", "enum": crate::agent_capabilities::Capability::NAMES }, "description": "action=spawn (launch: spawn.capabilities): fixed set of the new agent; child default none, capped spawner grants only its own. children=spawn/launch; progress=progress tool; land/push/tag via git env TUIC_CAPABILITIES. Refusal: code=capability_denied, parent mailed once per capability." },
+                "urgency": { "type": "string", "enum": ["normal", "urgent", "interrupt"], "description": "action=send: normal (default), urgent or interrupt. The send description holds delivery behavior and receipt fields." },
+                "capabilities": { "type": "array", "uniqueItems": true, "items": { "type": "string", "enum": crate::agent_capabilities::Capability::NAMES }, "description": "action=spawn (launch: spawn.capabilities): omit it. operator=automation cutover/rollback and workflow approval answers; a child gets it only when named, and a capped spawner grants only its own." },
                 "keep_open": { "type": "boolean", "description": "launch: required explicit child lifetime; spawn: keep this child open; send: set or clear the recipient child's keep-open flag." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": crate::state::AGENT_INBOX_CAPACITY, "description": "Max inbox entries (action=inbox; default and maximum 100). Read again while has_more." },
                 "subscription_id": { "type":"string", "minLength":1, "maxLength":64, "pattern":"^[A-Za-z0-9_-]+$", "description":"Independent durable reader (subscribe, inbox, wait, ack, unsubscribe). Reuse the same peer identity and id on reconnect." },
-                "filter": { "type":"string", "enum":["actionable","all","exit","failure","report"], "description":"Immutable subscription filter; default actionable. Exit includes failed exits; failure includes nonzero exits and delivery failures; report has only TUIC child_report mail, one per task a child stopped without reporting." },
+                "filter": { "type":"string", "enum":["actionable","all","exit","failure","report","workflow"], "description":"Immutable subscription filter; default actionable. Exit includes failed exits; failure includes nonzero exits and delivery failures; report has only TUIC child_report mail, one per task a child stopped without reporting." },
                 "cursor": { "type":"integer", "minimum":0, "description":"Returned subscription batch cursor to acknowledge (ack only); not a legacy since timestamp." },
                 "since": { "type": "integer", "description": "Logical unix-millis cursor (action=inbox|wait). OMIT IT to resume from your last read; since=0 replays the whole inbox. Every wait/inbox reply carries next_since, even on timeout" }
             }, "required": ["action"] }
@@ -603,9 +603,9 @@ fn native_reference_tool_definitions() -> serde_json::Value {
         },
         {
             "name": "repo",
-            "description": "Repository and version control. Query workspace repos, their GitHub PR/CI status, and manage git worktrees.\n\nActions:\n- add: Register and activate an existing local directory. Requires absolute path. Persists a usable Git or shell workspace, preserves existing terminals/settings on repeat calls, and broadcasts repositories-changed. No desktop URL handler required; does not spawn a terminal. Returns ok, path, name, branch, is_git_repo, and an optional watcher warning.\n- list: Open repos with branch, dirty status, worktrees.\n- active: Focused repo path, branch, group.\n- status: Cross-repo GitHub PR and CI summary {path, branch, ahead, behind, open_prs, failing_ci}. Optional path limits it to that registered repo; an unregistered path is an error.\n- branch_integrations: Integration status and proof for every local branch, including worktree_paths. Requires path.\n- branch_integration: Same verdict for one branch. Requires path and branch. Returns tip, integrated, proof, archive_required, archived and archive_ref. Content-based proof requires an archive at that tip before deletion; unknown is never proof.\n- worktree_list: Worktrees for a repo. Requires path. Each entry includes lifecycle_status {commit_status: merged|unmerged|in_sync|unknown, dirty_files, removal_safety: safe|requires_force|unknown}, the same verdict worktree_lifecycle and the sidebar use.\n- worktree_lifecycle: Fresh safety, fingerprint and submodule commit counts. Requires path and branch.\n- worktree_create: Create a linked worktree. Requires path. Optional: branch, base_ref, spawn_session (starts a bare shell PTY, not an agent). Returns base_commit (resolved checkout commit before setup). An invalid base or an existing branch at a conflicting tip fails without resetting that branch. Refs and objects are shared with the parent; parent tracked changes are not copied. Git-ignored build directories warm in the background. Wait for warm_artifacts.status in worktree_list to become done or failed before installing dependencies or building.\n- worktree_remove: Remove worktree. Requires path and branch, or path and worktree_path for a detached checkout (must be clean, reachable and free of live sessions; force cannot remove dirty orphans).\n- orphan_cleanup_answer: Answer the pending orphan-removal dialog for path with decision=remove|keep; remove rechecks every worktree for uncommitted/untracked files and branch reachability.\n- branch_delete: Delete only a local branch with no checkout after proving its commits are integrated or preserved. Requires path and branch. Proof is in_sync, a merge proof, patch_equivalence, or archived (refs/archive/<branch> points at the exact tip; the response then carries archive_ref and the archive ref is kept). Refuses current/default branches, unmerged commits with no exact archive, and unsafe or changed refs; never touches a remote.\n- get_settings: Settings of one repository. Requires path. Returns settings (the repository's own values; null means inherit) and effective (own value, else the global repo default).\n- set_settings: Change repository settings. Requires path and settings, an object of only the keys to change (same schema as PUT /config/repo-settings; null restores the inherited default; unknown keys and path are refused). Other keys and repositories are untouched.\n- work_item: Read Tasks detail and comments. Omit the target for the caller worktree link, or pass reference {providerId,accountId,id}, url, or key with provider_id/account_id. Pass cursor from comments.nextCursor for another comment page (limit 1..100, default 50). All provider text is returned in an untrusted-content block. Requires a running frontend with the provider loaded.\n- work_item_act: Comment or transition through the Tasks provider. Requires mcp_work_item_writes=true (default false) and operation {kind:comment|transition,value:string}; transition values are provider action IDs, not labels. Uses the same target selection. A timed-out write may have completed: read before retrying.\n- progress_list: The project's journal, newest first, paged with total and nextCursor. Requires path. Optional input.blockedOnly, input.ptyId, input.limit (default 8, maximum 100), input.cursor (previous nextCursor). Record a NEW outcome with the `progress` tool, not here.",
+            "description": "Repository and version control. Query workspace repos, their GitHub PR/CI status, and manage git worktrees.\n\nActions:\n- add: Register and activate an existing local directory. Requires absolute path. Persists a usable Git or shell workspace, preserves existing terminals/settings on repeat calls, and broadcasts repositories-changed. No desktop URL handler required; does not spawn a terminal. Returns ok, path, name, branch, is_git_repo, and an optional watcher warning.\n- list: Open repos with branch, dirty status, worktrees.\n- active: Focused repo path, branch, group.\n- status: Cross-repo GitHub PR and CI summary {path, branch, ahead, behind, open_prs, failing_ci}. Optional path limits it to that registered repo; an unregistered path is an error.\n- branch_integrations: Integration status and proof for every local branch, including worktree_paths. Requires path.\n- branch_integration: Same verdict for one branch. Requires path and branch. Returns tip, integrated, proof, archive_required, archived and archive_ref. Content-based proof requires an archive at that tip before deletion; unknown is never proof.\n- worktree_list: Worktrees for a repo. Requires path. Each entry includes lifecycle_status {commit_status: merged|unmerged|in_sync|unknown, dirty_files, removal_safety: safe|requires_force|unknown}, the same verdict worktree_lifecycle and the sidebar use.\n- worktree_lifecycle: Fresh safety, fingerprint and submodule commit counts. Requires path and branch.\n- worktree_create: Create a linked worktree. Requires path. Optional: branch, base_ref, spawn_session (starts a bare shell PTY, not an agent). Returns base_commit (resolved checkout commit before setup). An invalid base or an existing branch at a conflicting tip fails without resetting that branch. Refs and objects are shared with the parent; parent tracked changes are not copied. Git-ignored build directories warm in the background. Wait for warm_artifacts.status in worktree_list to become done or failed before installing dependencies or building.\n- worktree_remove: Remove worktree. Requires path and branch, or path and worktree_path for a detached checkout (must be clean, reachable and free of live sessions; force cannot remove dirty orphans).\n- archived_list: Every checkout parked in __archived/ for path, with size_bytes, git status lines (ignored build output marked !!), changed_entries, ignored_entries and blocked (reason it must stay, or null).\n- archived_remove: Remove archived checkouts of path, keeping every branch and archive ref. Optional worktree_path removes one; without it, every listed archive. Rechecks each: changes, locks, live sessions and detached commits on no ref keep it. Ignored files never block. Returns removed and failed [{path, error}].\n- orphan_cleanup_answer: Answer the pending orphan-removal dialog for path with decision=remove|keep; remove rechecks every worktree for uncommitted/untracked files and branch reachability.\n- branch_delete: Delete only a local branch with no checkout after proving its commits are integrated or preserved. Requires path and branch. Proof is in_sync, a merge proof, patch_equivalence, or archived (refs/archive/<branch> points at the exact tip; the response then carries archive_ref and the archive ref is kept). Refuses current/default branches, unmerged commits with no exact archive, and unsafe or changed refs; never touches a remote.\n- get_settings: Settings of one repository. Requires path. Returns settings (the repository's own values; null means inherit) and effective (own value, else the global repo default).\n- set_settings: Change repository settings. Requires path and settings, an object of only the keys to change (same schema as PUT /config/repo-settings; null restores the inherited default; unknown keys and path are refused). Other keys and repositories are untouched.\n- work_item: Read Tasks detail and comments. Omit the target for the caller worktree link, or pass reference {providerId,accountId,id}, url, or key with provider_id/account_id. Pass cursor from comments.nextCursor for another comment page (limit 1..100, default 50). All provider text is returned in an untrusted-content block. Requires a running frontend with the provider loaded.\n- work_item_act: Comment or transition through the Tasks provider. Requires mcp_work_item_writes=true (default false) and operation {kind:comment|transition,value:string}; transition values are provider action IDs, not labels. Uses the same target selection. A timed-out write may have completed: read before retrying.\n- progress_list: The project's journal, newest first, paged with total and nextCursor. Requires path. Optional input.blockedOnly, input.ptyId, input.limit (default 8, maximum 100), input.cursor (previous nextCursor). Record a NEW outcome with the `progress` tool, not here.",
             "inputSchema": { "type": "object", "properties": {
-                "action": { "type": "string", "description": "One of: list, add, active, status, branch_integrations, branch_integration, worktree_list, worktree_lifecycle, worktree_create, worktree_remove, orphan_cleanup_answer, branch_delete, progress_list, get_settings, set_settings, work_item, work_item_act" },
+                "action": { "type": "string", "description": "One of: list, add, active, status, branch_integrations, branch_integration, worktree_list, worktree_lifecycle, worktree_create, worktree_remove, archived_list, archived_remove, orphan_cleanup_answer, branch_delete, progress_list, get_settings, set_settings, work_item, work_item_act" },
                 "path": { "type": "string", "description": "Absolute path to git repository (required for worktree_list, worktree_lifecycle, worktree_create, worktree_remove, branch_delete, progress_list, get_settings, set_settings; optional filter for status)" },
                 "reference": { "type": "object", "description": "WorkItemRef for work_item/work_item_act", "properties": {"providerId":{"type":"string"},"accountId":{"type":"string"},"id":{"type":"string"}}, "required":["providerId","accountId","id"], "additionalProperties":false },
                 "url": {"type":"string", "description":"Work-item URL resolved by the loaded plugin"},
@@ -619,8 +619,8 @@ fn native_reference_tool_definitions() -> serde_json::Value {
                 "delete_branch": { "type": "boolean", "description": "action=worktree_remove optional. Defaults to true unless force is true; an explicit true still requires branch safety proof." },
                 "override_lock": { "type": "boolean", "description": "action=worktree_remove optional, default false. Override a locked worktree only after explicit user confirmation." },
                 "expected_fingerprint": { "type": "string", "description": "action=worktree_remove: lifecycle fingerprint shown at force confirmation. Removal refuses if the worktree changed." },
-                "branch": { "type": "string", "description": "Local branch name (required for worktree_lifecycle, worktree_remove and branch_delete; optional for worktree_create)" },
-                "worktree_path": { "type": "string", "description": "action=worktree_remove: absolute path of a detached (orphan) checkout, instead of branch" },
+                "branch": { "type": "string", "description": "Local branch name (required for worktree_lifecycle, worktree_remove and branch_delete; for worktree_create, a descriptive name for the task, e.g. fix/<topic>; random if omitted)" },
+                "worktree_path": { "type": "string", "description": "action=worktree_remove: absolute path of a detached (orphan) checkout, instead of branch; action=archived_remove: the one archived checkout to remove" },
                 "settings": { "type": "object", "description": "action=set_settings: repository setting keys to change, e.g. {\"after_merge\":\"delete\"}; null restores the inherited default" },
                 "decision": { "type": "string", "description": "action=orphan_cleanup_answer: remove or keep the pending orphan cleanup for path" },
                 "base_ref": { "type": "string", "description": "Base ref to branch from, default HEAD (action=worktree_create)" },
@@ -637,13 +637,13 @@ fn native_reference_tool_definitions() -> serde_json::Value {
 
         {
             "name": "story",
-            "description": "Native stories, plans and Ideas of the calling session's project (bound managed terminal or live ACP origin). Arguments are one StoryAction: action plus its fields at the top level, no input envelope; unknown fields are rejected before effects. Actions: add_idea (text, optional source; repo is the calling project; source defaults to bound session), list_ideas (project plus global Ideas), update_idea (idea_id, text; project-owned only); Idea replies use type=idea or ideas and camelCase notes.json records; all writes publish ideas-changed and stale UI saves merge per id and field. Native plan actions: create_plan, update_plan (plan_id, expected_revision, patch={title?,source?}; atomic persisted revision check; changing source requires no running plan coordinator, finish or cancel it first; title-only/unchanged source allowed), list_plans (optional archived=true selects archived plans; default false), list_plan_sources, add_plan_source, get_plan, plan_state, plan_view, filtered_plan_view (plan_id and filter={visibility: all|open|closed, storyType: feature|fix|refactor|chore|task|null, untypedOnly: boolean, archived: boolean (default false)}; type and untypedOnly are mutually exclusive), project_story_view (archived_plans=false selects active plans; true selects archived plans only; same filter as filtered_plan_view; reply type=project_story_view with stories, visibleStoryIds and columns), summary, create_story, update_story, list_stories (plan_id; optional conjunctive state, priority=1..3, story_type, archived (default false; true selects archived stories); optional limit=1..100 and cursor; absent limit returns all filtered stories in id order, limited replies keep value as Story[] and add next_cursor when more matches remain; cursor is bound to plan and filters), get_story, available_transitions (story_id, expected_revision; read-only reply with revision and legal moves), transition_history, archive_story, unarchive_story, archive_plan, unarchive_plan (id and expected_revision; reversible, refused while claimed or run-owned), story_archive_history, plan_archive_history, add_note (story_id, expected_revision, nonblank text up to 16000 characters, optional receipts=[{runId,commandId}] up to 16 distinct persisted same-project/plan receipt references; backend actor/time/current subject revision, no story revision change, append-only), list_notes (story_id; append order), add_dependency, remove_dependency, claim and transition; actor identity is provenance and never restricts an action. update_story takes story_id, expected_revision and a camelCase patch for title, priority, fileScope, origin, storyType, problem, risk, ordered criteria and dependencies; only unclaimed backlog/ready stories without active run ownership may be amended; nullable storyType/problem/risk clear their fields, changed criteria are unchecked; remove_dependency remains administrative; add_dependency on a ready story moves it to backlog when its dependency is not done or lacks a required integration receipt; backend_status reads the repository story backend, its availability and provenance; set_backend and approve_connector change the backend and are refused to MCP callers (authenticated human UI only).",
+            "description": "Native stories, plans and Ideas of the calling session's project (bound managed terminal or live ACP origin). Arguments are one StoryAction: action plus its fields at the top level, no input envelope; unknown fields are rejected before effects. Actions: add_idea (text, optional source; repo is the calling project; source defaults to bound session), list_ideas (project plus global Ideas), update_idea (idea_id, text; project-owned only); Idea replies use type=idea or ideas and camelCase notes.json records; all writes publish ideas-changed and stale UI saves merge per id and field. Native plan actions: create_plan, update_plan (plan_id, expected_revision, patch={title?,source?}; atomic persisted revision check; changing source requires no running plan coordinator, finish or cancel it first; title-only/unchanged source allowed), list_plans (optional archived=true selects archived plans; default false), list_plan_sources, add_plan_source, get_plan, plan_state, plan_view, filtered_plan_view (plan_id and filter={visibility: all|open|closed, storyType: feature|fix|refactor|chore|task|null, untypedOnly: boolean, archived: boolean (default false)}; type and untypedOnly are mutually exclusive), project_story_view (archived_plans=false selects active plans; true selects archived plans only; same filter as filtered_plan_view; reply type=project_story_view with stories, visibleStoryIds and columns), summary, create_story, update_story, list_stories (plan_id; optional conjunctive state, priority=1..3, story_type, archived (default false; true selects archived stories); optional limit=1..100 and cursor; absent limit returns all filtered stories in id order, limited replies keep value as Story[] and add next_cursor when more matches remain; cursor is bound to plan and filters), get_story, available_transitions (story_id, expected_revision; read-only reply with revision and legal moves), transition_history, archive_story, unarchive_story, archive_plan, unarchive_plan (id and expected_revision; reversible, refused while claimed or run-owned), story_archive_history, plan_archive_history, add_note (story_id, expected_revision, nonblank text up to 16000 characters, optional receipts=[{runId,commandId}] up to 16 distinct persisted same-project/plan receipt references; backend actor/time/current subject revision, no story revision change, append-only), list_notes (story_id; append order), add_dependency, remove_dependency, claim and transition; actor identity is provenance and never restricts an action. update_story takes story_id, expected_revision and a camelCase patch for title, priority, fileScope, origin, storyType, problem, risk, ordered criteria and dependencies; only unclaimed backlog/ready stories without active run ownership may be amended; nullable storyType/problem/risk clear their fields, changed criteria are unchecked; remove_dependency remains administrative; add_dependency on a ready story moves it to backlog when its dependency is not done or lacks a required integration receipt; open_story_count returns {project,backend,generation,openCount} for open non-archived stories across all non-archived plans from the selected backend, with no content or fallback; backend_status reads the repository story backend, its availability and provenance; set_backend and approve_connector change the backend and are refused to MCP callers (authenticated human UI only).",
             "inputSchema": super::mcp_transport_ancillary::story_action_schema()
         },
 
         {
             "name": "workflow",
-            "description": "For stories, plans and Ideas use the story tool. Neutral workflows for the calling managed session: action=neutral with input=NeutralAction (drafts, publication, triggers, runs). The typed input rejects unknown fields before effects. Scheduled definitions remain in the separate automations tool.",
+            "description": "For stories, plans and Ideas use the story tool. Neutral workflows for the calling managed session. For the GitHub issue-to-plan creation guide, call action=help. To list built-in templates (no draft required), call action=neutral with input={action:templates}. Other neutral inputs cover drafts, publication, triggers and runs; unknown fields are rejected before effects. Scheduled definitions use automations.",
             "inputSchema": super::mcp_transport_ancillary::workflow_action_schema()
         },
 
@@ -652,11 +652,12 @@ fn native_reference_tool_definitions() -> serde_json::Value {
             // Claude Code defers MCP tools behind ToolSearch unless told not to;
             // a deferred `progress` is a tool Claude agents never call.
             "_meta": { "anthropic/alwaysLoad": true },
-            "description": "Managed children must not call this tool; send RESULT or BLOCKED to their parent with agent action=send to=<parent> message=<report>. Root sessions: record what happened, for the user who walked away. Mandatory: type=done when the work an `intent:` announced is finished, type=blocked when you stop and wait for the user because you cannot proceed without them. A blocked report marks your tab as waiting for an answer until the user replies or you report done. If you keep working while the user does something in parallel, report that with type=done, not blocked.",
+            "description": "Managed children must not call progress: mail RESULT/BLOCKED to your parent via agent action=send. Roots: record finished work (type=done) or ask a question you must stop for (type=blocked, marks the tab waiting). If work continues, report only finished outcomes, not a blocker. Also reply in chat with the outcome or blocker and next step.",
             "inputSchema": { "type": "object", "properties": {
+                "question": { "type": "object", "properties": { "kind": { "type": "string", "enum": ["yes_no"] } }, "required": ["kind"], "additionalProperties": false, "description": "Blocked only. Yes/No buttons for attributable reports; omit for free text. Replies arrive by agent mail." },
                 "type": { "type": "string", "enum": ["done", "blocked"] },
-                "text": { "type": "string", "maxLength": 500, "description": "Outcome, not implementation." },
-                "step": { "type": "string", "maxLength": 80, "description": "Optional free label — a crumb the human reads. Nothing is keyed on it." }
+                "text": { "type": "string", "maxLength": 500, "description": "Outcome or the exact question." },
+                "step": { "type": "string", "maxLength": 80, "description": "Optional display label, not an ID." }
             }, "required": ["type", "text"] }
         },
         {
@@ -691,7 +692,8 @@ fn native_reference_tool_definitions() -> serde_json::Value {
             "name": "debug",
             "description": "Diagnostics for TUICommander internals. action=help returns the full usage guide.",
             "inputSchema": { "type": "object", "properties": {
-                "action": { "type": "string", "description": "One of: agent_detection, logs, sessions, invoke_js, frame_workload_dump, help" },
+                "action": { "type": "string", "description": "One of: agent_detection, logs, sessions, gateway, invoke_js, frame_workload_dump, help" },
+                "reset": { "type": "boolean", "description": "Start a new metrics window after reading (action=gateway)" },
                 "session_id": { "type": "string", "description": "PTY session UUID (action=agent_detection, optional — omit for all)" },
                 "level": { "type": "string", "description": "Log level filter: debug, info, warn, error (action=logs)" },
                 "source": { "type": "string", "description": "Log source filter (action=logs)" },
@@ -710,6 +712,11 @@ fn native_reference_tool_definitions() -> serde_json::Value {
             }, "required": ["action"] }
         }
     ]);
+
+    #[cfg(feature = "desktop")]
+    defs.as_array_mut()
+        .expect("native tool array")
+        .push(crate::browser::mcp::tool_definition());
 
     for tool in defs.as_array_mut().expect("native tool array") {
         super::mcp_input_contract::complete_schema(tool);
@@ -751,22 +758,20 @@ pub(super) fn native_tool_help(name: &str) -> Option<serde_json::Value> {
         // The advertised schema leaves these notes out to stay within the search budget.
         help["typeNotes"] = serde_json::Value::Object(super::mcp_input_contract::type_notes(tool));
     }
+    if name == "workflow" {
+        help["creationGuide"] =
+            serde_json::json!(include_str!("../../../docs/user-guide/issue-to-plan.md"));
+    }
     Some(help)
 }
 
 /// Agent-facing action contracts. Field types and bounds remain in the schema.
 fn compact_native_description(name: &str) -> Option<&'static str> {
     Some(match name {
-        "session" => {
-            "PTY multiplexer (tmux): input=send-keys, output=capture-pane. help: full usage and response guide. All session_id actions accept PTY id, tuic_session, alias, unique short PTY prefix or unique display name; ambiguity errors.\nlist: local and connected remote inventory; optional session_id/compact. All active sessions and states in one call; never fan out per-session status calls. Optional fields are omitted, not null; background_work/standby only when true. completed requires a suggest marker.\ncreate: new PTY. submit: one non-empty command to a confirmed-idle managed agent; bounded receipt. Use one call; never split text and Enter; never poll after it. Never queues; partial composers, dialogs, busy agents, and older queued commands reject before writing. Acknowledgement means child terminal movement after Enter, not semantic application acceptance. composer_state (tracked InputLineBuffer, not application state). force_retry: submit /retry once only during ego provider recovery; never queues or retries automatically. input: Raw text/key compatibility surface. Send text and/or special_key; ok confirms PTY write only.\noutput: bounded retained terminal output; anomaly fallback only when a child failed to send its result, not normal orchestration. Tail hides empty composer/HUD; raw preserves it. Byte-budget chunks bound compact envelope bytes, not MCP framing; concatenate chunk values then parse JSON. Continue with same action/session and opaque token; expires after 300s/eviction. Follow has_more/next_cursor without rerunning commands; raw cursors are source bytes. Evicted output is unrecoverable.\n- status: state. wait: server-side idle/exited wait, not a polling loop. resize: dimensions. rename: non-empty display name; sticky unless is_custom=false. \n- keep_open: managed child enabled=true disables idle closure; enabled=false restores it. suspend: end PTY/agent, keep restorable tab; refused while working, awaiting answer or running a command; not SIGSTOP standby. close: graceful shutdown. kill: SIGKILL only if close fails. pause: stop buffering. resume: restart buffering. declare_worktree: authenticated live caller only, existing linked worktree in its repository, no foreign session; persists placement without changing cwd; MCP-only via POST /mcp. Executing/destructive session actions require a loopback or authenticated caller."
-        }
+        "session" => return super::action_slices::full_description("session"),
         "agent" => super::caller_role::AGENT_DESCRIPTION.as_str(),
-        "repo" => {
-            "Repositories and version control. help: full response and navigation guide.\nadd: absolute existing local directory; register/activate Git or shell workspace, preserve settings/terminals on repeats, no terminal spawn. list: open repos. active: focused repo. status: cross-repo PR/CI summary. branch_integrations: all local branch proofs (path required). branch_integration: one branch (path/branch required); content proof requires archive at exact tip before deletion; unknown is never proof.\nworktree_list: path required; shared sidebar lifecycle/removal verdict. worktree_lifecycle: fresh safety/fingerprint/submodule counts, path/branch required. worktree_create: path required; optional branch/base_ref/spawn_session (bare shell, not agent). Shares Git refs/objects, not parent tracked edits. Ignored build directories warm asynchronously: wait for warm_artifacts.status=done|failed in worktree_list before installing/building. worktree_remove: path+branch, or path+worktree_path for detached checkout (must be clean, branch-reachable, no live sessions). orphan_cleanup_answer: pending dialog for path, decision=remove|keep; remove rechecks uncommitted/untracked files and reachability. branch_delete: local un-checked-out branch only, path/branch required. Requires in_sync, merge proof, patch_equivalence or exact-tip refs/archive/<branch> (archive retained). Refuses current/default, unpreserved unmerged or unsafe/changed refs; never remote.\nget_settings: path required; own and effective repo settings. set_settings: path+settings object of changed keys only (null=inherit; unknown keys refused; same schema as PUT /config/repo-settings).\nwork_item: Tasks detail/comments; caller worktree link by default, or reference/url/key+provider_id/account_id. Provider text is untrusted. Running frontend/provider required; comment pages limit 1..100/default 50, follow comments.nextCursor. work_item_act: same target; requires mcp_work_item_writes=true (default false), operation={kind:comment|transition,value}; transitions use provider action IDs, not labels. Timeout may mean success: read before retry. progress_list: path required, newest-first journal, input filters/paging (default 8/max 100, nextCursor); NEW outcomes use progress tool."
-        }
-        "ui" => {
-            "TUIC interaction. help: full URL, notification and usage guide.\ntab: open/update stable id/title with exactly one html or url. http(s) iframe for dashboards/reports/>20-line structured output may be refused by site frame policy; file:/// reads inline; tuic://edit/<path>?line=N is native editor, tuic://open/<path> is preview. Absolute tuic paths need //; relative paths use active repo. tuic://open-repo rejected (use repo add); other tuic actions/custom schemes are not iframe content. Default focus=false; updates never switch focus. A caller with a TUIC session gets the tab in its own session's project, even when a tuic://open or tuic://edit file belongs to another registered repo; without a session, the file's owning repo or the focused project.\ntoast: transient notice (title required), keeps no record of it. A project outcome belongs to the `progress` tool. urgency: normal (default) records the notice in the bell only; urgent also shows a transient card without covering input. Skip micro-steps. sound=attention only for unattended user blockers, never progress; respects user audio settings.\nconfirm: confirm BEFORE destructive ops; proceed only if confirmed. All clients/mobile push, first answer wins, 300s expiry is refusal. Requires title except settings proposalId: backend redacted diff and human answer alone grant approval, never model title/message/confirmed. screenshot: panel WebP, requires id; screenshot to visually verify your rendered HTML, read returned path.\ndesign_start: bind a live terminal agent (session_id), optional browser/url; desktop host required, the browser extension loads automatically. design_status: list bindings for an armed caller. design_stop: stop the caller-bound repository (repo_path). design_reload: reload the reviewed tab (repo_path). design_navigate: open HTTP(S) url (repo_path); remote hosts require sidebar host consent. design_screenshot: reviewed-tab capture (repo_path). WebP (default, quality 25) for text and layout; quality 50+ for small glyphs and icons; PNG for pixel-exact detail. Optional format=webp|png, quality=1..100 (WebP only), max_long_edge pixels downsizes before encoding. Returns image, path, format, quality (null for PNG), bytes, mediaType and downscaled (over 512 KiB). Token cost follows pixel dimensions, not format or bytes (Claude: about 1,296 tokens per megapixel, capped at 1,568 standard / 4,784 high-res). design_errors: captured page errors (repo_path). design_eval: run script (repo_path), sidebar host consent required; next page via result_offset=next_offset. Design actions retain armed caller/repository checks and Design Mode capability denials."
-        }
+        "repo" => return super::action_slices::full_description("repo"),
+        "ui" => return super::action_slices::full_description("ui"),
         "voice" => {
             "Caller-bound hands-free speech, not application audio. help: full conversation/utterance guide. status: check first; if available is false reply in text. Mode notices come from TUICommander rather than from the user; off is final. The user can turn those notices off: absence proves nothing, status does. You do not choose the language or voice: write text in status.language. Speech supplements, never replaces normal reply.\nspeak: text required, max 2000 characters; supply status/notice turn to reject a stale reply, omission means now. Accepting a reply is NOT the same as the user hearing it: queued utterance_id is not heard; inspect status with that id; finished=heard to end, interrupted=user talked (normal), failed=never audible, unknown=too old. stop: immediately stop/drop queue and open new turn; use when reply is wrong."
         }
@@ -805,6 +810,7 @@ pub(super) fn meta_tool_definitions(state: &Arc<AppState>) -> serde_json::Value 
         "Find relevant TUICommander tools by natural-language query. Returns a BM25-ranked \
          list of tool names + one-line summaries, plus a complete top_schema when it fits \
          schema_byte_budget (default 16384 UTF-8 bytes, maximum 65536; 0 disables it). \
+         Multi-action tools come per action as `<tool>_<action>`; `schemas` adds related definitions. \
          Use top_schema directly; otherwise call `get_tool_schema` for the selected tool. A tool already on your \
          list, or one whose schema you fetched earlier on this connection, is callable \
          without searching for it again.\n\n\
@@ -970,7 +976,7 @@ fn voice_configured() -> bool {
 
 /// Apply the same native availability gate used at dispatch to every catalogue.
 pub(super) fn filtered_native_tools(state: &Arc<AppState>) -> Vec<serde_json::Value> {
-    filtered_native_tools_for_role(state, super::caller_role::CallerRole::Orchestrator)
+    filtered_native_tools_for_role(state, super::caller_role::CallerRole::Orchestrator, false)
 }
 
 /// The same catalogue, with the `agent` tool narrowed to the caller's role.
@@ -979,17 +985,22 @@ pub(super) fn filtered_native_tools_for_session(
     state: &Arc<AppState>,
     mcp_session_id: Option<&str>,
 ) -> Vec<serde_json::Value> {
-    filtered_native_tools_for_role(state, super::caller_role::resolve(state, mcp_session_id))
-        .into_iter()
-        .filter(|tool| {
-            super::tool_usage::lists(state, mcp_session_id, tool["name"].as_str().unwrap_or(""))
-        })
-        .collect()
+    filtered_native_tools_for_role(
+        state,
+        super::caller_role::resolve(state, mcp_session_id),
+        super::caller_role::workflow_mail_peer(state, mcp_session_id).is_some(),
+    )
+    .into_iter()
+    .filter(|tool| {
+        super::tool_usage::lists(state, mcp_session_id, tool["name"].as_str().unwrap_or(""))
+    })
+    .collect()
 }
 
 pub(super) fn filtered_native_tools_for_role(
     state: &Arc<AppState>,
     role: super::caller_role::CallerRole,
+    workflow_mail: bool,
 ) -> Vec<serde_json::Value> {
     let progress_tracking = state.config.read().progress_tracking;
     native_validation_tool_definitions()
@@ -1006,7 +1017,14 @@ pub(super) fn filtered_native_tools_for_role(
         })
         .filter_map(|mut tool| {
             let name = tool["name"].as_str().unwrap_or_default().to_owned();
-            super::caller_role::restrict_agent_tool(&mut tool, role);
+            super::caller_role::restrict_agent_tool(&mut tool, role, workflow_mail);
+            if name == "agent"
+                && role == super::caller_role::CallerRole::Orchestrator
+                && let Some(filters) =
+                    tool["inputSchema"]["properties"]["filter"]["enum"].as_array_mut()
+            {
+                filters.retain(|filter| filter != crate::mail_subscriptions::WORKFLOW_FILTER);
+            }
             if let Some(variants) = tool["inputSchema"]
                 .get_mut("oneOf")
                 .and_then(serde_json::Value::as_array_mut)
@@ -1084,6 +1102,7 @@ pub(super) fn merged_tool_definitions_for_mode(
         {
             tools.push(progress);
         }
+        tools.push(super::mcp_batch::tool_definition());
         return serde_json::Value::Array(tools);
     }
 
@@ -1094,6 +1113,7 @@ pub(super) fn merged_tool_definitions_for_mode(
         .upstream_registry
         .aggregated_tools_for_repo(allowed.as_deref());
     tools.extend(upstream_tools);
+    tools.push(super::mcp_batch::tool_definition());
 
     serde_json::Value::Array(tools)
 }
@@ -1119,11 +1139,11 @@ pub(super) fn searchable_tool_definitions(state: &Arc<AppState>) -> Vec<serde_js
 /// Called on startup and on every `mcp_tools_changed` signal (native tool
 /// toggle, upstream add/remove, upstream tools/list_changed).
 pub(crate) fn rebuild_tool_search_index(state: &Arc<AppState>) {
-    let tools = searchable_tool_definitions(state);
-    let generation = crate::tool_search::ToolSearchIndex::catalogue_generation(&tools);
+    let docs = super::action_slices::index_documents(&searchable_tool_definitions(state));
+    let generation = crate::tool_search::ToolSearchIndex::docs_generation(&docs);
     let mut index = state.mcp.tool_search_index.write();
     if index.generation() != generation {
-        *index = crate::tool_search::ToolSearchIndex::build(&tools);
+        *index = crate::tool_search::ToolSearchIndex::build_docs(docs);
     }
 }
 
@@ -1181,13 +1201,25 @@ pub(super) fn handle_search_tools_for_session(
     // the caller's role and state decide which native tools it may find.
     let native = filtered_native_tools_for_session(state, mcp_session_id);
     let registered = native_tool_definitions();
-    let available = |name: &str| {
-        !registered
-            .as_array()
-            .unwrap()
+    let available = |entry: &crate::tool_search::ToolEntry| {
+        let name = entry.name.as_str();
+        let Some(action) = entry.action.as_deref() else {
+            return !registered
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == name)
+                || native.iter().any(|tool| tool["name"] == name);
+        };
+        // An action entry exists only while the caller may use that action.
+        let Some((tool_name, _)) = super::action_slices::split_action_tool_name(name) else {
+            return false;
+        };
+        native
             .iter()
-            .any(|tool| tool["name"] == name)
-            || native.iter().any(|tool| tool["name"] == name)
+            .find(|tool| tool["name"] == tool_name)
+            .and_then(|tool| super::action_slices::action_slice(tool, action))
+            .is_some()
     };
     let mut results = index.search(query, 100);
     // These phrases request the story owner, not the workflow execution tool.
@@ -1202,34 +1234,94 @@ pub(super) fn handle_search_tools_for_session(
 
     let ranked: Vec<serde_json::Value> = results
         .iter()
-        .filter(|e| available(&e.name))
+        .filter(|e| available(e))
         .take(limit)
         .map(|e| serde_json::json!({ "name": e.name, "summary": e.summary }))
         .collect();
-    // Include one complete definition only: never truncate a schema into an
-    // unusable contract. The budget measures its serialized UTF-8 bytes.
+    // Never truncate a schema into an unusable contract: a definition fits whole
+    // or is left out. The budget measures serialized UTF-8 bytes.
     let budget = args["schema_byte_budget"]
         .as_u64()
         .unwrap_or(16384)
         .min(65536) as usize;
-    let top_schema = ranked
-        .first()
-        .and_then(|entry| entry["name"].as_str())
-        .and_then(|name| {
-            native
+    let definition = |entry: &crate::tool_search::ToolEntry| -> Option<serde_json::Value> {
+        let Some(action) = entry.action.as_deref() else {
+            return native
                 .iter()
-                .find(|tool| tool["name"] == name)
-                .or_else(|| index.get_schema(name))
-        })
-        .filter(|schema| serde_json::to_vec(schema).is_ok_and(|bytes| bytes.len() <= budget));
+                .find(|tool| tool["name"] == entry.name.as_str())
+                .or_else(|| index.get_schema(&entry.name))
+                .cloned();
+        };
+        let (tool_name, _) = super::action_slices::split_action_tool_name(&entry.name)?;
+        let tool = native.iter().find(|tool| tool["name"] == tool_name)?;
+        super::action_slices::action_slice(tool, action)
+    };
+    let fits = |schema: &serde_json::Value, budget: usize| {
+        serde_json::to_vec(schema).is_ok_and(|bytes| bytes.len() <= budget)
+    };
+    let shown: Vec<&crate::tool_search::ToolEntry> = results
+        .iter()
+        .copied()
+        .filter(|e| available(e))
+        .take(limit)
+        .collect();
+    let top_schema = shown
+        .first()
+        .and_then(|entry| definition(entry))
+        .filter(|schema| fits(schema, budget));
+    // A discovery round trip costs a whole model turn; a few more schemas cost a
+    // few KB. Ship what the next step usually needs: the top action's
+    // prerequisites, then the next action results, within a fixed cap.
+    let mut schemas = Vec::new();
+    if let Some(top) = &top_schema {
+        let mut room = budget.min(RELATED_SCHEMA_BYTES);
+        let mut seen = vec![top["name"].clone()];
+        let prerequisites = shown
+            .first()
+            .and_then(|entry| {
+                let action = entry.action.as_deref()?;
+                let (tool_name, _) = super::action_slices::split_action_tool_name(&entry.name)?;
+                let tool = native.iter().find(|tool| tool["name"] == tool_name)?;
+                Some(
+                    super::action_slices::prerequisites(tool_name, action)
+                        .iter()
+                        .filter_map(|needed| super::action_slices::action_slice(tool, needed))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .unwrap_or_default();
+        let following = shown
+            .iter()
+            .skip(1)
+            .filter(|entry| entry.action.is_some())
+            .take(RELATED_RESULTS)
+            .filter_map(|entry| definition(entry));
+        for schema in prerequisites.into_iter().chain(following) {
+            let size = serde_json::to_vec(&schema).map_or(usize::MAX, |bytes| bytes.len());
+            if seen.contains(&schema["name"]) || size > room {
+                continue;
+            }
+            room -= size;
+            seen.push(schema["name"].clone());
+            schemas.push(schema);
+        }
+    }
     let mut response = serde_json::json!({
         "results": ranked, "count": ranked.len(), "catalogue_generation": index.generation()
     });
     if let Some(schema) = top_schema {
-        response["top_schema"] = schema.clone();
+        response["top_schema"] = schema;
+    }
+    if !schemas.is_empty() {
+        response["schemas"] = serde_json::Value::Array(schemas);
     }
     response
 }
+
+/// Byte cap for the schemas a search adds after `top_schema`.
+const RELATED_SCHEMA_BYTES: usize = 8 * 1024;
+/// How many further action results a search may add complete schemas for.
+const RELATED_RESULTS: usize = 2;
 
 /// Handle `get_tool_schema` meta-tool — exact-name lookup of a tool's full definition.
 #[cfg(test)]
@@ -1254,14 +1346,34 @@ pub(super) fn handle_get_tool_schema_for_session(
         }
     };
 
+    // `<tool>_<action>` names one action of a multi-action native tool.
+    if let Some((native_name, action)) = super::action_slices::split_action_tool_name(tool_name) {
+        return filtered_native_tools_for_session(state, mcp_session_id)
+            .into_iter()
+            .find(|tool| tool["name"] == native_name)
+            .and_then(|tool| super::action_slices::action_slice(&tool, action))
+            .unwrap_or_else(|| serde_json::json!({"error": format!("Tool '{tool_name}' not found or not available to this caller. Use search_tools to discover available tools.")}));
+    }
+
     if native_tool_definitions()
         .as_array()
         .unwrap()
         .iter()
         .any(|tool| tool["name"] == tool_name)
     {
-        return filtered_native_tools_for_session(state, mcp_session_id).into_iter().find(|tool| tool["name"] == tool_name)
-            .unwrap_or_else(|| serde_json::json!({"error": format!("Tool '{tool_name}' not found. Use search_tools to discover available tools.")}));
+        let tool = filtered_native_tools_for_session(state, mcp_session_id)
+            .into_iter()
+            .find(|tool| tool["name"] == tool_name);
+        let action = args["action"]
+            .as_str()
+            .filter(|action| !action.trim().is_empty());
+        return match (tool, action) {
+            (None, _) => serde_json::json!({"error": format!("Tool '{tool_name}' not found. Use search_tools to discover available tools.")}),
+            (Some(tool), Some(action)) if super::action_slices::SLICED_TOOLS.contains(&tool_name) => {
+                super::action_slices::action_slice(&tool, action).unwrap_or_else(|| serde_json::json!({"error": format!("Action '{action}' of tool '{tool_name}' is not available to this caller. Use search_tools to discover available actions.")}))
+            }
+            (Some(tool), _) => tool,
+        };
     }
     let index = state.mcp.tool_search_index.read();
 
@@ -1298,6 +1410,11 @@ pub(super) async fn handle_call_tool(
 
     // Block recursive meta-tool invocation — meta-tools are invoked directly,
     // not routed through call_tool.
+    if tool_name == super::mcp_batch::BATCH_TOOL_NAME {
+        return serde_json::json!({
+            "error": "call_tool cannot invoke batch; call batch directly"
+        });
+    }
     if META_TOOL_NAMES.contains(&tool_name.as_str()) {
         return serde_json::json!({
             "error": format!(
@@ -1307,10 +1424,33 @@ pub(super) async fn handle_call_tool(
         });
     }
 
-    let tool_args = args
+    let mut tool_args = args
         .get("arguments")
         .cloned()
         .unwrap_or(serde_json::json!({}));
+
+    // `<tool>_<action>` dispatches to the native tool with that action. The
+    // handler and its complete validator decide whether the action exists.
+    let mut tool_name = tool_name;
+    if let Some((native_name, action)) = super::action_slices::split_action_tool_name(&tool_name)
+        .map(|(native_name, action)| (native_name, action.to_owned()))
+    {
+        let action = action.as_str();
+        match tool_args.get("action").and_then(serde_json::Value::as_str) {
+            Some(given) if given != action => {
+                return serde_json::json!({
+                    "error": format!("'{tool_name}' is action '{action}'; arguments.action '{given}' conflicts. Omit action or call '{native_name}_{given}'."),
+                    "code": "invalid_arguments", "effect": "not_started", "retryable": false
+                });
+            }
+            _ => {}
+        }
+        if !tool_args.is_object() {
+            tool_args = serde_json::json!({});
+        }
+        tool_args["action"] = serde_json::json!(action);
+        tool_name = native_name.to_owned();
+    }
 
     let is_upstream = tool_name.contains("__");
     if is_upstream {
@@ -1318,7 +1458,11 @@ pub(super) async fn handle_call_tool(
         match state
             .mcp
             .upstream_registry
-            .proxy_tool_call_for_repo(&tool_name, tool_args, allowed.as_deref())
+            .proxy_tool_call_for_repo(
+                &tool_name,
+                std::borrow::Cow::Owned(tool_args),
+                allowed.as_deref(),
+            )
             .await
         {
             Ok(v) => mark_upstream_tool_result(v),
