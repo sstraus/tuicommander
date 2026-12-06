@@ -492,6 +492,231 @@ fn saved_run_output_reads_history_and_screen_independently_of_viewport() {
     );
 }
 
+/// A completed `close_on_finish` run whose live PTY `run-tab` (peer identity
+/// `run-peer`) parents the live managed child `child-tab`.
+#[cfg(unix)]
+struct DeferredClose {
+    _dir: tempfile::TempDir,
+    _config: Box<dyn std::any::Any>,
+    owner: RunOwner,
+    run: AutomationRun,
+    state: std::sync::Arc<crate::state::AppState>,
+    events: crate::app_event_bus::AppEventReceiver,
+}
+
+#[cfg(unix)]
+impl DeferredClose {
+    fn completed_with_live_child() -> Self {
+        let (dir, owner, original) = setup();
+        let config: Box<dyn std::any::Any> = Box::new(crate::config::set_config_dir_override(
+            dir.path().to_owned(),
+        ));
+        let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state_in(
+            dir.path(),
+        ));
+        let project = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut definition = original.definition.clone();
+        definition.id = "deferred-close".into();
+        definition.close_on_finish = true;
+        let run = owner
+            .store()
+            .reserve(&definition, RunTrigger::Manual, 100)
+            .unwrap()
+            .unwrap();
+        owner.store().claim_dispatch(&run.id, 150).unwrap().unwrap();
+        owner
+            .store()
+            .transition(
+                &run.id,
+                RunStatus::Running,
+                RunDetails {
+                    session_id: Some("run-tab".into()),
+                    workspace: Some(project.clone()),
+                    ..Default::default()
+                },
+                200,
+            )
+            .unwrap();
+        for session in ["run-tab", "child-tab"] {
+            crate::test_support::insert_recording_session(&state, session);
+            crate::test_support::agent_session(&state, session, crate::pty::SHELL_IDLE);
+            // Every real session has a terminal buffer; session close keys its
+            // SessionClosed notification on it.
+            state.grid.vt_log_buffers.insert(
+                session.into(),
+                parking_lot::Mutex::new(crate::state::VtLogBuffer::new(24, 80, 100)),
+            );
+        }
+        // The child names its parent by the run's `$TUIC_SESSION`, not its PTY key.
+        state.bind_live_pty("run-peer", "run-tab");
+        state
+            .session_maps
+            .session_parent
+            .insert("child-tab".into(), "run-peer".into());
+        crate::progress::ProgressStore::open()
+            .unwrap()
+            .record_for_pty(
+                &project,
+                &crate::progress::NewProgressEntry {
+                    kind: crate::progress::ProgressKind::Done,
+                    text: "triage done".into(),
+                    step: None,
+                    agent_name: None,
+                },
+                Some("run-tab"),
+            )
+            .unwrap();
+        let events = state.event_bus.subscribe();
+        let mut fixture = Self {
+            _dir: dir,
+            _config: config,
+            owner,
+            run,
+            state,
+            events,
+        };
+        fixture.reconcile();
+        assert_eq!(
+            fixture.owner.store().get(&fixture.run.id).unwrap().status,
+            RunStatus::Completed
+        );
+        fixture
+    }
+
+    fn reconcile(&mut self) {
+        reconcile(self.owner.store(), &NativeCompletion(&self.state), 300).unwrap();
+    }
+
+    fn exit_child(&mut self) {
+        crate::pty::close_pty_core(&self.state, "child-tab", false);
+        assert!(!self.state.session_maps.sessions.contains_key("child-tab"));
+    }
+
+    /// The run tab closed through the session-close path since the last call.
+    fn run_tab_closed(&mut self) -> bool {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let mut closed = false;
+        loop {
+            match self.events.try_recv() {
+                Ok(AppEvent::SessionClosed { session_id, .. }) => {
+                    closed |= session_id == "run-tab";
+                }
+                Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        let live = self.state.session_maps.sessions.contains_key("run-tab");
+        assert_eq!(
+            closed, !live,
+            "SessionClosed seen={closed} but run-tab live={live}"
+        );
+        closed
+    }
+
+    fn mail(&self, id: &str, timestamp: u64) -> u64 {
+        self.state.push_agent_inbox(
+            "run-peer",
+            crate::state::AgentMessage {
+                id: id.into(),
+                from_tuic_session: "child-tab".into(),
+                from_name: "child".into(),
+                content: "RESULT: done".into(),
+                timestamp,
+                report: None,
+                delivered_via_channel: false,
+            },
+        )
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DeferredClose {
+    fn drop(&mut self) {
+        for session in ["run-tab", "child-tab"] {
+            if self.state.session_maps.sessions.contains_key(session) {
+                crate::pty::close_pty_core(&self.state, session, false);
+            }
+        }
+    }
+}
+
+// Catches: a completed opted-in run closes while its managed child still has to
+// report, or never closes after the child exits.
+#[cfg(unix)]
+#[test]
+fn completed_close_on_finish_run_waits_for_live_child_then_closes() {
+    let mut run = DeferredClose::completed_with_live_child();
+    assert!(
+        !run.run_tab_closed(),
+        "the run tab closed while its child still had to report"
+    );
+    run.reconcile();
+    assert!(
+        !run.run_tab_closed(),
+        "a later wake closed it with the child alive"
+    );
+    run.exit_child();
+    run.reconcile();
+    assert!(
+        run.run_tab_closed(),
+        "the run tab stayed open after its last child exited"
+    );
+    assert!(
+        run.state.automation_runtime.deferred_closes().is_empty(),
+        "a settled deferred close must not stay pending"
+    );
+}
+
+// Catches: the deferred close closing a session a human or coordinator took over.
+#[cfg(unix)]
+#[test]
+fn deferred_close_never_closes_a_run_session_taken_over_after_completion() {
+    let mut run = DeferredClose::completed_with_live_child();
+    crate::pty::record_submitted_line(&run.state, "run-tab", "keep working here".into(), -1);
+    crate::test_support::agent_session(&run.state, "run-tab", crate::pty::SHELL_IDLE);
+    run.exit_child();
+    run.reconcile();
+    run.reconcile();
+    assert!(!run.run_tab_closed(), "a taken-over run session was closed");
+    assert_eq!(run.state.automation_runtime.deferred_closes(), vec![]);
+}
+
+// Catches: closing while the run agent is still busy or still owes a read of a
+// child's RESULT, or a TUIC lifecycle notice keeping the tab open for ever.
+#[cfg(unix)]
+#[test]
+fn deferred_close_waits_for_idle_agent_and_read_peer_mail() {
+    let mut run = DeferredClose::completed_with_live_child();
+    let result = run.mail("peer-result", 10);
+    run.mail(
+        &format!("{}child-tab-exit", crate::state::LIFECYCLE_MSG_ID_PREFIX),
+        20,
+    );
+    crate::test_support::agent_session(&run.state, "run-tab", crate::pty::SHELL_BUSY);
+    run.exit_child();
+    run.reconcile();
+    assert!(!run.run_tab_closed(), "closed while the run agent was busy");
+    crate::test_support::agent_session(&run.state, "run-tab", crate::pty::SHELL_IDLE);
+    run.reconcile();
+    assert!(
+        !run.run_tab_closed(),
+        "closed with the child's RESULT unread"
+    );
+    run.state
+        .agent_read_cursor
+        .insert("run-peer".into(), result);
+    run.reconcile();
+    assert!(
+        run.run_tab_closed(),
+        "an unread lifecycle notice kept the run tab open"
+    );
+}
+
 // Catches: closing failed/unknown/needs-you runs, closing sibling tabs, or changing the default.
 #[test]
 fn close_on_finish_closes_only_confirmed_opted_in_run_tab() {

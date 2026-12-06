@@ -3,6 +3,7 @@ use crate::{
     github_pr_actions::{self as actions, PrAction},
     github_pr_api::RepoApi,
     github_review_threads as reviews,
+    provider_gateway::contracts::Origin,
     state::AppState,
     work_items::model::WorkItemRef,
 };
@@ -90,6 +91,7 @@ pub(crate) async fn execute(
         token,
         owner,
         repo,
+        origin: Origin::visible("plugin_github.dispatch"),
     };
     dispatch(&api, api.variables(number), number, request).await
 }

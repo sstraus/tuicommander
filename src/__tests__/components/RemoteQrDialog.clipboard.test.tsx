@@ -8,9 +8,6 @@ const h = vi.hoisted(() => ({
 
 vi.mock("../../transport", () => ({ rpc: h.rpc }));
 vi.mock("../../utils/clipboard", () => ({ writeClipboard: h.writeClipboard }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-}));
 vi.mock("qrcode", () => ({ default: { toDataURL: vi.fn().mockResolvedValue("data:image/png;base64,fakeqr") } }));
 
 import { RemoteQrDialog } from "../../components/RemoteQrDialog/RemoteQrDialog";

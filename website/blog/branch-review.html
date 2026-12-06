@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Reviewing a whole branch, not just what’s uncommitted — TUICommander Blog</title>
+  <meta name="description" content="The All Changes view now has a scope selector: Uncommitted, Branch vs base, or a commit range. Plus tab drag-to-split and a new-tab menu that puts the agents you use on this branch first." />
+
+  <meta property="og:title" content="Reviewing a whole branch, not just what’s uncommitted — TUICommander" />
+  <meta property="og:description" content="The All Changes view now has a scope selector: Uncommitted, Branch vs base, or a commit range. Plus tab drag-to-split and a new-tab menu that puts the agents you use on this branch first." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/branch-review.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-22">November 22, 2026</time>
+      <h1>Reviewing a whole branch, not just what’s uncommitted</h1>
+      <p class="blog-post-summary">The All Changes view now has a scope selector: Uncommitted, Branch vs base, or a commit range. Plus tab drag-to-split and a new-tab menu that puts the agents you use on this branch first.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>The agent committed, and the diff went empty</h2>
+      <p>An agent works on a branch, commits as it goes, and finishes. You open the diff view to review its work, and there is nothing to see: everything is already committed. The view only knew about uncommitted changes.</p>
+      <p>The review question is almost never “what is uncommitted?”. It is “what does this branch change compared to where it started?”.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>A scope for the All Changes view</h2>
+      <p>The All Changes view (the “All files” diff mode, which shows every changed file in one scroll) now has a scope selector with three choices:</p>
+      <ul>
+        <li><strong>Uncommitted</strong> shows the working tree, each file once, also when it is partly staged.</li>
+        <li><strong>Branch vs base</strong> shows everything the branch changed relative to its base. On a feature branch the view opens here.</li>
+        <li><strong>Commit / range</strong> shows one commit, or a Shift-click range, against the first parent.</li>
+      </ul>
+      <p>The base is the branch’s stored base if it has one, otherwise the local default branch. You can change it for the session only. An <strong>Include uncommitted</strong> switch, off by default, adds the working tree on top of the branch diff, so you can review the committed work and what the agent is still editing in one pass.</p>
+      <p>The diff HTTP routes accept the same scopes, as <code>base:</code>, <code>base-uncommitted:</code> and <code>range:</code>.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Review next to the agent: drag to split</h2>
+      <p>Reviewing is easier when the diff and the agent are side by side. Drag a tab from the tab bar, or from a pane’s tab strip, onto the left, right, top or bottom edge of the terminal area or of a pane. A highlight shows which half the tab will take, and the pane splits in half with the tab on that side. Dropping on the middle of a pane moves the tab into it. A pane that loses its last tab closes. When a pane cannot split again, its edges act like its center.</p>
+      <p>A typical layout is the agent’s terminal on one side and All Changes on the other, with Branch vs base selected.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>The <code>+</code> menu knows the branch</h2>
+      <p>The tab-bar <code>+</code> opens the agent launch menu. It is now ranked by how often each agent is used on that branch, falling back to the repository, and shows agent icons, larger rows and a check on the default. Alt/Option-click, or Cmd/Ctrl+T, opens a plain terminal instead.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <ul>
+        <li>The base override lasts for the session; it does not rewrite the branch’s stored base.</li>
+        <li>Splits have a depth limit. An edge that cannot split acts as the center of the pane.</li>
+      </ul>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Open a feature branch, switch the diff view to All files, and check that <strong>Branch vs base</strong> is selected. Drag-to-split is described in the <a href="https://tuicommander.com/docs/user-guide/terminals.html">Terminals guide</a>, and the <a href="/blog/sidebar-workspace.html">sidebar and workspace post</a> shows how branches are laid out. If you want a review run by an agent instead, see <a href="/blog/cross-agent-orchestration.html">cross-agent orchestration</a>.</p>
+    </div>
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

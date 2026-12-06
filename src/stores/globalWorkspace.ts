@@ -264,9 +264,13 @@ function createGlobalWorkspaceStore() {
 			return true;
 		},
 
-		/** Remove a terminal from the global workspace. Auto-deactivates when empty. */
-		unpromote(termId: string): void {
-			const ws = workspace();
+		/**
+		 * Remove a terminal from a workspace (default: the current scope, like
+		 * `promote`). Auto-deactivates when the visible workspace empties; a
+		 * non-current scope is never on screen, so its removal touches no view.
+		 */
+		unpromote(termId: string, scopeKey: string = scope): void {
+			const ws = workspace(scopeKey);
 			if (!ws.promoted.has(termId)) return;
 			ws.promoted.delete(termId);
 
@@ -276,6 +280,7 @@ function createGlobalWorkspaceStore() {
 
 			bumpPromoted();
 
+			if (scopeKey !== scope) return;
 			if (isActive() && ws.promoted.size === 0) {
 				autoDeactivate();
 			} else {

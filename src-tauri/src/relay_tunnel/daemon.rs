@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -63,11 +64,16 @@ pub(crate) async fn run(agent: Arc<DaemonAgent>, shutdown: impl Future<Output = 
         };
         match link {
             Ok(link) => {
-                delay = RECONNECT_FIRST;
-                tracing::info!(source = "relay_tunnel", "registered in the relay room");
-                tokio::select! {
+                tracing::info!(source = "relay_tunnel", "connected to the relay");
+                let admitted = tokio::select! {
                     _ = &mut shutdown => return,
-                    _ = serve(agent.clone(), link) => {}
+                    admitted = serve(agent.clone(), link) => admitted,
+                };
+                // An upgraded socket the relay then drops (bad token, room full) is a
+                // failure: only a presence message proves the room admitted us, and only
+                // that resets the delay (review #71).
+                if admitted {
+                    delay = RECONNECT_FIRST;
                 }
                 tracing::warn!(source = "relay_tunnel", "relay connection lost");
             }
@@ -85,11 +91,16 @@ pub(crate) async fn run(agent: Arc<DaemonAgent>, shutdown: impl Future<Output = 
 
 /// Serve one relay connection until it ends. The relay says when a desktop
 /// joins or leaves; each join starts a fresh handshake and ends the previous
-/// session, so the newest attachment always wins.
-pub(crate) async fn serve(agent: Arc<DaemonAgent>, mut link: WsLink) {
+/// session, so the newest attachment always wins. Returns whether the relay ever
+/// reported presence, which is its proof that the room admitted this registration.
+pub(crate) async fn serve(agent: Arc<DaemonAgent>, mut link: WsLink) -> bool {
+    let mut admitted = false;
     let failures = Arc::new(AtomicU32::new(0));
     let mut session: Option<Session> = None;
     while let Some(item) = link.rx.recv().await {
+        if matches!(item, LinkItem::Peer(_)) {
+            admitted = true;
+        }
         match item {
             LinkItem::Peer(Presence::Connected) => {
                 session = Some(Session::start(&agent, link.tx.clone(), failures.clone()));
@@ -104,10 +115,11 @@ pub(crate) async fn serve(agent: Arc<DaemonAgent>, mut link: WsLink) {
             }
         }
     }
+    admitted
 }
 
 struct Session {
-    records: mpsc::Sender<Vec<u8>>,
+    records: mpsc::Sender<Bytes>,
     task: JoinHandle<()>,
 }
 
@@ -136,7 +148,7 @@ fn penalty(failures: u32) -> Duration {
 async fn run_session(
     agent: Arc<DaemonAgent>,
     link_tx: mpsc::Sender<Vec<u8>>,
-    mut records: mpsc::Receiver<Vec<u8>>,
+    mut records: mpsc::Receiver<Bytes>,
     failures: Arc<AtomicU32>,
 ) {
     // Slows a peer that keeps failing the handshake. Records that arrive in the
@@ -177,7 +189,7 @@ async fn run_session(
 async fn handshake(
     agent: &DaemonAgent,
     link_tx: &mpsc::Sender<Vec<u8>>,
-    records: &mut mpsc::Receiver<Vec<u8>>,
+    records: &mut mpsc::Receiver<Bytes>,
 ) -> Result<super::secure::SecureChannel, &'static str> {
     let bundle = &agent.bundle;
     let binding = ChannelBinding {

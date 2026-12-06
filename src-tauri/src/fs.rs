@@ -310,9 +310,7 @@ pub(crate) fn parse_git_status(
     repo_path: &str,
     subdir: &str,
 ) -> std::collections::HashMap<String, String> {
-    let mut statuses = std::collections::HashMap::new();
-
-    let mut args = vec!["status", "--porcelain", "-z"];
+    let mut args = vec!["status", "--porcelain", "-z", "--untracked-files=all"];
     if !subdir.is_empty() && subdir != "." {
         args.push("--");
         args.push(subdir);
@@ -323,22 +321,28 @@ pub(crate) fn parse_git_status(
         .run_silent()
     {
         Some(o) => o,
-        None => return statuses,
+        None => return std::collections::HashMap::new(),
     };
 
-    let text = &out.stdout;
-    // Porcelain -z format: entries separated by NUL, each entry is "XY path"
-    // Renames have an additional NUL-separated original path after the entry.
+    parse_status_records(&out.stdout)
+}
+
+/// Parse NUL-separated `git status --porcelain -z` records ("XY path").
+/// A rename or copy in either column is followed by one extra record, the
+/// original path, which is not a status entry.
+fn parse_status_records(text: &str) -> std::collections::HashMap<String, String> {
+    let mut statuses = std::collections::HashMap::new();
     let entries: Vec<&str> = text.split('\0').collect();
     let mut i = 0;
     while i < entries.len() {
         let entry = entries[i];
-        if entry.len() < 4 {
-            i += 1;
+        i += 1;
+        let (Some(xy), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+            continue;
+        };
+        if path.is_empty() {
             continue;
         }
-        let xy = &entry[..2];
-        let path = &entry[3..];
 
         let status = match xy {
             // Index has changes (staged)
@@ -355,12 +359,9 @@ pub(crate) fn parse_git_status(
             statuses.insert(path.to_string(), status.to_string());
         }
 
-        // Renames (R) have an extra path entry
-        if xy.starts_with('R') {
+        if xy.contains(['R', 'C']) {
             i += 1; // skip the original path
         }
-
-        i += 1;
     }
 
     statuses
@@ -479,6 +480,15 @@ pub async fn list_directory(repo_path: String, subdir: String) -> Result<Vec<Dir
     spawn_blocking_fs(move || list_directory_impl(repo_path, subdir)).await
 }
 
+/// `Ok(None)` for an entry that disappeared mid-listing; other errors stay errors.
+fn tolerate_vanished<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 pub(crate) fn list_directory_impl(
     repo_path: String,
     subdir: String,
@@ -529,9 +539,11 @@ pub(crate) fn list_directory_impl(
             continue;
         }
 
-        let metadata = entry
-            .metadata()
-            .map_err(|e| format!("Failed to read metadata for {name}: {e}"))?;
+        let Some(metadata) = tolerate_vanished(entry.metadata())
+            .map_err(|e| format!("Failed to read metadata for {name}: {e}"))?
+        else {
+            continue; // deleted between readdir and lstat (a running build)
+        };
 
         let is_dir = metadata.is_dir();
         let is_symlink = metadata.file_type().is_symlink();
@@ -1576,6 +1588,21 @@ pub async fn fs_read_file(repo_path: String, file: String) -> Result<String, Str
 /// The temp file is created in the target's own directory (same filesystem, so
 /// the rename is atomic) with a unique per-call name, so concurrent writers to
 /// the same target never collide on the temp path.
+/// Create `temp` and fill it through `write`; a failed write removes the
+/// partial file so retries on a full disk do not litter the repository.
+fn write_temp_file(
+    temp: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(temp)?;
+    let result = write(&mut file);
+    drop(file);
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
+}
+
 pub(crate) fn atomic_write(target: &std::path::Path, data: &[u8]) -> Result<(), String> {
     let dir = target
         .parent()
@@ -1586,7 +1613,8 @@ pub(crate) fn atomic_write(target: &std::path::Path, data: &[u8]) -> Result<(), 
         .unwrap_or("tuic");
     let temp = dir.join(format!(".{base}.tmp.{}", uuid::Uuid::new_v4()));
 
-    std::fs::write(&temp, data).map_err(|e| format!("Failed to write temp file: {e}"))?;
+    write_temp_file(&temp, |file| std::io::Write::write_all(file, data))
+        .map_err(|e| format!("Failed to write temp file: {e}"))?;
 
     // Preserve the original file's permissions if it already exists — do NOT
     // impose a restrictive mode on files the user owns and edits.
@@ -1655,6 +1683,27 @@ fn write_file_if_unchanged_impl(
     Ok(true)
 }
 
+/// Create an empty file in an existing directory, failing when the path already exists.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn create_file(repo_path: String, file: String) -> Result<(), String> {
+    spawn_blocking_fs(move || create_file_impl(repo_path, file)).await
+}
+
+fn create_file_impl(repo_path: String, file: String) -> Result<(), String> {
+    let (_canonical_repo, target) = validate_path_for_creation(&repo_path, &file)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .map(drop)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                format!("Destination already exists: {}", target.display())
+            }
+            _ => format!("Failed to create file: {e}"),
+        })
+}
+
 /// Create a directory (and parents) within a repository.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn create_directory(repo_path: String, dir: String) -> Result<(), String> {
@@ -1698,6 +1747,18 @@ fn delete_path_impl(repo_path: String, path: String) -> Result<(), String> {
     }
 }
 
+/// Refuse to replace an existing destination. A destination that resolves to the
+/// source itself (case-only rename on a case-insensitive filesystem) is not a
+/// conflict.
+fn refuse_existing_destination(source: &Path, dest: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(dest).is_ok()
+        && !same_file::is_same_file(source, dest).unwrap_or(false)
+    {
+        return Err(format!("Destination already exists: {}", dest.display()));
+    }
+    Ok(())
+}
+
 /// Rename/move a file or directory within a repository.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn rename_path(repo_path: String, from: String, to: String) -> Result<(), String> {
@@ -1715,6 +1776,7 @@ fn rename_path_impl(repo_path: String, from: String, to: String) -> Result<(), S
     // to the existing on-disk `README.md`, so a case-only rename would collapse to
     // `rename(README.md, README.md)` and silently do nothing.
     let (_, canonical_to) = validate_path_for_creation(&repo_path, &to)?;
+    refuse_existing_destination(&canonical_from, &canonical_to)?;
 
     std::fs::rename(&canonical_from, &canonical_to).map_err(|e| format!("Failed to rename: {e}"))
 }
@@ -1743,6 +1805,7 @@ fn copy_path_impl(repo_path: String, from: String, to: String) -> Result<(), Str
     {
         return Err("Source and destination are the same file".to_string());
     }
+    refuse_existing_destination(&canonical_from, &canonical_to)?;
 
     std::fs::copy(&canonical_from, &canonical_to)
         .map_err(|e| format!("Failed to copy file: {e}"))?;
@@ -1774,6 +1837,12 @@ fn copy_path_abs_impl(from: String, to: String) -> Result<(), String> {
     if canonical_from.is_dir() {
         return Err("Cannot copy directories. Only files can be copied.".to_string());
     }
+    // Different spellings (symlink, case-only, hard link) of one file: `copy`
+    // would open the destination with truncation and zero the source.
+    if same_file::is_same_file(&canonical_from, &to_path).unwrap_or(false) {
+        return Err("Source and destination are the same file".to_string());
+    }
+    refuse_existing_destination(&canonical_from, &to_path)?;
     std::fs::copy(&canonical_from, &to_path).map_err(|e| format!("Failed to copy file: {e}"))?;
     Ok(())
 }
@@ -1817,6 +1886,7 @@ fn move_path_abs_impl(from: String, to: String) -> Result<(), String> {
     {
         return Err("Cannot move a link onto its own target.".to_string());
     }
+    refuse_existing_destination(&source, &to_path)?;
     match std::fs::rename(&source, &to_path) {
         Ok(()) => Ok(()),
         // Cross-filesystem move (EXDEV): rename is rejected, so copy then remove.
@@ -1867,23 +1937,47 @@ pub struct TransferResult {
     pub needs_confirm: bool,
 }
 
-/// Recursively copy a directory tree. Fails fast on any error.
+/// Recursively copy a directory tree. Fails fast on any error and removes the
+/// partial destination, so a retry does not see a half-copied tree as existing.
+/// `dst` must not exist yet.
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    let result = copy_dir_entries(src, dst);
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(dst);
+    }
+    result
+}
+
+fn copy_dir_entries(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let ft = entry.file_type()?;
         let dst_path = dst.join(entry.file_name());
         if ft.is_dir() {
-            copy_dir_recursive(&entry.path(), &dst_path)?;
-        } else if ft.is_symlink() {
-            // Best-effort: dereference symlinks (same as Finder "copy" default).
-            std::fs::copy(entry.path(), &dst_path)?;
+            copy_dir_entries(&entry.path(), &dst_path)?;
+        } else if ft.is_symlink() && !std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file()) {
+            // A link to a directory, or a dangling one, cannot be dereferenced into
+            // a file: recreate the link itself.
+            copy_symlink(&entry.path(), &dst_path)?;
         } else {
+            // Links to files are dereferenced (same as Finder "copy" default).
             std::fs::copy(entry.path(), &dst_path)?;
         }
     }
     Ok(())
+}
+
+fn copy_symlink(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let target = std::fs::read_link(from)?;
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, to);
+    #[cfg(windows)]
+    return if std::fs::metadata(from).is_ok_and(|m| m.is_dir()) {
+        std::os::windows::fs::symlink_dir(target, to)
+    } else {
+        std::os::windows::fs::symlink_file(target, to)
+    };
 }
 
 /// Move or copy absolute OS paths into a destination directory.
@@ -2123,6 +2217,11 @@ pub fn resolve_terminal_path(cwd: String, candidate: String) -> Option<ResolvedF
     } else {
         path_str.to_string()
     };
+    // On Windows a filesystem probe of a UNC path alone sends the user's
+    // credentials to its host; terminal output is untrusted text.
+    if cfg!(windows) && is_unc_markdown_path(&expanded) {
+        return None;
+    }
     let path = PathBuf::from(&expanded);
 
     let absolute = if path.is_absolute() {
@@ -3140,6 +3239,118 @@ mod tests {
         assert!(
             copy_path_abs_impl(from, to).is_err(),
             "directories cannot be copied"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_copy_path_abs_refuses_alias_of_the_same_file() {
+        let src = setup_test_repo();
+        let file = src.path().join("main.rs");
+        let before = std::fs::read(&file).unwrap();
+        assert_ne!(before, Vec::<u8>::new());
+        let link = src.path().join("alias.rs");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let hard = src.path().join("hard.rs");
+        std::fs::hard_link(&file, &hard).unwrap();
+
+        for alias in [&link, &hard] {
+            let result = copy_path_abs_impl(
+                file.to_string_lossy().to_string(),
+                alias.to_string_lossy().to_string(),
+            );
+            assert!(result.is_err(), "aliased copy must be refused");
+            assert_eq!(std::fs::read(&file).unwrap(), before, "source truncated");
+        }
+    }
+
+    #[test]
+    fn rename_copy_move_refuse_to_replace_an_existing_destination() {
+        let repo = setup_test_repo();
+        let root = repo.path();
+        let repo_path = root.to_string_lossy().to_string();
+        fs::write(root.join("a.md"), "source").unwrap();
+        fs::write(root.join("b.md"), "keep me").unwrap();
+        let abs = |n: &str| root.join(n).to_string_lossy().to_string();
+
+        let errors = [
+            rename_path_impl(repo_path.clone(), "a.md".into(), "b.md".into()),
+            copy_path_impl(repo_path.clone(), "a.md".into(), "b.md".into()),
+            copy_path_abs_impl(abs("a.md"), abs("b.md")),
+            move_path_abs_impl(abs("a.md"), abs("b.md")),
+        ];
+        for result in errors {
+            let err = result.expect_err("existing destination must be refused");
+            assert!(
+                err.contains("already exists") && err.contains("b.md"),
+                "{err}"
+            );
+        }
+        assert_eq!(fs::read_to_string(root.join("b.md")).unwrap(), "keep me");
+        assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), "source");
+    }
+
+    #[test]
+    fn case_only_rename_is_not_an_existing_destination() {
+        let repo = setup_test_repo();
+        let repo_path = repo.path().to_string_lossy().to_string();
+        // setup_test_repo already creates README.md. Use a fresh name so
+        // the destination is never a separate file on case-sensitive volumes.
+        fs::write(repo.path().join("notes.md"), "x").unwrap();
+
+        rename_path_impl(repo_path, "notes.md".into(), "NOTES.md".into()).unwrap();
+
+        let names: Vec<_> = fs::read_dir(repo.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name.eq_ignore_ascii_case("notes.md"))
+            .collect();
+        assert_eq!(names, ["NOTES.md"]);
+        assert_eq!(
+            fs::read_to_string(repo.path().join("NOTES.md")).unwrap(),
+            "x"
+        );
+    }
+
+    #[test]
+    fn create_file_refuses_an_existing_file_and_keeps_its_content() {
+        let repo = setup_test_repo();
+        let repo_path = repo.path().to_string_lossy().to_string();
+        fs::write(repo.path().join("note.md"), "edited").unwrap();
+
+        let err = create_file_impl(repo_path.clone(), "note.md".into()).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(
+            fs::read_to_string(repo.path().join("note.md")).unwrap(),
+            "edited"
+        );
+
+        create_file_impl(repo_path, "new.md".into()).unwrap();
+        assert_eq!(fs::read_to_string(repo.path().join("new.md")).unwrap(), "");
+    }
+
+    #[test]
+    fn status_records_skip_the_original_path_of_a_copy_or_worktree_rename() {
+        // Index copy and worktree-column rename both carry an extra original-path
+        // record; a multibyte original must not be sliced as "XY path".
+        let text = "C  copy.txt\0orig.txt\0 R moved.txt\0\u{65e5}\u{672c}.txt\0?? new.txt\0";
+        let map = parse_status_records(text);
+        assert_eq!(map.get("new.txt").map(String::as_str), Some("untracked"));
+        assert_eq!(map.len(), 1, "{map:?}");
+    }
+
+    #[test]
+    fn parse_git_status_reports_files_inside_an_untracked_directory() {
+        let repo = setup_test_repo();
+        fs::create_dir_all(repo.path().join("newdir/deep")).unwrap();
+        fs::write(repo.path().join("newdir/deep/a.txt"), "x").unwrap();
+
+        let map = parse_git_status(&repo.path().to_string_lossy(), ".");
+
+        assert_eq!(
+            map.get("newdir/deep/a.txt").map(String::as_str),
+            Some("untracked"),
+            "{map:?}"
         );
     }
 
@@ -4560,6 +4771,17 @@ mod tests {
         }
     }
 
+    // Catches: a UNC candidate from terminal output reaching canonicalize (a host probe).
+    // Windows-only: on unix `//x` is an ordinary absolute path.
+    #[cfg(windows)]
+    #[test]
+    fn terminal_path_never_probes_a_unc_host() {
+        assert_eq!(
+            resolve_terminal_path("C:\\".into(), r"\\attacker.example\share\x.txt".into()),
+            None
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn markdown_link_resolution_returns_portable_windows_paths() {
@@ -5379,6 +5601,72 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("tmp."))
             .collect();
         assert!(leftovers.is_empty(), "temp leaked: {leftovers:?}");
+    }
+
+    #[test]
+    fn a_vanished_entry_is_skipped_but_other_errors_stay_errors() {
+        let gone = Err::<u8, _>(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert_eq!(tolerate_vanished(gone).unwrap(), None);
+        let denied = Err::<u8, _>(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(tolerate_vanished(denied).is_err());
+        assert_eq!(tolerate_vanished(Ok(7u8)).unwrap(), Some(7));
+    }
+
+    #[test]
+    fn failed_temp_write_removes_the_partial_file() {
+        let dir = TempDir::new().unwrap();
+        let temp = dir.path().join(".note.tmp.x");
+
+        let result = write_temp_file(&temp, |file| {
+            std::io::Write::write_all(file, b"partial")?;
+            Err(std::io::Error::other("disk full"))
+        });
+
+        assert!(result.is_err());
+        assert!(!temp.exists(), "partial temp file leaked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_recreates_directory_links_and_cleans_up_on_failure() {
+        let src = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        fs::create_dir(src.path().join("real")).unwrap();
+        fs::write(src.path().join("real/f.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("real", src.path().join("dirlink")).unwrap();
+        std::os::unix::fs::symlink("missing", src.path().join("dangling")).unwrap();
+        std::os::unix::fs::symlink("real/f.txt", src.path().join("filelink")).unwrap();
+
+        let dst = out.path().join("copy");
+        copy_dir_recursive(src.path(), &dst).unwrap();
+
+        assert!(dst.join("dirlink").symlink_metadata().unwrap().is_symlink());
+        assert!(
+            dst.join("dangling")
+                .symlink_metadata()
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(dst.join("filelink")).unwrap(), "x");
+        assert!(
+            !dst.join("filelink")
+                .symlink_metadata()
+                .unwrap()
+                .is_symlink()
+        );
+
+        // An unreadable entry fails the copy and leaves no partial destination.
+        use std::os::unix::fs::PermissionsExt;
+        let locked = src.path().join("real/f.txt");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read(&locked).is_ok(); // root ignores modes
+        let dst2 = out.path().join("copy2");
+        let result = copy_dir_recursive(src.path(), &dst2);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+        if !readable {
+            assert!(result.is_err());
+            assert!(!dst2.exists(), "partial tree left behind");
+        }
     }
 
     #[test]

@@ -1,5 +1,12 @@
 import { createEffect, onCleanup } from "solid-js";
 
+const portaledOwners = new WeakMap<Element, Element>();
+
+/** A portaled surface belongs to its trigger, even when mounted under document.body. */
+export function registerOutsideDismissOwner(surface: Element, owner: Element): void {
+	portaledOwners.set(surface, owner);
+}
+
 export interface OutsideDismissOptions {
 	/** Elements whose descendants are "inside"; undefined entries (unmounted refs) are skipped. */
 	inside: () => (Element | undefined)[];
@@ -23,7 +30,12 @@ export function useOutsideDismiss(options: OutsideDismissOptions): void {
 		const handler = (e: PointerEvent) => {
 			const target = e.target;
 			if (!(target instanceof Element)) return;
-			if (options.inside().some((el) => el?.contains(target))) return;
+			const inside = options.inside();
+			if (inside.some((el) => el?.contains(target))) return;
+			for (let surface: Element | null = target; surface; surface = surface.parentElement) {
+				const owner = portaledOwners.get(surface);
+				if (owner && inside.some((el) => el?.contains(owner))) return;
+			}
 			if (options.ignoreSelector && target.closest(options.ignoreSelector)) return;
 			options.onClose();
 		};

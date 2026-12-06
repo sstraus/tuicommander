@@ -269,7 +269,10 @@ pub fn find_ego_composer(rows: &[impl AsRef<str>]) -> Option<(usize, bool)> {
 
 /// Agent-specific chrome uses the same native composer shape as readiness.
 /// Other agents retain the existing shared separator/prompt grammar.
-pub fn find_agent_chrome_cutoff(rows: &[&str], agent_type: Option<&str>) -> Option<usize> {
+pub fn find_agent_chrome_cutoff(
+    rows: &[impl AsRef<str>],
+    agent_type: Option<&str>,
+) -> Option<usize> {
     if agent_type == Some("ego") {
         return find_ego_composer(rows).map(|(prompt, _)| prompt - 1);
     }
@@ -284,7 +287,7 @@ pub fn find_agent_chrome_cutoff(rows: &[&str], agent_type: Option<&str>) -> Opti
 /// consecutive separators and empty lines.
 ///
 /// Used by both the REST screen trim (session.rs) and mobile log trim (state.rs).
-pub fn find_chrome_cutoff(rows: &[&str]) -> Option<usize> {
+pub fn find_chrome_cutoff(rows: &[impl AsRef<str>]) -> Option<usize> {
     if rows.is_empty() {
         return None;
     }
@@ -292,14 +295,17 @@ pub fn find_chrome_cutoff(rows: &[&str]) -> Option<usize> {
     // An open Claude Ink dialog owns the bottom of the screen. Its highlighted
     // option begins with the same ❯ glyph as the composer, and its rule looks
     // like a composer separator. Keep the whole dialog for mobile clients.
-    if rows.iter().any(|row| row.starts_with("Enter to select")) {
+    if rows
+        .iter()
+        .any(|row| row.as_ref().starts_with("Enter to select"))
+    {
         return None;
     }
 
     // Trim trailing empty rows (terminal padding below content).
     let content_end = rows
         .iter()
-        .rposition(|r| !r.is_empty())
+        .rposition(|r| !r.as_ref().is_empty())
         .map_or(0, |i| i + 1);
     if content_end == 0 {
         return None;
@@ -310,12 +316,12 @@ pub fn find_chrome_cutoff(rows: &[&str]) -> Option<usize> {
     // Strategy 1: find the lowest separator line.
     let separator_idx = (scan_start..content_end)
         .rev()
-        .find(|&i| is_separator_line(rows[i].trim()));
+        .find(|&i| is_separator_line(rows[i].as_ref().trim()));
 
     // Strategy 2: find the lowest prompt line.
     let prompt_idx = (scan_start..content_end)
         .rev()
-        .find(|&i| is_prompt_line(rows[i]));
+        .find(|&i| is_prompt_line(rows[i].as_ref()));
 
     // Use whichever anchor is higher (closer to content).
     let anchor = match (separator_idx, prompt_idx) {
@@ -353,10 +359,10 @@ pub fn find_chrome_cutoff(rows: &[&str]) -> Option<usize> {
 /// the loose form would match a markdown blockquote or an echoed user message
 /// somewhere up in the conversation and cut the screen in half. An empty prompt
 /// glyph carrying no text exists only in the input box.
-fn lowest_input_box_row(rows: &[&str], content_end: usize) -> Option<usize> {
+fn lowest_input_box_row(rows: &[impl AsRef<str>], content_end: usize) -> Option<usize> {
     (0..content_end)
         .rev()
-        .find(|&i| is_agent_prompt_row(rows[i]))
+        .find(|&i| is_agent_prompt_row(rows[i].as_ref()))
 }
 
 /// Lowest separator that is followed immediately by an agent prompt.
@@ -365,9 +371,12 @@ fn lowest_input_box_row(rows: &[&str], content_end: usize) -> Option<usize> {
 /// tall user-configured HUD. A separator alone is too common in transcript
 /// content, and an unwindowed loose prompt would match markdown quotes; their
 /// bounded structural pairing is the input-box invariant.
-fn lowest_structured_input_box(rows: &[&str], content_end: usize) -> Option<(usize, usize)> {
+fn lowest_structured_input_box(
+    rows: &[impl AsRef<str>],
+    content_end: usize,
+) -> Option<(usize, usize)> {
     (0..content_end).rev().find_map(|separator| {
-        if !is_separator_line(rows[separator].trim()) {
+        if !is_separator_line(rows[separator].as_ref().trim()) {
             return None;
         }
         rows.iter()
@@ -375,7 +384,7 @@ fn lowest_structured_input_box(rows: &[&str], content_end: usize) -> Option<(usi
             .enumerate()
             .skip(separator + 1)
             .take(4)
-            .find(|(_, row)| is_prompt_line(row))
+            .find(|(_, row)| is_prompt_line(row.as_ref()))
             .map(|(prompt, _)| (separator, prompt))
     })
 }
@@ -386,10 +395,10 @@ fn lowest_structured_input_box(rows: &[&str], content_end: usize) -> Option<(usi
 /// because it is near the viewport bottom: that shape can be transcript prose.
 /// It is safe for readiness classifiers that must not treat historical input as
 /// the current composer.
-pub fn find_input_box_prompt_row(rows: &[&str]) -> Option<usize> {
+pub fn find_input_box_prompt_row(rows: &[impl AsRef<str>]) -> Option<usize> {
     let content_end = rows
         .iter()
-        .rposition(|row| !row.trim().is_empty())
+        .rposition(|row| !row.as_ref().trim().is_empty())
         .map_or(0, |index| index + 1);
     let empty_prompt = lowest_input_box_row(rows, content_end);
     let structured_prompt =
@@ -409,21 +418,21 @@ pub fn find_input_box_prompt_row(rows: &[&str]) -> Option<usize> {
 /// an orchestrator reads a stuck child's screen — is never cut, and neither is
 /// a draft in the input box. Everything from the input box down is the user's
 /// status line and agent chrome.
-pub fn find_empty_input_box_cutoff(rows: &[&str]) -> Option<usize> {
+pub fn find_empty_input_box_cutoff(rows: &[impl AsRef<str>]) -> Option<usize> {
     let content_end = rows
         .iter()
-        .rposition(|r| !r.trim().is_empty())
+        .rposition(|r| !r.as_ref().trim().is_empty())
         .map_or(0, |i| i + 1);
     // An empty prompt counts only inside the input box frame: the nearest
     // non-blank row above it is a separator. A blockquote's blank line is a
     // bare `>` too, and anchoring on it cut a draft or dialog below (#867-c877).
     let anchor = (0..content_end).rev().find(|&i| {
-        is_agent_prompt_row(rows[i])
+        is_agent_prompt_row(rows[i].as_ref())
             && rows[..i]
                 .iter()
                 .rev()
-                .find(|r| !r.trim().is_empty())
-                .is_some_and(|r| is_separator_line(r.trim()))
+                .find(|r| !r.as_ref().trim().is_empty())
+                .is_some_and(|r| is_separator_line(r.as_ref().trim()))
     })?;
     Some(extend_cutoff_upward(rows, anchor))
 }
@@ -443,14 +452,14 @@ pub fn find_empty_input_box_cutoff(rows: &[&str]) -> Option<usize> {
 ///
 /// Separators, blank rows and task-list rows still extend the cut upward once a
 /// genuine prompt anchors it — that is the prompt box, not content.
-pub fn find_scrollback_chrome_cutoff(rows: &[&str]) -> Option<usize> {
+pub fn find_scrollback_chrome_cutoff(rows: &[impl AsRef<str>]) -> Option<usize> {
     if rows.is_empty() {
         return None;
     }
 
     let content_end = rows
         .iter()
-        .rposition(|r| !r.is_empty())
+        .rposition(|r| !r.as_ref().is_empty())
         .map_or(0, |i| i + 1);
     if content_end == 0 {
         return None;
@@ -459,7 +468,7 @@ pub fn find_scrollback_chrome_cutoff(rows: &[&str]) -> Option<usize> {
     let scan_start = content_end.saturating_sub(CHROME_SCAN_ROWS);
     let anchor = (scan_start..content_end)
         .rev()
-        .find(|&i| is_agent_prompt_row(rows[i]))?;
+        .find(|&i| is_agent_prompt_row(rows[i].as_ref()))?;
 
     Some(extend_cutoff_upward(rows, anchor))
 }
@@ -469,10 +478,10 @@ pub fn find_scrollback_chrome_cutoff(rows: &[&str]) -> Option<usize> {
 ///
 /// `is_chrome_row` is deliberately NOT included: spinners above the separator
 /// are agent output indicators (e.g. Gemini braille), not footer chrome.
-fn extend_cutoff_upward(rows: &[&str], anchor: usize) -> usize {
+fn extend_cutoff_upward(rows: &[impl AsRef<str>], anchor: usize) -> usize {
     let mut cutoff = anchor;
     while cutoff > 0 {
-        let above = rows[cutoff - 1].trim();
+        let above = rows[cutoff - 1].as_ref().trim();
         if above.is_empty() || is_separator_line(above) || is_task_list_row(above) {
             cutoff -= 1;
         } else {
@@ -549,13 +558,11 @@ mod tests {
     }
 
     fn cutoff_of(rows: &[String]) -> Option<usize> {
-        let refs: Vec<&str> = rows.iter().map(|s| s.as_str()).collect();
-        find_chrome_cutoff(&refs)
+        find_chrome_cutoff(rows)
     }
 
     fn empty_box_cutoff_of(rows: &[String]) -> Option<usize> {
-        let refs: Vec<&str> = rows.iter().map(|s| s.as_str()).collect();
-        find_empty_input_box_cutoff(&refs)
+        find_empty_input_box_cutoff(rows)
     }
 
     /// A reader of the screen gets the agent's output and its spinner, not the
@@ -700,8 +707,7 @@ mod tests {
             None,
             "prose alone must not produce a cutoff"
         );
-        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
-        assert_eq!(find_input_box_prompt_row(&refs), None);
+        assert_eq!(find_input_box_prompt_row(&rows), None);
     }
 
     #[test]
@@ -713,9 +719,7 @@ mod tests {
             "─".repeat(80),
         ];
         rows.extend((0..30).map(|i| format!("HUD row {i}")));
-        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
-
-        assert_eq!(find_input_box_prompt_row(&refs), Some(2));
+        assert_eq!(find_input_box_prompt_row(&rows), Some(2));
     }
 
     // --- is_working_status_row (presence-driven busy keepalive) ---
@@ -1619,7 +1623,8 @@ mod tests {
 
     #[test]
     fn scrollback_cutoff_empty_and_blank_batches() {
-        assert_eq!(find_scrollback_chrome_cutoff(&[]), None);
+        let empty: [&str; 0] = [];
+        assert_eq!(find_scrollback_chrome_cutoff(&empty), None);
         assert_eq!(find_scrollback_chrome_cutoff(&["", "", ""]), None);
     }
 

@@ -224,6 +224,67 @@
         {
           "id": {
             "namespace": "github",
+            "name": "pull_request.check_gate",
+            "version": 1
+          },
+          "purpose": "Read exact-head GitHub Actions and CircleCI-reported GitHub checks; do not trigger jobs",
+          "handler": {
+            "name": "installed.github.pull_request.check_gate",
+            "version": 1
+          },
+          "target": null,
+          "config": {
+            "fields": {}
+          },
+          "inputs": {
+            "fields": {
+              "head": {
+                "value_type": "string",
+                "required": true,
+                "default": null
+              },
+              "number": {
+                "value_type": "integer",
+                "required": true,
+                "default": null
+              },
+              "repository": {
+                "value_type": "string",
+                "required": true,
+                "default": null
+              },
+              "required_checks": {
+                "value_type": "array",
+                "required": true,
+                "default": null
+              }
+            }
+          },
+          "subject": null,
+          "outputs": {
+            "fields": {
+              "evidence": {
+                "value_type": "object",
+                "required": true,
+                "default": null
+              }
+            }
+          },
+          "outcomes": [
+            "blocked",
+            "passed",
+            "stale",
+            "timeout",
+            "unavailable"
+          ],
+          "required_capabilities": [],
+          "execution_policies": [
+            "local"
+          ]
+        },
+        {
+          "id": {
+            "namespace": "github",
             "name": "pull_request.review",
             "version": 1
           },
@@ -1708,6 +1769,78 @@
           },
           "outcomes": [
             "ok"
+          ],
+          "required_capabilities": [],
+          "execution_policies": [
+            "native"
+          ]
+        },
+        {
+          "id": {
+            "namespace": "native",
+            "name": "agent.worker",
+            "version": 1
+          },
+          "purpose": "Run a visible worker and wait for its typed report",
+          "handler": {
+            "name": "native.agent.worker",
+            "version": 1
+          },
+          "target": null,
+          "config": {
+            "fields": {}
+          },
+          "inputs": {
+            "fields": {
+              "idle_ms": {
+                "value_type": "integer",
+                "required": true,
+                "default": null
+              },
+              "name": {
+                "value_type": "string",
+                "required": false,
+                "default": null
+              },
+              "overall_ms": {
+                "value_type": "integer",
+                "required": true,
+                "default": null
+              },
+              "prompt": {
+                "value_type": "string",
+                "required": true,
+                "default": null
+              },
+              "run_config": {
+                "value_type": "string",
+                "required": true,
+                "default": null
+              },
+              "workspace": {
+                "value_type": "workspace_reference",
+                "required": true,
+                "default": null
+              }
+            }
+          },
+          "subject": null,
+          "outputs": {
+            "fields": {
+              "receipt": {
+                "value_type": "object",
+                "required": true,
+                "default": null
+              }
+            }
+          },
+          "outcomes": [
+            "blocked",
+            "exit_without_report",
+            "failed",
+            "idle_without_report",
+            "overall_timeout",
+            "ready"
           ],
           "required_capabilities": [],
           "execution_policies": [

@@ -9,8 +9,12 @@ use super::run::neutral_runtime::NeutralHost;
 use super::runtime::RuntimeOwner;
 use super::{parity_support::*, run};
 use crate::workflows::{
-    WorkflowStore, catalog::*, neutral_admission::NeutralAdmissionService,
-    neutral_host::NeutralCatalogHost, neutral_publication::PublicationRef, scheduled_trigger,
+    WorkflowStore,
+    catalog::*,
+    neutral_admission::NeutralAdmissionService,
+    neutral_host::NeutralCatalogHost,
+    neutral_publication::{NeutralDefinition, PublicationRef},
+    scheduled_trigger,
     trigger::*,
 };
 use serde_json::{Value, json};
@@ -53,9 +57,58 @@ pub(super) fn a_scheduled_text() -> Scenario {
 }
 
 fn build_a() -> Rig {
-    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    model_rig(false, 1, |get, request| {
+        let mut definition = graph(&[get("model", "request"), get("inbox", "approval")]);
+        definition.inputs = schema(json!({"text":field("string")}));
+        definition.outputs = schema(json!({"approved":field("boolean")}));
+        definition.instances[0]
+            .config
+            .insert("request".into(), request.clone());
+        definition.outcomes = ["done".into(), "blocked".into()].into();
+        definition.control = serde_json::from_value(json!({"nodes":{"start":{"type":"start"},"work":{"type":"activity","activity":0},"check":{"type":"condition","condition":"verdict"},"approve":{"type":"activity","activity":1},"end":{"type":"end","outcome":"done"},"blocked":{"type":"end","outcome":"blocked"}},"edges":{"start":{"next":"work"},"work":{"complete":"check"},"check":{"true":"approve","false":"blocked","unknown":"blocked"},"approve":{"complete":"end"}}})).unwrap();
+        definition.conditions = serde_json::from_value(json!({"verdict":{"operator":"compare","comparison":"equal","left":{"source":"activity_output","activity":0,"field":"result"},"right":{"source":"constant","value":{"next":7}}}})).unwrap();
+        definition.input_bindings = serde_json::from_value(json!({"0":{"text":{"source":"workflow_input","field":"text"}},"1":{"text":{"source":"workflow_input","field":"text"}}})).unwrap();
+        definition.output_bindings = serde_json::from_value(
+            json!({"approved":{"source":"activity_output","activity":1,"field":"approved"}}),
+        )
+        .unwrap();
+        definition
+    })
+}
+
+/// A fork of two `model.request` slots whose ACP agent never acknowledges the exact
+/// model settings, so each slot ends uncertain without a prompt (run ffacdc58).
+pub(super) fn build_model_fork() -> Rig {
+    model_rig(true, 2, |get, request| {
+        let model = get("model", "request");
+        let mut definition = graph(&[model.clone(), model]);
+        definition.inputs = schema(json!({"text":field("string")}));
+        definition.outputs = schema(json!({}));
+        for instance in &mut definition.instances {
+            instance.config.insert("request".into(), request.clone());
+        }
+        definition.outcomes = ["done".into(), "blocked".into()].into();
+        definition.forks = serde_json::from_value(json!({"slots":{"branches":{
+            "left":{"activity":0,"required":true},"right":{"activity":1,"required":true}},
+            "max_concurrency":2}}))
+        .unwrap();
+        definition.control = serde_json::from_value(json!({"nodes":{"start":{"type":"start"},"fork":{"type":"fork","scope":"slots"},"end":{"type":"end","outcome":"done"},"blocked":{"type":"end","outcome":"blocked"}},"edges":{"start":{"next":"fork"},"fork":{"complete":"end","blocked":"blocked"}}})).unwrap();
+        definition.input_bindings = serde_json::from_value(json!({"0":{"text":{"source":"workflow_input","field":"text"}},"1":{"text":{"source":"workflow_input","field":"text"}}})).unwrap();
+        definition
+    })
+}
+
+/// Builds a scenario graph from a catalog lookup and the model request.
+type DefineGraph = fn(&dyn Fn(&str, &str) -> ActivityDescriptor, &Value) -> NeutralDefinition;
+
+/// A scheduled run of `define`'s graph over the ACP fixture agent. `drift` makes the
+/// agent substitute the model, so every model request fails before its prompt.
+fn model_rig(drift: bool, max_concurrency: u32, define: DefineGraph) -> Rig {
+    let config = crate::test_support::SqliteTestDir::new(
+        tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap(),
+    );
     let guard = crate::config::set_config_dir_override(config.path().into());
-    let (project_dir, runtime) = run::neutral_model_adapter_tests::fixture("{\"next\":7}", false);
+    let (project_dir, runtime) = run::neutral_model_adapter_tests::fixture("{\"next\":7}", drift);
     let project = project_dir
         .path()
         .canonicalize()
@@ -102,20 +155,7 @@ fn build_a() -> Rig {
             .unwrap()
             .clone()
     };
-    let mut definition = graph(&[get("model", "request"), get("inbox", "approval")]);
-    definition.inputs = schema(json!({"text":field("string")}));
-    definition.outputs = schema(json!({"approved":field("boolean")}));
-    definition.instances[0]
-        .config
-        .insert("request".into(), serde_json::to_value(request).unwrap());
-    definition.outcomes = ["done".into(), "blocked".into()].into();
-    definition.control = serde_json::from_value(json!({"nodes":{"start":{"type":"start"},"work":{"type":"activity","activity":0},"check":{"type":"condition","condition":"verdict"},"approve":{"type":"activity","activity":1},"end":{"type":"end","outcome":"done"},"blocked":{"type":"end","outcome":"blocked"}},"edges":{"start":{"next":"work"},"work":{"complete":"check"},"check":{"true":"approve","false":"blocked","unknown":"blocked"},"approve":{"complete":"end"}}})).unwrap();
-    definition.conditions = serde_json::from_value(json!({"verdict":{"operator":"compare","comparison":"equal","left":{"source":"activity_output","activity":0,"field":"result"},"right":{"source":"constant","value":{"next":7}}}})).unwrap();
-    definition.input_bindings = serde_json::from_value(json!({"0":{"text":{"source":"workflow_input","field":"text"}},"1":{"text":{"source":"workflow_input","field":"text"}}})).unwrap();
-    definition.output_bindings = serde_json::from_value(
-        json!({"approved":{"source":"activity_output","activity":1,"field":"approved"}}),
-    )
-    .unwrap();
+    let definition = define(&get, &serde_json::to_value(request).unwrap());
     let registry = host.registry();
     let publication = NeutralAdmissionService {
         store: &store,
@@ -153,7 +193,7 @@ fn build_a() -> Rig {
             subject: Default::default(),
         },
         limits: serde_json::from_value(
-            json!({"max_activations":20,"max_concurrency":1,"max_duration_ms":90000}),
+            json!({"max_activations":20,"max_concurrency":max_concurrency,"max_duration_ms":90000}),
         )
         .unwrap(),
     };
@@ -225,7 +265,9 @@ pub(super) fn b_script_native_subflow() -> Scenario {
 }
 
 fn build_b() -> Rig {
-    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let config = crate::test_support::SqliteTestDir::new(
+        tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap(),
+    );
     let guard = crate::config::set_config_dir_override(config.path().into());
     let f = Fixture::new();
     let store = WorkflowStore::open().unwrap();
@@ -318,8 +360,11 @@ fn build_b() -> Rig {
 
 /// One script activity that appends a line to `script-runs.log` in the workspace on
 /// every execution, so a test counts real executions independently of `CountingHost`.
+/// It also writes the `TUIC_SOCKET` it received to `script-socket`.
 pub(super) fn build_script_marker(mutation: bool) -> Rig {
-    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let config = crate::test_support::SqliteTestDir::new(
+        tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap(),
+    );
     let guard = crate::config::set_config_dir_override(config.path().into());
     let f = Fixture::new();
     let store = WorkflowStore::open().unwrap();
@@ -345,7 +390,7 @@ pub(super) fn build_script_marker(mutation: bool) -> Rig {
         "secret_refs":{},"mutation":mutation,"retry":"never","reconciliation":reconciliation,"output":{"type":"structured"}})).unwrap();
     let marker = run::neutral_script::script_descriptor(contract, crate::workflows::command::Invocation::Shell {
         program: if cfg!(windows) {"python"} else {"python3"}.into(),
-        script: "import json,sys\nq=json.load(sys.stdin)\nopen('script-runs.log','a').write('run\\n')\nprint(json.dumps(dict(version=1,identity=q['identity'],outcome='ok',data={},artifacts={})))".into(),
+        script: "import json,os,sys\nq=json.load(sys.stdin)\nopen('script-runs.log','a').write('run\\n')\nopen('script-socket','w').write(os.environ.get('TUIC_SOCKET',''))\nprint(json.dumps(dict(version=1,identity=q['identity'],outcome='ok',data={},artifacts={})))".into(),
         version: 1,
     }, &policy)
     .unwrap();

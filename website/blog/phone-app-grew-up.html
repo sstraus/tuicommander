@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>The phone app grew up — TUICommander Blog</title>
+  <meta name="description" content="The mobile companion now reads Claude sessions as chat, shows your queued prompts with Cancel, has a Ctrl menu for the keys phones lack, and pushes the agent’s question so you can answer away from the desk." />
+
+  <meta property="og:title" content="The phone app grew up — TUICommander" />
+  <meta property="og:description" content="The mobile companion now reads Claude sessions as chat, shows your queued prompts with Cancel, has a Ctrl menu for the keys phones lack, and pushes the agent’s question so you can answer away from the desk." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/phone-app-grew-up.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-07">November 7, 2026</time>
+      <h1>The phone app grew up</h1>
+      <p class="blog-post-summary">The mobile companion now reads Claude sessions as chat, shows your queued prompts with Cancel, has a Ctrl menu for the keys phones lack, and pushes the agent’s question so you can answer away from the desk.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>From a monitor to a place you can work</h2>
+      <p><a href="/blog/remote-mobile.html">The first mobile companion</a> let you watch agents and tap Yes. Then we started using it from the couch and the street, and kept hitting the same small walls: reading raw terminal output on a narrow screen, not knowing what was queued, no way to send Ctrl+C. This post is what we changed.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>CLI and Chat on the same session</h2>
+      <p>For Claude sessions on a phone, tap <strong>Chat</strong> in the session header. It switches the reading surface without closing the terminal or clearing its history, and returning to <strong>CLI</strong> follows the latest output. Expand a tool activity and an edit shows its <strong>Old</strong> and <strong>New</strong> text; swipe the block sideways for long lines instead of wrapping coloured terminal rows.</p>
+      <p>Switch back to <strong>CLI</strong> for permission prompts. Startup trust, external-file imports, permission prompts and selection lists keep their option rows there. Edit excerpts are bounded to 20,000 characters per version, and an ellipsis marks a truncated one. A failed tool card describes a proposed edit, not a successful file change.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>See and cancel what is queued</h2>
+      <p>In terminal <strong>CLI</strong> and <strong>Chat</strong>, a <strong>Queued</strong> list above the input shows pending prompt text, including prompts queued in CLI or on desktop. Entries disappear when delivered. <strong>Cancel</strong> removes one; <strong>Clear all</strong> removes the listed user prompts. <strong>Hide</strong> collapses the list without removing work, and the count stays visible. Server mail wakes and spawned task prompts are not listed and are not removed by these actions.</p>
+      <p>Ordinary <strong>Send</strong> still submits now; long-press on Send opens Queue. Steering a busy turn is the Ctrl menu’s Ctrl+Enter, described next.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>A Ctrl menu for the keys a phone lacks</h2>
+      <p>The terminal key bar has a <strong>Ctrl</strong> button that opens Ctrl+C, Ctrl+B, Ctrl+D and Ctrl+Enter. Ctrl+Enter is agent-aware: it submits in Claude Code, steers a busy turn in ego, and inserts a newline in Codex, OpenCode, Goose, Grok and pi. A choice sends once and closes; tap outside or press Escape to dismiss. Ctrl+C and Ctrl+D use danger colours so you do not hit them by accident.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Answer an agent’s question away from the desk</h2>
+      <p>When an agent is blocked on a question and you are not at the Mac, TUICommander can push it to your phone. After the desktop is unfocused, or the Mac has had no input for two minutes, the notification contains the question and opens that session. Type one answer and tap Send. The PWA waits for the same submission receipt as <code>session action=submit</code>; if the session closed or is busy, it keeps the draft for review instead of retrying blindly.</p>
+      <p>The question is encrypted to the phone’s Web Push subscription and does not pass through TUICommander’s content-blind cloud relay. At most one question or completion push per session is sent every 30 seconds. Notices use the session display name, or the agent and repository when no name is set, and different sessions stay separate.</p>
+      <figure class="blog-figure"><img src="/shots/a-phone.webp" alt="The mobile Sessions screen with a push notification asking Merge to production?" width="560" height="1173" loading="lazy" /><figcaption>A push notification carrying the agent’s question, above the Sessions list.</figcaption></figure>
+    </div>
+
+    <div class="blog-section">
+      <h2>Setup you need once</h2>
+      <p>Enable <strong>Remote Access</strong> and <strong>Tailscale HTTPS</strong> in Settings, put the Mac and phone on the same tailnet, open the HTTPS URL followed by <code>/mobile</code>, and on iPhone add it to the Home Screen first. Then turn <strong>Push notifications</strong> on in mobile Settings. A plain LAN <code>http://</code> URL cannot register a phone service worker for push. Do not expose the port to the public internet.</p>
+      <p>If a subagent’s question never arrives, check <strong>Settings → Notifications → Silence subagent sounds and notifications</strong>; it defaults on and also covers mobile sounds and push.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Also in this round</h2>
+      <p>Review Markdown from the phone: tick checkboxes, save source edits or add block comments, then use <strong>Agent</strong> and <strong>Send</strong> to request changes. A toast says whether the request was delivered now or queued for the agent’s next idle window. Both composers have <strong>+</strong> for <strong>Attach file</strong> and <strong>Take photo</strong>; on iOS, attach only images, PDFs and text files, via Files. <a href="/blog/hands-free-voice.html">Voice calls</a> are one tap under <strong>More session actions</strong> on narrow phones.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>The full list, including connection-loss recovery and the setup steps, is in the <a href="https://tuicommander.com/docs/user-guide/remote-access.html">Remote Access guide</a>.</p>
+    </div>
+
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

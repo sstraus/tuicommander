@@ -138,7 +138,7 @@ async fn missing_cli_marks_only_its_own_keys_unavailable() {
             &'a self,
             _: &'a SubscriptionKey,
         ) -> BoxFuture<'a, Result<QuotaSnapshot, QuotaError>> {
-            Box::pin(async { Err(QuotaError::Unsupported) })
+            Box::pin(async { Err(QuotaError::Unavailable("no active source".into())) })
         }
     }
     let registry = QuotaRegistry::default();

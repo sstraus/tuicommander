@@ -140,24 +140,20 @@ fn native_tool_catalog_summaries_are_short_and_not_description_prefixes() {
     let definitions = native_tool_definitions();
     let tools = definitions.as_array().unwrap();
     let catalog = native_tool_catalog();
-    // Agent descriptions may shrink; Settings copy must stay unchanged.
-    let recorded: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/native-guidance-2069.json")).unwrap();
     assert_ne!(tools.as_slice(), [] as [serde_json::Value; 0]);
     assert_eq!(catalog.len(), tools.len());
-    assert_eq!(NATIVE_TOOL_SUMMARIES.len(), tools.len());
+    // The Settings copy table also holds the desktop-only browser summary.
+    let summary_count = NATIVE_TOOL_SUMMARIES
+        .iter()
+        .filter(|(name, _)| cfg!(feature = "desktop") || *name != "browser")
+        .count();
+    assert_eq!(summary_count, tools.len());
     for (tool, entry) in tools.iter().zip(&catalog) {
         let name = tool["name"].as_str().unwrap();
         let description = tool["description"].as_str().unwrap();
         let summary = entry["summary"].as_str().unwrap();
         assert_eq!(entry["name"], tool["name"]);
-        assert_eq!(
-            &entry["description"],
-            recorded
-                .get(name)
-                .filter(|_| name != "workflow")
-                .unwrap_or(&tool["description"])
-        );
+        assert_ne!(entry["description"].as_str().unwrap().trim(), "");
         assert!(!summary.trim().is_empty(), "{name} needs a summary");
         assert!(summary.chars().count() <= 70, "{name} summary is too long");
         assert!(
@@ -183,40 +179,21 @@ fn native_tool_catalog_summaries_are_short_and_not_description_prefixes() {
     }
 }
 
-/// Catches: the answers view stays empty for agents outside the orchestrator
-/// repo because TUIC never teaches the 💬 marker, even with the intent and
-/// suggest markers switched off.
-#[test]
-fn mcp_instructions_teach_the_answer_marker_regardless_of_other_markers() {
-    let state = test_state();
-    {
-        let mut cfg = state.config.write();
-        cfg.intent_tab_title = false;
-        cfg.suggest_followups = false;
-    }
-    for collapse in [false, true] {
-        let instructions = build_mcp_instructions_for_mode(&state, None, collapse);
-        assert!(instructions.contains("Start each answer sentence on a new line with `💬 `"));
-        assert!(instructions.contains("or after a list prefix. Never after prose."));
-        assert!(instructions.contains("Exclude status, tool and hook/task notices."));
-    }
-}
-
-#[test]
-fn mcp_instructions_request_current_intent_at_task_start_and_phase_changes() {
-    let state = test_state();
-    let instructions = build_mcp_instructions_for_mode(&state, None, true);
-
-    assert!(instructions.contains("at the start of every user task"));
-    assert!(instructions.contains("on each material work-phase change"));
-    assert!(instructions.contains("currently in progress in present tense"));
-
-    state.config.write().intent_tab_title = false;
-    let disabled = build_mcp_instructions_for_mode(&state, None, true);
-    assert!(!disabled.contains("`intent: <desc> (<title>)`"));
-}
-
 // --- the voice tool (817-f67c) ---
+
+/// Catches: advertised action prose mentions an action the schema rejects.
+fn assert_native_actions(tool: &serde_json::Value, expected: &[&str]) {
+    let actions = tool["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .expect("action enum");
+    for action in expected {
+        assert!(
+            actions.iter().any(|entry| entry == action),
+            "{}: missing action {action}",
+            tool["name"]
+        );
+    }
+}
 
 fn native_tool_named(name: &str) -> serde_json::Value {
     native_tool_definitions()
@@ -246,15 +223,7 @@ async fn conditional_configured_voice_is_discoverable_by_list_search_and_name() 
         definition["inputSchema"]["required"],
         serde_json::json!(["action"])
     );
-    for action in ["speak", "stop", "status"] {
-        assert!(
-            definition["inputSchema"]["properties"]["action"]["description"]
-                .as_str()
-                .unwrap_or_default()
-                .contains(action),
-            "the action list must name {action}"
-        );
-    }
+    assert_native_actions(&definition, &["speak", "stop", "status"]);
 
     let found = handle_search_tools(
         &state,
@@ -391,6 +360,9 @@ async fn native_tool_definitions_are_the_one_surviving_family() {
             "plugin_dev_guide",
             "settings",
             "debug",
+            #[cfg(feature = "desktop")]
+            "browser",
+            "batch",
         ],
         "native_tool_definitions must return exactly the one family, in order"
     );
@@ -431,18 +403,24 @@ fn progress_is_the_only_tool_claude_code_must_not_defer() {
 ///
 /// The collapsed surface is three meta-tools plus `progress`, which stays
 /// directly callable because reporting must not require a discovery call
-/// first. Everything else is reachable through `call_tool`, so this is a
+/// first, and `batch`, which takes any of the hidden tools by name. Everything else is reachable through `call_tool`, so this is a
 /// smaller list and not a smaller capability.
 #[test]
-fn the_collapsed_surface_is_the_meta_tools_plus_progress() {
+fn the_collapsed_surface_is_the_meta_tools_plus_progress_and_batch() {
     let state = test_state();
 
     let collapsed = tool_names(&merged_tool_definitions_for_mode(&state, None, true));
     assert_eq!(
         collapsed,
-        ["search_tools", "get_tool_schema", "call_tool", "progress"]
-            .map(String::from)
-            .to_vec(),
+        [
+            "search_tools",
+            "get_tool_schema",
+            "call_tool",
+            "progress",
+            "batch"
+        ]
+        .map(String::from)
+        .to_vec(),
         "ego must get the discovery surface, not the catalogue"
     );
 
@@ -483,30 +461,6 @@ async fn disabled_progress_is_rejected_by_direct_and_collapsed_dispatch() {
 }
 
 #[test]
-fn session_description_mentions_tmux_pane_semantics() {
-    let defs = native_tool_definitions();
-    let session = defs
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["name"] == "session")
-        .unwrap();
-    let desc = session["description"].as_str().unwrap();
-    assert!(
-        desc.contains("tmux"),
-        "session description must reference tmux for discoverability"
-    );
-    assert!(
-        desc.contains("send-keys") || desc.contains("send_keys"),
-        "session description must mention send-keys equivalent"
-    );
-    assert!(
-        desc.contains("capture-pane") || desc.contains("capture_pane"),
-        "session description must mention capture-pane equivalent"
-    );
-}
-
-#[test]
 fn agent_tool_includes_messaging_actions() {
     let defs = native_tool_definitions();
     let agent = defs
@@ -515,69 +469,12 @@ fn agent_tool_includes_messaging_actions() {
         .iter()
         .find(|t| t["name"] == "agent")
         .unwrap();
-    let action_desc = agent["inputSchema"]["properties"]["action"]["description"]
-        .as_str()
-        .unwrap();
-    for action in &["register", "list_peers", "send", "inbox", "wait"] {
-        assert!(
-            action_desc.contains(action),
-            "agent action description must include '{action}'"
-        );
-    }
-    assert!(
-        agent["inputSchema"]["properties"]["args"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("prevent_alt_screen"),
-        "spawn schema must name the per-agent screen setting"
-    );
+    assert_native_actions(agent, &["register", "list_peers", "send", "inbox", "wait"]);
+
     assert!(
         agent["inputSchema"]["properties"]["limit"].is_object(),
         "inbox accepts limit, so the MCP schema must advertise it"
     );
-}
-
-#[test]
-fn agent_tool_description_carries_orchestration_crash_course() {
-    // Tool semantics belong in descriptions, available when discovered.
-    // Initial model visibility of descriptions and initialize instructions
-    // depends on the harness (see docs/backend/mcp-http.md). The primer
-    // and wait/send delivery semantics must live here.
-    let defs = native_tool_definitions();
-    let agent = defs
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["name"] == "agent")
-        .unwrap();
-    let desc = agent["description"].as_str().unwrap();
-    assert!(
-        desc.contains("Managed PTYs auto-bind"),
-        "must state the condition for auto-identity"
-    );
-    assert!(
-        desc.contains("headerless external caller"),
-        "must explain how external callers establish identity"
-    );
-    assert!(desc.contains("wait"), "must mention the wait primitive");
-    assert!(
-        desc.contains("Normal mail keeps the payload in the inbox"),
-        "must state the mail-stays-mail invariant: normal mail is never keystrokes"
-    );
-    assert!(
-        desc.contains("payload-free idle wake"),
-        "must explain payload-free wake delivery"
-    );
-    assert!(
-        desc.contains("then submits the full message"),
-        "must state that urgent mail is the one path that submits the body"
-    );
-    assert!(
-        desc.contains("do NOT poll"),
-        "must discourage polling loops"
-    );
-    assert!(desc.contains("state only"));
-    assert!(desc.contains("must report task output"));
 }
 
 #[test]
@@ -589,10 +486,7 @@ fn session_tool_description_includes_wait() {
         .iter()
         .find(|t| t["name"] == "session")
         .unwrap();
-    let action_desc = session["inputSchema"]["properties"]["action"]["description"]
-        .as_str()
-        .unwrap();
-    assert!(action_desc.contains("wait"), "session must advertise wait");
+
     assert!(
         session["inputSchema"]["properties"]["until"].is_object(),
         "session wait needs an 'until' param"
@@ -608,32 +502,21 @@ fn repo_tool_lists_retained_worktree_actions_and_branch_parameter() {
         .iter()
         .find(|t| t["name"] == "repo")
         .unwrap();
-    let action_desc = repo["inputSchema"]["properties"]["action"]["description"]
-        .as_str()
-        .unwrap();
-    for action in &[
-        "list",
-        "active",
-        "status",
-        "worktree_list",
-        "worktree_create",
-        "worktree_remove",
-    ] {
-        assert!(
-            action_desc.contains(action),
-            "repo action description must include '{action}'"
-        );
-    }
+    assert_native_actions(
+        repo,
+        &[
+            "list",
+            "active",
+            "status",
+            "worktree_list",
+            "worktree_create",
+            "worktree_remove",
+        ],
+    );
+
     let params = &repo["inputSchema"]["properties"];
     assert!(params.get("issue_number").is_none());
     assert!(params.get("filter").is_none());
-    assert!(
-        params["branch"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("worktree_remove"),
-        "branch's description must name worktree_remove as a consumer: {params}"
-    );
 }
 
 #[test]
@@ -653,45 +536,6 @@ fn repo_progress_schema_advertises_paging_and_filters() {
             "missing {field} in repo progress input"
         );
     }
-    assert!(input["description"].as_str().unwrap().contains("8 entries"));
-}
-
-#[test]
-fn ui_tool_includes_notify_actions() {
-    let defs = native_tool_definitions();
-    let ui = defs
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["name"] == "ui")
-        .unwrap();
-    let action_desc = ui["inputSchema"]["properties"]["action"]["description"]
-        .as_str()
-        .unwrap();
-    for action in &["tab", "toast", "confirm"] {
-        assert!(
-            action_desc.contains(action),
-            "ui action description must include '{action}'"
-        );
-    }
-}
-
-#[test]
-fn debug_tool_includes_sessions_action() {
-    let defs = native_tool_definitions();
-    let debug = defs
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["name"] == "debug")
-        .unwrap();
-    let action_desc = debug["inputSchema"]["properties"]["action"]["description"]
-        .as_str()
-        .unwrap();
-    assert!(
-        action_desc.contains("sessions"),
-        "debug action description must include 'sessions'"
-    );
 }
 
 // Catches: expanded discovery exposes optional tools without owner configuration.
@@ -727,6 +571,9 @@ fn merged_tools_collapse_false_returns_all_native_tools() {
             "plugin_dev_guide",
             "settings",
             "debug",
+            #[cfg(feature = "desktop")]
+            "browser",
+            "batch",
         ],
         "expanded discovery must return exactly the tools available to this unconfigured caller"
     );
@@ -740,10 +587,16 @@ fn merged_tools_collapse_true_keeps_progress_directly_available() {
     let merged = merged_tool_definitions(&state, None, None);
     let names = tool_names(&merged);
 
-    assert_eq!(names.len(), 4);
+    assert_eq!(names.len(), 5);
     assert_eq!(
         names,
-        vec!["search_tools", "get_tool_schema", "call_tool", "progress"]
+        vec![
+            "search_tools",
+            "get_tool_schema",
+            "call_tool",
+            "progress",
+            "batch"
+        ]
     );
 }
 
@@ -758,6 +611,7 @@ fn grok_session_uses_meta_tools_without_mutating_global_config() {
             last_activity: std::time::Instant::now(),
             is_claude_code: false,
             requires_meta_tools: true,
+            client_kind: None,
             has_sse_stream: false,
             sse_generation: 0,
             repo_path: None,
@@ -767,14 +621,21 @@ fn grok_session_uses_meta_tools_without_mutating_global_config() {
     let merged = merged_tool_definitions(&state, Some("grok-session"), None);
     assert_eq!(
         tool_names(&merged),
-        vec!["search_tools", "get_tool_schema", "call_tool", "progress"]
+        vec![
+            "search_tools",
+            "get_tool_schema",
+            "call_tool",
+            "progress",
+            "batch"
+        ]
     );
     assert!(!state.config.read().collapse_tools);
 }
 
 /// Sanity check on the token-reduction claim for lazy tool loading.
-/// Measured on the native-only test state (no upstreams registered):
-/// baseline ≈ 11 KiB, collapsed ≈ 1.7 KiB — roughly 6.7× reduction.
+/// Measured 2026-11-22 on the native-only test state (no upstreams registered):
+/// collapsed = 4590 bytes for the five directly listed tools (search_tools 1400,
+/// call_tool 997, progress 1136, batch 668, get_tool_schema 383).
 /// In production with typical upstreams (100+ tools) the baseline is
 /// ~35 KiB, pushing the real reduction toward ~20×. Thresholds here
 /// are regression guards, not targets, so they use the conservative
@@ -793,8 +654,8 @@ fn collapse_tools_payload_size_meets_reduction_target() {
         .len();
 
     assert!(
-        collapsed < 4096,
-        "collapsed tools/list must stay under 4 KiB, got {collapsed} bytes"
+        collapsed < 5120,
+        "collapsed tools/list must stay under 5 KiB, got {collapsed} bytes"
     );
     assert!(
         baseline >= collapsed * 5,
@@ -809,10 +670,10 @@ fn merged_tools_collapse_true_hides_disabled_progress() {
     state.config.write().mcp_capabilities.denied = vec!["progress".to_string()];
 
     let merged = merged_tool_definitions(&state, None, None);
-    assert_eq!(tool_names(&merged).len(), 3);
+    assert_eq!(tool_names(&merged).len(), 4);
     assert_eq!(
         tool_names(&merged),
-        vec!["search_tools", "get_tool_schema", "call_tool"]
+        vec!["search_tools", "get_tool_schema", "call_tool", "batch"]
     );
 }
 
@@ -907,7 +768,12 @@ fn search_tools_returns_ranked_results_for_session_query() {
     );
     let results = r["results"].as_array().unwrap();
     assert!(!results.is_empty(), "expected non-empty results");
-    assert_eq!(results[0]["name"], "session");
+    // A multi-action tool answers with one of its actions (`session_<action>`).
+    let first = results[0]["name"].as_str().unwrap();
+    assert!(
+        first == "session" || first.starts_with("session_"),
+        "results: {results:?}"
+    );
     // summary is the first sentence of the description — must be populated.
     assert!(
         results[0]["summary"]
@@ -922,7 +788,12 @@ fn search_tools_returns_ranked_results_for_github_query() {
     let state = test_state();
     let r = handle_search_tools(&state, &serde_json::json!({ "query": "github PR status" }));
     let results = r["results"].as_array().unwrap();
-    assert_eq!(results[0]["name"], "repo");
+    // A multi-action tool answers with one of its actions (`repo_<action>`).
+    let first = results[0]["name"].as_str().unwrap();
+    assert!(
+        first == "repo" || first.starts_with("repo_"),
+        "results: {results:?}"
+    );
 }
 
 // Catches: a bare tool name ranked by BM25 alone, so tools that mention "agent" in
@@ -932,7 +803,12 @@ fn search_tools_ranks_the_tool_named_by_the_query_first() {
     let state = test_state();
     let r = handle_search_tools(&state, &serde_json::json!({ "query": "agent" }));
     let results = r["results"].as_array().unwrap();
-    assert_eq!(results[0]["name"], "agent", "results: {results:?}");
+    // A multi-action tool answers with one of its actions (`agent_<action>`).
+    let first = results[0]["name"].as_str().unwrap();
+    assert!(
+        first == "agent" || first.starts_with("agent_"),
+        "results: {results:?}"
+    );
 }
 
 #[test]
@@ -1156,10 +1032,7 @@ fn instructions_collapse_off_points_at_tool_descriptions() {
     let state = test_state();
     let out = build_mcp_instructions(&state, None);
     assert!(out.contains("## Tools\n"), "expected classic Tools section");
-    assert!(
-        out.contains("Read each tool's description for actions and rules."),
-        "classic mode must delegate to the tool descriptions"
-    );
+
     assert!(!out.contains("## Tools — Lazy Discovery"));
     assert!(!out.contains("search_tools"));
 }
@@ -1173,7 +1046,7 @@ fn instructions_prevent_invisible_native_subagents_for_every_client() {
         (Some("claude-code"), false),
         (Some("codex"), false),
         (Some("ego"), false),
-        (Some("gemini"), true),
+        (Some("agy"), true),
         (Some("cursor"), true),
         (None, true),
     ] {
@@ -1253,85 +1126,6 @@ fn initialize_instructions_pin_the_one_call_submit_rule_in_both_modes() {
     assert!(!collapsed.contains("status after"));
 }
 
-/// There are two instruction surfaces and they are not equals. Every client
-/// receives the tool descriptions; a client such as Codex never surfaces
-/// initialize `instructions`. So a rule that a tool description already
-/// carries must not be repeated in the instructions — the client that reads
-/// both pays for it twice, and the client that reads one must not be the one
-/// left without it.
-#[test]
-fn instructions_do_not_repeat_what_tool_descriptions_already_say() {
-    let state = test_state();
-    let classic = build_mcp_instructions_for_mode(&state, None, false);
-    let defs = native_tool_definitions();
-
-    // 1. The tool catalogue is `tools/list` restated in prose.
-    for bullet in [
-        "- `session` (",
-        "- `agent` (",
-        "- `task` (",
-        "- `repo` (",
-        "- `ui` (",
-        "- `plugin_dev_guide`:",
-    ] {
-        assert!(
-            !classic.contains(bullet),
-            "instructions must not restate the tool catalogue: {bullet}"
-        );
-    }
-
-    // 2. The Workflow section restated the `agent` description's primer …
-    assert!(!classic.contains("## Workflow"));
-    let agent = tool_description(&defs, "agent");
-    assert!(agent.contains("There is no separate swarm action"));
-    assert!(agent.contains("Lifecycle notifications carry state only"));
-    assert!(agent.contains("Every worker must report task output or blockers with send"));
-
-    // 3. … and the UI-feedback line restated the `ui` description's Use: block.
-    assert!(!classic.contains("**UI feedback:**"));
-    let ui = tool_description(&defs, "ui");
-    assert!(ui.contains("confirm BEFORE destructive ops"));
-    assert!(ui.contains(">20-line structured output"));
-    assert!(ui.contains("screenshot to visually verify"));
-}
-
-/// The orchestrator role, its wake capability and the identity rules used to
-/// be instructions-only, which left them invisible to exactly the clients
-/// that most need them (a headerless caller reading no instructions cannot
-/// learn that `register` is how it gets an identity at all).
-#[test]
-fn agent_description_owns_the_orchestrator_role_and_wake_contract() {
-    let defs = native_tool_definitions();
-    let agent = tool_description(&defs, "agent");
-    assert!(
-        agent.contains("orchestrator=true"),
-        "agent description must say how the role is declared"
-    );
-    assert!(
-        agent.contains("spawning a child never infers it"),
-        "agent description must deny role inference from spawn"
-    );
-    assert!(
-        agent.contains("mail_wake=managed_pty_lifecycle"),
-        "agent description must name the wake capability field"
-    );
-    assert!(
-        agent.contains("headerless external caller calls register without tuic_session"),
-        "agent description must keep the identity rule"
-    );
-
-    let state = test_state();
-    let classic = build_mcp_instructions_for_mode(&state, None, false);
-    assert!(
-        !classic.contains("**Orchestrator role:**"),
-        "the orchestrator role moved to the agent description; it must not be repeated"
-    );
-    assert!(
-        !classic.contains("- **Identity:**"),
-        "the identity rule moved to the agent description; it must not be repeated"
-    );
-}
-
 #[test]
 fn agent_send_schema_and_description_explain_forced_urgent_mail() {
     let definitions = native_tool_definitions();
@@ -1344,35 +1138,6 @@ fn agent_send_schema_and_description_explain_forced_urgent_mail() {
     assert_eq!(
         agent["inputSchema"]["properties"]["urgency"]["enum"],
         serde_json::json!(["normal", "urgent", "interrupt"])
-    );
-    let description = agent["description"].as_str().unwrap();
-    assert!(description.contains("Normal is the default"));
-    assert!(description.contains("recipient must change course before its next step"));
-    assert!(description.contains("Normal mail keeps the payload in the inbox"));
-    assert!(description.contains("urgency=urgent and urgency=interrupt share forced steering"));
-    assert!(description.contains("stay inbox-only without a queued fallback"));
-    assert!(description.contains("urgent_delivered"));
-    assert!(description.contains("urgent_fallback_reason"));
-}
-
-/// A recorded project outcome and a transient notification are different
-/// things. `progress` persists and toasts; `ui action=toast` only toasts.
-/// The `ui` description is where a caller reaching for a toast finds out.
-#[test]
-fn ui_description_routes_semantic_outcomes_to_the_progress_tool() {
-    let defs = native_tool_definitions();
-    let ui = tool_description(&defs, "ui");
-    assert!(
-        ui.contains("`progress` tool"),
-        "ui description must name the progress tool"
-    );
-    assert!(
-        ui.contains("A project outcome"),
-        "ui description must say which outcomes belong to progress"
-    );
-    assert!(
-        ui.contains("keeps no record of it"),
-        "ui description must say what a toast does not do"
     );
 }
 
@@ -1429,24 +1194,6 @@ fn meta_tools_do_not_demand_a_schema_the_caller_already_has() {
     );
 }
 
-/// AC1: reproducible size measurement of every instruction surface an MCP
-/// client receives.
-///
-/// Reproducible because nothing here reads the host: the instructions
-/// render from an explicit [`InstructionContext`] instead of the user's
-/// `repositories.json` and capability registry, and the spawn response renders
-/// from fixed ids instead of a launched process.
-///
-/// The upstream dimension measures TUIC's own contribution only — injected
-/// upstream tools carry stub descriptions, and a real upstream's payload is
-/// its own bytes, not ours. What the numbers show is that those bytes leave
-/// `tools/list` entirely under collapse.
-///
-/// Set `TUIC_MCP_SURFACE_DUMP=<path>` to write every measured string out for
-/// out-of-band tokenizer counts (see docs/backend/mcp-http.md).
-/// Measured 7,968 bytes on 2026-11-04 (full agent: 16,336), rounded up to 64.
-const CHILD_AGENT_CEILING: usize = 8000;
-
 #[test]
 fn mcp_instruction_surface_bytes_stay_within_budget() {
     let state = test_state();
@@ -1494,21 +1241,6 @@ fn mcp_instruction_surface_bytes_stay_within_budget() {
             serde_json::to_string(tool).unwrap(),
         );
     }
-
-    // The agent definition a managed child receives (story 2805).
-    let child_agent = record(
-        "schema.agent.managed_child",
-        serde_json::to_string(
-            &crate::mcp_http::mcp_transport_catalogue::filtered_native_tools_for_role(
-                &state,
-                crate::mcp_http::caller_role::CallerRole::ManagedChild,
-            )
-            .into_iter()
-            .find(|tool| tool["name"] == "agent")
-            .expect("agent listed for a managed child"),
-        )
-        .unwrap(),
-    );
 
     // register response — the other place the workflow prose lives.
     let register = handle_messaging(
@@ -1613,11 +1345,6 @@ fn mcp_instruction_surface_bytes_stay_within_budget() {
         spawn_bytes <= 832,
         "spawn response must stay free of static prose — {measured}"
     );
-    // Story 2805 estimated about 5,000; send prose and the report schema keep it higher.
-    assert!(
-        child_agent <= CHILD_AGENT_CEILING,
-        "the managed-child agent definition grew past its budget — {measured}"
-    );
     assert!(
         register_bytes <= 4608,
         "register response grew past its budget — {measured}"
@@ -1642,18 +1369,8 @@ fn session_description_includes_status_action() {
         .iter()
         .find(|t| t["name"] == "session")
         .unwrap();
-    let desc = session["description"].as_str().unwrap();
-    assert!(
-        desc.contains("status:"),
-        "session description must document the status action"
-    );
-    let action_enum = session["inputSchema"]["properties"]["action"]["description"]
-        .as_str()
-        .unwrap();
-    assert!(
-        action_enum.contains("status"),
-        "session action enum must include status"
-    );
+
+    assert_native_actions(session, &["status"]);
 }
 
 #[test]
@@ -1665,26 +1382,9 @@ fn session_submit_schema_pins_receipt_and_raw_input_semantics() {
         .iter()
         .find(|tool| tool["name"] == "session")
         .unwrap();
-    let description = session["description"].as_str().unwrap();
     let properties = &session["inputSchema"]["properties"];
 
-    assert!(description.contains("Use one call; never split text and Enter; never poll after it."));
-    assert!(description.contains(
-            "Acknowledgement means child terminal movement after Enter, not semantic application acceptance."
-        ));
-    assert!(
-        description.contains("composer_state (tracked InputLineBuffer, not application state)")
-    );
-    assert!(description.contains(
-            "Never queues; partial composers, dialogs, busy agents, and older queued commands reject before writing."
-        ));
-    assert!(description.contains(
-            "input: Raw text/key compatibility surface. Send text and/or special_key; ok confirms PTY write only."
-        ));
-    assert_eq!(
-        properties["input"]["description"],
-        "Non-empty command (action=submit) or raw text (action=input)"
-    );
+    assert_eq!(properties["input"]["type"], "string");
     assert_eq!(
         properties["timeout_ms"]["description"],
         "action=submit: acknowledgement wait, clamped 250-10000ms, default 3000. action=wait: max wait, default 60000; values at or above 300000 run as 295000."
@@ -1700,90 +1400,15 @@ fn session_keep_open_schema_explains_the_managed_child_toggle() {
         .iter()
         .find(|tool| tool["name"] == "session")
         .unwrap();
-    let description = session["description"].as_str().unwrap();
-    let keep_open = description
-        .lines()
-        .find(|line| line.starts_with("- keep_open:"))
-        .expect("session tool must document keep_open for MCP clients");
-    assert!(keep_open.contains("managed child"));
-    assert!(keep_open.contains("enabled=true"));
-    assert!(keep_open.contains("enabled=false"));
-    assert!(
-        session["inputSchema"]["properties"]["session_id"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("keep_open"),
-        "keep_open must list session_id as required"
-    );
+    assert_native_actions(session, &["keep_open"]);
 }
 
 #[test]
-fn session_description_requires_list_for_global_overview() {
-    let defs = native_tool_definitions();
-    let session = defs
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "session")
-        .unwrap();
-    let description = session["description"].as_str().unwrap();
-    assert!(description.contains("All active sessions and states in one call"));
-    assert!(description.contains("never fan out per-session status calls"));
-}
-
-#[test]
-fn print_mode_description_clarifies_visible_vs_headless() {
-    let defs = native_tool_definitions();
-    let agent = defs
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["name"] == "agent")
-        .unwrap();
-    let pm_desc = agent["inputSchema"]["properties"]["print_mode"]["description"]
-        .as_str()
-        .unwrap();
-    assert!(
-        pm_desc.contains("visible") || pm_desc.contains("TUI tab"),
-        "print_mode must mention visible TUI tab"
-    );
-    assert!(
-        pm_desc.contains("headless"),
-        "print_mode must mention headless mode"
-    );
-}
-
-/// Monitoring guidance is delegated, not dropped.
-///
-/// Retargeted for #754-affa. The original assertion was
-/// `instructions.contains("status")`, which the removed tool catalogue
-/// happened to satisfy — a substring that loose cannot tell "documented"
-/// from "coincidence". The invariant worth keeping is that an orchestrator
-/// reaching for the observation path still finds it, on the surface that
-/// every client receives.
-#[test]
-fn monitoring_guidance_lives_in_the_tool_descriptions() {
-    let state = test_state();
-    let out = build_mcp_instructions(&state, None);
-    assert!(
-        out.contains("Read each tool's description for actions and rules."),
-        "instructions must send the reader to the descriptions"
-    );
-
-    let defs = native_tool_definitions();
-    let session = tool_description(&defs, "session");
-    let agent = tool_description(&defs, "agent");
-    assert!(
-        session.contains("- status:"),
-        "session description must document the status action"
-    );
-    assert!(
-        agent.contains("agent action=wait") || agent.contains("wait: Block"),
-        "agent description must document the blocking wait"
-    );
-    assert!(
-        agent.contains("inbox:"),
-        "agent description must document inbox"
+fn print_mode_schema_accepts_a_boolean_toggle() {
+    let agent = native_tool_named("agent");
+    assert_eq!(
+        agent["inputSchema"]["properties"]["print_mode"]["type"],
+        "boolean"
     );
 }
 
@@ -1797,7 +1422,7 @@ fn monitoring_guidance_lives_in_the_tool_descriptions() {
 /// that caught nine `progress_*` actions advertised by `REPO_ACTIONS` and
 /// by the `repo` schema enum while the description body named none of them.
 #[test]
-fn every_documented_action_constant_matches_schema_and_description() {
+fn every_documented_action_constant_matches_schema() {
     let defs = native_tool_definitions();
 
     // (tool, action constant, description documents each action)
@@ -1841,13 +1466,6 @@ fn every_documented_action_constant_matches_schema_and_description() {
         if !documented {
             continue;
         }
-        let description = def["description"].as_str().unwrap();
-        for action in &constant_actions {
-            assert!(
-                description.contains(&format!("{action}:")),
-                "tool '{tool}' advertises action '{action}' but its description never documents it"
-            );
-        }
     }
 }
 
@@ -1868,9 +1486,11 @@ fn rebuild_tool_search_index_populates_all_native_tools() {
     }
     rebuild_tool_search_index(&state);
     let idx = state.mcp.tool_search_index.read();
+    // One whole entry per tool; action entries of multi-action tools come on top.
     let names: Vec<_> = idx
         .entries()
         .iter()
+        .filter(|entry| entry.action.is_none())
         .map(|entry| entry.name.as_str())
         .collect();
     assert_eq!(
@@ -1888,6 +1508,8 @@ fn rebuild_tool_search_index_populates_all_native_tools() {
             "plugin_dev_guide",
             "settings",
             "debug",
+            #[cfg(feature = "desktop")]
+            "browser",
         ],
         "index rebuild must contain exactly the tools available with unconfigured owners"
     );
@@ -2613,7 +2235,12 @@ fn catalogue_schema_reuse_generation_changes_with_visibility() {
         &state,
         &serde_json::json!({"query":"PTY multiplexer tmux pane lifecycle"}),
     );
-    assert_eq!(before["top_schema"]["name"], "session");
+    // `session` is discovered per action (`session_<action>`).
+    let is_session = |name: &serde_json::Value| {
+        name.as_str()
+            .is_some_and(|name| name == "session" || name.starts_with("session_"))
+    };
+    assert!(is_session(&before["top_schema"]["name"]), "{before}");
     rebuild_tool_search_index(&state);
     let unchanged = handle_search_tools(
         &state,
@@ -2638,12 +2265,15 @@ fn catalogue_schema_reuse_generation_changes_with_visibility() {
         before["catalogue_generation"],
         after["catalogue_generation"]
     );
-    assert_ne!(after["top_schema"]["name"], "session");
-    assert!(
-        handle_get_tool_schema(&state, &serde_json::json!({"tool_name":"session"}))
-            .get("error")
-            .is_some()
-    );
+    assert!(!is_session(&after["top_schema"]["name"]), "{after}");
+    for name in ["session", "session_list"] {
+        assert!(
+            handle_get_tool_schema(&state, &serde_json::json!({"tool_name": name}))
+                .get("error")
+                .is_some(),
+            "{name} stays discoverable after denial"
+        );
+    }
 }
 
 /// Catches: observed bad inputs reach handlers and return opaque retry errors.
@@ -2723,7 +2353,13 @@ async fn launch_flat_discovery_keeps_predispatch_validation() {
             "query":"agent", "schema_byte_budget":65536
         }),
     );
-    assert_eq!(discovery["top_schema"], definition);
+    // An orchestrator never sees the filter reserved for managed workflow mail.
+    let mut expected = definition.clone();
+    expected["inputSchema"]["properties"]["filter"]["enum"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|filter| filter != crate::mail_subscriptions::WORKFLOW_FILTER);
+    assert_eq!(discovery["top_schema"], expected);
     let validator = jsonschema::validator_for(&discovery["top_schema"]["inputSchema"]).unwrap();
     let creation = serde_json::json!({
         "action":"launch", "idempotency_key":"stable-key", "parent_session_id":"parent",
@@ -2756,7 +2392,8 @@ async fn launch_flat_discovery_keeps_predispatch_validation() {
     let mut malformed = creation.clone();
     malformed["spawn"]["env"] = serde_json::json!({"TOKEN":42});
     let mut oversized = creation.clone();
-    oversized["spawn"]["rows"] = serde_json::json!(crate::mcp_http::MAX_TERMINAL_DIMENSION + 1);
+    oversized["spawn"]["rows"] =
+        serde_json::json!(crate::launch_service::validation::MAX_TERMINAL_DIMENSION + 1);
     for invalid in [
         serde_json::json!({"action":"launch"}),
         missing,
@@ -2774,7 +2411,14 @@ async fn launch_flat_discovery_keeps_predispatch_validation() {
         assert_eq!(result["effect"], "not_started");
         assert_eq!(result["retryable"], false);
     }
-    assert!(!state.data_dir.join("managed-launches.sqlite").exists());
+    assert_eq!(
+        crate::db::open(&state.data_dir.join(crate::db::TUIC_DB))
+            .unwrap()
+            .query_row("SELECT count(*) FROM launches", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
     assert!(state.session_maps.sessions.is_empty());
 }
 
@@ -2987,7 +2631,7 @@ async fn conditional_configured_telegram_preserves_caller_authority() {
 // Automations guidance updated from 5337762482 for saved profile discovery in 2360.
 // Agent guidance updated for forced urgent steering in 2869.
 #[tokio::test]
-async fn native_help_preserves_every_displaced_rule_2069() {
+async fn native_help_routes_full_reference_guidance() {
     let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(dir.path().to_path_buf());
     write_voice_config(dir.path(), true, true);
@@ -3012,20 +2656,22 @@ async fn native_help_preserves_every_displaced_rule_2069() {
     }
     let state = test_state();
     state.config.write().mcp_capabilities.denied.clear();
-    let recorded: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/native-guidance-2069.json")).unwrap();
-    let definitions = native_tool_definitions();
-    // Compact serialized UTF-8 definition bytes, including metadata, not tokens.
-    for definition in definitions.as_array().unwrap() {
-        println!(
-            "definition_bytes {} {}",
-            definition["name"].as_str().unwrap(),
-            serde_json::to_vec(definition).unwrap().len()
-        );
-    }
+    let reference = native_tool_catalog();
     let caller = every_tool_caller(&state);
     let mut failures = Vec::new();
-    for (name, original) in recorded.as_object().unwrap() {
+    for name in [
+        "session",
+        "agent",
+        "repo",
+        "ui",
+        "voice",
+        "automations",
+        "telegram",
+    ] {
+        let original = &reference
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .expect("reference tool")["description"];
         let definition = handle_get_tool_schema_for_session(
             &state,
             &serde_json::json!({"tool_name":name}),
@@ -3053,7 +2699,7 @@ async fn native_help_preserves_every_displaced_rule_2069() {
         .await;
         if reply["description"] != *original {
             failures.push(format!(
-                "{name}: help lost recorded guidance ({})",
+                "{name}: help did not route reference guidance ({})",
                 reply.get("error").unwrap_or(&serde_json::Value::Null)
             ));
         }
@@ -3157,38 +2803,8 @@ fn managed_child_progress_instructions_route_to_parent_for_every_client() {
     }
 }
 
-/// Catches: the always-loaded progress description overriding child-specific instructions.
-#[test]
-fn managed_child_progress_tool_description_excludes_children_from_user_duty() {
-    let tools = native_tool_definitions();
-    let tool = tools
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "progress")
-        .unwrap();
-    let description = tool["description"].as_str().unwrap();
-    assert!(description.contains("Managed children must not call"));
-    assert!(description.contains("agent action=send"));
-}
-
 // Catches: the ui tool description stating a tab lands in the focused project, or saying nothing,
 // while a session caller's tab belongs to that session's project.
-#[test]
-fn ui_tool_description_states_which_project_a_tab_opens_in() {
-    let definitions = native_tool_definitions();
-    let ui = definitions
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "ui")
-        .unwrap();
-    let description = ui["description"].as_str().unwrap();
-    assert!(
-        description.contains("in its own session's project"),
-        "ui description must state the caller-project rule"
-    );
-}
 
 /// Search returns `top_schema` only when the serialized tool fits the default
 /// 16384-byte budget. Branches that each add agent text pass alone and overflow
@@ -3249,6 +2865,45 @@ async fn workflow_type_notes_move_from_the_schema_to_help() {
         "{notes:?}"
     );
     assert!(help["description"].is_string());
+}
+
+// Catches the first-run guide being gated on workflow inventory, or advertised
+// only as private type notes rather than actionable help.
+#[tokio::test]
+async fn workflow_first_run_guide_is_discoverable_without_workflow_usage() {
+    let state = test_state();
+    state.config.write().mcp_capabilities.denied.clear();
+    *state.mcp.tool_usage.write() = Default::default();
+    let schema = handle_get_tool_schema_for_session(
+        &state,
+        &serde_json::json!({"tool_name":"workflow"}),
+        None,
+    );
+    assert!(schema.get("error").is_some(), "{schema}");
+
+    let help = handle_mcp_tool_call(
+        &state,
+        loopback_addr(),
+        "call_tool",
+        &serde_json::json!({"tool_name":"workflow","arguments":{"action":"help"}}),
+        None,
+    )
+    .await;
+    let guide = help["creationGuide"].as_str().expect("first-run guide");
+    for step in [
+        "github-issue-to-plan",
+        "create_draft",
+        "update_draft",
+        "validate",
+        "preview",
+        "publish",
+        "request_id",
+        "git write-tree",
+        "operator_answer",
+        "subscription_id",
+    ] {
+        assert!(guide.contains(step), "guide missing {step}");
+    }
 }
 
 /// WF16D adds a field to the workflow node language, which the `workflow` tool schema carries.

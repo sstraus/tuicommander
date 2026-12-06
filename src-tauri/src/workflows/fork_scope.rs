@@ -1,11 +1,5 @@
 //! Neutral fork/join data contracts. Only the durable run owner releases joins.
 
-// DEFERRED (2026-11-10) — contract entry points await the 004-2809 runtime consumer.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "003-e678 contract; first consumer 004-2809")
-)]
-
 use super::collection::{AggregateState, CollectionIdentity};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

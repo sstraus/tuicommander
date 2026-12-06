@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Issues, boards and roadmaps without leaving the terminal: Tasks — TUICommander Blog</title>
+  <meta name="description" content="Tasks brings GitHub, GitLab and Jira work items into TUICommander as a list, a board and a roadmap, with comments, review threads and a Start work button that briefs an agent." />
+
+  <meta property="og:title" content="Issues, boards and roadmaps without leaving the terminal: Tasks — TUICommander" />
+  <meta property="og:description" content="Tasks brings GitHub, GitLab and Jira work items into TUICommander as a list, a board and a roadmap, with comments, review threads and a Start work button that briefs an agent." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/tasks-panel.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-17">November 17, 2026</time>
+      <h1>Issues, boards and roadmaps without leaving the terminal: Tasks</h1>
+      <p class="blog-post-summary">Tasks brings GitHub, GitLab and Jira work items into TUICommander as a list, a board and a roadmap, with comments, review threads and a Start work button that briefs an agent.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>Where the work lives</h2>
+      <p>The agent runs in a terminal. The ticket it is working on lives in a browser tab, in a tracker, behind a login. Every handoff is a copy-paste: the issue text going in, the status coming back out.</p>
+      <p>Tasks puts those items inside TUICommander. It is a tab that lists the work from your tracker, and it is wired to the same sessions and worktrees you already use.</p>
+    </div>
+
+    <figure class="blog-figure">
+      <img src="/shots/s-tasks.webp" alt="The Tasks tab on its Board view with four lanes: Todo, In progress, In review and Done, each card with a Move button" width="2000" height="1181" loading="lazy" />
+      <figcaption>The Board view. Lanes show how many cards are loaded; each card has a Move… menu.</figcaption>
+    </figure>
+
+    <div class="blog-section">
+      <h2>Three views, three trackers</h2>
+      <p>Providers are plugins: <strong>GitHub Work</strong>, <strong>GitLab</strong> and <strong>Jira</strong>. Each is bound to an account from Settings &gt; Accounts, so work and personal accounts, GitHub Enterprise and several self-hosted GitLab instances can sit side by side. Configure an account from Tasks itself with <strong>Provider settings</strong>.</p>
+      <ul>
+        <li><strong>List</strong> has saved presets, filters, search, sorting, grouping and cursor pagination. A failed refresh keeps the rows and labels them stale.</li>
+        <li><strong>Board</strong> shows provider-declared columns. <strong>More</strong> loads the next page across all lanes. <strong>Move…</strong> opens a destination menu with unavailable transitions disabled; a rejected move puts the card back and shows the error. GitHub boards come from Projects v2.</li>
+        <li><strong>Roadmap</strong> plots date fields on a month or quarter timeline. Undated items stay in a side list.</li>
+      </ul>
+      <p>Tasks remembers your source, view, grouping, sort, preset, search and filters for each repository and provider account. In Jira, prefix a search with <code>jql:</code> to require JQL, or <code>text:</code> for literal text; a JQL error shows Jira’s own message and keeps what you typed.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Detail, comments and review threads</h2>
+      <p>Opening an item shows its fields, which you can edit, its description and its comments, with status actions that roll back if the provider refuses them. A visible detail refreshes every 60 seconds. <strong>New task</strong> uses the item types and required fields the provider declares.</p>
+      <p>For pull requests, the sidebar PR popover, its unresolved-threads count and PR notifications all open that exact PR in Tasks at Comments. If the provider is not loaded, they open the conversation on GitHub instead. A PR detail also has <strong>Open branch</strong> to jump to the matching branch or worktree.</p>
+      <p>On the GitHub side, TUIC reads paginated line review threads and replies, can resolve and unresolve them, and submits a draft review pinned to the head you reviewed. The PR Files tab draws those threads on the diff lines, with a reply box and a Resolve button, and refuses to submit a review once the PR head has moved. The backend also knows GitHub merge queues: it reads queue state, can enter or remove a PR, and does a queue-aware merge. GitLab merge requests offer merge or squash-and-merge pinned to the head you saw, plus approve and revoke approval.</p>
+    </div>
+
+    <figure class="blog-figure">
+      <img src="/shots/s-review.webp" alt="A pull request diff with a review thread drawn under line 6, showing an Open badge, a Resolve button and a reply box" width="2000" height="1181" loading="lazy" />
+      <figcaption>A review thread on the PR Files tab, drawn under the line it belongs to.</figcaption>
+    </figure>
+
+    <div class="blog-section">
+      <h2>From item to agent</h2>
+      <p><strong>Start work</strong> creates a worktree and sends the agent a brief built from the item’s key, title and body, wrapped as untrusted content and capped at 12,000 characters. To change the brief, add <code>.tuic-start-work.md</code> beside <code>.tuic.json</code>:</p>
+      <pre><code>Work on {{key}}: {{title}}
+Source: {{url}}
+Read the repository instructions before making changes.</code></pre>
+      <p>Pasting an item URL in the Command Palette offers a link and a drafted brief, and items linked to a worktree show a mark in the list. You can also <strong>Follow task</strong> on an item to get an OS notice when new comments arrive; Settings &gt; Notifications &gt; Tasks has <strong>OS notifications for Tasks</strong>, off by default.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <ul>
+        <li>Jira and GitLab notify for new comments only on items Tasks has refreshed; there is no extra background poller.</li>
+        <li>Moving GitHub Project cards needs a login with <code>project</code> read and write consent. A login with only <code>read:project</code> can read but not move.</li>
+        <li>No Linear provider ships today.</li>
+        <li>Tasks appears once a provider plugin is loaded: <code>open-tasks</code> is only listed in that case.</li>
+      </ul>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Install a provider from Settings &gt; Plugins, add its account, and open Tasks. The <a href="https://tuicommander.com/docs/user-guide/github-integration.html">GitHub integration guide</a> covers accounts and PR notifications, and the <a href="https://tuicommander.com/docs/user-guide/plugins.html">plugins guide</a> covers provider setup.</p>
+    </div>
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

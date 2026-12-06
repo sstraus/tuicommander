@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agents that mail each other across machines — TUICommander Blog</title>
+  <meta name="description" content="An orchestrator on your Mac can now write to an agent on a server or another desktop with one address, and get the answer back. Mail follows the connections you already configured." />
+
+  <meta property="og:title" content="Agents that mail each other across machines — TUICommander" />
+  <meta property="og:description" content="An orchestrator on your Mac can now write to an agent on a server or another desktop with one address, and get the answer back. Mail follows the connections you already configured." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/cross-machine-agent-mail.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-24">November 24, 2026</time>
+      <h1>Agents that mail each other across machines</h1>
+      <p class="blog-post-summary">An orchestrator on your Mac can now write to an agent on a server or another desktop with one address, and get the answer back. Mail follows the connections you already configured.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>Coordination stopped at the machine boundary</h2>
+      <p>We covered <a href="/blog/agent-messaging.html">agent messaging</a> and <a href="/blog/cross-agent-orchestration.html">cross-agent orchestration</a> earlier. Both worked inside one TUICommander. Once part of the work moved to a build server, the orchestrator could see the remote terminal but its agents could not reply to each other.</p>
+      <p>Desktop MCP now discovers and addresses the terminals and peers of your configured remote connections.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Find the address</h2>
+      <p>Use <code>session action=list</code> to see connected remote terminals. Each has a <code>connection_id</code> that names the saved connection. Pass it with <code>session_id</code>, or use the returned <code>address</code>, to read output and submit input. Submit keeps the native semantics of the remote agent’s composer.</p>
+      <p>For peers, call <code>agent action=list_peers</code>. Every remote peer comes back with a connection-qualified address, so you never assume a terminal alias is unique across machines.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Send and reply</h2>
+      <p>Send to <code>&lt;connection_id&gt;/&lt;peer-id&gt;</code>. The mail reaches the owning daemon’s native inbox and wake path, so the remote agent is woken the way a local one would be. Replies to <code>local/&lt;peer-id&gt;</code> come back through the desktop hub, and remote-to-remote messages pass through the hub too.</p>
+      <p>All traffic uses the daemon connection and credentials you already configured. Mail between agents on the same daemon keeps working if the desktop disconnects.</p>
+    </div>
+    <div class="blog-section">
+      <h2>What it does not do</h2>
+      <p>The mail link grants no remote spawn capability: an agent can write to a remote peer, not start new agents on that machine. Both desktop and daemon need a version that supports remote peer mail.</p>
+      <p>Failures are explicit. A cross-host error says so. A timeout with uncertain delivery is not permission to resend the body, because the first message may have arrived. We built flood protection into the daemon as well: a flooding host has its own replay quota, and pressure reclaims only departed senders.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Read a long remote output in pages</h2>
+      <p>Agents on a remote machine can print a lot. MCP terminal output can be read in retained pages without running the command again. Follow the response’s <code>continuation</code> instructions and <code>next_cursor</code> while <code>has_more</code> is true. Raw pages use byte positions; text pages use scrollback rows. The same paging works through a connected remote daemon.</p>
+      <p>Buffers do not grow forever. When old output was evicted, the response reports the resulting gap instead of pretending the page is complete.</p>
+    </div>
+    <div class="blog-section">
+      <h2>A reader that does not steal mail</h2>
+      <p>A coordinator and a watcher should not consume each other’s messages. <code>agent action=subscribe subscription_id=pump filter=actionable</code> gives a watcher its own reader. Routine idle messages do not wake it, while RESULT and BLOCKED mail, exits and failures do. Read with <code>agent action=inbox subscription_id=pump</code>, then <code>ack</code> the cursor. Unacknowledged batches can replay after an interruption, so deduplicate effects by message ID.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Why the addresses are qualified</h2>
+      <p>A terminal alias is not guaranteed to be unique across machines, so discovery never asks you to assume it is. The <code>&lt;connection_id&gt;/&lt;peer-id&gt;</code> form names the machine and the peer, and the desktop hub carries replies back on the path they came from.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Check it on your setup</h2>
+      <p>The repository includes a read-only harness, <code>scripts/test-remote-mcp.py</code>. Run it against the desktop MCP with <code>--connection &lt;id&gt; --session &lt;alias-or-id&gt;</code>. The <code>--exercise</code> flag really submits and sends mail, so aim it at a disposable idle agent. Add <code>--second-connection</code> and <code>--second-session</code> to check a remote-to-remote reply through the hub.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Read <a href="https://tuicommander.com/docs/user-guide/remote-access.html">Address remote terminals and peers from desktop MCP</a> in the remote access guide. Teams that span connections are covered in the <a href="https://tuicommander.com/docs/user-guide/agent-teams.html">agent teams guide</a>.</p>
+    </div>
+
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

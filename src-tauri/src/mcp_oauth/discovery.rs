@@ -210,13 +210,21 @@ pub(crate) async fn discover_auth_server(
     );
 }
 
+/// HTTPS, or plain HTTP to a loopback host. The host is compared after parsing: a
+/// prefix test accepted `http://localhost.evil.example` (review #150).
+fn is_https_or_loopback_http(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    url::Url::parse(url).is_ok_and(|parsed| {
+        parsed.scheme() == "http" && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1"))
+    })
+}
+
 /// Validate that an endpoint URL uses HTTPS.
 /// `http://localhost` and `http://127.0.0.1` are allowed for development.
 fn validate_endpoint_https(endpoint: &str, field_name: &str) -> Result<()> {
-    if endpoint.starts_with("https://") {
-        return Ok(());
-    }
-    if endpoint.starts_with("http://localhost") || endpoint.starts_with("http://127.0.0.1") {
+    if is_https_or_loopback_http(endpoint) {
         return Ok(());
     }
     bail!(
@@ -232,10 +240,7 @@ fn validate_endpoint_https(endpoint: &str, field_name: &str) -> Result<()> {
 /// from returning a phishing authorization endpoint. `localhost` / `127.0.0.1`
 /// remain exempt for local-dev AS instances.
 pub(crate) fn validate_issuer_https(issuer_url: &str) -> Result<()> {
-    if issuer_url.starts_with("https://") {
-        return Ok(());
-    }
-    if issuer_url.starts_with("http://localhost") || issuer_url.starts_with("http://127.0.0.1") {
+    if is_https_or_loopback_http(issuer_url) {
         return Ok(());
     }
     bail!(
@@ -271,6 +276,29 @@ pub(crate) fn registrable_domain(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Catches (review #150): the loopback exemption of the https check being a
+    /// prefix match, so `http://127.0.0.1.example.org/` and
+    /// `http://localhost.evil.test/` pass as loopback.
+    #[test]
+    fn the_http_exemption_is_for_loopback_hosts_not_look_alike_prefixes() {
+        for url in [
+            "http://127.0.0.1.example.org/",
+            "http://localhost.evil.test/authorize",
+            "http://localhostevil.test/",
+        ] {
+            assert!(validate_issuer_https(url).is_err(), "{url}");
+            assert!(validate_endpoint_https(url, "endpoint").is_err(), "{url}");
+        }
+        for url in [
+            "http://localhost:8080/x",
+            "http://127.0.0.1/x",
+            "http://localhost",
+        ] {
+            assert!(validate_issuer_https(url).is_ok(), "{url}");
+            assert!(validate_endpoint_https(url, "endpoint").is_ok(), "{url}");
+        }
+    }
     use super::*;
 
     // -- discover_protected_resource --

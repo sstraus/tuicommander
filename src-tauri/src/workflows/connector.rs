@@ -1,9 +1,5 @@
 //! Shared metadata for backend-installed HTTP, client and tool operations.
 //! References describe work; current host grants remain separate.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "009 connector awaits host composition in 008")
-)]
 
 use super::catalog::ObjectSchema;
 use super::data_reference::DataReference;

@@ -1,11 +1,5 @@
 //! Closed, typed predicates over the same immutable sources as input bindings.
 
-// DEFERRED (2026-11-10) — contract entry points await the 004-2809 runtime consumer.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "003-e678 contract; first consumer 004-2809")
-)]
-
 use super::catalog::{ObjectSchema, ValueType};
 use super::data_binding::{DataOrigin, DataSource, DataState, Datum};
 use serde::{Deserialize, Serialize};

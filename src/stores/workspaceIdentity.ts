@@ -37,12 +37,18 @@ export type WorkspaceRemovalSafety = "safe" | "requires_force" | "unknown";
 export interface ArchiveChecklist {
 	checks: Array<{ passed: boolean; label: string }>;
 	can_delete: boolean;
+	/** Clean, session-free checkout without integration proof: the folder can go, the branch stays. */
+	can_remove_keeping_branch?: boolean;
 	archive_explanation: string;
 	delete_explanation: string;
+	/** Empty unless can_remove_keeping_branch. */
+	remove_explanation?: string;
 }
 
 /** Backend-authored Git lifecycle verdict for one exact workspace id. */
 export interface WorkspaceLifecycleStatus {
+	/** Backend-owned automatic cleanup verdict; clients must not recompute it. */
+	cleanupDecision?: { eligible: boolean; reason: WorkspaceCleanupReason; detail: string };
 	archiveChecklist?: ArchiveChecklist;
 	/** Files a removal would discard — staged, unstaged and untracked. `null`
 	 *  when the inspection failed; never confuse that with 0. */
@@ -70,20 +76,6 @@ export interface WorkspaceLifecycleStatus {
 /** Why a workspace is or is not eligible for cleanup. Proof and safety stay separate. */
 export type WorkspaceCleanupReason = "merged" | "uncertain" | "unmerged" | "safety-blocked";
 
-/** What one fresh inspection proved, kept apart from what that permits. */
-export interface WorkspaceCleanupRecord {
-	proof: {
-		workspaceId: WorkspaceId;
-		tip: string | null;
-		base: string | null;
-		source: string | null;
-		verdict: WorkspaceCommitStatus;
-		/** Unix ms when the backend answered. */
-		inspectedAt: number;
-	};
-	decision: { eligible: boolean; reason: WorkspaceCleanupReason; detail: string };
-}
-
 /** One workspace with its terminals. */
 export interface WorkspaceState {
 	/** Stable and opaque. Equal to the key that holds this record. */
@@ -104,8 +96,8 @@ export interface WorkspaceState {
 	isMerged: boolean; // true when branch is fully merged into the repo's main branch
 	/** Derived on refresh; never persisted as user intent or trusted for deletion. */
 	lifecycleStatus?: WorkspaceLifecycleStatus;
-	/** Derived from the last fresh inspection; never persisted and never deletion authority. */
-	cleanup?: WorkspaceCleanupRecord;
+	/** Read-only projection of the backend cleanup Keep lease. */
+	cleanupKept?: boolean;
 	lastCommitTs: number | null; // Unix milliseconds of last commit on this branch
 	runCommand?: string; // Saved run command for this workspace
 	savedTerminals?: SavedTerminal[]; // Persisted terminal metadata for session restore
@@ -219,41 +211,4 @@ export function migrateActiveWorkspaceId(repo: MigratableRepoRecord): WorkspaceI
 	if (active === null) return null;
 	const workspaces = repo.workspaces ?? repo.branches;
 	return workspaces && active in workspaces ? active : null;
-}
-
-/** Branch names carry `/`, spaces and other characters an id should not. */
-function sanitizeForId(branchName: string): string {
-	return (
-		branchName
-			.replace(/[^A-Za-z0-9._-]+/g, "-")
-			.replace(/^-+|-+$/g, "")
-			.slice(0, 60) || "workspace"
-	);
-}
-
-function randomSuffix(): string {
-	const bytes = new Uint8Array(4);
-	crypto.getRandomValues(bytes);
-	return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-/**
- * Mint an id for a NEW workspace. Existing records keep the branch name they were
- * migrated with — this is only for the second workspace on a branch and beyond.
- *
- * The branch is kept in the id for legibility in logs and paths, but it is a
- * label, not data: `takenIds` is what makes the result unique, and the caller
- * must read `branchName` when it wants the branch.
- */
-export function generateWorkspaceId(branchName: string, takenIds: readonly WorkspaceId[]): WorkspaceId {
-	const stem = sanitizeForId(branchName);
-	const taken = new Set(takenIds);
-	// 32 bits of randomness collides at ~1 in 4 billion, but "unique" here is a
-	// correctness property (two workspaces sharing an id lose each other's
-	// terminals), so it is checked rather than assumed.
-	for (let attempt = 0; attempt < 100; attempt++) {
-		const id = `${stem}~${randomSuffix()}`;
-		if (!taken.has(id)) return id;
-	}
-	throw new Error(`could not mint a unique workspace id for "${branchName}" after 100 attempts`);
 }

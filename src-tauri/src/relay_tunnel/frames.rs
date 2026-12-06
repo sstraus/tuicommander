@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use bytes::Bytes;
+
 /// A data chunk; `secure::MAX_RECORD_PLAINTEXT` leaves room for the header.
 pub(crate) const MAX_DATA_CHUNK: usize = 16 * 1024;
 /// The daemon API credential D is a token, not a blob.
@@ -34,7 +36,7 @@ pub(crate) enum Frame {
     },
     Data {
         stream: u32,
-        bytes: Vec<u8>,
+        bytes: Bytes,
     },
     /// Receive credit: the sender may send this many more bytes on `stream`.
     WindowUpdate {
@@ -58,7 +60,7 @@ pub(crate) enum Frame {
     /// The daemon API credential D, sent once per attachment, only inside the
     /// authenticated channel. It grants nothing beyond what D grants over HTTP.
     Credential {
-        bytes: Vec<u8>,
+        bytes: Bytes,
     },
 }
 
@@ -152,7 +154,9 @@ impl Frame {
         })
     }
 
-    pub(crate) fn decode(buf: &[u8]) -> Result<Self, FrameError> {
+    /// Decode one opened record. A Data or Credential body is a `Bytes::slice`
+    /// of `buf`, so it shares the record's allocation instead of copying it.
+    pub(crate) fn decode(buf: Bytes) -> Result<Self, FrameError> {
         if buf.len() < HEADER_LEN {
             return Err(FrameError::Truncated);
         }
@@ -220,7 +224,7 @@ impl Frame {
                 }
                 Self::Data {
                     stream: needs_stream(stream)?,
-                    bytes: body.to_vec(),
+                    bytes: buf.slice(HEADER_LEN..),
                 }
             }
             kind::WINDOW_UPDATE => Self::WindowUpdate {
@@ -257,7 +261,7 @@ impl Frame {
                     return Err(FrameError::TooLarge);
                 }
                 Self::Credential {
-                    bytes: body.to_vec(),
+                    bytes: buf.slice(HEADER_LEN..),
                 }
             }
             other => return Err(FrameError::UnknownType(other)),
@@ -270,8 +274,12 @@ mod tests {
     use super::*;
     use crate::relay_tunnel::secure::MAX_RECORD_PLAINTEXT;
 
+    fn decode(wire: &[u8]) -> Result<Frame, FrameError> {
+        Frame::decode(Bytes::copy_from_slice(wire))
+    }
+
     fn round_trip(frame: Frame) {
-        assert_eq!(Frame::decode(&frame.encode().unwrap()).unwrap(), frame);
+        assert_eq!(decode(&frame.encode().unwrap()).unwrap(), frame);
     }
 
     #[test]
@@ -284,7 +292,7 @@ mod tests {
         });
         round_trip(Frame::Data {
             stream: 3,
-            bytes: vec![0, 1, 255],
+            bytes: Bytes::from_static(&[0, 1, 255]),
         });
         round_trip(Frame::WindowUpdate {
             stream: 3,
@@ -295,8 +303,20 @@ mod tests {
         round_trip(Frame::Ping { nonce: u64::MAX });
         round_trip(Frame::Pong { nonce: 7 });
         round_trip(Frame::Credential {
-            bytes: b"token".to_vec(),
+            bytes: Bytes::from_static(b"token"),
         });
+    }
+
+    // Catches a decoded body being copied out of the opened record.
+    #[test]
+    fn decoded_bodies_share_the_record_allocation() {
+        let record = Bytes::from(put(kind::DATA, 1, b"payload"));
+        let body_at = record[super::HEADER_LEN..].as_ptr();
+        let Ok(Frame::Data { bytes, .. }) = Frame::decode(record) else {
+            panic!("a Data record decodes to Data");
+        };
+        assert_eq!(&bytes[..], b"payload");
+        assert_eq!(bytes.as_ptr(), body_at);
     }
 
     // Catches a full data chunk not fitting in one secure record, which would
@@ -305,7 +325,7 @@ mod tests {
     fn a_full_data_frame_fits_one_secure_record() {
         let frame = Frame::Data {
             stream: 1,
-            bytes: vec![9; MAX_DATA_CHUNK],
+            bytes: vec![9; MAX_DATA_CHUNK].into(),
         };
         assert!(frame.encode().unwrap().len() <= MAX_RECORD_PLAINTEXT);
     }
@@ -315,55 +335,46 @@ mod tests {
     fn oversized_bodies_are_refused_in_both_directions() {
         let big = Frame::Data {
             stream: 1,
-            bytes: vec![0; MAX_DATA_CHUNK + 1],
+            bytes: vec![0; MAX_DATA_CHUNK + 1].into(),
         };
         assert_eq!(big.encode(), Err(FrameError::TooLarge));
         let mut wire = put(kind::DATA, 1, &vec![0; MAX_DATA_CHUNK + 1]);
-        assert_eq!(Frame::decode(&wire), Err(FrameError::TooLarge));
+        assert_eq!(decode(&wire), Err(FrameError::TooLarge));
         wire = put(kind::CREDENTIAL, 0, &vec![0; MAX_CREDENTIAL_LEN + 1]);
-        assert_eq!(Frame::decode(&wire), Err(FrameError::TooLarge));
+        assert_eq!(decode(&wire), Err(FrameError::TooLarge));
     }
 
     // Catches stream 0 being used as a real stream, or a connection frame
     // smuggled onto one: stream 0 is reserved for the connection.
     #[test]
     fn stream_zero_is_reserved_for_connection_frames() {
+        assert_eq!(decode(&put(kind::OPEN, 0, &[])), Err(FrameError::BadStream));
         assert_eq!(
-            Frame::decode(&put(kind::OPEN, 0, &[])),
+            decode(&put(kind::DATA, 0, b"x")),
             Err(FrameError::BadStream)
         );
         assert_eq!(
-            Frame::decode(&put(kind::DATA, 0, b"x")),
+            decode(&put(kind::PING, 5, &1u64.to_be_bytes())),
             Err(FrameError::BadStream)
         );
         assert_eq!(
-            Frame::decode(&put(kind::PING, 5, &1u64.to_be_bytes())),
-            Err(FrameError::BadStream)
-        );
-        assert_eq!(
-            Frame::decode(&put(kind::CREDENTIAL, 5, b"d")),
+            decode(&put(kind::CREDENTIAL, 5, b"d")),
             Err(FrameError::BadStream)
         );
     }
 
     #[test]
     fn malformed_frames_are_errors_not_panics() {
-        assert_eq!(Frame::decode(&[]), Err(FrameError::Truncated));
-        assert_eq!(Frame::decode(&[4, 0, 0]), Err(FrameError::Truncated));
+        assert_eq!(decode(&[]), Err(FrameError::Truncated));
+        assert_eq!(decode(&[4, 0, 0]), Err(FrameError::Truncated));
+        assert_eq!(decode(&put(99, 1, &[])), Err(FrameError::UnknownType(99)));
         assert_eq!(
-            Frame::decode(&put(99, 1, &[])),
-            Err(FrameError::UnknownType(99))
-        );
-        assert_eq!(
-            Frame::decode(&put(kind::WINDOW_UPDATE, 1, &[1])),
+            decode(&put(kind::WINDOW_UPDATE, 1, &[1])),
             Err(FrameError::Truncated)
         );
+        assert_eq!(decode(&put(kind::OPEN, 1, b"x")), Err(FrameError::TooLarge));
         assert_eq!(
-            Frame::decode(&put(kind::OPEN, 1, b"x")),
-            Err(FrameError::TooLarge)
-        );
-        assert_eq!(
-            Frame::decode(&put(kind::OPEN_FAILED, 1, &[9])),
+            decode(&put(kind::OPEN_FAILED, 1, &[9])),
             Err(FrameError::TooLarge)
         );
     }
@@ -375,10 +386,10 @@ mod tests {
             "{:?} {:?}",
             Frame::Data {
                 stream: 1,
-                bytes: b"hunter2-output".to_vec()
+                bytes: Bytes::from_static(b"hunter2-output")
             },
             Frame::Credential {
-                bytes: b"daemon-token".to_vec()
+                bytes: Bytes::from_static(b"daemon-token")
             }
         );
         assert!(!shown.contains("hunter2") && !shown.contains("daemon-token"));

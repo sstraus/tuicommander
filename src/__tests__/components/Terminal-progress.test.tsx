@@ -12,7 +12,6 @@ vi.mock("../../hooks/usePty", () => ({
 		resize: vi.fn().mockResolvedValue(undefined),
 		sendCommand: vi.fn().mockResolvedValue(undefined),
 		close: vi.fn(),
-		getKittyFlags: vi.fn().mockResolvedValue(0),
 	}),
 }));
 vi.mock("../../transport", async (importOriginal) => ({
@@ -109,18 +108,19 @@ async function openTerminalWithTab() {
 }
 
 describe("OSC 9;4 progress in the tab bar", () => {
-	// Catches: state 3 mapped to value 0, so an indeterminate busy agent shows a zero-width bar.
-	it("renders an indeterminate report as a full-width bar", async () => {
+	// Catches: an indeterminate report creates a bar or replaces a known percentage.
+	it("ignores indeterminate reports without changing measured progress", async () => {
 		const { send, bar } = await openTerminalWithTab();
 		send(3, 0);
-		expect(bar()).not.toBeNull();
-		expect(bar()?.style.transform).toBe("scaleX(1)");
+		expect(bar()).toBeNull();
+		send(1, 50);
+		send(3, 0);
+		expect(bar()?.style.transform).toBe("scaleX(0.5)");
 	});
 
-	// Catches: an indeterminate marker that sticks after a valued report, or state 4 (paused) ignored.
-	it("returns to value width for states 1, 2 and 4, and clears on state 0", async () => {
+	// Catches: a valued report is ignored or explicit removal leaves the bar visible.
+	it("shows percentages for states 1, 2 and 4, and clears on state 0", async () => {
 		const { send, bar } = await openTerminalWithTab();
-		send(3, 0);
 		send(1, 50);
 		expect(bar()?.style.transform).toBe("scaleX(0.5)");
 		send(2, 70);

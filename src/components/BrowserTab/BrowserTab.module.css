@@ -1,0 +1,39 @@
+.root{display:flex;flex-direction:column;height:100%;min-height:0;background:var(--bg-primary);color:var(--fg-primary)}
+.toolbar{display:flex;align-items:center;gap:4px;padding:4px 6px;background:var(--bg-secondary);border-bottom:1px solid var(--border);flex-shrink:0}
+.address{flex:1;min-width:0}
+.pill{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 10px;border-radius:var(--radius-pill);font-size:var(--font-xs);font-weight:600;white-space:nowrap;background:color-mix(in srgb,var(--accent) 15%,transparent);color:var(--accent);border:1px solid color-mix(in srgb,var(--accent) 45%,transparent)}
+.pillDot{width:6px;height:6px;border-radius:50%;background:var(--activity);animation:pulse 1.5s ease infinite}
+@keyframes pulse{0%,100%{opacity:.4}50%{opacity:1}}
+.agentToggle{display:inline-flex;align-items:center;gap:6px;font-size:var(--font-sm);color:var(--fg-secondary);white-space:nowrap}
+.main{display:flex;flex:1;min-height:0}
+.main[hidden]{display:none}
+.stage{position:relative;flex:1;min-height:0;overflow:hidden;display:flex;justify-content:center;background:var(--bg-primary)}
+.viewport{position:relative;height:100%;min-width:0}
+.canvas{display:block;outline:none}
+.canvas:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.strip{display:flex;align-items:center;gap:12px;height:24px;padding:0 10px;background:var(--bg-secondary);border-top:1px solid var(--border);font-size:var(--font-xs);color:var(--fg-muted);flex-shrink:0}
+.ok{color:var(--success)}
+.stripEnd{margin-left:auto}
+.state{flex:1;display:flex;align-items:center;justify-content:center;background:var(--bg-primary)}
+.box{width:360px;max-width:90%;background:var(--bg-secondary);border:1px solid var(--border);border-radius:var(--radius-xl);box-shadow:var(--shadow-popup);padding:20px;display:flex;flex-direction:column;gap:10px}
+.box h4{margin:0;font-size:var(--font-md);display:flex;align-items:center;gap:8px}
+.box p{margin:0;color:var(--fg-secondary);font-size:var(--font-sm)}
+.box code{font:var(--font-xs) var(--font-mono);background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:1px 4px}
+.row{display:flex;gap:6px;justify-content:flex-end}
+.notice{display:flex;align-items:center;gap:8px;padding:6px 10px;background:color-mix(in srgb,var(--attention) 16%,var(--bg-secondary));border-bottom:1px solid var(--attention);color:var(--fg-primary);font-size:var(--font-sm)}
+.notice span{flex:1}
+.attention{color:var(--attention)}
+.dialogLayer{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.35);z-index:3}
+.dialogMessage{white-space:pre-wrap;word-break:break-word}
+.scrim{position:absolute;inset:0;z-index:2}
+.selectList{position:absolute;z-index:3;max-height:60%;overflow:auto;background:var(--bg-secondary);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:var(--shadow-dropdown);padding:4px;outline:none}
+button[data-control-layout="row"].selectRow{display:block;width:100%;text-align:left;padding:5px 8px;border:0;border-radius:var(--radius-sm);background:transparent;color:var(--fg-primary);font:inherit;font-size:var(--font-md)}
+button[data-control-layout="row"].selectRow:disabled{color:var(--fg-muted)}
+button[data-control-layout="row"].selectActive{background:var(--bg-highlight)}
+button[data-control-layout="row"].selectChecked{color:var(--accent)}
+.agentTarget{position:absolute;z-index:1;pointer-events:none;border:2px solid var(--accent);border-radius:7px;background:color-mix(in srgb,var(--accent) 12%,transparent)}
+.agentTargetLabel{position:absolute;left:-2px;top:-22px;font:600 var(--font-2xs) var(--font-ui);background:var(--accent);color:var(--text-on-accent);border-radius:var(--radius-sm);padding:1px 6px;white-space:nowrap}
+.ghost{position:absolute;z-index:1;pointer-events:none;color:var(--accent);filter:drop-shadow(0 1px 2px rgba(0,0,0,.4));transition:left .15s,top .15s}
+.stage[hidden]{display:none}
+.keyProxy{position:absolute;left:0;top:0;opacity:0;resize:none;overflow:hidden;pointer-events:none;clip-path:inset(50%)}
+.viewport:focus-within .canvas{outline:2px solid var(--accent);outline-offset:-2px}

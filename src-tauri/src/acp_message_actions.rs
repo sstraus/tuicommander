@@ -2,15 +2,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1;
+use crate::acp::schema as acp;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::acp::{AcpClientError, AcpConnectionId, AcpTurnId};
 
 pub(crate) type MessageReactions = HashMap<String, Vec<String>>;
-// Keep acceptance and persistence in the same order for desktop and phone clicks.
-static ACTION_ORDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,18 +76,19 @@ fn prompt(request: &MessageActionRequest) -> Result<String, AcpClientError> {
 pub(crate) async fn send(
     state: &Arc<AppState>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
     request: MessageActionRequest,
 ) -> Result<MessageActionReceipt, AcpClientError> {
     let text = prompt(&request)?;
-    let _order = ACTION_ORDER.lock().await;
+    let session = session_id.to_string();
+    let order = Arc::new(state.acp.message_action_lock(&session).lock_owned().await);
     // No start/reconnect fallback and no permission response: the original attachment owns the queue.
     let turn_id = state
         .acp
         .prompt(
             connection_id,
             session_id.clone(),
-            vec![v1::ContentBlock::Text(v1::TextContent::new(text))],
+            vec![acp::ContentBlock::Text(acp::TextContent::new(text))],
         )
         .await?;
     if let MessageAction::Reaction { reaction, remove } = &request.action {
@@ -99,9 +98,11 @@ pub(crate) async fn send(
             .expect("reaction is a string")
             .to_owned();
         let remove = *remove;
-        let session = session_id.to_string();
+        let session = session.clone();
         let state = Arc::clone(state);
+        let persistence_order = order.clone();
         tokio::task::spawn_blocking(move || {
+            let _order = persistence_order;
             crate::config::commit_config_change(&state, |config| {
                 let mut next = config.clone();
                 let messages = next.ai_chat_message_reactions.entry(session).or_default();
@@ -130,7 +131,7 @@ pub(crate) async fn send(
     }
     Ok(MessageActionReceipt {
         turn_id,
-        reactions: reactions(state, &session_id.to_string()),
+        reactions: reactions(state, &session),
     })
 }
 
@@ -186,7 +187,7 @@ mod tests {
     async fn conversational_reactions_persist_remove_and_refuse_offline_without_mutation() {
         let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
         let _config = crate::config::set_config_dir_override(dir.path().join("config"));
-        for file in ["ego-initialize.json", "prompt-second-turn.jsonl"] {
+        for file in ["ego-0.4.23-v2-initialize.json", "prompt-second-turn.jsonl"] {
             std::fs::copy(
                 format!("tests/fixtures/acp/{file}"),
                 dir.path().join(if file.ends_with("jsonl") {

@@ -5,8 +5,6 @@ import { ComposeToggle } from "../../components/Terminal/ComposeToggle";
 import type { QueuedCommand } from "../../hooks/usePty";
 import { appLogger } from "../../stores/appLogger";
 
-vi.mock("../../stores/appLogger", () => ({ appLogger: { debug: vi.fn() } }));
-
 afterEach(cleanup);
 
 // Catches: peer wake notices are invisible while Compose is collapsed, or a drained count sticks.

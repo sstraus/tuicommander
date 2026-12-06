@@ -129,10 +129,12 @@ function createNotificationsStore() {
 					try {
 						const parsed = { ...copyDefaults(), ...JSON.parse(legacy) };
 						await notificationWriter.save(parsed);
-					} catch {
-						/* ignore corrupt legacy data */
+						localStorage.removeItem(LEGACY_STORAGE_KEY);
+					} catch (err) {
+						// Corrupt JSON can never migrate; a failed backend call can, next launch.
+						if (err instanceof SyntaxError) localStorage.removeItem(LEGACY_STORAGE_KEY);
+						appLogger.warn("config", "Legacy notification config migration failed", err);
 					}
-					localStorage.removeItem(LEGACY_STORAGE_KEY);
 				}
 
 				const config = { ...copyDefaults(), ...loaded };

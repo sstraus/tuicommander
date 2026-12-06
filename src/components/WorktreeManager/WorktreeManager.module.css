@@ -383,3 +383,49 @@
   border-radius: var(--radius-pill);
   white-space: nowrap;
 }
+
+/* Archived checkouts: explicit removal keeping branches. */
+.archived {
+  border-top: 1px solid var(--border);
+}
+
+.archivedBar {
+  composes: toolbar from "../ui/FormControls.module.css";
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 16px;
+  font-size: var(--font-sm);
+  color: var(--fg-muted);
+}
+
+.archivedReport {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 16px;
+  font-size: var(--font-sm);
+  color: var(--fg-secondary);
+}
+
+.archivedRow {
+  display: grid;
+  grid-template-columns: 120px 1fr auto;
+  gap: 12px;
+  align-items: start;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.archivedStatus {
+  font-size: var(--font-2xs);
+  font-family: var(--font-mono);
+  color: var(--fg-muted);
+  white-space: pre;
+}
+
+.archivedBlocked {
+  font-size: var(--font-2xs);
+  color: var(--warning);
+}

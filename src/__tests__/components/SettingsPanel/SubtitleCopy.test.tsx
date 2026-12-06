@@ -16,10 +16,6 @@ import { repoDefaultsStore } from "../../../stores/repoDefaults";
 import { repoSettingsStore } from "../../../stores/repoSettings";
 import { mockInvoke } from "../../mocks/tauri";
 
-vi.mock("../../../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-}));
-
 beforeEach(() => {
 	vi.useFakeTimers();
 	// Backend reads are incidental; no live service participates in the copy contract.

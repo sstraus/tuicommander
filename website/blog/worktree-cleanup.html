@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Deleting worktrees without fear — TUICommander Blog</title>
+  <meta name="description" content="Archive and Delete now show a three-point safety checklist, prove a merge even after a squash or rebase, and keep your branch whenever the proof is missing." />
+
+  <meta property="og:title" content="Deleting worktrees without fear — TUICommander" />
+  <meta property="og:description" content="Archive and Delete now show a three-point safety checklist, prove a merge even after a squash or rebase, and keep your branch whenever the proof is missing." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/worktree-cleanup.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-28">November 28, 2026</time>
+      <h1>Deleting worktrees without fear</h1>
+      <p class="blog-post-summary">Archive and Delete now show a three-point safety checklist, prove a merge even after a squash or rebase, and keep your branch whenever the proof is missing.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>The cleanup you postpone</h2>
+      <p>Agent work in worktrees piles up. Each task gets a checkout, and a month later you have thirty of them. You hesitate to delete one because you cannot tell, at a glance, whether anything unmerged or uncommitted lives there. So the folders stay, and disk space goes.</p>
+      <p>Our rule for cleanup: it must be quick when it is safe, and it must refuse when it is not.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>A checklist before every removal</h2>
+      <p>The <strong>Archive workspace?</strong> dialog lists three checks, each with a green pass or red fail mark: uncommitted files, commits absent from the named base branch, and open terminals or agents. Failures show counts and explain what Delete would lose or interrupt. Unknown state never counts as a pass.</p>
+      <p>The buttons are <strong>Cancel</strong>, <strong>Delete</strong> and <strong>Archive</strong>. Archive moves the whole checkout into <code>__archived/</code> and keeps its local branch and uncommitted changes. It does not merge anything. Delete removes the checkout and the local branch, and it needs a clean, integrated checkout with no unpushed submodule commits. Enter selects Archive, Escape cancels.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Proof of merge after a squash</h2>
+      <p>After a squash merge or a rebase, the original commit ids are not in main. A plain ancestry check says “unmerged”, and that scares you off for no reason. TUICommander checks patches, the result of a virtual merge, and rebased copies with matching subjects. A merged GitHub PR whose verified head contains the local tip also counts. In that case the check reads “All changes are in … (squash merge)”, and Delete tells you the original commits are not kept.</p>
+      <p>Agents can ask for the reason through MCP: <code>repo branch_integration</code> or <code>repo branch_integrations</code>. A branch that only follows its base is <code>in_sync</code>, not integrated. A content-based result also needs a recovery ref at <code>refs/archive/&lt;branch&gt;</code> pointing to the current tip before the branch can be deleted.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>When the proof is missing</h2>
+      <p>Sometimes the proof is not there: a squash merge with review edits, a GitLab or Gitea merge, a moved main. Then Delete stays off and the middle button becomes <strong>Remove, keep branch</strong>. It removes only the checkout folder. The local branch, its commits and any <code>refs/archive/</code> recovery ref stay. It still needs no uncommitted changes, no open terminal, agent or suspended tab, and no unpushed submodule commits, and the backend checks all of that again just before removing the folder.</p>
+      <p>The backend also rechecks open sessions at delete time. If a changed status, HEAD or submodule ref appears after you confirmed a forced removal, it stops and asks for a fresh review.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Cleaning many at once</h2>
+      <p>Open the Worktree Manager with <code>Cmd+Shift+W</code>. Each row shows the branch, repository, dirty state, a <code>Merged</code> or <code>Unknown</code> badge, PR state and last commit time. Select several rows for batch <strong>Merge &amp; Archive</strong> or <strong>Delete</strong>. <strong>Show archived worktrees</strong> lists every checkout under <code>__archived/</code> with its size and <code>git status</code>. It names ignored files that are not build output, such as <code>.env.local</code> or a local database, because removing the folder deletes them. <strong>Remove archived worktrees (N)</strong> asks once, with the total size, and removes the ones that are safe, without force. Branches, commits and archive refs are kept.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Let it clean up for you</h2>
+      <p>Two settings in <strong>Settings &gt; Git &amp; GitHub &gt; Worktree Defaults</strong>, both off by default. <strong>Auto-archive merged</strong> archives a clean, merged worktree and deletes its branch, with the tip recoverable under <code>refs/archive/</code>. It never asks, and it skips anything dirty, locked or with a live session, saying why in the status line. <strong>Archived worktree retention (days)</strong> deletes completed archives after that many days; 0 is Off. Retention never deletes branches or archive refs, and it keeps any archive that holds ignored files with unique data. Retention can also be overridden per repository.</p>
+      <p>One limit to know: an archive ref recovers committed work only. Archive does not snapshot uncommitted files, which is why dirty archives are kept. The full rules are in the <a href="https://tuicommander.com/docs/user-guide/worktrees.html">Worktrees guide</a>.</p>
+    </div>
+
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

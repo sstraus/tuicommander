@@ -163,8 +163,9 @@ pub(crate) fn save_delta(
     let file = ConfigFile::<Value>::new(path);
     let delta = crate::config::json_merge_delta(&base, &desired);
     file.update_with_strict(|latest| {
-        let mut next = if keybindings && latest.is_null() {
-            json!([])
+        // A missing file loads as null; seed each document type with its empty value.
+        let mut next = if latest.is_null() {
+            if keybindings { json!([]) } else { json!({}) }
         } else {
             latest.clone()
         };
@@ -182,8 +183,11 @@ pub(crate) fn save_delta(
                 .validate()
                 .map_err(|_| "Invalid pane geometry or references")?;
         }
-        let changed = next != *latest;
-        *latest = next;
+        // An empty pane layout adds nothing to a missing file: do not create one.
+        let changed = next != *latest && !(latest.is_null() && next == json!({}) && !keybindings);
+        if changed {
+            *latest = next;
+        }
         Ok(((), changed))
     })
 }

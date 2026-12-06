@@ -17,12 +17,17 @@ export function useDebouncedStatus(session: () => SessionInfo): () => SessionSta
 	const initial = deriveStatus(session());
 	const [debounced, setDebounced] = createSignal<SessionStatus>(initial);
 	let cooldownTimer: ReturnType<typeof setTimeout> | undefined;
-	let inBusyHold = initial === "busy";
+	let inBusyHold = initial === "busy" && !session().state?.agent_type;
 
 	createEffect(() => {
 		const raw = deriveStatus(session());
 
-		if (raw === "busy") {
+		if (session().state?.agent_type) {
+			if (cooldownTimer != null) clearTimeout(cooldownTimer);
+			cooldownTimer = undefined;
+			inBusyHold = false;
+			setDebounced(raw);
+		} else if (raw === "busy") {
 			if (cooldownTimer != null) {
 				clearTimeout(cooldownTimer);
 				cooldownTimer = undefined;
