@@ -1,14 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { makeTerminal, testInScope } from "../helpers/store";
 
-/** The `blockFoldingEnabled` setting, mutable per test. The real store cannot be
- * used here: flipping it calls `save()`, which is refused before hydrate and
- * logs an error, so the setting would arrive with unrelated noise attached. */
-const { mockSettings } = vi.hoisted(() => ({
-	mockSettings: { state: { blockFoldingEnabled: true } },
-}));
-
-vi.mock("../../stores/settings", () => ({ settingsStore: mockSettings }));
+/** The `blockFoldingEnabled` setting, mutable per test, behind the gate the
+ * settings store registers. The real store cannot be used here: flipping it
+ * calls `save()`, which is refused before hydrate and logs an error, so the
+ * setting would arrive with unrelated noise attached. */
+const mockSettings = { state: { blockFoldingEnabled: true } };
 
 /** `block-fold-toggle` reaches folding through TWO callers — CanvasTerminal's
  * own Cmd+Shift+. branch and `toggleNearestCommandBlock` behind the global
@@ -24,7 +21,9 @@ describe("terminalsStore.toggleBlockFold — blockFoldingEnabled gate", () => {
 		vi.resetModules();
 		localStorage.clear();
 		mockSettings.state.blockFoldingEnabled = true;
-		store = (await import("../../stores/terminals")).terminalsStore;
+		const terminals = await import("../../stores/terminals");
+		terminals.registerBlockFoldingGate(() => mockSettings.state.blockFoldingEnabled);
+		store = terminals.terminalsStore;
 	});
 
 	it("folds a block when the setting is on", () => {

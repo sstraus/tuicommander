@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, loadConfigFromFile, transformWithOxc } from "vite";
@@ -11,7 +11,10 @@ const grammarPath = "src-tauri/crates/tuic-terminal/src/intent_marker.json";
 // outside the checkout (the temp dir).
 const scratchRoot = testTmpRoot();
 mkdirSync(scratchRoot, { recursive: true });
-const scratch = mkdtempSync(join(scratchRoot, "vite-intent-"));
+// The watcher reports real paths: on macOS the OS temp dir is /var/folders/..., a
+// symlink to /private/var/..., and the unresolved name never matches the grammar's
+// `add` event, so the probe waited until its caller killed it (#3184-1edf).
+const scratch = realpathSync(mkdtempSync(join(scratchRoot, "vite-intent-")));
 let server;
 try {
 	const loaded = await loadConfigFromFile({ command: "serve", mode: "development" }, join(repo, "vite.config.ts"));
@@ -61,10 +64,17 @@ try {
 	await updated.promise;
 	const after = { code: await (await fetch(origin + url)).text() };
 	assert.ok(after.code.includes("export const title"), "grammar update must invalidate Vite\'s cached JSON module");
+	const jsonModule = `data:text/javascript;base64,${Buffer.from(after.code).toString("base64")}`;
+	const jsonImport = /from\s+["'][^"']*intent_marker\.json["']/;
+	const dataModule = (code) => `data:text/javascript;base64,${Buffer.from(code).toString("base64")}`;
+	// suggestOverlay re-exports the shared marker grammar, which reads the same JSON: both must see the updated copy.
+	const markers = await transformWithOxc(readFileSync(join(repo, "src/utils/replyMarkers.ts"), "utf8"), "replyMarkers.ts");
+	const markersModule = dataModule(markers.code.replace(jsonImport, `from ${JSON.stringify(jsonModule)}`));
 	const source = readFileSync(join(repo, "src/components/Terminal/suggestOverlay.ts"), "utf8");
 	const transformed = await transformWithOxc(source, "suggestOverlay.ts");
-	const jsonModule = `data:text/javascript;base64,${Buffer.from(after.code).toString("base64")}`;
-	const code = transformed.code.replace(/from\s+["'][^"']*intent_marker\.json["']/, `from ${JSON.stringify(jsonModule)}`);
+	const code = transformed.code
+		.replace(jsonImport, `from ${JSON.stringify(jsonModule)}`)
+		.replaceAll(/from\s+["'][^"']*utils\/replyMarkers["']/g, `from ${JSON.stringify(markersModule)}`);
 	const { planSuggestOverlay } = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
 	const fixture = JSON.parse(readFileSync(join(repo, "src/components/Terminal/__tests__/fixtures/ego-answer-2073.json"), "utf8"));
 	const plan = planSuggestOverlay(fixture.rows.length, (i) => fixture.rows[i] ?? null);

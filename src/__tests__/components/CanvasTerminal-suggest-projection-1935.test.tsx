@@ -1,5 +1,6 @@
 import { render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { installCanvasTerminalFixture } from "../helpers/canvasTerminalFixture";
 import { VisibleIntersectionObserver } from "../helpers/visibleIntersectionObserver";
 
 /**
@@ -95,10 +96,7 @@ describe("recorded Claude suggest projection and copy", () => {
 		vi.mocked(writeClipboard).mockClear();
 		fills.styles = [];
 		frameSink.current = null;
-		Object.defineProperty(document, "fonts", {
-			configurable: true,
-			value: { load: () => Promise.resolve([]), ready: Promise.resolve() },
-		});
+		installCanvasTerminalFixture({ observers: false });
 		let style = "";
 		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
 			new Proxy(

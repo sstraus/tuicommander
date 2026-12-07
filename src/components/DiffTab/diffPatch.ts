@@ -142,6 +142,7 @@ export function buildPartialPatch(fullDiff: string, hunkIdx: number, selectedLin
 	const patchBody: string[] = [];
 	let oldCount = 0;
 	let newCount = 0;
+	let lastKept = false;
 
 	for (let i = 0; i < bodyLines.length; i++) {
 		const line = bodyLines[i];
@@ -149,6 +150,13 @@ export function buildPartialPatch(fullDiff: string, hunkIdx: number, selectedLin
 		const isDeletion = line.startsWith("-");
 		const isSelected = selectedLines.has(i);
 
+		if (line.startsWith("\\")) {
+			// "\ No newline at end of file" belongs to the line before it and is not a
+			// line itself: keep it only when that line was kept, and never count it.
+			if (lastKept) patchBody.push(line);
+			continue;
+		}
+		lastKept = true;
 		if (!isAddition && !isDeletion) {
 			// Context line — always keep
 			patchBody.push(line);
@@ -167,8 +175,10 @@ export function buildPartialPatch(fullDiff: string, hunkIdx: number, selectedLin
 			// Selected deletion — keep as - (reverse will restore it)
 			patchBody.push(line);
 			oldCount++;
+		} else {
+			// Unselected deletion — drop entirely (already removed, stay removed)
+			lastKept = false;
 		}
-		// Unselected deletion — drop entirely (already removed, stay removed)
 	}
 
 	// Check if there are any actual changes in the patch

@@ -1369,7 +1369,7 @@ mod ceiling_tests {
     #[test]
     fn ceiling_stops_git_from_finding_a_repository_above_the_root() {
         let dir = tempfile::tempdir_in(super::test_temp_root()).unwrap();
-        let outer = dir.path().join("outer");
+        let outer = dir.path().canonicalize().unwrap().join("outer");
         let root = outer.join("sub/root");
         let scratch = root.join("x");
         std::fs::create_dir_all(&scratch).unwrap();
@@ -1380,9 +1380,10 @@ mod ceiling_tests {
             .unwrap();
         assert!(init.success(), "git init {}", outer.display());
 
+        // Git prints `C:/...` where `canonicalize` gave a verbatim `\\?\C:\...` path.
         assert_eq!(
-            toplevel(&scratch, None).unwrap().canonicalize().unwrap(),
-            outer.canonicalize().unwrap(),
+            toplevel(&scratch, None).map(|top| top.canonicalize().unwrap()),
+            Ok(outer.clone()),
             "control: without a ceiling git climbs to the outer repository"
         );
         let ceiling = git_ceiling_directories(&root, None).unwrap();
@@ -1398,11 +1399,8 @@ mod ceiling_tests {
             .unwrap();
         assert!(init.success());
         assert_eq!(
-            toplevel(&fixture.join("deep"), Some(&ceiling))
-                .unwrap()
-                .canonicalize()
-                .unwrap(),
-            fixture.canonicalize().unwrap()
+            toplevel(&fixture.join("deep"), Some(&ceiling)).as_deref(),
+            Ok(fixture.as_path())
         );
     }
 

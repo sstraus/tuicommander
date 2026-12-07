@@ -4,33 +4,43 @@ import { isTauri } from "../../transport";
 import { browserLocalImageUrl } from "../../utils/repoImageUrl";
 import s from "./PromptContent.module.css";
 
-const ImagePreview: Component<{ path: string }> = (props) => {
+/** An ACP image block, inline base64 as the protocol carries it. */
+export type PromptImageBlock = { mimeType: string; data: string };
+
+type PromptImage = { src: string | null; title?: string };
+
+const ImagePreview: Component<{ image: PromptImage }> = (props) => {
 	const [failed, setFailed] = createSignal(false);
-	const src = createMemo(() => (isTauri() ? convertFileSrc(props.path) : browserLocalImageUrl(props.path, true)));
 	return (
-		<div class={s.frame} title={props.path}>
+		<div class={s.frame} title={props.image.title}>
 			<Show
-				when={src() && !failed()}
+				when={props.image.src && !failed()}
 				fallback={
 					<span class={s.unavailable} role="img" aria-label="Image unavailable">
 						Image unavailable
 					</span>
 				}
 			>
-				<img src={src()!} alt="Attached image" onError={() => setFailed(true)} />
+				<img src={props.image.src!} alt="Attached image" onError={() => setFailed(true)} />
 			</Show>
 		</div>
 	);
 };
 
-// DEFERRED (2026-11-06) — native ACP image blocks arrive as plain "Image".
-// They need backend source references before they can use these path-based previews.
-/** The same attachment presentation for queued prompts and delivered user messages. */
-export const PromptContent: Component<{ text: string; prose?: (text: string) => JSX.Element }> = (props) => {
+/** The same attachment presentation for queued prompts and delivered user messages.
+ * Terminal prompts reference images as `[image: path]`; ACP prompts carry image blocks. */
+export const PromptContent: Component<{
+	text: string;
+	images?: readonly PromptImageBlock[];
+	prose?: (text: string) => JSX.Element;
+}> = (props) => {
 	const content = createMemo(() => {
-		const images: string[] = [];
-		const text = props.text.replace(/\[image:\s*([^\]\r\n]+)\]/g, (_, path: string) => {
-			images.push(path.trim());
+		const images: PromptImage[] = (props.images ?? []).map((block) => ({
+			src: `data:${block.mimeType};base64,${block.data}`,
+		}));
+		const text = props.text.replace(/\[image:\s*([^\]\r\n]+)\]/g, (_, raw: string) => {
+			const file = raw.trim();
+			images.push({ src: isTauri() ? convertFileSrc(file) : browserLocalImageUrl(file, true), title: file });
 			return "";
 		});
 		return { images, text: images.length ? text.trim() : text };
@@ -44,7 +54,7 @@ export const PromptContent: Component<{ text: string; prose?: (text: string) => 
 						content().images.length === 1 ? "single" : content().images.length === 2 ? "pair" : "grid"
 					}
 				>
-					<For each={content().images}>{(path) => <ImagePreview path={path} />}</For>
+					<For each={content().images}>{(image) => <ImagePreview image={image} />}</For>
 				</div>
 			</Show>
 			<Show when={content().text}>

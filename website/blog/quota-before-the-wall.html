@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Know your quota before the wall — TUICommander Blog</title>
+  <meta name="description" content="Claude’s 5-hour and weekly quota now comes from the Claude status line, with no extra request. Codex, pi and ego show theirs too, and one cached read feeds the status bar, the phone and the dashboards." />
+
+  <meta property="og:title" content="Know your quota before the wall — TUICommander" />
+  <meta property="og:description" content="Claude’s 5-hour and weekly quota now comes from the Claude status line, with no extra request. Codex, pi and ego show theirs too, and one cached read feeds the status bar, the phone and the dashboards." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/quota-before-the-wall.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-16">November 16, 2026</time>
+      <h1>Know your quota before the wall</h1>
+      <p class="blog-post-summary">Claude’s 5-hour and weekly quota now comes from the Claude status line, with no extra request. Codex, pi and ego show theirs too, and one cached read feeds the status bar, the phone and the dashboards.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>Finding out at the worst moment</h2>
+      <p>The usual way to learn you are near a rate limit is to hit it, in the middle of a long run. We wanted the number visible before that, without adding load to the very quota we are trying to show.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Claude: read it from the status line</h2>
+      <p>Claude sessions update their 5-hour and weekly quota from the Claude status line, without a usage request. The status line you configured yourself stays unchanged. The status bar, the mobile session details and the Claude and Codex dashboards share one cached quota read, so switching sessions no longer starts a provider read.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Codex, pi and ego</h2>
+      <p>Codex sessions show their subscription usage too. For pi, the managed extension forwards the quota headers of each provider response, never auth headers; idle sessions read the Claude and Codex usage endpoints with the pi login. After updating, reinstall the pi extension in Settings. An ego tab shows the usage of the subscription it is bound to, and named ego accounts stay separate from other accounts of the same vendor.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>What the badge shows</h2>
+      <p>The status bar agent badge shows the weekly percent, what is left before the monthly limit, and the time to each reset, as in <code>7d: 78% -4d · mo: 99% left</code>. It does not repaint on unchanged refreshes and no longer shows tool names. Click the badge to compare remaining quota, resets and reported credits across detected accounts without switching terminals.</p>
+      <p>If a read fails, remaining credits stay visible, and <code>retry</code> appears only from the third failed read, without changing cooldowns.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>On the phone</h2>
+      <p>Mobile session details show the quota of the account the session is bound to, or ego session tokens and cost. The provider, plan and quota window are named, with the percentage used and the reset time in your device’s local timezone.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Why one shared read matters</h2>
+      <p>Before this, the status bar, the dashboards and the phone could each ask the provider. Now Claude and Codex quota reads are shared between the registry, the dashboard and the session views. Provider detail survives passive window updates, Codex token statistics stay separate, and retry times, missing-login hints and expired-token warnings stay in the usage ticker. Fewer reads means the check itself costs you less of the limit it reports.</p>
+      <p>The practical effect: open a session, glance at the badge, and decide whether the next long run fits in this window or should wait for the reset.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <p>Quota data is whatever the provider reports; a CLI that exposes no stable account quota has none to show. See <a href="/blog/claude-usage.html">the Claude Usage dashboard post</a> for the session analytics that sit beside these numbers.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Open a Claude or Codex session and look at the status-bar agent badge. The dashboards are described in the <a href="https://tuicommander.com/docs/user-guide/ai-agents.html">AI Agents guide</a>.</p>
+    </div>
+
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

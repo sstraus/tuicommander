@@ -41,7 +41,7 @@ pub(crate) async fn generate(
         serde_json::to_string(&request).expect("string serialization")
     );
     let turn = oneshot::run_prepared(state, project.into(), prompt, request_id).await?;
-    if turn.stop_reason != agent_client_protocol::schema::v1::StopReason::EndTurn {
+    if turn.stop_reason != crate::acp::schema::StopReason::EndTurn {
         return Err(AcpClientError::invalid_input(
             "Story generation did not finish normally",
         ));

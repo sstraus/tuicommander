@@ -1,12 +1,10 @@
 import { createRoot } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockAppLogger, mockPromptLibraryStore } = vi.hoisted(() => ({
-	mockAppLogger: { error: vi.fn() },
+const { mockPromptLibraryStore } = vi.hoisted(() => ({
 	mockPromptLibraryStore: { getSmartByPlacement: vi.fn() },
 }));
 
-vi.mock("../../stores/appLogger", () => ({ appLogger: mockAppLogger }));
 vi.mock("../../stores/promptLibrary", () => ({ promptLibraryStore: mockPromptLibraryStore }));
 
 import { usePluginContextActions } from "../../hooks/usePluginContextActions";
@@ -33,7 +31,6 @@ describe("usePluginContextActions", () => {
 		contextMenuActionsStore.clear();
 		executeSmartPrompt.mockClear();
 		canExecute.mockClear();
-		mockAppLogger.error.mockClear();
 		mockPromptLibraryStore.getSmartByPlacement.mockImplementation((placement: string) => {
 			if (placement === "git-branches") return [branchPrompt];
 			if (placement === "terminal-context") return [terminalPrompt];

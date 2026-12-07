@@ -32,11 +32,25 @@ pub(super) struct RuntimeOwner {
         parking_lot::Mutex<Option<Arc<dyn super::neutral_runtime::NeutralHost>>>,
     pub(super) neutral_effect_calls: parking_lot::Mutex<std::collections::BTreeSet<String>>,
     pub(super) neutral_effect_updates: Notify,
+    pub(super) neutral_mail_updates: Arc<Notify>,
     pub(super) neutral_trigger_lock: parking_lot::Mutex<()>,
     pub(super) neutral_start_lock: parking_lot::Mutex<()>,
 }
 
 impl RuntimeOwner {
+    #[cfg(test)]
+    pub(super) fn test_actor_mailbox(&self, run_id: &str) -> Arc<Notify> {
+        let notify = Arc::new(Notify::new());
+        self.actors.lock().insert(run_id.to_owned(), notify.clone());
+        notify
+    }
+
+    pub(super) fn wake_neutral_actor(&self, run_id: &str) {
+        if let Some(notify) = self.actors.lock().get(run_id) {
+            notify.notify_one();
+        }
+    }
+
     pub(super) fn wake_neutral_actors(&self) {
         for notify in self.actors.lock().values() {
             notify.notify_one();
@@ -81,6 +95,7 @@ impl RuntimeOwner {
             neutral_host: Default::default(),
             neutral_effect_calls: Default::default(),
             neutral_effect_updates: Notify::new(),
+            neutral_mail_updates: Arc::new(Notify::new()),
             neutral_trigger_lock: Default::default(),
             neutral_start_lock: Default::default(),
         })))
@@ -89,6 +104,7 @@ impl RuntimeOwner {
 
 impl Drop for RuntimeOwner {
     fn drop(&mut self) {
+        self.neutral_mail_updates.notify_one();
         for notify in self.actors.get_mut().values() {
             notify.notify_one();
         }
@@ -106,10 +122,10 @@ impl WorkflowRuntime {
         {
             tracing::warn!(source = "workflows", %error, "Native operation catalog unavailable");
         }
-        crate::story_adapter::binding::spawn_poller(state.event_bus.clone());
+        crate::story_adapter::binding::spawn_poller(state);
         let weak = Arc::downgrade(state);
         *state.workflow_runtime.state.lock() = weak.clone();
-        let path = crate::config::config_dir().join("workflow_runs.sqlite3");
+        let path = crate::db::path(crate::db::WORKFLOW_RUNS_DB);
         tokio::spawn(async move {
             // A restarted daemon can start while the previous process still
             // releases the owner lock, and a second daemon may own it for as
@@ -162,8 +178,14 @@ impl WorkflowRuntime {
                     .lock()
                     .clone()
                     .map(|host| host as Arc<dyn super::neutral_runtime::NeutralHost>);
-                *slot = Some(owner);
+                *slot = Some(owner.clone());
             }
+            // The profile lock also owns unattended worktree mutation and intake.
+            // Start here, not at process boot: a standby starts nothing until it
+            // acquires ownership, including after the previous owner exits.
+            crate::worktree_policy::spawn_cleanup_scheduler(state.clone());
+            Self::spawn_gitlab_polling(&state);
+            super::neutral_mail::spawn(&owner);
             if let Err(error) = crate::workflows::github_poll::refresh(&state) {
                 tracing::warn!(source="workflows",%error,"Neutral GitHub polling subscription refused");
             }
@@ -308,3 +330,48 @@ mod live_schedule_tests;
 #[cfg(test)]
 #[path = "scenario/mod.rs"]
 mod scenario;
+
+#[cfg(test)]
+mod profile_owner_tests {
+    use super::*;
+
+    // Catches: starting cleanup/archive or GitLab intake at process boot even
+    // though another process owns this profile, or forgetting standby takeover.
+    #[test]
+    fn profile_services_are_owner_gated_across_standby_takeover() {
+        let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let path = root.path().join("workflow-runs.sqlite3");
+        let first = RuntimeOwner::try_acquire(&path).unwrap().unwrap();
+        assert!(RuntimeOwner::try_acquire(&path).unwrap().is_none());
+
+        // Both boot paths must defer the services to the lock-acquired branch.
+        let boot = include_str!("../../lib.rs");
+        assert!(!boot.contains("worktree_policy::spawn_cleanup_scheduler("));
+        assert!(!boot.contains("WorkflowRuntime::spawn_gitlab_polling("));
+        // Both roots boot from the one service list, which starts the runtime.
+        let services: Vec<_> = crate::BACKGROUND_SERVICES.iter().map(|s| s.name).collect();
+        assert!(services.contains(&"workflow_runtime"));
+        let runtime = include_str!("runtime.rs");
+        let startup = runtime
+            .split("impl WorkflowRuntime {")
+            .nth(1)
+            .unwrap()
+            .split("/// Native services install")
+            .next()
+            .unwrap();
+        let attached = startup.find("*slot = Some(owner.clone())").unwrap();
+        for call in [
+            "crate::worktree_policy::spawn_cleanup_scheduler(state.clone())",
+            "Self::spawn_gitlab_polling(&state)",
+        ] {
+            assert!(startup.find(call).unwrap() > attached);
+            assert_eq!(startup.matches(call).count(), 1);
+        }
+
+        // The same acquisition loop admits a standby once the first lock drops.
+        drop(first);
+        let promoted = RuntimeOwner::try_acquire(&path).unwrap().unwrap();
+        assert!(RuntimeOwner::try_acquire(&path).unwrap().is_none());
+        drop(promoted);
+    }
+}

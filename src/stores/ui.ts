@@ -104,8 +104,12 @@ interface UIStoreState {
 	 *  been toggled and keeps its own default. */
 	githubSectionCollapsed: Record<string, boolean>;
 
+	/** Width in px of a resizable list/detail split, keyed by split id. Missing = the split's default. */
+	splitWidths: Record<string, number>;
+
 	// Requested active tab for the git panel (set by external actions like toggle-branches-tab)
 	gitPanelRequestedTab: GitPanelTab | null;
+	gitPanelRequestId: number;
 
 	// Resizable panel widths (persisted). The right-side panels are resized by
 	// PanelResizeHandle, which writes panel.style.width inline and keeps no
@@ -170,7 +174,9 @@ function createUIStore() {
 		aiChatPanelMeasuredWidth: 0,
 		detachedPanels: {} as Record<string, string>,
 		githubSectionCollapsed: {} as Record<string, boolean>,
+		splitWidths: {} as Record<string, number>,
 		gitPanelRequestedTab: null,
+		gitPanelRequestId: 0,
 		settingsNavWidth: SETTINGS_NAV_DEFAULT_WIDTH,
 		settingsExpertMode: false,
 		diffViewMode: "split" as DiffViewMode,
@@ -227,6 +233,7 @@ function createUIStore() {
 		file_browser_view_mode?: string;
 		detached_panels?: Record<string, string>;
 		github_section_collapsed?: Record<string, boolean>;
+		split_widths?: Record<string, number>;
 		tasks_view_preferences?: Record<string, string>;
 	} & Partial<Record<(typeof exclusivePanelPrefs)[number]["backendKey"], boolean>>;
 
@@ -247,6 +254,7 @@ function createUIStore() {
 			file_browser_view_mode: state.fileBrowserViewMode,
 			detached_panels: state.detachedPanels,
 			github_section_collapsed: state.githubSectionCollapsed,
+			split_widths: state.splitWidths,
 			tasks_view_preferences: Object.fromEntries(
 				Object.entries(state.tasksViewPreferences).map(([key, value]) => [key, JSON.stringify(value)]),
 			),
@@ -269,8 +277,10 @@ function createUIStore() {
 				appLogger.debug("store", "Failed to decode Tasks view preference", err);
 			}
 		}
+		// Only a real Tasks change reloads the list; an unrelated remote save must not.
+		const tasksChanged = JSON.stringify(taskPreferences) !== JSON.stringify(state.tasksViewPreferences);
 		setState("tasksViewPreferences", reconcile(taskPreferences));
-		setState("tasksPreferencesRevision", (revision) => revision + 1);
+		if (tasksChanged) setState("tasksPreferencesRevision", (revision) => revision + 1);
 		if (loaded) {
 			if (loaded.sidebar_visible !== undefined) {
 				setState("sidebarVisible", loaded.sidebar_visible);
@@ -308,6 +318,9 @@ function createUIStore() {
 			}
 			if (loaded.github_section_collapsed && typeof loaded.github_section_collapsed === "object") {
 				setState("githubSectionCollapsed", loaded.github_section_collapsed);
+			}
+			if (loaded.split_widths && typeof loaded.split_widths === "object") {
+				setState("splitWidths", loaded.split_widths);
 			}
 		}
 	}
@@ -453,8 +466,11 @@ function createUIStore() {
 
 		/** Open the git panel on the given tab; never closes it. */
 		openGitPanelOnTab(tab: GitPanelTab): void {
-			setState("gitPanelRequestedTab", tab);
-			setExclusivePanel("gitPanelVisible", true);
+			batch(() => {
+				setState("gitPanelRequestedTab", tab);
+				setState("gitPanelRequestId", (id) => id + 1);
+				setExclusivePanel("gitPanelVisible", true);
+			});
 		},
 
 		/**
@@ -466,8 +482,7 @@ function createUIStore() {
 			if (alreadyOpenOnTab) {
 				setExclusivePanel("gitPanelVisible", false);
 			} else {
-				setState("gitPanelRequestedTab", tab);
-				setExclusivePanel("gitPanelVisible", true);
+				actions.openGitPanelOnTab(tab);
 			}
 		},
 
@@ -523,6 +538,16 @@ function createUIStore() {
 		setGithubSectionCollapsed(sectionId: string, collapsed: boolean): void {
 			setState("githubSectionCollapsed", sectionId, collapsed);
 			saveUIPrefs();
+		},
+
+		/** Saved width of a resizable split, or undefined before the first drag. */
+		getSplitWidth(splitId: string): number | undefined {
+			return state.splitWidths[splitId];
+		},
+
+		/** Live width while dragging; call persistUIPrefs() when the drag ends. */
+		setSplitWidth(splitId: string, width: number): void {
+			setState("splitWidths", splitId, Math.round(width));
 		},
 
 		// Dropdown management

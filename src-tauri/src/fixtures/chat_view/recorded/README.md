@@ -9,6 +9,8 @@ The live files can change during a capture, so this is a dated observation,
 not a pinned transcript-format census.
 
 All non-schema strings are replaced with equal-character-length `x` payloads.
+A payload longer than 256 characters becomes 64 `x` followed by `...[N]`, where N
+is its character length.
 Known harness prefixes, record/block discriminants, roles, MIME types and standard
 tool names remain. IDs are regenerated consistently as UUIDs; dynamic path keys
 are replaced by UUIDs. Numeric sizes, token counts, flags and array/object shapes

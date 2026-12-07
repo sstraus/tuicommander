@@ -1115,6 +1115,85 @@ mod tests {
         assert!(!archived.exists());
     }
 
+    // Catches a snapshot that starts one Git process per copied path, so warming
+    // a large source tree spends its time in process starts.
+    #[test]
+    fn copy_provenance_snapshot_starts_git_once_per_directory_level() {
+        let (_temp, repo, worktree) = provenance_fixture();
+        for dir in ["a", "b"] {
+            std::fs::create_dir_all(repo.join("data").join(dir)).unwrap();
+            for i in 0..40 {
+                std::fs::write(repo.join("data").join(dir).join(format!("f{i}")), "x").unwrap();
+            }
+        }
+        std::fs::write(repo.join("data/top.txt"), "x").unwrap();
+        crate::git_cli::take_command_counts();
+        let files = crate::copy_provenance::snapshot(&repo, &worktree, Path::new("data")).unwrap();
+        let counts = crate::git_cli::take_command_counts();
+        assert_eq!(files.len(), 81);
+        // data/ -> its three entries -> the 80 files: three levels, 81 paths.
+        assert_eq!(counts.get("check-ignore"), Some(&3), "{counts:?}");
+    }
+
+    // Catches a batch adapter that loses an ignore decision: the destination's own
+    // rules (not the source's) must decide, per file and per directory, and a later
+    // edit of a copied file must stop counting as an unchanged copy.
+    #[test]
+    fn copy_provenance_batch_applies_destination_ignore_rules_and_rejects_edits() {
+        let (_temp, repo, worktree) = provenance_fixture();
+        std::fs::write(worktree.join(".gitignore"), "*.log\nskipdir/\n").unwrap();
+        git_cmd(&worktree)
+            .args(["add", ".gitignore"])
+            .run()
+            .unwrap();
+        git_cmd(&worktree)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "ignore rules",
+            ])
+            .run()
+            .unwrap();
+        for (path, text) in [
+            ("data/keep.txt", "keep"),
+            ("data/x.log", "log"),
+            ("data/skipdir/inner.txt", "inner"),
+            ("data/nested/ok.txt", "ok"),
+            ("data/nested/y.log", "log"),
+        ] {
+            std::fs::create_dir_all(repo.join(path).parent().unwrap()).unwrap();
+            std::fs::write(repo.join(path), text).unwrap();
+        }
+        let files = crate::copy_provenance::snapshot(&repo, &worktree, Path::new("data")).unwrap();
+        // Compared as paths: Windows joins the walked components with `\`.
+        assert_eq!(
+            files.keys().map(|p| p.as_path()).collect::<Vec<_>>(),
+            [Path::new("data/keep.txt"), Path::new("data/nested/ok.txt")]
+        );
+        plain_copy(&repo.join("data"), &worktree.join("data")).unwrap();
+        crate::copy_provenance::record(&repo, &worktree, files).unwrap();
+        std::fs::write(worktree.join("data/keep.txt"), "edited").unwrap();
+        let classes: Vec<_> = crate::copy_provenance::inventory(&worktree)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.path.to_str().unwrap().to_string(), e.classification))
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                ("data/keep.txt".to_string(), "modified".to_string()),
+                (
+                    "data/nested/ok.txt".to_string(),
+                    "unchanged-copy".to_string()
+                ),
+            ]
+        );
+    }
+
     // Catches a copied .gitignore pinning mutable cache bytes in the receipt.
     #[test]
     fn copy_provenance_rechecks_ignore_rules_after_copy() {
@@ -1173,6 +1252,76 @@ mod tests {
         )
         .unwrap();
         assert!(!worktree.exists());
+    }
+
+    // Catches a copy that Git started ignoring after warming (the branch later
+    // added `__pycache__/` to .gitignore) still counted as uncommitted work
+    // forever, while the Changes panel shows nothing. The unignored sibling
+    // catches a fix that drops proof for every copied file.
+    #[test]
+    fn copy_provenance_follows_ignore_rules_added_after_the_copy() {
+        let (_temp, repo, worktree) = provenance_fixture();
+        std::fs::write(repo.join("build/cache/other"), "warm too").unwrap();
+        std::fs::write(repo.join("build/kept"), "warm kept").unwrap();
+        let report = warm_worktree_with(&repo, &worktree, plain_copy);
+        assert!(report.warnings.is_empty(), "{report:?}");
+        std::fs::write(worktree.join("build/cache/data"), "rebuilt cache").unwrap();
+        std::fs::write(repo.join("build/cache/other"), "source rebuilt").unwrap();
+        std::fs::write(worktree.join("build/kept"), "user work").unwrap();
+        let exclude = git_cmd(&worktree)
+            .args([
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "info/exclude",
+            ])
+            .run()
+            .unwrap()
+            .stdout;
+        let exclude = PathBuf::from(exclude.trim());
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "build/cache/\n").unwrap();
+
+        let lifecycle = crate::worktree::inspect_workspace_lifecycle(&repo, "feature");
+        assert_eq!(lifecycle.dirty_files, Some(1), "{lifecycle:?}");
+        let inventory: Vec<_> = crate::copy_provenance::inventory(&worktree)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.path, entry.classification))
+            .collect();
+        assert_eq!(
+            inventory,
+            [(PathBuf::from("build/kept"), "modified".to_string())],
+            "ignored copies are skipped; the unignored edit keeps its proof"
+        );
+
+        std::fs::write(&exclude, "build/\n").unwrap();
+        let lifecycle = crate::worktree::inspect_workspace_lifecycle(&repo, "feature");
+        assert_eq!(lifecycle.dirty_files, Some(0), "{lifecycle:?}");
+        assert_eq!(
+            lifecycle.removal_safety,
+            crate::worktree::WorkspaceRemovalSafety::Safe
+        );
+
+        // Catches an inspection that rewrites the receipt: once the rule goes
+        // away the copies must come back with their proof, not as bare `??`.
+        std::fs::write(&exclude, "").unwrap();
+        let classifications: Vec<_> = crate::copy_provenance::inventory(&worktree)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.path, entry.classification))
+            .collect();
+        assert_eq!(
+            classifications,
+            [
+                (PathBuf::from("build/cache/data"), "modified".to_string()),
+                (
+                    PathBuf::from("build/cache/other"),
+                    "source-changed".to_string()
+                ),
+                (PathBuf::from("build/kept"), "modified".to_string()),
+            ]
+        );
     }
 
     // Catches exemptions that survive edits, replaced parents, new work,

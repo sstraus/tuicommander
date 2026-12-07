@@ -1,9 +1,5 @@
 //! Neutral execution decisions in the existing owner's event ledger.
 // Internal runtime surface; public neutral transport and native adapters follow in later stories.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "004 execution before actor integration")
-)]
 
 use super::neutral::{CONTRACT_VERSION, NeutralEvent, NeutralEventKind, NeutralRun};
 use super::neutral_scopes::{NeutralScope, NeutralScopeFence, ScopeDecision};
@@ -14,7 +10,7 @@ use crate::workflows::data_binding::{
     DataOrigin, DataState, Datum, ResolvedInputs, resolve_bindings,
 };
 use crate::workflows::neutral_control::ControlNode;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -139,7 +135,7 @@ pub(crate) struct NeutralAttempt {
 pub(crate) struct NeutralExecution {
     pub run: NeutralRun,
     pub effects: super::neutral_effects::Effects,
-    pub publication: crate::workflows::neutral_publication::NeutralPublication,
+    pub publication: std::sync::Arc<crate::workflows::neutral_publication::NeutralPublication>,
     pub inputs: BTreeMap<String, Value>,
     pub subject: Option<BTreeMap<String, Value>>,
     pub execution: String,
@@ -159,13 +155,31 @@ pub(crate) struct NeutralExecution {
     pub outputs: Option<ResolvedInputs>,
 }
 
+#[cfg(test)]
+pub(super) mod measurements {
+    use std::cell::Cell;
+    thread_local! {
+        pub static VISITED: Cell<usize> = const { Cell::new(0) };
+        /// Nanoseconds the last command held the SQLite writer lock (begin to commit).
+        pub static LOCK_HOLD_NS: Cell<u128> = const { Cell::new(0) };
+    }
+}
+
+/// Disposable acceleration only. A transaction checks the committed tail before
+/// using this projection; recovery and inspection still verify the whole ledger.
+#[derive(Clone, Debug)]
+pub(super) struct VerifiedProjection {
+    snapshot: NeutralExecution,
+    tail: String,
+}
+
 impl NeutralExecution {
     fn started(run: NeutralRun, at_ms: i64) -> Result<Self, String> {
         let deadline_ms = checked_deadline(at_ms, run.request.limits.max_duration_ms)?;
         let node = run.closure.root.definition.control.entry()?.to_owned();
         Ok(Self {
             effects: BTreeMap::new(),
-            publication: run.closure.root.clone(),
+            publication: std::sync::Arc::new(run.closure.root.clone()),
             inputs: run.inputs.clone(),
             subject: run.subject.clone(),
             execution: "root".into(),
@@ -360,6 +374,7 @@ impl NeutralExecution {
             ControlNode::Start => Ok(route("next")),
             ControlNode::End { outcome } => {
                 let resolved = self.publication.definition.resolve_outputs(
+                    &self.node,
                     &self.workflow_inputs(),
                     &self.activity_outputs,
                     &self.scope_values,
@@ -485,7 +500,7 @@ impl NeutralExecution {
         self.attempt_mut(fence)?.dispatched = true;
         let parent = Box::new(self.clone());
         self.execution = format!("{}/{}:{}", self.execution, fence.activation, fence.attempt);
-        self.publication = publication;
+        self.publication = std::sync::Arc::new(publication);
         self.inputs = inputs;
         self.subject = subject;
         self.parent = Some(parent);
@@ -1006,25 +1021,61 @@ impl RuntimeOwner {
         if command_id.trim().is_empty() {
             return Err(crate::workflows::neutral_api::refusal::COMMAND_NEEDS_IDENTITY.into());
         }
-        let hash = content_digest(&command)?;
+        let mut command = command;
+        let mut hash = content_digest(&command)?;
+        let mut event_command_id = command_id.to_owned();
         let mut conn = self.store.connect()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("begin neutral execution decision: {e}"))?;
-        let (mut snapshot, events) = replay(&tx, run_id)?;
-        if let Some(event) = events.iter().find(|event| event.command_id == command_id) {
+        #[cfg(test)]
+        let lock_taken = std::time::Instant::now();
+        let receipt = tx.query_row(
+            "SELECT sequence,event_json FROM neutral_workflow_events WHERE run_id=?1 AND command_id=?2",
+            params![run_id, command_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        ).optional().map_err(|e| format!("read neutral command receipt: {e}"))?;
+        if let Some((sequence, document)) = receipt {
+            let retained = super::neutral::read_run(&tx, run_id)?;
+            let event = super::neutral_effects::storage::decode(&document, &retained)?;
             if event.command_hash != hash {
                 return Err(crate::workflows::neutral_api::refusal::COMMAND_IDENTITY_REUSED.into());
             }
             // Return the original receipt projection, not today's cursor.
-            return replay_until(&tx, run_id, Some(event.sequence)).map(|(snapshot, _)| snapshot);
+            return replay_until(&tx, run_id, Some(sequence)).map(|(snapshot, _)| snapshot);
         }
+        let mut snapshot = self.store.neutral_projection(&tx, run_id)?;
         if snapshot.sequence != expected_sequence {
             return Err(crate::workflows::neutral_api::refusal::SEQUENCE_CHANGED.into());
         }
-        let Some(decision) = snapshot.decide(&command, at_ms)? else {
+        let Some(mut decision) = snapshot.decide(&command, at_ms)? else {
             return Ok(snapshot);
         };
+        if let NeutralDecision::Effect {
+            decision: effect_decision,
+        } = &mut decision
+            && let super::neutral_effects::EffectDecision::Dispatch { key } =
+                effect_decision.as_ref()
+            && let Some(wait) = super::neutral_effects::resource_conflict(&tx, &snapshot, key)?
+        {
+            if snapshot.effect(key)?.resource_wait.as_ref() == Some(&wait) {
+                return Ok(snapshot);
+            }
+            let wait_command = super::neutral_effects::EffectCommand::ResourceWait {
+                key: key.clone(),
+                wait,
+            };
+            **effect_decision = snapshot
+                .decide_effect(&wait_command, at_ms)?
+                .ok_or("resource wait decision absent")?;
+            command = NeutralExecutionCommand::Effect {
+                command: wait_command,
+            };
+            hash = content_digest(&command)?;
+            // A wait is its own event, not a successful dispatch receipt. Keep
+            // the dispatch identity available for the later resource release.
+            event_command_id = format!("{command_id}:resource-wait:{}", snapshot.sequence);
+        }
         if super::correction_generation::fence(&tx, run_id, &decision)? {
             drop(tx);
             drop(conn);
@@ -1037,10 +1088,15 @@ impl RuntimeOwner {
             )?;
             return self.neutral_command_at(run_id, command_id, cancelled.sequence, command, at_ms);
         }
+        let was_running = snapshot.status == NeutralStatus::Running;
         snapshot.apply(&decision)?;
-        if let NeutralDecision::Effect { decision } = &decision {
-            super::neutral_effects::project_resources(&tx, &snapshot, decision)?;
-        }
+        let effect_released = if let NeutralDecision::Effect { decision } = &decision {
+            super::neutral_effects::project_resources(&tx, &snapshot, decision)?
+        } else {
+            false
+        };
+        let released =
+            super::neutral_effects::release_run_holds(&tx, &snapshot)? || effect_released;
         let sequence = snapshot
             .sequence
             .checked_add(1)
@@ -1048,7 +1104,7 @@ impl RuntimeOwner {
         let event = NeutralEvent {
             contract_version: CONTRACT_VERSION,
             sequence,
-            command_id: command_id.into(),
+            command_id: event_command_id.clone(),
             command_hash: hash,
             at_ms,
             kind: NeutralEventKind::Execution {
@@ -1056,17 +1112,80 @@ impl RuntimeOwner {
                 decision: Box::new(decision),
             },
         };
-        let document =
-            serde_json::to_string(&event).map_err(|e| format!("encode neutral decision: {e}"))?;
+        let document = super::neutral_effects::storage::encode(&event, &snapshot)?;
+        // The cached projection no longer replays the ledger per step: prove the compact
+        // encoding decodes to the same event now, not at the next restart.
+        if content_digest(&super::neutral_effects::storage::decode(
+            &document,
+            &snapshot.run,
+        )?)? != content_digest(&event)?
+        {
+            return Err("neutral event encoding does not round-trip; refusing to persist".into());
+        }
         tx.execute("INSERT INTO neutral_workflow_events(run_id,sequence,command_id,event_json,sha256) VALUES (?1,?2,?3,?4,?5)",
-            params![run_id, sequence, command_id, document, content_digest(&event)?])
+            params![run_id, sequence, event_command_id, document, content_digest(&event)?])
             .map_err(|e| format!("save neutral decision: {e}"))?;
+        let mail_pending = record_mail_intent(&tx, &snapshot, &event, was_running)?;
+        snapshot.sequence = sequence;
+        super::neutral_summaries::record(&tx, &snapshot, at_ms)?;
         tx.commit()
             .map_err(|e| format!("commit neutral decision: {e}"))?;
-        snapshot.sequence = sequence;
+        #[cfg(test)]
+        measurements::LOCK_HOLD_NS.set(lock_taken.elapsed().as_nanos());
+        if mail_pending {
+            self.neutral_mail_updates.notify_one();
+        }
+        self.store
+            .remember_neutral_projection(&snapshot, content_digest(&event)?);
         self.publish_neutral_cursor(&snapshot.run.request.publication.project, run_id, sequence);
+        if let Some(question) = super::neutral_views::new_question(&event) {
+            self.publish_neutral_question(
+                &snapshot.run.request.publication.project,
+                run_id,
+                question,
+            );
+        }
+        // Notify only after a new durable event. Exact receipts and unchanged
+        // waits do not wake themselves into a retry loop.
+        if released {
+            self.wake_neutral_actors();
+        } else {
+            self.wake_neutral_actor(run_id);
+        }
         Ok(snapshot)
     }
+}
+
+/// Keep the event and its mail intent atomic; delivery is a separate effect.
+fn record_mail_intent(
+    conn: &Connection,
+    snapshot: &NeutralExecution,
+    event: &NeutralEvent,
+    was_running: bool,
+) -> Result<bool, String> {
+    if snapshot.run.initiating_session.is_none() || !was_running {
+        return Ok(false);
+    }
+    let kind = if snapshot.status != NeutralStatus::Running {
+        "terminal"
+    } else {
+        let Some((key, _)) = super::neutral_mail::question_at(event) else {
+            return Ok(false);
+        };
+        let effect = snapshot.effect(key)?;
+        if effect.invocation.descriptor.handler.name != super::native_operator::HANDLER
+            || effect.answer.is_some()
+        {
+            return Ok(false);
+        }
+        "clarification"
+    };
+    conn.execute(
+        "INSERT INTO neutral_run_mail_intents(run_id,event_sequence,kind) VALUES (?1,?2,?3)",
+        params![snapshot.run.id, event.sequence, kind],
+    )
+    .map_err(|e| format!("save neutral mail intent: {e}"))?;
+    Ok(true)
 }
 
 impl RunStore {
@@ -1095,12 +1214,8 @@ impl RunStore {
         }
         let mut conn = self.connect()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let (snapshot, events) = replay(&tx, run_id)?;
-        let events = events
-            .into_iter()
-            .filter(|e| e.sequence > after_sequence)
-            .take(limit)
-            .collect();
+        let snapshot = self.neutral_projection(&tx, run_id)?;
+        let events = event_page(&tx, run_id, after_sequence, limit)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok((snapshot, events))
     }
@@ -1114,17 +1229,100 @@ impl RunStore {
         if after_sequence < 0 || limit == 0 || limit > 500 {
             return Err(crate::workflows::neutral_api::refusal::INVALID_CURSOR.into());
         }
-        let (_, events) = replay(&self.connect()?, run_id)?;
-        Ok(events
-            .into_iter()
-            .filter(|event| event.sequence > after_sequence)
-            .take(limit)
-            .collect())
+        event_page(&self.connect()?, run_id, after_sequence, limit)
     }
 
-    pub(crate) fn neutral_execution(&self, run_id: &str) -> Result<NeutralExecution, String> {
-        replay(&self.connect()?, run_id).map(|(snapshot, _)| snapshot)
+    pub(super) fn neutral_projection(
+        &self,
+        conn: &Connection,
+        run_id: &str,
+    ) -> Result<NeutralExecution, String> {
+        let (sequence, tail): (i64, String) = conn.query_row(
+            "SELECT sequence,sha256 FROM neutral_workflow_events WHERE run_id=?1 ORDER BY sequence DESC LIMIT 1",
+            [run_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(|e| format!("read neutral projection tail: {e}"))?;
+        if let Some(cached) = self.neutral_projections.lock().get(run_id)
+            && cached.snapshot.sequence == sequence
+            && cached.tail == tail
+        {
+            return Ok(cached.snapshot.clone());
+        }
+        let (snapshot, _) = replay(conn, run_id)?;
+        self.remember_neutral_projection(&snapshot, tail);
+        Ok(snapshot)
     }
+
+    fn remember_neutral_projection(&self, snapshot: &NeutralExecution, tail: String) {
+        let mut cache = self.neutral_projections.lock();
+        if snapshot.status != NeutralStatus::Running {
+            cache.remove(&snapshot.run.id);
+            return;
+        }
+        // Bounded and disposable: eviction costs a verified recovery, never a
+        // different decision. Closed runs never occupy the acceleration cache.
+        if cache.len() >= 64 && !cache.contains_key(&snapshot.run.id) {
+            cache.clear();
+        }
+        if cache
+            .get(&snapshot.run.id)
+            .is_some_and(|cached| cached.snapshot.sequence > snapshot.sequence)
+        {
+            return;
+        }
+        cache.insert(
+            snapshot.run.id.clone(),
+            VerifiedProjection {
+                snapshot: snapshot.clone(),
+                tail,
+            },
+        );
+    }
+
+    /// Explicit integrity audit and recovery entry point, not the actor read path.
+    pub(crate) fn neutral_execution(&self, run_id: &str) -> Result<NeutralExecution, String> {
+        let (snapshot, events) = replay(&self.connect()?, run_id)?;
+        if let Some(tail) = events.last() {
+            self.remember_neutral_projection(&snapshot, content_digest(tail)?);
+        }
+        Ok(snapshot)
+    }
+}
+
+/// Cursor reads verify just the selected immutable events. Inspection is the
+/// explicit full-history integrity audit; a page is not an implicit replay.
+fn event_page(
+    conn: &Connection,
+    run_id: &str,
+    after: i64,
+    limit: usize,
+) -> Result<Vec<NeutralEvent>, String> {
+    let retained = super::neutral::read_run(conn, run_id)?;
+    let mut statement = conn.prepare(
+        "SELECT sequence,command_id,event_json,sha256 FROM neutral_workflow_events WHERE run_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3"
+    ).map_err(|e| format!("prepare neutral event page: {e}"))?;
+    let rows = statement
+        .query_map(params![run_id, after, limit as i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| format!("read neutral event page: {e}"))?;
+    rows.map(|row| {
+        let (sequence, command_id, document, digest) = row.map_err(|e| e.to_string())?;
+        let event = super::neutral_effects::storage::decode(&document, &retained)?;
+        if event.contract_version != CONTRACT_VERSION
+            || event.sequence != sequence
+            || event.command_id != command_id
+            || content_digest(&event)? != digest
+        {
+            return Err("neutral execution event integrity mismatch".into());
+        }
+        Ok(event)
+    })
+    .collect()
 }
 
 fn replay(
@@ -1134,7 +1332,7 @@ fn replay(
     replay_until(conn, run_id, None)
 }
 
-fn replay_until(
+pub(super) fn replay_until(
     conn: &Connection,
     run_id: &str,
     through: Option<i64>,
@@ -1142,7 +1340,7 @@ fn replay_until(
     replay_observed(conn, run_id, through, |_, _| Ok(()))
 }
 
-fn replay_observed(
+pub(super) fn replay_observed(
     conn: &Connection,
     run_id: &str,
     through: Option<i64>,
@@ -1166,11 +1364,12 @@ fn replay_observed(
     for row in rows {
         let (sequence, command_id, document, digest) =
             row.map_err(|e| format!("read neutral execution event: {e}"))?;
+        #[cfg(test)]
+        measurements::VISITED.set(measurements::VISITED.get() + 1);
         if through.is_some_and(|last| sequence > last) {
             break;
         }
-        let event: NeutralEvent = serde_json::from_str(&document)
-            .map_err(|e| format!("decode neutral execution event: {e}"))?;
+        let event = super::neutral_effects::storage::decode(&document, &run)?;
         if event.contract_version != CONTRACT_VERSION
             || event.sequence != sequence
             || event.command_id != command_id
@@ -1190,7 +1389,7 @@ fn replay_observed(
                         .checked_add(1)
                         .ok_or("neutral sequence overflow")?
                     || content_digest(command)? != event.command_hash
-                    || current.decide(command, event.at_ms)?.as_ref() != Some(decision.as_ref())
+                    || !replays_to(current.decide(command, event.at_ms)?, decision)
                 {
                     return Err("neutral execution decision or sequence mismatch".into());
                 }
@@ -1205,6 +1404,37 @@ fn replay_observed(
     snapshot
         .map(|snapshot| (snapshot, events))
         .ok_or_else(|| "neutral execution history is empty".into())
+}
+
+/// The current decider must reproduce each retained decision. A retained
+/// decision may only differ by an earlier wording of the abandoned diagnostic.
+fn replays_to(replayed: Option<NeutralDecision>, retained: &NeutralDecision) -> bool {
+    use super::neutral_effects::{ABANDONED, EffectDecision, RETAINED_ABANDONED};
+
+    if replayed.as_ref() == Some(retained) {
+        return true;
+    }
+    let mut normalized = retained.clone();
+    let NeutralDecision::Effect { decision } = &mut normalized else {
+        return false;
+    };
+    let EffectDecision::Answer {
+        approved: false,
+        result:
+            Some(NeutralDecision::Complete {
+                result: NeutralResult::Failed { diagnostic },
+                ..
+            }),
+        ..
+    } = decision.as_mut()
+    else {
+        return false;
+    };
+    if !RETAINED_ABANDONED.contains(&diagnostic.as_str()) {
+        return false;
+    }
+    *diagnostic = ABANDONED.into();
+    replayed == Some(normalized)
 }
 
 /// The exact parent invocation of a normally returned child, proved by replay.

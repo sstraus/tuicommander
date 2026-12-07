@@ -32,6 +32,8 @@ pub(crate) async fn create_pty(
     let data_dir = state.data_dir.clone();
     let state_for_env = state.inner().clone();
     let session_id_for_env = session_id.clone();
+    // Undo the identity bind below if the spawn fails before the session is stored.
+    let binding = PtyBindingGuard::new(&state, &session_id);
     let (pair, child) = spawn_pty_pair_with_retry_async(
         PtySize {
             rows,
@@ -107,6 +109,7 @@ pub(crate) async fn create_pty(
             shell: shell.clone(),
         }),
     );
+    binding.disarm();
     state.assign_term_alias(&session_id, config.alias.as_deref());
     state.metrics.total_spawned.fetch_add(1, Ordering::Relaxed);
     state
@@ -209,6 +212,8 @@ pub(crate) async fn create_pty_with_worktree(
     let state_for_env = state.inner().clone();
     let session_id_for_env = session_id.clone();
     let spawn_tuic_session = pty_config.tuic_session.clone();
+    // Undo the identity bind below if the spawn fails before the session is stored.
+    let binding = PtyBindingGuard::new(&state, &session_id);
     let pty_result = spawn_pty_pair_with_retry_async(
         PtySize {
             rows,
@@ -284,6 +289,7 @@ pub(crate) async fn create_pty_with_worktree(
             shell,
         }),
     );
+    binding.disarm();
     state.assign_term_alias(&session_id, pty_config.alias.as_deref());
     state.metrics.total_spawned.fetch_add(1, Ordering::Relaxed);
     state
@@ -531,19 +537,6 @@ pub(crate) fn resume_pty(
     Ok(())
 }
 
-/// Query current kitty keyboard protocol flags for a session.
-/// Returns 0 if the session has no kitty state (protocol not activated).
-#[cfg(feature = "desktop")]
-#[tauri::command]
-pub(crate) fn get_kitty_flags(state: State<'_, Arc<AppState>>, session_id: String) -> u32 {
-    state
-        .session_maps
-        .kitty_states
-        .get(&session_id)
-        .map(|entry| entry.lock().current_flags())
-        .unwrap_or(0)
-}
-
 /// Close a PTY session with graceful shutdown and optional worktree cleanup.
 /// Sends Ctrl-C (0x03) and waits briefly for the process to exit cleanly
 /// before forcibly dropping handles.
@@ -581,11 +574,15 @@ pub(crate) async fn close_pty(
 /// detected correctly without hardcoding every possible alias.
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub(crate) fn get_session_foreground_process(
+pub(crate) async fn get_session_foreground_process(
     state: State<'_, Arc<AppState>>,
     session_id: String,
-) -> Option<String> {
-    super::refresh_session_agent(&state, &session_id)
+) -> Result<Option<String>, String> {
+    // Process-table syscalls: off the main thread.
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || super::refresh_session_agent(&state, &session_id))
+        .await
+        .map_err(|e| format!("Task panic: {e}"))
 }
 
 /// Get the PID of the deepest foreground process in a PTY session.
@@ -596,11 +593,15 @@ pub(crate) fn get_session_foreground_process(
 /// Returns `None` if the session doesn't exist or the process has exited.
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub(crate) fn get_session_leaf_pid(
+pub(crate) async fn get_session_leaf_pid(
     state: State<'_, Arc<AppState>>,
     session_id: String,
-) -> Option<u32> {
-    super::session_leaf_pid(&state, &session_id)
+) -> Result<Option<u32>, String> {
+    // Process-table syscalls: off the main thread.
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || super::session_leaf_pid(&state, &session_id))
+        .await
+        .map_err(|e| format!("Task panic: {e}"))
 }
 
 /// Check if a PTY session has a non-shell foreground process running.
@@ -868,23 +869,25 @@ pub(super) fn ack_terminal_frame_core(
 }
 
 /// Request a full frame for a session (used after subscribe to get initial state).
+///
+/// Async: the serialize waits for the vt lock, which the PTY reader holds
+/// through every chunk. Inline, that wait ran on the macOS main thread.
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub(crate) fn terminal_request_frame(state: State<'_, Arc<AppState>>, session_id: String) {
+pub(crate) async fn terminal_request_frame(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<(), String> {
+    let state = state.inner().clone();
     if !grid_has_subscriber(&state, &session_id) {
-        return;
+        return Ok(());
     }
+    // Before the serialize, as before: the frame it cuts is the one this
+    // reopened delivery is for.
     if let Some(gate) = state.grid.gates.get(&session_id) {
         gate.resume_for_full_frame();
     }
-    if let Some(vt) = state.grid.vt_log_buffers.get(&session_id) {
-        let frame = {
-            let mut vt = vt.lock();
-            vt.grid_force_full_damage();
-            vt.serialize_dirty_rows()
-        };
-        send_grid_frame(&state, &session_id, frame);
-    }
+    super::grid_full_frame(&state, session_id).await.map(|_| ())
 }
 
 /// Unregister the grid channel for a session (called by the frontend on unmount).
@@ -895,7 +898,7 @@ pub(crate) fn terminal_request_frame(state: State<'_, Arc<AppState>>, session_id
 /// terminal with no frames at all.
 ///
 /// `pending_scroll` is deliberately NOT removed here: it is owned by the session
-/// (`spawn_reader_thread` creates it, `remove_live_session_state` drops it), and
+/// (`spawn_reader_thread` creates it, `teardown_session_state` drops it), and
 /// taking it away with the desktop channel left an attached browser unable to
 /// scroll the moment the desktop terminal closed.
 #[cfg(feature = "desktop")]
@@ -922,39 +925,37 @@ pub(crate) fn unsubscribe_terminal_grid(
 /// preventing escape leaks into the shell when the agent already cleaned up normally.
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub(crate) fn terminal_exit_alt_screen(
+pub(crate) async fn terminal_exit_alt_screen(
     state: State<'_, Arc<AppState>>,
     session_id: String,
-) -> bool {
-    if let Some(vt) = state.grid.vt_log_buffers.get(&session_id) {
-        let (was_alt, frame) = {
-            let mut vt = vt.lock();
-            if !vt.is_alternate_screen() {
-                return false;
-            }
-            vt.process_local(b"\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[?25h\x1b[0m");
-            (true, vt.serialize_dirty_rows())
-        };
-        if was_alt {
-            send_grid_frame(&state, &session_id, frame);
+) -> Result<bool, String> {
+    let state = state.inner().clone();
+    let frame = super::vt_try_read(&state, session_id.clone(), |vt| {
+        if !vt.is_alternate_screen() {
+            return None;
         }
-        was_alt
-    } else {
-        false
+        vt.process_local(b"\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[?25h\x1b[0m");
+        Some(vt.serialize_dirty_rows())
+    })
+    .await?
+    .flatten();
+    let was_alt = frame.is_some();
+    if let Some(frame) = frame {
+        send_grid_frame(&state, &session_id, frame);
     }
+    Ok(was_alt)
 }
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub(crate) fn terminal_scroll(state: State<'_, Arc<AppState>>, session_id: String, delta: i32) {
-    if let Some(vt) = state.grid.vt_log_buffers.get(&session_id) {
-        let frame = {
-            let mut vt = vt.lock();
-            vt.grid_scroll(delta);
-            vt.serialize_dirty_rows()
-        };
-        send_grid_frame(&state, &session_id, frame);
-    }
+pub(crate) async fn terminal_scroll(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    delta: i32,
+) -> Result<(), String> {
+    super::grid_scroll(state.inner(), session_id, delta)
+        .await
+        .map(|_| ())
 }
 
 /// Coalesced scroll: record the target absolute display offset and mark the grid
@@ -1045,7 +1046,7 @@ pub(crate) async fn terminal_search(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     query: String,
-) -> Result<Vec<crate::terminal_grid::SearchMatch>, String> {
+) -> Result<crate::terminal_grid::SearchOutcome, String> {
     let sid = session_id.clone();
     let q = query.clone();
     let found = vt_try_read(&state, session_id.clone(), move |buf| {
@@ -1055,7 +1056,8 @@ pub(crate) async fn terminal_search(
             session_id = %sid,
             query = %q,
             is_alt_screen = is_alt,
-            result_count = results.len(),
+            result_count = results.matches.len(),
+            truncated = results.truncated,
             history_size = buf.grid_history_size(),
             screen_lines = buf.grid_screen_lines(),
             "terminal_search"
@@ -1065,7 +1067,7 @@ pub(crate) async fn terminal_search(
     .await?;
     Ok(found.unwrap_or_else(|| {
         tracing::warn!(session_id = %session_id, query = %query, "terminal_search: session not found in vt_log_buffers");
-        Vec::new()
+        Default::default()
     }))
 }
 

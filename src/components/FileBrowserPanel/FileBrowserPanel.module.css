@@ -93,15 +93,13 @@
   color: var(--error);
 }
 
-/* File entries */
-/* Shares the list-row rhythm with the sidebar branch list (see --row-* in
-   global.css) so the two panels' icon and text columns line up. */
+/* File entries share the sidebar's horizontal alignment, but use denser rows. */
 .entry {
   display: flex;
   align-items: center;
   gap: var(--row-gap);
-  padding: 4px var(--row-pad-x);
-  min-height: var(--row-h);
+  padding: 2px var(--row-pad-x);
+  min-height: 23px;
   cursor: pointer;
   font-size: var(--font-md);
   font-family: var(--font-ui);

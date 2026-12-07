@@ -7,6 +7,8 @@ use crate::workflows::catalog::*;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) const HANDLER: &str = "host.model";
+
 pub(super) fn descriptor(runtime: &EgoAcpConfig) -> Result<ActivityDescriptor, String> {
     if runtime.profile.trim().is_empty() || !runtime.executable.is_absolute() {
         return Err("model requires a configured absolute executable and exact profile".into());
@@ -24,7 +26,7 @@ pub(super) fn descriptor(runtime: &EgoAcpConfig) -> Result<ActivityDescriptor, S
         },
         purpose: "Run an exact model request through the configured mediated profile".into(),
         handler: HandlerRef {
-            name: "host.model".into(),
+            name: HANDLER.into(),
             version: 1,
         },
         target: None,
@@ -124,5 +126,6 @@ fn prepare_inner(
         resources: BTreeSet::new(),
         approval: None,
         model_tools: Some(tools),
+        hold_resources_for_run: false,
     })
 }

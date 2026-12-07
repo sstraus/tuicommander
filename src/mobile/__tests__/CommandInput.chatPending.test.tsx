@@ -10,6 +10,7 @@ const backend = vi.hoisted(() => ({
 	})),
 }));
 vi.mock("../../transport", () => ({
+	subscribeEvents: vi.fn(async () => () => {}),
 	rpc: backend.rpc,
 	buildHttpUrl: (p: string) => p,
 	HttpRpcError: class extends Error {},

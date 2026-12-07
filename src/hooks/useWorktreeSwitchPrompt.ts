@@ -183,7 +183,7 @@ export function useWorktreeSwitchPrompt(deps: WorktreeSwitchDeps): void {
 		applyWorktreePlacement(event.payload);
 		const label = worktreeLabel(worktree_path);
 		activityStore.addItem({
-			id: `wt-${workspace_id}-${Date.now()}`,
+			id: `wt-${workspace_id}`,
 			pluginId: "core",
 			sectionId: "worktrees",
 			title: `Worktree: ${branch}`,
@@ -214,13 +214,14 @@ export function useWorktreeSwitchPrompt(deps: WorktreeSwitchDeps): void {
 		if (event.payload.__tuic_origin !== undefined) return;
 		const { repo_path, workspace_id, branch } = event.payload;
 		// Remove live and persisted offers: their action captured the removed checkout.
+		// Offers are `wt-<workspace>`; older persisted ones carry a `-<timestamp>` suffix.
+		const offer = `wt-${workspace_id}`;
 		for (const item of [...activityStore.state.items]) {
 			if (
 				item.pluginId === "core" &&
 				item.sectionId === "worktrees" &&
 				item.repoPath === repo_path &&
-				item.id.startsWith(`wt-${workspace_id}-`) &&
-				/^\d+$/.test(item.id.slice(`wt-${workspace_id}-`.length))
+				(item.id === offer || (item.id.startsWith(`${offer}-`) && /^\d+$/.test(item.id.slice(offer.length + 1))))
 			) {
 				activityStore.removeItem(item.id);
 			}

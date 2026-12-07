@@ -45,7 +45,6 @@ function attachment(overrides: Record<string, unknown> = {}) {
 		configOptions: [],
 		usage: null,
 		activeTurn: null,
-		queuedPrompts: [],
 		pendingPermissionIds: [],
 		pendingElicitationIds: [],
 		...overrides,
@@ -68,7 +67,7 @@ function frame(sequence: number, event: AcpClientEvent, sessionId: string | null
 function permissionRequest(): AcpRequestPermissionRequest {
 	return {
 		sessionId: SESSION,
-		toolCall: {},
+		title: "Permission",
 		options: [
 			{ optionId: "allow", name: "Allow", kind: "allow_once" },
 			{ optionId: "reject", name: "Reject", kind: "reject_once" },
@@ -89,7 +88,7 @@ beforeEach(() => {
 // Catches: async replacement offers merge stale options or alter a sibling attachment.
 describe("acpStore: async config offers", () => {
 	const model: AcpSessionConfigOption = {
-		id: "model",
+		configId: "model",
 		name: "Model",
 		type: "select",
 		currentValue: "opus",
@@ -255,15 +254,6 @@ describe("acpStore: state events", () => {
 			state: "idle",
 			activeTurn: { state: "settled", stopReason: "cancelled" },
 		});
-	});
-	it("shows a queued phone prompt from the server stream and removes it after another client cancels it", () => {
-		acpStore.applySnapshot(snapshot({ attachments: [attachment({ queuedPrompts: [] })] }));
-		const queued = { turnId: "01932d5e-0000-7000-8000-0000000000b1", summary: "from phone" };
-		acpStore.applyFrame(CONNECTION, frame(2, { kind: "promptQueueChanged", queuedPrompts: [queued] }, SESSION));
-		expect(acpStore.attachment(CONNECTION, SESSION)).toMatchObject({ queuedPrompts: [queued] });
-
-		acpStore.applyFrame(CONNECTION, frame(3, { kind: "promptQueueChanged", queuedPrompts: [] }, SESSION));
-		expect(acpStore.attachment(CONNECTION, SESSION)).toMatchObject({ queuedPrompts: [] });
 	});
 	it("moves the connection to the state a connectionState frame reports", () => {
 		acpStore.applySnapshot(snapshot());

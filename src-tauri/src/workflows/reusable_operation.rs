@@ -1,22 +1,19 @@
 //! Immutable project-owned operation descriptors. Saving does not authorize a
 //! handler or execute a script/subflow. Native descriptors remain host-owned.
 
-// DEFERRED (2026-11-10) — contract entry points await the 004-2809 runtime consumer.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "002-eeb6 contract; first consumer 004-2809")
-)]
-
 use super::WorkflowStore;
 use super::catalog::{
-    ActivityDescriptor, DescriptorId, ReusableTarget, WorkflowCatalog, content_digest,
+    ActivityDescriptor, DescriptorId, HandlerRef, ObjectSchema, ReusableTarget, WorkflowCatalog,
+    content_digest,
 };
 use super::neutral_admission::HostRegistry;
-use super::neutral_publication::check_subflow_interface;
+use super::neutral_publication::{
+    NeutralPublication, PublicationPin, PublicationRef, check_subflow_interface,
+};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS reusable_operations (
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS reusable_operations (
     project TEXT NOT NULL,
     namespace TEXT NOT NULL,
     name TEXT NOT NULL,
@@ -120,7 +117,11 @@ impl WorkflowStore {
         registry: &HostRegistry<'_>,
     ) -> Result<(), String> {
         if expected_version.checked_add(1) != Some(descriptor.id.version) {
-            return Err("invalid reusable operation version".into());
+            use super::neutral_api::refusal::OPERATION_VERSION_INVALID;
+            return Err(format!(
+                "{OPERATION_VERSION_INVALID}: expected_version={expected_version}, descriptor version={}",
+                descriptor.id.version
+            ));
         }
         if catalog.get(&descriptor.id).is_some() {
             return Err("reusable operation descriptor collision".into());
@@ -155,6 +156,10 @@ impl WorkflowStore {
 
     /// Load an exact version for registration in a host-built project catalog.
     /// The caller does not get native registration or dispatch authority.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "exact single-version read; tests only")
+    )]
     pub(crate) fn get_reusable_operation(
         &self,
         project: &str,
@@ -215,6 +220,44 @@ impl WorkflowStore {
         }
         Ok(catalog)
     }
+}
+
+/// A published workflow as a reusable subflow operation, built from the exact stored
+/// publication. The digest and interface come from that publication, so a caller names
+/// a publication and never supplies a hash. `host.subflow` v1 is registered by the host's
+/// reusable handler families; saving still checks that registration.
+pub(super) fn published_subflow(
+    id: DescriptorId,
+    child: &NeutralPublication,
+) -> Result<ActivityDescriptor, String> {
+    Ok(ActivityDescriptor {
+        id,
+        purpose: format!(
+            "Run published workflow {} revision {}",
+            child.id, child.revision
+        ),
+        handler: HandlerRef {
+            name: "host.subflow".into(),
+            version: 1,
+        },
+        target: Some(ReusableTarget::Subflow {
+            publication: PublicationPin {
+                reference: PublicationRef {
+                    project: child.project.clone(),
+                    id: child.id.clone(),
+                    revision: child.revision,
+                },
+                sha256: content_digest(child)?,
+            },
+        }),
+        config: ObjectSchema::default(),
+        inputs: child.definition.inputs.clone(),
+        subject: child.definition.subject.clone(),
+        outputs: child.definition.outputs.clone(),
+        outcomes: child.definition.outcomes.clone(),
+        required_capabilities: std::collections::BTreeSet::new(),
+        execution_policies: std::collections::BTreeSet::from(["local".into()]),
+    })
 }
 
 fn decode_operation(

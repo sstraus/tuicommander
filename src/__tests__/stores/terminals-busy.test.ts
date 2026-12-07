@@ -250,18 +250,6 @@ describe("terminalsStore debounced busy signal", () => {
 			});
 		});
 
-		it("clears awaitingInput on idle→busy when confident is false", () => {
-			testInScope(() => {
-				const id = addTerminal();
-				store.update(id, { shellState: "busy" });
-				store.update(id, { shellState: "idle" });
-				store.setAwaitingInput(id, "question", false);
-				// Idle→busy SHOULD clear a low-confidence detection (silence-based heuristic)
-				store.update(id, { shellState: "busy" });
-				expect(store.get(id)?.awaitingInput).toBeNull();
-			});
-		});
-
 		it("clearAwaitingInput resets confident flag", () => {
 			testInScope(() => {
 				const id = addTerminal();
@@ -327,6 +315,36 @@ describe("terminalsStore debounced busy signal", () => {
 				store.update(id, { shellState: null });
 				expect(store.get(id)?.awaitingInput).toBeNull();
 				expect(store.get(id)?.awaitingInputConfident).toBe(false);
+			});
+		});
+	});
+
+	describe("progress", () => {
+		// Catches: a lost OSC 9;4;0 (killed process, events missed across a webview
+		// reload) leaving the progress bar on an idle tab forever.
+		it("is cleared when the busy period ends", () => {
+			testInScope(() => {
+				const id = addTerminal();
+				store.update(id, { shellState: "busy" });
+				store.update(id, { progress: 50 });
+				store.update(id, { shellState: "idle" });
+				vi.advanceTimersByTime(2000);
+				expect(store.get(id)?.progress).toBeNull();
+			});
+		});
+
+		// Catches: a repaint flicker (busy→idle→busy inside the hold) dropping the
+		// bar of work that is still running.
+		it("survives an idle flicker inside the hold", () => {
+			testInScope(() => {
+				const id = addTerminal();
+				store.update(id, { shellState: "busy" });
+				store.update(id, { progress: 40 });
+				store.update(id, { shellState: "idle" });
+				vi.advanceTimersByTime(1000);
+				store.update(id, { shellState: "busy" });
+				vi.advanceTimersByTime(5000);
+				expect(store.get(id)?.progress).toBe(40);
 			});
 		});
 	});

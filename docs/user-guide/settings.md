@@ -253,7 +253,7 @@ known scopes that omit `project` shows **Log in again for Projects**. This renew
 consent without requiring logout first. Existing repository permissions do not
 change; external tokens and organization access must be updated separately.
 
-Token priority: `GH_TOKEN` env → `GITHUB_TOKEN` env → OAuth keyring. The `gh` CLI login is not used.
+Token priority: `GH_TOKEN` env → `GITHUB_TOKEN` env → gh CLI login (**Use gh CLI login**, on by default, shown when gh is logged in to github.com) → OAuth keyring.
 
 ## AI
 
@@ -282,6 +282,10 @@ launches. The removal survives restart. Existing direct Codex defaults receive
 the argument once during migration; wrapper configurations keep their own
 arguments and the managed-launch wrapper warning.
 
+Use **When to use** on a run configuration to tell an orchestrating agent when
+to select it. The MCP `agent action=list_run_configs` listing includes the note
+along with the saved profile name, agent type, model and default status.
+
 | Setting | Description |
 |---------|-------------|
 | **Agent Detection** | Auto-detects running agents from terminal output patterns. Shows "Available" or "Not found" for each agent. |
@@ -290,7 +294,7 @@ arguments and the managed-launch wrapper warning.
 | **Native status signals** | Claude and Codex only. Enabled by default; injects process-scoped status configuration at launch without changing global agent files. The **Signals: at launch** badge identifies this mode. |
 | **Prevent alternate screen** | Enabled by default for every agent. TUIC applies a verified native-scrollback control when the installed CLI supports one. Turning it off leaves new launches without TUIC's screen control. Existing shells need to be reopened to receive the changed policy. |
 | **Accept workspace trust for managed spawns** | Claude, Codex and ego only. In Expert Mode, expand the agent's card to change whether agent-to-agent spawns skip that agent's workspace trust question in a new folder. |
-| **Install hooks globally** | Codex, Gemini, Grok, and OpenCode. Explicitly installs/removes sentinel-owned lifecycle hooks in the agent's global configuration. Off by default. Codex verifies native trust; **Hooks: review in /hooks** requires normal Codex review. Profile-specific hooks require review in that profile. |
+| **Install hooks globally** | Codex, Antigravity, Grok, and OpenCode. Explicitly installs/removes sentinel-owned lifecycle hooks in the agent's global configuration. Off by default. Codex verifies native trust; **Hooks: review in /hooks** requires normal Codex review. Profile-specific hooks require review in that profile. |
 | **Show agent intent as tab title** | When agents declare their current work phase, update the tab name with a short title |
 | **Show suggested follow-up actions** | Display actionable suggestions from agents after completing a task |
 | **Collect project progress** | Global switch for the Progress journal. On by default. Off removes the `progress` tool from every agent's tool list, stops the reporting obligation being sent, and records nothing — including the `intent:` markers TUICommander writes itself. |
@@ -302,14 +306,14 @@ See [AI Agents](ai-agents.md) for details on agent detection, rate limits, and t
 ### AI Chat
 
 **Chat behavior → Master prompt** adds your instructions to new AI Chat conversations.
-Use the multiline field to describe how the agent should answer or delegate work.
+Expand **Built-in instructions** to read how AI Chat answers, plans, and delegates by default. Use the full-width editor to add instructions for your own projects.
 The text is saved by TUIC and added to the existing TUIC rules; it does not replace them.
-Leave it empty for no extra user instructions. Separate AI Chat host guidance describes Mermaid rendering and does not count toward this limit. The limit is **8192 UTF-8 bytes**; an edit above
+Leave it empty for no extra user instructions. Built-in guidance does not count toward this limit. The limit is **8192 UTF-8 bytes**; an edit above
 that limit shows an error and is not saved. Running and saved conversations keep their
 original instructions, including when reopened or forked. Do not put secrets in this field.
 
 
-AI Chat model selection remains available when `ego doctor` reports a health problem. The page shows the affected health section and its detail. If doctor cannot return readable JSON, credential status is unknown, not missing; run `ego doctor --json` in a terminal to inspect it.
+If multiple accounts prevent the full catalogue from loading, Settings shows the configured default model’s provider and labels the limited list. It does not change the selected account. AI Chat model selection remains available when `ego doctor` reports a health problem. The page shows the affected health section and its detail. If doctor cannot return readable JSON, credential status is unknown, not missing; run `ego doctor --json` in a terminal to inspect it.
 
 Shows the configuration of `ego`, the engine behind the AI Chat panel. Offered
 only while **Experimental Features** (General page) is on, because that is what
@@ -567,6 +571,15 @@ The internal GitHub settings backend keeps OAuth device login for github.com and
 verifies Enterprise PAT identity before storage. Account reads expose credential
 status only. The new shared settings tool is published in a separate cutover step;
 this backend adapter does not add a new user-facing endpoint.
+
+### AI Chat MCP transport
+
+AI Chat gives ego TUICommander's MCP server over MCP-over-ACP (ego 0.4.25 and
+later) or, for an older ego, over stdio through the installed `tuic-bridge`.
+There is no network listener and no setting for it. The former
+`ai_chat_mcp_http` setting was removed; an existing `config.json` that contains
+it still loads and the key is dropped at the next save. When it was `true`, the
+log records one line saying what serves AI Chat now.
 
 ### Work-item access for agents
 

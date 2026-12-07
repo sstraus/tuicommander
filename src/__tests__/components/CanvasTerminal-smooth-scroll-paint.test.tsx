@@ -1,6 +1,6 @@
 import { render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { VisibleIntersectionObserver } from "../helpers/visibleIntersectionObserver";
+import { installCanvasTerminalFixture } from "../helpers/canvasTerminalFixture";
 
 const { invoke, sink } = vi.hoisted(() => ({
 	invoke: vi.fn(),
@@ -100,21 +100,8 @@ beforeEach(() => {
 			return wire(args.start, Math.min(args.count, HISTORY + ROWS - args.start), true);
 		return null;
 	});
-	Object.defineProperty(document, "fonts", {
-		configurable: true,
-		value: { load: async () => [], ready: Promise.resolve() },
-	});
-	vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-		width: 326,
-		height: 128,
-		top: 0,
-		left: 0,
-		right: 326,
-		bottom: 128,
-		x: 0,
-		y: 0,
-		toJSON: () => ({}),
-	});
+	installCanvasTerminalFixture({ box: { width: 326, height: 128 } });
+
 	vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
 		let output = contexts.get(this);
 		if (!output) {
@@ -123,14 +110,6 @@ beforeEach(() => {
 		}
 		return output.ctx;
 	});
-	vi.stubGlobal(
-		"ResizeObserver",
-		class {
-			observe() {}
-			disconnect() {}
-		},
-	);
-	vi.stubGlobal("IntersectionObserver", VisibleIntersectionObserver);
 });
 afterEach(() => {
 	setPerfDebug(wasPerfDebug);

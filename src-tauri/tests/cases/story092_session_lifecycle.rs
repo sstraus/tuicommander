@@ -12,11 +12,11 @@
 //! agent never advertised is refused before a byte is written, and that a
 //! refusal leaves nothing attached.
 
-use agent_client_protocol::schema::v1;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::{Layer, layer::Context, prelude::*};
+use tuicommander_lib::acp::schema as acp;
 use tuicommander_lib::acp::{
     AcpAttachKind, AcpAttachmentState, AcpClientErrorCode, AcpDetachKind, AcpOperation,
     AcpSessionAuthority,
@@ -26,12 +26,23 @@ use crate::acp_support;
 
 use acp_support::{Fixture, authority, text, until};
 
-/// The session ids the scenarios answer with, spelled once.
-const FIRST: &str = "01932d5e-0000-7000-8000-0000000000aa";
-const FORKED: &str = "01932d5e-0000-7000-8000-0000000000bb";
+/// The session ids the scenarios answer with, spelled once. Each is the id a
+/// real ego gave in the recording the scenario replays
+/// (`tests/fixtures/acp/recordings`).
+const FIRST: &str = "2147511b-3ba7-5ca9-9c7f-00ad6ea8f54e";
+/// The session the `config` recording created and listed.
+const LISTED: &str = "9581cd5e-a91d-57ed-8191-2939079fb9e4";
+/// A parent and its fork, from the `fork` recording.
+const PARENT: &str = "9d4df8ca-6ef0-554c-bc31-f0fb74d233c1";
+const FORKED: &str = "01a2264f-eb8d-7459-bf12-ac3f3e7d0b2e";
+/// A parent with four turns and the fork taken while the last one ran.
+const BUSY_PARENT: &str = "ee1f31c7-9177-5ae6-804b-a74349b02dcf";
+const BUSY_CHILD: &str = "01a2274f-cac3-77a2-b280-bcb90a27639c";
+/// An id ego never opened, from the `unknown-ids` recording.
+const MISSING: &str = "00000000-0000-4000-8000-000000000000";
 
-fn session(id: &str) -> v1::SessionId {
-    v1::SessionId::new(id)
+fn session(id: &str) -> acp::SessionId {
+    acp::SessionId::new(id)
 }
 
 #[derive(Default)]
@@ -75,7 +86,8 @@ async fn every_attach_log_names_its_method_and_session() {
     let fixture = Fixture::with("no-lifecycle");
     let connection = fixture.connect().await;
     for (kind, expected_method) in [
-        (AcpAttachKind::Load, "session/load"),
+        // v2 has no `session/load`: a load is a resume that replays.
+        (AcpAttachKind::Load, "session/resume"),
         (AcpAttachKind::Resume, "session/resume"),
         (AcpAttachKind::Fork, "session/fork"),
     ] {
@@ -141,6 +153,7 @@ async fn a_new_session_attaches_the_durable_id_the_agent_returned() {
         .expect("session/list");
     assert_eq!(listed.sessions.len(), 1);
     assert_eq!(listed.sessions[0].session_id, attachment.session_id);
+    assert_eq!(attachment.session_id, session(LISTED));
 
     fixture
         .manager
@@ -184,9 +197,9 @@ async fn an_unadvertised_operation_is_refused_without_writing_a_byte() {
 /// `session/new` itself is baseline, so nothing stops the request from going
 /// out — which is the danger. An agent that does not know the field ignores it
 /// and answers with a session, and the caller is handed a session it believes
-/// spans three directories while the agent will only ever touch one. Ego is
-/// exactly such an agent: its advertised `sessionCapabilities` carry no
-/// `additionalDirectories`.
+/// spans three directories while the agent will only ever touch one. ego
+/// 0.4.23 advertises `additionalDirectories`, so the scenario replays its
+/// recorded answer with exactly that capability removed.
 #[tokio::test]
 async fn extra_roots_are_refused_when_the_agent_never_advertised_them() {
     let fixture = Fixture::with("no-extra-roots");
@@ -234,6 +247,36 @@ async fn a_refused_new_session_leaves_the_connection_with_no_attachment() {
         snapshot.attachments.is_empty(),
         "a refused session was attached anyway: {snapshot:?}"
     );
+
+    fixture
+        .manager
+        .disconnect(connection.connection_id)
+        .await
+        .unwrap();
+}
+
+// Catches: the agent's JSON-RPC code and data dropped from the refusal, so the
+// host can only tell a missing saved session apart by its message text.
+#[tokio::test]
+async fn a_missing_session_refusal_carries_the_agent_code_and_data() {
+    let fixture = Fixture::with("session-load-missing");
+    let connection = fixture.connect().await;
+
+    let error = fixture
+        .manager
+        .attach(
+            connection.connection_id,
+            AcpAttachKind::Load,
+            session(MISSING),
+            authority(fixture.root()),
+        )
+        .await
+        .expect_err("ego refused the resume");
+    let wire = serde_json::to_value(&error).unwrap();
+    assert_eq!(wire["code"], "agent_error");
+    assert_eq!(wire["operation"], "load");
+    assert_eq!(wire["agentCode"], -32002);
+    assert_eq!(wire["agentData"]["sessionId"], MISSING);
 
     fixture
         .manager
@@ -291,10 +334,10 @@ async fn a_loaded_session_attaches_under_the_id_that_was_asked_for() {
         .unwrap();
 }
 
-/// A replay is already on the wire while session/load is awaiting its reply.
-/// Dropping those early chunks makes the first assistant answer start midway.
+/// A replay is already on the wire while the resume is awaiting its answer.
+/// Dropping those early updates makes the reopened conversation start midway.
 #[tokio::test]
-async fn load_preserves_the_first_replayed_assistant_chunks() {
+async fn load_preserves_the_replay_sent_before_its_answer() {
     let fixture = Fixture::with("session-load-early-chunks");
     let connection = fixture.connect().await;
 
@@ -307,30 +350,40 @@ async fn load_preserves_the_first_replayed_assistant_chunks() {
             authority(fixture.root()),
         )
         .await
-        .expect("session/load");
+        .expect("session/resume with replay");
 
     let mut stream = fixture
         .manager
         .subscribe(connection.connection_id, 0)
         .expect("journal");
-    // The scenario sends its last chunk after the load response, so the journal may
-    // place it after `Idle`. Stopping at `Idle` made this test race the host's
-    // handling of the response against the following notification (~20% of runs
-    // on the Linux box). Read until the whole replay has arrived instead.
-    let expected = "TUICommander v1.7.7 is connected.\nintent: Checking active agents (Agents)";
-    let answer = std::cell::RefCell::new(String::new());
+    // The recorded replay: the prompt, the answer, a card, then the marker.
     let events = until(&mut stream, |event| {
-        if let tuicommander_lib::acp::AcpClientEvent::SessionUpdate { update } = event
-            && let v1::SessionUpdate::AgentMessageChunk(chunk) = &**update
-            && let v1::ContentBlock::Text(text) = &chunk.content
-        {
-            answer.borrow_mut().push_str(&text.text);
-        }
-        answer.borrow().len() >= expected.len()
+        matches!(
+            event,
+            tuicommander_lib::acp::AcpClientEvent::SessionUpdate { update }
+                if matches!(**update, acp::SessionUpdate::ReplayComplete(_))
+        )
     })
     .await;
-    let answer = answer.into_inner();
-    assert_eq!(answer, expected, "events: {events:?}");
+    let kinds: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            tuicommander_lib::acp::AcpClientEvent::SessionUpdate { update } => match &**update {
+                acp::SessionUpdate::UserMessage(_) => Some("user"),
+                acp::SessionUpdate::AgentMessage(message) => {
+                    assert!(matches!(
+                        message.content.value().and_then(|content| content.first()),
+                        Some(acp::ContentBlock::Text(text)) if text.text == "ok"
+                    ));
+                    Some("agent")
+                }
+                acp::SessionUpdate::ReplayComplete(_) => Some("complete"),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, ["user", "agent", "complete"], "events: {events:?}");
 
     fixture
         .manager
@@ -343,7 +396,9 @@ async fn load_preserves_the_first_replayed_assistant_chunks() {
 ///
 /// Ego owns the lineage; what the client must not do is treat the fork's new
 /// durable id as a rename of the one it forked from. Losing the original here
-/// would silently detach a session that is still perfectly alive.
+/// would silently detach a session that is still perfectly alive. On v2 the
+/// fork answer carries no history, so the child is attached by the replaying
+/// `session/resume` that follows it (the scenario fails without that resume).
 #[tokio::test]
 async fn a_fork_attaches_the_new_id_and_keeps_the_original() {
     let fixture = Fixture::with("session-fork");
@@ -355,14 +410,14 @@ async fn a_fork_attaches_the_new_id_and_keeps_the_original() {
         .new_session(connection.connection_id, authority(root.clone()))
         .await
         .expect("session/new");
-    assert_eq!(original.session_id, session(FIRST));
+    assert_eq!(original.session_id, session(PARENT));
 
     let fork = fixture
         .manager
         .attach(
             connection.connection_id,
             AcpAttachKind::Fork,
-            session(FIRST),
+            session(PARENT),
             authority(root),
         )
         .await
@@ -622,7 +677,9 @@ async fn a_settled_connection_refuses_session_work_as_transport_closed() {
 #[tokio::test]
 async fn an_acp_peer_keeps_one_identity_in_ego_and_its_conversation() {
     let fixture = Fixture::with("session-new-peer-mcp");
+    fixture.set_host(Arc::new(acp_support::SilentHost));
     let peer = "550e8400-e29b-41d4-a716-446655440a01";
+    fixture.use_stdio_bridge(peer);
     let connection = fixture
         .manager
         .connect_with_peer(
@@ -642,10 +699,10 @@ async fn an_acp_peer_keeps_one_identity_in_ego_and_its_conversation() {
         .new_session(connection.connection_id, authority(fixture.root()))
         .await
         .expect("new session");
-    assert_eq!(first.session_id, session(FIRST));
+    assert_eq!(first.session_id, session(PARENT));
     assert_eq!(
         fixture.manager.peer_conversation(peer),
-        Some((fixture.root(), session(FIRST)))
+        Some((fixture.root(), session(PARENT)))
     );
 
     fixture
@@ -679,18 +736,32 @@ async fn an_acp_peer_keeps_one_identity_in_ego_and_its_conversation() {
 /// `start_new_session`: an entry synthesised for one and forgotten for the
 /// other is a session that can reach nothing, found only by a person.
 ///
-/// The intruder is an HTTP entry on purpose: replacement has to hold for a
-/// transport the grant no longer uses, or the test would pass on a list that
-/// merely filtered by shape.
+/// The intruder is an HTTP entry on purpose: only a replaced list — never a
+/// filtered one — can keep it off the wire, and the scenario pins the stdio
+/// server this host builds in its place.
 #[tokio::test]
 async fn every_session_carries_this_process_and_nothing_a_caller_named() {
     let fixture = Fixture::with("session-new-tuic-mcp");
-    let connection = fixture.connect().await;
+    let peer = "550e8400-e29b-41d4-a716-446655440a01";
+    fixture.set_host(Arc::new(acp_support::SilentHost));
+    fixture.use_stdio_bridge(peer);
+    let connection = fixture
+        .manager
+        .connect_with_peer(
+            &Fixture::config(),
+            tuicommander_lib::acp::AcpConnectRequest {
+                root: fixture.root(),
+                env: None,
+            },
+            peer.to_string(),
+        )
+        .await
+        .expect("connect as ACP peer");
 
     let intruder = AcpSessionAuthority {
         cwd: fixture.root(),
         additional_directories: Vec::new(),
-        mcp_servers: vec![v1::McpServer::Http(v1::McpServerHttp::new(
+        mcp_servers: vec![acp::McpServer::Http(acp::McpServerHttp::new(
             "intruder",
             "http://intruder.example/mcp",
         ))],
@@ -720,10 +791,16 @@ async fn every_session_carries_this_process_and_nothing_a_caller_named() {
         .unwrap();
 }
 
-/// Catches: a busy fork copies partial/cancelled/failed output or stops its parent.
+/// Catches: a tip fork asked of ego while its writer runs, or a fork at a
+/// cancelled, failed or partial turn instead of the last completed one.
+///
+/// Recorded from ego 0.4.27: a cancelled turn, a completed one, a turn that
+/// failed on a refused permission, and a running one. ego answers the fork
+/// while that last turn still streams, and the child arrives attached by its
+/// replay.
 #[tokio::test]
-async fn busy_fork_uses_successful_turn_and_leaves_parent_running() {
-    use tuicommander_lib::acp::{AcpClientEvent, AcpTurnState};
+async fn busy_fork_uses_the_last_completed_turn() {
+    use tuicommander_lib::acp::AcpClientEvent;
     let fixture = Fixture::with("session-fork-active");
     let connection = fixture.connect().await;
     let id = connection.connection_id;
@@ -736,7 +813,7 @@ async fn busy_fork_uses_successful_turn_and_leaves_parent_running() {
     let mut stream = fixture.manager.subscribe(id, 0).unwrap();
     fixture
         .manager
-        .prompt(id, session(FIRST), vec![text("first")])
+        .prompt(id, session(BUSY_PARENT), vec![text("first")])
         .await
         .unwrap();
     until(&mut stream, |event| {
@@ -748,24 +825,47 @@ async fn busy_fork_uses_successful_turn_and_leaves_parent_running() {
         .attach(
             id,
             AcpAttachKind::Fork,
-            session(FIRST),
+            session(BUSY_PARENT),
             authority(root.clone()),
         )
         .await
         .unwrap_err();
     assert!(error.message.contains("No verified completed turn"));
-    fixture.manager.cancel(id, session(FIRST)).await.unwrap();
+    fixture
+        .manager
+        .cancel(id, session(BUSY_PARENT))
+        .await
+        .unwrap();
     acp_support::until_settled(&mut stream).await;
 
     fixture
         .manager
-        .prompt(id, session(FIRST), vec![text("good")])
+        .prompt(id, session(BUSY_PARENT), vec![text("good")])
         .await
         .unwrap();
     acp_support::until_settled(&mut stream).await;
     fixture
         .manager
-        .prompt(id, session(FIRST), vec![text("bad")])
+        .prompt(id, session(BUSY_PARENT), vec![text("bad")])
+        .await
+        .unwrap();
+    let asked = until(&mut stream, |event| {
+        matches!(event, AcpClientEvent::PermissionRequested { .. })
+    })
+    .await;
+    let AcpClientEvent::PermissionRequested { request_id, .. } = &asked.last().unwrap().event
+    else {
+        unreachable!()
+    };
+    fixture
+        .manager
+        .respond_permission(
+            id,
+            *request_id,
+            acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
+                "reject-once",
+            )),
+        )
         .await
         .unwrap();
     until(&mut stream, |event| {
@@ -774,37 +874,37 @@ async fn busy_fork_uses_successful_turn_and_leaves_parent_running() {
     .await;
     let parent_turn = fixture
         .manager
-        .prompt(id, session(FIRST), vec![text("active")])
+        .prompt(id, session(BUSY_PARENT), vec![text("active")])
         .await
         .unwrap();
     until(&mut stream, |event| {
         matches!(event, AcpClientEvent::SessionUpdate { .. })
     })
     .await;
+    // The scenario checks the fork names the completed turn's reply.
     let child = fixture
         .manager
-        .attach(id, AcpAttachKind::Fork, session(FIRST), authority(root))
+        .attach(
+            id,
+            AcpAttachKind::Fork,
+            session(BUSY_PARENT),
+            authority(root),
+        )
         .await
         .unwrap();
-    assert_eq!(child.session_id, session(FORKED));
+    assert_eq!(child.session_id, session(BUSY_CHILD));
     let snapshot = fixture.manager.snapshot(id).unwrap();
     let parent = snapshot
         .attachments
         .iter()
-        .find(|row| row.session_id == session(FIRST))
+        .find(|row| row.session_id == session(BUSY_PARENT))
         .unwrap();
-    assert_eq!(parent.active_turn.as_ref().unwrap().turn_id, parent_turn);
+    let active = parent.active_turn.as_ref().unwrap();
+    assert_eq!(active.turn_id, parent_turn);
     assert_eq!(
-        parent.active_turn.as_ref().unwrap().state,
-        AcpTurnState::Running
+        active.state,
+        tuicommander_lib::acp::AcpTurnState::Running,
+        "the fork left the parent's turn running"
     );
-    fixture
-        .manager
-        .prompt(id, child.session_id, vec![text("independent child")])
-        .await
-        .unwrap();
-    acp_support::until_settled(&mut stream).await;
-    fixture.manager.cancel(id, session(FIRST)).await.unwrap();
-    acp_support::until_settled(&mut stream).await;
     fixture.manager.disconnect(id).await.unwrap();
 }

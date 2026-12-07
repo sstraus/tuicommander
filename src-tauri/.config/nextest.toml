@@ -50,12 +50,12 @@ setup = "repo-test-temp-windows"
 
 [[profile.default.scripts]]
 platform = { host = "cfg(unix)" }
-filter = 'binary_id(=tuicommander::main) | (binary_id(=tuicommander) & (test(/^mcp_proxy::stdio_client::tests::/) | test(=mcp_proxy::registry::tests::registry_respawns_an_exited_stdio_upstream) | test(=state::tests::live_acp_permission_reaches_one_subscribed_push_service) | test(/^acp_chat::tests::custom_chat_/) | test(=acp_message_actions::tests::conversational_reactions_persist_remove_and_refuse_offline_without_mutation) | test(=acp::oneshot::tests::unattended_prompt_does_not_inherit_ai_chat_master_instructions) | test(/^mcp_http::acp_mcp::tests::busy_reply_/) | test(/^workflows::run::neutral_model_adapter_tests::/) | test(/^workflows::run::native_role_context_tests::/) | test(/^workflows::run::runtime::parity_schedule_tests::/) | test(/^workflows::run::runtime::scenario::tests::/)))'
+filter = 'binary_id(=tuicommander::main) | (binary_id(=tuicommander) & (test(/^mcp_proxy::stdio_client::tests::/) | test(=mcp_proxy::registry::tests::registry_respawns_an_exited_stdio_upstream) | test(=mcp_http::mcp_transport::tests::wrapped_upstream_call_preserves_nested_stdio_arguments) | test(=state::tests::live_acp_permission_reaches_one_subscribed_push_service) | test(/^acp_chat::tests::custom_chat_/) | test(=acp_message_actions::tests::conversational_reactions_persist_remove_and_refuse_offline_without_mutation) | test(=acp::oneshot::tests::unattended_prompt_does_not_inherit_ai_chat_master_instructions) | test(/^mcp_http::acp_mcp::tests::busy_reply_/) | test(/^workflows::run::neutral_model_adapter_tests::/) | test(/^workflows::run::neutral_issue_template_tests::issue_to_plan::/) | test(=workflows::run::neutral_effect_tests::model_tools::recovery::restart_reconciles_original_write_and_delivers_new_model_prompt) | test(/^workflows::run::native_role_context_tests::/) | test(/^workflows::run::runtime::parity_schedule_tests::/) | test(/^workflows::run::runtime::scenario::tests::/)))'
 setup = "fixture-bins-unix"
 
 [[profile.default.scripts]]
 platform = { host = "cfg(windows)" }
-filter = 'binary_id(=tuicommander::main) | (binary_id(=tuicommander) & (test(/^mcp_proxy::stdio_client::tests::/) | test(=mcp_proxy::registry::tests::registry_respawns_an_exited_stdio_upstream) | test(=state::tests::live_acp_permission_reaches_one_subscribed_push_service) | test(/^acp_chat::tests::custom_chat_/) | test(=acp_message_actions::tests::conversational_reactions_persist_remove_and_refuse_offline_without_mutation) | test(=acp::oneshot::tests::unattended_prompt_does_not_inherit_ai_chat_master_instructions) | test(/^mcp_http::acp_mcp::tests::busy_reply_/) | test(/^workflows::run::neutral_model_adapter_tests::/) | test(/^workflows::run::native_role_context_tests::/) | test(/^workflows::run::runtime::parity_schedule_tests::/) | test(/^workflows::run::runtime::scenario::tests::/)))'
+filter = 'binary_id(=tuicommander::main) | (binary_id(=tuicommander) & (test(/^mcp_proxy::stdio_client::tests::/) | test(=mcp_proxy::registry::tests::registry_respawns_an_exited_stdio_upstream) | test(=mcp_http::mcp_transport::tests::wrapped_upstream_call_preserves_nested_stdio_arguments) | test(=state::tests::live_acp_permission_reaches_one_subscribed_push_service) | test(/^acp_chat::tests::custom_chat_/) | test(=acp_message_actions::tests::conversational_reactions_persist_remove_and_refuse_offline_without_mutation) | test(=acp::oneshot::tests::unattended_prompt_does_not_inherit_ai_chat_master_instructions) | test(/^mcp_http::acp_mcp::tests::busy_reply_/) | test(/^workflows::run::neutral_model_adapter_tests::/) | test(/^workflows::run::neutral_issue_template_tests::issue_to_plan::/) | test(=workflows::run::neutral_effect_tests::model_tools::recovery::restart_reconciles_original_write_and_delivers_new_model_prompt) | test(/^workflows::run::native_role_context_tests::/) | test(/^workflows::run::runtime::parity_schedule_tests::/) | test(/^workflows::run::runtime::scenario::tests::/)))'
 setup = "fixture-bins-windows"
 
 # The git_reads parity/shootout tests each spawn several `git` subprocesses in
@@ -69,13 +69,6 @@ git-subprocess = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = 'test(/^git_reads::tests::/)'
 test-group = 'git-subprocess'
-
-# Explicitly ignored request-volume measurement: two real 60s windows plus
-# rate-limit checks need more than the routine 120s bound. Its own hang bound
-# is 300s; the outer harness must be strictly larger.
-[[profile.default.overrides]]
-filter = 'test(=github_poller::volume_measurement_1995::measure_github_client_fixture_1995)'
-slow-timeout = { period = "30s", terminate-after = 12 }
 
 [profile.ci]
 # On CI, keep going after a failure so a run reports every failing test, and
@@ -95,12 +88,12 @@ setup = "repo-test-temp-windows"
 
 [[profile.ci.scripts]]
 platform = { host = "cfg(unix)" }
-filter = 'binary_id(=tuicommander::main) | (binary_id(=tuicommander) & (test(/^mcp_proxy::stdio_client::tests::/) | test(=mcp_proxy::registry::tests::registry_respawns_an_exited_stdio_upstream) | test(=state::tests::live_acp_permission_reaches_one_subscribed_push_service) | test(/^acp_chat::tests::custom_chat_/) | test(=acp_message_actions::tests::conversational_reactions_persist_remove_and_refuse_offline_without_mutation) | test(=acp::oneshot::tests::unattended_prompt_does_not_inherit_ai_chat_master_instructions) | test(/^mcp_http::acp_mcp::tests::busy_reply_/) | test(/^workflows::run::neutral_model_adapter_tests::/) | test(/^workflows::run::native_role_context_tests::/) | test(/^workflows::run::runtime::parity_schedule_tests::/) | test(/^workflows::run::runtime::scenario::tests::/)))'
+filter = 'binary_id(=tuicommander::main) | (binary_id(=tuicommander) & (test(/^mcp_proxy::stdio_client::tests::/) | test(=mcp_proxy::registry::tests::registry_respawns_an_exited_stdio_upstream) | test(=mcp_http::mcp_transport::tests::wrapped_upstream_call_preserves_nested_stdio_arguments) | test(=state::tests::live_acp_permission_reaches_one_subscribed_push_service) | test(/^acp_chat::tests::custom_chat_/) | test(=acp_message_actions::tests::conversational_reactions_persist_remove_and_refuse_offline_without_mutation) | test(=acp::oneshot::tests::unattended_prompt_does_not_inherit_ai_chat_master_instructions) | test(/^mcp_http::acp_mcp::tests::busy_reply_/) | test(/^workflows::run::neutral_model_adapter_tests::/) | test(/^workflows::run::neutral_issue_template_tests::issue_to_plan::/) | test(=workflows::run::neutral_effect_tests::model_tools::recovery::restart_reconciles_original_write_and_delivers_new_model_prompt) | test(/^workflows::run::native_role_context_tests::/) | test(/^workflows::run::runtime::parity_schedule_tests::/) | test(/^workflows::run::runtime::scenario::tests::/)))'
 setup = "fixture-bins-unix"
 
 [[profile.ci.scripts]]
 platform = { host = "cfg(windows)" }
-filter = 'binary_id(=tuicommander::main) | (binary_id(=tuicommander) & (test(/^mcp_proxy::stdio_client::tests::/) | test(=mcp_proxy::registry::tests::registry_respawns_an_exited_stdio_upstream) | test(=state::tests::live_acp_permission_reaches_one_subscribed_push_service) | test(/^acp_chat::tests::custom_chat_/) | test(=acp_message_actions::tests::conversational_reactions_persist_remove_and_refuse_offline_without_mutation) | test(=acp::oneshot::tests::unattended_prompt_does_not_inherit_ai_chat_master_instructions) | test(/^mcp_http::acp_mcp::tests::busy_reply_/) | test(/^workflows::run::neutral_model_adapter_tests::/) | test(/^workflows::run::native_role_context_tests::/) | test(/^workflows::run::runtime::parity_schedule_tests::/) | test(/^workflows::run::runtime::scenario::tests::/)))'
+filter = 'binary_id(=tuicommander::main) | (binary_id(=tuicommander) & (test(/^mcp_proxy::stdio_client::tests::/) | test(=mcp_proxy::registry::tests::registry_respawns_an_exited_stdio_upstream) | test(=mcp_http::mcp_transport::tests::wrapped_upstream_call_preserves_nested_stdio_arguments) | test(=state::tests::live_acp_permission_reaches_one_subscribed_push_service) | test(/^acp_chat::tests::custom_chat_/) | test(=acp_message_actions::tests::conversational_reactions_persist_remove_and_refuse_offline_without_mutation) | test(=acp::oneshot::tests::unattended_prompt_does_not_inherit_ai_chat_master_instructions) | test(/^mcp_http::acp_mcp::tests::busy_reply_/) | test(/^workflows::run::neutral_model_adapter_tests::/) | test(/^workflows::run::neutral_issue_template_tests::issue_to_plan::/) | test(=workflows::run::neutral_effect_tests::model_tools::recovery::restart_reconciles_original_write_and_delivers_new_model_prompt) | test(/^workflows::run::native_role_context_tests::/) | test(/^workflows::run::runtime::parity_schedule_tests::/) | test(/^workflows::run::runtime::scenario::tests::/)))'
 setup = "fixture-bins-windows"
 
 [profile.ci.junit]
@@ -143,9 +136,25 @@ slow-timeout = { period = "30s", terminate-after = 12 }
 # (65 runs for acceptance A, ~106s measured 2026-11-15). This is only the
 # outer hang guard, larger than the measured sweep, not a speed assertion.
 [[profile.default.overrides]]
-filter = 'test(/^workflows::run::runtime::scenario::tests::sweep_/)'
+filter = 'test(/^workflows::run::runtime::scenario::tests::(full_)?sweep_/)'
 slow-timeout = { period = "30s", terminate-after = 12 }
 
 [[profile.ci.overrides]]
-filter = 'test(/^workflows::run::runtime::scenario::tests::sweep_/)'
+filter = 'test(/^workflows::run::runtime::scenario::tests::(full_)?sweep_/)'
 slow-timeout = { period = "30s", terminate-after = 12 }
+
+# These tests build one AppState per case. On the Windows runner an AppState
+# costs far more than elsewhere (measured on the 2.1.3 candidates: 22x the Linux
+# time for the 2335 inventory, 106-116 s against the 120 s bound). This is the
+# outer hang guard only, larger than the measured Windows time.
+# DEFERRED (2026-12-06) — find why AppState construction and drop are slow on
+# Windows (the per-test cache database is the first suspect) and drop this.
+[[profile.default.overrides]]
+platform = { host = "cfg(windows)" }
+filter = 'test(=pty::tests::api_error_2335_inventory_reaches_session_error) | test(=pty::tests::replay_oracle_all_committed_tcap_preserves_chunk_decisions) | test(=mcp_http::mcp_transport::tests::session_output_never_leaks_a_wrapped_secret_across_suppressed_capture)'
+slow-timeout = { period = "30s", terminate-after = 10 }
+
+[[profile.ci.overrides]]
+platform = { host = "cfg(windows)" }
+filter = 'test(=pty::tests::api_error_2335_inventory_reaches_session_error) | test(=pty::tests::replay_oracle_all_committed_tcap_preserves_chunk_decisions) | test(=mcp_http::mcp_transport::tests::session_output_never_leaks_a_wrapped_secret_across_suppressed_capture)'
+slow-timeout = { period = "30s", terminate-after = 10 }

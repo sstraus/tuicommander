@@ -17,6 +17,7 @@ pub(crate) struct NeutralTemplate {
 
 const SOURCES: &[&str] = &[
     include_str!("../templates/github-issue-triage.json"),
+    include_str!("../templates/github-issue-to-plan.json"),
     include_str!("../templates/github-pr-review.json"),
 ];
 

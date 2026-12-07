@@ -14,6 +14,8 @@ Workflow launch uses `validate_branch_worktree_path`: the canonical path must id
 
 Worktree allocation finds registrations under `git rev-parse --git-common-dir`, resolved from the base repository. This supports normal, bare and linked-worktree bases. Each registration must still match the requested checkout path before TUIC writes its allocation marker; foreign and unregistered checkouts remain rejected.
 
+Automatic merged-worktree archive and safe orphan cleanup wait five minutes after the last TUIC allocation marker was written. The marker lives in the Git worktree administration directory, so reusing an older checkout starts a new window. Missing or unreadable allocation age prevents unattended cleanup; explicit removal remains available. A fresh branch created from the default tip by SHA is classified as in sync, not as merged work.
+
 Orphan scans and orphan removal share the temporary-path policy in
 `tuic_core::temp_paths`. OS/environment temp roots, `~/Gits/.tmp` and Unix
 `/tmp`, `/private/tmp`, `/var/folders`, `/private/var/folders` are excluded
@@ -98,6 +100,9 @@ Read operations go through a reversible `GitReads` port (`src-tauri/crates/tuic-
 The 0.85 → 0.89 dependency migration retains these operations, features and fallbacks. The cached repository-open error uses the unified `gix::Error` type. Upstream raises its minimum Rust version to 1.88, below this repository's CI compiler. Repository, status, blame and worktree facade calls keep the same inputs; worktree proxy paths are now anchored to the repository's opening directory. The existing CLI parity tests remain the behavior contract on macOS, Linux and Windows.
 
 The displayed unified diff/patch (`get_git_diff`), stash, reflog, and **all writes/auth stay on the CLI permanently** — they are not part of the port. The `gix` dependency uses `default-features = false` with only `["sha1","revision","status","blame","blob-diff","dirwalk","parallel"]` (pure Rust, no C toolchain).
+
+When the linked-worktree content index reads `git diff --name-only -z` or
+`git ls-files -z`, NUL delimits paths. An embedded newline is part of the name.
 
 ## Monitoring Git Concurrency
 
@@ -661,7 +666,10 @@ The fresh removal preview includes `archive_checklist`: pass/fail labels, the
 Delete verdict and action explanations. It reuses lifecycle dirt, merge proof,
 submodule hazards and live-cwd ownership. A default-integration-ref `rev-list`
 adds the missing commit count. Unknown inspection never passes. Permanent Delete
-recomputes the same verdict before mutation. Explicit Archive uses the existing
+recomputes the verdict before mutation and also requires zero remaining live
+sessions. The dialog can offer Delete for an otherwise eligible checkout with
+active PTYs; the UI rechecks and closes only reviewed sessions before requesting
+deletion. Suspended or unknown users still block deletion. Explicit Archive uses the existing
 fingerprint-confirmed finalization path and retains dirty files and unmerged refs.
 
 ## Archived checkout retention
@@ -676,3 +684,11 @@ branch delta. A `git merge-base` exit status of 1 means that the two histories
 are unrelated. It supplies no content-integration proof, but does not fail the
 repository's merged-branch inventory. Other Git failures still propagate.
 If no default candidate shares an ancestor, branch queries and workspace lifecycle/monitoring return `commit_status: "unrelated_history"`, even without a reflog. This is a successful classification, not a refresh error, and cached PR metadata cannot turn it into merged work. Compact and rich sidebar rows show **Unrelated history**. Worktree removal must keep its branch; standalone branch deletion requires an existing exact-tip archive. A candidate with shared ancestry still permits normal integration proofs.
+
+## Backend cleanup policy
+
+`worktree_policy` owns cleanup eligibility, Keep leases, automatic archive retries and timing. A 60-second backend clock runs in desktop and headless hosts for watched repositories. Each checkout gets at most two archive attempts with fresh proof; a changed tip stops the retry. Refused checkouts wait ten minutes before another inspection. Archive retention runs on the same clock, not on a UI refresh.
+
+Human Keep choices from orphan review and PR cleanup share fingerprint-bound, 24-hour rows in `tuic.sqlite3`. Reset Keep deletes the shared row. A changed known fingerprint or expiry releases the lease. Unreadable state does not revoke Keep. Client stores only project `cleanup_keeps` from the repository snapshot and `cleanup_decision` from the lifecycle response. Automatic finalization, orphan removal and automatic PR deletion consult the same owner.
+
+`post_merge_cleanup` accepts typed steps and returns ordered `{ id, error, note }` reports. The backend stops at the first failure, never deletes a fork PR's origin branch, and preserves an unchecked worktree step. The app, PR detail and sidebar use one `usePostMergeCleanup` controller. No client builds Git cleanup commands.

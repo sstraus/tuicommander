@@ -2,21 +2,15 @@ import { type Component, createEffect, createMemo, createSignal, For, onCleanup,
 import { activityDashboardStore } from "../../stores/activityDashboard";
 import { globalWorkspaceStore } from "../../stores/globalWorkspace";
 import { registerModal } from "../../stores/modalStack";
-import { rateLimitStore } from "../../stores/ratelimit";
 import { repositoriesStore } from "../../stores/repositories";
 import { terminalsStore } from "../../stores/terminals";
 import { getSessionConnection } from "../../transportRuntime";
-import {
-	effectiveActivityState,
-	isActivityWorking,
-	reconcileActivityOrder,
-	terminalProjectName,
-	terminalStatusLabel,
-} from "../../utils/activitySnapshot";
+import { reconcileActivityOrder, terminalProjectName, terminalStatusLabel } from "../../utils/activitySnapshot";
 import { displayTask } from "../../utils/displayTask";
 import { navigateToTerminal } from "../../utils/navigateToTerminal";
 import { reconcileById } from "../../utils/reconcileById";
 import { getRepoColor } from "../../utils/repoColor";
+import { isWorkingActivity } from "../../utils/terminalVisualState";
 import { formatRelativeTime } from "../../utils/time";
 import { GlobeIcon } from "../GlobeIcon";
 import { Button } from "../ui/Button";
@@ -30,6 +24,7 @@ export const statusClasses = {
 	error: s.statusError,
 	waiting: s.statusWaiting,
 	working: s.statusWorking,
+	background: s.statusBackground,
 	idle: s.statusIdle,
 };
 
@@ -138,22 +133,7 @@ export const ActivityDashboard: Component<ActivityDashboardProps> = (props) => {
 	const buildRow = (id: string): TerminalRow | null => {
 		const term = terminalsStore.get(id);
 		if (!term) return null;
-		const isRL = !!(term.sessionId && rateLimitStore.isRateLimited(term.sessionId));
-		const effectiveState = effectiveActivityState(
-			term.shellState,
-			term.awaitingInput,
-			isRL,
-			term.agentState,
-			term.backgroundWork,
-		);
-		const status = terminalStatusLabel(
-			term.shellState,
-			term.awaitingInput,
-			isRL,
-			statusClasses,
-			term.agentState,
-			term.backgroundWork,
-		);
+		const status = terminalStatusLabel(term.sessionActivity, statusClasses);
 		const repoPath = repositoriesStore.getRepoPathForTerminal(id);
 		return {
 			id,
@@ -162,7 +142,7 @@ export const ActivityDashboard: Component<ActivityDashboardProps> = (props) => {
 			projectColor: repoPath ? getRepoColor(repoPath) : undefined,
 			agent: term.agentType || "shell",
 			status,
-			isWorking: isActivityWorking(effectiveState),
+			isWorking: isWorkingActivity(term.sessionActivity),
 			lastDataAt: terminalsStore.getLastDataAt(id),
 			idleSince: term.idleSince,
 			lastPrompt: term.lastPrompt,
@@ -181,16 +161,7 @@ export const ActivityDashboard: Component<ActivityDashboardProps> = (props) => {
 	// no recency re-sort — position is a pure function of (working, spine index).
 	const spine: string[] = [];
 	const orderedIds = createMemo(() => {
-		const isWorking = (id: string): boolean => {
-			const term = terminalsStore.get(id);
-			const isRL = !!(term?.sessionId && rateLimitStore.isRateLimited(term.sessionId));
-			return (
-				!!term &&
-				isActivityWorking(
-					effectiveActivityState(term.shellState, term.awaitingInput, isRL, term.agentState, term.backgroundWork),
-				)
-			);
-		};
+		const isWorking = (id: string) => isWorkingActivity(terminalsStore.get(id)?.sessionActivity);
 		return reconcileActivityOrder(spine, terminalsStore.getAttachedIds(), isWorking);
 	});
 

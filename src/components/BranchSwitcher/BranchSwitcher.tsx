@@ -1,7 +1,9 @@
 import { type Component, createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { invoke } from "../../invoke";
+import { appLogger } from "../../stores/appLogger";
 import { branchSwitcherStore } from "../../stores/branchSwitcher";
 import { registerModal } from "../../stores/modalStack";
+import { toastsStore } from "../../stores/toasts";
 import shared from "../shared/dialog.module.css";
 import { Input } from "../ui/Input";
 import s from "./BranchSwitcher.module.css";
@@ -40,7 +42,11 @@ export const BranchSwitcher: Component<BranchSwitcherProps> = (props) => {
 		setLoading(true);
 		invoke<BranchInfo[]>("get_git_branches", { path: repoPath })
 			.then((result) => setBranches(result))
-			.catch(() => setBranches([]))
+			.catch((err) => {
+				appLogger.error("git", "Failed to load branches for the switcher", err);
+				toastsStore.add("Could not load branches", String(err), "error", true);
+				setBranches([]);
+			})
 			.finally(() => setLoading(false));
 	});
 

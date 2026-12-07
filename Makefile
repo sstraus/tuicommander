@@ -36,7 +36,7 @@ DIST_DIR=dist-release
 TAURI_BUILD_FLAGS=$(if $(TAURI_SIGNING_PRIVATE_KEY),,--config '{"bundle":{"createUpdaterArtifacts":false}}')
 
 
-.PHONY: all clean dev test agent-test agent-test-stop workflow-e2e agent-test-github agent-test-github-stop test-shell build build-dmg check check-desktop-embedding check-chat-readability cov crap fmt sign verify-sign notarize release dist \
+.PHONY: all clean dev test agent-test agent-test-stop workflow-e2e discovery-e2e agent-test-github agent-test-github-stop test-shell build build-dmg check check-desktop-embedding cov crap fmt sign verify-sign notarize release dist \
        nightly github-release preview bump release-notes hooks docs docs-serve \
        gh-debug-on gh-debug-off gh-debug-status gh-debug-logs gh-rate logs
 
@@ -58,12 +58,18 @@ test-shell:
 hooks:
 	@bash scripts/hooks/install-hooks.sh
 
-# Run in development mode with frontend-only hot reload (debug tracing for our code only).
+# Run in development mode (debug tracing for our code only), serving the frontend
+# bundle built here, from the same commit as the backend. Boss's daily app runs
+# this target; a landing on master used to change the UI of a running app whose
+# backend was still the old one (Vite served the live checkout), and the Activity
+# Dashboard showed no agents while sixteen worked (story 3350-428b). The config
+# override removes `devUrl` and `beforeDevCommand`, so Tauri serves `dist/` and
+# starts no Vite. Live-reload UI work uses `make test` (isolated instance) or
+# `pnpm dev`.
 # Pre-builds sidecars required by Tauri and the frontend served from dist/.
 # `--no-watch` disables the Tauri CLI's Rust file watcher: editing `src-tauri/**`
 # (or its `.rs.tmp.*` scratch files) will NOT rebuild/restart the Rust backend.
-# Vite HMR still reloads the UI (it runs as a separate `beforeDevCommand` process).
-# Rust changes require a manual `make dev` restart — see AGENTS.md "Dev Hot Reload".
+# Neither backend nor UI changes until the next `make dev` — see AGENTS.md "Dev Hot Reload".
 # An inherited `TUIC_APP_INSTANCE` (a dotfile, direnv, or one copy-pasted
 # `TUIC_APP_INSTANCE=<id> make dev` still exported in the shell) beats the
 # Makefile the same way the old global assignment did, and the guard in
@@ -81,8 +87,9 @@ dev: hooks
 	@pnpm exec vite build
 	@cd src-tauri && cargo build --bin tuic-remote --no-default-features
 	@cd src-tauri && cargo build -p tuic-bridge -p tuic-cli
+	@echo "Frontend bundle and backend built from commit $$(git rev-parse --short HEAD)$$(git diff --quiet HEAD -- || echo ' (+ uncommitted changes)')"
 	@echo "Starting Tauri dev on $(if $(TUIC_APP_INSTANCE),the ISOLATED config instance '$(TUIC_APP_INSTANCE)' (instances/$(TUIC_APP_INSTANCE)) — not the shared one,the shared default config directory)"
-	TUIC_APP_INSTANCE=$(TUIC_APP_INSTANCE) TUIC_PORT=$(TUIC_PORT) RUST_LOG=tuicommander_lib=debug,info pnpm tauri dev --no-watch -- --config 'target."cfg(target_os = \"macos\")".runner = ["python3", "$(CURDIR)/scripts/dev-exe-copy.py"]'
+	TUIC_APP_INSTANCE=$(TUIC_APP_INSTANCE) TUIC_PORT=$(TUIC_PORT) RUST_LOG=tuicommander_lib=debug,info pnpm tauri dev --no-watch --no-dev-server --config '{"build":{"devUrl":null,"beforeDevCommand":null}}' -- --config 'target."cfg(target_os = \"macos\")".runner = ["python3", "$(CURDIR)/scripts/dev-exe-copy.py"]'
 
 # Build frontend + launch Tauri dev (for quick manual testing).
 #
@@ -130,6 +137,11 @@ agent-test-stop:
 workflow-e2e:
 	@node e2e/workflows/run.mjs $(WF_E2E_ARGS)
 
+# Model-driven lazy-discovery E2E (ego + Claude Code) against a RUNNING `make agent-test`
+# instance; see docs/workflows/testing/discovery-e2e.md. Spends model tokens.
+discovery-e2e:
+	@node e2e/discovery/run.mjs $(DISCOVERY_E2E_ARGS)
+
 # Reuse the already-authenticated isolated namespace across GitHub live checks.
 # Explicit recursive assignments prevent per-agent overrides from hiding its login.
 agent-test-github:
@@ -157,21 +169,17 @@ fmt:
 check-desktop-embedding:
 	@bash scripts/check-desktop-embedding.sh
 
-# Local macOS landing gate for Chat CSS; real browser, isolated fixture Vite, no app launch.
-check-chat-readability:
-	@scripts/with-test-tmp.sh node scripts/check-chat-readability.mjs
-
 # Type-check, lint, format, and test (no Tauri build)
 check: test-shell check-desktop-embedding
 	@echo "Running checks..."
+	@scripts/with-test-tmp.sh node scripts/check-test-mock-level.mjs && echo "  test mock levels ✓"
 	@scripts/with-test-tmp.sh $(RTK) pnpm exec tsc --noEmit && echo "  tsc ✓"
 	@scripts/with-test-tmp.sh $(RTK) pnpm exec biome check --max-diagnostics=100 src/ && echo "  biome ✓"
-	@scripts/with-test-tmp.sh $(RTK) pnpm architecture:cycles && scripts/with-test-tmp.sh $(RTK) pnpm architecture:cycles:test && scripts/with-test-tmp.sh $(RTK) pnpm test-tmp-root:test && echo "  architecture cycles ✓"
-	@scripts/with-test-tmp.sh $(RTK) pnpm check:no-home-gits && scripts/with-test-tmp.sh $(RTK) pnpm check:no-home-gits:test && echo "  no HOME-relative Gits paths ✓"
-	@scripts/with-test-tmp.sh $(RTK) pnpm check:no-hardcoded-tmp && scripts/with-test-tmp.sh $(RTK) pnpm check:no-hardcoded-tmp:test && echo "  no hard-coded temp-dir writes ✓"
+	@scripts/with-test-tmp.sh $(RTK) pnpm check:source && echo "  source policy (cycles, HOME Gits paths, hard-coded temp dirs) ✓"
 	@scripts/with-test-tmp.sh bash -c 'caps=$$(sed -n "/const KNOWN_CAPABILITIES/,/];/p" src-tauri/src/plugins.rs | grep -oE "\"[a-z][a-z:_-]+\"" | tr -d "\""); miss=0; for c in $$caps; do for d in src-tauri/src/mcp_http/plugin_docs.rs docs/plugins.md; do grep -qF "$$c" "$$d" || { echo "  ✗ capability $$c missing from $$d"; miss=1; }; done; done; [ $$miss -eq 0 ]' && echo "  plugin-docs-sync ✓"
 	@scripts/with-test-tmp.sh bash scripts/check-make-instance-scope.sh && echo "  make-instance-scope ✓"
 	@scripts/with-test-tmp.sh bash scripts/check-make-dev-builds-sibling.sh && echo "  make-dev-builds-sibling ✓"
+	@scripts/with-test-tmp.sh bash scripts/check-make-dev-serves-built-bundle.sh && echo "  make-dev-serves-built-bundle ✓"
 	@cd src-tauri && ../scripts/with-test-tmp.sh $(RTK) cargo fmt --check && echo "  rustfmt ✓"
 # bm25 is a vendored third-party patch (patches/bm25): not ours to lint.
 	@cd src-tauri && ../scripts/with-test-tmp.sh $(RTK) cargo clippy --workspace --exclude bm25 --release -- -D warnings && echo "  clippy ✓"
@@ -301,6 +309,11 @@ RELEASE_NOTES ?=
 RELEASE_COMMIT ?=
 NIGHTLY_DATE ?=
 
+# List public commits (contributor PRs, web edits) not yet imported into master.
+# Import each with `git cherry-pick -x <sha>`; nightly and release refuse until none remain.
+public-imports:
+	@python3 scripts/publish-snapshot.py imports --tool "$(SNAPSHOT_TOOL)"
+
 # Publish one daily public snapshot and move only the rolling nightly tag.
 nightly:
 	@python3 scripts/publish-snapshot.py nightly --tool "$(SNAPSHOT_TOOL)" --date "$(NIGHTLY_DATE)"
@@ -335,11 +348,11 @@ release-notes:
 	@if [ -z "$(V)" ]; then echo "ERROR: specify version with V=x.y.z" && exit 1; fi; \
 	./scripts/generate-release-notes.sh $(V)
 
-# Submit a public release snapshot for a PR; tag it only after public main advances.
-# Usage: make github-release RELEASE_NOTES=/path/to/reviewed-groups.json
-# After CI and a fast-forward merge: make github-release RELEASE_COMMIT=<snapshot-sha>
+# Prepare, check, publish, or tag an exact public snapshot (docs/release-checklist.md).
 github-release:
-	@python3 scripts/publish-snapshot.py release --tool "$(SNAPSHOT_TOOL)" --notes "$(RELEASE_NOTES)" --commit "$(RELEASE_COMMIT)"
+	@python3 scripts/publish-snapshot.py release --tool "$(SNAPSHOT_TOOL)" \
+		--phase "$(RELEASE_PHASE)" --notes "$(RELEASE_NOTES)" --commit "$(RELEASE_COMMIT)" \
+		--version "$(V)"
 
 # Build a debug preview with a different app name to avoid conflicts with the real app.
 # The resulting .app is named "TUIC-preview" with a separate bundle ID, so macOS and

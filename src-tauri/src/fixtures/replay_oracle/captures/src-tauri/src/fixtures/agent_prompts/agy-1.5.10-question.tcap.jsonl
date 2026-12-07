@@ -1,0 +1,13 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/agy-1.5.10-question.tcap","agent":"agy","geometry":[41,128]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":2,"event":{"type":"shell-state","state":"busy","agent_type":"agy"}}
+{"record":2,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":3,"event":{"type":"choice-prompt","title":"Do you trust the contents of this project?","options":[{"key":"1","label":"Yes, I trust this folder","highlighted":true,"destructive":false},{"key":"2","label":"No, exit","highlighted":false,"destructive":true}],"selection_mode":"navigate-enter","_turn_epoch":0}}
+{"record":3,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Do you trust the contents of this project?","confident":true,"last_question":null,"choice_sig":"Do you trust the contents of this project?|1,2","fullscreen":false}}
+{"record":8,"event":{"type":"choice-cleared","_turn_epoch":0}}
+{"record":8,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":144,"event":{"type":"choice-prompt","title":"Select a colour:","options":[{"key":"1","label":"red","highlighted":true,"destructive":false},{"key":"2","label":"green","highlighted":false,"destructive":false},{"key":"3","label":"blue","highlighted":false,"destructive":false},{"key":"4","label":"Write-in...","highlighted":false,"destructive":false}],"selection_mode":"navigate-enter","dismiss_key":"cancel","_turn_epoch":0}}
+{"record":144,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Select a colour:","confident":true,"last_question":null,"choice_sig":"Select a colour:|1,2,3,4","fullscreen":false}}
+{"record":151,"event":{"type":"choice-cleared","_turn_epoch":0}}
+{"record":151,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"ring_len":22913}

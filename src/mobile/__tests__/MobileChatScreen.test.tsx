@@ -31,7 +31,6 @@ function chat() {
 			{ id: "t", kind: "tool", call: { toolCallId: "tool-1", title: "Run tests", status: "completed" } },
 		],
 		busy: () => false,
-		queuedPrompts: () => [] as { turnId: string; summary: string }[],
 		sendingPrompts: () => [],
 		retrySending: vi.fn(),
 		held: () => false,
@@ -44,7 +43,7 @@ function chat() {
 				requestId: "permission-1",
 				sessionId: "current",
 				request: {
-					toolCall: { title: "Write report" },
+					title: "Write report",
 					options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
 				},
 			},
@@ -63,8 +62,7 @@ function chat() {
 		ensureStarted: vi.fn(async () => {}),
 		send: vi.fn(),
 		cancel: vi.fn(),
-		cancelQueued: vi.fn(),
-		recallQueued: vi.fn().mockResolvedValue(null),
+
 		recover: vi.fn(),
 	};
 }
@@ -373,21 +371,6 @@ describe("mobile ego chat", () => {
 		expect(selectSession).toHaveBeenCalledWith("previous");
 	});
 
-	it("shows the shared queue and cancels a selected prompt from phone", async () => {
-		const shared = chat();
-		shared.busy = () => true;
-		shared.queuedPrompts = () => [{ turnId: "phone-turn", summary: "Follow up from desktop" }];
-		createAcpChat.mockReturnValue(shared);
-		render(() => <MobileChatScreen />);
-
-		fireEvent.click(screen.getByRole("button", { name: "More composer actions" }));
-		expect(screen.getByRole("menuitem", { name: "Queue" })).toBeDisabled();
-		fireEvent.click(screen.getByRole("menuitem", { name: "Stop" }));
-		expect(shared.cancel).toHaveBeenCalledOnce();
-		fireEvent.click(screen.getByRole("button", { name: "Cancel queued prompt Follow up from desktop" }));
-		expect(shared.cancelQueued).toHaveBeenCalledWith("phone-turn");
-	});
-
 	it("parks and restores a phone draft using the composer control", async () => {
 		const { container } = render(() => <MobileChatScreen />);
 		const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
@@ -434,12 +417,13 @@ describe("mobile ego chat", () => {
 		"RPC acp_session_load failed: 502 " +
 		JSON.stringify({
 			code: "agent_error",
-			message:
-				"the session's last run has an uncertain effect; close it with `session/close` and start a new chat with `session/new`",
+			message: "the session's last run has an uncertain effect",
 			connectionId: "01a12ce9-7cae-72bd-b367-1b7e3fcf4ce7",
 			sessionId: null,
 			operation: "load",
 			retryable: false,
+			agentCode: 1012,
+			agentData: { kind: "effect_uncertain" },
 		});
 
 	it("shows a plain message and Start new chat, not raw JSON and Retry, for a refused uncertain session", async () => {
@@ -460,6 +444,21 @@ describe("mobile ego chat", () => {
 		expect(current.closeFailed.mock.invocationCallOrder[0]).toBeLessThan(
 			current.startSession.mock.invocationCallOrder[0],
 		);
+	});
+
+	// Catches: the uncertain refusal recognized from its wording instead of `data.kind`.
+	it("does not offer Start new chat for uncertain wording without the agent's kind", () => {
+		const body = JSON.stringify({
+			code: "agent_error",
+			message: "the session's last run has an uncertain effect; close it and Start a new chat",
+			operation: "load",
+			retryable: false,
+			agentCode: 1012,
+		});
+		createAcpChat.mockReturnValue({ ...chat(), error: () => `RPC acp_session_load failed: 502 ${body}` });
+		render(() => <MobileChatScreen />);
+		expect(screen.getByText(/uncertain effect/)).toBeTruthy();
+		expect(screen.queryByRole("button", { name: "Start new chat" })).toBeNull();
 	});
 
 	it("keeps Retry for a retryable refusal and shows its own message", () => {

@@ -1,8 +1,4 @@
 //! Installed GitLab REST v4 operations over the existing account HTTP client.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "012 awaits native host composition")
-)]
 pub(crate) mod event;
 mod intake;
 mod response;

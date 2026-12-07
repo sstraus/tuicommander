@@ -3,6 +3,18 @@ use super::super::neutral_model_tools::{
 };
 use super::*;
 
+/// Wait until the spawned observation has committed. One scheduler turn is not enough: the
+/// commit runs on the blocking pool, so a single yield only passes while the commit is fast.
+async fn observed(owner: &RuntimeOwner) {
+    for _ in 0..500 {
+        if owner.neutral_effect_calls.lock().is_empty() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("model tool observation did not commit");
+}
+
 fn parent(
     owner: &RuntimeOwner,
     run: &NeutralExecution,
@@ -35,6 +47,7 @@ fn parent(
             resources: BTreeSet::new(),
             approval: None,
             model_tools: Some(policy),
+            hold_resources_for_run: false,
         },
     )
     .unwrap();
@@ -134,7 +147,7 @@ async fn model_tool_intent_precedes_write_and_parent_waits_for_retained_result()
     let run = owner.store.neutral_execution(&run.run.id).unwrap();
     let run = parent_result(&owner, &run, &call, at);
     assert!(run.attempt.as_ref().unwrap().result.is_none());
-    tokio::task::yield_now().await;
+    observed(&owner).await;
     let run = owner.store.neutral_execution(&run.run.id).unwrap();
     assert!(run.attempt.as_ref().unwrap().result.is_some());
     assert_eq!(claims(&owner), 0);
@@ -167,7 +180,7 @@ async fn model_tool_lost_write_reconciles_same_call_without_reinvoking() {
     let effect = owner.start_model_tool(call.clone(), args.clone()).unwrap();
     let run = owner.store.neutral_execution(&run.run.id).unwrap();
     parent_result(&owner, &run, &call, at);
-    tokio::task::yield_now().await;
+    observed(&owner).await;
     assert_eq!(host.calls.load(Ordering::Acquire), 1);
     let db = owner.store.database_path().to_path_buf();
     let id = run.run.id.clone();
@@ -227,7 +240,7 @@ async fn model_tool_identity_allowlist_and_limits_refuse_changed_requests() {
     changed.id = "second-call".into();
     assert!(owner.start_model_tool(changed, args).is_err());
     assert_eq!(host.calls.load(Ordering::Acquire), 1);
-    tokio::task::yield_now().await;
+    observed(&owner).await;
 }
 
 // Catches two concurrent duplicate RPCs both treating an idempotent dispatch
@@ -260,7 +273,7 @@ async fn concurrent_model_tool_duplicates_enter_the_writer_once() {
     });
     assert_eq!(keys.0, keys.1);
     assert_eq!(host.calls.load(Ordering::Acquire), 1);
-    tokio::task::yield_now().await;
+    observed(&owner).await;
     assert_eq!(
         std::fs::read_to_string(dir.path().join("concurrent-write"))
             .unwrap()

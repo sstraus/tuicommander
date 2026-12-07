@@ -1,11 +1,5 @@
 //! Bounded collection snapshots and ordered results, not a scheduling owner.
 
-// DEFERRED (2026-11-10) — contract entry points await the 004-2809 runtime consumer.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "003-e678 contract; first consumer 004-2809")
-)]
-
 use super::catalog::{FieldSchema, ObjectSchema, ValueType};
 use super::data_binding::{DataOrigin, DataSource, DataState, Datum, ResolvedInputs};
 use serde::{Deserialize, Serialize};

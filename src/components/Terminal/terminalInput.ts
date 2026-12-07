@@ -66,8 +66,12 @@ const CTRL_PUNCT: Record<string, number> = {
 /**
  * Convert a KeyboardEvent to the terminal escape sequence string to send to the PTY.
  * Returns null if the key should not be handled (modifier-only, Meta/Cmd).
+ *
+ * `appCursorKeys` is DECCKM (`CSI ? 1 h`, frame `appCursorKeys`): unmodified
+ * arrows, Home and End then use SS3 (`ESC O A`), as xterm does. Modified keys
+ * keep the `CSI 1 ; mod` form in both modes.
  */
-export function keyToSequence(e: KeyboardEvent): string | null {
+export function keyToSequence(e: KeyboardEvent, appCursorKeys = false): string | null {
 	if (e.metaKey) return null;
 	if (IGNORED_KEYS.has(e.key)) return null;
 
@@ -75,7 +79,13 @@ export function keyToSequence(e: KeyboardEvent): string | null {
 	const arrowSuffix = ARROW_SUFFIX[e.key];
 	if (arrowSuffix) {
 		const mod = modifierParam(e);
-		return mod > 1 ? `\x1b[1;${mod}${arrowSuffix}` : `\x1b[${arrowSuffix}`;
+		if (mod > 1) return `\x1b[1;${mod}${arrowSuffix}`;
+		return appCursorKeys ? `\x1bO${arrowSuffix}` : `\x1b[${arrowSuffix}`;
+	}
+
+	if (appCursorKeys && modifierParam(e) === 1) {
+		if (e.key === "Home") return "\x1bOH";
+		if (e.key === "End") return "\x1bOF";
 	}
 
 	// Function keys

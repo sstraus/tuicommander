@@ -1,5 +1,6 @@
 import { cleanup, render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { installCanvasTerminalFixture } from "../helpers/canvasTerminalFixture";
 
 const { transport } = vi.hoisted(() => ({
 	transport: {
@@ -47,10 +48,7 @@ beforeEach(() => {
 	for (const id of mdTabsStore.getIds()) mdTabsStore.remove(id);
 	for (const id of terminalsStore.getIds()) terminalsStore.remove(id);
 	for (const path of repositoriesStore.getPaths()) repositoriesStore.remove(path);
-	Object.defineProperty(document, "fonts", {
-		configurable: true,
-		value: { load: async () => [], ready: Promise.resolve() },
-	});
+	installCanvasTerminalFixture({ observers: false });
 	vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
 		width: 800,
 		height: 400,
@@ -74,10 +72,18 @@ beforeEach(() => {
 			disconnect() {}
 		},
 	);
+	// A browser delivers an initial entry for every observed target. The terminal
+	// pane is on screen, and CanvasTerminal measures only once it is seen visible.
 	vi.stubGlobal(
 		"IntersectionObserver",
 		class {
-			observe() {}
+			constructor(private callback: IntersectionObserverCallback) {}
+			observe(target: Element) {
+				this.callback(
+					[{ target, isIntersecting: true, time: performance.now() } as IntersectionObserverEntry],
+					this as unknown as IntersectionObserver,
+				);
+			}
 			disconnect() {}
 		},
 	);

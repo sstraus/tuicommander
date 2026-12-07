@@ -68,7 +68,7 @@ describe("parseHotkey", () => {
 
 	it("parses single digit key", () => {
 		const p = parseHotkey("5");
-		expect(p).toEqual({ key: "Num5", needCmd: false, needShift: false, needAlt: false, needCtrl: false });
+		expect(p).toEqual({ key: "Digit5", needCmd: false, needShift: false, needAlt: false, needCtrl: false });
 	});
 
 	it("parses Cmd+key", () => {
@@ -94,7 +94,7 @@ describe("parseHotkey", () => {
 
 	it("parses punctuation keys", () => {
 		expect(parseHotkey("/")?.key).toBe("Slash");
-		expect(parseHotkey("`")?.key).toBe("Grave");
+		expect(parseHotkey("`")?.key).toBe("Backquote");
 	});
 });
 

@@ -7,7 +7,7 @@ import { settingsStore } from "../../../stores/settings";
 import { HttpRpcError } from "../../../transport";
 import type { EgoCliError, EgoProvider, EgoProviders } from "../../../types/ego";
 import { cleanupToasts } from "../../helpers/toasts";
-import { mockInvoke } from "../../mocks/tauri";
+import { mockInvoke, registerVoidTauriCommands } from "../../mocks/tauri";
 
 /** The projection `ego_cli.rs` sends, with only the parts a case cares about. */
 function snapshot(providers: EgoProvider[], defaultModel: string | null = null): EgoProviders {
@@ -89,6 +89,15 @@ describe("AiChatTab — diagnostic independence", () => {
 });
 
 describe("AiChatTab", () => {
+	it("shows the built-in delegation instructions without copying them into the saved prompt", async () => {
+		mockInvoke.mockResolvedValueOnce({});
+		await settingsStore.hydrate();
+		render(() => <AiChatTab client={fakeClient()} />);
+		fireEvent.click(screen.getByText("Built-in instructions"));
+		expect(screen.getByText(/delegate through TUICommander/)).toBeTruthy();
+		expect((screen.getByRole("textbox", { name: "Master prompt" }) as HTMLTextAreaElement).value).toBe("");
+	});
+
 	// Catches: the textarea is disconnected from persistence or silently accepts an oversized draft.
 	it("edits the master prompt and explains a rejected oversized edit", async () => {
 		mockInvoke.mockResolvedValueOnce({});
@@ -104,6 +113,7 @@ describe("AiChatTab", () => {
 		expect(screen.getByRole("alert").textContent).toContain("8192 UTF-8 bytes");
 		expect(settingsStore.state.aiChatMasterPrompt).toBe("Delegate investigations.");
 		mockInvoke.mockResolvedValueOnce({});
+		registerVoidTauriCommands("save_config");
 		await vi.advanceTimersByTimeAsync(600);
 		vi.useRealTimers();
 		setter.mockRestore();

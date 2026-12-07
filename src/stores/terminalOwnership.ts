@@ -85,7 +85,7 @@ export function reconcileTerminalOwnership(terminalId?: string): void {
 			// registered after the terminal was parked here.
 			if (terminal.repoPath !== owner.repoPath) {
 				terminalsStore.setRepoPath(terminalId, owner.repoPath);
-				if (wasParked) globalWorkspaceStore.unpromote(terminalId);
+				if (wasParked) globalWorkspaceStore.unpromote(terminalId, MANUAL_SCOPE);
 			}
 			continue;
 		}
@@ -98,7 +98,7 @@ export function reconcileTerminalOwnership(terminalId?: string): void {
 			if (current) repositoriesStore.removeTerminalFromWorkspace(current.repoPath, current.workspaceId, terminalId);
 			terminalsStore.setRepoPath(terminalId, owner.repoPath);
 			repositoriesStore.addTerminalToWorkspace(owner.repoPath, workspaceId, terminalId);
-			if (wasParked) globalWorkspaceStore.unpromote(terminalId);
+			if (wasParked) globalWorkspaceStore.unpromote(terminalId, MANUAL_SCOPE);
 		});
 		moved++;
 	}
