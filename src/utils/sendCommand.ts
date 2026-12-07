@@ -11,7 +11,8 @@ export type ShellFamily = "posix" | "windows-native" | "unknown";
 const shellFamilyCache = new Map<string, ShellFamily>();
 
 /** Real-time gap between Ctrl-U and payload, and between payload and Enter
- *  for every verified agent. Mirrors `INJECT_ENTER_GAP` in `pty.rs`.
+ *  for agents without a longer paste-suppression window. Mirrors
+ *  `INJECT_ENTER_GAP` in `pty.rs`.
  *
  *  That constant's comment used to claim the frontend "gets this gap for free —
  *  its two `writeFn` calls are separate IPC round-trips". It does not: a Tauri
@@ -20,7 +21,7 @@ const shellFamilyCache = new Map<string, ShellFamily>();
  *  instead of submitting. Separate flushes never guaranteed separate reads —
  *  only elapsed time does. */
 export const AGENT_ENTER_GAP_MS = 50;
-/** Gap for an agent type whose input semantics are not verified. Mirrors
+/** Gap for paste-suppressing or unverified agent input. Mirrors
  *  `UNVERIFIED_ENTER_GAP` in `pty.rs`. */
 export const UNVERIFIED_ENTER_GAP_MS = 200;
 
@@ -34,19 +35,10 @@ export const UNVERIFIED_ENTER_GAP_MS = 200;
 export const CODEX_PASTE_FRAME_MIN_CHARS = 500;
 
 // Keep in step with Rust's agent_submit_profile: an unrecognized type must use
-// the longer gap until its input semantics are known.
-const SHORT_ENTER_GAP_AGENTS = new Set([
-	"claude",
-	"codex",
-	"gemini",
-	"opencode",
-	"amp",
-	"cursor",
-	"goose",
-	"grok",
-	"droid",
-	"pi",
-]);
+// the longer gap until its input semantics are known. Short plain prompts in this adapter
+// also need 200 ms: a native 0.174.0 probe swallowed CR at 50 ms, but submitted
+// at 200 ms. Framing only long input does not remove short-input suppression.
+const SHORT_ENTER_GAP_AGENTS = new Set(["claude", "agy", "opencode", "amp", "cursor", "goose", "grok", "droid", "pi"]);
 
 /** Claude 2.1.311 drops the initial read of a long unframed paste. A native
  *  1159-byte probe retained only its last 137 bytes. Frame above 500 UTF-8

@@ -25,9 +25,6 @@ vi.mock("../../hooks/usePty", () => ({
 	usePty: () => ({ sendCommand: (...args: unknown[]) => sendCommand(...args) }),
 }));
 vi.mock("../../utils/agentSession", () => ({ prepareAgentLaunchCommand: async (cmd: string) => cmd }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() },
-}));
 
 import { AGENT_COMPOSER_TIMEOUT_MS, createStartWork } from "../../hooks/git/startWork";
 

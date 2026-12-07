@@ -1,9 +1,13 @@
-.panel { padding: 16px; border-top: 1px solid var(--border); background: var(--bg-secondary); color: var(--fg-primary); }
+.panel { padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-secondary); color: var(--fg-primary); }
 .header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
 .header h4 { margin: 0; }
 .header p { color: var(--fg-secondary); font-size: var(--font-sm); }
 .bindingList { display: flex; flex-wrap: wrap; gap: 8px; }
-.binding { display: flex; flex-direction: column; gap: 4px; }
+.bindingRows { display: flex; flex-direction: column; margin-top: 8px; border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; }
+.bindingRows:empty { display: none; }
+.binding { display: flex; flex-direction: column; gap: 4px; padding: 4px; }
+.binding + .binding { border-top: 1px solid var(--border); }
+.bindingLoad { justify-content: flex-start; }
 .refusal { color: var(--warning); font-size: var(--font-sm); }
 .form { border: 0; padding: 0; margin: 16px 0 0; min-width: 0; }
 .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }

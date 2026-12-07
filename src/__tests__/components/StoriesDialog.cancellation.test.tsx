@@ -9,9 +9,9 @@ import recorded from "../fixtures/story-api/rb-cancellation.json";
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
 vi.mock("../../stores/modalStack", () => ({ registerModal: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), error: vi.fn() } }));
 
 beforeEach(() => {
+	storiesUi.reveal({ project: recorded.plan.value.project, planId: recorded.plan.value.id, storyId: null });
 	storiesUi.setVisibility("all");
 	vi.mocked(invoke).mockReset();
 	vi.mocked(invoke).mockImplementation(async (command, args) => {
@@ -59,5 +59,7 @@ it("shows Active in the detail pane and cancellation counts while a recorded sto
 	const detail = within(screen.getByRole("region", { name: "Story details" }));
 	expect(detail.getByText(/State: Active/)).toBeVisible();
 	expect(plans.queryByText(/State: Active/)).toBeNull();
-	expect(plans.getByText("1 won't fix")).toBeTruthy();
+	// The cancellation count sits beside the plan state in the inspector, not in the plan list.
+	expect(detail.getByText("1 won't fix")).toBeTruthy();
+	expect(plans.queryByText("1 won't fix")).toBeNull();
 });

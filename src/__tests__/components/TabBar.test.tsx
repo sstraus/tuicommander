@@ -65,7 +65,6 @@ import { terminalsStore } from "../../stores/terminals";
 import { toastsStore } from "../../stores/toasts";
 import { uiStore } from "../../stores/ui";
 import * as transport from "../../transport";
-import { keyFor } from "../../utils/hotkey";
 import { adoptSuspendedSession } from "../../utils/suspendedSessions";
 
 describe("TabBar", () => {
@@ -126,7 +125,7 @@ describe("TabBar", () => {
 			lastError: string;
 		}> = {},
 	) {
-		return terminalsStore.add({
+		const id = terminalsStore.add({
 			name: overrides.name ?? "Terminal",
 			sessionId: overrides.sessionId ?? null,
 			fontSize: overrides.fontSize ?? 14,
@@ -134,6 +133,8 @@ describe("TabBar", () => {
 			awaitingInput: overrides.awaitingInput ?? null,
 			...(overrides.lastError ? { lastError: overrides.lastError } : {}),
 		});
+		if (overrides.awaitingInput) terminalsStore.update(id, { sessionActivity: overrides.awaitingInput });
+		return id;
 	}
 
 	// Catches: a persisted backend record being lost when a fresh frontend mounts.
@@ -219,7 +220,7 @@ describe("TabBar", () => {
 				onNewTab={() => {}}
 			/>
 		));
-		await menus.buildSidebarAgentMenuItems("/repo", "main", true)[0].action();
+		await (await menus.buildNewTabAgentMenuItems("/repo", "main"))[0].action();
 		handleIntentEvent({
 			terminalId: id,
 			text: "Working on images",
@@ -247,7 +248,10 @@ describe("TabBar", () => {
 	});
 
 	describe("long press on new tab button", () => {
-		const renderWithAgents = (onNewTab: () => void, getNewAgentMenuItems: () => ContextMenuItem[]) =>
+		const renderWithAgents = (
+			onNewTab: () => void,
+			getNewAgentMenuItems: () => ContextMenuItem[] | Promise<ContextMenuItem[]>,
+		) =>
 			render(() => (
 				<TabBar
 					onTabSelect={() => {}}
@@ -260,6 +264,28 @@ describe("TabBar", () => {
 			));
 		const menuLabels = (container: HTMLElement) =>
 			Array.from(container.querySelectorAll(".menu .label")).map((l) => l.textContent);
+
+		it("keeps Terminal available while checking and ignores results from a previous opening", async () => {
+			const first = Promise.withResolvers<ContextMenuItem[]>();
+			const second = Promise.withResolvers<ContextMenuItem[]>();
+			const load = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+			const { container } = renderWithAgents(vi.fn(), load);
+			const btn = container.querySelector(".newBtn")!;
+			fireEvent.click(btn);
+			expect(menuLabels(container)).toEqual(["Terminal", "Browser"]);
+			fireEvent.keyDown(document, { key: "Escape" });
+			fireEvent.click(btn);
+			const terminal = container.querySelector('button[aria-label="Terminal"]');
+			expect(terminal).not.toBeNull();
+			second.resolve([{ label: "Codex", action: () => {} }]);
+			await second.promise;
+			await Promise.resolve();
+			first.resolve([{ label: "Claude Code", action: () => {} }]);
+			await first.promise;
+			await Promise.resolve();
+			expect(menuLabels(container)).toEqual(["Terminal", "Browser", "Codex"]);
+			expect(container.querySelector('button[aria-label="Terminal"]')).toBe(terminal);
+		});
 
 		it("opens the agent list instead of a plain tab, and launching an agent is one click away", () => {
 			const onNewTab = vi.fn();
@@ -301,6 +327,21 @@ describe("TabBar", () => {
 			)!;
 			fireEvent.click(terminal.closest(".item") ?? terminal);
 			expect(onNewTab).toHaveBeenCalledTimes(1);
+		});
+
+		it("groups Terminal with Browser below the divider that follows the agents", () => {
+			const getItems = vi.fn(() => [{ label: "Claude Code", action: () => {} }]);
+			const { container } = renderWithAgents(() => {}, getItems);
+			const btn = container.querySelector(".newBtn")!;
+			fireEvent.pointerDown(btn, { button: 0 });
+			vi.advanceTimersByTime(200);
+			fireEvent.pointerUp(btn);
+			fireEvent.click(btn);
+
+			const rows = Array.from(container.querySelectorAll(".menu .label, .menu .separator")).map((n) =>
+				n.classList.contains("separator") ? "---" : n.textContent,
+			);
+			expect(rows).toEqual(["Claude Code", "---", "Terminal", "Browser"]);
 		});
 
 		it("leaving the button cancels the press", () => {
@@ -426,7 +467,35 @@ describe("TabBar", () => {
 			fireEvent.click(btn);
 
 			expect(onNewTab).not.toHaveBeenCalled();
-			expect(menuLabels(container)).toEqual(["Terminal"]);
+			expect(menuLabels(container)).toEqual(["Terminal", "Browser"]);
+		});
+
+		it("opens a Browser tab from the new-tab menu", () => {
+			const { container } = renderWithAgents(vi.fn(), () => []);
+			const btn = container.querySelector(".newBtn")!;
+			fireEvent.pointerDown(btn, { button: 0 });
+			vi.advanceTimersByTime(500);
+			fireEvent.pointerUp(btn);
+			fireEvent.click(btn);
+			const before = mdTabsStore.getIds().length;
+			fireEvent.click(container.querySelector('button[aria-label="Browser"]')!);
+			expect(mdTabsStore.getIds().length).toBe(before + 1);
+			expect(mdTabsStore.getActive()?.type).toBe("browser");
+		});
+
+		// Catches: a user-opened Browser tab without the active repository, which an agent of that
+		// repository then cannot see (the tool scopes tabs by repository).
+		it("opens the Browser tab for the active repository", () => {
+			repositoriesStore.add({ path: "/test/browser-repo", displayName: "Browser Repo" });
+			repositoriesStore.setActive("/test/browser-repo");
+			const { container } = renderWithAgents(vi.fn(), () => []);
+			const btn = container.querySelector(".newBtn")!;
+			fireEvent.pointerDown(btn, { button: 0 });
+			vi.advanceTimersByTime(500);
+			fireEvent.pointerUp(btn);
+			fireEvent.click(btn);
+			fireEvent.click(container.querySelector('button[aria-label="Browser"]')!);
+			expect(mdTabsStore.getActive()).toMatchObject({ type: "browser", repoPath: "/test/browser-repo" });
 		});
 	});
 
@@ -564,7 +633,7 @@ describe("TabBar", () => {
 		const id1 = addTerminal({ name: "Active" });
 		const id2 = addTerminal({ name: "Idle" });
 		terminalsStore.setActive(id1);
-		terminalsStore.update(id2, { shellState: "idle" });
+		terminalsStore.update(id2, { shellState: "idle", sessionActivity: "idle" });
 
 		const { container } = render(() => (
 			<TabBar
@@ -580,10 +649,40 @@ describe("TabBar", () => {
 		expect(tabs[1].classList.contains("shellIdle")).toBe(true);
 	});
 
+	it("does not show the idle or unseen dot until background work settles", () => {
+		const id = addTerminal({ name: "Agent" });
+		terminalsStore.setActive(addTerminal({ name: "Other" }));
+		terminalsStore.update(id, {
+			shellState: "idle",
+			sessionActivity: "background",
+			backgroundWork: true,
+			unseen: true,
+		});
+		const { container } = render(() => (
+			<TabBar
+				onTabSelect={() => {}}
+				onTabClose={() => {}}
+				onCloseOthers={() => {}}
+				onCloseToRight={() => {}}
+				onNewTab={() => {}}
+			/>
+		));
+		const tab = container.querySelector(`[data-tab-id="${id}"]`)!;
+		expect(tab.getAttribute("title")).toContain("Background work");
+		expect(tab.classList.contains("shellBackground")).toBe(true);
+		expect(tab.classList.contains("shellIdle")).toBe(false);
+		expect(tab.classList.contains("shellUnseen")).toBe(false);
+		terminalsStore.update(id, { awaitingInput: "question", sessionActivity: "question" });
+		expect(tab.classList.contains("awaitingInput")).toBe(true);
+		expect(tab.classList.contains("shellBackground")).toBe(false);
+		terminalsStore.update(id, { awaitingInput: null, backgroundWork: false, sessionActivity: "idle" });
+		expect(tab.classList.contains("shellUnseen")).toBe(true);
+	});
+
 	it("active tab with shellState 'idle' has 'shellIdle' class", () => {
 		const id1 = addTerminal({ name: "Active" });
 		terminalsStore.setActive(id1);
-		terminalsStore.update(id1, { shellState: "idle" });
+		terminalsStore.update(id1, { shellState: "idle", sessionActivity: "idle" });
 
 		const { container } = render(() => (
 			<TabBar
@@ -993,6 +1092,26 @@ describe("TabBar", () => {
 			));
 			fireEvent(container.querySelector(".diffTab")!, new MouseEvent("auxclick", { button: 1, bubbles: true }));
 			expect(handleClose).toHaveBeenCalledWith(id, true);
+		});
+
+		// Catches: middle-click passing skipConfirm, so a dirty editor tab closed without the save prompt (review #80).
+		it("middle-click closes an editor tab without skipping the save prompt", () => {
+			setupActiveRepo();
+			const id = editorTabsStore.add("/repo", "/repo/edit.ts");
+			const handleClose = vi.fn();
+
+			const { container } = render(() => (
+				<TabBar
+					onTabSelect={() => {}}
+					onTabClose={handleClose}
+					onCloseOthers={() => {}}
+					onCloseToRight={() => {}}
+					onNewTab={() => {}}
+				/>
+			));
+			fireEvent(container.querySelector(".editTab")!, new MouseEvent("auxclick", { button: 1, bubbles: true }));
+			expect(handleClose).toHaveBeenCalledTimes(1);
+			expect(handleClose).toHaveBeenCalledWith(id);
 		});
 	});
 
@@ -1769,6 +1888,85 @@ describe("TabBar", () => {
 			expect(onDetachTab).toHaveBeenCalledExactlyOnceWith(id);
 		});
 
+		describe("Split pane menu", () => {
+			afterEach(() => paneLayoutStore.reset());
+			const menuLabels = (container: HTMLElement) =>
+				Array.from(container.querySelectorAll(".menu .item .label")).map((n) => n.textContent);
+			const renderWith = (onUnsplit: () => void) =>
+				render(() => (
+					<TabBar
+						onTabSelect={() => {}}
+						onTabClose={() => {}}
+						onCloseOthers={() => {}}
+						onCloseToRight={() => {}}
+						onNewTab={() => {}}
+						onUnsplit={onUnsplit}
+					/>
+				));
+
+			// catches: a split with no visible way back to one pane (the reset lived
+			// only in the palette, under "Reset Panel Sizes").
+			it("offers Unsplit Panes on a terminal tab while a split is on and runs it", () => {
+				const id = addTerminal({ name: "Tab 1" });
+				const group = paneLayoutStore.createGroup();
+				paneLayoutStore.addTab(group, { id, type: "terminal" });
+				paneLayoutStore.setRoot({ type: "leaf", id: group });
+				paneLayoutStore.split(group, "vertical");
+				expect(paneLayoutStore.isSplit()).toBe(true);
+				const onUnsplit = vi.fn();
+				const { container } = renderWith(onUnsplit);
+				fireEvent.contextMenu(container.querySelector(`[data-tab-id="${id}"]`)!);
+				const item = Array.from(container.querySelectorAll(".menu .item")).find(
+					(node) => node.querySelector(".label")?.textContent === "Unsplit Panes",
+				);
+				expect(item).toBeDefined();
+				fireEvent.click(item!);
+				expect(onUnsplit).toHaveBeenCalledOnce();
+			});
+
+			it("removes only the clicked tab from the split and keeps its session open", () => {
+				const first = addTerminal({ name: "First" });
+				const second = addTerminal({ name: "Second" });
+				const target = addTerminal({ name: "Target", sessionId: "target-session" });
+				const g1 = paneLayoutStore.createGroup();
+				paneLayoutStore.setRoot({ type: "leaf", id: g1 });
+				paneLayoutStore.addTab(g1, { id: first, type: "terminal" });
+				const g2 = paneLayoutStore.split(g1, "vertical")!;
+				paneLayoutStore.addTab(g2, { id: second, type: "terminal" });
+				const g3 = paneLayoutStore.split(g2, "horizontal")!;
+				paneLayoutStore.addTab(g3, { id: target, type: "terminal" });
+				paneLayoutStore.setActiveGroup(g1);
+				terminalsStore.setActive(first);
+
+				const onUnsplit = vi.fn();
+				const { container, getByText } = renderWith(onUnsplit);
+				const targetTab = () => container.querySelector(`[data-tab-id="${target}"]`)!;
+				fireEvent.contextMenu(targetTab());
+				fireEvent.click(getByText("Remove from Split"));
+
+				expect(paneLayoutStore.getAllGroupIds()).toEqual([g1, g2]);
+				expect(paneLayoutStore.getGroupForTab(first)).toBe(g1);
+				expect(paneLayoutStore.getGroupForTab(second)).toBe(g2);
+				expect(paneLayoutStore.getGroupForTab(target)).toBeNull();
+				expect(terminalsStore.get(target)?.sessionId).toBe("target-session");
+				expect(targetTab()).not.toBeNull();
+				expect(onUnsplit).not.toHaveBeenCalled();
+				fireEvent.contextMenu(targetTab());
+				expect(menuLabels(container)).not.toContain("Remove from Split");
+			});
+
+			// catches: split commands shown when there is no split.
+			it("does not offer Unsplit Panes without a split", () => {
+				const id = addTerminal({ name: "Tab 1" });
+				expect(paneLayoutStore.isSplit()).toBe(false);
+				const { container } = renderWith(vi.fn());
+				fireEvent.contextMenu(container.querySelector(`[data-tab-id="${id}"]`)!);
+				expect(menuLabels(container)).toContain("Rename Tab");
+				expect(menuLabels(container)).not.toContain("Unsplit Panes");
+				expect(menuLabels(container)).not.toContain("Remove from Split");
+			});
+		});
+
 		it("right-click opens context menu", () => {
 			addTerminal({ name: "Tab 1" });
 
@@ -2005,7 +2203,9 @@ describe("TabBar", () => {
 					vi.advanceTimersByTime(1);
 					const badges = view.container.querySelectorAll(".shortcutBadge");
 					expect([...badges].map((b) => b.textContent)).toEqual(
-						Array.from({ length: 9 }, (_, i) => keyFor(`switch-tab-${i + 1}`)),
+						platform === "MacIntel"
+							? ["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘6", "⌘7", "⌘8", "⌘9"]
+							: ["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6", "Ctrl+7", "Ctrl+8", "Ctrl+9"],
 					);
 					fireEvent.keyUp(document, { key: isMacOS() ? "Meta" : "Control" });
 					expect(view.container.querySelectorAll(".shortcutBadge")).toHaveLength(0);
@@ -2071,9 +2271,9 @@ describe("TabBar", () => {
 				ctrlKey: true,
 				altKey: !isMacOS(),
 			});
-			expect(container.querySelector(".shortcutBadge")?.textContent).toBe(keyFor("switch-branch-1"));
+			expect(container.querySelector(".shortcutBadge")?.textContent).toBe(isMacOS() ? "⌘^1" : "Ctrl+Ctrl+1");
 			vi.advanceTimersByTime(1000);
-			expect(container.querySelector(".shortcutBadge")?.textContent).toBe(keyFor("switch-branch-1"));
+			expect(container.querySelector(".shortcutBadge")?.textContent).toBe(isMacOS() ? "⌘^1" : "Ctrl+Ctrl+1");
 			fireEvent.keyUp(document, { key: isMacOS() ? "Control" : "Alt" });
 			expect(container.querySelectorAll(".shortcutBadge")).toHaveLength(0);
 		});
@@ -2081,11 +2281,16 @@ describe("TabBar", () => {
 		it("unmount cancels the pending timer and listeners", () => {
 			const { unmount } = renderLongPressHints();
 			primaryDown();
-			const clear = vi.spyOn(globalThis, "clearTimeout");
+			const timersBeforeUnmount = vi.getTimerCount();
+			expect(timersBeforeUnmount).toBeGreaterThan(0);
 			unmount();
-			expect(clear).toHaveBeenCalled();
+			expect(vi.getTimerCount()).toBeLessThan(timersBeforeUnmount);
+			const afterUnmount = vi.getTimerCount();
+			// A leaked keydown listener would arm a fresh hold timer.
+			fireEvent.keyUp(document, { key: isMacOS() ? "Meta" : "Control" });
+			primaryDown();
+			expect(vi.getTimerCount()).toBe(afterUnmount);
 			vi.advanceTimersByTime(1000);
-			clear.mockRestore();
 		});
 
 		it("shows shortcut badges when quickSwitcherActive", () => {
@@ -2105,7 +2310,7 @@ describe("TabBar", () => {
 			const badges = container.querySelectorAll(".shortcutBadge");
 			expect(badges.length).toBe(2);
 			// The badge names the chord that is held (Cmd+Ctrl+N), not plain Cmd+N.
-			expect(badges[0].textContent).toBe(keyFor("switch-branch-1"));
+			expect(badges[0].textContent).toBe(isMacOS() ? "⌘^1" : "Ctrl+Ctrl+1");
 		});
 	});
 

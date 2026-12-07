@@ -34,8 +34,6 @@ export interface AcpTurnOutcome {
 interface AcpConnectionEntry {
 	/** Latest streamed completion per attachment, including v1 failures with no activeTurn. */
 	outcomes: Record<AcpSessionId, AcpTurnOutcome>;
-	/** Automatic compaction successors announced by ego (`_meta.ego.compacted`), by source session. */
-	successors: Record<AcpSessionId, AcpSessionId>;
 	snapshot: AcpConnectionSnapshot;
 	/**
 	 * The last sequence this store handled, or 0 for none.
@@ -57,10 +55,10 @@ interface AcpConnectionEntry {
 	/**
 	 * The journal no longer holds the sequence asked for.
 	 *
-	 * Sticky on purpose. A gap is the end of that subscription, and the only
-	 * recovery on record is a fresh connection replaying history — so it stays
-	 * visible until something does that, rather than being cleared by the next
-	 * frame that happens to arrive.
+	 * Sticky on purpose. A gap is the end of that subscription. The client
+	 * resyncs from the journal floor on its own (`acpClient`); the gap stays
+	 * visible only until a subscription is live again, or for good when that
+	 * resync fails and a fresh connection (Recover) is the recovery left.
 	 */
 	gap: AcpClientError | null;
 	streaming: boolean;
@@ -137,29 +135,11 @@ function reduceEvent(entry: AcpConnectionEntry, frame: Extract<AcpStreamFrame, {
 			}
 			break;
 		}
-		case "promptQueueChanged": {
-			const attachment = entry.snapshot.attachments.find((a) => a.sessionId === frame.sessionId);
-			if (attachment) attachment.queuedPrompts = event.queuedPrompts;
-			break;
-		}
 		case "sessionUpdate": {
 			const update = event.update;
 			if (update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
 				const attachment = entry.snapshot.attachments.find((a) => a.sessionId === frame.sessionId);
 				if (attachment) attachment.availableCommands = update.availableCommands as AcpAvailableCommand[];
-			}
-			const compacted = (
-				(update as { _meta?: { ego?: { compacted?: unknown } } })._meta?.ego as { compacted?: unknown } | undefined
-			)?.compacted as { version?: unknown; sourceSessionId?: unknown; targetSessionId?: unknown } | undefined;
-			if (
-				update.sessionUpdate === "session_info_update" &&
-				compacted?.version === 1 &&
-				typeof compacted.sourceSessionId === "string" &&
-				typeof compacted.targetSessionId === "string" &&
-				compacted.targetSessionId !== compacted.sourceSessionId &&
-				compacted.sourceSessionId === frame.sessionId
-			) {
-				entry.successors[compacted.sourceSessionId] = compacted.targetSessionId;
 			}
 			if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
 				const attachment = entry.snapshot.attachments.find((a) => a.sessionId === frame.sessionId);
@@ -213,7 +193,14 @@ function reduceEvent(entry: AcpConnectionEntry, frame: Extract<AcpStreamFrame, {
 // Store
 // ---------------------------------------------------------------------------
 
+type PromptOutcome = Extract<AcpClientEvent, { kind: "promptAccepted" | "promptRefused" | "turnFailed" }>;
+const promptOutcomeListeners = new Set<(connection: string, session: string, outcome: PromptOutcome) => void>();
+
 export const acpStore = {
+	onPromptOutcome(listener: (connection: string, session: string, outcome: PromptOutcome) => void): () => void {
+		promptOutcomeListeners.add(listener);
+		return () => promptOutcomeListeners.delete(listener);
+	},
 	state,
 
 	/** Forget everything. Tests only — nothing in the app drops every connection at once. */
@@ -252,13 +239,23 @@ export const acpStore = {
 				s.connections[snapshot.connectionId] = {
 					snapshot,
 					outcomes: {},
-					successors: {},
 					cursor: 0,
 					interactions: [],
 					settled: [],
 					gap: null,
 					streaming: false,
 				};
+			}),
+		);
+	},
+
+	/** Adopt only the requested attachment; this read does not own sibling state. */
+	adoptAttachment(connectionId: AcpConnectionId, attachment: AcpAttachmentSnapshot): void {
+		setState(
+			produce((s: AcpState) => {
+				const attachments = s.connections[connectionId]?.snapshot.attachments;
+				if (attachments && !attachments.some((entry) => entry.sessionId === attachment.sessionId))
+					attachments.push(attachment);
 			}),
 		);
 	},
@@ -316,6 +313,10 @@ export const acpStore = {
 			return;
 		}
 
+		const event = frame.event;
+		const entry = state.connections[frame.connectionId];
+		const fresh = entry && frame.sequence > entry.cursor;
+
 		setState(
 			produce((s: AcpState) => {
 				const entry = s.connections[frame.connectionId];
@@ -336,6 +337,14 @@ export const acpStore = {
 				if (frame.sequence > entry.cursor) entry.cursor = frame.sequence;
 			}),
 		);
+		if (
+			fresh &&
+			frame.sessionId &&
+			(event.kind === "promptAccepted" || event.kind === "promptRefused" || event.kind === "turnFailed") &&
+			event.idempotencyKey
+		) {
+			for (const listener of promptOutcomeListeners) listener(frame.connectionId, frame.sessionId, event);
+		}
 	},
 
 	/** Note that a subscription is live again, which is what discharges a gap. */
@@ -394,11 +403,6 @@ export const acpStore = {
 
 	attachment(connectionId: AcpConnectionId, sessionId: AcpSessionId): AcpAttachmentSnapshot | null {
 		return this.attachments(connectionId).find((a) => a.sessionId === sessionId) ?? null;
-	},
-
-	/** The session ego continued this one in after an automatic compaction, if it announced one. */
-	successor(connectionId: AcpConnectionId, sessionId: AcpSessionId): AcpSessionId | null {
-		return state.connections[connectionId]?.successors[sessionId] ?? null;
 	},
 
 	turnOutcome(connectionId: AcpConnectionId, sessionId: AcpSessionId): AcpTurnOutcome | null {

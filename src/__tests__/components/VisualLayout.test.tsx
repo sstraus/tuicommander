@@ -23,9 +23,6 @@ import { promptLibraryStore } from "../../stores/promptLibrary";
 import { worktreeManagerStore } from "../../stores/worktreeManager";
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn().mockResolvedValue(null) }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
-}));
 
 const sheets: HTMLStyleElement[] = [];
 function css(...paths: string[]) {
@@ -163,10 +160,23 @@ describe("visual review layout regressions", () => {
 			filterable: false,
 			options: [],
 		};
+		// A single-line field centres its label on the compact control; a multi-line
+		// field keeps the label at the top. Neither sits at the control's bottom.
 		const { container } = render(() => (
-			<TaskField schema={schema} value={null} disabled={false} canEdit onSave={async () => true} />
+			<>
+				<TaskField schema={schema} value={null} disabled={false} canEdit onSave={async () => true} />
+				<TaskField
+					schema={{ ...schema, id: "body", name: "Body", kind: "markdown" as const }}
+					value={null}
+					disabled={false}
+					canEdit
+					onSave={async () => true}
+				/>
+			</>
 		));
-		expect(getComputedStyle(container.querySelector(".field")!).alignItems).toBe("flex-start");
+		const [single, multi] = container.querySelectorAll(".field");
+		expect(getComputedStyle(single).alignItems).toBe("center");
+		expect(getComputedStyle(multi).alignItems).toBe("flex-start");
 	});
 
 	it("catches roadmap state names cut off without an ellipsis", async () => {

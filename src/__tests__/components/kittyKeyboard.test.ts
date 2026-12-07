@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { kittySequenceForKey } from "../../components/Terminal/kittyKeyboard";
+import { kittySequenceForKey, modifyOtherKeysSequence } from "../../components/Terminal/kittyKeyboard";
 
 describe("kittySequenceForKey", () => {
 	// Plain keys without modifiers — should return null (legacy encoding)
@@ -85,5 +85,42 @@ describe("kittySequenceForKey", () => {
 	// Combined modifier math: shift(1) + alt(2) + ctrl(4) = 7, encoded as 8 (7+1)
 	it("Ctrl+Alt+Shift+Enter returns CSI 13;8u", () => {
 		expect(kittySequenceForKey("Enter", true, true, true, false)).toBe("\x1b[13;8u");
+	});
+});
+
+// Expected values from xterm's table (vte doc/modifyOtherKeys-example.txt),
+// rewritten in the formatOtherKeys=0 form CSI 27 ; mod ; code ~.
+describe("modifyOtherKeysSequence", () => {
+	const seq = (key: string, mods: { s?: boolean; a?: boolean; c?: boolean; m?: boolean }, level: number) =>
+		modifyOtherKeysSequence(key, !!mods.s, !!mods.a, !!mods.c, !!mods.m, level);
+
+	// Catches: Ctrl+Enter / Shift+Enter collapsing to CR for a program that asked for modifyOtherKeys.
+	it("reports modified Enter at levels 1 and 2", () => {
+		for (const level of [1, 2]) {
+			expect(seq("Enter", { c: true }, level)).toBe("\x1b[27;5;13~");
+			expect(seq("Enter", { s: true }, level)).toBe("\x1b[27;2;13~");
+			expect(seq("Enter", { s: true, a: true, c: true }, level)).toBe("\x1b[27;8;13~");
+		}
+	});
+
+	// Catches: escape sequences sent without negotiation, for unmodified keys, or for Cmd.
+	it("returns null at level 0, for unmodified keys and for Meta", () => {
+		expect(seq("Enter", { c: true }, 0)).toBeNull();
+		expect(seq("Enter", {}, 2)).toBeNull();
+		expect(seq("Escape", {}, 2)).toBeNull();
+		expect(seq("Enter", { c: true, m: true }, 2)).toBeNull();
+		expect(seq("a", { c: true }, 2)).toBeNull();
+	});
+
+	// Catches: level 1 reporting the keys xterm leaves to their legacy meaning.
+	it("keeps well-known keys legacy at level 1 and reports them at level 2", () => {
+		expect(seq("Backspace", { s: true }, 1)).toBeNull();
+		expect(seq("Backspace", { s: true }, 2)).toBe("\x1b[27;2;8~");
+		expect(seq("Backspace", { c: true }, 2)).toBeNull();
+		expect(seq("Escape", { c: true }, 1)).toBeNull();
+		expect(seq("Escape", { a: true }, 1)).toBe("\x1b[27;3;27~");
+		expect(seq("Escape", { c: true }, 2)).toBe("\x1b[27;5;27~");
+		expect(seq("Tab", { c: true }, 1)).toBe("\x1b[27;5;9~");
+		expect(seq("Tab", { s: true }, 2)).toBeNull();
 	});
 });

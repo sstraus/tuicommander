@@ -2,6 +2,7 @@ import type { Setter } from "solid-js";
 import { AGENTS, type AgentRunConfig, type AgentType } from "../agents";
 import type { ContextMenuItem } from "../components/ContextMenu";
 import type { AgentLaunchMenuItem } from "../components/ContextMenu/AgentLaunchMenu";
+import { t } from "../i18n";
 import { invoke } from "../invoke";
 import { getModifierSymbol } from "../platform";
 import { agentConfigsForRepo, ensureAgentConfigsForRepo } from "../stores/agentConfigs";
@@ -12,12 +13,13 @@ import { repositoriesStore } from "../stores/repositories";
 import { settingsStore } from "../stores/settings";
 import { terminalsStore } from "../stores/terminals";
 import { uiStore } from "../stores/ui";
+import { getRemoteBaseUrl, getRepoConnection } from "../transportRuntime";
 import { newTerminalShellFamily, scopedLaunchCommand } from "../utils/agentLaunchCommand";
 import { prepareAgentLaunchCommand } from "../utils/agentSession";
 import { writeClipboard } from "../utils/clipboard";
 import { keyFor } from "../utils/hotkey";
 import { getShellFamily, sendCommand } from "../utils/sendCommand";
-import type { useAgentDetection } from "./useAgentDetection";
+import { type AgentAvailability, detectAvailableAgentsOn, type useAgentDetection } from "./useAgentDetection";
 import type { useGitOperations } from "./useGitOperations";
 import type { useSplitPanes } from "./useSplitPanes";
 import type { useTerminalLifecycle } from "./useTerminalLifecycle";
@@ -35,7 +37,11 @@ interface TerminalContextMenuOptions {
 
 /** Builds terminal and sidebar agent context menus while keeping launch behavior in one owner. */
 export function useTerminalContextMenus(options: TerminalContextMenuOptions): {
-	buildSidebarAgentMenuItems: (repoPath: string, branchName: string, flat?: boolean) => AgentLaunchMenuItem[];
+	buildSidebarAgentMenuItems: (repoPath: string, branchName: string) => AgentLaunchMenuItem[];
+	buildNewTabAgentMenuItems: (
+		repoPath: string,
+		branchName: string,
+	) => AgentLaunchMenuItem[] | Promise<AgentLaunchMenuItem[]>;
 	getContextMenuItems: () => ContextMenuItem[];
 } {
 	const launchAgentInActiveTerminal = async (agentType: AgentType, command: string, env?: AgentRunConfig["env"]) => {
@@ -100,15 +106,20 @@ export function useTerminalContextMenus(options: TerminalContextMenuOptions): {
 				};
 			});
 
-	const buildSidebarAgentMenuItems = (repoPath: string, branchName: string, flat = false): AgentLaunchMenuItem[] => {
-		const enabled = options.agentDetection
-			.getAvailable()
-			.filter((agent) => agent.type !== "git" && agent.type !== "api" && settingsStore.isAgentEnabled(agent.type));
+	const buildRepoAgentMenuItems = (
+		repoPath: string,
+		branchName: string,
+		flat: boolean,
+		available: AgentAvailability[],
+	): AgentLaunchMenuItem[] => {
+		const enabled = available.filter(
+			(agent) => agent.type !== "git" && agent.type !== "api" && settingsStore.isAgentEnabled(agent.type),
+		);
 		if (enabled.length === 0) return [];
 
 		// The tab will run on the machine that holds this repo, so the run configs
 		// offered here are that machine's, not the ones on this desktop.
-		void ensureAgentConfigsForRepo(repoPath);
+		if (!flat) void ensureAgentConfigsForRepo(repoPath).catch(() => {});
 		const machineConfigs = agentConfigsForRepo(repoPath);
 
 		const buildAgentEntry = (agent: (typeof enabled)[0]) => {
@@ -203,6 +214,17 @@ export function useTerminalContextMenus(options: TerminalContextMenuOptions): {
 	const activeTerminalBusy = () => {
 		const activeId = terminalsStore.state.activeId;
 		return !activeId || Boolean(terminalsStore.get(activeId)?.agentType);
+	};
+
+	const splitRemovalItem = (): ContextMenuItem[] => {
+		const id = terminalsStore.state.activeId;
+		if (!id || !paneLayoutStore.isSplit() || !paneLayoutStore.getGroupForTab(id)) return [];
+		return [
+			{
+				label: t("tabBar.removeFromSplit", "Remove from Split"),
+				action: () => paneLayoutStore.removeTabFromSplit(id),
+			},
+		];
 	};
 
 	const getContextMenuItems = (): ContextMenuItem[] => [
@@ -301,6 +323,7 @@ export function useTerminalContextMenus(options: TerminalContextMenuOptions): {
 		},
 		...buildRegisteredActionGroup(),
 		...buildSmartPromptGroup(),
+		...splitRemovalItem(),
 		{
 			label: "Close Terminal",
 			shortcut: keyFor("close-terminal"),
@@ -368,5 +391,35 @@ export function useTerminalContextMenus(options: TerminalContextMenuOptions): {
 		];
 	};
 
-	return { buildSidebarAgentMenuItems, getContextMenuItems };
+	const buildNewTabAgentMenuItems = (repoPath: string, branchName: string) => {
+		const connectionId = getRepoConnection(repoPath);
+		if (!connectionId)
+			return buildRepoAgentMenuItems(repoPath, branchName, true, options.agentDetection.getAvailable());
+		const baseUrl = getRemoteBaseUrl(connectionId);
+		if (!baseUrl) return [];
+		const configs = agentConfigsForRepo(repoPath);
+		const stillOwnsProbe = () =>
+			getRepoConnection(repoPath) === connectionId &&
+			getRemoteBaseUrl(connectionId) === baseUrl &&
+			agentConfigsForRepo(repoPath) === configs;
+
+		return Promise.all([detectAvailableAgentsOn(connectionId), ensureAgentConfigsForRepo(repoPath)])
+			.then(([available]) => {
+				if (!stillOwnsProbe()) return [];
+				return buildRepoAgentMenuItems(repoPath, branchName, true, available).map((item) => ({
+					...item,
+					action: () => {
+						if (stillOwnsProbe()) return item.action();
+					},
+				}));
+			})
+			.catch(() => []);
+	};
+
+	return {
+		buildNewTabAgentMenuItems,
+		buildSidebarAgentMenuItems: (repoPath, branchName) =>
+			buildRepoAgentMenuItems(repoPath, branchName, false, options.agentDetection.getAvailable()),
+		getContextMenuItems,
+	};
 }

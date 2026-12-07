@@ -137,7 +137,8 @@ fn revision(version: &str) -> i64 {
     let digest = Sha256::digest(version.as_bytes());
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
-    (u64::from_be_bytes(bytes) >> 1) as i64
+    // Revisions are JSON numbers echoed by JavaScript clients. Keep them exact.
+    (u64::from_be_bytes(bytes) >> 11) as i64
 }
 
 fn text(error: AdapterError) -> String {

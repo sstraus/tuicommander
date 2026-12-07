@@ -73,3 +73,44 @@ fn ordinary_save_marks_explicit_24h_duration_as_current() {
         86_400
     );
 }
+
+/// Catches: a facade `AppConfig` commit skipping the runtime effects the legacy commit runs
+/// (gh CLI flag, chat-selection publish, tray sync) while replying `applied: true`.
+#[tokio::test]
+#[serial_test::serial]
+async fn facade_app_commit_publishes_the_chat_selection_change() {
+    crate::credentials::reset_test_faults();
+    let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = config::set_config_dir_override(dir.path().to_path_buf());
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    state.wire_event_bus();
+    let mut events = state.event_bus.subscribe();
+    let service = Service::new(
+        Arc::new(native_catalogue().unwrap()),
+        Arc::new(AppSettingsStore::new(state.clone())),
+    )
+    .with_policy(state.settings_policy.clone());
+    let path = "/ai_chat_workspace";
+    let before = service
+        .get(Target::Machine, "app".into(), vec![path.into()])
+        .await
+        .unwrap();
+    let workspace = dir.path().to_string_lossy().into_owned();
+
+    service
+        .execute(Request::Patch {
+            target: Target::Machine,
+            store: "app".into(),
+            expected_revision: before.revision,
+            operations: vec![Edit::Set {
+                path: path.into(),
+                value: json!(workspace),
+            }],
+        })
+        .await
+        .unwrap();
+
+    let published = std::iter::from_fn(|| events.try_recv().ok())
+        .any(|event| matches!(event, crate::state::AppEvent::AiChatSelectionChanged));
+    assert!(published, "the chat selection change must be announced");
+}

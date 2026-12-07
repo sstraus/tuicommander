@@ -7,6 +7,18 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
+impl crate::workflows::neutral_host::NeutralCatalogHost for Host {
+    fn catalog(&self, _: &str) -> Result<crate::workflows::catalog::WorkflowCatalog, String> {
+        Err("run-only script host".into())
+    }
+    fn publication_context(
+        &self,
+        _: &str,
+    ) -> Result<Box<dyn crate::workflows::neutral_admission::HostContext>, String> {
+        Err("run-only script host".into())
+    }
+}
+
 // Catches: flattening structured values, dropping artifact references, accepting
 // stderr as data, or returning another activation's result.
 #[test]
@@ -105,7 +117,16 @@ fn script_policy_checks_limits_references_and_mutation_requirements() {
             config: BTreeMap::new(),
             execution_policy: "local".into(),
         };
-        assert!(ScriptPolicy::resolve(&d, &instance).is_err(), "{field}");
+        let error = ScriptPolicy::resolve(&d, &instance).unwrap_err();
+        let refusal = crate::workflows::neutral_api::refusal::classify(&format!(
+            "host handler {}@{} refused: {error}",
+            d.handler.name, d.handler.version
+        ));
+        assert_eq!(
+            refusal,
+            Some(crate::workflows::neutral_api::refusal::Refusal::Invalid),
+            "{field}: {error}"
+        );
     }
 }
 
@@ -156,6 +177,7 @@ async fn custom_descriptor_publishes_renderer_data_and_executes_through_neutral_
         adapter: ScriptAdapter {
             runs_db: dir.path().join("runs.sqlite3"),
             input_directory: dir.path().join("inputs"),
+            instance_socket: None,
         },
         workspace: dir.path().into(),
     }));
@@ -419,4 +441,79 @@ fn cancellation_stops_owned_process_and_keeps_mutation_certainty_separate() {
         "x"
     );
     assert!(!dir.path().join("late").exists());
+}
+
+// Catches: a wording change in a stored decision that makes retained runs
+// unreadable. Fixture provenance: the public v2.1.2 source (before f5221fe0d1)
+// stored the abandoned-activity diagnostic below; CONTRACT_VERSION stayed 1.
+// The history is a real current ledger whose Answer event is rewritten to that
+// text, with its digest recomputed as the v2.1.2 writer would have stored it.
+#[test]
+fn abandoned_script_history_stored_by_v2_1_2_stays_readable() {
+    use super::super::neutral_effects::EffectQuestion;
+    const V2_1_2: &str = "script output was lost and the operator abandoned the activity";
+    const CURRENT: &str = "the activity result was lost and the operator abandoned the activity";
+    let (dir, owner, original, adapter) = prepared(ECHO, &policy(false));
+    let id = original.key.fence.run.clone();
+    owner
+        .neutral_effect_command(
+            &id,
+            EffectCommand::Observe {
+                key: original.key.clone(),
+                observation: adapter.reconcile(&original),
+            },
+        )
+        .unwrap();
+    let run = owner.store.neutral_execution(&id).unwrap();
+    owner
+        .neutral_effect_command(
+            &id,
+            EffectCommand::Question {
+                key: original.key.clone(),
+                question: EffectQuestion {
+                    revision: 1,
+                    title: "Run the original again?".into(),
+                    deadline_ms: run.deadline_ms,
+                },
+            },
+        )
+        .unwrap();
+    owner
+        .neutral_effect_command(
+            &id,
+            EffectCommand::Answer {
+                key: original.key.clone(),
+                revision: 1,
+                approved: false,
+            },
+        )
+        .unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("runs.sqlite3")).unwrap();
+    let (sequence, document): (i64, String) = conn
+        .query_row(
+            "SELECT sequence,event_json FROM neutral_workflow_events WHERE run_id=?1 AND instr(event_json,?2)>0",
+            rusqlite::params![id, CURRENT],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let retained: serde_json::Value =
+        serde_json::from_str(&document.replace(CURRENT, V2_1_2)).unwrap();
+    conn.execute(
+        "UPDATE neutral_workflow_events SET event_json=?1, sha256=?2 WHERE run_id=?3 AND sequence=?4",
+        rusqlite::params![
+            retained.to_string(),
+            crate::workflows::catalog::content_digest(&retained).unwrap(),
+            id,
+            sequence
+        ],
+    )
+    .unwrap();
+
+    let (snapshot, events) = owner.store.neutral_inspection(&id, 0, 500).unwrap();
+    assert_eq!(snapshot.effect(&original.key).unwrap().answer, Some(false));
+    let last = serde_json::to_string(events.last().unwrap()).unwrap();
+    assert!(
+        last.contains(V2_1_2),
+        "retained wording was rewritten: {last}"
+    );
 }

@@ -39,3 +39,5 @@ SHA-256:
 These are protocol fixtures, not PTY captures. This change adds no awaiting
 source and does not change ego PTY or ACP lifecycle ownership. Windows execution
 is not claimed by this macOS capture.
+
+`profile-unsupported.txt` was deleted in 3284-513d because no test reads it; recover it from git history.

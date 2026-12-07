@@ -1,8 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { appLogger } from "../../stores/appLogger";
 
-vi.mock("../../stores/appLogger", () => ({ appLogger: { info: vi.fn() } }));
-
 type Module = typeof import("../../utils/screenWakeLock");
 let mod: Module;
 

@@ -1,5 +1,6 @@
 import { type Component, lazy, Suspense } from "solid-js";
 import {
+	type BrowserTab as BrowserTabData,
 	type ClaudeUsageTab as ClaudeUsageTabData,
 	type CodexUsageTab as CodexUsageTabData,
 	type GithubOpsTab as GithubOpsTabData,
@@ -24,6 +25,7 @@ const CommandOverview = lazy(() =>
 const GithubOpsDashboard = lazy(() =>
 	import("../GithubOpsDashboard").then((module) => ({ default: module.GithubOpsDashboard })),
 );
+const BrowserTab = lazy(() => import("../BrowserTab").then((module) => ({ default: module.BrowserTab })));
 const TasksShell = lazy(() => import("../Tasks/TasksShell").then((module) => ({ default: module.TasksShell })));
 const HtmlPreviewTab = lazy(() => import("../HtmlPreviewTab").then((module) => ({ default: module.HtmlPreviewTab })));
 const MarkdownTab = lazy(() => import("../MarkdownTab").then((module) => ({ default: module.MarkdownTab })));
@@ -44,6 +46,8 @@ export const MdTabContent: Component<{ tab: MdTabData; onClose: () => void; visi
 					return <GrokUsageDashboard sessionId={() => (props.tab as GrokUsageTabData).sessionId} />;
 				if (tab.type === "github-ops") return <GithubOpsDashboard repoPath={(tab as GithubOpsTabData).repoPath} />;
 				if (tab.type === "command-overview") return <CommandOverview />;
+				if (tab.type === "browser")
+					return <BrowserTab tab={tab as BrowserTabData} onClose={props.onClose} visible={props.visible} />;
 				if (tab.type === "tasks") return <TasksShell visible={props.visible} />;
 				if (tab.type === "plugin-panel")
 					return <PluginPanel tab={tab} onClose={props.onClose} visible={props.visible} />;

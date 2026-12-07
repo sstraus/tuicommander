@@ -1,7 +1,6 @@
 use dashmap::{DashMap, DashSet};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
@@ -33,7 +32,12 @@ pub(crate) use tuic_terminal::vt_log::{ChangedRow, LogLine, VT_LOG_BUFFER_CAPACI
 pub(crate) enum PendingInjection {
     /// Server-authored one-liner: the payload-free mail wake, or a child
     /// lifecycle summary. Never carries peer `send` content.
-    Notice { id: u64, text: String },
+    Notice {
+        id: u64,
+        text: String,
+        /// The child a lifecycle notice describes; `None` for every other notice.
+        child: Option<NoticeChild>,
+    },
     /// A spawned child's own task prompt, withheld from argv for prefill-only
     /// TUIs (codex) and typed once the child's TUI reaches its ready prompt.
     InitialPrompt { id: u64, text: String },
@@ -46,7 +50,19 @@ pub(crate) enum PendingInjection {
         overdue_reported: bool,
         /// Launch-time authority for an automatic completion, never a user prompt.
         automatic_origin: Option<String>,
+        /// Sticky even when another agent takes over this PTY.
+        held_for_codex: bool,
     },
+}
+
+/// The managed child a queued lifecycle notice describes (story 3240). A
+/// notice parked behind a busy parent must not outlive the child it reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NoticeChild {
+    /// The child's PTY id, the key its exit and close are recorded under.
+    pub(crate) session: String,
+    /// The notice reports the child's end (`closed` or `exited`).
+    pub(crate) ends: bool,
 }
 
 /// Ids are unique per process, not per session — a Compose delete carries both.
@@ -61,6 +77,22 @@ impl PendingInjection {
         Self::Notice {
             id: next_injection_id(),
             text: text.into(),
+            child: None,
+        }
+    }
+
+    pub(crate) fn child_notice(text: impl Into<String>, child: NoticeChild) -> Self {
+        Self::Notice {
+            id: next_injection_id(),
+            text: text.into(),
+            child: Some(child),
+        }
+    }
+
+    pub(crate) fn notice_child(&self) -> Option<&NoticeChild> {
+        match self {
+            Self::Notice { child, .. } => child.as_ref(),
+            _ => None,
         }
     }
 
@@ -78,6 +110,7 @@ impl PendingInjection {
             queued_at: std::time::Instant::now(),
             overdue_reported: false,
             automatic_origin: None,
+            held_for_codex: false,
         }
     }
 
@@ -101,12 +134,34 @@ impl PendingInjection {
         }
     }
 
+    pub(crate) fn hold_completion_for_codex(&mut self) {
+        if let Self::UserCommand {
+            automatic_origin: Some(_),
+            held_for_codex,
+            ..
+        } = self
+        {
+            *held_for_codex = true;
+        }
+    }
+
+    pub(crate) fn held_for_codex(&self) -> bool {
+        matches!(
+            self,
+            Self::UserCommand {
+                held_for_codex: true,
+                ..
+            }
+        )
+    }
+
     /// Claim diagnostic ownership, never delivery ownership. Requeue keeps this metadata.
     pub(crate) fn claim_overdue_bg_wake(&mut self, now: std::time::Instant) -> Option<u64> {
         let Self::UserCommand {
             text,
             queued_at,
             overdue_reported,
+            held_for_codex: false,
             ..
         } = self
         else {
@@ -321,7 +376,7 @@ pub enum AppEvent {
     #[serde(rename = "plugin-watcher-lines")]
     PluginWatcherLines {
         session_id: String,
-        lines: Vec<crate::output_watchers::WatcherLine>,
+        lines: Arc<[crate::output_watchers::WatcherLine]>,
     },
     /// A tab's display name changed from the backend (MCP `session action=rename`).
     /// IPC/HTTP renames start in the frontend and do not emit it.
@@ -377,12 +432,10 @@ pub enum AppEvent {
         /// `normal` (bell only) or `urgent` (bell plus a transient card), the
         /// same names `agent action=send` uses.
         urgency: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
         origin_repo_path: Option<String>,
         /// The TUIC session that raised the toast, when the caller is bound to
         /// one. A repo holds many tabs, so the path alone cannot navigate:
         /// clicking the toast uses this to land on the terminal that spoke.
-        #[serde(skip_serializing_if = "Option::is_none")]
         origin_session_id: Option<String>,
     },
     /// An MCP agent is blocked on a yes/no answer from the human.
@@ -422,13 +475,13 @@ pub enum AppEvent {
     AcpNotice(crate::acp::AcpNotice),
     /// `repositories.json` was written by some client.
     ///
-    /// Payload-free on purpose. One backend serves the desktop WebView, the
-    /// browser and the PWA, and each keeps its own compare-and-swap baseline; the
-    /// only thing a receiver needs to know is "disk moved, re-read it". Shipping
-    /// the document instead would copy the whole repository set to every client on
-    /// every save — including the client that just wrote it.
+    /// Carries only the settings generation of the write, never the document. One
+    /// backend serves the desktop WebView, the browser and the PWA, and each keeps
+    /// its own compare-and-swap baseline; a receiver needs to know "disk moved,
+    /// re-read it" — and, through the generation, whether this notice and the
+    /// paired `settings-changed` are the same write, or the echo of its own save.
     #[serde(rename = "repositories-changed")]
-    RepositoriesChanged,
+    RepositoriesChanged { generation: u64 },
     #[serde(rename = "ideas-changed")]
     IdeasChanged,
     #[serde(rename = "boss-attention-changed")]
@@ -437,6 +490,19 @@ pub enum AppEvent {
     SettingsChanged(crate::settings::changes::SettingsChanged),
     #[serde(rename = "open-markdown-tabs-changed")]
     OpenMarkdownTabsChanged,
+    /// A page event of a native Browser tab; `event` is `browser::events::BrowserEvent`.
+    /// An agent opened a Browser tab: the UI shows it in the background.
+    #[serde(rename = "browser-tab-opened")]
+    BrowserTabOpened {
+        tab_id: u64,
+        repo_path: Option<String>,
+        url: String,
+    },
+    #[serde(rename = "browser-tab")]
+    BrowserTab {
+        tab_id: u64,
+        event: serde_json::Value,
+    },
     #[serde(rename = "ai-chat-selection-changed")]
     AiChatSelectionChanged,
     /// Directory contents changed (non-git filesystem watcher)
@@ -567,10 +633,8 @@ pub enum AppEvent {
     #[serde(rename = "session-state-changed")]
     SessionStateChanged {
         session_id: String,
-        /// Boxed: `SessionState` is ~528 bytes against ~144 for the next-largest
-        /// arm, and `AppEvent` is cloned once per broadcast subscriber, so an
-        /// inline copy makes every *other* event pay for this one.
-        state: Box<SessionState>,
+        /// Shares the immutable snapshot with the publication baseline and bus readers.
+        state: Arc<SessionState>,
     },
     /// A remote connection's status, base URL or token moved.
     ///
@@ -637,6 +701,21 @@ pub(crate) fn session_state_payload(session_id: &str, state: &SessionState) -> s
     serde_json::json!({ "session_id": session_id, "state": state })
 }
 
+/// Publish a user notification to both transports from its one serialized shape.
+/// The event bus has no desktop-window forwarder: local producers must dual-emit.
+pub(crate) fn notify_user(state: &AppState, event: AppEvent) {
+    #[cfg(feature = "desktop")]
+    if let Some(app) = state.app_handle.read().as_ref() {
+        use tauri::Emitter;
+        let envelope = serde_json::to_value(&event).expect("AppEvent must serialize");
+        let name = envelope["event"]
+            .as_str()
+            .expect("AppEvent must have a name");
+        let _ = app.emit(name, &envelope["payload"]);
+    }
+    let _ = state.event_bus.send(event);
+}
+
 impl AppEvent {
     /// Session id for the PTY-scoped variants that are routed to a per-session
     /// channel in addition to the global bus. `None` for all other variants
@@ -680,6 +759,160 @@ pub(crate) struct BackgroundWakeOrigin(pub(crate) String);
 impl Default for BackgroundWakeOrigin {
     fn default() -> Self {
         Self(uuid::Uuid::new_v4().to_string())
+    }
+}
+
+/// What a session is doing, as every client shows it (#3281-3a0d). The one
+/// activity value per session: the desktop sidebar, tabs, status bar, Activity
+/// Dashboard and mobile render it and never recombine the raw atoms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SessionActivity {
+    Error,
+    Question,
+    Stalled,
+    Busy,
+    Background,
+    Completed,
+    Idle,
+    #[default]
+    Unknown,
+}
+
+impl SessionActivity {
+    /// Project a read-time snapshot. An agent session is decided from
+    /// `agent_state` only, never from the raw shell atom; a rate limit does not
+    /// make an agent work (clients show it as a separate indicator). A plain
+    /// shell is busy while it prints or is rate limited.
+    pub(crate) fn of(state: &SessionState) -> Self {
+        let agent_state = state.agent_state.as_deref();
+        if state.last_error.is_some() || agent_state == Some("error") {
+            return Self::Error;
+        }
+        if state.awaiting_input || agent_state == Some("awaiting_input") {
+            return Self::Question;
+        }
+        if state.stalled {
+            return Self::Stalled;
+        }
+        let shell_idle = state.shell_state.as_deref() == Some("idle");
+        if state.agent_type.is_some()
+            && let Some(agent_state) = agent_state
+        {
+            return match agent_state {
+                "working" | "starting" if shell_idle && state.background_work => Self::Background,
+                "working" | "starting" => Self::Busy,
+                // A finished turn whose agent still owns background work (ego's
+                // subagents and background execs keep `background_work` with an idle,
+                // ready composer) is not delivered yet: it shows as background work
+                // and publishes no completion receipt until that work ends.
+                "completed" | "idle" if state.background_work => Self::Background,
+                "completed" => Self::Completed,
+                "idle" => Self::Idle,
+                _ => Self::Unknown,
+            };
+        }
+        if state.rate_limited || state.shell_state.as_deref() == Some("busy") {
+            Self::Busy
+        } else if shell_idle {
+            Self::Idle
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// A completed work cycle, published once regardless of which client is watching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SessionCompletion {
+    pub sequence: u64,
+    pub duration_ms: u64,
+    pub muted: bool,
+}
+
+/// Per-session state of the one completion definition (#3281-3a0d).
+#[derive(Debug, Default)]
+pub(crate) struct CompletionCycle {
+    started: Option<tokio::time::Instant>,
+    pending: Option<(tokio::time::Instant, u64, bool)>,
+    shell_integrated: bool,
+    shell_command: bool,
+}
+
+impl CompletionCycle {
+    fn observe(
+        &mut self,
+        snapshot: &SessionState,
+        event: &AppEvent,
+        parented: bool,
+        now: tokio::time::Instant,
+    ) -> Option<(u64, bool)> {
+        let agent = snapshot.agent_type.is_some();
+        let exit = matches!(event, AppEvent::PtyExit { .. });
+        if !agent && let AppEvent::PtyOsc133 { marker, .. } = event {
+            match marker.as_str() {
+                "C" => {
+                    self.shell_integrated = true;
+                    self.shell_command = true;
+                    self.started = Some(now);
+                    self.pending = None;
+                    return None;
+                }
+                "D" if self.shell_command => self.shell_command = false,
+                _ => {}
+            }
+        }
+        if matches!(
+            snapshot.activity,
+            SessionActivity::Question | SessionActivity::Error
+        ) {
+            self.started = None;
+            self.pending = None;
+            self.shell_command = false;
+            return None;
+        }
+        if !exit
+            && (self.shell_command
+                || matches!(
+                    snapshot.activity,
+                    SessionActivity::Busy | SessionActivity::Background | SessionActivity::Stalled
+                ))
+        {
+            if agent || !self.shell_integrated || self.shell_command {
+                self.started.get_or_insert(now);
+            }
+            self.pending = None;
+            return None;
+        }
+        if snapshot.active_sub_tasks > 0 {
+            self.pending = None;
+            return None;
+        }
+        if !exit
+            && !matches!(
+                snapshot.activity,
+                SessionActivity::Idle | SessionActivity::Completed
+            )
+        {
+            return None;
+        }
+        if let Some(started) = self.started.take() {
+            let duration = now.duration_since(started);
+            if duration >= Duration::from_secs(5) {
+                let settle = if agent {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_millis(800)
+                };
+                self.pending = Some((now + settle, duration.as_millis() as u64, parented));
+            }
+        }
+        let (due, duration, parented) = self.pending?;
+        if exit || now >= due {
+            self.pending = None;
+            return Some((duration, parented));
+        }
+        None
     }
 }
 
@@ -760,6 +993,13 @@ pub(crate) struct SessionState {
     /// session; clients render it instead of busy.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stalled: bool,
+    /// The one activity value clients render; derived at read time by
+    /// `session_state_with_shell` from the fields above.
+    pub activity: SessionActivity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion: Option<SessionCompletion>,
+    #[serde(skip)]
+    pub(crate) completion_cycle: Arc<Mutex<CompletionCycle>>,
     /// Last I/O time of a freshly verified abandoned shell.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub abandoned_since_ms: Option<u64>,
@@ -780,9 +1020,9 @@ pub(crate) struct SessionState {
     /// Timestamp of last activity (any event for this session).
     /// Excluded from PartialEq — telemetry field, not logical state.
     pub last_activity_ms: u64,
-    /// Detected agent type, if known
+    /// Detected agent type, shared with each PTY chunk's identity snapshot.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent_type: Option<String>,
+    pub agent_type: Option<Arc<str>>,
     /// Run-config identity is armed before first observation; discovered identity
     /// is revoked when a shell returns to the foreground.
     #[serde(skip)]
@@ -998,6 +1238,7 @@ pub(crate) fn resolve_choice_prompt_input(state: &AppState, session_id: &str, da
         let mut silence = silence.lock();
         silence.clear_awaiting();
         silence.choice_input_resolved_pending = true;
+        silence.note_dialog_answered();
     }
     state.emit_pty_event(AppEvent::PtyParsed {
         session_id: session_id.to_string(),
@@ -1017,13 +1258,22 @@ impl SessionState {
         self.wait_card = None;
         self.current_tool = None;
         self.agent_error = false;
-        self.agent_type = agent_type;
+        self.agent_type = agent_type.map(Arc::from);
     }
 }
 
 /// Used by WS dedup to avoid sending identical state frames.
 impl PartialEq for SessionState {
     fn eq(&self, other: &Self) -> bool {
+        self.shell_state == other.shell_state
+            && self.activity == other.activity
+            && self.queued_commands == other.queued_commands
+            && self.eq_except_shell_and_queue(other)
+    }
+}
+
+impl SessionState {
+    fn eq_except_shell_and_queue(&self, other: &Self) -> bool {
         self.background_wake_origin == other.background_wake_origin
             && self.provider_recovery == other.provider_recovery
             && self.native_children == other.native_children
@@ -1034,7 +1284,7 @@ impl PartialEq for SessionState {
             && self.rate_limited == other.rate_limited
             && self.retry_after_ms == other.retry_after_ms
             && self.usage_limit_pct == other.usage_limit_pct
-            && self.shell_state == other.shell_state
+            && self.completion == other.completion
             && self.agent_state == other.agent_state
             && self.background_work == other.background_work
             && self.stalled == other.stalled
@@ -1046,7 +1296,6 @@ impl PartialEq for SessionState {
             && self.current_task == other.current_task
             && self.current_tool == other.current_tool
             && self.active_sub_tasks == other.active_sub_tasks
-            && self.queued_commands == other.queued_commands
             && self.last_prompt == other.last_prompt
             && self.progress == other.progress
             && self.suggested_actions == other.suggested_actions
@@ -1113,6 +1362,13 @@ impl Utf8ReadBuffer {
     /// Process raw bytes from a read, returning valid UTF-8 text.
     /// Incomplete multi-byte sequences at the end are saved for the next call.
     pub(crate) fn push(&mut self, new_bytes: &[u8]) -> String {
+        // Common case: no carried bytes and a fully valid read become one
+        // String with a single copy instead of joining into a scratch Vec first.
+        if self.remainder.is_empty()
+            && let Ok(valid) = std::str::from_utf8(new_bytes)
+        {
+            return valid.to_owned();
+        }
         let mut combined = Vec::with_capacity(self.remainder.len() + new_bytes.len());
         combined.extend_from_slice(&self.remainder);
         combined.extend_from_slice(new_bytes);
@@ -1180,13 +1436,17 @@ impl EscapeAwareBuffer {
 
     /// Process a UTF-8 string chunk, returning text safe to write to xterm.js.
     /// Any trailing incomplete escape sequence is held for the next call.
-    pub(crate) fn push(&mut self, input: &str) -> String {
-        if input.is_empty() && self.remainder.is_empty() {
-            return String::new();
-        }
-
-        let mut data = std::mem::take(&mut self.remainder);
-        data.push_str(input);
+    /// Takes the chunk by value so a chunk with no carried tail is returned
+    /// in its own allocation instead of being copied into a new String.
+    pub(crate) fn push(&mut self, input: impl Into<String>) -> String {
+        let input = input.into();
+        let mut data = if self.remainder.is_empty() {
+            input
+        } else {
+            let mut carry = std::mem::take(&mut self.remainder);
+            carry.push_str(&input);
+            carry
+        };
 
         // Find safe split point: the last position where we're NOT inside an escape sequence
         let safe = find_safe_boundary(&data);
@@ -1470,152 +1730,20 @@ impl OutputRingBuffer {
 
 pub(crate) const OUTPUT_RING_BUFFER_CAPACITY: usize = 2 * 1024 * 1024; // 2 MB
 
-/// Kitty keyboard protocol: actions detected in PTY output.
-/// Applications send these sequences to request enhanced key encoding.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum KittyAction {
-    /// `CSI > flags u` — push flags onto the stack
-    Push(u32),
-    /// `CSI < u` — pop one entry from the stack
-    Pop,
-    /// `CSI ? u` — query current flags (terminal responds with `CSI ? flags u`)
-    Query,
-}
-
-/// Per-session kitty keyboard protocol state.
-/// Tracks a stack of flag values as specified by the protocol.
-pub(crate) struct KittyKeyboardState {
-    stack: Vec<u32>,
-}
-
-impl KittyKeyboardState {
-    pub(crate) fn new() -> Self {
-        Self { stack: Vec::new() }
-    }
-
-    /// Push flags onto the stack.
-    pub(crate) fn push(&mut self, flags: u32) {
-        self.stack.push(flags);
-    }
-
-    /// Pop one entry from the stack. No-op if already empty (underflow safety).
-    pub(crate) fn pop(&mut self) {
-        self.stack.pop();
-    }
-
-    /// Current effective flags (top of stack, or 0 if empty).
-    pub(crate) fn current_flags(&self) -> u32 {
-        self.stack.last().copied().unwrap_or(0)
-    }
-}
-
-/// Scan PTY output for kitty keyboard protocol sequences and strip them.
-///
-/// Detects:
-/// - `ESC [ > N u` — push flags (N is one or more digits)
-/// - `ESC [ < u`   — pop
-/// - `ESC [ ? u`   — query
-///
-/// Returns the cleaned string (with kitty sequences removed) and a list of actions.
-/// Fast path: if the input contains none of the trigger prefixes, returns it unchanged.
-pub(crate) fn strip_kitty_sequences(input: &str) -> (Cow<'_, str>, Vec<KittyAction>) {
-    // Fast path: skip scanning if no possible kitty sequence prefix exists
-    if !input.contains("\x1b[>") && !input.contains("\x1b[<") && !input.contains("\x1b[?") {
-        return (Cow::Borrowed(input), Vec::new());
-    }
-
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut actions = Vec::new();
-    // Track ranges of the input to KEEP (everything except kitty sequences).
-    // At the end we concatenate these slices to preserve UTF-8 integrity.
-    let mut kept_start = 0; // start of current "keep" span
-    let mut kept_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-
-    while i < len {
-        if bytes[i] == 0x1b && i + 2 < len && bytes[i + 1] == b'[' {
-            match bytes[i + 2] {
-                b'>' => {
-                    // Potential push: ESC [ > digits u
-                    let mut j = i + 3;
-                    while j < len && bytes[j].is_ascii_digit() {
-                        j += 1;
-                    }
-                    if j > i + 3 && j < len && bytes[j] == b'u' {
-                        // Valid push — save preceding text, skip sequence
-                        if i > kept_start {
-                            kept_ranges.push((kept_start, i));
-                        }
-                        let digits = &input[i + 3..j];
-                        if let Ok(flags) = digits.parse::<u32>() {
-                            actions.push(KittyAction::Push(flags));
-                        }
-                        i = j + 1;
-                        kept_start = i;
-                        continue;
-                    }
-                    // Not a kitty push — advance past ESC only
-                    i += 1;
-                }
-                b'<' => {
-                    if i + 3 < len && bytes[i + 3] == b'u' {
-                        // Valid pop — save preceding text, skip sequence
-                        if i > kept_start {
-                            kept_ranges.push((kept_start, i));
-                        }
-                        actions.push(KittyAction::Pop);
-                        i += 4;
-                        kept_start = i;
-                        continue;
-                    }
-                    i += 1;
-                }
-                b'?' => {
-                    if i + 3 < len && bytes[i + 3] == b'u' {
-                        // Valid query — save preceding text, skip sequence
-                        if i > kept_start {
-                            kept_ranges.push((kept_start, i));
-                        }
-                        actions.push(KittyAction::Query);
-                        i += 4;
-                        kept_start = i;
-                        continue;
-                    }
-                    i += 1;
-                }
-                _ => {
-                    i += 1;
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-
-    // If no kitty sequences were found, return original string
-    if actions.is_empty() {
-        return (Cow::Borrowed(input), actions);
-    }
-
-    // Flush trailing kept span
-    if kept_start < len {
-        kept_ranges.push((kept_start, len));
-    }
-
-    // Concatenate kept slices (all are valid UTF-8 sub-slices of input)
-    let mut output = String::with_capacity(len);
-    for (start, end) in &kept_ranges {
-        output.push_str(&input[*start..*end]);
-    }
-
-    (Cow::Owned(output), actions)
-}
-
 pub use tuic_git::worktree::WorktreeInfo;
 
 /// Represents a PTY session with optional worktree
 pub type SharedPtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// Terminal replies queued for a session, with the foreground process group
+/// that asked. A reply outlives its asker only by mistake: once the group changes
+/// the program that sent the query is gone and the bytes would be typed input.
+#[derive(Default)]
+pub(crate) struct PendingReplies {
+    pub(crate) bytes: Vec<u8>,
+    /// Foreground group when the queue went from empty to non-empty.
+    pub(crate) owner_pgid: Option<i32>,
+}
 
 pub struct PtySession {
     pub(crate) launch_receipt: Option<crate::prompt_receipt::PromptReceipt>,
@@ -1696,6 +1824,10 @@ pub struct McpSessionMeta {
     /// Grok rejects nested `server__upstream__tool` identifiers, so its MCP
     /// session uses `search_tools` / `get_tool_schema` / `call_tool` instead.
     pub requires_meta_tools: bool,
+    /// Client kind named at `initialize` (`claude`, `codex`, `ego`, `grok`, `cli`,
+    /// `other`). A bridged client names itself only there, so the usage rollup
+    /// falls back to it when a request carries no client identity of its own.
+    pub client_kind: Option<&'static str>,
     /// Whether this session has an active SSE stream (GET /mcp connected)
     pub has_sse_stream: bool,
     /// Which GET /mcp stream currently owns this session. A reconnect can be
@@ -1971,18 +2103,17 @@ pub(crate) struct GitHubState {
     /// Explicit runtime disconnect; read/write while holding the token lock.
     /// Prevents lazy resolution from restoring credentials.
     pub(crate) disconnected: std::sync::atomic::AtomicBool,
-    /// Circuit breaker for GitHub API calls
-    pub(crate) circuit_breaker: crate::github::GitHubCircuitBreaker,
     /// Background GitHub poller task handle
     pub(crate) poller: parking_lot::Mutex<Option<crate::github_poller::GitHubPoller>>,
+    /// Last successful PR and issue lists, replayed to a (re)subscribing client.
+    pub(crate) last_good: parking_lot::RwLock<crate::github_poller::LastGoodSnapshots>,
     /// Cached GitHub viewer login (authenticated user) for issue filtering.
+    /// Deliberately not a gateway identity entry: the login is token-scoped and cleared from
+    /// synchronous credential paths (rotate, remove, logout), while a gateway entry is keyed by
+    /// account and would serve a rotated token's old login.
     pub(crate) viewer_login: parking_lot::RwLock<Option<String>>,
-    /// Remaining GraphQL points from last poll — used for proactive throttling.
-    /// Initialized to u32::MAX (no constraint). Written by each successful batch poll.
-    /// This is the github.com budget; GHE accounts track their own in `ghe_state`.
-    pub(crate) rate_limit_remaining: std::sync::atomic::AtomicU32,
-    /// Per-account runtime state for non-github.com (GHE) accounts: breaker +
-    /// viewer-login cache + rate budget, keyed by account id. github.com uses the
+    /// Per-account runtime state for non-github.com (GHE) accounts: the
+    /// viewer-login cache, keyed by account id. github.com uses the
     /// global fields above, so a github.com-only user is byte-for-byte unchanged.
     pub(crate) ghe_state: DashMap<String, crate::github::GheAccountState>,
 }
@@ -1995,11 +2126,9 @@ impl Default for GitHubState {
             token: parking_lot::RwLock::new(None),
             token_source: parking_lot::RwLock::new(Default::default()),
             disconnected: std::sync::atomic::AtomicBool::new(false),
-            circuit_breaker: crate::github::GitHubCircuitBreaker::new(),
             poller: parking_lot::Mutex::new(None),
+            last_good: Default::default(),
             viewer_login: parking_lot::RwLock::new(None),
-            // u32::MAX means "no constraint known yet", not "no budget left".
-            rate_limit_remaining: std::sync::atomic::AtomicU32::new(u32::MAX),
             ghe_state: dashmap::DashMap::new(),
         }
     }
@@ -2030,7 +2159,7 @@ pub struct McpState {
     pub(crate) acp_origins: DashMap<String, crate::acp::AcpMcpOrigin>,
     /// Reverse index of `to_session`: tuic_session → list of mcp_session_ids.
     /// Populated alongside `to_session` at agent(register). Lets
-    /// `tombstone_transient_cleanup` remove entries in O(1) instead of scanning
+    /// `teardown_session_state` remove entries in O(1) instead of scanning
     /// every entry of `to_session` on each session exit.
     pub session_to_mcp: DashMap<String, Vec<String>>,
     /// Cached BM25 search index over the full tool corpus (native + upstream),
@@ -2076,6 +2205,8 @@ pub(crate) struct DesktopGridChannel {
     pub(crate) visible: AtomicBool,
 }
 
+pub(crate) type PtyRawRing = Mutex<Option<std::collections::VecDeque<u8>>>;
+
 /// The rendering half of [`AppState`] (#678-9a75): one VT grid per session,
 /// the raw-byte flight recorder beside it, and the channels and gates that
 /// deliver frames to a frontend.
@@ -2091,7 +2222,7 @@ pub(crate) struct GridState {
     /// emulation bugs (story 056-7545): when a rendering corruption shows up in
     /// the wild, GET /sessions/{id}/raw-ring dumps the exact byte stream for
     /// offline replay (terminal_grid.rs `replay_capture_from_env`).
-    pub(crate) pty_raw_rings: DashMap<String, Mutex<std::collections::VecDeque<u8>>>,
+    pub(crate) pty_raw_rings: DashMap<String, Arc<PtyRawRing>>,
     /// Binary on purpose: `Channel<Vec<u8>>` serialises to a JSON number array,
     /// `Channel<Response>` keeps the raw bytes. See `send_grid_frame`.
     #[cfg(feature = "desktop")]
@@ -2133,14 +2264,11 @@ pub struct SessionMaps {
     pub(crate) attachment_launch_dirs: DashMap<String, PathBuf>,
     /// Ring buffers for MCP output access (one per session)
     pub output_buffers: DashMap<String, Mutex<OutputRingBuffer>>,
-    /// Per-session kitty keyboard protocol state (session_id → state).
-    /// Separate DashMap (not inside PtySession) to avoid writer contention.
-    pub(crate) kitty_states: DashMap<String, Mutex<KittyKeyboardState>>,
     /// Ordered terminal replies waiting for the tty to leave canonical mode.
     /// The reader and frame ticker share the queue lock before taking the writer.
-    pub(crate) terminal_replies: DashMap<String, Mutex<Vec<u8>>>,
+    pub(crate) terminal_replies: DashMap<String, Mutex<PendingReplies>>,
     /// Per-session input line buffers for reconstructing user input from PTY writes.
-    /// Separate DashMap (like kitty_states) to avoid writer lock contention.
+    /// Separate DashMap (not inside PtySession) to avoid writer lock contention.
     pub(crate) input_buffers: DashMap<String, Mutex<crate::input_line_buffer::InputLineBuffer>>,
     /// Serializes guarded automated submissions with raw input and its bookkeeping.
     pub(crate) input_transactions: DashMap<String, Arc<parking_lot::ReentrantMutex<()>>>,
@@ -2240,7 +2368,7 @@ pub struct SessionMaps {
     /// state accumulator). The session-scoped WS handlers subscribe here instead
     /// of the global bus, so a session's events are no longer cloned+filtered by
     /// every other session's WS receiver. Created on-demand when a WS handler
-    /// subscribes; reaped in `cleanup_session`/`tombstone_transient_cleanup`.
+    /// subscribes; reaped in `teardown_session_state`.
     pub(crate) pty_event_channels: DashMap<String, tokio::sync::broadcast::Sender<AppEvent>>,
     /// Sessions whose shell has emitted at least one OSC 133 marker. Presence
     /// here suppresses the Inferred-outcome fallback, since the shell-integration
@@ -2283,6 +2411,8 @@ pub struct AppState {
     pub ws_clients: DashMap<String, Vec<WsClientTx>>,
     pub(crate) webview_unloaded: AtomicBool,
     pub(crate) background_visibility: Mutex<crate::background_mode::hidden::Visibility>,
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) tray_counts: crate::background_mode::tray::TrayCounts,
     /// Cached AppConfig to avoid re-reading from disk on every request
     pub(crate) config: parking_lot::RwLock<crate::config::AppConfig>,
     /// TTL caches for git and GitHub query results
@@ -2326,6 +2456,9 @@ pub struct AppState {
     /// Built by [`build_http_client`] — always with timeouts, never
     /// `reqwest::Client::new()`.
     pub(crate) http_client: reqwest::Client,
+    /// Every outbound provider request goes through it (stories 3136+ move
+    /// the call sites; none has yet).
+    pub(crate) gateway: crate::provider_gateway::ProviderGateway,
     /// Everything GitHub: credentials, the poller, and per-account budgets.
     pub(crate) github: GitHubState,
     /// Shutdown sender for the HTTP server — send () to gracefully stop it.
@@ -2351,6 +2484,8 @@ pub struct AppState {
     pub(crate) app_handle: parking_lot::RwLock<Option<AppHandle>>,
     #[cfg(feature = "desktop")]
     pub(crate) design_mode: tokio::sync::OnceCell<crate::design_mode::manager::DesignModeManager>,
+    /// Generation-owned chat long-polls of the Design Mode extension (headless-capable).
+    pub(crate) design_chat_polls: crate::design_mode::extension_chat::Polls,
     /// Last time the desktop WebView's main JS thread proved it was running.
     /// Read by the diagnostics thread; see `frontend_liveness`.
     pub(crate) frontend_liveness: crate::frontend_liveness::FrontendLiveness,
@@ -2381,7 +2516,7 @@ pub struct AppState {
     pub(crate) log_buffer: Arc<Mutex<crate::app_logger::LogRingBuffer>>,
     /// Broadcast channel for all backend events (SSE, WebSocket, live consumers).
     /// Capacity 256 — lagged receivers get `RecvError::Lagged` and should reconnect.
-    pub(crate) event_bus: tokio::sync::broadcast::Sender<AppEvent>,
+    pub(crate) event_bus: crate::app_event_bus::AppEventBus,
     /// Idle lifetime advertised by a deployed remote daemon.
     pub(crate) remote_survive_secs: Option<u64>,
     pub(crate) remote_update: Option<crate::remote_update::RemoteUpdateState>,
@@ -2487,7 +2622,7 @@ pub struct AppState {
     /// leaves the prompt in place so a child that was blocked on a startup
     /// dialog still receives it when it becomes ready.
     pub(crate) pending_initial_prompts: DashMap<String, PendingInitialPrompt>,
-    pub(crate) launch_transaction_lock: tokio::sync::Mutex<()>,
+    pub(crate) launch_transaction_locks: crate::launch_service::LaunchLocks,
     /// Every managed child (agent spawn or workflow launch) and the first-run
     /// dialogs TUIC answers for it. Other first-run dialogs are reported as waits.
     pub(crate) managed_first_run: DashMap<String, ManagedFirstRun>,
@@ -2579,7 +2714,7 @@ pub struct AppState {
     pub(crate) hot_repo_paths: parking_lot::RwLock<std::collections::HashSet<String>>,
     /// Owns the fixture's data directory through normal drop and panic unwind.
     #[cfg(test)]
-    _test_data_dir: Option<tempfile::TempDir>,
+    _test_data_dir: Option<crate::test_support::SqliteTestDir>,
 }
 
 impl AppState {
@@ -2668,11 +2803,24 @@ impl AppState {
         let _ = self.event_bus.send(event);
     }
 
-    /// Re-read and publish the state of `session_id` when it moved without a PTY
-    /// event of its own (a stall flagged by the silence sweep). The pulse goes
-    /// on the accumulator lane only: it is a no-op for the accumulated state and
-    /// never reaches clients as output activity.
-    pub(crate) fn republish_session_state(&self, session_id: &str) {
+    /// The one publisher for an input of [`Self::session_state_with_shell`]
+    /// written outside the accumulator lane (#3159-eee1).
+    ///
+    /// `agent_state`, `background_work`, `stalled` and the normalized
+    /// `shell_state` are derived at read time from inputs that live outside
+    /// `session_states`: the process-snapshot verdict and its probe, the
+    /// SilenceState native/owned-work flags, the stall tracker, the agent
+    /// identity and the injection queue. Clients see the derived state only
+    /// through `session-state-changed`, which the accumulator publishes when an
+    /// event crosses its lane. So every writer of such an input calls this
+    /// after the write, inside the setter, never at a call site of its own.
+    /// Without it a quiet session keeps its last published state forever.
+    ///
+    /// The pulse goes on the accumulator lane only: it is a no-op for the
+    /// accumulated state and never reaches clients as output activity. The
+    /// publisher's equality check drops a pulse that changed nothing, so a
+    /// spare call costs one snapshot comparison.
+    pub(crate) fn touch_session_inputs(&self, session_id: &str) {
         let event = AppEvent::PtyActivity {
             session_id: session_id.to_string(),
         };
@@ -2833,15 +2981,15 @@ impl AppState {
         if !to_parent {
             return;
         }
-        // Any typed report except progress, or a RESULT or BLOCKED text, is the
-        // report the child owed: TUIC then sends no `child_report` for this task.
-        if msg.report.as_ref().map_or_else(
-            || {
-                let content = msg.content.trim_start();
-                content.starts_with("RESULT") || content.starts_with("BLOCKED")
-            },
-            |r| r.state != crate::agent_report::ReportState::Progress,
-        ) {
+        // Any mail to the parent except a typed progress report is the report
+        // the child owed: TUIC then sends no `child_report` for this task. Real
+        // reports start with `REPORT` or `DECISION NEEDED` as often as with
+        // RESULT or BLOCKED (story 3240), so the text is not parsed.
+        if msg
+            .report
+            .as_ref()
+            .is_none_or(|r| r.state != crate::agent_report::ReportState::Progress)
+        {
             self.child_obligations
                 .entry(msg.from_tuic_session.clone())
                 .or_insert_with(|| {
@@ -3918,6 +4066,7 @@ impl AppState {
         log_buffer: Arc<Mutex<crate::app_logger::LogRingBuffer>>,
     ) -> Self {
         crate::attachments::cleanup_orphans(&data_dir);
+        crate::db::legacy::remove_retired_files(&data_dir);
         let restorable_terminals: dashmap::DashSet<String> =
             crate::config::load_repositories()["repos"]
                 .as_object()
@@ -3934,7 +4083,7 @@ impl AppState {
                 .collect();
         let session_token = config.services.auth.session_token.clone();
         let push_store = crate::push::PushStore::load(&data_dir);
-        let audit_path = data_dir.join("tunnel_audit.db");
+        let audit_path = data_dir.join(crate::db::TUNNEL_AUDIT_DB);
         let tunnel_audit = Arc::new(parking_lot::Mutex::new(
             crate::tunnels::audit::AuditLog::open(&audit_path)
                 .expect("Failed to open tunnel audit DB"),
@@ -3942,6 +4091,17 @@ impl AppState {
         let tunnel_manager = Arc::new(crate::tunnels::manager::TunnelManager::new(
             tunnel_audit.clone(),
         ));
+        let http_client = build_http_client();
+        let gateway = crate::provider_gateway::ProviderGateway::new(
+            http_client.clone(),
+            &data_dir.join(crate::db::PROVIDER_CACHE_DB),
+        );
+        let git_cache = GitCacheState::new();
+        gateway
+            .gateway
+            .set_signal_sink(Arc::new(crate::github::gateway::StatusInvalidator::new(
+                &git_cache,
+            )));
         Self {
             telegram_recent: Default::default(),
             workflow_runtime: Default::default(),
@@ -3956,8 +4116,10 @@ impl AppState {
             ws_clients: DashMap::new(),
             webview_unloaded: AtomicBool::new(false),
             background_visibility: Mutex::new(Default::default()),
+            #[cfg(any(feature = "desktop", test))]
+            tray_counts: Default::default(),
             config: parking_lot::RwLock::new(config),
-            git_cache: GitCacheState::new(),
+            git_cache,
             repo_watchers: DashMap::new(),
             repo_git_fingerprints: DashMap::new(),
             repo_head_targets: DashMap::new(),
@@ -3968,7 +4130,8 @@ impl AppState {
             subagent_map_cache: parking_lot::Mutex::new(Default::default()),
             chat_views: Default::default(),
             mdkb_daemon: crate::mdkb_daemon::create_shared_daemon(),
-            http_client: build_http_client(),
+            http_client,
+            gateway,
             github: GitHubState::default(),
             server_shutdown: parking_lot::Mutex::new(None),
             ipc_started: std::sync::atomic::AtomicBool::new(false),
@@ -3978,6 +4141,7 @@ impl AppState {
             app_handle: parking_lot::RwLock::new(None),
             #[cfg(feature = "desktop")]
             design_mode: tokio::sync::OnceCell::new(),
+            design_chat_polls: Default::default(),
             frontend_liveness: Default::default(),
             webview_boot_url: parking_lot::RwLock::new(None),
             plugin_watchers: DashMap::new(),
@@ -3987,7 +4151,7 @@ impl AppState {
             claude_usage_scan: Default::default(),
             provider_quota: Default::default(),
             log_buffer,
-            event_bus: tokio::sync::broadcast::channel(256).0,
+            event_bus: crate::app_event_bus::AppEventBus::new(256),
             remote_survive_secs: None,
             remote_update: None,
             sse_client_count: AtomicUsize::new(0),
@@ -4019,7 +4183,7 @@ impl AppState {
             pending_injections: DashMap::new(),
             recent_queue_keys: DashMap::new(),
             pending_initial_prompts: DashMap::new(),
-            launch_transaction_lock: tokio::sync::Mutex::new(()),
+            launch_transaction_locks: crate::launch_service::LaunchLocks::default(),
             managed_first_run: DashMap::new(),
             active_agent_waiters: DashMap::new(),
             orchestrator_peers: DashSet::new(),
@@ -4539,6 +4703,8 @@ impl WorktreeStorageSettings {
 
 /// TTL caches for git and GitHub query results, keyed by repo path.
 pub(crate) struct GitCacheState {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fanout_probe: Option<Arc<crate::mcp_http::git_fanout_web::CacheProbe>>,
     worktree_storage_settings: Mutex<WorktreeStorageSettings>,
     pub(crate) repo_info: GitCache<crate::git::RepoInfo>,
     pub(crate) merged_branches: GitCache<Vec<String>>,
@@ -4548,6 +4714,10 @@ pub(crate) struct GitCacheState {
     pub(crate) repo_diff_stats: GitCache<crate::git::RepoDiffStats>,
     pub(crate) branches_detail: GitCache<Vec<crate::git::BranchDetail>>,
     pub(crate) github_status: GitCache<Vec<crate::github::BranchPrStatus>>,
+    /// Repo path -> gateway repo tag of each `github_status` entry, so a write
+    /// the gateway sees can find the entries it made stale. Written only by
+    /// `github_gateway::cache_status`; read by the gateway's signal sink.
+    pub(crate) github_status_repos: Arc<DashMap<String, String>>,
     pub(crate) git_status: GitCache<crate::github::GitHubStatus>,
     pub(crate) worktree_paths: GitCache<crate::worktree::WorktreeInventory>,
     /// Repos explicitly reported NOT_FOUND by GitHub GraphQL.
@@ -4558,7 +4728,8 @@ pub(crate) struct GitCacheState {
     pub(crate) github_repo_access_errors: DashMap<String, crate::github::RepoAccessFailure>,
     /// Settled review-thread totals of PRs with more threads than the batch poll reads, keyed by
     /// "host/owner/name#number". Not a TTL cache: an entry is valid while the PR's `updatedAt` and head
-    /// are unchanged and it is younger than `SETTLED_THREADS_TTL`.
+    /// are unchanged and it is younger than `SETTLED_THREADS_TTL`. Domain cache, not a gateway
+    /// entry: it stores a paged walk's derived totals, validated by `updatedAt` and head.
     pub(crate) settled_review_threads: DashMap<String, SettledReviewThreads>,
     /// Count of entries evicted by TTL expiry (watcher-miss observability).
     /// Shared across all git caches; surfaced in the cpu_watchdog snapshot.
@@ -4569,6 +4740,8 @@ impl GitCacheState {
     pub(crate) fn new() -> Self {
         let ttl_fallbacks = Arc::new(AtomicU64::new(0));
         Self {
+            #[cfg(all(test, target_os = "macos"))]
+            fanout_probe: None,
             worktree_storage_settings: Mutex::new(WorktreeStorageSettings::load()),
             repo_info: build_git_cache(GIT_CACHE_TTL, Arc::clone(&ttl_fallbacks)),
             merged_branches: build_git_cache(GIT_CACHE_TTL, Arc::clone(&ttl_fallbacks)),
@@ -4576,6 +4749,7 @@ impl GitCacheState {
             repo_diff_stats: build_git_cache(GIT_CACHE_TTL, Arc::clone(&ttl_fallbacks)),
             branches_detail: build_git_cache(GIT_CACHE_TTL, Arc::clone(&ttl_fallbacks)),
             github_status: build_git_cache(GITHUB_CACHE_TTL, Arc::clone(&ttl_fallbacks)),
+            github_status_repos: Arc::default(),
             git_status: build_git_cache(GIT_CACHE_TTL, Arc::clone(&ttl_fallbacks)),
             worktree_paths: build_git_cache(GIT_CACHE_TTL, Arc::clone(&ttl_fallbacks)),
             github_repo_cooldown: DashMap::new(),
@@ -4710,7 +4884,9 @@ pub(crate) fn mobile_push_away(window_focused: bool, hid_idle_secs: Option<f64>)
         || hid_idle_secs.is_some_and(|secs| secs.is_finite() && secs >= MOBILE_PUSH_HID_IDLE_SECS)
 }
 
-#[cfg(target_os = "macos")]
+// Unit tests also run without a WindowServer connection. Do not query
+// CoreGraphics there; notification policy tests pass idle durations directly.
+#[cfg(all(target_os = "macos", not(test)))]
 pub(crate) fn hid_idle_seconds() -> Option<f64> {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -4722,7 +4898,7 @@ pub(crate) fn hid_idle_seconds() -> Option<f64> {
     (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), test))]
 pub(crate) fn hid_idle_seconds() -> Option<f64> {
     None
 }
@@ -4793,7 +4969,9 @@ impl AppState {
     pub(crate) fn notify_worktree_removed(&self, payload: WorktreeRemovedPayload) {
         self.invalidate_repo_caches(&payload.repo_path);
         match crate::config::retract_removed_workspace(&payload.repo_path, &payload.workspace_id) {
-            Ok(true) => self.notify_repositories_changed(),
+            Ok(true) => {
+                self.notify_repositories_changed();
+            }
             Ok(false) => {}
             Err(error) => {
                 tracing::error!(source = "config", %error, "Failed to retract removed workspace restore records")
@@ -4839,16 +5017,36 @@ impl AppState {
     /// Announce that `repositories.json` was written, so every other client
     /// re-reads disk instead of overwriting it from a stale baseline.
     ///
+    /// The single announcer for every writer of `repositories.json`: one write
+    /// takes one settings generation, carried by both `repositories-changed` and
+    /// the `repositories_registration` `settings-changed`, so a client reads the
+    /// document once per write and skips the echo of its own save. Returns that
+    /// generation for the writer's reply.
+    ///
     /// Call this only when the save actually changed the document — see
     /// `config::save_repositories_request`. Dual-emitted because there is no
     /// bus-to-window forwarder: the desktop WebView listens on the Tauri event,
     /// browser and PWA clients on the `/events` SSE bus.
-    pub(crate) fn notify_repositories_changed(&self) {
-        let _ = self.event_bus.send(AppEvent::RepositoriesChanged);
-        #[cfg(feature = "desktop")]
-        if let Some(ref app) = *self.app_handle.read() {
-            let _ = app.emit("repositories-changed", serde_json::json!({}));
-        }
+    pub(crate) fn notify_repositories_changed(&self) -> u64 {
+        crate::settings::api::announce(|generation| {
+            let _ = self
+                .event_bus
+                .send(AppEvent::RepositoriesChanged { generation });
+            #[cfg(feature = "desktop")]
+            if let Some(ref app) = *self.app_handle.read() {
+                let _ = app.emit(
+                    "repositories-changed",
+                    serde_json::json!({ "generation": generation }),
+                );
+            }
+            self.publish_settings_changed(crate::settings::changes::SettingsChanged {
+                section: "repositories_registration".to_owned(),
+                generation,
+                persisted: true,
+                applied: true,
+            });
+            generation
+        })
     }
 
     /// Ideas are persisted before either transport is told to reload.
@@ -4880,35 +5078,44 @@ impl AppState {
     /// Default rate limit expiry when no retry_after_ms is provided (120s).
     const RATE_LIMIT_DEFAULT_EXPIRY_MS: u64 = 120_000;
 
+    fn rate_limit_expired(state: &SessionState) -> bool {
+        if !state.rate_limited || state.rate_limit_set_ms == 0 {
+            return false;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let ttl = state
+            .retry_after_ms
+            .unwrap_or(Self::RATE_LIMIT_DEFAULT_EXPIRY_MS);
+        now.saturating_sub(state.rate_limit_set_ms) > ttl
+    }
+
     /// Get a SessionState snapshot with shell_state from the PTY reader's state machine.
     /// Also expires stale rate limits based on retry_after_ms + timestamp.
     pub(crate) fn session_state_with_shell(&self, session_id: &str) -> Option<SessionState> {
-        // Expire stale rate limits in-place before building the snapshot.
-        if let Some(mut entry) = self.session_maps.session_states.get_mut(session_id)
-            && entry.rate_limited
-            && entry.rate_limit_set_ms > 0
-        {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            let ttl = entry
-                .retry_after_ms
-                .unwrap_or(Self::RATE_LIMIT_DEFAULT_EXPIRY_MS);
-            if now.saturating_sub(entry.rate_limit_set_ms) > ttl {
-                entry.rate_limited = false;
-                entry.retry_after_ms = None;
-                entry.rate_limit_set_ms = 0;
-            }
-        }
+        #[cfg(test)]
+        tests_support::SNAPSHOT_ATTEMPTS.with(|count| count.set(count.get() + 1));
         // Clone before consulting SilenceState so no session_states shard guard
         // is held across that mutex. Completion emission uses the inverse order
         // to serialize against a newly submitted input epoch.
-        let mut state = self
-            .session_maps
-            .session_states
-            .get(session_id)
-            .map(|s| s.clone())?;
+        let mut state = {
+            let entry = self.session_maps.session_states.get(session_id)?;
+            if Self::rate_limit_expired(&entry) {
+                drop(entry);
+                let mut entry = self.session_maps.session_states.get_mut(session_id)?;
+                // The rate limit may have changed while switching guards.
+                if Self::rate_limit_expired(&entry) {
+                    entry.rate_limited = false;
+                    entry.retry_after_ms = None;
+                    entry.rate_limit_set_ms = 0;
+                }
+                entry.value().clone()
+            } else {
+                entry.value().clone()
+            }
+        };
         crate::codex_binding::validate_snapshot(self, session_id, &mut state);
         crate::agent_hook_payload::apply(&mut state);
         crate::agent_question::enrich(self, session_id, &mut state);
@@ -4961,7 +5168,9 @@ impl AppState {
         let ego_turn_idle = state.agent_type.as_deref() == Some("ego")
             && state.shell_state.as_deref() == Some("idle");
         // ego's turn ended but it still owns a subagent or background exec:
-        // the agent works, while its composer takes input (#3064-3141).
+        // `background_work` stays published (suspend safety, Background
+        // badge), while the agent state is idle: its composer is ready and
+        // takes input (#3064-3141, #3185-fa22).
         let ego_owned_work = native_authority && ego_turn_idle && native_owned_work;
         let background_work = ego_owned_work
             || (!native_authority
@@ -4988,7 +5197,7 @@ impl AppState {
             Some("awaiting_input".to_string())
         } else if state.agent_error {
             Some("error".to_string())
-        } else if background_work {
+        } else if background_work && !ego_owned_work {
             Some("working".to_string())
         } else if completion_settled {
             Some("completed".to_string())
@@ -5009,6 +5218,7 @@ impl AppState {
         {
             state.abandoned_since_ms = None;
         }
+        state.activity = SessionActivity::of(&state);
         Some(state)
     }
 
@@ -5162,7 +5372,7 @@ impl AppState {
     /// Spawn a background task that subscribes to the event bus and updates
     /// `session_states`. Call once at startup after constructing AppState.
     pub(crate) fn spawn_session_state_accumulator(state: Arc<AppState>) {
-        let mut broadcast_rx = state.event_bus.subscribe();
+        let mut broadcast_rx = state.event_bus.subscribe_shared();
         let mut state_rx = state
             .session_maps
             .session_state_events
@@ -5174,33 +5384,37 @@ impl AppState {
             // Last state published per session, so a repaint that changes nothing
             // publishes nothing. Task-local because this task is the sole writer
             // of `session_states` and therefore the sole source of these pushes.
-            let mut published: HashMap<String, SessionState> = HashMap::new();
+            let mut published: HashMap<String, Arc<SessionState>> = HashMap::new();
             // Waits published without their question text, until the deadline.
             let mut unnamed: HashMap<String, std::time::Instant> = HashMap::new();
+            let mut completion_rechecks = std::collections::HashSet::new();
             let mut recheck = tokio::time::interval(Self::UNNAMED_WAIT_RECHECK);
             recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
-                    _ = recheck.tick(), if !unnamed.is_empty() => {
+                    _ = recheck.tick(), if !unnamed.is_empty() || !completion_rechecks.is_empty() => {
                         let now = std::time::Instant::now();
                         unnamed.retain(|_, deadline| now < *deadline);
-                        let sessions: Vec<String> = unnamed.keys().cloned().collect();
+                        let sessions: std::collections::HashSet<String> = unnamed.keys().chain(completion_rechecks.iter()).cloned().collect();
                         for session_id in sessions {
                             // Same dedup as an event: pushes only if the text landed.
                             Self::publish_session_state_change(
                                 &state,
                                 &AppEvent::PtyActivity { session_id: session_id.clone() },
                                 &mut published,
+                                false,
                             );
+                            Self::track_completion_recheck(&state, &mut completion_rechecks, &session_id);
                             Self::track_unnamed_wait(&mut unnamed, &published, &session_id);
                         }
                     }
                     event = state_rx.recv() => match event {
                         Some(queued) => {
                             Self::apply_session_state_event(&state, &queued.event, queued.parented);
-                            Self::publish_session_state_change(&state, &queued.event, &mut published);
+                            Self::publish_session_state_change(&state, &queued.event, &mut published, queued.parented);
                             if let Some(session_id) = queued.event.pty_session_id() {
                                 Self::track_unnamed_wait(&mut unnamed, &published, session_id);
+                                Self::track_completion_recheck(&state, &mut completion_rechecks, session_id);
                             }
                             // After the apply, not before: the depth counts events the
                             // authoritative state has not absorbed yet, and an event
@@ -5209,10 +5423,10 @@ impl AppState {
                         }
                         None => break,
                     },
-                    event = broadcast_rx.recv() => match event {
+                    event = broadcast_rx.recv() => match event.as_ref().map(|shared| &shared.event) {
                         // PTY-scoped events arrive on the lossless lane above.
                         Ok(event) if event.pty_session_id().is_none() => {
-                            Self::apply_event_to_session_state(&state, &event);
+                            Self::apply_event_to_session_state(&state, event);
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -5223,6 +5437,23 @@ impl AppState {
                 }
             }
         });
+    }
+
+    fn track_completion_recheck(
+        state: &AppState,
+        pending: &mut std::collections::HashSet<String>,
+        id: &str,
+    ) {
+        if state
+            .session_maps
+            .session_states
+            .get(id)
+            .is_some_and(|row| row.completion_cycle.lock().pending.is_some())
+        {
+            pending.insert(id.to_owned());
+        } else {
+            pending.remove(id);
+        }
     }
 
     /// How often a wait published without its question text is re-read.
@@ -5237,7 +5468,7 @@ impl AppState {
     /// row that names it lands later, with no event of its own to push on.
     fn track_unnamed_wait(
         unnamed: &mut HashMap<String, std::time::Instant>,
-        published: &HashMap<String, SessionState>,
+        published: &HashMap<String, Arc<SessionState>>,
         session_id: &str,
     ) {
         let is_unnamed = published.get(session_id).is_some_and(|state| {
@@ -5257,13 +5488,89 @@ impl AppState {
         }
     }
 
+    /// Recount the tray from what was just published, and re-render it only
+    /// when the working/awaiting pair moved. Before the dedup this ran for every
+    /// PTY event and rebuilt every session snapshot on the main thread.
+    fn sync_tray_counts(state: &AppState, published: &HashMap<String, Arc<SessionState>>) {
+        #[cfg(any(feature = "desktop", test))]
+        if state
+            .tray_counts
+            .record(published.values().map(Arc::as_ref))
+        {
+            crate::background_mode::tray::schedule_sync(state);
+        }
+        #[cfg(not(any(feature = "desktop", test)))]
+        let _ = (state, published);
+    }
+
+    /// Compare the plain-shell projection without cloning the session row.
+    /// Any enrichment or lazy expiry falls back to the full projection.
+    fn bell_snapshot_is_current(&self, session_id: &str, published: &SessionState) -> bool {
+        if published.agent_type.is_some() || published.rate_limited {
+            return false;
+        }
+        #[cfg(test)]
+        tests_support::BEFORE_BELL_ROW_CHECK.with(|slot| {
+            if let Some(hook) = slot.take() {
+                hook();
+            }
+        });
+        let Some(silence) = self
+            .session_maps
+            .silence_states
+            .get(session_id)
+            .map(|s| Arc::clone(s.value()))
+        else {
+            return false;
+        };
+        let Some(silence) = silence.try_lock() else {
+            return false;
+        };
+        // SessionClosed evicts the published baseline on this same lane before
+        // another incarnation can reuse the ID. Match the live row, not a revision
+        // updated by only some writers. Follow the submitted-turn lock order.
+        let Some(row) = self.session_maps.session_states.get(session_id) else {
+            return false;
+        };
+        let row_matches = row.agent_type.is_none()
+            && !row.rate_limited
+            && !row.awaiting_input
+            && row.abandoned_since_ms.is_none()
+            && row.codex_binding.is_none()
+            && row.suggested_actions.is_none()
+            && row.current_tool.is_none()
+            && !silence.completion_declared_for_epoch(row.turn_epoch)
+            && row.eq_except_shell_and_queue(published);
+        drop(row);
+        drop(silence);
+        // Match the full projection's row, queue, and raw-shell read order.
+        // Do not hold a row or silence guard across the queue or shell read.
+        if !row_matches
+            || crate::pty::queued_command_count(self, session_id) as u32
+                != published.queued_commands
+        {
+            return false;
+        }
+        let shell = self
+            .session_maps
+            .shell_states
+            .get(session_id)
+            .and_then(|atom| {
+                crate::pty::shell_state_wire(atom.load(std::sync::atomic::Ordering::Relaxed))
+            });
+        shell == published.shell_state.as_deref()
+    }
+
     /// Publish `SessionStateChanged` for the session `event` just mutated, when
     /// the state a client renders actually moved.
     ///
-    /// Called from the accumulator and nowhere else, because only the
-    /// accumulator can see a transition: it owns every write to `session_states`,
-    /// and `session_state_with_shell` folds in the three fields derived at read
-    /// time (`shell_state`, `queued_commands`, `agent_state`). Dedup is
+    /// Called from the accumulator and nowhere else, so pushes for one session
+    /// are ordered. The accumulator does NOT own every input: it writes the
+    /// event-driven fields of `session_states`, while `session_state_with_shell`
+    /// also folds in inputs written elsewhere (process snapshot, background
+    /// probe, SilenceState, stall tracker, agent identity, injection queue).
+    /// Those writers reach this function through [`Self::touch_session_inputs`],
+    /// which queues a `PtyActivity` pulse on the same lane. Dedup is
     /// `SessionState`'s `PartialEq`, which excludes `last_activity_ms` — the one
     /// field a silent repaint does move.
     ///
@@ -5273,25 +5580,74 @@ impl AppState {
     fn publish_session_state_change(
         state: &Arc<AppState>,
         event: &AppEvent,
-        published: &mut HashMap<String, SessionState>,
+        published: &mut HashMap<String, Arc<SessionState>>,
+        parented: bool,
     ) {
         let Some(session_id) = event.pty_session_id() else {
             return;
         };
-        #[cfg(feature = "desktop")]
-        if let Some(app) = state.app_handle.read().as_ref() {
-            crate::background_mode::tray::desktop::schedule_sync(app);
+        if matches!(event, AppEvent::PtyBell { .. })
+            && published
+                .get(session_id)
+                .is_some_and(|previous| state.bell_snapshot_is_current(session_id, previous))
+        {
+            return;
         }
-        let Some(current) = state.session_state_with_shell(session_id) else {
+        let Some(mut current) = state.session_state_with_shell(session_id) else {
             // The row is gone (`SessionClosed`). Drop the baseline too: a reused
             // id must not be deduped against the state of a dead session.
-            published.remove(session_id);
+            if published.remove(session_id).is_some() {
+                Self::sync_tray_counts(state, published);
+            }
             return;
         };
-        if published.get(session_id) == Some(&current) {
+        let cycle = Arc::clone(&current.completion_cycle);
+        let receipt = cycle
+            .lock()
+            .observe(&current, event, parented, tokio::time::Instant::now());
+        if let Some((duration_ms, parented)) = receipt {
+            let muted = parented
+                && crate::config::load_notification_config_in(&state.data_dir)
+                    .silence_remote_completions;
+            let sequence = current
+                .completion
+                .map_or(1, |old| old.sequence.saturating_add(1));
+            let completion = SessionCompletion {
+                sequence,
+                duration_ms,
+                muted,
+            };
+            let focused = state
+                .desktop_window_focused
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let push = !muted
+                && Self::mobile_push_ready(state)
+                && mobile_push_away(focused, if focused { hid_idle_seconds() } else { None });
+            let mut send = false;
+            if let Some(mut row) = state.session_maps.session_states.get_mut(session_id) {
+                row.completion = Some(completion);
+                current.completion = Some(completion);
+                let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                send = crate::push::reserve_push_slot(&mut row.last_push_ms, now_ms, push);
+            }
+            if send {
+                Self::send_mobile_push(state, session_id, "completed");
+            }
+            crate::timeline::record_agent_finished(state, session_id, duration_ms);
+        }
+        #[cfg(test)]
+        tests_support::AFTER_SNAPSHOT_CAPTURE.with(|slot| {
+            let hook = slot.take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
+        if published.get(session_id).map(Arc::as_ref) == Some(&current) {
             return;
         }
-        published.insert(session_id.to_string(), current.clone());
+        let current = Arc::new(current);
+        published.insert(session_id.to_string(), Arc::clone(&current));
+        Self::sync_tray_counts(state, published);
         // Dual-emit. Nothing forwards the bus to the desktop window, so the
         // window listener is fed here and the bus feeds `/events` SSE — the
         // IPC/HTTP parity rule in AGENTS.md. Both carry the same payload.
@@ -5304,7 +5660,7 @@ impl AppState {
         }
         let _ = state.event_bus.send(AppEvent::SessionStateChanged {
             session_id: session_id.to_string(),
-            state: Box::new(current),
+            state: current,
         });
     }
 
@@ -5366,7 +5722,7 @@ impl AppState {
     /// A blocked confirmation is the reason this is not private to session events:
     /// a human who is away from the machine learns about it only through push.
     pub(crate) fn send_mobile_push_url(state: &Arc<AppState>, url: String, body: &str) {
-        let config = state.config.read().clone();
+        let push_config = state.config.read().services.push.clone();
         let subs = state.push_store.list();
         let http_client = state.http_client.clone();
         let push_state = Arc::clone(state);
@@ -5374,7 +5730,7 @@ impl AppState {
         tokio::spawn(async move {
             let result = crate::push::send_push_batch(
                 subs,
-                &config,
+                &push_config,
                 &http_client,
                 "TUICommander",
                 &body,
@@ -5462,6 +5818,13 @@ impl AppState {
             }
             AppEvent::PtyParsed { session_id, parsed } => {
                 let event_type = parsed.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                // The exit path emits PtyParsed after SessionClosed removed the row;
+                // creating one here would leave a ghost nothing reaps (review #100).
+                if state.session_maps.pending_exits.contains(session_id)
+                    && !state.session_maps.session_states.contains_key(session_id)
+                {
+                    return;
+                }
                 let event_turn_epoch = parsed.get("_turn_epoch").and_then(|v| v.as_u64());
 
                 // Collect push notification data outside the DashMap lock
@@ -5724,6 +6087,20 @@ impl AppState {
                             .and_then(|t| t.as_str())
                             .map(|t| t.to_string());
                     }
+                    "tool-error" => {
+                        s.last_error = parsed
+                            .get("matched_text")
+                            .and_then(|t| t.as_str())
+                            .map(|t| t.to_string());
+                    }
+                    "usage-exhausted" => {
+                        let mut msg = "Usage limit reached".to_string();
+                        if let Some(reset) = parsed.get("reset_time").and_then(|t| t.as_str()) {
+                            msg.push_str(", resets ");
+                            msg.push_str(reset);
+                        }
+                        s.last_error = Some(msg);
+                    }
                     "status-line" => {
                         // Agent is working — clear error/rate-limit/suggest/question.
                         // Keep slash_menu_items — the agent's status line can tick
@@ -5925,15 +6302,6 @@ impl AppState {
                     session.agent_error = false;
                 }
                 crate::codex_binding::revoke(state, session_id);
-                let push_ready = Self::session_push_ready(state, parented);
-                let window_focused = state
-                    .desktop_window_focused
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let desktop_away = mobile_push_away(
-                    window_focused,
-                    if window_focused { hid_idle_seconds() } else { None },
-                );
-                let mut should_push = false;
                 {
                     let mut entry = state
                         .session_maps
@@ -5952,17 +6320,6 @@ impl AppState {
                     entry.active_sub_tasks = 0;
                     entry.choice_prompt = None;
                     entry.last_activity_ms = now_ms;
-                    // Completion and questions share the same per-session window.
-                    if crate::push::reserve_push_slot(
-                        &mut entry.last_push_ms,
-                        now_ms,
-                        push_ready && desktop_away,
-                    ) {
-                        should_push = true;
-                    }
-                }
-                if should_push {
-                    Self::send_mobile_push(state, session_id, "completed");
                 }
             }
             // Global events don't affect per-session state
@@ -5977,11 +6334,13 @@ impl AppState {
             | AppEvent::McpConfirmResolved { .. }
             | AppEvent::AiChatSelectionChanged
             | AppEvent::OpenMarkdownTabsChanged
+            | AppEvent::BrowserTab { .. }
+            | AppEvent::BrowserTabOpened { .. }
             | AppEvent::SettingsChanged(_)
             | AppEvent::ProviderQuotaChanged(_)
             | AppEvent::ProviderQuotaBindingChanged(_)
             | AppEvent::IdeasChanged
-            | AppEvent::RepositoriesChanged
+            | AppEvent::RepositoriesChanged { .. }
             | AppEvent::DirChanged { .. }
             | AppEvent::SessionWorktreeDeclared { .. }
             | AppEvent::WorktreeCreated { .. }
@@ -6103,9 +6462,49 @@ pub(crate) struct AgentConfig {
 pub(crate) mod tests_support {
     use super::*;
 
+    thread_local! {
+        pub(super) static SNAPSHOT_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static AFTER_SNAPSHOT_CAPTURE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+        pub(super) static BEFORE_BELL_ROW_CHECK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
     /// Replay the production accumulator synchronously, without scheduling races.
     pub(crate) fn apply_replay_event(state: &Arc<AppState>, event: &AppEvent) {
         AppState::apply_event_to_session_state(state, event);
+    }
+
+    /// The accumulator loop for one state: apply each event, then publish what
+    /// moved, against a baseline that lives as long as the replay.
+    pub(crate) struct AccumulatorReplay {
+        state: Arc<AppState>,
+        pub(super) published: HashMap<String, Arc<SessionState>>,
+    }
+
+    impl AccumulatorReplay {
+        pub(crate) fn new(state: &Arc<AppState>) -> Self {
+            Self {
+                state: Arc::clone(state),
+                published: HashMap::new(),
+            }
+        }
+
+        pub(crate) fn state(&self) -> Arc<AppState> {
+            Arc::clone(&self.state)
+        }
+
+        pub(crate) fn event(&mut self, event: &AppEvent) {
+            AppState::apply_event_to_session_state(&self.state, event);
+            AppState::publish_session_state_change(
+                &self.state,
+                event,
+                &mut self.published,
+                self.state.event_is_parented(event),
+            );
+        }
+
+        pub(crate) fn has_published_baseline(&self, session_id: &str) -> bool {
+            self.published.contains_key(session_id)
+        }
     }
 
     /// A live `sessions` entry backed by a real PTY. `live_pty_for_peer` filters on
@@ -6148,7 +6547,6 @@ pub(crate) mod tests_support {
 
     /// Give a live test session a working directory, which is what the alias
     /// prefix is derived from.
-    #[cfg(unix)]
     pub fn set_session_cwd(state: &AppState, session_id: &str, cwd: &str) {
         state
             .session_maps
@@ -6165,14 +6563,16 @@ pub(crate) mod tests_support {
 
     pub fn make_test_app_state_in(root: &std::path::Path) -> AppState {
         // Unique data dir per call: AppState::new eagerly opens
-        // `data_dir/tunnel_audit.db`, so a shared path makes parallel tests
+        // `data_dir/tunnel_audit.sqlite3`, so a shared path makes parallel tests
         // collide on the SQLite file (concurrent opens → SQLITE_BUSY
         // "database is locked"). The guard keeps every DB isolated and
         // removes it when the state drops, including during panic unwind.
-        let data_guard = tempfile::Builder::new()
-            .prefix("test-tuic-data-")
-            .tempdir_in(root)
-            .expect("create test AppState data dir");
+        let data_guard = crate::test_support::SqliteTestDir::new(
+            tempfile::Builder::new()
+                .prefix("test-tuic-data-")
+                .tempdir_in(root)
+                .expect("create test AppState data dir"),
+        );
         let data_dir = data_guard.path().to_path_buf();
         let log_buffer = Arc::new(parking_lot::Mutex::new(
             crate::app_logger::LogRingBuffer::new(crate::app_logger::LOG_RING_CAPACITY),
@@ -6304,6 +6704,110 @@ mod worktree_event_payloads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Catches: the shared toast changes a wire field/name or publishes twice to the bus.
+    #[test]
+    fn notify_user_preserves_toast_wire_shape_and_single_delivery() {
+        let state = tests_support::make_test_app_state();
+        let mut bus = state.event_bus.subscribe();
+        for origin in [None, Some("/repo".to_owned())] {
+            notify_user(
+                &state,
+                AppEvent::McpToast {
+                    title: "Build finished".into(),
+                    message: Some("Ready".into()),
+                    level: "success".into(),
+                    sound: Some("task-complete".into()),
+                    urgency: "urgent".into(),
+                    origin_repo_path: origin.clone(),
+                    origin_session_id: origin.as_ref().map(|_| "terminal-1".into()),
+                },
+            );
+            let event = bus.try_recv().expect("one toast on the bus");
+            let envelope = serde_json::to_value(&event).unwrap();
+            assert_eq!(
+                crate::mcp_http::sse_routes::event_payload_for_test(&event),
+                envelope["payload"]
+            );
+            assert_eq!(
+                envelope,
+                serde_json::json!({
+                    "event": "mcp-toast",
+                    "payload": {
+                        "title": "Build finished",
+                        "message": "Ready",
+                        "level": "success",
+                        "sound": "task-complete",
+                        "urgency": "urgent",
+                        "origin_repo_path": origin,
+                        "origin_session_id": origin.as_ref().map(|_| "terminal-1"),
+                    }
+                })
+            );
+            assert!(bus.try_recv().is_err(), "toast must not be duplicated");
+        }
+    }
+
+    // Catches: the tray sync scheduled before the dedup, once per PTY event, so
+    // every repaint of a working agent posts a full tray rebuild to the main thread.
+    #[test]
+    fn tray_sync_is_scheduled_only_when_counts_change() {
+        use std::sync::atomic::Ordering;
+        let state = Arc::new(tests_support::make_test_app_state());
+        let mut replay = tests_support::AccumulatorReplay::new(&state);
+        replay.event(&AppEvent::SessionCreated {
+            tuic_session: None,
+            session_id: "s1".into(),
+            cwd: None,
+            agent_type: Some("codex".into()),
+            display_name: None,
+            parent_session: None,
+        });
+        state.session_maps.shell_states.insert(
+            "s1".into(),
+            std::sync::atomic::AtomicU8::new(crate::pty::SHELL_BUSY),
+        );
+        replay.event(&AppEvent::PtyActivity {
+            session_id: "s1".into(),
+        });
+        assert_eq!(
+            state
+                .session_state_with_shell("s1")
+                .unwrap()
+                .agent_state
+                .as_deref(),
+            Some("working")
+        );
+        let scheduled = || state.tray_counts.scheduled.load(Ordering::Relaxed);
+        let before = scheduled();
+        for _ in 0..50 {
+            replay.event(&AppEvent::PtyActivity {
+                session_id: "s1".into(),
+            });
+        }
+        assert_eq!(
+            scheduled(),
+            before,
+            "unchanged counts scheduled a tray sync"
+        );
+        replay.event(&AppEvent::PtyParsed {
+            session_id: "s1".into(),
+            parsed: serde_json::json!({
+                "type": "question", "prompt_text": "Allow this command?", "confident": true
+            })
+            .into(),
+        });
+        assert_eq!(scheduled(), before + 1, "working → awaiting must sync once");
+        replay.event(&AppEvent::SessionClosed {
+            session_id: "s1".into(),
+            reason: "test".into(),
+        });
+        assert_eq!(
+            scheduled(),
+            before + 2,
+            "closing the session must sync once"
+        );
+    }
 
     fn make_msg(id: &str) -> AgentMessage {
         AgentMessage {
@@ -7760,8 +8264,8 @@ mod tests {
             parsed: Arc::clone(&parsed),
         });
 
-        for rx in [&mut rx_session, &mut rx_bus] {
-            match rx.try_recv() {
+        for received in [rx_session.try_recv(), rx_bus.try_recv()] {
+            match received {
                 Ok(AppEvent::PtyParsed { parsed: got, .. }) => assert!(
                     Arc::ptr_eq(&parsed, &got),
                     "every lane must share the payload, not copy it"
@@ -7788,7 +8292,7 @@ mod tests {
             session_id: "s".to_string(),
             reason: "process_exit".to_string(),
         });
-        // Simulate cleanup_session/tombstone_transient_cleanup dropping the sender.
+        // Simulate teardown_session_state dropping the sender.
         state.session_maps.pty_event_channels.remove("s");
 
         match rx.recv().await {
@@ -8555,6 +9059,21 @@ mod tests {
         assert_eq!(buf.push("\u{FF}".as_bytes()), "\u{FF}"); // 0xC3 0xBF is valid UTF-8 (ÿ)
     }
 
+    // Catches: replacing an incomplete trailing scalar after encountering malformed UTF-8.
+    #[test]
+    fn test_utf8_buffer_preserves_split_scalar_after_invalid_byte() {
+        let input = b"ok\xff\xe2\x82\xac";
+        let (first_read, second_read) = input.split_at(5);
+        let mut buf = Utf8ReadBuffer::new();
+
+        let mut output = buf.push(first_read);
+        assert_eq!(output, "ok\u{FFFD}");
+        output.push_str(&buf.push(second_read));
+        output.push_str(&buf.flush());
+
+        assert_eq!(output, String::from_utf8_lossy(input));
+    }
+
     #[test]
     fn test_utf8_buffer_large_binary_no_stack_overflow() {
         // Regression: the old recursive push() recursed once per invalid byte, so a
@@ -8764,6 +9283,59 @@ mod tests {
         assert_eq!(rb.total_written(), 3);
         rb.write(b"defghij");
         assert_eq!(rb.total_written(), 10);
+    }
+
+    // Catches dropped, duplicated, or prematurely emitted bytes when the two
+    // PTY read buffers hand off text across UTF-8, CSI, and OSC boundaries.
+    #[test]
+    fn pty_read_buffers_preserve_complete_stream_and_read_boundaries() {
+        fn check<'a>(reads: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) {
+            let mut utf8 = Utf8ReadBuffer::new();
+            let mut escape = EscapeAwareBuffer::new();
+            for (index, (input, expected)) in reads.into_iter().enumerate() {
+                let valid = utf8.push(input);
+                let emitted = escape.push(&valid);
+                assert_eq!(emitted.as_bytes(), expected, "output at read {index}");
+            }
+            assert!(utf8.flush().is_empty(), "unexpected UTF-8 tail at EOF");
+            assert!(escape.flush().is_empty(), "unexpected escape tail at EOF");
+        }
+
+        let ascii = b"0123456789abcdef\r\n".repeat(128 * 1024);
+        check(ascii.chunks(64 * 1024).map(|chunk| (chunk, chunk)));
+
+        let cycle: [(&[u8], &[u8]); 4] = [
+            (b"start \xf0\x9f", b"start "),
+            (b"\x98\x80\x1b[3", "😀".as_bytes()),
+            (b"1mred\x1b]0;Title", b"\x1b[31mred"),
+            (b"\x07end\r\n", b"\x1b]0;Title\x07end\r\n"),
+        ];
+        check((0..128).flat_map(|_| cycle));
+
+        // EOF cuts off an OSC and a UTF-8 scalar inside its payload. Neither
+        // tail may escape early, and the replacement belongs after the title.
+        let mut utf8 = Utf8ReadBuffer::new();
+        let mut escape = EscapeAwareBuffer::new();
+        let valid = utf8.push(b"start \x1b]0;Title\xf0\x9f");
+        assert_eq!(escape.push(&valid), "start ");
+        let utf8_tail = utf8.flush();
+        assert_eq!(utf8_tail, "\u{FFFD}");
+        assert_eq!(escape.push(&utf8_tail), "");
+        assert_eq!(escape.flush(), "\x1b]0;Title\u{FFFD}");
+        assert!(utf8.flush().is_empty(), "UTF-8 tail emitted twice");
+        assert!(escape.flush().is_empty(), "escape tail emitted twice");
+    }
+
+    // Catches the reader path copying every safe chunk again: with no carried
+    // tail, a chunk of complete sequences must come back in its own allocation.
+    #[test]
+    fn escape_buffer_returns_safe_owned_chunk_without_copying() {
+        let mut escape = EscapeAwareBuffer::new();
+        let chunk = String::from("\x1b[31mred\x1b[0m plain\r\n");
+        let ptr = chunk.as_ptr();
+        let emitted = escape.push(chunk);
+        assert_eq!(emitted, "\x1b[31mred\x1b[0m plain\r\n");
+        assert_eq!(emitted.as_ptr(), ptr, "safe chunk was copied");
     }
 
     // --- EscapeAwareBuffer tests ---
@@ -9090,211 +9662,6 @@ mod tests {
         assert!(state.git_cache.repo_info.get("/repo/b").is_some());
     }
 
-    // --- KittyKeyboardState tests ---
-
-    #[test]
-    fn test_kitty_state_default_flags_zero() {
-        let state = KittyKeyboardState::new();
-        assert_eq!(state.current_flags(), 0);
-    }
-
-    #[test]
-    fn test_kitty_state_push_sets_flags() {
-        let mut state = KittyKeyboardState::new();
-        state.push(1);
-        assert_eq!(state.current_flags(), 1);
-    }
-
-    #[test]
-    fn test_kitty_state_push_pop_stack() {
-        let mut state = KittyKeyboardState::new();
-        state.push(1);
-        state.push(3);
-        assert_eq!(state.current_flags(), 3);
-        state.pop();
-        assert_eq!(state.current_flags(), 1);
-        state.pop();
-        assert_eq!(state.current_flags(), 0);
-    }
-
-    #[test]
-    fn test_kitty_state_pop_underflow_safe() {
-        let mut state = KittyKeyboardState::new();
-        state.pop(); // Should not panic
-        assert_eq!(state.current_flags(), 0);
-        state.pop(); // Still safe
-        assert_eq!(state.current_flags(), 0);
-    }
-
-    // --- strip_kitty_sequences tests ---
-
-    #[test]
-    fn test_strip_kitty_plain_text_passthrough() {
-        let (out, actions) = strip_kitty_sequences("hello world");
-        assert_eq!(out, "hello world");
-        assert_eq!(actions, [] as [crate::state::KittyAction; 0]);
-    }
-
-    #[test]
-    fn test_strip_kitty_push_single_digit() {
-        let (out, actions) = strip_kitty_sequences("\x1b[>1u");
-        assert_eq!(out, "");
-        assert_eq!(actions, vec![KittyAction::Push(1)]);
-    }
-
-    #[test]
-    fn test_strip_kitty_push_multi_digit() {
-        let (out, actions) = strip_kitty_sequences("\x1b[>15u");
-        assert_eq!(out, "");
-        assert_eq!(actions, vec![KittyAction::Push(15)]);
-    }
-
-    #[test]
-    fn test_strip_kitty_pop() {
-        let (out, actions) = strip_kitty_sequences("\x1b[<u");
-        assert_eq!(out, "");
-        assert_eq!(actions, vec![KittyAction::Pop]);
-    }
-
-    #[test]
-    fn test_strip_kitty_query() {
-        let (out, actions) = strip_kitty_sequences("\x1b[?u");
-        assert_eq!(out, "");
-        assert_eq!(actions, vec![KittyAction::Query]);
-    }
-
-    #[test]
-    fn test_strip_kitty_embedded_in_text() {
-        let (out, actions) = strip_kitty_sequences("before\x1b[>1uafter");
-        assert_eq!(out, "beforeafter");
-        assert_eq!(actions, vec![KittyAction::Push(1)]);
-    }
-
-    #[test]
-    fn test_strip_kitty_multiple_actions() {
-        let (out, actions) = strip_kitty_sequences("\x1b[>1u\x1b[?u\x1b[<u");
-        assert_eq!(out, "");
-        assert_eq!(
-            actions,
-            vec![KittyAction::Push(1), KittyAction::Query, KittyAction::Pop,]
-        );
-    }
-
-    #[test]
-    fn test_strip_kitty_sgr_mouse_passthrough() {
-        // SGR mouse: ESC [ < 0 ; 35 ; 16 M — starts with ESC[< but next byte is digit, not 'u'
-        let input = "\x1b[<0;35;16M";
-        let (out, actions) = strip_kitty_sequences(input);
-        assert_eq!(out, input);
-        assert_eq!(actions, [] as [crate::state::KittyAction; 0]);
-    }
-
-    #[test]
-    fn test_strip_kitty_dec_private_mode_passthrough() {
-        // DEC private mode: ESC [ ? 1049 h — starts with ESC[? but next byte is digit, not 'u'
-        let input = "\x1b[?1049h";
-        let (out, actions) = strip_kitty_sequences(input);
-        assert_eq!(out, input);
-        assert_eq!(actions, [] as [crate::state::KittyAction; 0]);
-    }
-
-    #[test]
-    fn test_strip_kitty_normal_csi_passthrough() {
-        // Normal CSI (SGR color): should pass through unchanged
-        let input = "\x1b[31mRed\x1b[0m";
-        let (out, actions) = strip_kitty_sequences(input);
-        assert_eq!(out, input);
-        assert_eq!(actions, [] as [crate::state::KittyAction; 0]);
-    }
-
-    #[test]
-    fn test_strip_kitty_fast_path_no_trigger() {
-        // No ESC[> or ESC[< or ESC[? — should take fast path
-        let input = "\x1b[31m\x1b[0mhello";
-        let (out, actions) = strip_kitty_sequences(input);
-        assert_eq!(out, input);
-        assert_eq!(actions, [] as [crate::state::KittyAction; 0]);
-    }
-
-    #[test]
-    fn test_strip_kitty_push_zero_flags() {
-        let (out, actions) = strip_kitty_sequences("\x1b[>0u");
-        assert_eq!(out, "");
-        assert_eq!(actions, vec![KittyAction::Push(0)]);
-    }
-
-    #[test]
-    fn test_strip_kitty_incomplete_push_no_digits() {
-        // ESC [ > u (no digits) — not a valid push, should pass through
-        let input = "\x1b[>u";
-        let (out, actions) = strip_kitty_sequences(input);
-        // The ESC is emitted, then [>u follows as normal text
-        assert_eq!(out, input);
-        assert_eq!(actions, [] as [crate::state::KittyAction; 0]);
-    }
-
-    #[test]
-    fn test_strip_kitty_preserves_utf8_box_drawing() {
-        // Box-drawing chars (╭│╰) are 3-byte UTF-8 — must not be corrupted
-        let input = "╭──────╮\n│ hello │\n╰──────╯";
-        let (out, actions) = strip_kitty_sequences(input);
-        assert_eq!(out, input);
-        assert_eq!(actions, [] as [crate::state::KittyAction; 0]);
-    }
-
-    #[test]
-    fn test_strip_kitty_utf8_mixed_with_sequences() {
-        // Kitty sequence embedded between multi-byte UTF-8 text
-        let input = "╭──╮\x1b[>1u╰──╯";
-        let (out, actions) = strip_kitty_sequences(input);
-        assert_eq!(out, "╭──╮╰──╯");
-        assert_eq!(actions, vec![KittyAction::Push(1)]);
-    }
-
-    #[test]
-    fn test_strip_kitty_emoji_passthrough() {
-        let input = "🦀 hello \x1b[?u 🎉";
-        let (out, actions) = strip_kitty_sequences(input);
-        assert_eq!(out, "🦀 hello  🎉");
-        assert_eq!(actions, vec![KittyAction::Query]);
-    }
-
-    #[test]
-    fn test_strip_kitty_cjk_passthrough() {
-        let input = "漢字\x1b[<u日本語";
-        let (out, actions) = strip_kitty_sequences(input);
-        assert_eq!(out, "漢字日本語");
-        assert_eq!(actions, vec![KittyAction::Pop]);
-    }
-
-    #[test]
-    fn test_strip_kitty_fast_path_returns_borrowed() {
-        use std::borrow::Cow;
-        let input = "hello world";
-        let (out, actions) = strip_kitty_sequences(input);
-        assert_eq!(actions, [] as [crate::state::KittyAction; 0]);
-        assert!(
-            matches!(out, Cow::Borrowed(_)),
-            "fast path should return Cow::Borrowed"
-        );
-        assert_eq!(&*out, input);
-    }
-
-    #[test]
-    fn test_strip_kitty_slow_path_returns_owned() {
-        use std::borrow::Cow;
-        let input = "before\x1b[>1uafter";
-        let (out, actions) = strip_kitty_sequences(input);
-        assert_ne!(actions, [] as [crate::state::KittyAction; 0]);
-        assert!(
-            matches!(out, Cow::Owned(_)),
-            "slow path should return Cow::Owned"
-        );
-        assert_eq!(&*out, "beforeafter");
-    }
-
-    /// Catches: ego children or the turn outcome never reaching the session
-    /// snapshot, raising awaiting, or surviving the process exit.
     #[test]
     fn native_children_and_outcome_accumulate_and_clear_on_exit() {
         let state = fresh_state();
@@ -9630,6 +9997,221 @@ mod tests {
         assert_eq!(snapshot.active_sub_tasks, 0);
     }
 
+    /// Catches: a projection that recombines the raw shell atom with the agent
+    /// state (an idle agent with busy shell output shown as working), and an
+    /// activity value that never reaches the wire payload (#3281-3a0d).
+    #[test]
+    fn activity_decides_an_agent_from_agent_state_and_reaches_the_wire() {
+        let agent = |agent_state: &str, shell: &str| SessionState {
+            agent_type: Some(Arc::from("claude")),
+            agent_state: Some(agent_state.into()),
+            shell_state: Some(shell.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            SessionActivity::of(&agent("idle", "busy")),
+            SessionActivity::Idle
+        );
+        assert_eq!(
+            SessionActivity::of(&SessionState {
+                rate_limited: true,
+                ..agent("idle", "idle")
+            }),
+            SessionActivity::Idle
+        );
+        assert_eq!(
+            SessionActivity::of(&SessionState {
+                background_work: true,
+                ..agent("working", "idle")
+            }),
+            SessionActivity::Background
+        );
+        // Catches: an ego whose turn ended with 8 background tasks still running
+        // shown idle, then Delivered, because only a working agent state could
+        // become Background.
+        for settled in ["idle", "completed"] {
+            assert_eq!(
+                SessionActivity::of(&SessionState {
+                    background_work: true,
+                    agent_type: Some(Arc::from("ego")),
+                    ..agent(settled, "idle")
+                }),
+                SessionActivity::Background,
+                "{settled}"
+            );
+        }
+        let shell = SessionState {
+            shell_state: Some("busy".into()),
+            ..Default::default()
+        };
+        assert_eq!(SessionActivity::of(&shell), SessionActivity::Busy);
+
+        let state = fresh_state();
+        apply(
+            &state,
+            &make_parsed(
+                "api-error",
+                serde_json::json!({ "matched_text": "authentication failed" }),
+            ),
+        );
+        let snapshot = state.session_state_with_shell("s1").unwrap();
+        assert_eq!(snapshot.activity, SessionActivity::Error);
+        let wire = session_state_payload("s1", &snapshot);
+        assert_eq!(wire["state"]["activity"], "error");
+    }
+
+    /// The one completion definition (#3281-3a0d). Catches: a receipt during the
+    /// turn or before the agent settle, a second receipt for one turn, a receipt
+    /// after a settle that the agent cancelled by resuming, a question counted as
+    /// done, a lost receipt when the process exits, and a shell prompt redraw
+    /// counted as work.
+    #[test]
+    fn completion_cycle_issues_one_receipt_per_work_cycle() {
+        use SessionActivity::{Busy, Idle, Question, Unknown};
+        let t0 = tokio::time::Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let agent = |activity| SessionState {
+            agent_type: Some(Arc::from("claude")),
+            activity,
+            ..Default::default()
+        };
+        let tick = AppEvent::PtyActivity {
+            session_id: "s1".into(),
+        };
+        let exit = AppEvent::PtyExit {
+            session_id: "s1".into(),
+        };
+        let mut cycle = CompletionCycle::default();
+        let mut see = |state: SessionState, event: &AppEvent, secs| {
+            cycle.observe(&state, event, false, at(secs))
+        };
+
+        // A 6 s turn settles 10 s after it goes idle, once.
+        assert_eq!(see(agent(Busy), &tick, 0), None);
+        assert_eq!(see(agent(Idle), &tick, 6), None);
+        assert_eq!(see(agent(Idle), &tick, 15), None);
+        assert_eq!(see(agent(Idle), &tick, 16), Some((6_000, false)));
+        assert_eq!(see(agent(Idle), &tick, 30), None);
+
+        // Resuming inside the settle cancels it; the short rest is below threshold.
+        see(agent(Busy), &tick, 40);
+        see(agent(Idle), &tick, 46);
+        assert_eq!(see(agent(Busy), &tick, 50), None);
+        see(agent(Idle), &tick, 52);
+        assert_eq!(see(agent(Idle), &tick, 70), None);
+
+        // A question ends the cycle without a completion.
+        see(agent(Busy), &tick, 100);
+        see(agent(Question), &tick, 110);
+        assert_eq!(see(agent(Idle), &tick, 130), None);
+
+        // Exit delivers a pending turn at once.
+        see(agent(Busy), &tick, 200);
+        see(agent(Idle), &tick, 207);
+        assert_eq!(see(agent(Unknown), &exit, 208), Some((7_000, false)));
+
+        // A shell with OSC 133 counts only a cycle that ran a command.
+        let shell = |activity| SessionState {
+            activity,
+            ..Default::default()
+        };
+        let osc = |marker: &str| AppEvent::PtyOsc133 {
+            session_id: "s1".into(),
+            marker: marker.into(),
+            line: 0,
+            exit_code: None,
+        };
+        let mut shell_cycle = CompletionCycle::default();
+        let mut run = |state: SessionState, event: &AppEvent, secs| {
+            shell_cycle.observe(&state, event, false, at(secs))
+        };
+        run(shell(Idle), &osc("C"), 300);
+        run(shell(Busy), &tick, 300);
+        run(shell(Idle), &osc("D"), 306);
+        assert_eq!(run(shell(Idle), &tick, 307), Some((6_000, false)));
+        run(shell(Busy), &tick, 400);
+        run(shell(Idle), &tick, 410);
+        assert_eq!(run(shell(Idle), &tick, 420), None, "redraw is not work");
+    }
+
+    /// Catches: a receipt that never reaches the published snapshot and its wire
+    /// payload, or a repeated exit that issues a second receipt.
+    #[test]
+    fn completion_receipt_reaches_the_published_snapshot_once() {
+        let state = fresh_state();
+        state
+            .session_maps
+            .session_states
+            .get_mut("s1")
+            .unwrap()
+            .completion_cycle
+            .lock()
+            .started = Some(tokio::time::Instant::now() - Duration::from_secs(6));
+        let mut replay = tests_support::AccumulatorReplay::new(&state);
+        let mut bus = state.event_bus.subscribe();
+        let exit = AppEvent::PtyExit {
+            session_id: "s1".into(),
+        };
+        replay.event(&exit);
+        let Ok(AppEvent::SessionStateChanged {
+            state: published, ..
+        }) = bus.try_recv()
+        else {
+            panic!("expected a session-state update");
+        };
+        let completion = published.completion.expect("completion receipt");
+        assert_eq!(completion.sequence, 1);
+        assert!(completion.duration_ms >= 6_000);
+        assert!(!completion.muted);
+        let wire = session_state_payload("s1", &published);
+        assert_eq!(wire["state"]["completion"]["sequence"], 1);
+
+        replay.event(&exit);
+        let again = state.session_state_with_shell("s1").unwrap();
+        assert_eq!(again.completion.map(|c| c.sequence), Some(1));
+    }
+
+    /// Catches: tool-error and usage-exhausted stay frontend-only, so the next
+    /// backend snapshot erases the red dot and remote clients never see it.
+    #[test]
+    fn tool_error_and_usage_exhausted_set_last_error_until_status_line() {
+        for (kind, payload, expected) in [
+            (
+                "tool-error",
+                serde_json::json!({ "matched_text": "Error: tool failed" }),
+                "Error: tool failed",
+            ),
+            (
+                "usage-exhausted",
+                serde_json::json!({ "reset_time": "3pm" }),
+                "Usage limit reached, resets 3pm",
+            ),
+            (
+                "usage-exhausted",
+                serde_json::json!({ "reset_time": null }),
+                "Usage limit reached",
+            ),
+        ] {
+            let state = fresh_state();
+            apply(&state, &make_parsed(kind, payload));
+            let snapshot = state.session_state_with_shell("s1").unwrap();
+            assert_eq!(snapshot.last_error.as_deref(), Some(expected));
+            // An unrelated later event must not erase it.
+            apply(
+                &state,
+                &make_parsed("usage-limit", serde_json::json!({ "percentage": 5 })),
+            );
+            let snapshot = state.session_state_with_shell("s1").unwrap();
+            assert_eq!(snapshot.last_error.as_deref(), Some(expected));
+            apply(
+                &state,
+                &make_parsed("status-line", serde_json::json!({ "task_name": "Working" })),
+            );
+            let snapshot = state.session_state_with_shell("s1").unwrap();
+            assert_eq!(snapshot.last_error, None);
+        }
+    }
+
     /// Catches: an inverted or removed epoch guard retracts the current prompt
     /// on a stale clear, or an always-false guard prevents its real answer.
     #[test]
@@ -9749,9 +10331,7 @@ mod tests {
         let notice = crate::acp::AcpNotice {
             connection_id: crate::acp::AcpConnectionId::new(),
             generation: 1,
-            session_id: Some(agent_client_protocol::schema::v1::SessionId::new(
-                "conversation-1",
-            )),
+            session_id: Some(crate::acp::schema::SessionId::new("conversation-1")),
             request_id: Some(request_id),
             sequence: 7,
             kind: crate::acp::AcpNoticeKind::InteractionPending,
@@ -9770,9 +10350,7 @@ mod tests {
             "a repeated notice must not alert within 30 seconds"
         );
         let mut other_conversation = notice.clone();
-        other_conversation.session_id = Some(agent_client_protocol::schema::v1::SessionId::new(
-            "conversation-2",
-        ));
+        other_conversation.session_id = Some(crate::acp::schema::SessionId::new("conversation-2"));
         assert!(
             AppState::mobile_push_for_acp_notice(
                 &state,
@@ -9783,9 +10361,8 @@ mod tests {
             "one conversation must not spend another's push budget"
         );
         let mut special_conversation = notice.clone();
-        special_conversation.session_id = Some(agent_client_protocol::schema::v1::SessionId::new(
-            "conversation-special",
-        ));
+        special_conversation.session_id =
+            Some(crate::acp::schema::SessionId::new("conversation-special"));
         assert_eq!(
             AppState::mobile_push_for_acp_notice(
                 &state,
@@ -9806,9 +10383,7 @@ mod tests {
             None,
             "a card must not bypass the question's 30-second conversation budget"
         );
-        card.session_id = Some(agent_client_protocol::schema::v1::SessionId::new(
-            "card-only",
-        ));
+        card.session_id = Some(crate::acp::schema::SessionId::new("card-only"));
         assert_eq!(
             AppState::mobile_push_for_acp_session(&state, &card, "/repo"),
             Some((
@@ -9886,9 +10461,7 @@ mod tests {
         let mut notice = crate::acp::AcpNotice {
             connection_id: crate::acp::AcpConnectionId::new(),
             generation: 1,
-            session_id: Some(agent_client_protocol::schema::v1::SessionId::new(
-                "conversation-1",
-            )),
+            session_id: Some(crate::acp::schema::SessionId::new("conversation-1")),
             request_id: Some(request_id),
             sequence: 7,
             kind: crate::acp::AcpNoticeKind::InteractionPending,
@@ -10000,7 +10573,10 @@ mod tests {
             .unwrap();
         for (source, target) in [
             ("permission-turn.jsonl", "scenario.jsonl"),
-            ("ego-initialize.json", "ego-initialize.json"),
+            (
+                "ego-0.4.23-v2-initialize.json",
+                "ego-0.4.23-v2-initialize.json",
+            ),
         ] {
             std::fs::copy(
                 format!("tests/fixtures/acp/{source}"),
@@ -10059,8 +10635,8 @@ mod tests {
             .prompt(
                 connection.connection_id,
                 session.session_id.clone(),
-                vec![agent_client_protocol::schema::v1::ContentBlock::Text(
-                    agent_client_protocol::schema::v1::TextContent::new("hello"),
+                vec![crate::acp::schema::ContentBlock::Text(
+                    crate::acp::schema::TextContent::new("hello"),
                 )],
             )
             .await
@@ -10081,9 +10657,9 @@ mod tests {
             .respond_permission(
                 connection.connection_id,
                 request_id,
-                agent_client_protocol::schema::v1::RequestPermissionOutcome::Selected(
-                    agent_client_protocol::schema::v1::SelectedPermissionOutcome::new(
-                        agent_client_protocol::schema::v1::PermissionOptionId::new("allow"),
+                crate::acp::schema::RequestPermissionOutcome::Selected(
+                    crate::acp::schema::SelectedPermissionOutcome::new(
+                        crate::acp::schema::PermissionOptionId::new("allow-once"),
                     ),
                 ),
             )
@@ -10403,7 +10979,7 @@ mod tests {
             .session_states
             .get_mut("s1")
             .unwrap()
-            .agent_type = Some("codex".to_string());
+            .agent_type = Some("codex".into());
         state.session_maps.shell_states.insert(
             "s1".to_string(),
             std::sync::atomic::AtomicU8::new(crate::pty::SHELL_IDLE),
@@ -10601,6 +11177,27 @@ mod tests {
         );
     }
 
+    /// Start a 6 s work cycle on `id`, so its next exit completes it (#3281-3a0d).
+    fn start_long_cycle(state: &AppState, id: &str) {
+        state
+            .session_maps
+            .session_states
+            .entry(id.to_string())
+            .or_default()
+            .completion_cycle
+            .lock()
+            .started = Some(tokio::time::Instant::now() - Duration::from_secs(6));
+    }
+
+    /// Complete one long work cycle of `id` through the publisher, the one
+    /// owner of completion and its push.
+    fn publish_completed_cycle(replay: &mut tests_support::AccumulatorReplay, id: &str) {
+        start_long_cycle(&replay.state(), id);
+        replay.event(&AppEvent::PtyExit {
+            session_id: id.to_string(),
+        });
+    }
+
     #[tokio::test]
     async fn subagent_push_does_not_lose_parentage_during_exit_teardown() {
         use base64ct::Encoding;
@@ -10671,6 +11268,8 @@ mod tests {
                     .session_parent
                     .insert("s1".into(), parent.into());
             }
+            // The exit completes a long work cycle; only completion pushes on exit.
+            start_long_cycle(&state, "s1");
             // Queue first, then perform the real teardown before starting the consumer.
             // A live-map lookup in the consumer would now misclassify the child.
             state.emit_pty_event(if question {
@@ -10759,10 +11358,10 @@ mod tests {
         state
             .desktop_window_focused
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        let exit = AppEvent::PtyExit {
-            session_id: "s1".to_string(),
-        };
-        let without_phone = apply(&state, &exit);
+        let mut replay = tests_support::AccumulatorReplay::new(&state);
+        publish_completed_cycle(&mut replay, "s1");
+        let without_phone = state.session_maps.session_states.get("s1").unwrap().clone();
+        assert_eq!(without_phone.completion.map(|c| c.sequence), Some(1));
         assert!(
             without_phone.last_push_ms.is_none(),
             "completion without a subscriber must leave the push budget available"
@@ -10792,7 +11391,7 @@ mod tests {
             .expect("question push never reached the local service")
             .expect("local service closed");
 
-        apply(&state, &exit);
+        publish_completed_cycle(&mut replay, "s1");
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(2), accepted.recv())
                 .await
@@ -10806,7 +11405,7 @@ mod tests {
             .get_mut("s1")
             .unwrap()
             .last_push_ms = Some(first.saturating_sub(31_000));
-        apply(&state, &exit);
+        publish_completed_cycle(&mut replay, "s1");
         tokio::time::timeout(std::time::Duration::from_secs(60), accepted.recv())
             .await
             .expect("completion stayed blocked after the window")
@@ -10817,7 +11416,7 @@ mod tests {
             .get("s1")
             .unwrap()
             .last_push_ms;
-        apply(&state, &exit);
+        publish_completed_cycle(&mut replay, "s1");
         assert_eq!(
             state
                 .session_maps
@@ -10826,40 +11425,30 @@ mod tests {
                 .unwrap()
                 .last_push_ms,
             completed_at,
-            "a repeated completion must not reserve a second push"
+            "a second completion inside the window must not reserve a push"
         );
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(2), accepted.recv())
                 .await
                 .is_err(),
-            "a repeated completion reached the push service"
+            "a second completion inside the window reached the push service"
         );
 
         state
             .session_maps
             .session_states
             .insert("s2".to_string(), SessionState::default());
-        AppState::apply_event_to_session_state(
-            &state,
-            &AppEvent::PtyExit {
-                session_id: "s2".to_string(),
-            },
-        );
+        publish_completed_cycle(&mut replay, "s2");
         tokio::time::timeout(std::time::Duration::from_secs(60), accepted.recv())
             .await
             .expect("another session inherited the first session's limit")
             .expect("local service closed");
-        AppState::apply_event_to_session_state(
-            &state,
-            &AppEvent::PtyExit {
-                session_id: "s3".to_string(),
-            },
-        );
-        tokio::time::timeout(std::time::Duration::from_secs(2), accepted.recv())
-            .await
-            .expect("completion without an existing state row lost its push")
-            .expect("local service closed");
         server.abort();
+    }
+
+    #[test]
+    fn unit_tests_get_no_desktop_hid_sample() {
+        assert_eq!(super::hid_idle_seconds(), None);
     }
 
     #[test]
@@ -11098,7 +11687,7 @@ mod tests {
             .session_states
             .get_mut("s1")
             .unwrap()
-            .agent_type = Some("claude".to_string());
+            .agent_type = Some("claude".into());
         state
             .session_maps
             .shell_states
@@ -11511,7 +12100,7 @@ mod tests {
             .session_states
             .get_mut("s1")
             .unwrap()
-            .agent_type = Some("codex".to_string());
+            .agent_type = Some("codex".into());
         let ss = state.session_state_with_shell("s1").unwrap();
         assert!(ss.shell_state.is_none());
         assert_eq!(ss.agent_state.as_deref(), Some("starting"));
@@ -11926,6 +12515,478 @@ mod tests {
             "rate limit should have expired after retry_after_ms"
         );
         assert!(ss.retry_after_ms.is_none());
+        let stored = state.session_maps.session_states.get("s1").unwrap();
+        assert!(!stored.rate_limited);
+        assert_eq!(stored.retry_after_ms, None);
+        assert_eq!(stored.rate_limit_set_ms, 0);
+    }
+
+    /// Catches skipping a nonsemantic pulse when a published rate limit has expired.
+    #[test]
+    fn nonsemantic_activity_publishes_rate_limit_expiry() {
+        let state = fresh_state();
+        let mut replay = tests_support::AccumulatorReplay::new(&state);
+        replay.event(&make_parsed(
+            "status-line",
+            serde_json::json!({ "task_name": "Working" }),
+        ));
+        let mut bus = state.event_bus.subscribe();
+        replay.event(&make_parsed(
+            "rate-limit",
+            serde_json::json!({ "retry_after_ms": 60_000 }),
+        ));
+        let read_update = |bus: &mut crate::app_event_bus::AppEventReceiver| {
+            let Ok(AppEvent::SessionStateChanged { session_id, state }) = bus.try_recv() else {
+                panic!("expected a session-state update");
+            };
+            assert_eq!(session_id, "s1");
+            (state.rate_limited, state.retry_after_ms)
+        };
+        assert_eq!(read_update(&mut bus), (true, Some(60_000)));
+
+        // Simulate elapsed wall time without reading a snapshot or sending another parser event.
+        {
+            let mut stored = state.session_maps.session_states.get_mut("s1").unwrap();
+            stored.rate_limit_set_ms -= 61_000;
+        }
+        let pulse = AppEvent::PtyActivity {
+            session_id: "s1".into(),
+        };
+        replay.event(&pulse);
+        assert_eq!(read_update(&mut bus), (false, None));
+
+        replay.event(&pulse);
+        assert!(matches!(
+            bus.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    /// Catches: a PTY pulse drops a pending expiry because a direct reader already cleared it.
+    #[test]
+    fn pty_pulse_publishes_rate_limit_cleared_by_direct_read() {
+        let state = fresh_state();
+        let mut replay = tests_support::AccumulatorReplay::new(&state);
+        replay.event(&make_parsed(
+            "status-line",
+            serde_json::json!({ "task_name": "Working" }),
+        ));
+        let mut bus = state.event_bus.subscribe();
+        replay.event(&make_parsed(
+            "rate-limit",
+            serde_json::json!({ "retry_after_ms": 60_000 }),
+        ));
+        let read_update = |bus: &mut crate::app_event_bus::AppEventReceiver| {
+            let Ok(AppEvent::SessionStateChanged { session_id, state }) = bus.try_recv() else {
+                panic!("expected a session-state update");
+            };
+            assert_eq!(session_id, "s1");
+            (state.rate_limited, state.retry_after_ms)
+        };
+        assert_eq!(read_update(&mut bus), (true, Some(60_000)));
+
+        {
+            let mut stored = state.session_maps.session_states.get_mut("s1").unwrap();
+            stored.rate_limit_set_ms -= 61_000;
+        }
+        let snapshot = state.session_state_with_shell("s1").unwrap();
+        assert!(!snapshot.rate_limited);
+        assert_eq!(snapshot.retry_after_ms, None);
+        {
+            let stored = state.session_maps.session_states.get("s1").unwrap();
+            assert!(!stored.rate_limited);
+            assert_eq!(stored.retry_after_ms, None);
+            assert_eq!(stored.rate_limit_set_ms, 0);
+        }
+        let assert_empty = |bus: &mut crate::app_event_bus::AppEventReceiver| {
+            assert!(matches!(
+                bus.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+        };
+        assert_empty(&mut bus);
+
+        let pulse = AppEvent::PtyBell {
+            session_id: "s1".into(),
+        };
+        replay.event(&pulse);
+        assert_eq!(read_update(&mut bus), (false, None));
+        assert_empty(&mut bus);
+
+        replay.event(&pulse);
+        assert_empty(&mut bus);
+    }
+
+    /// Catches a separate allocation for the publication and its dedup baseline.
+    #[test]
+    fn session_state_publication_shares_its_baseline_with_bus_readers() {
+        let state = fresh_state();
+        let mut replay = tests_support::AccumulatorReplay::new(&state);
+        let mut first = state.event_bus.subscribe();
+        let mut second = state.event_bus.subscribe();
+        replay.event(&make_parsed(
+            "status-line",
+            serde_json::json!({ "task_name": "Working" }),
+        ));
+        let read = |bus: &mut crate::app_event_bus::AppEventReceiver| {
+            let Ok(AppEvent::SessionStateChanged { session_id, state }) = bus.try_recv() else {
+                panic!("expected a published session snapshot");
+            };
+            assert_eq!(session_id, "s1");
+            state
+        };
+        let first = read(&mut first);
+        let second = read(&mut second);
+        assert_eq!(first.current_task.as_deref(), Some("Working"));
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &replay.published["s1"]));
+    }
+
+    /// Catches skipping the pulse that clears a stall after timestamp-only input.
+    #[test]
+    fn pty_pulse_clears_stall_after_input_stamp_without_ending_work() {
+        let state = fresh_state();
+        let sid = "s1";
+        let mut replay = tests_support::AccumulatorReplay::new(&state);
+        replay.event(&session_created(sid, "codex"));
+        state.session_maps.shell_states.insert(
+            sid.into(),
+            std::sync::atomic::AtomicU8::new(crate::pty::SHELL_BUSY),
+        );
+        let epoch = state
+            .session_maps
+            .session_states
+            .get(sid)
+            .unwrap()
+            .turn_epoch;
+        crate::agent_health::flag_stall_for_test(&state, sid, epoch);
+
+        let mut bus = state.event_bus.subscribe();
+        let pulse = AppEvent::PtyActivity {
+            session_id: sid.into(),
+        };
+        let mut expect_working = |stalled| {
+            replay.event(&pulse);
+            let Ok(AppEvent::SessionStateChanged { session_id, state }) = bus.try_recv() else {
+                panic!("expected a working snapshot with stalled={stalled}");
+            };
+            assert_eq!(session_id, sid);
+            assert_eq!(state.agent_state.as_deref(), Some("working"));
+            assert_eq!(state.stalled, stalled);
+        };
+        expect_working(true);
+        crate::pty::record_input_ms(&state, sid);
+        expect_working(false);
+        replay.event(&pulse);
+        assert!(matches!(
+            bus.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    /// Catches skipping the next PTY snapshot after an off-lane queue removal.
+    #[test]
+    fn pty_pulse_publishes_queue_removal_and_clear() {
+        let state = fresh_state();
+        let sid = "s1";
+        let first = PendingInjection::user_command("first");
+        let first_id = first.id();
+        state.pending_injections.insert(
+            sid.into(),
+            VecDeque::from([first, PendingInjection::user_command("second")]),
+        );
+        let mut replay = tests_support::AccumulatorReplay::new(&state);
+        let mut bus = state.event_bus.subscribe();
+        let pulse = AppEvent::PtyActivity {
+            session_id: sid.into(),
+        };
+        let mut expect_count = |expected| {
+            replay.event(&pulse);
+            let Ok(AppEvent::SessionStateChanged { session_id, state }) = bus.try_recv() else {
+                panic!("expected a queue count of {expected} to be published");
+            };
+            assert_eq!(session_id, sid);
+            assert_eq!(state.queued_commands, expected);
+            replay.event(&pulse);
+            assert!(matches!(
+                bus.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+        };
+
+        expect_count(2);
+        assert!(crate::pty::remove_queued_command(&state, sid, first_id));
+        expect_count(1);
+        assert_eq!(crate::pty::clear_queued_commands(&state, sid), 1);
+        expect_count(0);
+    }
+
+    /// Catches dropping a queue update that lands after the current snapshot was captured.
+    #[test]
+    fn pty_bell_publishes_queue_removal_after_snapshot_capture() {
+        let state = fresh_state();
+        let sid = "s1";
+        let command = PendingInjection::user_command("queued");
+        let command_id = command.id();
+        state
+            .pending_injections
+            .insert(sid.into(), VecDeque::from([command]));
+        let mut replay = tests_support::AccumulatorReplay::new(&state);
+        let mut bus = state.event_bus.subscribe();
+        let bell = AppEvent::PtyBell {
+            session_id: sid.into(),
+        };
+        let expect_count = |bus: &mut crate::app_event_bus::AppEventReceiver, count| {
+            let Ok(AppEvent::SessionStateChanged { session_id, state }) = bus.try_recv() else {
+                panic!("expected a published queue count of {count}");
+            };
+            assert_eq!(session_id, sid);
+            assert_eq!(state.queued_commands, count);
+        };
+        let expect_empty = |bus: &mut crate::app_event_bus::AppEventReceiver| {
+            assert!(matches!(
+                bus.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+        };
+        replay.event(&bell);
+        expect_count(&mut bus, 1);
+        expect_empty(&mut bus);
+
+        let timeout = std::time::Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            let (captured, wait_for_capture) = std::sync::mpsc::channel();
+            let (removed, wait_for_removal) = std::sync::mpsc::channel();
+            let state = &state;
+            scope.spawn(move || {
+                wait_for_capture
+                    .recv_timeout(timeout)
+                    .expect("snapshot captured");
+                removed
+                    .send(crate::pty::remove_queued_command(state, sid, command_id))
+                    .expect("report queue removal");
+            });
+            tests_support::AFTER_SNAPSHOT_CAPTURE.with(|slot| {
+                let previous = slot.replace(Some(Box::new(move || {
+                    captured.send(()).expect("release queue writer");
+                    assert!(
+                        wait_for_removal
+                            .recv_timeout(timeout)
+                            .expect("queue writer finished")
+                    );
+                })));
+                assert!(previous.is_none());
+            });
+            // Force a capture independently of Bell's freshness decision.
+            replay.event(&AppEvent::PtyActivity {
+                session_id: sid.into(),
+            });
+            assert!(tests_support::AFTER_SNAPSHOT_CAPTURE.with(|slot| slot.take().is_none()));
+        });
+        expect_empty(&mut bus);
+
+        let before = tests_support::SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get);
+        replay.event(&bell);
+        assert_eq!(
+            tests_support::SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get),
+            before + 1
+        );
+        expect_count(&mut bus, 0);
+        expect_empty(&mut bus);
+
+        // Deduplicating publication alone still pays for a full snapshot.
+        let before = tests_support::SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get);
+        for _ in 0..3 {
+            replay.event(&bell);
+            expect_empty(&mut bus);
+        }
+        assert_eq!(
+            tests_support::SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get),
+            before,
+            "repeated Bells with unchanged inputs must skip the snapshot"
+        );
+    }
+
+    /// Catches Bell skipping publication on a queue count read before a removal.
+    #[test]
+    fn pty_bell_publishes_queue_removal_after_early_queue_sample() {
+        let state = fresh_state();
+        let sid = "s1";
+        let command = PendingInjection::user_command("queued");
+        let command_id = command.id();
+        state
+            .pending_injections
+            .insert(sid.into(), VecDeque::from([command]));
+        let mut replay = tests_support::AccumulatorReplay::new(&state);
+        let mut bus = state.event_bus.subscribe();
+        let bell = AppEvent::PtyBell {
+            session_id: sid.into(),
+        };
+        let expect_count = |bus: &mut crate::app_event_bus::AppEventReceiver, count| {
+            let Ok(AppEvent::SessionStateChanged { session_id, state }) = bus.try_recv() else {
+                panic!("expected a published queue count of {count}");
+            };
+            assert_eq!(session_id, sid);
+            assert_eq!(state.queued_commands, count);
+        };
+        replay.event(&bell);
+        expect_count(&mut bus, 1);
+
+        // Run the real off-lane mutation at the race boundary without sleeps or
+        // lock scheduling. In the old guard, the queue had already been read.
+        let writer = Arc::clone(&state);
+        tests_support::BEFORE_BELL_ROW_CHECK.with(|slot| {
+            let previous = slot.replace(Some(Box::new(move || {
+                assert!(crate::pty::remove_queued_command(&writer, sid, command_id));
+            })));
+            assert!(previous.is_none());
+        });
+        replay.event(&bell);
+        assert!(tests_support::BEFORE_BELL_ROW_CHECK.with(|slot| slot.take().is_none()));
+        expect_count(&mut bus, 0);
+        assert!(matches!(
+            bus.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    /// Catches Bell skipping a raw shell transition before its row check.
+    #[test]
+    fn pty_bell_publishes_shell_transition_before_row_check() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let state = fresh_state();
+        let sid = "s1";
+        state
+            .session_maps
+            .shell_states
+            .insert(sid.into(), AtomicU8::new(crate::pty::SHELL_IDLE));
+        let mut replay = tests_support::AccumulatorReplay::new(&state);
+        let mut bus = state.event_bus.subscribe();
+        let bell = AppEvent::PtyBell {
+            session_id: sid.into(),
+        };
+        let expect_shell = |bus: &mut crate::app_event_bus::AppEventReceiver, shell| {
+            let Ok(AppEvent::SessionStateChanged { session_id, state }) = bus.try_recv() else {
+                panic!("expected a published shell state of {shell}");
+            };
+            assert_eq!(session_id, sid);
+            assert_eq!(state.shell_state.as_deref(), Some(shell));
+        };
+        replay.event(&bell);
+        expect_shell(&mut bus, "idle");
+
+        let writer = Arc::clone(&state);
+        tests_support::BEFORE_BELL_ROW_CHECK.with(|slot| {
+            let previous = slot.replace(Some(Box::new(move || {
+                // Model the reader's atomic transition before its parsed event
+                // reaches the accumulator. Replay only the Bell below.
+                let atom = writer.session_maps.shell_states.get(sid).unwrap();
+                assert_eq!(
+                    atom.compare_exchange(
+                        crate::pty::SHELL_IDLE,
+                        crate::pty::SHELL_BUSY,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ),
+                    Ok(crate::pty::SHELL_IDLE)
+                );
+            })));
+            assert!(previous.is_none());
+        });
+        replay.event(&bell);
+        assert!(tests_support::BEFORE_BELL_ROW_CHECK.with(|slot| slot.take().is_none()));
+        expect_shell(&mut bus, "busy");
+    }
+
+    /// Catches reusing a presentation-only event's freshness verdict after expiry.
+    #[test]
+    fn mixed_snapshot_replay_keeps_unknown_freshness() {
+        let state = fresh_state();
+        let mut replay = tests_support::AccumulatorReplay::new(&state);
+        let mut bus = state.event_bus.subscribe();
+        let mut step = |event: AppEvent, attempts, published| {
+            let before = tests_support::SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get);
+            replay.event(&event);
+            let after = tests_support::SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get);
+            assert_eq!(after - before, attempts);
+            if let Some(rate_limited) = published {
+                let Ok(AppEvent::SessionStateChanged { session_id, state }) = bus.try_recv() else {
+                    panic!("expected a published snapshot");
+                };
+                assert_eq!(session_id, "s1");
+                assert_eq!(state.rate_limited, rate_limited);
+            }
+            assert!(matches!(
+                bus.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+        };
+        step(
+            make_parsed("status-line", serde_json::json!({ "task_name": "Working" })),
+            1,
+            Some(false),
+        );
+        step(
+            make_parsed(
+                "rate-limit",
+                serde_json::json!({ "retry_after_ms": 60_000 }),
+            ),
+            1,
+            Some(true),
+        );
+        step(
+            AppEvent::PtyActivity {
+                session_id: "s1".into(),
+            },
+            1,
+            None,
+        );
+        step(AppEvent::IdeasChanged, 0, None);
+        let bell = AppEvent::PtyBell {
+            session_id: "s1".into(),
+        };
+        // The same event first changes nothing, then exposes expiry on read.
+        step(bell.clone(), 1, None);
+        state
+            .session_maps
+            .session_states
+            .get_mut("s1")
+            .unwrap()
+            .rate_limit_set_ms -= 61_000;
+        step(bell, 1, Some(false));
+    }
+
+    #[test]
+    fn test_rate_limit_snapshots_do_not_wait_for_another_shard_reader() {
+        for retry_after_ms in [None, Some(60_000_u64)] {
+            let state = fresh_state();
+            let status = make_parsed("status-line", serde_json::json!({ "task_name": "Working" }));
+            apply(&state, &status);
+            if let Some(retry_after_ms) = retry_after_ms {
+                let event = make_parsed(
+                    "rate-limit",
+                    serde_json::json!({ "retry_after_ms": retry_after_ms }),
+                );
+                apply(&state, &event);
+            }
+
+            let reader = state.session_maps.session_states.get("s1").unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn({
+                let state = Arc::clone(&state);
+                move || {
+                    tx.send(state.session_state_with_shell("s1")).unwrap();
+                }
+            });
+            // An unconditional write lock would prevent the snapshot from returning.
+            let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(reader);
+            worker.join().unwrap();
+            let snapshot = result.expect("snapshot blocked behind a reader").unwrap();
+            assert_eq!(snapshot.rate_limited, retry_after_ms.is_some());
+            assert_eq!(snapshot.retry_after_ms, retry_after_ms);
+        }
     }
 
     #[test]
@@ -12017,5 +13078,92 @@ mod http_client_tests {
             HTTP_REQUEST_TIMEOUT <= Duration::from_secs(30),
             "a GitHub API call slower than 30s is a wedge, not a slow response"
         );
+    }
+
+    /// Catches a stale publication baseline suppressing a new session with the same ID.
+    #[test]
+    fn closing_a_session_evicts_the_publication_baseline_for_its_reused_id() {
+        let state = Arc::new(tests_support::make_test_app_state());
+        let mut replay = tests_support::AccumulatorReplay::new(&state);
+        let mut bus = state.event_bus.subscribe();
+        let session_id = "reused";
+        let created = AppEvent::SessionCreated {
+            tuic_session: None,
+            session_id: session_id.into(),
+            cwd: None,
+            agent_type: Some("codex".into()),
+            display_name: None,
+            parent_session: None,
+        };
+
+        replay.event(&created);
+        let Ok(AppEvent::SessionStateChanged {
+            session_id: first_id,
+            state: first,
+        }) = bus.try_recv()
+        else {
+            panic!("initial session snapshot was not published");
+        };
+        assert_eq!(first_id, session_id);
+        assert_eq!(first.agent_type.as_deref(), Some("codex"));
+        assert!(replay.has_published_baseline(session_id));
+
+        replay.event(&created);
+        assert!(matches!(
+            bus.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        replay.event(&AppEvent::SessionClosed {
+            session_id: session_id.into(),
+            reason: "process_exit".into(),
+        });
+        assert!(matches!(
+            bus.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        assert!(!replay.has_published_baseline(session_id));
+        replay.event(&created);
+        let Ok(AppEvent::SessionStateChanged {
+            session_id: reused_id,
+            state: reused,
+        }) = bus.try_recv()
+        else {
+            panic!("reused session ID must publish a fresh snapshot");
+        };
+        assert_eq!(reused_id, session_id);
+        assert_eq!(reused.agent_type.as_deref(), Some("codex"));
+        assert!(matches!(
+            bus.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    /// Catches: a `PtyParsed` emitted by the exit path after `SessionClosed`
+    /// re-creates a default `session_states` row that nothing ever reaps (review #100).
+    #[test]
+    fn pty_parsed_after_session_closed_does_not_recreate_the_row() {
+        let state = Arc::new(tests_support::make_test_app_state());
+        let mut replay = tests_support::AccumulatorReplay::new(&state);
+        replay.event(&AppEvent::SessionCreated {
+            tuic_session: None,
+            session_id: "ghost".into(),
+            cwd: None,
+            agent_type: Some("codex".into()),
+            display_name: None,
+            parent_session: None,
+        });
+        replay.event(&AppEvent::SessionClosed {
+            session_id: "ghost".into(),
+            reason: "process_exit".into(),
+        });
+        state.session_maps.pending_exits.insert("ghost".into());
+        replay.event(&AppEvent::PtyParsed {
+            session_id: "ghost".into(),
+            parsed:
+                serde_json::json!({"type": "protocol-question-cleared", "source": "agent-exit"})
+                    .into(),
+        });
+        assert!(!state.session_maps.session_states.contains_key("ghost"));
     }
 }

@@ -14,6 +14,7 @@ import { IDE_NAMES, settingsStore } from "../../../stores/settings";
 import { updaterStore } from "../../../stores/updater";
 import { isTauri } from "../../../transport";
 import { openDialog } from "../../../utils/nativeDialog";
+import { randomUuid } from "../../../utils/randomId";
 import { Button } from "../../ui/Button";
 import { Input } from "../../ui/Input";
 import { Textarea } from "../../ui/Textarea";
@@ -45,6 +46,7 @@ export const GeneralTab: Component<{ onOpenAiChat?: () => void }> = (props) => {
 	const [mdkbStatus, setMdkbStatus] = createSignal<MdkbStatus | null>(null);
 	const [mdkbInstalling, setMdkbInstalling] = createSignal(false);
 	const [mdkbError, setMdkbError] = createSignal<string | null>(null);
+	const [cliError, setCliError] = createSignal<string | null>(null);
 
 	const refreshCliStatus = async () => {
 		if (!isTauri()) return;
@@ -83,11 +85,13 @@ export const GeneralTab: Component<{ onOpenAiChat?: () => void }> = (props) => {
 	});
 
 	const handleInstallCli = async () => {
+		setCliError(null);
 		setCliInstalling(true);
 		try {
 			await invoke<string>("install_cli");
 			await refreshCliStatus();
 		} catch (err) {
+			setCliError(String(err));
 			appLogger.error("app", "Failed to install CLI", err);
 		} finally {
 			setCliInstalling(false);
@@ -95,20 +99,24 @@ export const GeneralTab: Component<{ onOpenAiChat?: () => void }> = (props) => {
 	};
 
 	const handleUninstallCli = async () => {
+		setCliError(null);
 		try {
 			await invoke("uninstall_cli");
 			await refreshCliStatus();
 		} catch (err) {
+			setCliError(String(err));
 			appLogger.error("app", "Failed to uninstall CLI", err);
 		}
 	};
 
 	const handleInstallMdkb = async () => {
+		setMdkbError(null);
 		setMdkbInstalling(true);
 		try {
 			await invoke<string>("install_mdkb");
 			await refreshMdkbStatus();
 		} catch (err) {
+			setMdkbError(String(err));
 			appLogger.error("app", "Failed to install mdkb", err);
 		} finally {
 			setMdkbInstalling(false);
@@ -166,7 +174,7 @@ export const GeneralTab: Component<{ onOpenAiChat?: () => void }> = (props) => {
 	const addLauncher = () =>
 		settingsStore.setCustomLaunchers([
 			...launchers(),
-			{ id: crypto.randomUUID(), name: "New tool", executable: "", args: [], enabled: true },
+			{ id: randomUuid(), name: "New tool", executable: "", args: [], enabled: true },
 		]);
 	const removeLauncher = (id: string) => settingsStore.setCustomLaunchers(launchers().filter((l) => l.id !== id));
 
@@ -252,6 +260,7 @@ export const GeneralTab: Component<{ onOpenAiChat?: () => void }> = (props) => {
 											"Install the TUIC CLI to control TUICommander from any terminal or script. Open files and URLs as tabs, manage PTY sessions, and query repository status. Useful for scripting automation.",
 										)
 							}
+							error={cliError() ?? undefined}
 							help={t("general.hint.cliInfo", "Control terminals, tabs and repositories from scripts.")}
 						>
 							{() => (

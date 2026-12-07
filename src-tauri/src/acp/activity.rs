@@ -11,10 +11,8 @@
 //! ```
 //!
 //! The facts are the attachment's turn, the seats the agent is waiting on, the
-//! tool calls of the running turn and, when ego negotiated it, the child
-//! roster carried in `session_info_update._meta.ego.childActivity` (ego story
-//! 772-d55a, `docs/integrations/acp-extensions.md` in that repository). Child
-//! activity is metadata: it never opens or answers a human wait, and it never
+//! tool calls of the running turn and the subagent roster carried by the
+//! standard v2 `subagent_update`. Child activity is metadata: it never opens or answers a human wait, and it never
 //! decides whether a prompt is sent or queued — only the turn does that.
 //!
 //! Every published activity carries a revision that only grows, per
@@ -22,20 +20,10 @@
 //! frame keeps the newer one, so a reconnect cannot bring back a question that
 //! was already answered.
 
-use std::collections::VecDeque;
-
-use agent_client_protocol::schema::v1;
+use crate::acp::schema as acp;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::AcpHostRequestId;
-
-/// The child activity extension version this client speaks, and only this one.
-pub(super) const CHILD_ACTIVITY_VERSION: u64 = 1;
-
-/// Cleared foreground turns remembered, so a late lifecycle frame for one of
-/// them cannot latch a child that its turn already retracted.
-const CLEARED_TURNS_RETAINED: usize = 64;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -73,18 +61,15 @@ pub struct AcpActiveTool {
 ///
 /// `turn_id` and `item_id` are ego's, not this client's `AcpTurnId`: equal
 /// meanings on the two sides do not make equal ids.
+/// A subagent the agent reports as working, from a standard `subagent_update`.
+///
+/// Keyed by the child's session id. It is a roster entry, not a tab: the
+/// protocol says a subagent session cannot be resumed or closed directly.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpChildActivity {
-    pub turn_id: String,
-    pub item_id: String,
-    pub child: Value,
-}
-
-impl AcpChildActivity {
-    fn foreground(&self) -> bool {
-        self.child.get("kind").and_then(Value::as_str) == Some("foreground")
-    }
+    pub session_id: String,
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -137,8 +122,17 @@ impl AcpChatActivity {
 pub(super) struct ActivityTracker {
     tools: Vec<AcpActiveTool>,
     children: Vec<AcpChildActivity>,
-    cleared_turns: VecDeque<String>,
+    /// The agent's own word for what it is doing, from `state_update`.
+    reported: Reported,
     interrupted: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Reported {
+    #[default]
+    Idle,
+    Running,
+    RequiresAction,
 }
 
 impl ActivityTracker {
@@ -148,51 +142,36 @@ impl ActivityTracker {
         self.interrupted = false;
     }
 
-    /// The prompt answered. Tools cannot outlive it, and neither can a
-    /// foreground child whose clear ego omitted; a durable child can.
+    /// The turn ended. Tools cannot outlive it; a subagent reports its own
+    /// end through `subagent_update`.
     pub(super) fn turn_ended(&mut self, interrupted: bool) {
         self.tools.clear();
         self.interrupted = interrupted;
-        let retired: Vec<String> = self
-            .children
-            .iter()
-            .filter(|child| child.foreground())
-            .map(|child| child.turn_id.clone())
-            .collect();
-        self.children.retain(|child| !child.foreground());
-        for turn in retired {
-            self.remember_cleared(turn);
-        }
     }
 
-    /// Take in one update. Returns whether anything this tracker holds changed.
-    ///
-    /// Tool calls count only inside a running turn: a `session/load` replays
-    /// calls that never finished, and a replayed `in_progress` with no turn
-    /// behind it would mark the chat busy forever.
-    pub(super) fn observe(
-        &mut self,
-        update: &v1::SessionUpdate,
-        turn_running: bool,
-        children_negotiated: bool,
-    ) -> bool {
+    pub(super) fn observe(&mut self, update: &acp::SessionUpdate, turn_running: bool) -> bool {
         match update {
-            v1::SessionUpdate::ToolCall(call) if turn_running => self.tool(
-                call.tool_call_id.0.as_ref(),
-                Some(&call.title),
-                Some(call.status),
-            ),
-            v1::SessionUpdate::ToolCallUpdate(update) if turn_running => self.tool(
+            // v2 has one tool-call frame: an unseen id is the first sight of a
+            // call, and `status` is a patch, so an omitted one changes nothing.
+            acp::SessionUpdate::ToolCallUpdate(update) if turn_running => self.tool(
                 update.tool_call_id.0.as_ref(),
-                update.fields.title.as_deref(),
-                update.fields.status,
+                update.title.value().map(String::as_str),
+                update.status.value().cloned(),
+                update.status.is_null(),
             ),
-            v1::SessionUpdate::SessionInfoUpdate(info) if children_negotiated => info
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.get("ego"))
-                .and_then(|ego| ego.get("childActivity"))
-                .is_some_and(|frame| self.child_frame(frame)),
+            acp::SessionUpdate::SubagentUpdate(update) => self.subagent(update),
+            acp::SessionUpdate::StateUpdate(state) => {
+                let reported = match state {
+                    acp::StateUpdate::Idle(_) => Reported::Idle,
+                    acp::StateUpdate::RequiresAction(_) => Reported::RequiresAction,
+                    // Running, an `unknown` state and any state a later
+                    // protocol adds all count as busy: never idle by default.
+                    _ => Reported::Running,
+                };
+                let changed = self.reported != reported;
+                self.reported = reported;
+                changed
+            }
             _ => false,
         }
     }
@@ -203,9 +182,13 @@ impl ActivityTracker {
         human_waits: Vec<AcpHumanWait>,
         previous: &AcpChatActivity,
     ) -> AcpChatActivity {
-        let state = if !human_waits.is_empty() {
+        let state = if !human_waits.is_empty() || self.reported == Reported::RequiresAction {
             AcpChatActivityState::Awaiting
-        } else if turn_running || !self.tools.is_empty() || !self.children.is_empty() {
+        } else if turn_running
+            || self.reported == Reported::Running
+            || !self.tools.is_empty()
+            || !self.children.is_empty()
+        {
             AcpChatActivityState::Busy
         } else {
             AcpChatActivityState::Idle
@@ -228,11 +211,23 @@ impl ActivityTracker {
         }
     }
 
-    fn tool(&mut self, id: &str, title: Option<&str>, status: Option<v1::ToolCallStatus>) -> bool {
+    fn tool(
+        &mut self,
+        id: &str,
+        title: Option<&str>,
+        status: Option<acp::ToolCallStatus>,
+        reset_to_pending: bool,
+    ) -> bool {
         let index = self.tools.iter().position(|tool| tool.tool_call_id == id);
+        let status = if reset_to_pending {
+            Some(acp::ToolCallStatus::Pending)
+        } else {
+            status
+        };
         let open = match status {
-            Some(v1::ToolCallStatus::Pending | v1::ToolCallStatus::InProgress) => true,
-            None => index.is_some(),
+            Some(acp::ToolCallStatus::Pending | acp::ToolCallStatus::InProgress) => true,
+            // A call whose status was never stated starts `pending`.
+            None => index.is_some() || title.is_some(),
             // Completed, failed, and any status a later protocol adds: a call
             // this client cannot read as running is not shown as running.
             Some(_) => false,
@@ -263,97 +258,44 @@ impl ActivityTracker {
 
     /// Apply one negotiated child frame. A frame this client cannot read
     /// changes nothing: guessing would latch or drop a child.
-    fn child_frame(&mut self, frame: &Value) -> bool {
-        if frame.get("version").and_then(Value::as_u64) != Some(CHILD_ACTIVITY_VERSION) {
-            return false;
-        }
-        match frame.get("kind").and_then(Value::as_str) {
-            Some("lifecycle") => {
-                let Some(child) = child_entry(frame) else {
-                    return false;
-                };
-                let index = self.children.iter().position(|held| *held == child);
-                match frame
-                    .get("phase")
-                    .and_then(|phase| phase.get("phase"))
-                    .and_then(Value::as_str)
-                {
-                    Some("started") => {
-                        if index.is_some()
-                            || (child.foreground() && self.cleared_turns.contains(&child.turn_id))
-                        {
-                            return false;
-                        }
-                        self.children.push(child);
-                        true
-                    }
-                    Some("settled") => index.is_some_and(|index| {
-                        self.children.remove(index);
-                        true
-                    }),
-                    _ => false,
-                }
+    /// Fold one `subagent_update`. An idle child is finished and leaves the
+    /// roster, and so does a cleared (`null`) state; a running, waiting or
+    /// unknown one counts as working, because an unrecognised state is never
+    /// read as idle. An omitted state is a display patch: it updates a known
+    /// child and never adds one.
+    fn subagent(&mut self, update: &acp::SubagentUpdate) -> bool {
+        let id = update.session_id.0.as_ref();
+        let index = self
+            .children
+            .iter()
+            .position(|child| child.session_id == id);
+        let idle = update.state.is_null()
+            || matches!(update.state.value(), Some(acp::StateUpdate::Idle(_)));
+        match (index, idle) {
+            (Some(index), true) => {
+                self.children.remove(index);
+                true
             }
-            Some("clear") => match frame.get("turnId") {
-                Some(Value::Null) => {
-                    let changed = !self.children.is_empty();
-                    self.children.clear();
-                    changed
-                }
-                Some(Value::String(turn))
-                    if frame.get("scope").and_then(Value::as_str) == Some("foreground") =>
-                {
-                    let before = self.children.len();
-                    self.children
-                        .retain(|child| !(child.foreground() && &child.turn_id == turn));
-                    self.remember_cleared(turn.clone());
-                    before != self.children.len()
-                }
-                _ => false,
-            },
-            Some("snapshot") => {
-                let Some(entries) = frame.get("children").and_then(Value::as_array) else {
+            (None, true) => false,
+            (None, false) if update.state.is_undefined() => false,
+            (Some(index), false) => {
+                let Some(title) = update.title.as_opt_ref() else {
                     return false;
                 };
-                let mut children: Vec<AcpChildActivity> = Vec::new();
-                for child in entries.iter().filter_map(child_entry) {
-                    if !children.contains(&child) {
-                        children.push(child);
-                    }
-                }
-                let changed = children != self.children;
-                self.children = children;
+                let title = title.cloned();
+                let changed = self.children[index].title != title;
+                self.children[index].title = title;
                 changed
             }
-            _ => false,
+            (None, false) => {
+                self.children.push(AcpChildActivity {
+                    session_id: id.to_owned(),
+                    title: update.title.value().cloned(),
+                });
+                true
+            }
         }
     }
-
-    fn remember_cleared(&mut self, turn: String) {
-        if self.cleared_turns.contains(&turn) {
-            return;
-        }
-        if self.cleared_turns.len() == CLEARED_TURNS_RETAINED {
-            self.cleared_turns.pop_front();
-        }
-        self.cleared_turns.push_back(turn);
-    }
-}
-
-/// The identity of one child entry, or `None` when any part is missing.
-fn child_entry(value: &Value) -> Option<AcpChildActivity> {
-    let turn_id = value.get("turnId")?.as_str()?.to_owned();
-    let item_id = value.get("itemId")?.as_str()?.to_owned();
-    let child = value.get("child")?;
-    match child.get("kind")?.as_str()? {
-        "durable" | "foreground" => {}
-        _ => return None,
-    }
-    Some(AcpChildActivity {
-        turn_id,
-        item_id,
-        child: child.clone(),
-    })
 }
 
 #[cfg(test)]

@@ -1,0 +1,13 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/agy-1.5.10-command-approval.tcap","agent":"agy","geometry":[41,128]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":2,"event":{"type":"shell-state","state":"busy","agent_type":"agy"}}
+{"record":2,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":3,"event":{"type":"choice-prompt","title":"Do you trust the contents of this project?","options":[{"key":"1","label":"Yes, I trust this folder","highlighted":true,"destructive":false},{"key":"2","label":"No, exit","highlighted":false,"destructive":true}],"selection_mode":"navigate-enter","_turn_epoch":0}}
+{"record":3,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Do you trust the contents of this project?","confident":true,"last_question":null,"choice_sig":"Do you trust the contents of this project?|1,2","fullscreen":false}}
+{"record":7,"event":{"type":"choice-cleared","_turn_epoch":0}}
+{"record":7,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":40,"event":{"type":"choice-prompt","title":"Run this command? date -u","options":[{"key":"1","label":"Yes, run command","highlighted":true,"destructive":false},{"key":"2","label":"Yes, and always allow in this conversation for commands that start with 'date'","highlighted":false,"destructive":false},{"key":"3","label":"Yes, and always allow for commands that start with 'date' (Persist to settings.json)","highlighted":false,"destructive":false},{"key":"4","label":"No, cancel","highlighted":false,"destructive":true}],"selection_mode":"navigate-enter","dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
+{"record":40,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Run this command? date -u","confident":true,"last_question":null,"choice_sig":"Run this command? date -u|1,2,3,4","fullscreen":false}}
+{"record":42,"event":{"type":"choice-cleared","_turn_epoch":0}}
+{"record":42,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"ring_len":10078}

@@ -328,7 +328,7 @@ pub(crate) fn maps(state: &Arc<AppState>) -> Vec<MapReport> {
     let raw_ring_bytes: usize = grid
         .pty_raw_rings
         .iter()
-        .map(|e| e.value().lock().len())
+        .filter_map(|e| e.value().lock().as_ref().map(|ring| ring.len()))
         .sum();
     let output_bytes: usize = sm
         .output_buffers
@@ -546,7 +546,9 @@ mod tests {
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
         state.grid.pty_raw_rings.insert(
             "s1".into(),
-            parking_lot::Mutex::new((0..4096).map(|_| 7u8).collect()),
+            Arc::new(parking_lot::Mutex::new(Some(
+                (0..4096).map(|_| 7u8).collect(),
+            ))),
         );
         let maps = maps(&state);
         assert_eq!(maps[0].name, "grid.pty_raw_rings");

@@ -9,7 +9,6 @@ vi.mock("../../invoke", () => ({
 	}),
 }));
 vi.mock("../../transport", () => ({ rpc: remoteRpc }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { debug: vi.fn() } }));
 vi.mock("../../stores/toasts", () => ({ toastsStore: { add: vi.fn() } }));
 vi.mock("../../stores/ui", () => ({ uiStore: { setAiChatPanelVisible: vi.fn() } }));
 let store: typeof import("../../stores/remoteAcp").remoteAcpStore;
@@ -20,7 +19,7 @@ const pending = [
 		sessionId: "session",
 		request: {
 			sessionId: "session",
-			toolCall: { title: "Run command" },
+			title: "Run command",
 			options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
 		},
 	},
@@ -88,4 +87,20 @@ it("does not resurrect remote questions from a refresh completed after settlemen
 	resolve(pending);
 	await Promise.resolve();
 	expect(Object.keys(store.state.entries)).toHaveLength(0);
+});
+// Catches: a failed permission answer is only a debug log, so the remote agent stays blocked and the
+// user is never told the click did nothing (review #96).
+it("tells the user when answering a remote question fails and keeps the card for a retry", async () => {
+	const { toastsStore } = await import("../../stores/toasts");
+	notice("one");
+	await Promise.resolve();
+	const key = JSON.stringify(["one", "acp"]);
+	remoteRpc.mockRejectedValue(new Error("daemon unreachable"));
+	await store.answerPermission(key, "request", { outcome: "selected", optionId: "allow" });
+	expect(toastsStore.add).toHaveBeenCalledWith(
+		expect.any(String),
+		expect.stringContaining("daemon unreachable"),
+		"error",
+	);
+	expect(store.state.entries[key]?.interactions).toHaveLength(1);
 });

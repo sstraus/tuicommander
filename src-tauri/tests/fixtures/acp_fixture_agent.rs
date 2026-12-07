@@ -18,7 +18,7 @@
 //!
 //! | Step | Meaning |
 //! | --- | --- |
-//! | `expect` | Read the next client frame. Assert `method`; subset-match `params`, reject `forbid_params` keys when given; remember its `id` under `capture`. |
+//! | `expect` | Read the next client frame. Assert `method`; subset-match `params`, reject `forbid_params` keys when given; assert `uuid_params` keys hold UUIDs; keep params named by `remember` (`{"param": "name"}`) and assert `differs` params changed since; remember its `id` under `capture`. |
 //! | `expect_env` | Assert a variable in the launched ACP agent's environment. |
 //! | `expect_response` | Read the next client frame. Assert it answers `id`; subset-match `result`, or assert `errorCode`. |
 //! | `respond` | Write a result for a captured request id. `result_file` reads the result from a file in the root instead, so one recording can serve every scenario that needs it. |
@@ -29,7 +29,7 @@
 //! | `stderr` | Write diagnostic bytes to stderr, which is never protocol. |
 //! | `close_stdout` | Close stdout while staying alive, so the client sees EOF from a live process. |
 //! | `await_stdin_eof` | Block until the client closes stdin. |
-//! | `exit` | Flush and exit with `code`. |
+//! //! | `exit` | Flush and exit with `code`. |
 //!
 //! `respond`, `error`, `notify` and `request` accept `fragments`: a list of
 //! byte counts to write and flush separately, so a client that assumes one
@@ -129,6 +129,11 @@ struct Agent {
     /// a string; the scenario names the request instead of guessing the id, and
     /// the captured value is echoed back verbatim.
     captured: HashMap<String, Value>,
+    /// Param values an `expect` kept under a name, for a later `differs`.
+    remembered: HashMap<String, Value>,
+    /// The params of each captured request, for steps that act on what the
+    /// client sent rather than on its id.
+    captured_params: HashMap<String, Value>,
 }
 
 impl Agent {
@@ -137,6 +142,8 @@ impl Agent {
             root,
             stdin: BufReader::new(io::stdin()),
             captured: HashMap::new(),
+            remembered: HashMap::new(),
+            captured_params: HashMap::new(),
         }
     }
 
@@ -263,6 +270,39 @@ impl Agent {
                 "scenario line {line}: params mismatch\nwanted {params}\ngot    {frame}"
             );
         }
+        let params = frame.get("params").unwrap_or(&Value::Null);
+        if let Some(keys) = step.get("uuid_params").and_then(Value::as_array) {
+            for key in keys {
+                let key = key.as_str().expect("uuid_params entries are strings");
+                let value = params.get(key).and_then(Value::as_str).unwrap_or_default();
+                assert!(
+                    is_uuid(value),
+                    "scenario line {line}: {key} must be a UUID, got {frame}"
+                );
+            }
+        }
+        if let Some(remember) = step.get("remember").and_then(Value::as_object) {
+            for (key, name) in remember {
+                let name = name.as_str().expect("remember names are strings");
+                self.remembered.insert(
+                    name.to_owned(),
+                    params.get(key).cloned().unwrap_or_default(),
+                );
+            }
+        }
+        if let Some(differs) = step.get("differs").and_then(Value::as_object) {
+            for (key, name) in differs {
+                let name = name.as_str().expect("differs names are strings");
+                let earlier = self.remembered.get(name).unwrap_or_else(|| {
+                    panic!("scenario line {line}: nothing remembered as {name}")
+                });
+                assert_ne!(
+                    params.get(key),
+                    Some(earlier),
+                    "scenario line {line}: {key} repeats {name} in {frame}"
+                );
+            }
+        }
         if let Some(forbidden) = step.get("forbid_params").and_then(Value::as_array) {
             let params = frame.get("params").and_then(Value::as_object);
             for key in forbidden {
@@ -281,6 +321,10 @@ impl Agent {
                 })
                 .clone();
             self.captured.insert(name.to_owned(), id);
+            self.captured_params.insert(
+                name.to_owned(),
+                frame.get("params").cloned().unwrap_or(Value::Null),
+            );
         }
     }
 
@@ -372,6 +416,15 @@ fn required_str<'a>(step: &'a Value, name: &str, line: usize) -> &'a str {
 /// scenario pins the fields its test is about and does not break when an
 /// unrelated optional field is added. Arrays match element for element,
 /// because a partial list is almost never what a test means.
+/// A hyphenated UUID, without a dependency the fixture binary does not have.
+fn is_uuid(value: &str) -> bool {
+    let groups: Vec<&str> = value.split('-').collect();
+    groups.iter().map(|group| group.len()).eq([8, 4, 4, 4, 12])
+        && groups
+            .iter()
+            .all(|group| group.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 fn contains(actual: &Value, expected: &Value) -> bool {
     match (actual, expected) {
         (Value::Object(actual), Value::Object(expected)) => expected.iter().all(|(key, value)| {

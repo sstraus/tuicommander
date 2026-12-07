@@ -1,7 +1,7 @@
 //! Request correlation outlives the ephemeral draft and recipient turn.
 use super::{Error, runtime::Runtime};
+use crate::acp::schema as acp;
 use crate::{acp::AcpClientEvent, state::AppState};
-use agent_client_protocol::schema::v1;
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
@@ -30,7 +30,7 @@ pub(super) struct Observation {
     pub text: String,
     pub turn: Option<crate::acp::AcpTurnId>,
     connection: Option<crate::acp::AcpConnectionId>,
-    session: Option<v1::SessionId>,
+    session: Option<acp::SessionId>,
     prompt_turn: Option<crate::acp::AcpTurnId>,
 }
 impl Observation {
@@ -53,8 +53,8 @@ impl Observation {
                     self.mail_woken = text == crate::pty::PEER_MAIL_WAKE;
                 }
                 AcpClientEvent::SessionUpdate { update } => {
-                    if let v1::SessionUpdate::AgentMessageChunk(chunk) = *update
-                        && let v1::ContentBlock::Text(text) = chunk.content
+                    if let acp::SessionUpdate::AgentMessageChunk(chunk) = *update
+                        && let acp::ContentBlock::Text(text) = chunk.content
                     {
                         if self.text.len().saturating_add(text.text.len()) > MAX_ANSWER_BYTES {
                             self.failed = true;
@@ -110,8 +110,8 @@ impl AcpObservation {
             return;
         }
         if let AcpClientEvent::SessionUpdate { update } = &envelope.event
-            && let v1::SessionUpdate::AgentMessageChunk(chunk) = update.as_ref()
-            && let v1::ContentBlock::Text(text) = &chunk.content
+            && let acp::SessionUpdate::AgentMessageChunk(chunk) = update.as_ref()
+            && let acp::ContentBlock::Text(text) = &chunk.content
             && self
                 .turns
                 .iter()
@@ -193,7 +193,7 @@ impl Recipient {
         turn_id: Option<crate::acp::AcpTurnId>,
     ) -> Option<(
         crate::acp::AcpConnectionId,
-        v1::SessionId,
+        acp::SessionId,
         crate::acp::AcpTurnId,
     )> {
         let Self::Acp { observation, .. } = self else {
@@ -284,7 +284,7 @@ impl Runtime {
             return;
         };
         let reaction = request.reaction;
-        if self
+        let result = self
             .outbound
             .call(
                 request.chat,
@@ -294,15 +294,19 @@ impl Runtime {
                     "reaction":[{"type":"emoji","emoji":REACTIONS[reaction]}],"is_big":false
                 }),
             )
-            .await
-            .is_ok_and(|result| result == serde_json::Value::Bool(true))
-        {
+            .await;
+        // A refusal is permanent for this message (deleted, reactions disabled):
+        // retrying it every tick only burns the rate budget (review #77).
+        if matches!(
+            result,
+            Ok(serde_json::Value::Bool(true)) | Err(Error::Rejected(_))
+        ) {
             self.requests[index].reaction_sent = Some(reaction);
         }
     }
 
     pub(super) async fn finish_request(&mut self, id: &str, text: &str) -> Result<Vec<i64>, Error> {
-        super::outbound::chunks(text)?;
+        let single_chunk = super::outbound::chunks(text)?.len() == 1;
         let index = self.requests.iter().position(|r| r.id == id);
         if let Some(index) = index
             && let Some(ids) = &self.requests[index].completed
@@ -352,8 +356,15 @@ impl Runtime {
             Ok(ids) => ids,
             Err(error) => {
                 if let Some(index) = index {
-                    self.requests[index].final_error = Some(error);
-                    self.requests[index].reaction = 4;
+                    // A rate limit on the only chunk refused the send before
+                    // Telegram stored anything: reopen the request so the
+                    // answer is retried instead of latched as lost.
+                    if matches!(error, Error::RateLimited(_)) && single_chunk {
+                        self.requests[index].completed = None;
+                    } else {
+                        self.requests[index].final_error = Some(error);
+                        self.requests[index].reaction = 4;
+                    }
                 }
                 return Err(error);
             }
@@ -456,7 +467,10 @@ impl Runtime {
                 self.reaction(i).await;
             }
             if let Some((id, text)) = auto_final {
-                if let Err(error) = self.finish_request(&id, &text).await {
+                if let Err(error) = self.finish_request(&id, &text).await
+                    // A reopened request retries next tick: a throttle is not an outage.
+                    && self.requests[i].completed.is_some()
+                {
                     super::runtime::alert(&state, error);
                 }
                 continue;

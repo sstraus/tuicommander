@@ -1,0 +1,35 @@
+name: Notify Discord
+
+on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      prerelease:
+        required: true
+        type: boolean
+    secrets:
+      DISCORD_CHANGELOG_WEBHOOK:
+        required: true
+
+jobs:
+  notify:
+    # Announce stable releases only; betas and nightlies stay out of the channel.
+    if: ${{ !inputs.prerelease && !github.event.release.prerelease && startsWith(inputs.tag || github.event.release.tag_name, 'v') }}
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.event.release.tag_name }}
+          sparse-checkout: |
+            CHANGELOG.md
+            scripts/discord-changelog.py
+          sparse-checkout-cone-mode: false
+      - name: Post changelog
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_CHANGELOG_WEBHOOK }}
+        run: python3 scripts/discord-changelog.py "${{ inputs.tag || github.event.release.tag_name }}"

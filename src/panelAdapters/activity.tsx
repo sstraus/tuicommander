@@ -12,15 +12,10 @@ import { activityDashboardStore } from "../stores/activityDashboard";
 import { globalWorkspaceStore } from "../stores/globalWorkspace";
 import { terminalsStore } from "../stores/terminals";
 import { getSessionConnection } from "../transportRuntime";
-import {
-	type ActivitySnapshot,
-	buildActivitySnapshot,
-	effectiveActivityState,
-	isActivityWorking,
-	terminalStatusLabel,
-} from "../utils/activitySnapshot";
+import { type ActivitySnapshot, buildActivitySnapshot, terminalStatusLabel } from "../utils/activitySnapshot";
 import { navigateToTerminal } from "../utils/navigateToTerminal";
 import { createPanelSyncReceiver } from "../utils/panelSync";
+import { isWorkingActivity } from "../utils/terminalVisualState";
 
 /** The detached panel re-serializes this snapshot once a second and the payload
  *  crosses a postMessage boundary, so every tick arrives as brand-new objects
@@ -34,17 +29,8 @@ export function snapshotToRows(snap: ActivitySnapshot, prev?: readonly TerminalR
 			project: t.project,
 			projectColor: undefined,
 			agent: t.agentType || "shell",
-			status: terminalStatusLabel(
-				t.shellState,
-				t.awaitingInput,
-				t.isRateLimited,
-				statusClasses,
-				t.agentState,
-				t.backgroundWork,
-			),
-			isWorking: isActivityWorking(
-				effectiveActivityState(t.shellState, t.awaitingInput, t.isRateLimited, t.agentState, t.backgroundWork),
-			),
+			status: terminalStatusLabel(t.activity, statusClasses),
+			isWorking: isWorkingActivity(t.activity),
 			lastDataAt: t.lastDataAt,
 			idleSince: t.idleSince,
 			lastPrompt: t.lastPrompt,

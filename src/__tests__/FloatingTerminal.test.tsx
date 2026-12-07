@@ -45,10 +45,6 @@ vi.mock("../themes", () => ({
 
 vi.mock("../platform", () => ({ isMacOS: () => false }));
 
-vi.mock("../stores/appLogger", () => ({
-	appLogger: { warn: vi.fn(), error: vi.fn() },
-}));
-
 vi.mock("../components/Terminal", () => ({ Terminal: () => null }));
 vi.mock("../components/ui/PanelWindowControls", () => ({ IconReattach: () => null }));
 

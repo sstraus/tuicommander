@@ -4,10 +4,7 @@ use crate::AppState;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 
 #[path = "api_owners.rs"]
 mod owners;
@@ -82,22 +79,39 @@ pub fn request_schema() -> Value {
     schema
 }
 
-static GENERATION: AtomicU64 = AtomicU64::new(0);
+static GENERATION: parking_lot::Mutex<u64> = parking_lot::const_mutex(0);
+
+/// Mint the next host-wide settings generation and send every event of that
+/// write inside `send`. The lock is held across mint and send, so delivery
+/// order equals generation order: clients drop a generation at or below the
+/// last one they saw, and a later generation sent first would hide an earlier
+/// write from them. `send` must only queue events, never announce again.
+pub(crate) fn announce<R>(send: impl FnOnce(u64) -> R) -> R {
+    let mut generation = GENERATION.lock();
+    *generation += 1;
+    send(*generation)
+}
 
 /// Shared by facade commits and the pre-existing AppConfig owner save seam.
 /// This cursor never fingerprints credentials or changes an owner's CAS revision.
 pub(crate) fn publish_change(state: &AppState, section: &str, applied: bool) -> u64 {
+    // Registration has its own announcer: one write, one generation, carried by both
+    // `repositories-changed` and the `settings-changed` of this section.
+    if section == "repositories_registration" {
+        return state.notify_repositories_changed();
+    }
     if matches!(section, "repositories" | "repo_defaults") {
         state.git_cache.refresh_worktree_storage_settings();
     }
-    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    state.publish_settings_changed(super::changes::SettingsChanged {
-        section: section.to_owned(),
-        generation,
-        persisted: true,
-        applied,
-    });
-    generation
+    announce(|generation| {
+        state.publish_settings_changed(super::changes::SettingsChanged {
+            section: section.to_owned(),
+            generation,
+            persisted: true,
+            applied,
+        });
+        generation
+    })
 }
 
 pub struct Settings {
@@ -242,10 +256,7 @@ impl Settings {
         } else if let Ok(value) = &mut outcome
             && let Some(object) = value.as_object_mut()
         {
-            object.insert(
-                "generation".into(),
-                json!(GENERATION.load(Ordering::SeqCst)),
-            );
+            object.insert("generation".into(), json!(*GENERATION.lock()));
         }
         outcome
     }

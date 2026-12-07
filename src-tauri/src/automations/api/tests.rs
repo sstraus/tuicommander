@@ -477,7 +477,7 @@ async fn automation_list_and_runner_resolve_run_configs_the_same_way() {
     assert_eq!(valid["run_config_error"], Value::Null);
     assert!(valid["next_run_ms"].is_number());
     for (id, profile) in [("legacy", "claude"), ("retired", "Retired profile")] {
-        let error = crate::mcp_http::managed_launch::launch_named(
+        let error = crate::launch_service::managed::launch_named(
             &state,
             profile,
             "unused",

@@ -1,8 +1,4 @@
 //! Restricted coarse execution is unavailable without native privilege withholding.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "native host installation belongs to 008-22c4")
-)]
 use super::neutral_effects::{EffectObservation, EffectOutcome};
 use super::neutral_execution::NeutralResult;
 

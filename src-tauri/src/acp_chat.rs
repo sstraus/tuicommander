@@ -241,7 +241,7 @@ async fn inherit(state: &Arc<AppState>, source: &str, target: &str) -> Result<()
 pub(crate) async fn fork(
     state: &Arc<AppState>,
     connection_id: crate::acp::AcpConnectionId,
-    session_id: agent_client_protocol::schema::v1::SessionId,
+    session_id: crate::acp::schema::SessionId,
     authority: AcpSessionAuthority,
     at_message_id: Option<String>,
 ) -> Result<crate::acp::AcpAttachmentSnapshot, AcpClientError> {
@@ -263,11 +263,12 @@ pub(crate) async fn fork(
 pub(crate) async fn compact(
     state: &Arc<AppState>,
     connection_id: crate::acp::AcpConnectionId,
-    session_id: agent_client_protocol::schema::v1::SessionId,
+    session_id: crate::acp::schema::SessionId,
     request_id: uuid::Uuid,
 ) -> Result<crate::acp::EgoCompactResponse, AcpClientError> {
-    let source = session_id.to_string();
-    let result = state
+    // On ACP v2 the session keeps its id through a compaction, so its saved
+    // launch already belongs to the conversation that continues.
+    state
         .acp
         .compact(
             connection_id,
@@ -276,12 +277,7 @@ pub(crate) async fn compact(
                 request_id,
             },
         )
-        .await?;
-    // A failed publication produces no successor to persist.
-    if !result.publication.retry_safe() {
-        inherit(state, &source, &result.target_session_id.to_string()).await?;
-    }
-    Ok(result)
+        .await
 }
 
 /// Registered peers of every AI Chat: daily chats per workspace and custom conversations.
@@ -304,7 +300,14 @@ mod tests {
         let dir = tempfile::TempDir::new_in(tuic_test_support::test_temp_root()).unwrap();
         for (source, target) in [
             (format!("{scenario}.jsonl"), "scenario.jsonl"),
-            ("ego-initialize.json".into(), "ego-initialize.json"),
+            (
+                "ego-0.4.23-v2-initialize.json".into(),
+                "ego-0.4.23-v2-initialize.json",
+            ),
+            (
+                "ego-0.4.21-v2-initialize.json".into(),
+                "ego-0.4.21-v2-initialize.json",
+            ),
             (
                 "ego-profile-ceiling.json".into(),
                 "ego-profile-ceiling.json",
@@ -341,7 +344,7 @@ mod tests {
         );
         std::fs::write(
             dir.path().join("expected-master-prompt.txt"),
-            crate::acp::AI_CHAT_PRESENTATION_INSTRUCTIONS,
+            crate::acp::AI_CHAT_DEFAULT_INSTRUCTIONS,
         )
         .unwrap();
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
@@ -409,7 +412,7 @@ mod tests {
             dir.path().join("expected-master-prompt.txt"),
             format!(
                 "{}\n\nAI Chat master instructions:\nDelegate investigations.\nReturn to chat.",
-                crate::acp::AI_CHAT_PRESENTATION_INSTRUCTIONS
+                crate::acp::AI_CHAT_DEFAULT_INSTRUCTIONS
             ),
         )
         .unwrap();
@@ -480,6 +483,10 @@ mod tests {
             assert!(instructions.contains("fenced code blocks with the `mermaid` language tag"));
             assert!(instructions.contains("prefer Mermaid over ASCII diagrams"));
             assert!(instructions.contains("Use diagrams only when useful"));
+            assert!(instructions.contains("delegate through TUICommander"));
+            assert!(
+                instructions.contains("Do not present an internal task ID as a terminal session")
+            );
             if text.is_empty() {
                 assert!(!instructions.contains("AI Chat master instructions:"));
             } else {
@@ -585,7 +592,7 @@ mod tests {
                 "--profile",
                 "coordinator",
                 "--append-system",
-                crate::acp::AI_CHAT_PRESENTATION_INSTRUCTIONS,
+                crate::acp::AI_CHAT_DEFAULT_INSTRUCTIONS,
             ]
         );
         let other = resolve(&state, &ChatOpenRequest::default()).await.unwrap();

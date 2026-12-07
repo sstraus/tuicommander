@@ -62,6 +62,9 @@ def shape(row):
     return "|".join(parts)
 
 
+REDACTED_KEEP_CHARS = 256
+
+
 def sanitize(value, ids, schema_values, path=()):
     if isinstance(value, dict):
         out = {}
@@ -87,6 +90,10 @@ def sanitize(value, ids, schema_values, path=()):
     prefix = marker(value) if key in {"content", "text"} else ""
     if prefix:
         schema_values.add(prefix)
+    if len(value) > REDACTED_KEEP_CHARS:
+        # A long payload keeps its length as a number, not as padding: equal-length
+        # padding once made 95% of the corpus the letter x. No test reads image bytes.
+        return f"{prefix}{'x' * 64}...[{len(value)}]"
     return prefix + "x" * (len(value) - len(prefix))
 
 

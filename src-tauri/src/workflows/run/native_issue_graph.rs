@@ -150,7 +150,7 @@ pub(super) fn compose(
                 && p.revision == request.publication.revision
         })
         .ok_or("issue child absent from retained publication closure")?;
-    if effect.invocation.publication != *child
+    if effect.invocation.publication.as_ref() != child
         || effect.invocation.inputs.get("request") != Some(&exact_cohort)
         || observed.get("cohort") != Some(&exact_cohort)
         || observed.get("owner")

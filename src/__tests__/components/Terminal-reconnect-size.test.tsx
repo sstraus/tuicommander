@@ -7,7 +7,7 @@ const { createSession, resize } = vi.hoisted(() => ({
 }));
 
 vi.mock("../../hooks/usePty", () => ({
-	usePty: () => ({ createSession, resize, close: vi.fn(), getKittyFlags: vi.fn().mockResolvedValue(0) }),
+	usePty: () => ({ createSession, resize, close: vi.fn() }),
 }));
 vi.mock("../../stores/agentConfigs", () => ({
 	ensureAgentConfigsForRepo: vi.fn().mockResolvedValue({ getEnvFlags: () => ({}) }),

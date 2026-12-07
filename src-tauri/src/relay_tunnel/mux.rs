@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
 mod pump;
@@ -87,7 +88,7 @@ pub(crate) enum OpenError {
 
 /// What reaches a stream's reader.
 enum Event {
-    Data(Vec<u8>),
+    Data(Bytes),
     Fin,
     Reset,
 }
@@ -131,6 +132,9 @@ impl Core {
     /// Remove a stream and give its unacknowledged bytes back to the connection.
     fn remove(&self, stream: u32) -> Option<Entry> {
         let entry = self.lock().streams.remove(&stream)?;
+        // Wake a writer parked on this stream's credit: it must see the reset, not
+        // wait for credit that can no longer arrive (review #148).
+        entry.credit.close();
         self.connection_credit.add_permits(entry.outstanding);
         Some(entry)
     }
@@ -146,7 +150,7 @@ pub(crate) struct MuxHandle {
 /// Items the responder (or the initiator, for D) receives.
 pub(crate) enum Inbound {
     Stream(IncomingStream),
-    Credential(Vec<u8>),
+    Credential(Bytes),
 }
 
 pub(crate) struct Mux {
@@ -159,7 +163,7 @@ pub(crate) fn start(
     role: Role,
     channel: SecureChannel,
     link_tx: mpsc::Sender<Vec<u8>>,
-    link_rx: mpsc::Receiver<Vec<u8>>,
+    link_rx: mpsc::Receiver<Bytes>,
     config: MuxConfig,
 ) -> Mux {
     let (data_tx, data_rx) = mpsc::channel(32);
@@ -244,10 +248,13 @@ impl MuxHandle {
                     opened: Some(opened_tx),
                 },
             );
+            // Queued while the lock is held: ids are allocated under it, so the peer
+            // must see the Opens in the same order (review #141). The channel is
+            // unbounded, so this never blocks.
+            let _ = self.core.ctl_tx.send(Frame::Open { stream: id });
             (id, events)
         };
         let handle = MuxStream::new(self.core.clone(), stream, events);
-        let _ = self.core.ctl_tx.send(Frame::Open { stream });
         match opened_rx.await {
             Ok(Ok(())) => Ok(handle),
             Ok(Err(reason)) => Err(OpenError::Refused(reason)),
@@ -259,7 +266,9 @@ impl MuxHandle {
 
     /// Send D (or any connection-level credential) to the peer.
     pub(crate) fn send_credential(&self, bytes: Vec<u8>) {
-        let _ = self.core.ctl_tx.send(Frame::Credential { bytes });
+        let _ = self.core.ctl_tx.send(Frame::Credential {
+            bytes: Bytes::from(bytes),
+        });
     }
 }
 
@@ -319,7 +328,7 @@ impl MuxStream {
     }
 
     /// Next chunk; `Ok(None)` is the peer's orderly end of stream.
-    pub(crate) async fn read(&self) -> Result<Option<Vec<u8>>, StreamError> {
+    pub(crate) async fn read(&self) -> Result<Option<Bytes>, StreamError> {
         match self.events.lock().await.recv().await {
             Some(Event::Data(bytes)) => {
                 let credit = bytes.len();
@@ -381,7 +390,7 @@ impl MuxStream {
                 .data_tx
                 .send(Frame::Data {
                     stream: self.id,
-                    bytes: chunk.to_vec(),
+                    bytes: Bytes::copy_from_slice(chunk),
                 })
                 .await
                 .map_err(|_| self.closed_error())?;

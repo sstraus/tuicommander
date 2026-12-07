@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -20,6 +21,19 @@ use super::bundle::RelayBearer;
 const MAX_WS_MESSAGE: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const LINK_QUEUE: usize = 32;
+
+/// Liveness of an otherwise silent link: a ping every `interval`, and a link
+/// that has heard nothing at all (not even a pong) for `idle` is dead.
+#[derive(Clone, Copy)]
+pub(crate) struct Keepalive {
+    pub interval: Duration,
+    pub idle: Duration,
+}
+
+const KEEPALIVE: Keepalive = Keepalive {
+    interval: Duration::from_secs(20),
+    idle: Duration::from_secs(60),
+};
 
 #[derive(Debug)]
 pub(crate) enum LinkError {
@@ -52,7 +66,7 @@ pub(crate) enum Presence {
 /// "peer left" strictly after its last.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LinkItem {
-    Record(Vec<u8>),
+    Record(Bytes),
     Peer(Presence),
 }
 
@@ -78,6 +92,15 @@ pub(crate) async fn connect(
     room: &str,
     bearer: &RelayBearer,
 ) -> Result<WsLink, LinkError> {
+    connect_with(relay_url, room, bearer, KEEPALIVE).await
+}
+
+async fn connect_with(
+    relay_url: &url::Url,
+    room: &str,
+    bearer: &RelayBearer,
+    keepalive: Keepalive,
+) -> Result<WsLink, LinkError> {
     let ws_url = format!("{}/ws/{room}", relay_url.as_str().trim_end_matches('/'));
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_WS_MESSAGE))
@@ -100,8 +123,21 @@ pub(crate) async fn connect(
     let (in_tx, in_rx) = mpsc::channel::<LinkItem>(LINK_QUEUE);
 
     tokio::spawn(async move {
+        let mut ping = tokio::time::interval(keepalive.interval);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_heard = tokio::time::Instant::now();
         loop {
             tokio::select! {
+                _ = ping.tick() => {
+                    // Anything heard (record, text, pong) proves the socket alive; a
+                    // half-open TCP connection says nothing and would hang forever.
+                    if last_heard.elapsed() >= keepalive.idle {
+                        break;
+                    }
+                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
                 outgoing = out_rx.recv() => match outgoing {
                     Some(record) => {
                         if sink.send(Message::Binary(record.into())).await.is_err() {
@@ -113,9 +149,13 @@ pub(crate) async fn connect(
                         break;
                     }
                 },
-                incoming = source.next() => match incoming {
+                incoming = source.next() => {
+                    if matches!(incoming, Some(Ok(_))) {
+                        last_heard = tokio::time::Instant::now();
+                    }
+                    match incoming {
                     Some(Ok(Message::Binary(record))) => {
-                        if in_tx.send(LinkItem::Record(record.to_vec())).await.is_err() {
+                        if in_tx.send(LinkItem::Record(record)).await.is_err() {
                             break;
                         }
                     }
@@ -133,7 +173,8 @@ pub(crate) async fn connect(
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                },
+                    }
+                }
             }
         }
     });

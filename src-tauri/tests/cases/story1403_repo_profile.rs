@@ -36,9 +36,12 @@ async fn repo_yolo_profile_carries_machine_ceiling_and_recorded_warnings() {
     );
     let recorded: serde_json::Value =
         serde_json::from_str(include_str!("../fixtures/acp/ego-profile-ceiling.json")).unwrap();
-    assert_eq!(recorded["_meta"]["ego"]["effective"]["mode"], "default");
     assert_eq!(
-        recorded["_meta"]["ego"]["effective"]["sandbox"],
+        recorded["_meta"]["it.straus.ego/effective"]["mode"],
+        "default"
+    );
+    assert_eq!(
+        recorded["_meta"]["it.straus.ego/effective"]["sandbox"],
         "workspace"
     );
     assert_eq!(

@@ -20,13 +20,13 @@ export function connectNative(onStatus) {
     });
   } catch (error) { lastError = String(error); onStatus(lastError); }
 }
-export function nativeRequest(message) {
+export function nativeRequest(message, timeoutMs = 15000) {
   if(new TextEncoder().encode(JSON.stringify(message)).length>1024*1024-256) return Promise.reject(new Error('Feedback exceeds the native-message limit. Send fewer picks.'));
   if (!port) return Promise.reject(new Error(lastError));
   if (pending.size >= 32) return Promise.reject(new Error('Too many pending requests.'));
   const id = crypto.randomUUID();
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { pending.delete(id); reject(new Error('TUICommander did not respond. Retry after checking its connection.')); }, 15000);
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error('TUICommander did not respond. Retry after checking its connection.')); }, timeoutMs);
     pending.set(id, {resolve, reject, timer});
     try { port.postMessage({id, ...message}); }
     catch (error) { clearTimeout(timer); pending.delete(id); reject(error); }

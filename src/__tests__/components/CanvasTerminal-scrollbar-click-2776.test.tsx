@@ -1,6 +1,6 @@
 import { render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { VisibleIntersectionObserver } from "../helpers/visibleIntersectionObserver";
+import { installCanvasTerminalFixture } from "../helpers/canvasTerminalFixture";
 
 /**
  * A click on the scrollbar track moves the view to the spot under the pointer
@@ -99,21 +99,8 @@ describe("CanvasTerminal scrollbar track click (#2776-d2f2)", () => {
 	beforeEach(() => {
 		invoke.mockReset().mockResolvedValue(undefined);
 		frameSink.current = null;
-		Object.defineProperty(document, "fonts", {
-			configurable: true,
-			value: { load: () => Promise.resolve([]), ready: Promise.resolve() },
-		});
-		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
-			new Proxy(
-				{},
-				{
-					get: (_t, prop) =>
-						prop === "measureText"
-							? () => ({ width: 8, fontBoundingBoxAscent: 10, fontBoundingBoxDescent: 3 })
-							: vi.fn(),
-				},
-			) as unknown as CanvasRenderingContext2D,
-		);
+		installCanvasTerminalFixture({ cellWidth: 8 });
+
 		vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
 			width: 800,
 			height: PANE_H,
@@ -125,14 +112,6 @@ describe("CanvasTerminal scrollbar track click (#2776-d2f2)", () => {
 			y: 0,
 			toJSON: () => ({}),
 		});
-		vi.stubGlobal(
-			"ResizeObserver",
-			class {
-				observe() {}
-				disconnect() {}
-			},
-		);
-		vi.stubGlobal("IntersectionObserver", VisibleIntersectionObserver);
 	});
 
 	afterEach(() => {

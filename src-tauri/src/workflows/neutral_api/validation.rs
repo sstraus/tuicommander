@@ -1,7 +1,7 @@
 use super::model::{Diagnostic, Validation};
 use crate::workflows::{
     catalog::{CatalogClosure, HandlerRef, WorkflowCatalog},
-    data_binding::{DataOrigin, DataState, Datum},
+    data_binding::{DataOrigin, DataState, Datum, resolve_bound},
     neutral_host::NeutralCatalogHost,
     neutral_publication::NeutralDefinition,
 };
@@ -154,7 +154,13 @@ pub(crate) fn preview(
                     provenance: BTreeSet::new(),
                 }
             } else if let Some(source) = bindings.and_then(|b| b.get(name)) {
-                source.resolve(&workflow, &BTreeMap::new(), &BTreeMap::new())
+                resolve_bound(
+                    source,
+                    schema,
+                    &workflow,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                )
             } else if bindings.is_none() {
                 inputs
                     .get(name)

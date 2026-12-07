@@ -1,0 +1,15 @@
+{"step": "expect", "method": "initialize", "capture": "c1", "params": {"protocolVersion": 2}}
+{"step": "respond", "to": "c1", "result_file": "ego-0.4.21-v2-initialize.json"}
+{"step": "expect", "method": "session/new", "capture": "c2"}
+{"step": "respond", "to": "c2", "result": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919"}}
+{"step": "expect", "method": "session/prompt", "capture": "c3", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919"}}
+{"step": "notify", "method": "session/update", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919", "update": {"sessionUpdate": "state_update", "state": "running", "background": []}}}
+{"step": "respond", "to": "c3", "result": {"messageId": "01a22480-b96e-7522-b7ea-42fe304636ff"}}
+{"step": "notify", "method": "session/update", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919", "update": {"sessionUpdate": "user_message", "messageId": "01a22480-b96e-7522-b7ea-42fe304636ff", "content": [{"type": "text", "text": "hi"}]}}}
+{"step": "notify", "method": "session/update", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919", "update": {"sessionUpdate": "agent_message_chunk", "messageId": "01a22480-c235-7275-b9de-322bb48a7313", "content": {"type": "text", "text": "Hi! What"}}}}
+{"step": "notify", "method": "session/update", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919", "update": {"sessionUpdate": "agent_message_chunk", "messageId": "01a22480-c235-7275-b9de-322bb48a7313", "content": {"type": "text", "text": " can I help you with?"}}}}
+{"step": "notify", "method": "session/update", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919", "update": {"sessionUpdate": "agent_message", "messageId": "01a22480-c235-7275-b9de-322bb48a7313", "content": [{"type": "text", "text": "Hi! What can I help you with?"}]}}}
+{"step": "notify", "method": "session/update", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919", "update": {"sessionUpdate": "notice", "severity": "warning", "title": "Cost anomaly for anthropic/claude-opus-5-5: no usable price is available; any configured cap cannot cover this unpriced spend. Continuing.", "_meta": {"it.straus.ego/noticeId": "cost-anomaly-TurnId(01a22480-b950-7672-8230-1f0aa7760adc)-anthropic/claude-opus-5-5"}}}}
+{"step": "notify", "method": "session/update", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919", "update": {"sessionUpdate": "usage_update", "used": 14663, "size": 1000000}}}
+{"step": "notify", "method": "session/update", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919", "update": {"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn", "background": []}}}
+{"step": "await_stdin_eof"}

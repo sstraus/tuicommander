@@ -182,3 +182,21 @@ fn documented_events_keep_original_delivery_generation_and_unknown_base() {
         assert!(event::normalize(&i, "original-delivery", raw).is_err());
     }
 }
+
+// Catches: a polled generation that hashes the whole REST row, so a workflow that comments
+// on its own issue (new updated_at and notes, same state) starts another run forever.
+#[test]
+fn polled_generation_ignores_edits_that_keep_identity_and_state() {
+    let i = install();
+    let issue = recorded()["issue"].clone();
+    let first = event::poll_snapshot(&i, "issue", &issue).unwrap();
+    let mut edited = issue.clone();
+    edited["updated_at"] = json!("2099-01-01T00:00:00.000Z");
+    edited["user_notes_count"] = json!(99);
+    let second = event::poll_snapshot(&i, "issue", &edited).unwrap();
+    assert_eq!(first.generation, second.generation);
+    let mut closed = issue.clone();
+    closed["state"] = json!("closed");
+    let third = event::poll_snapshot(&i, "issue", &closed).unwrap();
+    assert_ne!(first.generation, third.generation);
+}

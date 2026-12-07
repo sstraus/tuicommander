@@ -27,7 +27,7 @@ impl DispatchEffects for NativeEffects {
                 id: None,
             }),
             Workspace::NewPerRun { base_branch } => {
-                let workspace = crate::mcp_http::mcp_transport::create_daemon_worktree(
+                let workspace = crate::launch_service::workspace::create_daemon_worktree(
                     &self.0,
                     &repository,
                     &format!("automation/{id}"),
@@ -48,7 +48,7 @@ impl DispatchEffects for NativeEffects {
             if destination(&request.workspace)? != request.workspace {
                 return Err("Automation destination changed before launch".into());
             }
-            let spawned = crate::mcp_http::managed_launch::launch_named(
+            let spawned = crate::launch_service::managed::launch_named(
                 &state,
                 &request.run_config,
                 &format!("Automation {} ({})", request.name, request.run_id),
@@ -60,7 +60,7 @@ impl DispatchEffects for NativeEffects {
                 .as_str()
                 .ok_or("Managed launch returned no session id; not retried")?;
             let Some(task) = spawned["task_id"].as_str() else {
-                crate::mcp_http::managed_launch::stop(&state, session)?;
+                crate::launch_service::managed::stop(&state, session)?;
                 return Err("Managed launch returned no task id; owned child stopped".into());
             };
             Ok(LaunchBinding {
@@ -78,6 +78,6 @@ impl DispatchEffects for NativeEffects {
     }
 
     fn stop(&self, binding: &LaunchBinding) -> Result<(), String> {
-        crate::mcp_http::managed_launch::stop(&self.0, &binding.session_id)
+        crate::launch_service::managed::stop(&self.0, &binding.session_id)
     }
 }

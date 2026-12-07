@@ -171,9 +171,9 @@ async fn claude_permission_recorded_answers_retract_on_native_outcome() {
                     "{name}: native answer must clear attention"
                 );
             } else {
-                let data = escapes.push(&utf8.push(&record.data));
-                let (clean, _) = crate::state::strip_kitty_sequences(&data);
-                processor.process_chunk(&clean, &silence, &sid, &state);
+                let data = escapes.push(utf8.push(&record.data));
+                let clean: &str = &data;
+                processor.process_chunk(clean, &silence, &sid, &state);
                 tokio::task::yield_now().await;
             }
         }

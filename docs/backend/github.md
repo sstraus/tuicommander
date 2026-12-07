@@ -45,7 +45,7 @@ The integration is **account-centric**: the primary key is a stable `GitHubAccou
 - **Repo bindings** — `{repo_path → account_id, owner, repo, remote_name}` persisted per canonical repo root (worktrees resolve to the main root). `resolve_repo_account(repo_path)` returns `RepoResolution::{Bound | NeedsBind(candidates) | NeedsAccount | Unmonitored}` — binding-first, a single candidate returns `Bound` without persisting a binding, and multiple candidates return `NeedsBind` for every consumer (never a silent `origin` pick). Fork and upstream remotes on the same account still identify different repositories and require a remote choice.
 - **Concurrent saves** — Binding maps use `ConfigFile::save_delta`, so changes to different repositories compose. Account additions and removals mutate the latest registry under `ConfigFile::update_with`; the on-disk array is never replaced from a stale account snapshot.
 - **Per-account isolation (hybrid)** — github.com keeps the global breaker/viewer/rate/cooldown fields byte-for-byte; GHE accounts get isolated `ghe_state: DashMap<AccountId, GheAccountState>`. The poller groups repos by resolved account and runs one batch per account, so a fault on one never opens another's breaker. Cooldown keys: `owner/repo` (cloud, unchanged) vs `{account_id}:owner/repo` (GHE).
-- **CI logs** — github.com and GitHub Enterprise use the repo-resolved account token and REST host. Actions runs, jobs and logs use the account circuit breaker. Log redirects remove bearer credentials when the storage host changes.
+- **CI logs** — github.com and GitHub Enterprise use the repo-resolved account token and REST host. Actions runs, jobs and logs use the account circuit breaker. Log redirects remove bearer credentials when the storage host changes. A log is streamed (only its tail is kept) and never cached, in memory or on disk.
 
 ### Multi-account commands
 
@@ -66,9 +66,10 @@ Priority order (first non-empty wins) for the ambient github.com account:
 
 1. `GH_TOKEN` environment variable
 2. `GITHUB_TOKEN` environment variable
-3. OAuth keyring token (`github_auth.rs` — stored in OS keyring via `keyring` crate)
+3. gh CLI login, only when `github_use_gh_cli` is on: `run_gh_auth_token` runs `gh auth token --hostname github.com` without a shell, bounded at 5 s. The outcome (token or failure) is kept in memory in `github_auth::GH_CLI`; `forget_gh_cli_token` drops it on a GraphQL 401, a `/user` 401 and Refresh status (`github_diagnostics` with `refresh`), which also re-runs the ambient chain unless an env token won. This is the only production gh spawn site (`github_http_guard_tests.rs`).
+4. OAuth keyring token (`github_auth.rs` — stored in OS keyring via `keyring` crate)
 
-The active token source is tracked in `AppState.github.token_source` as a `TokenSource` enum (`Env`, `OAuth`, `Pat`, `None`), serialized as `env`, `oauth`, `pat`, `none` in both transports. `resolve_token_for_account(&GitHubAccount)` runs this exact chain for github.com and returns the vault PAT (`TokenSource::Pat`) for GHE accounts.
+`github_auth_status` carries `gh_cli: { enabled, available, problem }` for the settings page; with the setting off, detection runs gh once and drops the token. The active token source is tracked in `AppState.github.token_source` as a `TokenSource` enum (`Env`, `OAuth`, `GhCli`, `Pat`, `None`), serialized as `env`, `oauth`, `gh_cli`, `pat`, `none` in both transports. `resolve_token_for_account(&GitHubAccount)` runs this exact chain for github.com and returns the vault PAT (`TokenSource::Pat`) for GHE accounts.
 
 An explicit disconnect is held in runtime state under the token lock. Status refresh, GraphQL lazy resolution, deferred probes and in-flight fallback writes cannot reconnect the ambient account. A successful primary device-flow login re-enables it; named accounts stay independent.
 
@@ -110,18 +111,35 @@ StatusContexts with their detail links. An incomplete response is an error;
 a commit with a null rollup has no checks. CI job log retrieval remains a
 separate operation.
 
-### Circuit breaker coverage
+### Provider gateway coverage
 
-**Every** call out to GitHub goes through the account's circuit breaker:
-GraphQL via `graphql_with_retry`, PR/issue/review writes via `RepoApi::rest`, and direct
+**Every** call out to GitHub goes through the provider gateway
+(`github_gateway.rs`, [Provider gateway](provider-gateway.md)): GraphQL via
+`graphql_with_retry`, PR/issue/review writes via `RepoApi::rest`, and direct
 REST via `send_rest_with_breaker` (close/reopen issue, merge PR, approve PR,
-`fetch_github_json`, PR diff, PR refs). The availability breaker counts transport
-errors and `5xx` responses, not deterministic `4xx` caller outcomes such as a
-missing issue, merge conflict, validation failure, or permission denial. Rate
-limits use their separate backoff: `429`, primary-limit `403` headers,
-`retry-after`, or a secondary/abuse-limit message in an otherwise ambiguous
-`403` body. Non-rate-limit bodies remain available to caller-specific error
-formatting.
+`fetch_github_json`, PR diff, PR refs). The function names keep the word
+"breaker"; the circuit breaker itself is removed. Where older sections of this
+document say "breaker", read "gateway budget and failure memory".
+
+- Each call site passes an `Origin`: a caller id `<module>.<fn>` and a channel (`interactive`, `visible` or `background`).
+- The budget is kept per account and bucket (`core`, `graphql`, `search`, `code_search`). A limit learned on one path stops the other paths of that account and bucket only.
+- A `GET` or `HEAD` is a cached read (30 s to 24 h by route). Every other method, and every GraphQL `POST`, is a write and is not cached.
+- A `2xx` write drops the cached reads of its item and repository, and the parsed PR status of that repository.
+- The host back-off counts transport failures only: three in a row close the host for 5 s, doubling to 5 min. A `4xx` caller outcome such as a missing issue, merge conflict, validation failure or permission denial does not count.
+- Rate limits close the bucket: `429`, primary-limit `403` headers, `retry-after`, or a secondary/abuse-limit message in an otherwise ambiguous `403` body. Non-rate-limit bodies remain available to caller-specific error formatting.
+- A refusal reaches the caller as `rate-limit:{"kind","bucket","retry_at","message"}`, identical on IPC and HTTP. The poller paces itself from the `graphql` and `core` buckets and skips an account whose `graphql` bucket is exhausted.
+- OAuth, account verification, update and release downloads and CI logs use `provider_gateway/direct.rs`. `provider_gateway/bypass_tests.rs` fails on a `.send()` to a GitHub host outside the gateway.
+
+### PR event hints
+
+`github_events.rs` adds native, gateway-backed SSE subscriptions for open PRs
+of visible GitHub.com repositories. Enterprise hosts and accounts without
+preview access keep polling. Every attach/reconnect rereads state; events only
+invalidate repository/PR tags and schedule `github_poll_repo`'s targeted batch
+path. They never update PR state or emit merge/review notifications directly.
+Fully covered repositories reconcile at a longer interval; any uncovered PR
+or failed stream keeps the normal scheduler. See [Provider gateway](provider-gateway.md#github-pr-event-streams)
+for limits, cleanup, deduplication, and fallback details.
 
 ### Cached viewer login
 
@@ -159,10 +177,9 @@ for unconfigured paths are ignored, so completed asynchronous actions cannot res
 a retired monitor. Stopping the poller resets the gauge to zero. A new
 poller starts with no successful snapshots, even if old query payloads remain cached.
 
-For the distinction between configured paths, successful monitoring history, and
-rendered sidebar data, see the [2336 investigation](github-monitoring-investigation-2336.md).
-It records why the old TTL-cache gauge could report zero without deregistration
-and which observations are still required to prove the historical empty sidebar.
+Repository access errors use the full monitored set, including intake paths.
+A scoped or tiered poll does not clear errors for monitored repositories outside
+its batch. Pruning and polling use the same account and binding snapshot.
 
 ## Data Types
 
@@ -203,6 +220,7 @@ struct BranchPrStatus {
     labels: Vec<PrLabel>,        // Labels with pre-computed colors
     is_draft: bool,
     base_ref_name: String,
+    is_cross_repository: bool, // fork PR: never delete origin/<head branch>
     head_ref_oid: String,
     created_at: String,
     updated_at: String,
@@ -618,3 +636,7 @@ repeat. No issue is automatically closed or merged. The evaluator's read-only
 profile is operator-attested, not credential-isolated by TUIC.
 
 Auto-fix prompts sanitize issue titles, bodies, authors and comment bodies with the CI-log sanitizer before display or terminal submission. Terminal control sequences are removed; tabs and newlines remain. The dependency audit workflow requests plain cargo-audit output with `--color never`.
+
+### Cleanup after a merge
+
+The app, PR detail and sidebar share `usePostMergeCleanup`. It submits selected steps to `worktree_policy::post_merge_cleanup_internal` and renders the ordered step report. Git switching, stash restoration, pull, worktree finalization and branch deletion run in the backend. Fork pull requests never request deletion of the base repository's same-named remote branch. Keep is persisted by `worktree_policy`, not by the PR notification hook.

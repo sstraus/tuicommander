@@ -3,8 +3,12 @@ name = "tuic-terminal"
 version.workspace = true
 edition = "2024"
 
+[features]
+test-vt-log-snapshots = []
+
 [dependencies]
 alacritty_terminal = "0.26.0"
+bytes = "1"
 dirs = "7"
 lazy_static = "1"
 parking_lot = "0.12"
