@@ -1,0 +1,11 @@
+{"step": "expect", "method": "initialize", "capture": "c1", "params": {"protocolVersion": 2}}
+{"step": "respond", "to": "c1", "result_file": "ego-0.4.21-v2-initialize.json"}
+{"step": "expect", "method": "session/resume", "capture": "c2", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919"}}
+{"step": "notify", "method": "session/update", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919", "update": {"sessionUpdate": "user_message", "messageId": "01a22480-b96e-7522-b7ea-42fe304636ff", "content": [{"type": "text", "text": "hi"}]}}}
+{"step": "notify", "method": "session/update", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919", "update": {"sessionUpdate": "agent_message", "messageId": "01a22480-c235-7275-b9de-322bb48a7313", "content": [{"type": "text", "text": "Hi! What can I help you with?"}]}}}
+{"step": "notify", "method": "session/update", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919", "update": {"sessionUpdate": "_it.straus.ego/card", "id": "cost-anomaly-TurnId(01a22480-b950-7672-8230-1f0aa7760adc)-anthropic/claude-opus-5-5", "text": "Cost anomaly for anthropic/claude-opus-5-5: no usable price is available; any configured cap cannot cover this unpriced spend. Continuing.", "severity": "warning", "action": null}}}
+{"step": "notify", "method": "session/update", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919", "update": {"sessionUpdate": "replay_complete"}}}
+{"step": "notify", "method": "session/update", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919", "update": {"sessionUpdate": "state_update", "state": "idle", "background": []}}}
+{"step": "respond", "to": "c2", "result": {}}
+{"step": "notify", "method": "session/update", "params": {"sessionId": "9e0e4e06-dc50-5751-993a-b34e402c8919", "update": {"sessionUpdate": "session_info_update", "title": "hi", "updatedAt": "2026-11-28T23:32:27.987Z", "_meta": {"it.straus.ego/hold": {"state": "running"}, "it.straus.ego/summary": "hi \u2014 Hi! What can I help you with?"}}}}
+{"step": "await_stdin_eof"}

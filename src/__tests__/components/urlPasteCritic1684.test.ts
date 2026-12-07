@@ -1,9 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() },
-}));
-
 import { urlPasteActions, urlResolverRegistry } from "../../components/CommandPalette/urlPaste";
 
 const reference = { providerId: "github", accountId: "me", id: "42" };

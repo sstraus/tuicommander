@@ -8,6 +8,7 @@ import re
 import shutil
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -24,13 +25,40 @@ class AgentTestPlanTests(unittest.TestCase):
         )
         return json.loads(result.stdout)
 
+    def test_dry_run_uses_plain_cargo_only_when_mbx_is_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            shim_dir = home / "Library/Application Support/mbx/bin"
+            tools = home / "tools"
+            tools.mkdir()
+            env = {**os.environ, "HOME": tmp, "PATH": str(tools)}
+            env.pop("CARGO_TARGET_DIR", None)
+
+            def prefix():
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "scripts/agent-test.py"), "start", "--dry-run"],
+                    cwd=ROOT, env=env, text=True, capture_output=True, check=True,
+                )
+                return json.loads(result.stdout)["build_environment"]["PATH_prefix"]
+
+            self.assertIsNone(prefix())
+            mbx = tools / "mbx"
+            mbx.touch(mode=0o700)
+            self.assertEqual(prefix(), str(shim_dir))  # Installed but broken still requires the shim.
+            mbx.unlink()
+            shim_dir.mkdir(parents=True)
+            (shim_dir / "cargo").touch(mode=0o700)
+            self.assertEqual(prefix(), str(shim_dir))
+
     def test_profiler_configuration_cannot_abort_the_build_toolchain(self):
         # Catches: rustc's non-profiling jemalloc aborts on inherited prof:true.
         spec = importlib.util.spec_from_file_location("agent_test_launcher", ROOT / "scripts/agent-test.py")
         launcher = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(launcher)
         conf = "abort_conf:true,prof:true,prof_active:false"
-        with patch.dict(os.environ, {"AGENT_TEST_HEAP_PROFILE": "1", "_RJEM_MALLOC_CONF": conf}):
+        prefix = Path.home() / "Library/Application Support/mbx/bin"
+        with patch.dict(os.environ, {"AGENT_TEST_HEAP_PROFILE": "1", "_RJEM_MALLOC_CONF": conf}), \
+                patch.object(launcher, "cargo_path_prefix", return_value=str(prefix)):
             launch = launcher.plan("agent-test-2959-env-contract", "19879")
             self.assertEqual(launch["environment"]["_RJEM_MALLOC_CONF"], conf)
             def doctor(command, **kwargs):
@@ -39,7 +67,7 @@ class AgentTestPlanTests(unittest.TestCase):
                 raise RuntimeError("toolchain boundary verified")
             # The macOS host, linked worktree and mbx shim are preconditions of start(), not the
             # boundary under test: provide them so the contract also runs on Linux CI.
-            shim = str(Path.home() / "Library/Application Support/mbx/bin/cargo")
+            shim = str(prefix / "cargo")
             with tempfile.TemporaryDirectory() as worktree:
                 (Path(worktree) / ".git").write_text("gitdir: elsewhere\n")
                 with patch.object(launcher.sys, "platform", "darwin"), \

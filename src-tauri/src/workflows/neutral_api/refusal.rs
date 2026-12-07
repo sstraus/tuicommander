@@ -29,6 +29,8 @@ pub(crate) const PRESET_NOT_FOUND: &str = "activity preset not found";
 /// every other `read neutral run identity:` error stays a fault.
 pub(crate) const RUN_NOT_FOUND: &str = "read neutral run identity: Query returned no rows";
 
+pub(crate) const NATIVE_CALLER_UNBOUND: &str = "native caller has no backend capability binding";
+
 pub(crate) const ANSWER_BINDING_NOT_FOUND: &str = "native trusted caller/run binding unavailable";
 pub(crate) const OPERATOR_ANSWER_CONFLICT: &str =
     "operator answer differs from exact current wait/sequence/reason";
@@ -45,7 +47,16 @@ pub(crate) const REQUEST_IDENTITY_REUSED: &str =
     "neutral request identity was reused with different arguments";
 pub(crate) const RUN_TERMINAL: &str = "neutral run is terminal";
 pub(crate) const RUN_DEADLINE_ELAPSED: &str = "neutral run deadline elapsed";
+pub(crate) const MUTATION_RESOLUTION_STATE: &str =
+    "mutation resolution requires an ended run with an unresolved dispatched mutation";
+pub(crate) const MUTATION_RESOLUTION_EVIDENCE: &str =
+    "mutation resolution requires nonempty evidence of at most 4096 bytes";
+pub(crate) const MUTATION_RESOLUTION_IMMUTABLE: &str =
+    "mutation reconciliation evidence is immutable";
 pub(crate) const OPERATION_VERSION_STALE: &str = "stale reusable operation version";
+pub(crate) const OPERATION_VERSION_INVALID: &str = "invalid reusable operation version";
+pub(crate) const SCRIPT_AUTHORING_INVALID: &str = "invalid script authoring:";
+pub(crate) const SCRIPT_POLICY_INVALID: &str = "invalid script policy:";
 
 pub(crate) const PROJECT_NOT_ABSOLUTE: &str = "project must be an absolute path";
 pub(crate) const INVALID_CURSOR: &str = "invalid neutral event cursor or limit";
@@ -54,9 +65,25 @@ pub(crate) const DRAFT_NAME_INVALID: &str = "neutral draft requires a bounded no
 pub(crate) const DRAFT_TOO_LARGE: &str = "neutral draft is too large";
 pub(crate) const STORY_ID_INVALID: &str = "story id must be nonempty and contain no ':'";
 pub(crate) const DELIVERY_KEY_INVALID: &str = "delivery key must be nonempty and at most 200 bytes";
+pub(crate) const DELIVERY_KEY_RESERVED: &str =
+    "request ID prefix story-delivery: is reserved for StartDelivery";
+pub(crate) const DELIVERY_LEGACY_PUBLICATION: &str =
+    "legacy delivery publication does not pin the current candidate scripts";
 pub(crate) const CHILD_CROSS_PROJECT: &str = "cross-project child dispatch is not supported";
 pub(crate) const OPERATOR_WAIT_TYPED: &str =
     "operator wait requires typed operator_answer, not effect approval";
+
+pub(crate) const PR_URL_INVALID: &str =
+    "pull request URL must be https://<host>/<owner>/<repo>/pull/<number>: ";
+pub(crate) const PR_REPOSITORY_MISMATCH: &str =
+    "pull request does not belong to the GitHub repository of this project: ";
+pub(crate) const PR_REVIEW_NOT_CONFIGURED: &str =
+    "no GitHub pull_request trigger binding in this project reviews ";
+pub(crate) const PR_REVIEW_BINDING_NOT_FOUND: &str =
+    "pull_request trigger binding not found for this repository: ";
+pub(crate) const PR_REVIEW_AMBIGUOUS: &str =
+    "several pull_request trigger bindings review this repository; choose one of: ";
+pub(crate) const PR_NOT_OPEN: &str = "pull request is not open: #";
 
 pub(crate) const RUN_FOREIGN_PROJECT: &str = "neutral run does not belong to project";
 pub(crate) const PUBLICATION_FOREIGN_PROJECT: &str =
@@ -73,8 +100,12 @@ const NOT_FOUND: &[&str] = &[
     PRESET_NOT_FOUND,
     RUN_NOT_FOUND,
     ANSWER_BINDING_NOT_FOUND,
+    PR_REVIEW_NOT_CONFIGURED,
+    PR_REVIEW_BINDING_NOT_FOUND,
 ];
 const CONFLICT: &[&str] = &[
+    MUTATION_RESOLUTION_STATE,
+    MUTATION_RESOLUTION_IMMUTABLE,
     APPROVAL_STALE,
     OPERATOR_ANSWER_CONFLICT,
     OPERATOR_SUBJECT_STALE,
@@ -85,8 +116,12 @@ const CONFLICT: &[&str] = &[
     RUN_TERMINAL,
     RUN_DEADLINE_ELAPSED,
     OPERATION_VERSION_STALE,
+    DELIVERY_LEGACY_PUBLICATION,
+    PR_REVIEW_AMBIGUOUS,
+    PR_NOT_OPEN,
 ];
 const INVALID: &[&str] = &[
+    MUTATION_RESOLUTION_EVIDENCE,
     PROJECT_NOT_ABSOLUTE,
     INVALID_CURSOR,
     COMMAND_NEEDS_IDENTITY,
@@ -94,8 +129,13 @@ const INVALID: &[&str] = &[
     DRAFT_TOO_LARGE,
     STORY_ID_INVALID,
     DELIVERY_KEY_INVALID,
+    DELIVERY_KEY_RESERVED,
     CHILD_CROSS_PROJECT,
     OPERATOR_WAIT_TYPED,
+    PR_URL_INVALID,
+    PR_REPOSITORY_MISMATCH,
+    OPERATION_VERSION_INVALID,
+    SCRIPT_AUTHORING_INVALID,
 ];
 const FORBIDDEN: &[&str] = &[
     RUN_FOREIGN_PROJECT,
@@ -106,6 +146,13 @@ const FORBIDDEN: &[&str] = &[
 
 /// `None` means a fault: the caller did nothing wrong that this action can name.
 pub(crate) fn classify(error: &str) -> Option<Refusal> {
+    // Only the script contract's tagged validation errors are caller refusals.
+    if error
+        .strip_prefix("host handler host.script@1 refused: ")
+        .is_some_and(|reason| reason.starts_with(SCRIPT_POLICY_INVALID))
+    {
+        return Some(Refusal::Invalid);
+    }
     [
         (Refusal::NotFound, NOT_FOUND),
         (Refusal::Conflict, CONFLICT),
@@ -156,6 +203,15 @@ mod tests {
             (RUN_TERMINAL, Refusal::Conflict),
             (RUN_DEADLINE_ELAPSED, Refusal::Conflict),
             (OPERATION_VERSION_STALE, Refusal::Conflict),
+            (DELIVERY_LEGACY_PUBLICATION, Refusal::Conflict),
+            (
+                "invalid reusable operation version: expected_version=2, descriptor version=5",
+                Refusal::Invalid,
+            ),
+            (
+                "host handler host.script@1 refused: invalid script policy: mutating script requires resource ownership and reconciliation procedure",
+                Refusal::Invalid,
+            ),
             (PROJECT_NOT_ABSOLUTE, Refusal::Invalid),
             (INVALID_CURSOR, Refusal::Invalid),
             (COMMAND_NEEDS_IDENTITY, Refusal::Invalid),
@@ -163,8 +219,24 @@ mod tests {
             (DRAFT_TOO_LARGE, Refusal::Invalid),
             (STORY_ID_INVALID, Refusal::Invalid),
             (DELIVERY_KEY_INVALID, Refusal::Invalid),
+            (DELIVERY_KEY_RESERVED, Refusal::Invalid),
             (CHILD_CROSS_PROJECT, Refusal::Invalid),
             (OPERATOR_WAIT_TYPED, Refusal::Invalid),
+            (
+                "pull request URL must be https://<host>/<owner>/<repo>/pull/<number>: x",
+                Refusal::Invalid,
+            ),
+            (PR_REPOSITORY_MISMATCH, Refusal::Invalid),
+            (
+                "no GitHub pull_request trigger binding in this project reviews o/r",
+                Refusal::NotFound,
+            ),
+            (PR_REVIEW_BINDING_NOT_FOUND, Refusal::NotFound),
+            (
+                "several pull_request trigger bindings review this repository; choose one of: a, b",
+                Refusal::Conflict,
+            ),
+            ("pull request is not open: #7", Refusal::Conflict),
             (RUN_FOREIGN_PROJECT, Refusal::Forbidden),
             (PUBLICATION_FOREIGN_PROJECT, Refusal::Forbidden),
             (OPERATOR_CONSENT_OWNER, Refusal::Forbidden),
@@ -180,6 +252,8 @@ mod tests {
             "callback identity or invocation digest mismatch",
             "save neutral decision: disk full",
             "decode neutral publication p@1: eof",
+            "host handler host.script@1 refused: disk full",
+            "host handler host.model@1 refused: invalid script policy: inconsistent adapter state",
         ] {
             assert_eq!(classify(fault), None, "{fault}");
         }

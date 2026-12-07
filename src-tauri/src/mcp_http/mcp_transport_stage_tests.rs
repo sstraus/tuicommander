@@ -232,6 +232,9 @@ async fn typed_report_stage_prioritizes_native_question_queue_and_background() {
         .get_mut(&session.id)
         .unwrap()
         .background_work = true;
+    // This fixture is Codex: without native busy authority, owned descendants keep
+    // agent_state working, so the stage is working. Only ego's owned work at its
+    // ready composer derives agent_state idle (story 3185, state.rs ladder).
     assert_stage(Some("working"));
     super::super::session::apply_input_bookkeeping(&session.state, &session.id, "draft");
     let queued =
@@ -264,4 +267,109 @@ async fn typed_report_stage_prioritizes_native_question_queue_and_background() {
         bytes.lock().unwrap().is_empty(),
         "queue must not type into the draft"
     );
+}
+
+/// Blocking PTY stand-in: yields queued reads and never reaches EOF while the
+/// sender lives, so the production reader keeps the session open.
+#[cfg(unix)]
+struct ChannelReader(std::sync::mpsc::Receiver<Vec<u8>>, Vec<u8>);
+
+#[cfg(unix)]
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.1.is_empty() {
+            match self.0.recv() {
+                Ok(bytes) => self.1 = bytes,
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.1.len());
+        buf[..n].copy_from_slice(&self.1[..n]);
+        self.1.drain(..n);
+        Ok(n)
+    }
+}
+
+// Catches: stage Working shown for an idle ego with a pending job (story 3185).
+// Ego frames go through the production reader; background_work stays published.
+#[cfg(unix)]
+#[tokio::test]
+async fn typed_report_stage_shows_idle_for_ego_owned_background_work() {
+    use base64::Engine;
+    let state = test_state();
+    let _bytes = install_atomic_submit_test_session(&state, TEST_UUID_A);
+    state
+        .session_maps
+        .live_pty_by_tuic_session
+        .insert(TEST_UUID_A.into(), TEST_UUID_A.into());
+    state
+        .session_maps
+        .session_states
+        .get_mut(TEST_UUID_A)
+        .unwrap()
+        .agent_type = Some("ego".into());
+    register_peer(&state, TEST_UUID_A, "reporter", "stage-sender");
+    register_peer(&state, TEST_UUID_B, "coordinator", "stage-reader");
+    let frame = |coarse: Option<&str>, event: &str, turn: Option<&str>| {
+        let data = if event == "turn_end" {
+            serde_json::json!({"outcome": "completed", "reason": "Completed"})
+        } else {
+            serde_json::json!({})
+        };
+        let json = serde_json::json!({"version": 1, "agent": "ego", "session": "ego-sess",
+            "turn": turn, "event": event, "id": null, "data": data});
+        let payload = base64::engine::general_purpose::STANDARD.encode(json.to_string());
+        let mut read = coarse
+            .map(|value| format!("\x1b]7770;state={value}\x07"))
+            .unwrap_or_default();
+        read.push_str(&format!("\x1b]7770;agent-event={payload}\x07"));
+        read.into_bytes()
+    };
+    // The production reader parses frames against the session's VT log.
+    state.grid.vt_log_buffers.insert(
+        TEST_UUID_A.into(),
+        parking_lot::Mutex::new(crate::state::VtLogBuffer::new(24, 80, 2000)),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::pty::spawn_reader_thread(
+        Box::new(ChannelReader(rx, Vec::new())),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        TEST_UUID_A.into(),
+        state.clone(),
+        None,
+    );
+    for read in [
+        frame(None, "session_start", None),
+        frame(Some("busy"), "turn_start", Some("t1")),
+        frame(Some("busy"), "turn_end", Some("t1")),
+    ] {
+        tx.send(read).unwrap();
+    }
+    // Outer hang bound only: the reader thread applies the frames asynchronously.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let snapshot = state.session_state_with_shell(TEST_UUID_A).unwrap();
+        if snapshot.background_work && snapshot.agent_state.as_deref() == Some("idle") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ego owned work never reached idle: {snapshot:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let session = ReportSession {
+        state,
+        id: TEST_UUID_A.into(),
+    };
+    let row = session.row();
+    assert_eq!(row["stage"], "idle", "{row}");
+    assert_eq!(row["state"]["background_work"], true, "{row}");
+    let mcp = handle_session(
+        &session.state,
+        &serde_json::json!({"action":"status","session_id":session.id}),
+        None,
+    );
+    assert_eq!(mcp["stage"], "idle", "{mcp}");
+    drop(tx);
 }

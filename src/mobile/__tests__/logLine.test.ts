@@ -266,6 +266,26 @@ describe("groupLineBlocks", () => {
 		expect(blocks[2]).toEqual({ type: "text", line: lines[4] });
 	});
 
+	// Catches: an agent's thinking gutter (Grok prints "┃ text") grouped into a
+	// non-wrapping table that is cut at the right edge and blocks vertical scroll.
+	it("keeps prose behind a leading vertical-bar gutter as text blocks", () => {
+		const lines = [
+			text("┃ Ho trovato un filtro protocollo attivo nel percorso /Users/stefano."),
+			text("┃"),
+			text("  ┃ Il filtro è in straus/.ego/anthropic-protocol-filter.py."),
+			text("│ quoted reply line"),
+		];
+		const blocks = groupLineBlocks(lines);
+		expect(blocks.map((b) => b.type)).toEqual(["text", "text", "text", "text"]);
+	});
+
+	// Catches: the gutter rule swallowing real tables whose rows also start with a bar.
+	it("still groups bordered tables and trees whose rows start with a bar", () => {
+		const lines = [text("┌─────┬─────┐"), text("│ a   │ b   │"), text("├─────┼─────┤"), text("│ ├── src │")];
+		const blocks = groupLineBlocks(lines);
+		expect(blocks).toEqual([{ type: "table", lines }]);
+	});
+
 	it("handles multiple separate table blocks", () => {
 		const lines = [text("├── src/"), text("└── lib/"), text("gap"), text("│ col │")];
 		const blocks = groupLineBlocks(lines);

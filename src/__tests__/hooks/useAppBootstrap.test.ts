@@ -6,7 +6,6 @@ const {
 	mockInitApp,
 	mockInvoke,
 	mockIsTauri,
-	mockLogger,
 	mockRegistryFetch,
 	mockSettings,
 	mockUpdaterCheck,
@@ -16,7 +15,6 @@ const {
 	mockInitApp: vi.fn(),
 	mockInvoke: vi.fn(),
 	mockIsTauri: { value: true },
-	mockLogger: { debug: vi.fn(), error: vi.fn() },
 	mockRegistryFetch: vi.fn(),
 	mockSettings: {
 		state: { autoUpdateEnabled: true, autoUpdatePluginsEnabled: true },
@@ -35,7 +33,6 @@ vi.mock("../../transport", () => ({
 }));
 vi.mock("../../hooks/useAppInit", () => ({ initApp: mockInitApp }));
 vi.mock("../../hooks/useAutoFetch", () => ({ startAutoFetch: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: mockLogger }));
 vi.mock("../../stores/settings", () => ({ settingsStore: mockSettings }));
 vi.mock("../../stores/updater", () => ({ updaterStore: { checkForUpdate: mockUpdaterCheck } }));
 vi.mock("../../stores/registryStore", () => ({ registryStore: { fetch: mockRegistryFetch } }));
@@ -89,8 +86,6 @@ describe("runAppBootstrap", () => {
 			return Promise.resolve(undefined);
 		});
 		mockIsTauri.value = true;
-		mockLogger.debug.mockClear();
-		mockLogger.error.mockClear();
 		mockRegistryFetch.mockReset().mockResolvedValue(undefined);
 		mockUpdaterCheck.mockReset().mockResolvedValue(undefined);
 		mockSettings.state.autoUpdateEnabled = true;

@@ -5,6 +5,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, realpathSync } from "nod
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { disposeAll } from "./cleanup.mjs";
+import { testTmpRoot } from "../../scripts/test-tmp-root.mjs";
 
 import http_ from "node:http";
 import { readFileSync } from "node:fs";
@@ -15,7 +17,7 @@ const INSTANCE = process.env.AGENT_TEST_INSTANCE ?? "agent-test";
 export const SOCKET = process.env.WF_E2E_SOCKET ?? readFileSync(
   join(homedir(), "Library/Application Support/com.tuic.commander/instances", INSTANCE, "mcp-socket"), "utf8").trim();
 if (/orchestrator|14319|9876/.test(SOCKET)) throw new Error(`refusing to drive ${SOCKET}`);
-export const ROOT = join(homedir(), "Gits", ".tmp", "wf-e2e");
+export const ROOT = join(testTmpRoot(), "wf-e2e");
 
 function request(method, path, body, headers = {}) {
   return new Promise((resolve, reject) => {
@@ -38,22 +40,39 @@ export function makeRepo(label) {
   mkdirSync(ROOT, { recursive: true });
   const path = realpathSync(mkdtempSync(join(ROOT, `${label}-`)));
   const git = (...a) => execFileSync("git", a, { cwd: path, stdio: "pipe" });
-  git("init", "-q", "-b", "main");
-  git("config", "user.email", "e2e@example.invalid");
-  git("config", "user.name", "e2e");
-  writeFileSync(join(path, "README.md"), "e2e\n");
-  git("add", "-A");
-  git("commit", "-q", "-m", "init");
-  return { path, cleanup: () => rmSync(path, { recursive: true, force: true }) };
+  try {
+    git("init", "-q", "-b", "main");
+    git("config", "user.email", "e2e@example.invalid");
+    git("config", "user.name", "e2e");
+    writeFileSync(join(path, "README.md"), "e2e\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "init");
+    return { path, cleanup: () => rmSync(path, { recursive: true, force: true }) };
+  } catch (error) {
+    rmSync(path, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 /** Repository registered with the instance (repo watcher) and cleaned up afterwards. */
 export async function makeBoundRepo(label) {
   const repo = makeRepo(label);
   const q = `?path=${encodeURIComponent(repo.path)}`;
-  const w = await http("POST", `/watchers/repo${q}`, { path: repo.path });
-  if (w.status >= 300) throw new Error(`watch failed: ${JSON.stringify(w)}`);
-  return { path: repo.path, cleanup: async () => { await http("DELETE", `/watchers/repo${q}`); repo.cleanup(); } };
+  const cleanups = [() => repo.cleanup()];
+  try {
+    // Register before the request: the server may acquire the watcher even if its reply is lost.
+    cleanups.push(async () => {
+      const result = await http("DELETE", `/watchers/repo${q}`);
+      if (result.status >= 300) throw new Error(`unwatch failed: ${JSON.stringify(result)}`);
+    });
+    const w = await http("POST", `/watchers/repo${q}`, { path: repo.path });
+    if (w.status >= 300) throw new Error(`watch failed: ${JSON.stringify(w)}`);
+    return { path: repo.path, cleanup: () => disposeAll(cleanups) };
+  } catch (error) {
+    try { await disposeAll(cleanups); }
+    catch (cleanupError) { throw new AggregateError([error, cleanupError], String(error)); }
+    throw error;
+  }
 }
 
 /** MCP client bound to a throwaway managed PTY whose cwd is `repoPath`. */
@@ -62,11 +81,21 @@ export async function bindMcp(repoPath) {
   const s = await http("POST", "/sessions", { cwd: repoPath, tuic_session: tuic, shell: "/bin/sh" });
   if (s.status !== 201) throw new Error(`session create failed: ${JSON.stringify(s)}`);
   const mcp = new Mcp();
-  await mcp.init();
-  const reg = await mcp.tool("agent", { action: "register", tuic_session: tuic, name: "wf-e2e", path: repoPath });
-  if (!reg.ok) throw new Error(`register failed: ${JSON.stringify(reg)}`);
-  mcp.close = () => http("DELETE", `/sessions/${s.body.session_id}`);
-  return mcp;
+  const cleanups = [async () => {
+    const result = await http("DELETE", `/sessions/${s.body.session_id}`);
+    if (result.status >= 300) throw new Error(`session cleanup failed: ${JSON.stringify(result)}`);
+  }, mcp.close.bind(mcp)];
+  try {
+    await mcp.init();
+    const reg = await mcp.tool("agent", { action: "register", tuic_session: tuic, name: "wf-e2e", path: repoPath });
+    if (!reg.ok) throw new Error(`register failed: ${JSON.stringify(reg)}`);
+    mcp.close = () => disposeAll(cleanups);
+    return mcp;
+  } catch (error) {
+    try { await disposeAll(cleanups); }
+    catch (cleanupError) { throw new AggregateError([error, cleanupError], String(error)); }
+    throw error;
+  }
 }
 
 export async function http(method, path, body) {
@@ -99,6 +128,12 @@ export class Mcp {
       ? text.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).at(-1)
       : text;
     return JSON.parse(data);
+  }
+  async close() {
+    if (!this.sid) return;
+    const result = await request("DELETE", "/mcp", undefined, { "mcp-session-id": this.sid });
+    if (result.status >= 300) throw new Error(`MCP cleanup: HTTP ${result.status}`);
+    this.sid = null;
   }
   async init() {
     const r = await this.rpc("initialize", {

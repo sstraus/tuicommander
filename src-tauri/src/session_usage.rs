@@ -214,7 +214,7 @@ async fn local_usage(state: &AppState, session_id: &str) -> Result<SessionUsage,
     let Some(agent) = agent else {
         return Ok(SessionUsage::unavailable("no active agent"));
     };
-    if agent == "claude" || agent == "codex" {
+    if matches!(agent.as_ref(), "claude" | "codex") {
         let Some(key) = state.provider_quota.binding(session_id) else {
             return Ok(SessionUsage::unavailable("quota binding unavailable"));
         };
@@ -245,7 +245,7 @@ async fn local_usage(state: &AppState, session_id: &str) -> Result<SessionUsage,
     let Some(_pid) = crate::pty::session_leaf_pid(state, session_id) else {
         return Ok(SessionUsage::unavailable("session binding unavailable"));
     };
-    match agent.as_str() {
+    match agent.as_ref() {
         "ego" => {
             let Some(source) = ego_terminal_source(state, session_id).await? else {
                 return Ok(SessionUsage::unavailable("ego binding unavailable"));

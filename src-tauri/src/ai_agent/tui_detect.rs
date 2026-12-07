@@ -100,7 +100,9 @@ const APP_SIGNATURES: &[(&str, &str)] = &[
 
 /// Attempt to identify which TUI app is running based on visible screen rows.
 /// Returns the app name if a signature matches, or None.
-pub fn detect_app_from_rows(rows: &[impl AsRef<str>]) -> Option<&'static str> {
+pub fn detect_app_from_rows(
+    rows: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Option<&'static str> {
     for row in rows {
         let text = row.as_ref();
         for &(pattern, app) in APP_SIGNATURES {
@@ -208,6 +210,16 @@ mod tests {
     fn detect_vim_insert_mode() {
         let rows = vec!["some code here", "-- INSERT --"];
         assert_eq!(detect_app_from_rows(&rows), Some("vim"));
+    }
+
+    // Catches: a higher-priority signature on a later row replacing the first match.
+    #[test]
+    fn earlier_row_wins_over_later_signature() {
+        let rows = [String::from("GNU nano 7.2"), String::from("-- INSERT --")];
+        assert_eq!(
+            detect_app_from_rows(rows.iter().map(String::as_str)),
+            Some("nano")
+        );
     }
 
     #[test]

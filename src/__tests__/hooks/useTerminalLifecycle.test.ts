@@ -710,6 +710,7 @@ describe("useTerminalLifecycle", () => {
 					closeSearch: vi.fn(),
 					toggleCompose: vi.fn(),
 					openComposeWithText: vi.fn(),
+					sendComposeText: vi.fn().mockResolvedValue(undefined),
 					quoteIntoCompose: vi.fn(),
 					searchBuffer: vi.fn(() => []),
 					scrollToLine: vi.fn(),
@@ -797,6 +798,75 @@ describe("useTerminalLifecycle", () => {
 
 			expect(mdTabsStore.getIds().length).toBe(1);
 			expect(mdTabsStore.state.activeId).toBe(ids[0]);
+		});
+	});
+
+	describe("editor tab bulk close", () => {
+		const setupRepos = () => {
+			for (const path of ["/repo", "/other"]) {
+				repositoriesStore.add({ path, displayName: path });
+				repositoriesStore.setWorkspace(path, "main", { worktreePath: path });
+			}
+			repositoriesStore.setActive("/repo");
+			repositoriesStore.setActiveWorkspace("/repo", "main");
+		};
+		const addEditor = (repo: string, file: string, dirty = false) => {
+			const id = editorTabsStore.add(repo, file, undefined, { background: true });
+			if (dirty) {
+				editorTabsStore.setDirty(id, true);
+				editorTabsStore.setHandle(id, { save: vi.fn().mockResolvedValue(undefined) });
+			}
+			return id;
+		};
+
+		it("Close Other Tabs leaves another repo's dirty editor tab untouched and unprompted", async () => {
+			setupRepos();
+			const keep = addEditor("/repo", "a.ts");
+			const sibling = addEditor("/repo", "b.ts");
+			const foreign = addEditor("/other", "x.ts", true);
+
+			await lifecycle.closeOtherTabs(keep);
+
+			expect(editorTabsStore.getIds()).toContain(foreign);
+			expect(editorTabsStore.getIds()).not.toContain(sibling);
+			expect(mockDialogs.confirmSaveChanges).not.toHaveBeenCalled();
+		});
+
+		it("Close Other Tabs prompts for a dirty sibling and keeps it on Cancel", async () => {
+			setupRepos();
+			const keep = addEditor("/repo", "a.ts");
+			const dirty = addEditor("/repo", "b.ts", true);
+			mockDialogs.confirmSaveChanges.mockResolvedValueOnce("cancel");
+
+			await lifecycle.closeOtherTabs(keep);
+
+			expect(mockDialogs.confirmSaveChanges).toHaveBeenCalledWith("b.ts");
+			expect(editorTabsStore.getIds()).toContain(dirty);
+		});
+
+		it("Close Tabs to the Right leaves another repo's dirty editor tab untouched and unprompted", async () => {
+			setupRepos();
+			const anchor = addEditor("/repo", "a.ts");
+			const right = addEditor("/repo", "b.ts");
+			const foreign = addEditor("/other", "x.ts", true);
+
+			await lifecycle.closeTabsToRight(anchor);
+
+			expect(editorTabsStore.getIds()).toContain(foreign);
+			expect(editorTabsStore.getIds()).not.toContain(right);
+			expect(mockDialogs.confirmSaveChanges).not.toHaveBeenCalled();
+		});
+
+		it("Close Tabs to the Right prompts for a dirty tab and keeps it on Cancel", async () => {
+			setupRepos();
+			const anchor = addEditor("/repo", "a.ts");
+			const dirty = addEditor("/repo", "b.ts", true);
+			mockDialogs.confirmSaveChanges.mockResolvedValueOnce("cancel");
+
+			await lifecycle.closeTabsToRight(anchor);
+
+			expect(mockDialogs.confirmSaveChanges).toHaveBeenCalledWith("b.ts");
+			expect(editorTabsStore.getIds()).toContain(dirty);
 		});
 	});
 
@@ -907,6 +977,7 @@ describe("useTerminalLifecycle", () => {
 				closeSearch: vi.fn(),
 				toggleCompose: vi.fn(),
 				openComposeWithText: vi.fn(),
+				sendComposeText: vi.fn().mockResolvedValue(undefined),
 				quoteIntoCompose: vi.fn(),
 				searchBuffer: vi.fn(() => []),
 				scrollToLine: vi.fn(),

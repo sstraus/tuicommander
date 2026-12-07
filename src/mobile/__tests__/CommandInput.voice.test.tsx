@@ -6,6 +6,7 @@ import type { ComposerInputKey } from "../components/syncGuards";
 import { TerminalKeybar } from "../components/TerminalKeybar";
 
 vi.mock("../../transport", () => ({
+	subscribeEvents: vi.fn(async () => () => {}),
 	buildHttpUrl: (path: string) => `http://localhost${path}`,
 	rpc: vi.fn(async () => undefined),
 	HttpRpcError: class extends Error {},

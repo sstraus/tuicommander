@@ -15,7 +15,8 @@ fn spawn_process(state: &crate::AppState, id: &str, config: &str) {
             pixel_height: 0,
         })
         .unwrap();
-    let mut command = CommandBuilder::new("/bin/sleep");
+    let sleep = crate::test_support::env_readable_system_binary("sleep");
+    let mut command = CommandBuilder::new(&sleep);
     command.arg("30");
     command.env("CLAUDE_CONFIG_DIR", config);
     command.env_remove("ANTHROPIC_API_KEY");
@@ -38,7 +39,7 @@ fn spawn_process(state: &crate::AppState, id: &str, config: &str) {
             display_name_is_custom: false,
             display_name_from_spawn: false,
             is_remote: false,
-            shell: "/bin/sleep".into(),
+            shell: sleep.to_string_lossy().into_owned(),
         }),
     );
     let session = SessionState {
@@ -137,7 +138,14 @@ async fn codex_launched_by_tuic_binds_its_codex_home() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir_in(tuic_test_support::test_temp_root()).unwrap();
     let program = dir.path().join("codex");
-    std::fs::write(&program, "#!/bin/sh\nread input\n").unwrap();
+    std::fs::write(
+        &program,
+        format!(
+            "#!{}\nread input\n",
+            crate::test_support::env_readable_system_binary("bash").display()
+        ),
+    )
+    .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     let codex_home = dir.path().join("codex-home");
     let state = Arc::new(make_test_app_state());
@@ -212,7 +220,14 @@ async fn ego_process_never_binds_to_cli_credentials() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir_in(tuic_test_support::test_temp_root()).unwrap();
     let program = dir.path().join("ego");
-    std::fs::write(&program, "#!/bin/sh\nread input\n").unwrap();
+    std::fs::write(
+        &program,
+        format!(
+            "#!{}\nread input\n",
+            crate::test_support::env_readable_system_binary("bash").display()
+        ),
+    )
+    .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     let ego_home = dir.path().join("ego-home");
     let session_dir = ego_home.join("sessions/01a02491-6a90-7ae2-9089-fd6a8532eb82");
@@ -283,6 +298,14 @@ async fn ego_process_never_binds_to_cli_credentials() {
         &format!("EGO_HOME={}", ego_home.to_string_lossy()),
     )
     .await;
+    // Pin the quota reader to an ego without `auth usage`, so an ego installed
+    // on the host cannot answer for this throwaway EGO_HOME.
+    let no_usage = dir.path().join("ego-without-usage");
+    std::fs::write(&no_usage, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&no_usage, std::fs::Permissions::from_mode(0o700)).unwrap();
+    state
+        .provider_quota
+        .register_owner(Arc::new(super::ego::Ego::with_program(no_usage)));
     let result = bindings_after_first_pass(&state, &["ego"]).await;
     if let Some((_, session)) = state.session_maps.sessions.remove("ego") {
         let mut session = session.lock();
@@ -295,7 +318,11 @@ async fn ego_process_never_binds_to_cli_credentials() {
         SubscriptionKey::new("ego", "openai-codex", ego_home.to_string_lossy())
     );
     let view = state.provider_quota.ensure(&key).await;
-    assert!(matches!(view.state, QuotaState::Unavailable { .. }));
+    assert!(
+        matches!(view.state, QuotaState::Unavailable { .. }),
+        "{:?}",
+        view.state
+    );
     assert!(view.snapshot.is_none());
 }
 

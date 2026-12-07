@@ -7,7 +7,7 @@ const waitFor = vi.waitFor;
 const { sendCommand } = vi.hoisted(() => ({ sendCommand: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
 vi.mock("../../hooks/usePty", () => ({
-	usePty: () => ({ sendCommand, getKittyFlags: async () => 0, listQueuedCommands: async () => [] }),
+	usePty: () => ({ sendCommand, listQueuedCommands: async () => [] }),
 }));
 // Substitute the grid renderer, not Terminal, Chat, the composer or navigation.
 vi.mock("../../components/Terminal/CanvasTerminal", () => ({ default: () => <div /> }));

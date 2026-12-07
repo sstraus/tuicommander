@@ -143,7 +143,7 @@ impl BotApi {
             .json(&payload)
             .send()
             .await
-            .map_err(|_| Error::Transport)?;
+            .map_err(|_| Error::RequestFailed)?;
         let status = response.status().as_u16();
         if status == 401 {
             return Err(Error::Unauthorized);
@@ -152,13 +152,17 @@ impl BotApi {
             return Err(Error::Conflict);
         }
         if status >= 500 {
-            return Err(Error::Transport);
+            return Err(Error::UpstreamFailure(status));
         }
         if status != 200 && status != 429 {
             return Err(Error::Rejected(status));
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Transport)? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| Error::ResponseInterrupted)?
+        {
             if body.len().saturating_add(chunk.len()) > RESPONSE_LIMIT {
                 return Err(Error::Protocol);
             }
@@ -176,7 +180,7 @@ impl BotApi {
                         .unwrap_or(60)
                         .max(1),
                 ),
-                500..=599 => Error::Transport,
+                code @ 500..=599 => Error::UpstreamFailure(code),
                 code => Error::Rejected(code),
             });
         }

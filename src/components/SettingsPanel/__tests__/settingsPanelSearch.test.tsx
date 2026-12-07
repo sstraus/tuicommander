@@ -4,6 +4,18 @@ import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { mockInvoke } from "../../../__tests__/mocks/tauri";
 
+vi.mock("../../../transport", async (original) => {
+	const transport = await original<typeof import("../../../transport")>();
+	return {
+		...transport,
+		rpc: (command: string, ...args: unknown[]) => {
+			if (command === "load_mcp_upstreams") return Promise.resolve({ servers: [] });
+			if (command === "get_mcp_upstream_status") return Promise.resolve({ upstreams: [] });
+			return Reflect.apply(transport.rpc, undefined, [command, ...args]);
+		},
+	};
+});
+
 vi.mock("../../../stores/settings", () => ({
 	settingsStore: {
 		state: {
@@ -89,17 +101,22 @@ const ownText = (el: Element) =>
  * wrong element — the section instead of the control — is caught. */
 async function openResult(container: HTMLElement, query: string, tab: string, row: string) {
 	fireEvent.input(searchInput(container), { target: { value: query } });
-	const hit = resultRows(container).find((r) => r.textContent?.includes(row) && r.textContent.includes(tab));
+	const hit = resultRows(container).find(
+		(r) => r.firstElementChild && ownText(r.firstElementChild) === row && r.textContent?.includes(tab),
+	);
 	expect(hit, `a "${row}" result on ${tab}`).toBeDefined();
 	if (!hit) throw new Error("unreachable");
-	fireEvent.click(hit);
-	expect(container.querySelector("nav button[class*='active']")?.textContent).toBe(tab);
-
 	const scrolled: Element[] = [];
-	for (const el of container.querySelectorAll("h2, h3, label, span")) {
-		el.scrollIntoView = () => scrolled.push(el);
+	const scroll = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) {
+		if (container.contains(this)) scrolled.push(this);
+	});
+	try {
+		fireEvent.click(hit);
+		expect(container.querySelector("nav button[class*='active']")?.textContent).toBe(tab);
+		await waitFor(() => expect(scrolled).toHaveLength(1));
+	} finally {
+		scroll.mockRestore();
 	}
-	await waitFor(() => expect(scrolled).toHaveLength(1));
 	return scrolled[0];
 }
 

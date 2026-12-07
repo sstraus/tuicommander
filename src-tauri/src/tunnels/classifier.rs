@@ -44,6 +44,11 @@ pub fn classify_exit(stderr: &str, exit_code: Option<i32>) -> ExitReason {
     if stderr.contains("Network is unreachable")
         || stderr.contains("No route to host")
         || stderr.contains("Connection timed out")
+        || stderr.contains("Operation timed out")
+        || stderr.contains("Could not resolve hostname")
+        || stderr.contains("Broken pipe")
+        || stderr.contains("Connection reset by peer")
+        || stderr.contains("closed by remote host")
     {
         return ExitReason::NetworkDown;
     }
@@ -69,6 +74,24 @@ pub fn classify_exit(stderr: &str, exit_code: Option<i32>) -> ExitReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Catches (review #69): the drop messages ssh prints after sleep/wake or a
+    /// Wi-Fi change classifying as `Unknown`, so the tunnel stops for good
+    /// instead of reconnecting.
+    #[test]
+    fn common_connection_drops_are_retryable() {
+        for stderr in [
+            "client_loop: send disconnect: Broken pipe",
+            "Read from remote host example.com: Connection reset by peer",
+            "Connection to example.com closed by remote host.",
+            "ssh: Could not resolve hostname example.com: nodename nor servname provided",
+            "ssh: connect to host example.com port 22: Operation timed out",
+        ] {
+            assert!(classify_exit(stderr, Some(255)).is_retryable(), "{stderr}");
+        }
+        // A look-alike that is not a drop must stay terminal.
+        assert!(!classify_exit("Permission denied (publickey).", Some(255)).is_retryable());
+    }
 
     #[test]
     fn auth_denied() {

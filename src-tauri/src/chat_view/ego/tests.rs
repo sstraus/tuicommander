@@ -45,7 +45,7 @@ fn ego_recorded_v1_preserves_chat_tools_and_system_continuations_once() {
     );
     let start = updates
         .iter()
-        .find(|u| u["sessionUpdate"] == "tool_call")
+        .find(|u| u["sessionUpdate"] == "tool_call_update" && u.get("title").is_some())
         .unwrap();
     assert_eq!(start["title"], "exec");
     assert_eq!(
@@ -54,7 +54,7 @@ fn ego_recorded_v1_preserves_chat_tools_and_system_continuations_once() {
     );
     let end = updates
         .iter()
-        .find(|u| u["sessionUpdate"] == "tool_call_update")
+        .find(|u| u["sessionUpdate"] == "tool_call_update" && u.get("title").is_none())
         .unwrap();
     assert_eq!(end["toolCallId"], start["toolCallId"]);
     assert_eq!(end["status"], "completed");
@@ -66,7 +66,7 @@ fn ego_recorded_v1_preserves_chat_tools_and_system_continuations_once() {
     );
     let continuation = updates
         .iter()
-        .find(|u| u["_meta"]["ego"]["salience"] == "card")
+        .find(|u| u["_meta"]["it.straus.ego/salience"] == "card")
         .unwrap();
     assert!(
         continuation["content"]["text"]
@@ -113,7 +113,7 @@ fn ego_compaction_rebind_resets_shared_view_and_keeps_checkpoint_a_notice() {
     let (reset, updates) = view.log.since(Some(epoch), next);
     assert!(reset);
     assert_eq!(updates.len(), 1);
-    assert_eq!(updates[0]["_meta"]["ego"]["salience"], "card");
+    assert_eq!(updates[0]["_meta"]["it.straus.ego/salience"], "card");
     assert!(
         updates[0]["content"]["text"]
             .as_str()

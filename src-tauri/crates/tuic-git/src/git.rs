@@ -1423,7 +1423,10 @@ pub fn parse_porcelain_v2(output: &str) -> WorkingTreeStatus {
     let mut untracked = Vec::new();
     let mut conflicted = Vec::new();
 
-    for line in output.lines() {
+    // `status -z`: NUL-terminated records, paths unquoted. A rename/copy entry
+    // is followed by one extra record holding the original path.
+    let mut records = output.split('\0');
+    while let Some(line) = records.next() {
         if let Some(rest) = line.strip_prefix("# branch.head ") {
             branch = if rest == "(detached)" {
                 None
@@ -1447,8 +1450,8 @@ pub fn parse_porcelain_v2(output: &str) -> WorkingTreeStatus {
             // Ordinary changed entry: 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
             parse_ordinary_entry(rest, &mut staged, &mut unstaged);
         } else if let Some(rest) = line.strip_prefix("2 ") {
-            // Renamed/copied entry: 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\t<origPath>
-            parse_rename_entry(rest, &mut staged, &mut unstaged);
+            // Renamed/copied entry: 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>, then <origPath>
+            parse_rename_entry(rest, records.next(), &mut staged, &mut unstaged);
         } else if let Some(rest) = line.strip_prefix("? ") {
             untracked.push(rest.to_string());
         } else if let Some(rest) = line.strip_prefix("u ") {
@@ -1526,19 +1529,20 @@ fn parse_ordinary_entry(
 }
 
 /// Parse a rename/copy (type 2) porcelain v2 entry.
-fn parse_rename_entry(rest: &str, staged: &mut Vec<StatusEntry>, unstaged: &mut Vec<StatusEntry>) {
-    // Fields: XY sub mH mI mW hH hI Xscore path\torigPath
-    // 9 space-separated fields, but last contains tab-separated path pair
+fn parse_rename_entry(
+    rest: &str,
+    orig: Option<&str>,
+    staged: &mut Vec<StatusEntry>,
+    unstaged: &mut Vec<StatusEntry>,
+) {
+    // Fields: XY sub mH mI mW hH hI Xscore path; the original path is the next record.
     let fields: Vec<&str> = rest.splitn(9, ' ').collect();
     if fields.len() < 9 {
         return;
     }
     let xy = fields[0];
-    let path_part = fields[8]; // "newpath\torigpath"
-    let (path, orig) = match path_part.split_once('\t') {
-        Some((p, o)) => (p.to_string(), Some(o.to_string())),
-        None => (path_part.to_string(), None),
-    };
+    let path = fields[8].to_string();
+    let orig = orig.map(str::to_string);
     let mut chars = xy.chars();
     let x = chars.next().unwrap_or('.');
     let y = chars.next().unwrap_or('.');
@@ -1578,25 +1582,34 @@ fn parse_unmerged_entry(rest: &str, conflicted: &mut Vec<StatusEntry>) {
     });
 }
 
-/// Parse `git diff --numstat` output into a path→(additions, deletions) map.
+/// Parse `git diff --numstat -z` output into a path→(additions, deletions) map.
+/// A rename record is `add\tdel\t` followed by the old and new path as two
+/// more NUL-separated records; the entry is keyed by the new path.
 fn parse_numstat(output: &str) -> HashMap<String, (u32, u32)> {
     let mut map = HashMap::new();
-    for line in output.lines() {
-        let parts: Vec<&str> = line.splitn(3, '\t').collect();
+    let mut records = output.split('\0');
+    while let Some(record) = records.next() {
+        let parts: Vec<&str> = record.splitn(3, '\t').collect();
         if parts.len() != 3 {
             continue;
         }
         // Binary files show "-" for additions/deletions
         let add = parts[0].parse::<u32>().unwrap_or(0);
         let del = parts[1].parse::<u32>().unwrap_or(0);
-        map.insert(parts[2].to_string(), (add, del));
+        let path = if parts[2].is_empty() {
+            let _old = records.next();
+            records.next().unwrap_or_default()
+        } else {
+            parts[2]
+        };
+        map.insert(path.to_string(), (add, del));
     }
     map
 }
 
 /// Enrich status entries with line counts from `git diff --numstat`.
 pub fn enrich_with_numstat(repo_path: &Path, entries: &mut [StatusEntry], staged: bool) {
-    let mut args = vec!["diff", "--numstat"];
+    let mut args = vec!["diff", "--numstat", "-z"];
     if staged {
         args.push("--cached");
     }
@@ -3389,7 +3402,7 @@ mod tests {
 
     #[test]
     fn parse_porcelain_v2_branch_info() {
-        let output = "# branch.oid abc123\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +3 -1\n";
+        let output = "# branch.oid abc123\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +3 -1\0";
         let status = parse_porcelain_v2(output);
         assert_eq!(status.branch, Some("main".to_string()));
         assert_eq!(status.upstream, Some("origin/main".to_string()));
@@ -3399,14 +3412,14 @@ mod tests {
 
     #[test]
     fn parse_porcelain_v2_detached_head() {
-        let output = "# branch.oid abc123\n# branch.head (detached)\n";
+        let output = "# branch.oid abc123\0# branch.head (detached)\0";
         let status = parse_porcelain_v2(output);
         assert_eq!(status.branch, None);
     }
 
     #[test]
     fn parse_porcelain_v2_stash_count() {
-        let output = "# branch.oid abc123\n# branch.head main\n# stash 5\n";
+        let output = "# branch.oid abc123\0# branch.head main\0# stash 5\0";
         let status = parse_porcelain_v2(output);
         assert_eq!(status.stash_count, 5);
     }
@@ -3414,7 +3427,7 @@ mod tests {
     #[test]
     fn parse_porcelain_v2_staged_modified() {
         // Ordinary entry: staged modification
-        let output = "1 M. N... 100644 100644 100644 abc123 def456 src/main.rs\n";
+        let output = "1 M. N... 100644 100644 100644 abc123 def456 src/main.rs\0";
         let status = parse_porcelain_v2(output);
         assert_eq!(status.staged.len(), 1);
         assert_eq!(status.staged[0].path, "src/main.rs");
@@ -3424,7 +3437,7 @@ mod tests {
 
     #[test]
     fn parse_porcelain_v2_unstaged_modified() {
-        let output = "1 .M N... 100644 100644 100644 abc123 def456 src/lib.rs\n";
+        let output = "1 .M N... 100644 100644 100644 abc123 def456 src/lib.rs\0";
         let status = parse_porcelain_v2(output);
         assert_eq!(status.staged, [] as [StatusEntry; 0]);
         assert_eq!(status.unstaged.len(), 1);
@@ -3435,7 +3448,7 @@ mod tests {
     #[test]
     fn parse_porcelain_v2_both_staged_and_unstaged() {
         // File is partially staged (modified in both index and worktree)
-        let output = "1 MM N... 100644 100644 100644 abc123 def456 src/both.rs\n";
+        let output = "1 MM N... 100644 100644 100644 abc123 def456 src/both.rs\0";
         let status = parse_porcelain_v2(output);
         assert_eq!(status.staged.len(), 1);
         assert_eq!(status.unstaged.len(), 1);
@@ -3445,7 +3458,7 @@ mod tests {
 
     #[test]
     fn parse_porcelain_v2_added_file() {
-        let output = "1 A. N... 000000 100644 100644 0000000 abc123 new_file.rs\n";
+        let output = "1 A. N... 000000 100644 100644 0000000 abc123 new_file.rs\0";
         let status = parse_porcelain_v2(output);
         assert_eq!(status.staged.len(), 1);
         assert_eq!(status.staged[0].status, "A");
@@ -3453,7 +3466,7 @@ mod tests {
 
     #[test]
     fn parse_porcelain_v2_deleted_file() {
-        let output = "1 D. N... 100644 000000 000000 abc123 0000000 removed.rs\n";
+        let output = "1 D. N... 100644 000000 000000 abc123 0000000 removed.rs\0";
         let status = parse_porcelain_v2(output);
         assert_eq!(status.staged.len(), 1);
         assert_eq!(status.staged[0].status, "D");
@@ -3461,7 +3474,7 @@ mod tests {
 
     #[test]
     fn parse_porcelain_v2_untracked() {
-        let output = "? new_untracked.txt\n? another.log\n";
+        let output = "? new_untracked.txt\0? another.log\0";
         let status = parse_porcelain_v2(output);
         assert_eq!(status.untracked, vec!["new_untracked.txt", "another.log"]);
     }
@@ -3469,7 +3482,7 @@ mod tests {
     #[test]
     fn parse_porcelain_v2_rename_staged() {
         // Type 2 entry: rename in index
-        let output = "2 R. N... 100644 100644 100644 abc123 def456 R100 new_name.rs\told_name.rs\n";
+        let output = "2 R. N... 100644 100644 100644 abc123 def456 R100 new_name.rs\0old_name.rs\0";
         let status = parse_porcelain_v2(output);
         assert_eq!(status.staged.len(), 1);
         assert_eq!(status.staged[0].path, "new_name.rs");
@@ -3498,7 +3511,7 @@ mod tests {
     fn parse_porcelain_v2_unmerged_conflict() {
         // Type u entry: both-modified conflict during a merge.
         // Format: u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
-        let output = "u UU N... 100644 100644 100644 100644 abc123 def456 789abc src/conflict.rs\n";
+        let output = "u UU N... 100644 100644 100644 100644 abc123 def456 789abc src/conflict.rs\0";
         let status = parse_porcelain_v2(output);
         assert_eq!(status.conflicted.len(), 1);
         assert_eq!(status.conflicted[0].path, "src/conflict.rs");
@@ -3511,15 +3524,15 @@ mod tests {
     #[test]
     fn parse_porcelain_v2_full_scenario() {
         let output = "\
-# branch.oid deadbeef
-# branch.head feature/test
-# branch.upstream origin/feature/test
-# branch.ab +2 -0
-# stash 1
-1 M. N... 100644 100644 100644 abc123 def456 src/staged.rs
-1 .M N... 100644 100644 100644 abc123 def456 src/unstaged.rs
-1 A. N... 000000 100644 100644 0000000 abc123 src/new.rs
-? untracked.txt
+# branch.oid deadbeef\0\
+# branch.head feature/test\0\
+# branch.upstream origin/feature/test\0\
+# branch.ab +2 -0\0\
+# stash 1\0\
+1 M. N... 100644 100644 100644 abc123 def456 src/staged.rs\0\
+1 .M N... 100644 100644 100644 abc123 def456 src/unstaged.rs\0\
+1 A. N... 000000 100644 100644 0000000 abc123 src/new.rs\0\
+? untracked.txt\0\
 ";
         let status = parse_porcelain_v2(output);
         assert_eq!(status.branch, Some("feature/test".to_string()));
@@ -3535,11 +3548,53 @@ mod tests {
     #[test]
     fn parse_porcelain_v2_skips_submodules() {
         // Submodule entry: sub field starts with 'S' (e.g. S..U, SC.., SM.U)
-        let output = "1 .M S..U 160000 160000 160000 abc123 abc123 plugins\n\
+        let output = "1 .M S..U 160000 160000 160000 abc123 abc123 plugins\0\
                        1 .M N... 100644 100644 100644 def456 def456 src/main.rs";
         let status = parse_porcelain_v2(output);
         assert_eq!(status.unstaged.len(), 1, "submodule should be skipped");
         assert_eq!(status.unstaged[0].path, "src/main.rs");
+    }
+
+    #[test]
+    fn parse_numstat_keys_a_rename_by_its_new_path() {
+        let output = "2\t1\tplain.rs\0-\t-\tbin.dat\x005\t0\t\0old name.rs\0new name.rs\0";
+        let stats = parse_numstat(output);
+        assert_eq!(stats.get("plain.rs"), Some(&(2, 1)));
+        assert_eq!(stats.get("bin.dat"), Some(&(0, 0)));
+        assert_eq!(stats.get("new name.rs"), Some(&(5, 0)));
+        assert_eq!(stats.len(), 3, "{stats:?}");
+    }
+
+    #[test]
+    fn working_tree_status_reads_non_ascii_paths_unquoted_and_rename_stats() {
+        let (_dir, path) = setup_test_repo_with_commit();
+        std::fs::write(path.join("caff\u{e8}.txt"), "a\nb\n").unwrap();
+        git_cmd(&path).args(["add", "."]).run().unwrap();
+        git_cmd(&path).args(["commit", "-m", "add"]).run().unwrap();
+        git_cmd(&path)
+            .args(["mv", "caff\u{e8}.txt", "\u{65e5}\u{672c}.txt"])
+            .run()
+            .unwrap();
+        std::fs::write(path.join("\u{65e5}\u{672c}.txt"), "a\nb\nc\n").unwrap();
+        git_cmd(&path).args(["add", "."]).run().unwrap();
+        std::fs::write(path.join("na\u{ef}ve.txt"), "x").unwrap();
+
+        let status =
+            compute_working_tree_status_blocking(path.to_string_lossy().to_string()).unwrap();
+
+        let renamed = &status
+            .staged
+            .iter()
+            .find(|e| e.status == "R")
+            .expect("rename entry");
+        assert_eq!(renamed.path, "\u{65e5}\u{672c}.txt");
+        assert_eq!(renamed.original_path.as_deref(), Some("caff\u{e8}.txt"));
+        assert_eq!((renamed.additions, renamed.deletions), (1, 0));
+        assert!(
+            status.untracked.contains(&"na\u{ef}ve.txt".to_string()),
+            "{:?}",
+            status.untracked
+        );
     }
 
     // --- Integration tests for get_working_tree_status ---
@@ -5627,6 +5682,7 @@ pub fn compute_working_tree_status_blocking(path: String) -> Result<WorkingTreeS
         .args([
             "status",
             "--porcelain=v2",
+            "-z",
             "--branch",
             "--show-stash",
             "--untracked-files=all",

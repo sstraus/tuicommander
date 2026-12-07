@@ -4,11 +4,17 @@ Five GitHub Actions workflows compile Rust:
 
 | Workflow | Trigger | What it compiles |
 |---|---|---|
-| [`ci.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/ci.yml) | pull request, push to `main`, `release/**` or `fix/release-*-public` | clippy + `cargo nextest` + doctests on Linux, `tuic-remote` without the desktop feature, macOS and Windows builds on push |
+| [`ci.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/ci.yml) | pull request, push to `main` or `release/**`, weekly, manual | clippy + `cargo nextest` + doctests on Linux, `tuic-remote` without the desktop feature, macOS and Windows archive plus four test partitions each |
 | [`release.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/release.yml) | version tag | the signed artifacts users install |
 | [`remote-daemon.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/remote-daemon.yml) | called by `release.yml` and `nightly.yml` | `tuic-remote` and `tuic-bridge` for Linux x64/ARM64, Windows x64 and macOS ARM64, uploaded to the `v*` release or to the rolling `nightly` release |
 | [`nightly.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/nightly.yml) | push to `nightly`, manual dispatch | the rolling `nightly` release |
 | [`audit.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/audit.yml) | Monday 09:00 UTC | nothing — a prebuilt `cargo-audit` runs the advisory scan; accepted advisories live in `src-tauri/.cargo/audit.toml` |
+
+## Native Rust jobs, caches and release candidates
+
+macOS and Windows build one nextest archive and run four partitions of it; only
+default-branch runs save target caches; release candidates run a platform
+selection. See [Native Rust CI](ci-native-rust.md).
 
 ## Frontend test shards
 
@@ -111,41 +117,53 @@ builds can publish even if every desktop build fails. `tauri-action` reuses the
 release with that tag and alone writes `latest.json`; daemon uploads contain only
 `tuic-remote` and `tuic-bridge` binaries.
 
-## Nightly macOS build budget
+### Reruns keep the release (story 3161-17af)
 
-The nightly macOS Tauri step has a 90-minute limit inside a 105-minute job.
-Linux and Windows retain their 60-minute step and 90-minute job limits.
-The version-tag release workflow is unchanged.
+On attempt 2 or later, `cleanup` keeps a `nightly` release published after the
+run started, because jobs that passed already uploaded to it. It replaces an
+older release and recreates a missing one. GitHub reruns `cleanup` only for
+"Re-run all jobs" or when `cleanup` failed. A failed nightly needs a manual
+"Re-run failed jobs": a job cannot rerun its own run while that run is in
+progress. `.github/workflows/tests/test-nightly-release-cleanup.py` checks the rule.
 
-### Duration evidence (story 2449-758d)
+## Nightly build limits
 
-| Nightly run / macOS job | Cargo target cache | Tauri step | Main Cargo build |
-|---|---|---:|---:|
-| `40293763128` / `121474831042` (last green) | Restored about 986 MB | 32m28s | 30m04s |
-| `40267929758` / `121394367658` (earlier cold green) | Not found | 50m34s | 47m14s |
-| `40706484667` / `122880064054` (failed) | Not found | Cancelled at 60m01s | Did not finish |
+| Desktop leg | Tauri step | Job |
+|---|---:|---:|
+| macOS ARM64 | 120 min | 135 min |
+| Windows x64, Linux x64 | 90 min | 105 min |
+| Linux ARM64 | 60 min | 90 min |
 
-All three used Rust 1.99.1 and runner image `20261013.0424.1`
-(`macos-26-arm64`). The failed run spent 45 seconds on job setup. Within the
-Tauri step, the frontend finished at 14:31:32 UTC and both sidecars finished
-by 14:32:26. The main Cargo build then ran until cancellation at 15:30:53,
-without reaching application bundling, signing or notarization. Its last
-compiler log line was at 14:44:17. sccache reported zero Rust hits and 863 Rust
-misses, compared with 14 Rust misses in the last green run. The earlier cold
-green also had 863 Rust misses. The last green needed about 96 seconds after
-Cargo completed for packaging, notarization and upload.
+The 90-minute steps give a cold build (no Cargo target cache) 50% over the old
+60-minute limit. The Actions cache is full (10.99 GB on 2026-11-23), so the Cargo
+target cache is often evicted between nightlies. sccache cannot cache the
+version-stamped `tuicommander` crate and its thin-LTO link (about 39 of the
+44 Cargo minutes on Windows in run `45135610243`).
 
-This proves a cold build exceeded the old step limit; it does not prove whether
-the final quiet period was slow optimization/linking or a compiler hang. The
-90-minute step gives 50% more time than the exhausted 60-minute budget. The
-105-minute job reserves another 15 minutes for setup and post actions. These
-are bounded allowances, not a measured completion time for the failed commit.
-The next nightly must confirm completion and asset publication; a local build
-cannot prove the hosted runner's elapsed time.
+macOS outgrew 90 minutes: in run `47104249889` dependencies finished after
+9 minutes, the `tuicommander` crate and its link took 79 more, and Cargo
+reported 87m14s. The step timed out while bundling the DMG, after
+notarization. macOS therefore gets 120 minutes for the step and 135 for the job.
+The version-tag release workflow has no step limit, so its macOS job also gets
+135 minutes; other release legs keep 90.
 
-The `retry-failed` job did not run a second build: its log says
-`run 40706484667 cannot be rerun; This workflow is already running`.
-That separate retry limitation is not evidence of a second build timeout.
+Measured Tauri step durations:
+
+| Leg | Run / attempt | Cargo target cache | Tauri step |
+|---|---|---|---:|
+| Windows x64 | `45135610243` / 1 | Not found | Cancelled at 60m01s |
+| Windows x64 | `45135610243` / 2 | Not found | 47m39s |
+| Windows x64 | `43585255784` / 1 | Not found | 53m14s |
+| Windows x64 | `41352790040` / 1 | Not found | 52m38s |
+| Windows x64 | `41289223086`-`43591038382` (5 runs) | Restored | 36m49s-43m48s |
+| Linux x64 | `45135610243` / 1 | Not found | 52m12s |
+| Linux x64 | `41289223086`-`43591038382` (5 runs) | Not checked | 27m24s-36m30s |
+| Linux ARM64 | `45135610243` / 1 | Not found | 49m06s |
+| macOS ARM64 | `40706484667` | Not found | Cancelled at 60m01s |
+| macOS ARM64 | `40267929758` | Not found | 50m34s |
+| macOS ARM64 | `40293763128` | Restored | 32m28s |
+
+Only run `45135610243` builds with `--features vulkan`.
 
 ## The Rust toolchain is pinned
 
@@ -212,11 +230,6 @@ Clippy, but remains in workspace tests.
 
 ## Windows library compile check
 
-The CI and release Windows legs use `windows-latest` with LLVM 22.1.8. They use
-the same script to download the official installer with `curl.exe`, verify its
-SHA-256, and set `LIBCLANG_PATH` for WebRTC’s bindgen,
-so generation can use the Visual Studio 2026 STL without replacing MSVC.
-
 The Windows CI leg runs `cargo check --locked --manifest-path src-tauri/Cargo.toml --lib --target x86_64-pc-windows-msvc` before Clippy and tests. This check rejects Windows-only source errors, such as unguarded Unix signal constants, without linking a desktop application or test binary.
 
 ## Windows CMake debug flags
@@ -282,6 +295,10 @@ installs Nextest and already has the compiled test binaries. The check retains
 its positive fixture-consumer and negative non-consumer assertions.
 
 ## macOS CI test compilation
+
+The macOS and Windows jobs use the same native compiler flags for the early
+desktop checks, Clippy and the test archive. (They no longer use sccache; see
+"Caches and sccache".)
 
 The macOS cross-platform job has a 90-minute timeout. On `9a49ff1cb`, Clippy
 finished in 9m27s and the test build took 67m17s. Nextest fixture setup then
@@ -401,3 +418,89 @@ claim that an ARM64 desktop package has already shipped or launched. Before
 artifact SHA256, installation and actual desktop window/terminal smoke. No ARM64
 Linux display or produced desktop artifact was available in the implementation
 session; a daemon launch or a compile alone does not satisfy this gate.
+
+
+## Candidate cache reuse and budget
+
+CI uses the existing `main` push build as its cache warmer. After publishing a
+release, ensure that build has finished on public `main`; if publication did not
+produce a main push run, the release owner dispatches `ci.yml --ref main`.
+The workflow ref, not the checkout ref, determines cache scope. Running a warmer
+on a release tag and checking out main would not warm main's scope.
+
+The [GitHub cache reference](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)
+sections **Cache key matching**, **Restrictions for accessing a cache**, and
+**Usage limits and eviction policy** explain why another numbered candidate is
+not a cache source: restoration searches the current/default branch (plus the
+base branch for PR runs), not siblings. Entries unused for seven days expire;
+the default repository budget is 10 GB and least-recently-accessed entries are
+evicted when the budget is exceeded. Fewer keys alone cannot cross that boundary.
+
+Each CI Rust job uses local sccache with a 256 MiB limit, saved inside its one
+`rust-cache` archive, alongside the existing Cargo target/registry artifacts.
+The Windows archive still includes `C:/t`; linked binaries cannot be recovered
+from sccache alone. `v1-local-sccache-rust` separates this layout from the previous
+archives. Only runs on the default branch save Rust archives; candidates and PRs
+restore without creating duplicate archives. This is cache retention, not a
+change to workflow token permissions. No new cache service or paid storage is
+required. See the [sccache local storage documentation](https://github.com/mozilla/sccache/blob/main/docs/Local.md)
+and [rust-cache inputs](https://github.com/Swatinem/rust-cache#example-usage).
+
+### Measured baseline and expected footprint
+
+On December 6, 2026, candidate-9 run `47659856510`, Windows job `146114663534`,
+reported `No cache found`, 134 sccache hits and 3,366 misses (3.83%). Its total job
+was 1h44m07s; its Tests step was 1h09m09s and failed, so this is not a successful
+suite-duration baseline. Candidate-8 run `47538163304`, job `145730177663`, also
+reported `No cache found`: 136 hits, 3,364 misses (3.89%), total job 1h56m14s.
+The most recent main push CI listed by the API was November 27, beyond seven
+days before this observation. The usage API at the observation reported
+13,312,149,816 bytes in 5,288 entries, not the earlier story's 10 GB/7,392-entry
+snapshot. This confirms pressure, not that usage accounting is a strict quota.
+
+The four candidate-10 target/registry archives measured in the cache API give
+this planning budget (decimal GB; local sccache allowance is pre-compression):
+
+| CI job | Existing archive | Added local sccache maximum | Expected archive budget |
+| --- | ---: | ---: | ---: |
+| Linux desktop | 2.480 GB | 0.268 GB | 2.749 GB |
+| Linux headless | 0.849 GB | 0.268 GB | 1.118 GB |
+| macOS | 0.668 GB | 0.268 GB | 0.936 GB |
+| Windows | 3.055 GB | 0.268 GB | 3.323 GB |
+
+Expected steady state: four Rust entries per dependency/toolchain generation,
+about 8.126 GB total, plus the observed 0.143 GB pnpm entry: about 8.269 GB,
+leaving about 1.73 GB of a 10 GB budget. These are estimates, not measured new
+archive sizes or hard bounds on Cargo target growth. Old generations and other
+workflows still consume storage; release/nightly/remote-daemon workflows retain
+their separate compiler-cache settings. Existing entries are not deleted by this
+change. Inspect total usage after those run too; the two-run capacity criterion
+is not met merely by limiting the CI compiler store.
+
+### Public verification after the release cycle
+
+Do not change the active candidate. The first main warming run after this change
+is published will be cold because of the new archive layout. Before the next
+candidate cycle, the release owner must finish a main run, then verify:
+
+1. In each new candidate Rust job, capture rust-cache's `Cache restored` /
+   `Restored from cache key` line and key. The matching cache API entry must have
+   `ref: refs/heads/main`, not a previous candidate or PR merge ref.
+2. Record sccache hits, misses and hit rate from its post-run statistics; target
+   above 70% (`hits / (hits + misses)`). If no cacheable requests run because the
+   Cargo targets were reused, report that rather than claiming a 100% hit rate.
+   A 256 MiB compiler store is deliberately small; the >70% goal remains an
+   experiment, not an implementation guarantee.
+3. After warming and after each of two candidates, record
+   `gh api repos/sstraus/tuicommander/actions/cache/usage` and list entries with
+   `gh api --paginate 'repos/sstraus/tuicommander/actions/caches?per_page=100'`.
+   Confirm four new-layout main Rust entries for one generation, no new-layout
+   candidate Rust entries, total below 10 GB, and no loss of the warmed main
+   entries between candidates. Include other workflow/old-generation usage.
+4. Record job start/end and Tests step timestamps from the jobs API, with
+   conclusion, compile time, and test execution time where available. Compare
+   like-for-like work; a failed test job is not a green end-to-end speedup.
+
+Static workflow checks do not prove restoration, capacity, hit rate or runtime.
+Do not mark those acceptance criteria complete until these public measurements
+are recorded.

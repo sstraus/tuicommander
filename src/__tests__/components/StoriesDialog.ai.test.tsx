@@ -9,7 +9,6 @@ import { nativeBackendStatusReply } from "../fixtures/nativeBackendStatus";
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
 vi.mock("../../stores/modalStack", () => ({ registerModal: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn() } }));
 
 const draft = {
 	title: "Search saved work",
@@ -54,6 +53,7 @@ beforeEach(() => {
 });
 
 async function openForm(project: string | (() => string) = "/repo") {
+	storiesUi.reveal({ project: typeof project === "string" ? project : project(), planId: "p1", storyId: null });
 	const view = render(() => (
 		<StoriesDialog project={typeof project === "string" ? project : project()} onClose={() => {}} />
 	));

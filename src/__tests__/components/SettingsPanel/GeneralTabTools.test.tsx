@@ -14,10 +14,6 @@ vi.mock("../../../invoke", () => ({
 	listen: vi.fn().mockResolvedValue(vi.fn()),
 }));
 
-vi.mock("../../../stores/appLogger", () => ({
-	appLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-}));
-
 vi.mock("../../../transport", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../../../transport")>()),
 	isTauri: mockIsTauri,

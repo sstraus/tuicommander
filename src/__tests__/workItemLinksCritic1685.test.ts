@@ -3,7 +3,6 @@ import type { WorkItemLink, WorkItemLinks } from "../types/workItemLinks";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("../invoke", () => ({ invoke }));
-vi.mock("../stores/appLogger", () => ({ appLogger: { warn: vi.fn() } }));
 
 import { createWorkItemLinksStore } from "../stores/workItemLinks";
 

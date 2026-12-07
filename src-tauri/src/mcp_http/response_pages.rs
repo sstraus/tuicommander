@@ -244,7 +244,7 @@ pub(super) fn compact(row: &Value) -> Value {
             .as_u64()
             .filter(|timestamp| *timestamp > 0)
             .map(|timestamp| {
-                json!(super::mcp_transport_peer::now_unix_ms().saturating_sub(timestamp))
+                json!(crate::launch_service::identity::now_unix_ms().saturating_sub(timestamp))
             })
             .unwrap_or(Value::Null)
     });

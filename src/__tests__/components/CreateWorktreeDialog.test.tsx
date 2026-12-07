@@ -19,6 +19,17 @@ describe("CreateWorktreeDialog", () => {
 		expect(container.querySelector(".popover")).toBeNull();
 	});
 
+	// Catches: the Enter that commits an IME composition creating the worktree (review #98).
+	it("does not create on Enter during an IME composition", () => {
+		const onCreate = vi.fn();
+		const { container } = render(() => <CreateWorktreeDialog {...defaultProps} onCreate={onCreate} />);
+		const input = container.querySelector("input[type='text']") as HTMLInputElement;
+		fireEvent.input(input, { target: { value: "new-work" } });
+		fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+		fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+		expect(onCreate).not.toHaveBeenCalled();
+	});
+
 	it("renders dialog with input and branch list when visible", () => {
 		const { container } = render(() => <CreateWorktreeDialog {...defaultProps} />);
 		expect(container.querySelector(".popover")).not.toBeNull();

@@ -1,5 +1,16 @@
 # Remote Access
 
+## Local HTTP authentication
+
+Loopback HTTP connections (`127.0.0.1` and `::1`) need no credentials by default.
+Set `services.auth.require_local_auth` to `true` to require the existing token,
+session cookie or Basic Auth on local protected routes. The default is `false`,
+including when the field is absent from an existing configuration. The flag is
+read for each request after the updated backend has been loaded. Explicit
+credentials still use normal verification and retain their caller provenance.
+Non-loopback clients still require authentication. Host and Origin checks and
+endpoint-specific access rules are unchanged.
+
 ## Headless GitHub monitoring
 
 `tuic-remote` supports the same GitHub poller controls and repository status, PR and issue reads as the desktop server. Use `/repo/github-poller/start` and `/repo/github-poller/stop` over its Unix socket or authenticated HTTP API. Poller events reach `/events` without a WebView. GitHub account setup and mutation routes are not exposed by the headless router. A repository without a GitHub remote needs no GitHub credentials for a lifecycle check.
@@ -101,12 +112,16 @@ Separate from remote access, TUICommander runs an **HTTP API server** for AI too
 
 - The server always listens on an IPC listener: Unix domain socket at `<config_dir>/mcp.sock` on macOS/Linux, or named pipe `\\.\pipe\tuicommander-mcp` on Windows
 - AI agents connect via the `tuic-bridge` sidecar binary, which translates MCP stdio transport to the IPC listener
-- Bridge configs are auto-installed on first launch for supported agents (Claude Code, Cursor, Windsurf, VS Code, Zed, Amp, Gemini, Codex, Grok, opencode, Droid, goose, pi) — and only for the ones present on the machine, so TUICommander never creates a config directory for a tool you do not have. On every subsequent launch, the bridge path is verified and updated if stale (from reinstalls, updates, or moves)
+- An MCP cancellation notification is acknowledged without a JSON-RPC reply. This does not stop an upstream tool that is already running.
+- Bridge configs are auto-installed on first launch for supported agents (Claude Code, Cursor, Windsurf, VS Code, Zed, Amp, Antigravity, Codex, Grok, opencode, Droid, goose, pi) — and only for the ones present on the machine, so TUICommander never creates a config directory for a tool you do not have. On every subsequent launch, the bridge path is verified and updated if stale (from reinstalls, updates, or moves)
 - The `mcp_server_enabled` config key controls whether MCP protocol tools are exposed, not the server itself
 - **Settings** → **MCP** → **HTTP API Server** shows server status and active session count
-- Local MCP callers submit one managed-agent command with `session action=submit`; the same response reports child terminal movement or a precise timeout, so callers must not split text/Enter or poll afterward. Raw `session action=input` remains write-only. Mutating session actions, including `submit`, agent spawn, launch and mail, are available to a remote MCP client that signs in with the URL token, session cookie or Basic Auth; a client without credentials gets none of them
+- Local MCP callers submit one managed-agent command with `session action=submit`; the same response reports child terminal movement or a precise timeout, so callers must not split text/Enter or poll afterward. Raw `session action=input` remains write-only. On a remote session it runs on the owning host with the same arguments, including `special_key` and `wait_ms`; the caller needs the same owner authority as for a local write. Mutating session actions, including `submit`, agent spawn, launch and mail, are available to a remote MCP client that signs in with the URL token, session cookie or Basic Auth; a client without credentials gets none of them
 
 The Unix socket is accessible only to the current user (filesystem permissions) and requires no authentication — it's designed for local tool integration, not remote access.
+
+Use `GET /agent/run-configs` on a remote host to discover its saved agent profiles
+and their **When to use** notes before selecting a profile to launch there.
 
 ## Mobile Companion
 
@@ -446,6 +461,11 @@ For an installed service, Connect waits for the SSH forwarding port and retries 
 4. Set the auth username and password
 5. Save — health polling begins immediately
 
+The target can also be another desktop TUICommander with **Remote Access**
+enabled: use its Remote Access URL (default port `9876`) and the username and
+password set there. The desktop serves `GET /health` without credentials, like
+the daemon, and keeps every other route authenticated.
+
 A URL that points back at the TUICommander you are configuring is refused with
 "this very TUICommander instance — a machine cannot mirror itself". The check
 compares the `instance_id` in `GET /health` against this process's own, so a
@@ -668,6 +688,11 @@ opened on a remote repository launches with **that machine's** `agents.json`: th
 its arguments, its environment and the `CC_ENV_FLAGS` that reach the PTY. The same rule
 covers the agent hook toggles (`hook_instrumentation`, `native_status_signals`) and the
 upstream MCP servers, which are dialled by the backend that holds them.
+
+The tab bar's `+` menu checks which agent binaries the repository's daemon can
+find. It shows the detected agents that are enabled in the desktop's preferences,
+using the daemon's run profiles. **Terminal** is available immediately; if the
+check or profile load fails, the menu does not substitute desktop agents.
 
 Adding an upstream MCP server saves its configuration and credentials on the selected machine. A rejected duplicate name preserves that machine’s existing credentials. Use the existing server’s Edit form to replace a credential.
 
@@ -1080,3 +1105,5 @@ credential owner to infer the result of remote authentication.
 ### Remote session closure
 
 MCP `session action=close` accepts a remote `connection_id` or connection-qualified session reference. The host resolves aliases on the owning daemon and sends authenticated `DELETE /sessions/{id}`. The caller's own PTY remains protected from self-close, and non-loopback MCP callers cannot invoke destructive close actions. A disconnected connection reports an error; it never falls back to a local session. HTTP DELETE and local MCP close use the same teardown, session-closed events and retained output tombstone. Repeating a close of a retained tombstone succeeds. Explicit close remains user-directed and is not limited to abandoned shells.
+
+MCP `repo action=list` on the desktop reads each repository of a remote connection from its daemon: branch, status and the worktree inventory come from the remote host, not from a local path of the same name. When the daemon is disconnected, the row shows `status: "unavailable"` and `remote_error`.

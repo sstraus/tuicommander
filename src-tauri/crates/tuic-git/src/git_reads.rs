@@ -518,6 +518,14 @@ impl GixGitReads {
             }
             // old = the blob recorded in the index; new = the worktree file
             // (empty when the tracked file was deleted from the worktree).
+            let path = repo.join(rela_path.to_str_lossy().as_ref());
+            let too_big = grepo
+                .find_header(entry.id)
+                .is_ok_and(|header| header.size() > MAX_GIX_DIFF_BYTES)
+                || std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_GIX_DIFF_BYTES);
+            if too_big {
+                return None;
+            }
             let old = match grepo.find_object(entry.id) {
                 Ok(obj) => obj.data.clone(),
                 Err(e) => {
@@ -530,7 +538,6 @@ impl GixGitReads {
                     continue;
                 }
             };
-            let path = repo.join(rela_path.to_str_lossy().as_ref());
             let new = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
                 // A tracked file deleted from the worktree reads as NotFound;
@@ -549,6 +556,12 @@ impl GixGitReads {
                     continue;
                 }
             };
+            // The worktree file is compared raw, but git compares it after the
+            // clean filter (`core.autocrlf`, `eol`, `filter`). CRLF in the file
+            // against a CR-free blob is that filter's work: let the CLI count it.
+            if !old.contains(&b'\r') && new.windows(2).any(|w| w == b"\r\n") {
+                return None;
+            }
             if let Some((a, r)) = count_diff_lines(&old, &new) {
                 added += i64::from(a);
                 removed += i64::from(r);
@@ -727,6 +740,11 @@ fn count_diff_lines(old: &[u8], new: &[u8]) -> Option<(u32, u32)> {
     let diff = diff_with_slider_heuristics(Algorithm::Myers, &input);
     Some((diff.count_additions(), diff.count_removals()))
 }
+
+/// Largest blob or worktree file the gix diff reads whole. A bigger one makes
+/// the pass return `None` so the CLI, which streams it and honours
+/// `core.bigFileThreshold`, answers instead of this process holding both sides.
+const MAX_GIX_DIFF_BYTES: u64 = 16 * 1024 * 1024;
 
 /// git's binary heuristic: a NUL byte within the first 8000 bytes.
 fn is_binary(data: &[u8]) -> bool {
@@ -2307,6 +2325,36 @@ mod tests {
         let (_g4, sparse) = clean_repo();
         run_git(&sparse, &["sparse-checkout", "init"]);
         eq("sparse-checkout", &sparse);
+    }
+
+    /// Catches: raw CRLF worktree bytes against the LF blob that `core.autocrlf`
+    /// stored, so a one-line edit reports every line changed (review #26).
+    #[test]
+    fn diff_stats_honours_the_clean_filter_for_crlf_worktree_files() {
+        let (_g, repo) = clean_repo();
+        run_git(&repo, &["config", "core.autocrlf", "true"]);
+        std::fs::write(repo.join("a.txt"), "l1\r\nl2\r\nl3\r\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-am", "crlf", "--no-verify"]);
+        std::fs::write(repo.join("a.txt"), "l1\r\nX\r\nl3\r\n").unwrap();
+
+        assert_eq!(
+            serde_json::to_value(GixGitReads::new().diff_stats(&repo, None)).unwrap(),
+            serde_json::to_value(CliGitReads.diff_stats(&repo, None)).unwrap(),
+        );
+    }
+
+    /// Catches: a huge tracked file read whole, twice, on every refresh (review #26).
+    #[test]
+    fn gix_diff_stats_declines_a_file_above_the_read_cap() {
+        let (_g, repo) = clean_repo();
+        let big = "x\n".repeat(MAX_GIX_DIFF_BYTES as usize / 2 + 1);
+        std::fs::write(repo.join("big.txt"), &big).unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-am", "big", "--no-verify"]);
+        std::fs::write(repo.join("big.txt"), big.replacen("x", "y", 1)).unwrap();
+
+        assert!(GixGitReads::new().gix_diff_stats_worktree(&repo).is_none());
     }
 
     /// Step 12: gix diff_stats == CLI for the unstaged worktree mode (the hot

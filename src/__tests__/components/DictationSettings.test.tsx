@@ -1,5 +1,8 @@
 import { fireEvent, render, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.unmock("../../stores/appLogger");
+
 import { appLogger } from "../../stores/appLogger";
 import { mockInvoke } from "../mocks/tauri";
 

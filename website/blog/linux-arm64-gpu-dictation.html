@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TUICommander on Linux ARM64, and GPU dictation everywhere — TUICommander Blog</title>
+  <meta name="description" content="Linux ARM64 gets deb, rpm and AppImage desktop builds, and dictation now runs on the GPU through Vulkan on Linux and Windows when a driver is present." />
+
+  <meta property="og:title" content="TUICommander on Linux ARM64, and GPU dictation everywhere — TUICommander" />
+  <meta property="og:description" content="Linux ARM64 gets deb, rpm and AppImage desktop builds, and dictation now runs on the GPU through Vulkan on Linux and Windows when a driver is present." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/linux-arm64-gpu-dictation.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-20">November 20, 2026</time>
+      <h1>TUICommander on Linux ARM64, and GPU dictation everywhere</h1>
+      <p class="blog-post-summary">Linux ARM64 gets deb, rpm and AppImage desktop builds, and dictation now runs on the GPU through Vulkan on Linux and Windows when a driver is present.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>Two gaps closed in the same weeks</h2>
+      <p>TUICommander ran on Linux x64, macOS and Windows. Two things were missing for other hardware: a native desktop build for ARM Linux, and GPU transcription for dictation on Windows and Linux. Both landed in the 2.1.x releases.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Linux ARM64</h2>
+      <p>Version 2.1.2 prepares native Linux ARM64 desktop packages: <code>deb</code>, <code>rpm</code> and <code>AppImage</code>, with install and update checks that know the architecture. The headless daemon has an ARM64 build too: <code>tuic-remote-aarch64-unknown-linux-gnu</code> and its <code>tuic-bridge</code> companion are listed in the user guide for every release.</p>
+      <p>We are careful here. The changelog says native package installation and desktop smoke verification remain release gates. We do not claim more than that.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Dictation on the GPU</h2>
+      <p>Dictation (see <a href="/blog/dictation.html">our earlier post</a>) already used the GPU on macOS through Metal. Since 2.1.1 the other platforms follow:</p>
+      <ul><li><strong>Linux:</strong> transcription runs on the GPU through Vulkan when a Vulkan driver is present, and on the CPU otherwise. The packages require or carry the Vulkan loader.</li><li><strong>Windows:</strong> the same rule. The installer adds the Vulkan loader when Windows has none.</li></ul>
+      <p>There is no setting to flip. If the machine has no usable driver, you get the CPU path.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Know which backend you got</h2>
+      <p>Dictation now reports the backend it really uses, <code>cpu</code> or <code>gpu</code>. Before, you had to guess from the speed. CPU-only builds also decode on 4 threads instead of 1.</p>
+    </div>
+    <div class="blog-section">
+      <h2>The daemon on ARM</h2>
+      <p>Linux ARM64 is also one of the four <code>tuic-remote</code> targets, next to Linux x64, macOS ARM and Windows x64. The nightly release carries the same four, rebuilt on every push to <code>main</code>. Download the daemon and <code>tuic-bridge</code> for your platform and keep them in the same directory, under those names.</p>
+      <p>With <a href="/blog/remote-deploy-on-connect.html">Deploy on connect</a>, you do not have to download anything by hand: the desktop probes the host and fetches the matching asset, so an ARM64 server joins your sidebar the same way an x64 one does.</p>
+    </div>
+    <div class="blog-section">
+      <h2>What stays on the CPU</h2>
+      <p>The GPU path is a choice made at runtime from the drivers present. A machine without a Vulkan driver is not an unsupported machine; it transcribes on the CPU, now on 4 threads for CPU-only builds. Because the app reports which backend it uses, you can check that a driver install took effect.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Dictation across the three desktops</h2>
+      <p>The platform notes in the dictation guide now read the same on every system: <strong>macOS</strong> uses Metal, <strong>Windows</strong> and <strong>Linux</strong> use Vulkan when a driver is present and the CPU otherwise. Microphone permission is requested on first use, not at app startup.</p>
+      <p>Faster transcription does not change what the gates do. The level gate and the speech confidence gate still decide what reaches Whisper, and when a recording produces no text the panel says why with a “Rejected: …” line. That line is how you tell a gate that swallowed your speech from a microphone that captured nothing.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <p>We published no speed-up figure for the GPU path, so we will not quote one. Vulkan needs a driver for your card; without it, dictation stays on the CPU. The ARM64 desktop packages were still gated on smoke checks when the changelog was written.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Install the build for your platform from the GitHub releases page and turn on dictation in the settings. The <a href="https://tuicommander.com/docs/user-guide/dictation.html">dictation guide</a> lists the backend for each system.</p>
+    </div>
+
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

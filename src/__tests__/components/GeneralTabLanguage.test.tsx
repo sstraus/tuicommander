@@ -19,13 +19,10 @@ vi.mock("../../invoke", () => ({
 	listen: mockListen,
 }));
 
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-}));
-
 import { GeneralTab } from "../../components/SettingsPanel/tabs/GeneralTab";
 import { AVAILABLE_LOCALES, locale, localeName, setLocale, t } from "../../i18n";
 import { settingsStore } from "../../stores/settings";
+import { recordedConfig } from "../fixtures/recordedConfig";
 
 /** The picker, found through its rendered label so it cannot be confused with
  * the other selects the tab renders (IDE, update channel). */
@@ -62,7 +59,7 @@ const Probe = () => <span data-testid="probe">{t("general.label.shell", "UNTRANS
 /** Resolve every command the tab's onMount may issue so nothing rejects. */
 function invokeImpl(config: Record<string, unknown> = {}) {
 	return (cmd: string) => {
-		if (cmd === "load_config") return Promise.resolve({ ...config });
+		if (cmd === "load_config") return Promise.resolve(recordedConfig(config));
 		return Promise.resolve(undefined);
 	};
 }
@@ -185,7 +182,7 @@ describe("GeneralTab AI Chat workspace", () => {
 		settingsStore.setAiChatWorkspace("");
 		mockInvoke.mockImplementation((cmd: string) => {
 			if (cmd === "get_home_directory") return Promise.resolve("/home/somebody");
-			return Promise.resolve(cmd === "load_config" ? {} : undefined);
+			return Promise.resolve(cmd === "load_config" ? recordedConfig() : undefined);
 		});
 	});
 

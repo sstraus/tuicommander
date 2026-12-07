@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const invoke = vi.fn();
 const isTauri = vi.fn<() => boolean>(() => true);
 const toastAdd = vi.fn();
-const logger = { warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
 
 type Module = typeof import("../../utils/openUrl");
 
@@ -11,7 +10,6 @@ async function load(): Promise<Module> {
 	vi.resetModules();
 	vi.doMock("../../transport", () => ({ isTauri }));
 	vi.doMock("../../invoke", () => ({ invoke }));
-	vi.doMock("../../stores/appLogger", () => ({ appLogger: logger }));
 	vi.doMock("../../stores/toasts", () => ({ toastsStore: { add: toastAdd } }));
 	return await import("../../utils/openUrl");
 }
@@ -21,7 +19,6 @@ describe("openConfirmedLink", () => {
 		invoke.mockReset().mockResolvedValue(undefined);
 		isTauri.mockReturnValue(true);
 		toastAdd.mockReset();
-		for (const fn of Object.values(logger)) fn.mockReset();
 	});
 
 	// Catches: the owner cannot open a deliberate network document or editor-protocol link.

@@ -337,5 +337,27 @@
       "Workflow HTTP refusals use precise status codes; scripts with lost output ask before running again."
     ],
     "date": "2026-11-19"
+  },
+  "2.1.4": {
+    "highlights": [
+      "Breaking: On first launch, TUICommander removes the legacy databases without migrating them. Back up the application data directory before upgrading if you need to keep native stories, workflow drafts, or history.",
+      "Breaking: AI Chat requires an agent that supports ACP v2.",
+      "AI Chat adds pasted image previews, a fresh start that keeps prior messages visible, and a saved Master prompt for new conversations.",
+      "Browser tabs open addresses from the command palette and can download Chrome for Testing when no supported browser is installed.",
+      "The Workflow Designer adds a graph editor, dedicated input and return tables, and live inspection of runs and approvals.",
+      "The toolbar adds a global Markdown scratchpad and a Needs you menu for agents waiting for input.",
+      "AI Chat tracks prompt delivery on desktop and mobile, preserves failed sends for retry, and recovers after falling behind on updates.",
+      "Terminal Chat keeps suggested replies in the composer, and terminals restore Kitty keyboard input and support more terminal status and keyboard sequences.",
+      "Worktree cleanup recognizes submodule commits already protected by a branch in the main checkout.",
+      "AI Chat task-list replies offer checkbox choices and one Send choices action on desktop and mobile.",
+      "Workflow verification steps run the checks a repository declares in .tuic/checks.toml."
+    ],
+    "contributions": [
+      {
+        "text": "Remote worktree refresh follows the owning daemon (#152)",
+        "author": "Aschenbath"
+      }
+    ],
+    "date": "2026-12-06"
   }
 }

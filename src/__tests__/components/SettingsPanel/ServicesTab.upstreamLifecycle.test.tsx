@@ -2,9 +2,6 @@ import { fireEvent, render } from "@solidjs/testing-library";
 import { DEV } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../../../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() },
-}));
 vi.mock("../../../transport", () => ({ rpc: vi.fn() }));
 
 import { UpstreamMcpPanel } from "../../../components/SettingsPanel/tabs/services/UpstreamMcpPanel";

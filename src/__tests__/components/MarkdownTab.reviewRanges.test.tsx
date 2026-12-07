@@ -34,7 +34,7 @@ beforeEach(() => {
 			return;
 		}
 		if (command === "markdown_review_changed_lines") {
-			return args.baseline === expectedBaseline && args.expected === disk ? "3, 7" : null;
+			return args.baseline === expectedBaseline && args.expected === disk ? { ranges: "3, 7", lines: null } : null;
 		}
 		throw new Error(`Unexpected command ${command}`);
 	});

@@ -33,16 +33,12 @@ struct State {
 
 pub(crate) struct StatusCache {
     entries: moka::sync::Cache<PathBuf, Arc<Entry>>,
-    #[cfg(test)]
-    diagnostics: Mutex<Option<Vec<String>>>,
 }
 
 impl Default for StatusCache {
     fn default() -> Self {
         Self {
             entries: moka::sync::Cache::new(256),
-            #[cfg(test)]
-            diagnostics: Mutex::new(None),
         }
     }
 }
@@ -50,32 +46,10 @@ impl Default for StatusCache {
 pub(crate) static CACHE: LazyLock<StatusCache> = LazyLock::new(StatusCache::default);
 
 impl StatusCache {
-    #[cfg(test)]
-    fn record(&self, message: String) {
-        if let Some(diagnostics) = self.diagnostics.lock().as_mut() {
-            diagnostics.push(message);
-        }
-    }
-
-    #[cfg(test)]
-    fn enable_diagnostics(&self) {
-        *self.diagnostics.lock() = Some(Vec::new());
-    }
-
-    #[cfg(test)]
-    fn diagnostics(&self) -> String {
-        self.diagnostics
-            .lock()
-            .as_ref()
-            .map(|lines| lines.join("\n"))
-            .unwrap_or_default()
-    }
-
     pub(crate) fn set_watching(&self, base: &Path, checkout: &Path, watching: bool) {
-        #[cfg(test)]
-        self.record(format!(
+        tracing::trace!(target: "monitoring_status",
             "set_watching base={base:?} checkout={checkout:?} watching={watching}"
-        ));
+        );
         if let Some(entry) = self.entries.get(checkout) {
             let mut state = entry.state.lock();
             state.watching = false;
@@ -121,8 +95,7 @@ impl StatusCache {
     }
 
     pub(crate) fn stop(&self, base: &Path) {
-        #[cfg(test)]
-        self.record(format!("stop base={base:?}: revoke all checkout watches"));
+        tracing::trace!(target: "monitoring_status", "stop base={base:?}: revoke all checkout watches");
         for (_, entry) in self.entries.iter().filter(|(_, entry)| entry.base == base) {
             let mut state = entry.state.lock();
             state.watching = false;
@@ -132,17 +105,14 @@ impl StatusCache {
 
     /// Raw events must arrive here before ignore/classification filters.
     pub(crate) fn event(&self, base: &Path, event: &notify::Event) -> bool {
-        #[cfg(test)]
-        self.record(format!("raw event base={base:?}: {event:?}"));
+        tracing::trace!(target: "monitoring_status", "raw event base={base:?}: {event:?}");
         if event.need_rescan() || event.paths.is_empty() {
-            #[cfg(test)]
-            self.record("event decision=watch-loss: rescan or no paths".into());
+            tracing::trace!(target: "monitoring_status", "event decision=watch-loss: rescan or no paths");
             self.stop(base);
             return false;
         }
         if crate::repo_watcher::is_ignorable_access(&event.kind) {
-            #[cfg(test)]
-            self.record("event decision=ignore read-only access".into());
+            tracing::trace!(target: "monitoring_status", "event decision=ignore read-only access");
             return true;
         }
         let entries: Vec<_> = self
@@ -157,8 +127,7 @@ impl StatusCache {
             // a linked worktree's admin dir every few seconds, and counting it
             // here made every sidebar refresh recompute that checkout's status.
             if path.starts_with(&common) && crate::repo_watcher::is_git_lock_file(path) {
-                #[cfg(test)]
-                self.record(format!("event decision=ignore lock file path={path:?}"));
+                tracing::trace!(target: "monitoring_status", "event decision=ignore lock file path={path:?}");
                 continue;
             }
             // Existing directory metadata is not a status change: recursive
@@ -171,10 +140,9 @@ impl StatusCache {
                         .any(|(root, _)| path.starts_with(root.as_path())))
                 && crate::fs::is_directory_metadata_event(&event.kind, path)
             {
-                #[cfg(test)]
-                self.record(format!(
+                tracing::trace!(target: "monitoring_status",
                     "event decision=ignore directory metadata path={path:?}"
-                ));
+                );
                 continue;
             }
             // Replacement and unmapped paths cannot retain watch authority. A
@@ -192,10 +160,9 @@ impl StatusCache {
             // New admin directories belong to inventory growth, not watch loss.
             // Their checkout has no snapshot until sync arms its recursive watch.
             if lost {
-                #[cfg(test)]
-                self.record(format!(
+                tracing::trace!(target: "monitoring_status",
                     "event decision=watch-loss: replacement/unmapped path={path:?}"
-                ));
+                );
                 self.stop(base);
                 return false;
             }
@@ -222,11 +189,10 @@ impl StatusCache {
                 let working = owner == Some(root.as_path())
                     && !path.starts_with(&common)
                     && !path.starts_with(&entry.admin);
-                #[cfg(test)]
-                self.record(format!(
+                tracing::trace!(target: "monitoring_status",
                     "event decision checkout={root:?} path={path:?} shared={shared} branch={branch} admin={admin} working={working} generation={} watching={} event={event:?}",
                     state.generation, state.watching
-                ));
+                );
                 if shared || branch || admin || working {
                     state.generation = state.generation.wrapping_add(1);
                 }
@@ -236,8 +202,7 @@ impl StatusCache {
     }
 
     pub(crate) fn invalidate_checkout(&self, checkout: &Path) {
-        #[cfg(test)]
-        self.record(format!("explicit invalidation checkout={checkout:?}"));
+        tracing::trace!(target: "monitoring_status", "explicit invalidation checkout={checkout:?}");
         if let Some(entry) = self.entries.get(checkout) {
             let mut state = entry.state.lock();
             state.generation = state.generation.wrapping_add(1);
@@ -266,10 +231,9 @@ impl StatusCache {
         after_load: impl FnOnce(),
     ) -> Status {
         let Some(entry) = self.entries.get(checkout) else {
-            #[cfg(test)]
-            self.record(format!(
+            tracing::trace!(target: "monitoring_status",
                 "read checkout={checkout:?} decision=fresh: no registered entry"
-            ));
+            );
             return tuic_git::git_reads::git_reads().monitoring_status(checkout);
         };
         let _compute = entry.compute.lock();
@@ -289,20 +253,21 @@ impl StatusCache {
                 && snapshot.generation == generation
                 && now.saturating_duration_since(snapshot.at) < SNAPSHOT_TTL
             {
-                #[cfg(test)]
-                self.record(format!("read checkout={checkout:?} decision=hit signature={signature} generation={generation}"));
+                tracing::trace!(target: "monitoring_status", "read checkout={checkout:?} decision=hit signature={signature} generation={generation}");
                 return snapshot.value.clone();
             }
         }
         #[cfg(test)]
         {
-            let mut state = entry.state.lock();
-            self.record(format!(
+            entry.state.lock().computations += 1;
+        }
+        if tracing::enabled!(target: "monitoring_status", tracing::Level::TRACE) {
+            let state = entry.state.lock();
+            tracing::trace!(target: "monitoring_status",
                 "read checkout={checkout:?} decision=compute watching={watching}/{} generation={generation}/{} signature={signature:?} snapshot={:?}",
                 state.watching, state.generation,
                 state.snapshot.as_ref().map(|s| (s.signature, s.generation, now.saturating_duration_since(s.at)))
-            ));
-            state.computations += 1;
+            );
         }
         let (diff, dirty, complete) =
             tuic_git::git_reads::git_reads().monitoring_status_with_cacheability(checkout);
@@ -312,11 +277,10 @@ impl StatusCache {
         let after =
             signature.and_then(|_| tuic_git::git_reads::monitoring_status_signature(checkout));
         let mut state = entry.state.lock();
-        #[cfg(test)]
-        self.record(format!(
+        tracing::trace!(target: "monitoring_status",
             "publish checkout={checkout:?} complete={complete} dirty_ok={} watching={} generation={generation}/{} signature={signature:?}/{after:?} branch={branch:?}",
             value.1.is_ok(), state.watching, state.generation
-        ));
+        );
         state.branch = branch;
         if complete
             && value.1.is_ok()
@@ -325,8 +289,7 @@ impl StatusCache {
             && let Some(signature) = signature
             && after == Some(signature)
         {
-            #[cfg(test)]
-            self.record(format!("publish checkout={checkout:?} decision=store"));
+            tracing::trace!(target: "monitoring_status", "publish checkout={checkout:?} decision=store");
             state.snapshot = Some(Snapshot {
                 signature,
                 generation,
@@ -334,8 +297,7 @@ impl StatusCache {
                 value: value.clone(),
             });
         } else {
-            #[cfg(test)]
-            self.record(format!("publish checkout={checkout:?} decision=reject"));
+            tracing::trace!(target: "monitoring_status", "publish checkout={checkout:?} decision=reject");
             state.snapshot = None;
         }
         value
@@ -347,6 +309,61 @@ mod tests {
     use super::*;
     use notify::Watcher;
     use tuic_git::test_fixtures::setup_test_repo_with_commit;
+
+    static TRACE: std::sync::OnceLock<Arc<Mutex<Vec<String>>>> = std::sync::OnceLock::new();
+
+    struct TraceLayer(Arc<Mutex<Vec<String>>>);
+
+    struct MessageOf(String);
+
+    impl tracing::field::Visit for MessageOf {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TraceLayer {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut message = MessageOf(String::new());
+            event.record(&mut message);
+            self.0.lock().push(message.0);
+        }
+    }
+
+    /// Start capturing the cache's trace decisions for panic messages. The
+    /// subscriber is process-wide so the notify watcher threads reach it; it
+    /// is installed once and a later call only clears the buffer. Returns
+    /// silently when another global subscriber already exists: the trace then
+    /// only goes missing from failure messages.
+    fn capture_trace() {
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::layer::SubscriberExt;
+        let lines = TRACE.get_or_init(|| {
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let subscriber = tracing_subscriber::registry().with(
+                TraceLayer(Arc::clone(&lines)).with_filter(
+                    tracing_subscriber::filter::Targets::new()
+                        .with_target("monitoring_status", tracing::Level::TRACE),
+                ),
+            );
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            lines
+        });
+        lines.lock().clear();
+    }
+
+    fn captured_trace() -> String {
+        TRACE
+            .get()
+            .map(|lines| lines.lock().join("\n"))
+            .unwrap_or_default()
+    }
 
     fn run_git(repo: &Path, args: &[&str]) {
         let args: Vec<_> = args
@@ -383,7 +400,7 @@ mod tests {
         let cache = Arc::new(StatusCache::default());
         // DEFERRED (2026-10-29) — native directory metadata is recorded, but its
         // writer is not attributed; retain diagnostics for any different cause.
-        cache.enable_diagnostics();
+        capture_trace();
         let (tx, rx) = std::sync::mpsc::channel();
         let callback_cache = Arc::clone(&cache);
         let callback_repo = repo.clone();
@@ -411,7 +428,7 @@ mod tests {
             let event = rx
                 .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
                 .unwrap_or_else(|error| {
-                    panic!("watch event missing: {error}\n{}", cache.diagnostics())
+                    panic!("watch event missing: {error}\n{}", captured_trace())
                 });
             if !crate::repo_watcher::is_ignorable_access(&event.kind)
                 && event.paths.iter().any(|p| p == &marker)
@@ -421,6 +438,10 @@ mod tests {
         }
         let first = cache.read(&sibling);
         assert_eq!(first.1.unwrap(), 0);
+        assert!(
+            captured_trace().contains("decision=compute"),
+            "the capture subscriber must see the cache's trace decisions"
+        );
         run_git(
             &repo,
             &["commit", "--allow-empty", "-m", "main-only commit"],
@@ -430,7 +451,7 @@ mod tests {
             let event = rx
                 .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
                 .unwrap_or_else(|error| {
-                    panic!("watch event missing: {error}\n{}", cache.diagnostics())
+                    panic!("watch event missing: {error}\n{}", captured_trace())
                 });
             if !crate::repo_watcher::is_ignorable_access(&event.kind)
                 && event
@@ -457,7 +478,7 @@ mod tests {
             .state
             .lock()
             .computations;
-        let refresh_diagnostics = cache.diagnostics();
+        let refresh_diagnostics = captured_trace();
         let tracked = sibling.join("target/tracked.txt");
         std::fs::write(&tracked, "one\ntwo\n").unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -465,7 +486,7 @@ mod tests {
             let event = rx
                 .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
                 .unwrap_or_else(|error| {
-                    panic!("watch event missing: {error}\n{}", cache.diagnostics())
+                    panic!("watch event missing: {error}\n{}", captured_trace())
                 });
             if !crate::repo_watcher::is_ignorable_access(&event.kind)
                 && event.paths.contains(&tracked)
@@ -478,7 +499,7 @@ mod tests {
             computations(&cache, &sibling),
             after + 1,
             "tracked write scan count\n{}",
-            cache.diagnostics()
+            captured_trace()
         );
         run_git(&sibling, &["add", "-f", "target/tracked.txt"]);
         // Git's gitdir file uses portable paths; the watch root is canonical.
@@ -492,7 +513,7 @@ mod tests {
             let event = rx
                 .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
                 .unwrap_or_else(|error| {
-                    panic!("watch event missing: {error}\n{}", cache.diagnostics())
+                    panic!("watch event missing: {error}\n{}", captured_trace())
                 });
             if !crate::repo_watcher::is_ignorable_access(&event.kind)
                 && event.paths.contains(&index)
@@ -536,7 +557,7 @@ mod tests {
             serde_json::to_value(diff).unwrap(),
             serde_json::to_value(CliGitReads.diff_stats(repo, None)).unwrap(),
             "diff mismatch\n{}",
-            cache.diagnostics()
+            captured_trace()
         );
         let out = tuic_git::git_cli::git_cmd(repo)
             .args([
@@ -551,7 +572,7 @@ mod tests {
             dirty.unwrap(),
             out.stdout.lines().count(),
             "dirty mismatch\n{}",
-            cache.diagnostics()
+            captured_trace()
         );
     }
 
@@ -978,7 +999,7 @@ mod tests {
             ],
         );
         let cache = Arc::new(StatusCache::default());
-        cache.enable_diagnostics();
+        capture_trace();
         let complete = Arc::new(AtomicBool::new(true));
         let (tx, rx) = std::sync::mpsc::channel();
         let callback_cache = Arc::clone(&cache);
@@ -1033,7 +1054,7 @@ mod tests {
                         panic!(
                             "no mutating event for {}: {error}\n{}",
                             path.display(),
-                            cache.diagnostics()
+                            captured_trace()
                         )
                     });
                 if !crate::repo_watcher::is_ignorable_access(&event.kind)
@@ -1059,7 +1080,7 @@ mod tests {
         wait_for(&repo.join(".git/refs/heads/main"));
         assert_eq!(cache.read(&sibling).1.unwrap(), 0);
         let after = computations(&cache, &sibling);
-        let refresh_diagnostics = cache.diagnostics();
+        let refresh_diagnostics = captured_trace();
         run_git(&repo, &["worktree", "remove", added.to_str().unwrap()]);
         run_git(&repo, &["worktree", "remove", sibling.to_str().unwrap()]);
         assert_eq!(

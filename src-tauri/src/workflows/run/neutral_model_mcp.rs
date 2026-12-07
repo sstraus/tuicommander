@@ -3,7 +3,7 @@ use super::neutral_effects::{EffectKey, EffectOutcome};
 use super::neutral_execution::NeutralResult;
 use super::neutral_model_tools::{ModelSession, ModelToolCall, ModelToolPolicy};
 use super::runtime::RuntimeOwner;
-use crate::acp::{AcpMcpOrigin, McpNotify, McpOverAcpError, McpOverAcpHost, McpReply};
+use crate::acp::{AcpMcpOrigin, McpBridgeError, McpBridgeHost, McpNotify, McpReply};
 use crate::workflows::catalog::{ObjectSchema, ValueType};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -17,8 +17,8 @@ pub(super) struct ModelMcpHost {
     policy: ModelToolPolicy,
     connections: Arc<Mutex<BTreeMap<String, AcpMcpOrigin>>>,
 }
-fn refused(message: impl Into<String>) -> McpOverAcpError {
-    McpOverAcpError::new(-32602, message)
+fn refused(message: impl Into<String>) -> McpBridgeError {
+    McpBridgeError::new(-32602, message)
 }
 impl ModelMcpHost {
     pub fn new(owner: &Arc<RuntimeOwner>, parent: EffectKey) -> Result<Arc<Self>, String> {
@@ -41,7 +41,7 @@ impl ModelMcpHost {
         }))
     }
 
-    fn session(&self, origin: &AcpMcpOrigin) -> Result<ModelSession, McpOverAcpError> {
+    fn session(&self, origin: &AcpMcpOrigin) -> Result<ModelSession, McpBridgeError> {
         let owner = self
             .owner
             .upgrade()
@@ -67,7 +67,7 @@ impl ModelMcpHost {
         &self,
         origin: &AcpMcpOrigin,
         params: Map<String, Value>,
-    ) -> Result<Value, McpOverAcpError> {
+    ) -> Result<Value, McpBridgeError> {
         if params
             .keys()
             .any(|key| !matches!(key.as_str(), "name" | "arguments" | "_meta"))
@@ -116,7 +116,7 @@ impl ModelMcpHost {
             .upgrade()
             .ok_or_else(|| refused("model owner unavailable"))?;
         let key = owner
-            .start_model_tool(call, arguments)
+            .start_model_tool(call.clone(), arguments.clone())
             .map_err(refused)?
             .key;
         loop {
@@ -129,6 +129,16 @@ impl ModelMcpHost {
                 .neutral_execution(&self.parent.fence.run)
                 .map_err(refused)?;
             let effect = run.effect(&key).map_err(refused)?;
+            if !effect.dispatched && effect.resource_wait.is_some() {
+                // The release notification resumes the original prepared call;
+                // admission and claiming still happen at the existing boundary.
+                let next = owner
+                    .start_model_tool(call.clone(), arguments.clone())
+                    .map_err(refused)?;
+                if next.dispatched {
+                    continue;
+                }
+            }
             if let Some(observation) = &effect.observation {
                 match &observation.outcome {
                     EffectOutcome::Completed { result } if observation.stopped => {
@@ -151,11 +161,11 @@ impl ModelMcpHost {
     }
 }
 
-impl McpOverAcpHost for ModelMcpHost {
+impl McpBridgeHost for ModelMcpHost {
     fn has_inbox_subscriber(&self, _: &str) -> bool {
         false
     }
-    fn connect(&self, _: Option<&str>, _: McpNotify) -> Result<String, McpOverAcpError> {
+    fn connect(&self, _: Option<&str>, _: McpNotify) -> Result<String, McpBridgeError> {
         Err(refused("model MCP requires host-issued ACP origin"))
     }
     fn connect_scoped(
@@ -163,7 +173,7 @@ impl McpOverAcpHost for ModelMcpHost {
         peer: Option<&str>,
         _: McpNotify,
         origin: Option<&AcpMcpOrigin>,
-    ) -> Result<String, McpOverAcpError> {
+    ) -> Result<String, McpBridgeError> {
         let origin = origin
             .filter(|o| peer.is_some() && o.peer_id.as_deref() == peer && o.generation != 0)
             .ok_or_else(|| refused("model MCP origin missing or inconsistent"))?;
@@ -211,7 +221,7 @@ impl McpOverAcpHost for ModelMcpHost {
                     result["resultType"] = json!("complete");
                     Ok(result)
                 }
-                _ => Err(McpOverAcpError::new(
+                _ => Err(McpBridgeError::new(
                     -32601,
                     "method unavailable on model MCP",
                 )),

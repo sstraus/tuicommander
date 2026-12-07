@@ -3,10 +3,14 @@ import { appLogger } from "../stores/appLogger";
 import type { ChatViewWake } from "../stores/chatView";
 import { rpc, subscribeEvents } from "../transport";
 import { isAcpConfigured } from "../utils/acpAvailability";
+import type { SessionActivity } from "../utils/terminalVisualState";
 import { createVisibilityInterval } from "./utils/visibilityInterval";
 
 /** Server-side accumulated state for a session (matches Rust SessionState) */
 export interface SessionState {
+	activity?: SessionActivity;
+	/** Last completed work cycle; a new `sequence` is one completion (#3281-3a0d). */
+	completion?: { sequence: number; duration_ms: number; muted?: boolean };
 	/** Existing backend PTY FIFO size; omitted when empty. */
 	queued_commands?: number;
 	awaiting_input: boolean;
@@ -17,6 +21,7 @@ export interface SessionState {
 	usage_limit_pct?: number;
 	shell_state?: string;
 	agent_state?: string;
+	background_work?: boolean;
 	abandoned_since_ms?: number;
 	/** Rust SessionState.stalled: working agent silent past the stall threshold. */
 	stalled?: boolean;
@@ -176,7 +181,9 @@ export function useSessions(onRecovered?: () => void) {
 	const [refreshing, setRefreshing] = createSignal(false);
 	const [error, setError] = createSignal<string | null>(null);
 	const [authError, setAuthError] = createSignal(false);
-	const seenCompletions = new Set<string>();
+	const seenCompletions = new Map<string, number>();
+	const isUnseen = (id: string, state?: SessionState) =>
+		state?.completion !== undefined && seenCompletions.get(id) !== state.completion.sequence;
 	const chatWakes = new Map<string, Set<() => void>>();
 	const subscribeChatWake: ChatViewWake = (id, wake) => {
 		const handlers = chatWakes.get(id) ?? new Set<() => void>();
@@ -210,8 +217,7 @@ export function useSessions(onRecovered?: () => void) {
 			if (disposed || request !== current) return;
 			const recovered = error() !== null;
 			for (const session of result) {
-				if (session.state?.agent_state !== "completed") seenCompletions.delete(session.session_id);
-				session.unseen = session.state?.agent_state === "completed" && !seenCompletions.has(session.session_id);
+				session.unseen = isUnseen(session.session_id, session.state);
 			}
 			setSessions((prev) => reconcileSessions(prev, result));
 			setError(null);
@@ -259,7 +265,7 @@ export function useSessions(onRecovered?: () => void) {
 	window.addEventListener("online", onOnline);
 	onCleanup(() => window.removeEventListener("online", onOnline));
 
-	// One shared SSE subscription: create/close refresh sessions, parsed state
+	// One shared SSE subscription: create/close refresh sessions, state snapshots
 	// updates rows, and app settings changes refresh AI Chat availability.
 	//
 	// `subscribeEvents` turns these handler keys into the `?types=` query the
@@ -277,15 +283,14 @@ export function useSessions(onRecovered?: () => void) {
 			},
 			"session-created": () => void fetchSessions(),
 			"session-closed": () => void fetchSessions(),
-			"pty-parsed": (payload) => {
-				const { session_id, parsed } = payload as {
-					session_id: string;
-					parsed: { type: string; state?: string };
-				};
-				if (parsed.type !== "shell-state" || !parsed.state) return;
+			"session-state-changed": (payload) => {
+				const { session_id, state } = payload as { session_id: string; state: SessionState };
+				if (!state || typeof session_id !== "string") return;
+				const unseen = isUnseen(session_id, state);
 				setSessions((prev) =>
-					prev.map((s) =>
-						s.session_id === session_id && s.state ? { ...s, state: { ...s.state, shell_state: parsed.state } } : s,
+					reconcileSessions(
+						prev,
+						prev.map((s) => (s.session_id === session_id ? { ...s, state, unseen } : s)),
 					),
 				);
 			},
@@ -299,8 +304,9 @@ export function useSessions(onRecovered?: () => void) {
 
 	/** A working session can be opened before its completion; do not pre-mark that turn. */
 	function markSeen(sessionId: string) {
-		if (sessions().find((session) => session.session_id === sessionId)?.state?.agent_state !== "completed") return;
-		seenCompletions.add(sessionId);
+		const completion = sessions().find((session) => session.session_id === sessionId)?.state?.completion;
+		if (!completion) return;
+		seenCompletions.set(sessionId, completion.sequence);
 		setSessions((prev) =>
 			prev.map((session) => (session.session_id === sessionId ? { ...session, unseen: false } : session)),
 		);

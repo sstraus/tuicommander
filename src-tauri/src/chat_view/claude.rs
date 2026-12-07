@@ -293,7 +293,7 @@ impl ClaudeAdapter {
         };
         self.known_tools.insert(id.to_owned(), diff.clone());
         let mut update = json!({
-            "sessionUpdate": "tool_call",
+            "sessionUpdate": "tool_call_update",
             "toolCallId": id,
             "title": tool_title(name, &input),
             "kind": tool_kind(name),
@@ -422,7 +422,7 @@ pub(super) fn notice(text: &str) -> Value {
     json!({
         "sessionUpdate": "agent_message_chunk",
         "content": { "type": "text", "text": text },
-        "_meta": { "ego": { "salience": "card" } },
+        "_meta": { "it.straus.ego/salience": "card" },
     })
 }
 

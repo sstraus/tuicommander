@@ -535,7 +535,7 @@ async fn an_acp_peer_receives_mail_without_a_terminal() {
 
 #[tokio::test]
 async fn send_to_connected_acp_peer_reports_the_inbox_resource_route() {
-    use crate::acp::McpOverAcpHost;
+    use crate::acp::McpBridgeHost;
 
     let state = test_state();
     let peer = "550e8400-e29b-41d4-a716-446655440a01";
@@ -702,6 +702,7 @@ fn initialize_tells_a_reconnect_apart_from_a_first_contact() {
             last_activity: std::time::Instant::now(),
             is_claude_code: false,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: false,
             sse_generation: 0,
             repo_path: None,
@@ -922,7 +923,7 @@ async fn mail_identity_two_addresses_on_one_pty_share_inbox() {
     state.session_maps.session_states.insert(
         TEST_UUID_B.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("ego".into()),
             ..Default::default()
         },
     );
@@ -1239,6 +1240,7 @@ fn initialize_identity_reclaims_stale_owner_and_retires_old_routing() {
                 - std::time::Duration::from_secs(1),
             is_claude_code: false,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: true,
             sse_generation: 0,
             repo_path: None,
@@ -1518,6 +1520,7 @@ fn refresh_mcp_session_repairs_lost_peer_binding() {
             last_activity: std::time::Instant::now(),
             is_claude_code: false,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: false,
             sse_generation: 0,
             repo_path: None,
@@ -1747,34 +1750,43 @@ fn joined_sibling_bridge_reads_the_shared_inbox() {
 /// of every silent-delivery-loss bug in this module.
 #[tokio::test]
 async fn joining_a_bridge_while_the_owner_tears_down_leaves_no_dangling_route() {
+    // One state for every round, an identity of its own in each: building an
+    // AppState per round made the loop cost 200 database fixtures, which the
+    // Windows runner could not finish in time.
+    let state = test_state();
     for round in 0..200 {
-        let state = test_state();
-        apply_initialize_identity(&state, "mcp-primary", Some(TEST_UUID_A));
-        live_mcp_session(&state, "mcp-primary");
+        let identity = uuid::Uuid::new_v4().to_string();
+        let identity = identity.as_str();
+        let primary = format!("mcp-primary-{round}");
+        let joiner_session = format!("mcp-joiner-{round}");
+        apply_initialize_identity(&state, &primary, Some(identity));
+        live_mcp_session(&state, &primary);
 
         let joiner_state = Arc::clone(&state);
+        let joiner_name = joiner_session.clone();
+        let joiner_identity = identity.to_string();
         let joiner = tokio::task::spawn_blocking(move || {
-            apply_initialize_identity(&joiner_state, "mcp-joiner", Some(TEST_UUID_A));
+            apply_initialize_identity(&joiner_state, &joiner_name, Some(&joiner_identity));
         });
-        end_mcp_session(&state, "mcp-primary").await;
+        end_mcp_session(&state, &primary).await;
         joiner.await.expect("joining task panicked");
 
-        if state.mcp.to_session.contains_key("mcp-joiner") {
+        if state.mcp.to_session.contains_key(joiner_session.as_str()) {
             assert!(
-                state.peer_agents.contains_key(TEST_UUID_A),
+                state.peer_agents.contains_key(identity),
                 "round {round}: the joiner kept a route to an identity that was torn down"
             );
             assert!(
                 state
                     .mcp
                     .session_to_mcp
-                    .get(TEST_UUID_A)
-                    .is_some_and(|reverse| reverse.iter().any(|s| s == "mcp-joiner")),
+                    .get(identity)
+                    .is_some_and(|reverse| reverse.iter().any(|s| s == &joiner_session)),
                 "round {round}: forward route with no reverse entry to clean it up"
             );
         } else {
             assert!(
-                !state.peer_agents.contains_key(TEST_UUID_A),
+                !state.peer_agents.contains_key(identity),
                 "round {round}: identity survived with nobody routed to it"
             );
         }
@@ -1881,6 +1893,7 @@ fn register_renames_auto_bound_caller_without_hijack_rejection() {
             last_activity: std::time::Instant::now(),
             is_claude_code: false,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: false,
             sse_generation: 0,
             repo_path: None,
@@ -2258,31 +2271,52 @@ fn send_reports_the_route_only_through_delivery_path() {
 fn a_send_racing_the_retire_is_never_silently_dropped() {
     const ROUNDS: usize = 300;
 
+    // One state for every round, three identities of their own in each: building
+    // an AppState per round made the loop cost 300 database fixtures, which the
+    // Windows runner could not finish in time.
+    let state = test_state();
     for round in 0..ROUNDS {
-        let state = test_state();
-        let sender = TEST_UUID_A;
-        let phantom = TEST_UUID_B;
-        let repaired = "550e8400-e29b-41d4-a716-446655440a03";
-        register_peer(&state, sender, "sender", "mcp-sender");
-        register_peer(&state, phantom, "phantom", "mcp-phantom");
-        register_peer(&state, repaired, "repaired", "mcp-repaired");
+        let sender = uuid::Uuid::new_v4().to_string();
+        let phantom = uuid::Uuid::new_v4().to_string();
+        let repaired = uuid::Uuid::new_v4().to_string();
+        register_peer(
+            &state,
+            &sender,
+            &format!("sender-{round}"),
+            &format!("mcp-sender-{round}"),
+        );
+        register_peer(
+            &state,
+            &phantom,
+            &format!("phantom-{round}"),
+            &format!("mcp-phantom-{round}"),
+        );
+        register_peer(
+            &state,
+            &repaired,
+            &format!("repaired-{round}"),
+            &format!("mcp-repaired-{round}"),
+        );
 
         let send_state = Arc::clone(&state);
         let content = format!("payload-{round}");
         let sent = content.clone();
+        let send_phantom = phantom.clone();
+        let send_mcp = format!("mcp-sender-{round}");
         let sender_thread = std::thread::spawn(move || {
             handle_messaging(
                 &send_state,
                 &serde_json::json!({
-                    "action": "send", "to": phantom, "message": sent
+                    "action": "send", "to": send_phantom, "message": sent
                 }),
-                Some("mcp-sender"),
+                Some(&send_mcp),
             )
         });
 
         let retire_state = Arc::clone(&state);
+        let (retire_phantom, retire_repaired) = (phantom.clone(), repaired.clone());
         let retire_thread = std::thread::spawn(move || {
-            retire_repaired_phantom_identity(&retire_state, phantom, repaired);
+            retire_repaired_phantom_identity(&retire_state, &retire_phantom, &retire_repaired);
         });
 
         let send_result = sender_thread.join().expect("send thread panicked");
@@ -2291,12 +2325,12 @@ fn a_send_racing_the_retire_is_never_silently_dropped() {
         let accepted = send_result.get("error").is_none();
         let in_repaired = state
             .agent_inbox
-            .get(repaired)
+            .get(repaired.as_str())
             .map(|inbox| inbox.iter().any(|m| m.content == content))
             .unwrap_or(false);
         let stranded = state
             .agent_inbox
-            .get(phantom)
+            .get(phantom.as_str())
             .map(|inbox| inbox.iter().any(|m| m.content == content))
             .unwrap_or(false);
 
@@ -2327,7 +2361,7 @@ fn send_reaches_a_repaired_peer_through_its_terminal() {
     state.session_maps.session_states.insert(
         "pty-addressable".to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("ego".into()),
             ..Default::default()
         },
     );
@@ -2917,6 +2951,7 @@ fn mcp_regression_reconnect_reclaims_ttl_entry_and_retires_old_routing() {
                 - std::time::Duration::from_secs(1),
             is_claude_code: true,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: true, // historical flag alone is not live ownership
             sse_generation: 0,
             repo_path: None,
@@ -3147,6 +3182,7 @@ fn mcp_delivery_regression_completed_claude_sse_submits_through_pty() {
             last_activity: std::time::Instant::now(),
             is_claude_code: true,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: true,
             sse_generation: 0,
             repo_path: None,
@@ -3222,6 +3258,7 @@ fn mcp_send_wakes_ready_claude_with_background_work_instead_of_sse() {
             last_activity: std::time::Instant::now(),
             is_claude_code: true,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: true,
             sse_generation: 0,
             repo_path: None,
@@ -3279,6 +3316,7 @@ fn mcp_send_wakes_idle_claude_instead_of_sse() {
             last_activity: std::time::Instant::now(),
             is_claude_code: true,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: true,
             sse_generation: 0,
             repo_path: None,
@@ -3349,6 +3387,7 @@ fn mcp_send_does_not_type_into_partial_claude_composer_with_background_work() {
             last_activity: std::time::Instant::now(),
             is_claude_code: true,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: true,
             sse_generation: 0,
             repo_path: None,
@@ -3426,7 +3465,7 @@ fn mcp_send_accepts_new_mail_after_busy_recipient_reads_full_queued_inbox() {
     state.session_maps.session_states.insert(
         TEST_UUID_B.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("ego".into()),
             ..Default::default()
         },
     );
@@ -3503,7 +3542,7 @@ fn mcp_inbox_keeps_wake_for_older_unread_mail_after_explicit_cursor_skip() {
     state.session_maps.session_states.insert(
         TEST_UUID_B.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("ego".into()),
             ..Default::default()
         },
     );
@@ -3588,7 +3627,7 @@ fn idle_orchestrator_receives_only_generic_mail_wake() {
     register_peer(&state, TEST_UUID_A, "sender", "mcp-sender");
     register_peer(&state, TEST_UUID_B, "orchestrator", "mcp-recipient");
     state.orchestrator_peers.insert(TEST_UUID_B.to_string());
-    let submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "codex");
+    let submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "ego");
 
     let result = handle_messaging(
         &state,
@@ -3663,7 +3702,7 @@ fn urgent_mail_reports_why_busy_delivery_is_unsafe() {
     for (agent_type, question, expected_reason) in [
         ("codex", true, "dialog_open"),
         ("ego", true, "dialog_open"),
-        ("gemini", false, "unknown_agent_type"),
+        ("agy", false, "unknown_agent_type"),
     ] {
         let state = test_state();
         register_peer(&state, TEST_UUID_A, "sender", "mcp-sender");
@@ -3738,7 +3777,7 @@ fn ready_orchestrator_with_background_work_receives_generic_mail_wake() {
     register_peer(&state, TEST_UUID_A, "sender", "mcp-sender");
     register_peer(&state, TEST_UUID_B, "orchestrator", "mcp-recipient");
     state.orchestrator_peers.insert(TEST_UUID_B.to_string());
-    let submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "codex");
+    let submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "claude");
     state
         .session_maps
         .session_states
@@ -3788,7 +3827,7 @@ fn background_work_does_not_override_a_nonquiescent_composer() {
     register_peer(&state, TEST_UUID_A, "sender", "mcp-sender");
     register_peer(&state, TEST_UUID_B, "orchestrator", "mcp-recipient");
     state.orchestrator_peers.insert(TEST_UUID_B.to_string());
-    let _submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "codex");
+    let _submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "claude");
     state
         .session_maps
         .session_states
@@ -3838,6 +3877,7 @@ fn working_orchestrator_is_inbox_only_even_with_claude_channel() {
             last_activity: std::time::Instant::now(),
             is_claude_code: true,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: true,
             sse_generation: 0,
             repo_path: None,
@@ -3907,6 +3947,7 @@ fn mcp_delivery_regression_working_claude_queues_wake_without_steering_turn() {
             last_activity: std::time::Instant::now(),
             is_claude_code: true,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: true,
             sse_generation: 0,
             repo_path: None,
@@ -4275,6 +4316,7 @@ async fn external_channel_mail_remains_available_to_wait_before_cursor_advances(
             last_activity: std::time::Instant::now(),
             is_claude_code: true,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: true,
             sse_generation: 0,
             repo_path: None,
@@ -4523,7 +4565,7 @@ fn mcp_delivery_regression_inbox_only_preserves_completed_lifecycle() {
     state.session_maps.session_states.insert(
         TEST_UUID_B.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             suggested_actions: Some(vec!["old completion".to_string()]),
             ..Default::default()
         },
@@ -4561,9 +4603,38 @@ fn mcp_delivery_regression_inbox_only_preserves_completed_lifecycle() {
     );
 }
 
+// Catches a live Codex orchestrator advertising a PTY wake it cannot receive.
 #[cfg(unix)]
 #[test]
-fn mcp_delivery_regression_codex_live_sse_submits_through_pty_before_working() {
+fn codex_orchestrator_registration_has_terminal_but_no_mail_wake() {
+    let state = test_state();
+    crate::test_support::agent_session(&state, TEST_UUID_B, crate::pty::SHELL_IDLE);
+    let _bytes = crate::test_support::insert_recording_session(&state, TEST_UUID_B);
+    register_peer(&state, TEST_UUID_B, "recipient", "mcp-recipient");
+    let register = || {
+        handle_messaging(
+            &state,
+            &serde_json::json!({"action":"register", "tuic_session":TEST_UUID_B, "orchestrator":true}),
+            Some("mcp-recipient"),
+        )
+    };
+    let claude = register();
+    assert_eq!(claude["terminal"], true, "{claude}");
+    assert_eq!(claude["mail_wake"], "managed_pty_lifecycle", "{claude}");
+    state
+        .session_maps
+        .session_states
+        .get_mut(TEST_UUID_B)
+        .unwrap()
+        .agent_type = Some("codex".into());
+    let codex = register();
+    assert_eq!(codex["terminal"], true, "{codex}");
+    assert_eq!(codex["mail_wake"], "none", "{codex}");
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_automatic_mail_stays_in_inbox_without_pty_writes() {
     let state = test_state();
     register_peer(&state, TEST_UUID_A, "sender", "mcp-sender");
     register_peer(&state, TEST_UUID_B, "recipient", "mcp-recipient");
@@ -4577,6 +4648,7 @@ fn mcp_delivery_regression_codex_live_sse_submits_through_pty_before_working() {
             // authoritative cross-check for channel-turn support.
             is_claude_code: true,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: true,
             sse_generation: 0,
             repo_path: None,
@@ -4587,43 +4659,61 @@ fn mcp_delivery_regression_codex_live_sse_submits_through_pty_before_working() {
         .session_maps
         .messaging_channels
         .insert("mcp-recipient".to_string(), channel);
-    let submitted_output = install_completed_agent_submission_probe(&state, TEST_UUID_B, "codex");
+    crate::test_support::agent_session(&state, TEST_UUID_B, crate::pty::SHELL_IDLE);
+    state
+        .session_maps
+        .session_states
+        .get_mut(TEST_UUID_B)
+        .unwrap()
+        .agent_type = Some("codex".into());
+    let bytes = crate::test_support::insert_recording_session(&state, TEST_UUID_B);
 
-    let result = handle_messaging(
-        &state,
-        &serde_json::json!({
-            "action": "send",
-            "to": TEST_UUID_B,
-            "message": "start the next task",
-        }),
-        Some("mcp-sender"),
-    );
-
-    assert!(result.get("error").is_none(), "send must succeed: {result}");
-    assert_eq!(result["delivery_path"], "wake_notification_and_inbox");
-    assert!(
-        matches!(
-            channel_receiver.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ),
-        "Codex must not receive the Claude-only channel notification"
-    );
-    let output = submitted_output
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .expect("probe exits only after the separately written Enter submits the line");
-    assert!(
-        output.contains(&format!("SUBMITTED:{}", crate::pty::PEER_MAIL_WAKE)),
-        "the managed Codex PTY must observe a complete submitted line: {output:?}"
-    );
-    assert!(
-        !output.contains("start the next task"),
-        "Codex rendered peer payloads as literal prompt text — the composer gets a pointer only: {output:?}"
-    );
-    let snapshot = state.session_state_with_shell(TEST_UUID_B).unwrap();
-    assert_eq!(snapshot.shell_state.as_deref(), Some("busy"));
-    assert_eq!(snapshot.agent_state.as_deref(), Some("working"));
-    assert!(snapshot.suggested_actions.is_none());
-    assert_eq!(snapshot.turn_epoch, 1);
+    for urgency in ["normal", "urgent", "interrupt"] {
+        if urgency != "normal" {
+            state
+                .session_maps
+                .session_states
+                .get_mut(TEST_UUID_B)
+                .unwrap()
+                .agent_state = Some("working".into());
+            state
+                .session_maps
+                .shell_states
+                .get(TEST_UUID_B)
+                .unwrap()
+                .store(crate::pty::SHELL_BUSY, std::sync::atomic::Ordering::Release);
+        }
+        let payload = format!("recoverable {urgency} payload");
+        let result = handle_messaging(
+            &state,
+            &serde_json::json!({"action":"send", "to":TEST_UUID_B, "message":payload, "urgency":urgency}),
+            Some("mcp-sender"),
+        );
+        assert!(
+            bytes.lock().unwrap().is_empty(),
+            "{urgency} wrote to the Codex PTY"
+        );
+        assert_eq!(result["delivery_path"], "inbox_only", "{result}");
+        assert_eq!(result["delivered"], false, "{result}");
+        if urgency != "normal" {
+            assert_eq!(
+                result["urgent_fallback_reason"], "codex_verified_thread_unavailable",
+                "{result}"
+            );
+        }
+        assert!(
+            state
+                .agent_inbox
+                .get(TEST_UUID_B)
+                .unwrap()
+                .iter()
+                .any(|message| message.content == payload)
+        );
+    }
+    assert!(matches!(
+        channel_receiver.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
 }
 
 #[test]
@@ -6468,7 +6558,7 @@ fn actionable_subscription_filtered_ack_keeps_unobserved_wake_gap() {
     );
     assert!(ack.get("error").is_none(), "{ack}");
     state.orchestrator_peers.insert(TEST_UUID_A.to_owned());
-    let output = install_completed_agent_submission_probe(&state, TEST_UUID_A, "codex");
+    let output = install_completed_agent_submission_probe(&state, TEST_UUID_A, "ego");
     crate::pty::route_registered_orchestrator_mail(&state, TEST_UUID_A, "unmatched-mail", 1);
     let notice = output
         .recv_timeout(std::time::Duration::from_secs(2))
@@ -6500,7 +6590,7 @@ impl std::io::Write for InterruptProbeWriter {
 #[cfg(unix)]
 #[test]
 fn interrupt_mail_sends_escape_before_payload_and_waits_for_idle() {
-    for (agent_type, urgency) in ["claude", "codex", "ego"]
+    for (agent_type, urgency) in ["claude", "ego"]
         .into_iter()
         .flat_map(|agent| ["urgent", "interrupt"].map(|urgency| (agent, urgency)))
     {
@@ -7131,4 +7221,85 @@ async fn mail_that_the_child_read_is_not_a_failed_delivery() {
     tokio::time::sleep(std::time::Duration::from_secs(21)).await;
 
     assert_eq!(delivery_failures(&state), Vec::<serde_json::Value>::new());
+}
+
+// Catches calling inbox-only mail delivered, losing message-id dedup, and routing by a display alias.
+#[test]
+fn contextual_progress_reply_mail_reports_acceptance_and_deduplicates() {
+    use crate::progress::ProgressReplyDelivery;
+    let state = test_state();
+    register_peer(&state, TEST_UUID_B, "recipient", "mcp-recipient");
+    let send = |id| {
+        crate::mcp_http::progress_reply_mail(
+            &state,
+            Some(TEST_UUID_B),
+            None,
+            "User reply to Progress #42: Yes",
+            id,
+        )
+    };
+    assert_eq!(
+        send("contextual-one").unwrap(),
+        ProgressReplyDelivery::Queued
+    );
+    assert_eq!(
+        send("contextual-one").unwrap(),
+        ProgressReplyDelivery::Queued
+    );
+    assert_eq!(state.agent_inbox.get(TEST_UUID_B).unwrap().len(), 1);
+    assert!(
+        crate::mcp_http::progress_reply_mail(&state, Some("recipient"), None, "wrong", "alias")
+            .is_err()
+    );
+    assert!(
+        crate::mcp_http::progress_reply_mail(
+            &state,
+            Some(TEST_UUID_B),
+            Some("closed-pty"),
+            "closed",
+            "closed"
+        )
+        .is_err()
+    );
+    assert_eq!(state.agent_inbox.get(TEST_UUID_B).unwrap().len(), 1);
+
+    let mut channel = external_claude_channel_probe(&state);
+    assert_eq!(
+        send("contextual-two").unwrap(),
+        ProgressReplyDelivery::Delivered
+    );
+    assert!(channel.try_recv().is_ok());
+    assert_eq!(state.agent_inbox.get(TEST_UUID_B).unwrap().len(), 2);
+}
+
+// Catches: a report's old PTY preventing a reply to the same author after resume.
+#[tokio::test]
+async fn contextual_progress_reply_reaches_author_after_terminal_rebinding() {
+    let state = test_state();
+    let session_id =
+        create_test_session(&state).expect("live PTY prerequisite for identity rebind regression");
+    state.bind_live_pty(TEST_UUID_B, &session_id);
+    register_peer(
+        &state,
+        TEST_UUID_B,
+        "resumed-recipient",
+        "mcp-rebound-recipient",
+    );
+    let result = crate::mcp_http::progress_reply_mail(
+        &state,
+        Some(TEST_UUID_B),
+        Some("old-terminal"),
+        "Reply to the same author",
+        "rebound-progress-reply",
+    );
+    let received = state
+        .agent_inbox
+        .get(TEST_UUID_B)
+        .and_then(|inbox| inbox.back().map(|message| message.content.clone()));
+    kill_test_session(&state, &session_id);
+    assert!(
+        result.is_ok(),
+        "a recorded PTY is presentation, not author identity: {result:?}"
+    );
+    assert_eq!(received.as_deref(), Some("Reply to the same author"));
 }

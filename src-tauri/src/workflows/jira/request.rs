@@ -205,6 +205,7 @@ pub(super) fn nonempty(value: &str) -> Result<(), String> {
 }
 
 /// Classification chooses configured data, never the operation or its authority.
+#[cfg(test)]
 pub(crate) fn classified_issue_create(
     issue: &crate::github::GitHubIssue,
     classification: &str,

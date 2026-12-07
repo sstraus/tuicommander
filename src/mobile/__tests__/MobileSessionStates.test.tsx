@@ -25,28 +25,26 @@ function card(state: Partial<SessionState>, unseen?: boolean): HTMLElement {
 
 describe("mobile terminal states", () => {
 	it("shows Working when an agent still works after terminal output stops", () => {
-		expect(card({ agent_state: "working" }).textContent).toContain("Working");
+		expect(card({ activity: "busy" }).textContent).toContain("Working");
 	});
 
 	it("shows Input when an agent needs a reply", () => {
-		expect(card({ agent_state: "awaiting_input", awaiting_input: true }).textContent).toContain("Input");
+		expect(card({ activity: "question", awaiting_input: true }).textContent).toContain("Input");
 	});
 
 	it("shows Finished for a completed session the phone has not opened", () => {
-		expect(card({ agent_state: "completed" }).textContent).toContain("Finished");
+		expect(card({ activity: "completed" }).textContent).toContain("Finished");
 	});
 
 	it("shows Idle when the agent is ready without an unseen completion", () => {
-		expect(card({ agent_state: "idle" }).textContent).toContain("Idle");
+		expect(card({ activity: "idle" }).textContent).toContain("Idle");
 	});
 
 	it("clears Finished after opening the completed session", () => {
-		expect(card({ agent_state: "completed" }, false).textContent).toContain("Idle");
+		expect(card({ activity: "completed" }, false).textContent).toContain("Idle");
 	});
 
 	it("keeps a question visible above working and completed signals", () => {
-		expect(card({ agent_state: "completed", shell_state: "busy", awaiting_input: true }).textContent).toContain(
-			"Input",
-		);
+		expect(card({ activity: "question", shell_state: "busy", awaiting_input: true }).textContent).toContain("Input");
 	});
 });

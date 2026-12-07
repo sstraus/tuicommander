@@ -12,7 +12,12 @@ vi.mock("../../transport", () => ({
 						session_id: `waiting-${index}`,
 						display_name: `Waiting agent ${index}`,
 						cwd: "/work/project",
-						state: { awaiting_input: true, agent_type: "claude", question_text: `Question ${index}?` },
+						state: {
+							activity: "question",
+							awaiting_input: true,
+							agent_type: "claude",
+							question_text: `Question ${index}?`,
+						},
 					})),
 					{ session_id: "idle", display_name: "Idle agent", cwd: "/work/project", state: { awaiting_input: false } },
 				]

@@ -56,6 +56,9 @@ stops ordinary desktop frames for that session, not another session's input or
 frames. Browser grid watchers have independent delivery even when the desktop
 gate is closed. The visible frontend acknowledges receipt before decoding and
 schedules canvas painting separately; an acknowledgement is not a paint receipt.
+When both transports receive a grid frame, the watch retains the producer
+buffer and desktop raw IPC receives a separate owned copy. Untagged WebSocket
+clients share the watch buffer; dual delivery is not a single allocation.
 
 The 500 ms gate warning reports a missing receipt, not its cause. Delayed
 WebView callbacks, IPC dispatch or acknowledgement delivery can all leave the
@@ -190,6 +193,9 @@ Only an observed zero exit completes a task; an unavailable status fails it.
 The task and parent link are registered before its reader starts.
 
 Ordinary post-mortem buffers expire through the five-minute tombstone sweeper.
+The raw PTY flight recorder is registered when its reader starts. Its HTTP
+endpoint returns not found until the first append. A late read cannot restore
+a raw ring after the sweeper removes it.
 A pending exit wait or an unexpired managed task keeps its diagnostics readable
 through `session action=output`. Managed diagnostics use the existing 24-hour,
 process-local task collection window, even if the parent reads them earlier.
@@ -244,14 +250,13 @@ accept a self-announced owner.
 **Processing pipeline per read:**
 
 1. Read raw bytes from PTY master (up to 64KB buffer for natural burst batching)
-2. Strip Kitty keyboard protocol sequences (non-printable noise for consumers)
-3. Push through `Utf8ReadBuffer` — accumulates bytes until valid UTF-8 boundary, returns safe string
-4. Push through `EscapeAwareBuffer` — holds incomplete ANSI escape sequences (CSI, OSC, etc.)
-5. Feed into `VtLogBuffer` for VT100-aware changed-row parsing and primary-screen log extraction (mobile/MCP consumers)
-6. Write to `OutputRingBuffer` (2 MB circular buffer for MCP access — `OUTPUT_RING_BUFFER_CAPACITY`)
-7. Serialize parsed events once with `serde_json::to_value` — reused for both Tauri IPC and event bus (avoids double serialization)
-8. Broadcast to WebSocket clients (if any connected)
-9. Assemble the lines of the chunk and match them against the compiled plugin OutputWatchers (`crates/tuic-terminal/src/output_watchers.rs`), then emit `pty-watcher-lines-{session_id}` with the batch — see [Plugin OutputWatcher matching](#plugin-outputwatcher-matching) below. No raw-output Tauri event is emitted any more: the desktop canvas renders from grid frames, and the assembled lines are the only text the WebView needs. (The raw `output` frame of step 8 is unaffected — it is fed from the output ring buffer to raw-mode WebSocket clients.)
+2. Push through `Utf8ReadBuffer` — accumulates bytes until valid UTF-8 boundary, returns safe string
+3. Push through `EscapeAwareBuffer` — holds incomplete ANSI escape sequences (CSI, OSC, etc.)
+4. Feed into `VtLogBuffer` for VT100-aware changed-row parsing and primary-screen log extraction (mobile/MCP consumers). Kitty keyboard sequences reach it unchanged: the VT owns the flag stack, answers `CSI ? u`, and publishes the active flags in the frame `keyboard_flags` byte. The same byte carries the xterm modifyOtherKeys level (bits 6-7); the cursor byte carries DECCKM (bit 1)
+5. Write to `OutputRingBuffer` (2 MB circular buffer for MCP access — `OUTPUT_RING_BUFFER_CAPACITY`)
+6. Serialize parsed events once with `serde_json::to_value` — reused for both Tauri IPC and event bus (avoids double serialization)
+7. Broadcast to WebSocket clients (if any connected)
+8. Assemble the lines of the chunk and match them against the compiled plugin OutputWatchers (`crates/tuic-terminal/src/output_watchers.rs`), then emit `pty-watcher-lines-{session_id}` with the batch — see [Plugin OutputWatcher matching](#plugin-outputwatcher-matching) below. No raw-output Tauri event is emitted any more: the desktop canvas renders from grid frames, and the assembled lines are the only text the WebView needs. (The raw `output` frame of step 7 is unaffected — it is fed from the output ring buffer to raw-mode WebSocket clients.)
 
 Ego's parser cutoff and readiness adapter share the native status/composer
 recognizer. An output insertion can overwrite that pair before ego repaints it;
@@ -377,8 +382,8 @@ compositor presentation meets a deadline.
 cell's base scalar plus its zero-width scalars. A separately received combining
 mark damages the cell it modifies, for both parse-side row snapshots and render
 frames. Live/full frames and styled-row fetches share the optional sparse
-[`TCX1` trailer](../frontend/canvas-terminal-audit.md#cell-text-extension-tcx1);
-the fixed cell core stays 11 bytes. The fork's existing nine-mark bound remains.
+`TCX1` trailer. The fixed cell core stays 11 bytes.
+The terminal retains up to nine marks per cell.
 Search matches exact stored codepoints; buffer-search results use UTF-16 string
 offsets, while terminal highlight coordinates remain grid columns.
 
@@ -408,7 +413,10 @@ than flag:
   client silently skips frames. Frames carry a Rust-internal `seq`
   (`GridWatchFrame`); when the reader sees a gap it re-serializes the whole grid
   instead of forwarding a delta onto a row map with holes in it. The sequence
-  never reaches the wire — the frame format is unchanged.
+  never reaches the wire — the frame format is unchanged. The watch stores its
+  payload in `Bytes`; uncompressed clients share that allocation. Negotiated
+  framing still builds a separate payload, and the desktop channel retains its
+  owned buffer.
 - **Hidden terminals** decode each frame (the bell rides in the header) but ack
   on a 400 ms trailing timer, below the ticker's deadline: a background tab drops
   to ~2 frames/s without making the ticker's stuck-frontend warning fire.
@@ -422,7 +430,7 @@ wheel events costs one grid move, latest wins, and scrolling never contends with
 the PTY output processor.
 
 The entry is created by `spawn_reader_thread` — the one funnel every session
-creation path shares — and dropped by `remove_live_session_state`. It belongs to
+creation path shares — and dropped by `teardown_session_state`. It belongs to
 the **session**, not to a subscriber: when `subscribe_terminal_grid` owned it, a
 session only a browser had ever rendered had nowhere to record a scroll, and
 closing the desktop terminal disabled scrolling for an attached browser. For the
@@ -495,6 +503,12 @@ Platform defaults:
 - macOS: `/bin/zsh`
 - Linux: `$SHELL` environment variable, fallback `/bin/bash`
 - Windows: `powershell.exe`
+
+The shell string may carry arguments. `windows_launch::split_shell_command` takes the executable as a quoted path, or as the text up to the first `.exe`/`.cmd`/`.bat`/`.com` followed by whitespace, so `C:\Program Files\Git\bin\bash.exe -l` is one program plus one argument. Without such an extension the first whitespace token is the program.
+
+### Agent launch through an npm `.cmd` shim (Windows)
+
+`CreateProcessW` runs a `.cmd` through `cmd.exe /c`, and `cmd` ends the command line at the first newline, so a multi-line prompt would drop every later argument (`--settings`, hooks). Every agent launch site passes the program through `windows_launch::resolve_launch_program`, which reads the npm shim and launches the `.exe` it forwards to. A shim that forwards to a node script, or whose target is missing, is launched unchanged.
 
 ## Buffer Types
 
@@ -644,20 +658,14 @@ equivalent of macOS QoS-background, which would make builds crawl.
 
 On macOS, the PTY **reader thread**, the **frame ticker**, and the **keystroke-write thread** are all raised to `QOS_CLASS_USER_INTERACTIVE` via `pthread_set_qos_class_self_np` (`raise_thread_for_interactive_io()` in `src-tauri/src/pty.rs`, `thread_qos` module). This is complementary to the child-process renice: on Apple Silicon the scheduler is QoS-band driven — `nice` only reorders threads within a band. Without this elevation, TUIC's interactive-path threads ran in the default QoS band alongside compiler worker threads, causing input latency under heavy builds. Raising to `USER_INTERACTIVE` puts the interactive path in a higher scheduler band. macOS-only; a no-op on Linux/Windows.
 
-## Session Conflict Flag File
+## Session Conflict Messages
 
-When an agent reports a session conflict (session already in use or not found), TUICommander handles it via a flag-file mechanism instead of writing directly to the PTY.
-
-**Flow:**
-
-1. The output parser detects a session conflict message (`ParsedEvent::AgentSessionConflict`)
-2. `ChunkProcessor` calls `mark_session_conflict()`, which creates a flag file named `no-session-inject.<TUIC_SESSION>` in the app config directory
-3. Shell wrapper functions (zsh, bash, fish) check for this flag file before injecting `--session-id $TUIC_SESSION`
-4. If the flag file exists, the wrapper skips session-id injection, allowing the agent to start a fresh session
-
-This replaced the previous `maybe_reset_tuic_session` approach, which wrote `export TUIC_SESSION=...` directly to the PTY. Direct PTY writes could corrupt TUI output (e.g., Ink-based agents in raw mode). The flag-file approach is safe because it uses the filesystem as a side-channel — no bytes are injected into the terminal stream.
-
-A debounce (`last_session_conflict_mark`) prevents creating multiple flag files within a short window for the same session.
+When an agent reports a session conflict (session already in use or not found)
+while the terminal is in shell mode, the output parser emits
+`ParsedEvent::AgentSessionConflict` and `ChunkProcessor` drops it: it is the
+agent's own exit message, not output to forward. TUICommander writes nothing to
+the PTY or to disk in response. (The former `no-session-inject.<TUIC_SESSION>`
+flag files were removed on 2026-11-21: no shell wrapper read them any more.)
 
 ## Ctrl-U Prefix Handling
 
@@ -744,7 +752,7 @@ Goose appends its reply below the submitted `> prompt`, so the reader does not a
 
 **Movement is the default busy signal (#446-596f):** "if the text above the input area moves, the agent is active." Post-cutoff `changed_rows` are text-equality diffed (`TerminalGrid::process`), so a byte-identical repaint produces no ChangedRow. Static completed summaries, hints, HUD bars, and banner art are inert. Spinner rows among the changed rows additionally refresh `last_output_ms` while they animate. Claude and Codex have narrowly scoped semantic presence exceptions described below because current versions can freeze a valid active status while a child or blocking hook runs.
 
-**Agent screen adapters:** Gemini remains prompt-based (`Ready` or `Unknown`). Gemini and Codex accept composers only in the current bottom chrome zone (or the final three rows when no input box can be identified), so a historical submitted prompt or markdown quote cannot report `Ready`. Codex detects `Working`/`Ready`/`Interrupted` from its semantic status near that current composer; both `›` and the newer `»` composer glyph are accepted. Claude treats only a spinner-prefixed phase containing an ellipsis and parenthesized progress as `Working`; this outranks the empty `❯` composer that current Claude versions leave visible during long tools. Completed summaries such as `✻ Sautéed for 1m 25s` remain `Ready`. If Claude emits a premature Stop/suggest before a blocking Stop hook, a live phase marker reopens that turn and clears the stale completion suggestions. Grok similarly keeps its `❯` composer visible during a turn: a leading Braille spinner in its bottom status row is `Working`, and the stable composer becomes `Ready` only after that row disappears. These adapters repair the shell's long-lived OSC 133 busy marker even when native hooks are unavailable or disabled.
+**Agent screen adapters:** agy remains prompt-based (`Ready` or `Unknown`; UNVERIFIED until captures exist). agy and Codex accept composers only in the current bottom chrome zone (or the final three rows when no input box can be identified), so a historical submitted prompt or markdown quote cannot report `Ready`. Codex detects `Working`/`Ready`/`Interrupted` from its semantic status near that current composer; both `›` and the newer `»` composer glyph are accepted. Claude treats only a spinner-prefixed phase containing an ellipsis and parenthesized progress as `Working`; this outranks the empty `❯` composer that current Claude versions leave visible during long tools. Completed summaries such as `✻ Sautéed for 1m 25s` remain `Ready`. If Claude emits a premature Stop/suggest before a blocking Stop hook, a live phase marker reopens that turn and clears the stale completion suggestions. Grok similarly keeps its `❯` composer visible during a turn: a leading Braille spinner in its bottom status row is `Working`, and the stable composer becomes `Ready` only after that row disappears. These adapters repair the shell's long-lived OSC 133 busy marker even when native hooks are unavailable or disabled.
 
 **Signal precedence and confirmation:** Explicit hook busy > current Claude/Codex/Grok semantic Working marker > movement (real output / animated spinner) > silence. A ready prompt visible from the previous turn cannot cancel a newly submitted prompt until real activity has been observed; after activity, a stable ready composer can repair a missed hook idle. A current-turn completion marker prevents a stale static Codex Working row from relatching BUSY; movement of that exact semantic row can reopen a Codex internal continuation that starts without PTY input. Claude's current live phase marker can supersede a premature completion from a blocking Stop hook. That reopen is provisional when TUIC's own Stop hook was the last protocol fact (#2837-df6a): Claude keeps its spinner row (`running Stop hooks… n/7`) on screen until its last Stop hook returns, so every Claude turn end reopens. For Claude only, once the timer sees no Working row and no newer hook, submitted line or busy evidence, it restores the Protocol `hook-idle`. Codex internal continuations do not use this recovery: their semantic Working movement can reopen a completed turn, but an Unknown screen must not restore its previous completion. Confirmation then does not depend on a composer the Ready adapter can read, and status-line repaints cannot demote it to Silence rank. A tool-using continuation still reports `state=busy` from PreToolUse; a text-only one ends with another Stop hook. A pending process probe or confirmed meaningful descendant still owns the task lifecycle. Hook-based question suppression activates only after an OSC 7770 state marker is actually received.
 
@@ -758,7 +766,7 @@ Goose appends its reply below the submitted `> prompt`, so the reader does not a
 
 **OSC 777 notification classification:** OSC 777 `notify` is a desktop-notification transport, not an awaiting-state protocol. Raw-stream parsing promotes only unambiguous permission or approval wording (`needs your permission`, `approval required`) to a confident question. Claude's `is waiting for your input` body also arrives after a normal reply at the ready composer; promoting it flashed Waiting input until the silence timer retracted it. Ink pickers use their visible footer and full-screen presence recovery, including hook-instrumented sessions. A debug trace at the session-state setter records the confidence, turn epoch, hook configuration and whether a generic Claude notification reached it, without logging the question text.
 
-**State-regression capture:** Enable `POST /diagnostics/capture` before reproducing (`{"enabled":true,"session_id":"<id>"}`), stop it afterward, and copy the exact `<config dir>/captures/<id>.tcap` file into `src-tauri/src/fixtures/agent_prompts/`. Set `TUIC_CAPTURE_DIR` to an absolute path before launch when captures must go elsewhere; a relative value rejects activation. `GET /diagnostics/capture` reports the selected directory and bytes written. The desktop equivalents are the `get_pty_capture` / `set_pty_capture` commands, surfaced as **Capture Session** in the tab context menu whenever `isPerfDebug()` is on (dev by default). TUICCAP2 records the initial terminal rows/columns and preserves input/output ordering, original chunk boundaries, and monotonic timestamps. The decoder still accepts geometry-less TUICCAP1 and legacy output-only `.raw` fixtures; replay code must provide independently observed dimensions for those files. Do not build fixtures from `/sessions/:id/output`: the bounded ring can overwrite the signal and its JSON string is lossy UTF-8.
+**State-regression capture:** Enable `POST /diagnostics/capture` before reproducing (`{"enabled":true,"session_id":"<id>"}`), stop it afterward, and copy the exact `<config dir>/captures/<id>.tcap` file into `src-tauri/src/fixtures/agent_prompts/`. Set `TUIC_CAPTURE_DIR` to an absolute path before launch when captures must go elsewhere; a relative value rejects activation. `GET /diagnostics/capture` reports the selected directory and bytes written. The desktop equivalents are the `get_pty_capture` / `set_pty_capture` commands, surfaced as **Capture Session** in the tab context menu whenever `isPerfDebug()` is on (dev by default). TUICCAP3 records the initial terminal rows/columns and preserves output/input/reply ordering (reply = bytes the emulator answered to a query, written by `drain_terminal_replies`), original chunk boundaries, and monotonic timestamps. The decoder still accepts TUICCAP2 (same layout, no reply records), geometry-less TUICCAP1 and legacy output-only `.raw` fixtures; replay code must provide independently observed dimensions for those files. Do not build fixtures from `/sessions/:id/output`: the bounded ring can overwrite the signal and its JSON string is lossy UTF-8.
 
 **Reading a corpus back:** `detection_over_capture_corpus` (ignored test in `pty.rs`) replays every capture in a directory through the production composition and reports, per file, the event kinds produced, whether an awaiting badge was left set at the end, and how often `find_chrome_cutoff` found no anchor — the fail-open branch, where no trim happens and every status-line row reaches every parser.
 
@@ -857,7 +865,7 @@ queued BUSY-to-IDLE transition also carries the task epoch observed before it
 waited for the lock and is discarded if a new submitted turn won first.
 Without a fresh marker the new task epoch returns to `idle`, not `completed`.
 
-**Transactional peer injection:** Reserving an idle composer creates an ownership token before the PTY write. A failure proven to occur before any byte was written rolls the synthetic BUSY state back to the prior confirmed IDLE state and keeps the message queued. Once any byte may have escaped, failure is `delivery_uncertain`: the session remains conservatively BUSY, the authoritative inbox remains readable, and TUIC does not automatically retry into the terminal. A queued injection waits up to six seconds for Codex and Claude and one second for other agents after Enter for child output plus an agent hook, a new Working screen, or (for Gemini) the ready prompt disappearing. Codex's stop hook delayed its accepted turn's Working repaint by four seconds; a live Claude notice took 3.8 seconds to leave Claude's internal queue after Enter. A Working screen already present before Enter cannot confirm the new turn: the rb-tool capture showed cursor updates while the queued wake remained in a Codex composer until a manual Enter. A Ready-to-Working transition in output *after* Enter does confirm it, even if the pre-write screen classification was stale. A silent or unrecognised composer reports `delivery_uncertain` and emits an error toast to desktop and browser clients. The toast tells the user to inspect the transcript and composer, and to press Enter once only if the text remains. Further queued entries wait until a human submission or later activity resolves the uncertainty. Enter alone never proves submission. Real output, a Working screen, or an explicit state marker invalidates rollback ownership so a late error cannot erase genuine activity. Amp, Cursor, and Droid retain the previous PTY-write result because they have neither verified screen adapters nor hook support; they need live captures before semantic confirmation can be enabled. `session status` exposes the additive `delivery_uncertain` flag.
+**Transactional peer injection:** Reserving an idle composer creates an ownership token before the PTY write. A failure proven to occur before any byte was written rolls the synthetic BUSY state back to the prior confirmed IDLE state and keeps the message queued. Once any byte may have escaped, failure is `delivery_uncertain`: the session remains conservatively BUSY, the authoritative inbox remains readable, and TUIC does not automatically retry into the terminal. A queued injection waits up to six seconds for Codex and Claude and one second for other agents after Enter for child output plus an agent hook, a new Working screen, or (for agy) the ready prompt disappearing. Codex's stop hook delayed its accepted turn's Working repaint by four seconds; a live Claude notice took 3.8 seconds to leave Claude's internal queue after Enter. A Working screen already present before Enter cannot confirm the new turn: the rb-tool capture showed cursor updates while the queued wake remained in a Codex composer until a manual Enter. A Ready-to-Working transition in output *after* Enter does confirm it, even if the pre-write screen classification was stale. A silent or unrecognised composer reports `delivery_uncertain` and emits an error toast to desktop and browser clients. The toast tells the user to inspect the transcript and composer, and to press Enter once only if the text remains. Further queued entries wait until a human submission or later activity resolves the uncertainty. Enter alone never proves submission. Real output, a Working screen, or an explicit state marker invalidates rollback ownership so a late error cannot erase genuine activity. Amp, Cursor, and Droid retain the previous PTY-write result because they have neither verified screen adapters nor hook support; they need live captures before semantic confirmation can be enabled. `session status` exposes the additive `delivery_uncertain` flag.
 
 Queued confirmation waits run per session so a silent agent does not block other sessions or ordered lifecycle notices on the global injection worker. Each idle edge with a nonempty queue can start a worker; there is no global thread cap. A blocked claim returns promptly, and an active acknowledgement wait lasts at most six seconds for Codex or Claude or one second for other agents. The HTTP queue handler runs the blocking delivery on Tokio's blocking pool. If an agent remains silent with no human input after uncertain delivery, the uncertainty flag and later queued entries remain held until activity or a human submission supplies new evidence.
 
@@ -869,6 +877,13 @@ spans Ctrl-U, a 50 ms gap, the text in optional bracketed paste, a second
 gap (200 ms for Codex or an undetected agent type, 50 ms for known other agents), and CR, so
 neither raw input nor a peer can splice the command. A peer arriving after the
 claim queues; a peer that claims first makes submission reject.
+
+
+Short plain prompt bursts also need the 200 ms submit gap; separate PTY writes
+alone are insufficient. Native CLI 0.174.0 evidence recorded an 18-byte prompt
+followed by CR at 50.568 ms remaining in the composer, while CR at 204.459 ms
+started a turn. Both frontend suggestion clicks and backend guarded submissions
+retain this longer gap, without converting short overlay replies into paste events.
 
 ### Ego composer recovery state map
 
@@ -921,6 +936,14 @@ wait. Ranked native dialog ownership still wins over a later progress report;
 selectors, approvals and free-text modal questions remain protected.
 
 Mobile Queue supplies `expectedDraft` to validate the live InputLineBuffer before a server-side Ctrl-U and enqueue on this same FIFO. Preflight rejections leave the draft untouched. A write failure may have cleared it already; the caller reports uncertainty and does not retry automatically. Concurrent producers are not transactionally isolated.
+
+An automatic completion held for Codex is listed as a `notice` with
+`held_reason: "codex_verified_thread_unavailable"` and no `send_now` in both
+IPC and HTTP. The hold stays with the entry when the foreground agent changes;
+it does not delay explicit user input or trigger the overdue-wake diagnostic. If
+all parked entries are held, MCP `session action=list` reports the same reason
+as `queue_blocker`. When an explicit input is also parked, the listing reports
+its current composer blocker, if any.
 
 Session Chat busy Send uses this FIFO, not the native CLI queue. Its Pending bubbles use the backend entry id. Chat Send now and Compose Steer call `send_queued_agent_command_now` / `POST /sessions/:id/queue/:command_id/send-now`. They transfer the selected entry out of the FIFO and reserve the next ready composer, so neither an older queued notice nor a mail wake can take it. The shared forced-steer flow sends Escape to a working Claude Code, Codex or ego, waits up to ten seconds for independently confirmed idle, then submits the full owner text with a separate Enter. It never sends Ctrl+B or plain Enter into a busy composer. This also interrupts a running Stop hook instead of waiting for its next natural tool boundary. An idle agent needs no Escape. An absent id returns false without typing. A concurrent steer is refused; raw human input remains available during the wait. Dialogs, drafts, unsupported agents and uncertain writes fail closed. An unwritten queued prompt is restored on refusal; ambiguous payload writes are never requeued. `send_now` is `interrupt` for every supported harness and absent otherwise.
 
@@ -1091,6 +1114,11 @@ and bypass the lossless state queue. Authoritative lifecycle snapshots and pushe
 apply `agent_type` immediately, including removal when the shell returns; the
 30-second foreground probe remains a recovery/discovery path.
 
+The session-state accumulator compares each derived snapshot with the last one
+it published. On a change, the baseline and bus readers share one immutable
+snapshot. Desktop and SSE still serialize the same payload. This does not skip
+snapshot reads or change rate-limit expiry.
+
 ### History-anchored viewport scrolling
 
 Coalesced scrolling uses one atomic latest-wins slot for both transports. `terminal_scroll_to_anchor` encodes an all-time row anchor in that slot; the ticker resolves it under the VT lock after pending output. Null follows output. Evicted anchors clamp to the oldest retained row. Offset commands share the slot, so mixed clients retain request order.
@@ -1151,7 +1179,7 @@ keep Codex Chat unavailable. TUIC never bypasses native hook trust.
 Session attachments live in the app data directory, keyed by the runtime PTY id.
 `bind_pty_identity` provisions the directory and shell grant environment; structured
 launches pass the same directory through `agent_hook_launch::launch_args`.
-`cleanup_session` and `tombstone_transient_cleanup` remove it at the existing close,
+`teardown_session_state` removes it at the existing close,
 kill and exit boundaries. `AppState::new` sweeps session directories only when their recorded
 owner PID is provably dead. Live, reused and unknown PIDs are preserved across
 concurrent instances. The owner marker sits outside the granted directory. No cleanup visits a repository directory. Resumed tabs use
@@ -1381,11 +1409,11 @@ accumulation and ego PTY/ACP request ownership are unchanged.
 
 ### Native Windows hook availability
 
-Native Windows does not install or inject TUIC's external POSIX status hooks. Hook state returns `unsupported`, and hook/status setters reject changes before writing preferences or user hook files. Saved preferences and existing hooks remain intact. Settings hides these controls based on the owning backend response, including remote machines. External agents retain heuristic detection; ego keeps native PTY OSC signals and its separate ACP path.
+Native Windows does not install or inject POSIX status hooks. When the owning backend has a usable bundled `tuic.exe`, generated Windows hooks call `tuic.exe agent-state`, which uses the named pipe with a `CONOUT$` fallback. Without that CLI, hook state returns `unsupported` and hook/status setters reject changes without writing preferences or user hook files. Settings follows the owning backend response, including for remote machines. External agents retain heuristic detection. ego keeps its native PTY OSC signals and its separate ACP path.
 
 ### Claude permission hook ownership
 
-Claude launch and installed hooks carry native stdin as base64 JSON: `OSC 7770;claude-hook=<TUIC_SESSION>:<hook pid>:<base64> ST`, then `OSC 7770;claude-hook=<TUIC_SESSION>:<hook pid>: ST` ends the receipt; the hook pid keeps concurrent hooks apart. Like every generated hook (Claude, Gemini, Codex and its notify script, Grok), the hook posts its frames to `POST /sessions/$TUIC_SESSION/hook` on the local socket `$TUIC_SOCKET` (#2749-bee7). The route feeds them to the session's PTY reader between two reads, so they never share the tty with the agent redraw and never reach the grid. The reader keeps at most 1 MB of base64 for each receipt and drops a `tool_input` over 16 KB. When the socket is missing, the HTTP client is missing or TUIC refuses the post, the hook falls back to the tty: frames of at most 768 base64 bytes, each a separate printf, because `sh` printf writes in 1024-byte pieces and a redraw escape cut one large frame (#2747-636f). A fallback receipt over 32 KB of base64 is not sent, because a macOS pty writer sleeps mid-write under backpressure and another writer gets in. A client timeout does not fall back, because TUIC may have processed the frames already. The reader accepts the frames only for the owning Claude terminal. `UserPromptSubmit` scopes pending tools by native session and prompt; `PermissionRequest` matches tool name/input to an unresolved `PreToolUse`, because the recorded CLI omits the request's tool id. Only `Notification(permission_prompt)` can create this wait. Broad tool success/failure clears its matching owner. Other tool activity cannot clear an open permission, question, plan or elicitation dialog.
+Claude launch and installed hooks carry native stdin as base64 JSON: `OSC 7770;claude-hook=<TUIC_SESSION>:<hook pid>:<base64> ST`, then `OSC 7770;claude-hook=<TUIC_SESSION>:<hook pid>: ST` ends the receipt; the hook pid keeps concurrent hooks apart. Like every generated hook (Claude, agy, Codex and its notify script, Grok), the hook posts its frames to `POST /sessions/$TUIC_SESSION/hook` on the local socket `$TUIC_SOCKET` (#2749-bee7). The route feeds them to the session's PTY reader between two reads, so they never share the tty with the agent redraw and never reach the grid. The reader keeps at most 1 MB of base64 for each receipt and drops a `tool_input` over 16 KB. When the socket is missing, the HTTP client is missing or TUIC refuses the post, the hook falls back to the tty: frames of at most 768 base64 bytes, each a separate printf, because `sh` printf writes in 1024-byte pieces and a redraw escape cut one large frame (#2747-636f). A fallback receipt over 32 KB of base64 is not sent, because a macOS pty writer sleeps mid-write under backpressure and another writer gets in. A client timeout does not fall back, because TUIC may have processed the frames already. The reader accepts the frames only for the owning Claude terminal. `UserPromptSubmit` scopes pending tools by native session and prompt; `PermissionRequest` matches tool name/input to an unresolved `PreToolUse`, because the recorded CLI omits the request's tool id. Only `Notification(permission_prompt)` can create this wait. Broad tool success/failure clears its matching owner. Other tool activity cannot clear an open permission, question, plan or elicitation dialog.
 
 On POSIX hosts the generated `claude.json` also sets `statusLine` to `agent-hooks/claude-statusline.sh`, with only `type` and `command`, so the user's `padding` and `refreshInterval` still apply (Claude merges the object field by field; spike S5 in `quota-source-spikes.md`). The relay posts the status line stdin, with `CLAUDE_CONFIG_DIR` and `HOME` as `x-claude-config-dir` / `x-home`, to `POST /sessions/$TUIC_SESSION/claude-status-line` on the local socket. TUIC stores the `rate_limits.five_hour` / `seven_day` windows for that credential, which the `claude-code` quota owner returns from `observed()`, and answers with the user's own command: the first `statusLine.command` of `<project>/.claude/settings.local.json`, `<project>/.claude/settings.json`, `<config dir>/settings.json`. The relay runs it under `/bin/sh` with the same stdin and prints its output. A repeated identical payload keeps its first arrival time. Without a socket answer the relay prints nothing. Windows does not get the relay.
 

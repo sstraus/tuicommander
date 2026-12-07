@@ -1,11 +1,4 @@
 //! Host-observed coarse workspace evidence. This grants no process or tool authority.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "artifact evidence awaits native installation in 008-22c4"
-    )
-)]
 use super::check::{clean_artifact, git_output};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -39,6 +32,7 @@ pub(crate) struct CoarseArtifact {
 }
 
 impl CoarseWorkspace {
+    #[cfg(test)]
     pub fn capture(path: &Path, mutation: WorkspaceMutation) -> Result<Self, String> {
         let scope = Self::capture_identity(path, mutation)?;
         if clean_artifact(&scope.path)?

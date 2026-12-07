@@ -36,6 +36,22 @@ impl PrApi for Api {
         if self.lost {
             return std::future::ready(Err("reply lost after provider accepted write".into()));
         }
+        if method == "DELETE" {
+            // GitHub answers the labels that remain on the issue.
+            let removed = endpoint.rsplit('/').next().unwrap_or_default();
+            let remaining: Vec<Value> = self.issue["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| {
+                    item["name"]
+                        .as_str()
+                        .is_none_or(|name| !name.replace(' ', "%20").eq_ignore_ascii_case(removed))
+                })
+                .cloned()
+                .collect();
+            return std::future::ready(Ok(Value::Array(remaining)));
+        }
         std::future::ready(if endpoint.ends_with("/comments") {
             Ok(json!({"id":1,"body":body["body"]}))
         } else {
@@ -314,6 +330,58 @@ fn issue_effect_approval_names_the_action_and_its_content() {
             && !label.contains("comment"),
         "{label}"
     );
+    let removal = title(IssueAction::RemoveLabel {
+        label: "needs triage".into(),
+    });
+    assert!(
+        removal.starts_with("Remove the label \"needs triage\" from issue octo-org/example#1347"),
+        "{removal}"
+    );
+}
+
+/// Run an approved `remove_label` of `label` on an issue that carries `labels`.
+async fn remove_label(labels: &[&str], label: &str) -> (Result<(), String>, Vec<(String, Value)>) {
+    let f = Fixture::new();
+    let mut provider = api();
+    provider.issue["labels"] = labels.iter().map(|name| json!({"name": name})).collect();
+    let (source, intent, bound) = admission_with_issue(&f, &provider.issue);
+    let request = IssueEffectRequest {
+        source,
+        action: IssueAction::RemoveLabel {
+            label: label.into(),
+        },
+    };
+    let run = f.start("issue.effect", json!(request));
+    f.owner.store.trigger_started(&intent, &run.run.id).unwrap();
+    let run = approved(&f, &run).await;
+    let key = &run.effects.values().next().unwrap().key;
+    let result = publish_with(&bound, key, &request, &provider)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("{e:?}"));
+    let writes = provider.writes.lock().unwrap().clone();
+    (result, writes)
+}
+
+// Catches: a label name with a space sent raw in the DELETE path, and a
+// case-sensitive presence check that skips a label GitHub shows in other case.
+#[tokio::test]
+async fn remove_label_deletes_the_encoded_label_whatever_its_case() {
+    let (result, writes) = remove_label(&["bug", "Needs Triage"], "needs triage").await;
+    result.unwrap();
+    assert_eq!(
+        writes,
+        vec![("issues/1347/labels/needs%20triage".to_owned(), Value::Null)]
+    );
+}
+
+// Catches: removing a label the issue no longer carries reaching GitHub, whose
+// 404 is a definite refusal that would fail a run whose end state is correct.
+#[tokio::test]
+async fn remove_label_of_an_absent_label_succeeds_without_a_write() {
+    let (result, writes) = remove_label(&["bug"], "needs triage").await;
+    result.unwrap();
+    assert!(writes.is_empty(), "{writes:?}");
 }
 /// Write the `accepted` label through `provider`, then poll the issue with that
 /// label added. Returns whether the poll recorded the run's own self event.
@@ -386,4 +454,118 @@ async fn failed_label_write_releases_its_claim_only_when_the_label_is_absent() {
         label_write_then_poll(accepted).await,
         "a lost reply after an accepted label released the claim"
     );
+}
+
+// Catches an approved workflow write on the Background channel: gateway admission
+// sheds it at Tight pressure before any byte is sent, and the shed is recorded as
+// an uncertain write that needs operator disposition.
+#[tokio::test]
+async fn approved_workflow_writes_are_never_sent_on_a_sheddable_channel() {
+    use axum::Router;
+    use axum::routing::any;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tuic_gateway::model::{
+        AccountKey, Channel, Effect, GatewayError, GatewayRequest, Pressure, Provider, Source,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&requests);
+    let reset = ((SystemTime::now() + Duration::from_secs(1000))
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs())
+    .to_string();
+    let router = Router::new().fallback(any(move || {
+        let observed = Arc::clone(&observed);
+        let reset = reset.clone();
+        async move {
+            observed.fetch_add(1, Ordering::Relaxed);
+            (
+                [
+                    ("x-ratelimit-limit", "100".to_owned()),
+                    ("x-ratelimit-remaining", "10".to_owned()),
+                    ("x-ratelimit-reset", reset),
+                ],
+                "{}",
+            )
+        }
+    }));
+    let server = axum::serve(listener, router);
+    let test = async {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let gateway = crate::provider_gateway::ProviderGateway::l1_only(client);
+        let origin = super::native_github::PUBLISH_ORIGIN;
+        let write = GatewayRequest {
+            provider: Provider::GitHub,
+            account: AccountKey {
+                account_id: "fixture".into(),
+                api_base: base.parse().unwrap(),
+            },
+            method: reqwest::Method::POST,
+            url: format!("{base}/repos/o/r/pulls/9/reviews").parse().unwrap(),
+            headers: Default::default(),
+            body: Some(bytes::Bytes::from_static(b"{}")),
+            effect: Effect::Write,
+            channel: origin.channel,
+            freshness: origin.freshness,
+            caller: origin.caller,
+        };
+        let mut seed = write.clone();
+        seed.method = reqwest::Method::GET;
+        seed.url = format!("{base}/repos/o/r/pulls/9").parse().unwrap();
+        seed.body = None;
+        seed.effect = Effect::Read;
+        let seeded = gateway.gateway.execute(seed).await.unwrap();
+        assert_eq!(seeded.budget.pressure, Pressure::Tight);
+
+        let mut background = write.clone();
+        background.channel = Channel::Background;
+        let denied = gateway.gateway.execute(background).await.unwrap_err();
+        assert!(
+            matches!(
+                denied,
+                GatewayError::Shed {
+                    level: Pressure::Tight,
+                    ..
+                }
+            ),
+            "{denied:?}"
+        );
+        assert_eq!(
+            requests.load(Ordering::Relaxed),
+            1,
+            "only the seed request may reach HTTP"
+        );
+
+        for origin in [origin, super::native_issue_effect::PUBLISH_ORIGIN] {
+            assert_eq!(origin.channel, Channel::Interactive, "{}", origin.caller.0);
+            let approved = gateway
+                .gateway
+                .execute(GatewayRequest {
+                    channel: origin.channel,
+                    freshness: origin.freshness,
+                    caller: origin.caller,
+                    ..write.clone()
+                })
+                .await
+                .unwrap();
+            assert_eq!(approved.source, Source::Network);
+            assert_eq!(approved.budget.pressure, Pressure::Tight);
+        }
+        assert_eq!(requests.load(Ordering::Relaxed), 3);
+    };
+    tokio::select! {
+        () = test => {},
+        result = server => panic!("loopback gateway fixture stopped: {result:?}"),
+    }
 }

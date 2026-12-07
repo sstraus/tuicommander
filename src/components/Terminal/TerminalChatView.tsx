@@ -3,9 +3,12 @@ import { invoke } from "../../invoke";
 import { ChoicePromptOverlay } from "../../mobile/components/ChoicePromptOverlay";
 import { appLogger } from "../../stores/appLogger";
 import { chatViewAvailability, chatViewStore } from "../../stores/chatView";
+import { settingsStore } from "../../stores/settings";
 import { terminalsStore } from "../../stores/terminals";
 import { openFileLinkHere, resolveFileLink } from "../../utils/openFileLink";
 import { sendNativeChoice } from "../../utils/sendNativeChoice";
+import { terminalActivityOf } from "../../utils/terminalActivityOf";
+import { isWorkingActivity } from "../../utils/terminalVisualState";
 import type { TranscriptSearchRef } from "../AIChatPanel/Transcript";
 import { Button, SegmentedControl } from "../ui";
 import { TerminalChatTranscript } from "./TerminalChatTranscript";
@@ -22,6 +25,7 @@ export const TerminalChatView: Component<{
 	terminalId: string;
 	sessionId: string;
 	onSearchRef?: (ref: TranscriptSearchRef | undefined) => void;
+	onRegisterScrollToBottom?: (jump: (() => void) | undefined) => void;
 }> = (props) => {
 	let disposed = false;
 	onCleanup(() => {
@@ -33,6 +37,18 @@ export const TerminalChatView: Component<{
 		chatViewAvailability(term()).available &&
 		chatViewStore.unavailableReason(props.sessionId) === null;
 	const prompt = () => (bound() && term()?.awaitingInput === "question" ? term()?.choicePrompt : null);
+	const canUseSuggestion = () =>
+		settingsStore.state.suggestFollowups && bound() && term()?.viewMode === "chat" && !term()?.lastError;
+	/** Click sends the suggested reply; Alt+click fills the draft to edit it first. */
+	const useSuggestion = (text: string, options?: { draft: boolean }) => {
+		if (!canUseSuggestion()) return;
+		if (options?.draft) term()?.ref?.openComposeWithText(text);
+		// submitCompose already logs and toasts a failure.
+		else
+			term()
+				?.ref?.sendComposeText(text)
+				.catch(() => {});
+	};
 	const signature = createMemo(() =>
 		JSON.stringify([
 			props.sessionId,
@@ -113,14 +129,17 @@ export const TerminalChatView: Component<{
 		<>
 			<TerminalChatTranscript
 				sessionId={props.sessionId}
-				busy={bound() && term()?.shellState === "busy"}
+				connectionId={term()?.connectionId}
+				busy={bound() && isWorkingActivity(terminalActivityOf(props.terminalId))}
 				awaitingInput={!!term()?.awaitingInput}
 				activityRevision={`${term()?.shellStateRevision}:${term()?.lastDataAt}`}
 				fontSize={term()?.fontSize}
 				terminalAgent={terminalsStore.get(props.terminalId)?.agentType ?? undefined}
 				onSearchRef={props.onSearchRef}
+				onRegisterScrollToBottom={props.onRegisterScrollToBottom}
 				onOpenFile={openFile}
 				onQuote={(text) => term()?.ref?.quoteIntoCompose(text)}
+				onSuggestion={canUseSuggestion() ? useSuggestion : undefined}
 				onUnavailable={() => terminalsStore.setViewMode(props.terminalId, "cli")}
 			/>
 			<Show when={bound() && term()?.awaitingInput === "question"}>

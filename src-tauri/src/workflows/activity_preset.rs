@@ -1,11 +1,5 @@
 //! Durable activity configurations, not publication or execution authority.
 
-// DEFERRED (2026-11-10) — contract entry points await the 004-2809 runtime consumer.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "002-eeb6 contract; first consumer 004-2809")
-)]
-
 use super::WorkflowStore;
 use super::catalog::{
     ActivityInstance, CatalogClosure, DescriptorPin, HandlerRef, WorkflowCatalog, content_digest,
@@ -15,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS activity_presets (
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS activity_presets (
     project TEXT NOT NULL,
     id TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK(revision > 0),
@@ -136,6 +130,7 @@ impl WorkflowStore {
         Ok(preset)
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_activity_preset(
         &self,
         project: &str,

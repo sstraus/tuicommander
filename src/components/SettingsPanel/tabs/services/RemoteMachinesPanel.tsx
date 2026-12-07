@@ -12,6 +12,7 @@ import {
 	type SshAgentInfo,
 	type SshHostStatus,
 } from "../../../../stores/remoteConnections";
+import { randomUuid } from "../../../../utils/randomId";
 import { Button } from "../../../ui/Button";
 import { Input } from "../../../ui/Input";
 import { Select } from "../../../ui/Select";
@@ -196,7 +197,7 @@ export const RemoteMachinesPanel: Component = () => {
 					: { type: "Direct", url: f.directUrl.trim() };
 
 		const conn: RemoteConnection = {
-			id: crypto.randomUUID(),
+			id: randomUuid(),
 			name,
 			transport,
 			auth_username: f.transportType === "Relay" ? "relay" : f.authUsername.trim(),

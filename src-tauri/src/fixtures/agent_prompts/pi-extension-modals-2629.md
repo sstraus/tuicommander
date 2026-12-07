@@ -89,7 +89,7 @@ eleven ordered awaiting/not-awaiting pairs, one for each recorded modal.
 The existing public accumulator tests additionally require exactly eleven
 SET/CLEAR transitions and a clear after coalescing the immediate exception.
 The recording, geometry, provenance and fingerprint above are unchanged.
-`corpus.jsonl` adds this capture and updates only the reviewed event counts.
+The replay walk includes this capture and verifies its reviewed trace.
 
 ## Base behavioral RED and final targeted GREEN
 

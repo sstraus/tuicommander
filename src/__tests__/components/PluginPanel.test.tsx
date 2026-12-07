@@ -636,6 +636,7 @@ describe("PluginPanel", () => {
 			// Simulate the child sending tuic:sdk-request after its listener became ready
 			const event = new MessageEvent("message", {
 				data: { type: "tuic:sdk-request" },
+				origin: "null",
 			});
 			// Force event.source to match contentWindow so the source guard passes
 			Object.defineProperty(event, "source", {
@@ -648,6 +649,27 @@ describe("PluginPanel", () => {
 			expect(postMessageSpy).toHaveBeenCalledTimes(3);
 			expect(postMessageSpy).toHaveBeenCalledWith({ type: "tuic:sdk-init", version: "1.0" }, "*");
 			expect(postMessageSpy).toHaveBeenCalledWith({ type: "tuic:repo-changed", repoPath: null }, "*");
+		});
+
+		it("ignores tuic:* commands from an origin other than the opened URL's (review #168)", () => {
+			const tab = { ...makeUrlTab(), url: "https://plugin.example/app" } as PluginPanelTab;
+			const { container } = render(() => <PluginPanel tab={tab} />);
+			const iframe = container.querySelector("iframe") as HTMLIFrameElement;
+			const postMessageSpy = vi.fn();
+			const fakeContentWindow = { postMessage: postMessageSpy };
+			Object.defineProperty(iframe, "contentWindow", { configurable: true, get: () => fakeContentWindow });
+			const [, handler] = addEventListenerSpy.mock.calls.find(([event]: [string]) => event === "message")!;
+			const send = (origin: string) => {
+				const event = new MessageEvent("message", { data: { type: "tuic:sdk-request" }, origin });
+				Object.defineProperty(event, "source", { get: () => fakeContentWindow });
+				(handler as EventListener)(event);
+			};
+
+			send("https://evil.example");
+			expect(postMessageSpy).not.toHaveBeenCalled();
+
+			send("https://plugin.example");
+			expect(postMessageSpy).toHaveBeenCalledTimes(3);
 		});
 
 		it("sdk-init is idempotent across repeated onLoad (e.g., in-iframe navigation)", () => {

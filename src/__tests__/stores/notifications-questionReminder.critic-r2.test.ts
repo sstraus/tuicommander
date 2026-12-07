@@ -14,7 +14,7 @@ vi.mock("../../services/nativeNotifications", () => ({ showNativeNotice }));
 vi.mock("@tauri-apps/api/window", () => ({
 	getCurrentWindow: () => ({ setBadgeCount: vi.fn().mockResolvedValue(undefined) }),
 }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { debug: vi.fn(), warn: vi.fn() } }));
+
 vi.mock("../../invoke", () => ({ invoke: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../../stores/terminals", () => ({
 	terminalsStore: {

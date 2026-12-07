@@ -170,9 +170,24 @@ pub(super) async fn repo_merged_branches(
     let path = q.path;
     // Coalesced + cached load (same cache + TTL as the Tauri command).
     let cache = state.git_cache.merged_branches.clone();
+    #[cfg(all(test, target_os = "macos"))]
+    let probe = state
+        .git_cache
+        .fanout_probe
+        .as_ref()
+        .filter(|probe| probe.matches(&path))
+        .cloned();
+    #[cfg(all(test, target_os = "macos"))]
+    if let Some(probe) = &probe {
+        probe.merged_branches.record_request();
+    }
     let p = path.clone();
     match tokio::task::spawn_blocking(move || {
         cache.try_get_with(p.clone(), || {
+            #[cfg(all(test, target_os = "macos"))]
+            if let Some(probe) = &probe {
+                probe.merged_branches.record_load();
+            }
             crate::git::get_merged_branches_impl(std::path::Path::new(&p)).map(std::sync::Arc::new)
         })
     })
@@ -608,8 +623,15 @@ pub(super) async fn delete_local_branch_http(
         branch_name,
         workspace_id,
         keep_worktree,
+        automatic,
     } = body;
     let res = tokio::task::spawn_blocking(move || {
+        let _policy_guard = automatic
+            .unwrap_or(false)
+            .then(crate::worktree_policy::lock);
+        if automatic.unwrap_or(false) {
+            crate::worktree_policy::guard_automatic_delete(&repo_path, &workspace_id)?;
+        }
         crate::worktree::guard_suspended_workspace(
             std::path::Path::new(&repo_path),
             &workspace_id,

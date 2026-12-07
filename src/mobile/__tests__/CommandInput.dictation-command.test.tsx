@@ -9,6 +9,7 @@ vi.mock("../../stores/appLogger", async (importOriginal) => {
 });
 
 vi.mock("../../transport", () => ({
+	subscribeEvents: vi.fn(async () => () => {}),
 	rpc: vi.fn(async () => ({})),
 	HttpRpcError: class extends Error {},
 }));

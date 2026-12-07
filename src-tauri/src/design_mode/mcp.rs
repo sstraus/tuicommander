@@ -61,6 +61,12 @@ async fn execute(state: &Arc<AppState>, args: &Value) -> Result<Value, String> {
         Some("stop") => super::stop(state, &required("repo_path")?).await,
         Some(action @ ("reload" | "navigate" | "screenshot" | "errors" | "eval")) => {
             let repo = required("repo_path")?;
+            // An embedded Browser tab of the repository takes the action; the extension path is unchanged.
+            if let Some(result) =
+                crate::browser::mcp::embedded_design_action(state, &repo, action, args).await
+            {
+                return result;
+            }
             let fields = match action {
                 "navigate" => json!({"url":required("url")?}),
                 "eval" => {

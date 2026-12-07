@@ -2,7 +2,6 @@ import { beforeEach, expect, it, vi } from "vitest";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("../../invoke", () => ({ invoke, listen: async () => () => {} }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn() } }));
 
 import { acpTranscript } from "../../stores/acpTranscript";
 import { chatViewStore } from "../../stores/chatView";
@@ -46,6 +45,20 @@ it("keeps pending prompts through activity and consumes repeated echoes only onc
 			.filter((e) => e.kind === "user")
 			.map((e) => e.text),
 	).toEqual(["repeat", "repeat", "repeat"]);
+});
+
+// Catches: the older stripped candidate stealing the only exact receipt of a later literal send.
+it("gives the sole receipt to the exact pending prompt before the legacy fallback", async () => {
+	const plain = "Review the synthetic test suite.";
+	const literal = `[TUIC] child agent 1234abcd is now idle${plain}`;
+	chatViewStore.beginSubmission("queued", plain);
+	chatViewStore.beginSubmission("queued", literal);
+	await read([user("literal", literal)]);
+	expect(chatViewStore.entries("queued").flatMap((entry) => (entry.kind === "user" ? [entry.text] : []))).toEqual([
+		"repeat",
+		literal,
+	]);
+	expect(chatViewStore.entries("queued").some((entry) => entry.kind === "user" && entry.pending)).toBe(false);
 });
 
 it.each(["/help", "dropped input", "rewritten input"])(

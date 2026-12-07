@@ -59,6 +59,7 @@ export const LogTab: Component<LogTabProps> = (props) => {
 	const [loading, setLoading] = createSignal(false);
 	const [loadingMore, setLoadingMore] = createSignal(false);
 	const [hasMore, setHasMore] = createSignal(true);
+	const [loadError, setLoadError] = createSignal<string | null>(null);
 	const [expandedHash, setExpandedHash] = createSignal<string | null>(null);
 	const [changedFiles, setChangedFiles] = createSignal<Record<string, ChangedFile[]>>({});
 	const [filesLoading, setFilesLoading] = createSignal<Record<string, boolean>>({});
@@ -78,6 +79,7 @@ export const LogTab: Component<LogTabProps> = (props) => {
 	/** Fetch the initial commit page and graph data */
 	async function fetchCommits(repoPath: string, isCancelled?: () => boolean) {
 		if (commits().length === 0) setLoading(true);
+		setLoadError(null);
 		setExpandedHash(null);
 		setChangedFiles({});
 		setHasMore(true);
@@ -101,7 +103,8 @@ export const LogTab: Component<LogTabProps> = (props) => {
 			setHasMore(logResult.length >= PAGE_SIZE);
 		} catch (err) {
 			if (isCancelled?.()) return;
-			appLogger.debug("git", "Failed to load commit log", err);
+			appLogger.warn("git", "Failed to load commit log", err);
+			setLoadError(String(err));
 			setCommits([]);
 			setGraphNodes([]);
 			setHasMore(false);
@@ -124,6 +127,7 @@ export const LogTab: Component<LogTabProps> = (props) => {
 				count: PAGE_SIZE,
 				after: lastHash,
 			});
+			if (props.repoPath !== repoPath) return;
 			// The `after` param includes the starting commit, so skip the first (duplicate)
 			const newCommits = result.length > 0 && result[0].hash === lastHash ? result.slice(1) : result;
 			if (newCommits.length === 0) {
@@ -133,8 +137,8 @@ export const LogTab: Component<LogTabProps> = (props) => {
 				setHasMore(newCommits.length >= PAGE_SIZE - 1);
 			}
 		} catch (err) {
-			appLogger.debug("git", "Failed to load more commits", err);
-			setHasMore(false);
+			// Keep hasMore: a transient failure must not end pagination for good.
+			appLogger.warn("git", "Failed to load more commits", err);
 		} finally {
 			setLoadingMore(false);
 		}
@@ -325,7 +329,9 @@ export const LogTab: Component<LogTabProps> = (props) => {
 					<div class={s.empty}>Loading commits...</div>
 				</Show>
 				<Show when={!loading() && commits().length === 0}>
-					<div class={s.empty}>No commits</div>
+					<div class={s.empty} role={loadError() ? "alert" : undefined}>
+						{loadError() ? `Failed to load commits: ${loadError()}` : "No commits"}
+					</div>
 				</Show>
 				<Show when={!loading() && commits().length > 0}>
 					<div class={s.virtualList} style={{ height: `${virtualizer.getTotalSize()}px` }}>

@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CLI or Chat: the same agent, two ways to read it — TUICommander Blog</title>
+  <meta name="description" content="A CLI | Chat switch on Claude Code, Codex, Grok and ego terminals. Chat shows the conversation from the agent’s own session file: prompts, replies and folded tool calls, while the terminal keeps running underneath." />
+
+  <meta property="og:title" content="CLI or Chat: the same agent, two ways to read it — TUICommander" />
+  <meta property="og:description" content="A CLI | Chat switch on Claude Code, Codex, Grok and ego terminals. Chat shows the conversation from the agent’s own session file: prompts, replies and folded tool calls, while the terminal keeps running underneath." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/cli-or-chat.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-10-24">October 24, 2026</time>
+      <h1>CLI or Chat: the same agent, two ways to read it</h1>
+      <p class="blog-post-summary">A CLI | Chat switch on Claude Code, Codex, Grok and ego terminals. Chat shows the conversation from the agent’s own session file: prompts, replies and folded tool calls, while the terminal keeps running underneath.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>The scrollback problem</h2>
+      <p>A long agent session is hard to read in a terminal grid. Your prompt, the reply, a dozen tool calls, a diff and a status line all share one scrolling surface. To find what the agent actually said three turns ago, you scroll past everything it did.</p>
+      <p>We wanted a second way to read the same agent without launching a second agent. So every terminal that runs Claude Code, Grok, Codex or ego now has a <strong>CLI | Chat</strong> switch in its top-right corner.</p>
+    </div>
+
+    <figure class="blog-figure">
+      <img src="/shots/o-chat.webp" alt="A Claude terminal in Chat view: the user prompt on the right, a collapsed card of three tool calls, and the reply with a green bar on the left" width="2000" height="1181" loading="lazy" />
+      <figcaption>The CLI | Chat switch sits at the top right of the terminal. Chat shows your prompt, one compact card for the tool calls, and the answer.</figcaption>
+    </figure>
+
+    <div class="blog-section">
+      <h2>What Chat shows</h2>
+      <p>Chat replaces the grid with the conversation, read from the agent’s own session file, not from the screen. For Claude that means your prompts as bubbles (including follow-ups you typed while Claude was busy), Claude’s replies as text, and each tool call folded into one compact card. Hook output, system reminders and empty thinking blocks are left out. Consecutive thinking blocks share one disclosure.</p>
+      <p>Expand a tool card to read it. Bash commands, flags and strings use theme colours. Edits show structured old/new blocks you can scroll horizontally. Read, Edit and Write keep the tool name separate from the path.</p>
+      <p>Codex, Grok and ego get the same view, each bound to its own source:</p>
+      <ul>
+        <li><strong>Codex</strong> uses its rollout messages, after a native SessionStart hook tells TUIC exactly which session it owns. A guessed session never enables Chat.</li>
+        <li><strong>Grok</strong> uses its <code>chat_history.jsonl</code>, bound only through the exact <code>active_sessions.json</code> registry entry.</li>
+        <li><strong>ego</strong> uses the documented <code>ego export --format transcript --after</code> contract. Set an absolute <strong>ego executable</strong> in Settings that supports transcript v1; if the export fails, TUIC reports the configured path and exit status.</li>
+      </ul>
+      <p>The grid keeps running while Chat is open. It is hidden, never unmounted, so scrollback and selection are unchanged when you switch back.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Talking from Chat</h2>
+      <p>Compose stays docked below the conversation. <strong>Enter</strong> replies; <strong>Shift+Ctrl+Enter</strong> queues follow-up work. A prompt sent while the agent is busy waits in TUIC’s queue as a muted Pending bubble. Each one has <strong>Cancel</strong> and, for Claude, Codex and ego, <strong>Send now</strong>: it interrupts the current turn with Escape, waits for a ready composer, then submits that prompt before any queued mail.</p>
+      <p>When the agent asks a question or a permission, the native choices appear above Compose. Pick one and TUIC sends the matching keys to that terminal without touching your draft. If a question exports no choices, Chat shows <strong>Answer in CLI</strong>, and you answer in the terminal.</p>
+      <p>While the terminal is busy, a pulsing <strong>Working…</strong> row shows. It follows the terminal’s reported state; Chat does not guess activity from the text.</p>
+      <p><strong>Esc</strong> returns to CLI. Unsent drafts survive switching in either direction.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>On the phone</h2>
+      <p>On mobile, Claude, Codex, Grok and ego terminals offer <strong>CLI | Chat</strong> in the session header, reading the same transcript and using the same question controls and composer. If the backend cannot confirm the exact session binding, the view goes back to CLI and says why. Our <a href="/blog/remote-mobile.html">remote and mobile post</a> covers the phone app itself.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <ul>
+        <li>Chat is separate from <a href="/blog/ai-chat.html">AI Chat</a>, which is TUIC’s own agent. Chat here is a reading and talking surface for an agent already running in a terminal.</li>
+        <li>If an agent has no transcript we can read, the view returns to CLI with a reason.</li>
+        <li>Terminals owned by a configured remote connection are not available to Chat.</li>
+        <li>Turn timestamps do not reach the view, so there are no time separators.</li>
+      </ul>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Start any supported agent in a terminal and click <strong>Chat</strong> at its top-right. The terminal guide, <a href="https://tuicommander.com/docs/user-guide/terminals.html">Terminals</a>, describes the view in full. Next we want more agents to qualify: each one needs a transcript source we can bind to its session without guessing.</p>
+    </div>
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

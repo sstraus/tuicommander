@@ -1,6 +1,14 @@
+#[cfg(test)]
+#[cfg_attr(windows, allow(unused_imports))]
+use crate::OutputRingBuffer;
+#[cfg(feature = "desktop")]
+use crate::launch_service::session::emit_native_agent_session_created;
+#[cfg(test)]
+use crate::launch_service::session::live_tuic_session_for_pty;
+use crate::launch_service::session::register_pty_session;
 use crate::pty::{build_shell_command, resolve_shell, spawn_reader_thread};
-use crate::state::{OUTPUT_RING_BUFFER_CAPACITY, VT_LOG_BUFFER_CAPACITY};
-use crate::{AppState, MAX_CONCURRENT_SESSIONS, OutputRingBuffer, PtySession};
+use crate::state::OUTPUT_RING_BUFFER_CAPACITY;
+use crate::{AppState, MAX_CONCURRENT_SESSIONS, PtySession};
 use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, State};
@@ -95,31 +103,6 @@ pub(crate) fn live_tuic_sessions_by_pty(
         }
     }
     by_pty
-}
-
-/// Publish PTY creation to the native frontend at the same boundary for
-/// generic HTTP sessions and HTTP/MCP agent spawns.
-#[cfg(feature = "desktop")]
-pub(super) fn emit_native_agent_session_created(
-    emit: impl FnOnce(&str, serde_json::Value),
-    state: &AppState,
-    session_id: &str,
-    cwd: Option<&str>,
-    agent_type: Option<&str>,
-    display_name: Option<&str>,
-    parent_session: Option<&str>,
-) {
-    emit(
-        "session-created",
-        serde_json::json!({
-            "session_id": session_id,
-            "tuic_session": live_tuic_sessions_by_pty(state).remove(session_id),
-            "cwd": cwd,
-            "agent_type": agent_type,
-            "display_name": display_name,
-            "parent_session": parent_session,
-        }),
-    );
 }
 
 /// Every PTY session this machine runs, as session-list rows.
@@ -231,6 +214,22 @@ pub(super) async fn write_to_session(
     }
 
     (StatusCode::OK, Json(serde_json::json!({"ok": true})))
+}
+
+/// MCP `session action=input` forwarded by a desktop that routes the session to
+/// this host. It runs the native input path, not the bare `/write` one, so the
+/// special key, agent framing, `pty_description` and `wait_ms` all survive.
+pub(super) async fn mcp_input_to_session(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+    Json(mut args): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let Some(object) = args.as_object_mut() else {
+        return Json(serde_json::json!({"error": "input arguments must be a JSON object"}));
+    };
+    object.insert("action".into(), serde_json::json!("input"));
+    object.insert("session_id".into(), serde_json::json!(session_id));
+    Json(super::mcp_transport::run_session_input(&state, &args, None).await)
 }
 
 pub(super) async fn write_parts_to_session(
@@ -597,7 +596,10 @@ pub(super) async fn get_raw_ring(
     match state.grid.pty_raw_rings.get(&session_id) {
         Some(ring) => {
             let bytes: Vec<u8> = {
-                let ring = ring.lock();
+                let slot = ring.lock();
+                let Some(ring) = slot.as_ref() else {
+                    return session_not_found().into_response();
+                };
                 ring.iter().copied().collect()
             };
             (
@@ -754,85 +756,6 @@ pub(super) async fn close_session(
     } else {
         session_not_found()
     }
-}
-
-/// Wire a freshly spawned PTY into `AppState`: the session handle, its terminal
-/// alias, the spawn metrics, the output ring, the VT screen **at the geometry the
-/// PTY was actually opened with**, the idle clock, the grid-watch channel, and
-/// the `SessionCreated` broadcast.
-///
-/// Three spawn paths need exactly this block — `spawn_pty_session`, the MCP
-/// `agent spawn` handler, and `POST /agents` — and open-coding it three times let
-/// them drift: two built the VT screen at a hardcoded 24x220 while handing the
-/// child the caller's rows/cols, so every screen scrape (agent-state detection,
-/// choice prompts, the chrome cutoff) parsed a grid the child had never drawn
-/// into. Taking `rows`/`cols` here makes that class of mismatch unrepresentable.
-///
-/// A caller that pre-seeds `session_states` or queues injections must do so
-/// **before** calling: this emits `SessionCreated`, and the reader thread the
-/// caller starts afterwards is what consumes them.
-// Keep the independently supplied boundary fields explicit; grouping changes this contract.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "PTY registration boundary preserves explicit session metadata"
-)]
-pub(super) fn register_pty_session(
-    state: &AppState,
-    session_id: &str,
-    session: PtySession,
-    rows: u16,
-    cols: u16,
-    agent_type: Option<String>,
-    requested_alias: Option<&str>,
-    parent_session: Option<String>,
-) {
-    let cwd = session.cwd.clone();
-    let display_name = session.display_name.clone();
-
-    state
-        .session_maps
-        .sessions
-        .insert(session_id.to_string(), Mutex::new(session));
-    state.metrics.total_spawned.fetch_add(1, Ordering::Relaxed);
-    state
-        .metrics
-        .active_sessions
-        .fetch_add(1, Ordering::Relaxed);
-
-    state.session_maps.output_buffers.insert(
-        session_id.to_string(),
-        Mutex::new(OutputRingBuffer::new(OUTPUT_RING_BUFFER_CAPACITY)),
-    );
-    state.grid.vt_log_buffers.insert(
-        session_id.to_string(),
-        Mutex::new(state.new_vt_log_buffer(rows, cols, VT_LOG_BUFFER_CAPACITY)),
-    );
-    state
-        .session_maps
-        .last_output_ms
-        .insert(session_id.to_string(), std::sync::atomic::AtomicU64::new(0));
-    // Without this `GET /sessions/{id}/stream?format=grid` finds no entry and
-    // silently closes the socket.
-    state
-        .grid
-        .watch
-        .insert(session_id.to_string(), crate::grid_watch::new_grid_watch());
-
-    // Broadcast to SSE/WebSocket consumers before the reader thread starts.
-    state.emit_pty_event(crate::state::AppEvent::SessionCreated {
-        session_id: session_id.to_string(),
-        tuic_session: live_tuic_sessions_by_pty(state).remove(session_id),
-        cwd,
-        agent_type,
-        display_name,
-        parent_session,
-    });
-    // After `SessionCreated`: on the bus a consumer learns that a session exists
-    // before an event about it. That ordering holds on the bus only — the desktop
-    // `term-alias-assigned` window emit fires here, before either caller's desktop
-    // `session-created`, and the UI relies on `terminalsStore.applyAlias`
-    // retaining an alias for a session it has not bound yet.
-    state.assign_term_alias(session_id, requested_alias);
 }
 
 /// Shared PTY setup: opens a PTY, spawns the shell, registers buffers and reader thread.
@@ -1075,7 +998,7 @@ fn spawn_pty_launch_with_emitter(
         .or_default()
         .spawn_root_role = crate::state::SpawnRootRole::Shell;
     if let Some(mut snapshot) = state.session_maps.session_states.get_mut(&session_id) {
-        snapshot.agent_type = requested.agent_type.clone();
+        snapshot.agent_type = requested.agent_type.as_deref().map(Arc::from);
         if requested.agent_type.is_some() {
             snapshot.agent_state = Some("starting".into());
         }
@@ -1293,19 +1216,6 @@ pub(super) async fn resume_session(
         );
     }
     (StatusCode::OK, Json(serde_json::json!({"ok": true})))
-}
-
-pub(super) async fn get_kitty_flags(
-    State(state): State<Arc<AppState>>,
-    Path(session_id): Path<String>,
-) -> impl IntoResponse {
-    let flags = state
-        .session_maps
-        .kitty_states
-        .get(&session_id)
-        .map(|entry| entry.lock().current_flags())
-        .unwrap_or(0);
-    (StatusCode::OK, Json(serde_json::json!(flags)))
 }
 
 pub(super) async fn get_foreground_process(
@@ -1820,7 +1730,7 @@ async fn handle_ws_session(
             if !text.is_empty() {
                 let frame =
                     serde_json::json!({"type": "output", "data": text, "total_written": total});
-                if ws_sender.text(&frame.to_string()).await.is_err() {
+                if ws_sender.text(frame.to_string()).await.is_err() {
                     // Client disconnected during catch-up. It was already
                     // registered above, so reap it here — this path never
                     // reaches the purge at the end of the read loop.
@@ -1833,14 +1743,14 @@ async fn handle_ws_session(
 
     // Spawn a task to forward PTY output + parsed events to the WebSocket
     let sid_for_events = session_id.clone();
-    let send_task = tokio::spawn(async move {
+    let mut send_task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 // Raw PTY output from mpsc channel
                 data = rx.recv() => {
                     let Some(data) = data else { break };
                     let frame = serde_json::json!({"type": "output", "data": data});
-                    if ws_sender.text(&frame.to_string()).await.is_err() {
+                    if ws_sender.text(frame.to_string()).await.is_err() {
                         break;
                     }
                 }
@@ -1883,7 +1793,7 @@ async fn handle_ws_session(
                                 }
                                 _ => continue,
                             };
-                            if ws_sender.text(&payload.to_string()).await.is_err() {
+                            if ws_sender.text(payload.to_string()).await.is_err() {
                                 break;
                             }
                         }
@@ -1900,7 +1810,17 @@ async fn handle_ws_session(
     // Read messages from the client and write to PTY
     let state_clone = state.clone();
     let sid = session_id.clone();
-    while let Some(Ok(msg)) = ws_receiver.next().await {
+    let mut send_finished = false;
+    while let Some(Ok(msg)) = tokio::select! {
+        msg = ws_receiver.next() => msg,
+        // The sender ended (output queue evicted, socket error, channel closed).
+        // Leaving the socket open would freeze the terminal with no `onclose` to
+        // trigger the client's reconnect.
+        _ = &mut send_task => {
+            send_finished = true;
+            None
+        }
+    } {
         match msg {
             Message::Text(text) => {
                 let input_state = state_clone.clone();
@@ -1932,8 +1852,10 @@ async fn handle_ws_session(
     }
 
     // Drop the receiver before reaping senders and releasing the remote watch.
-    send_task.abort();
-    let _ = send_task.await;
+    if !send_finished {
+        send_task.abort();
+        let _ = send_task.await;
+    }
     crate::state::purge_dead_ws_clients(&state.ws_clients, &session_id);
 }
 
@@ -1973,7 +1895,7 @@ async fn handle_ws_log_session(
                 (total, frame)
             }; // lock released here
             if let Some(frame_str) = catchup_frame {
-                let _ = ws_sender.text(&frame_str).await;
+                let _ = ws_sender.text(frame_str).await;
             }
             total
         } else {
@@ -1995,7 +1917,7 @@ async fn handle_ws_log_session(
         if let Some(current) = state_poll.session_state_with_shell(&sid_poll) {
             let frame = serde_json::json!({"type": "state", "state": &current});
             prev_state = Some(current);
-            let _ = ws_sender.text(&frame.to_string()).await;
+            let _ = ws_sender.text(frame.to_string()).await;
         }
 
         // Event traffic must not restart the batching deadline: animated titles
@@ -2027,13 +1949,13 @@ async fn handle_ws_log_session(
                     // the immediately-ready error arm. Lagged is a transient skip.
                     match event {
                         Ok(crate::state::AppEvent::PtyBell { .. }) => {
-                            if ws_sender.text(&serde_json::json!({"type": "bell"}).to_string()).await.is_err() {
+                            if ws_sender.text(serde_json::json!({"type": "bell"}).to_string()).await.is_err() {
                                 break;
                             }
                             LoopAction::Skip
                         }
                         Ok(crate::state::AppEvent::PtyTitle { title, .. }) => {
-                            if ws_sender.text(&serde_json::json!({"type": "title", "title": title}).to_string()).await.is_err() {
+                            if ws_sender.text(serde_json::json!({"type": "title", "title": title}).to_string()).await.is_err() {
                                 break;
                             }
                             LoopAction::Skip
@@ -2066,7 +1988,7 @@ async fn handle_ws_log_session(
             {
                 let frame = serde_json::json!({"type": "state", "state": &current});
                 prev_state = Some(current);
-                if ws_sender.text(&frame.to_string()).await.is_err() {
+                if ws_sender.text(frame.to_string()).await.is_err() {
                     break;
                 }
             }
@@ -2113,7 +2035,7 @@ async fn handle_ws_log_session(
                             frame["input_line"] = serde_json::json!(il);
                         }
                     }
-                    if ws_sender.text(&frame.to_string()).await.is_err() {
+                    if ws_sender.text(frame.to_string()).await.is_err() {
                         break;
                     }
                     if !lines.is_empty() {
@@ -2218,6 +2140,25 @@ fn grid_ws_frame(event: &crate::state::AppEvent) -> Option<serde_json::Value> {
     })
 }
 
+fn select_grid_frame(
+    rx: &mut tokio::sync::watch::Receiver<crate::grid_watch::GridWatchFrame>,
+    last_seq: u64,
+    full_frame: impl FnOnce(u64) -> Option<Vec<u8>>,
+) -> (u64, bytes::Bytes) {
+    let (seq, gap, delta) = {
+        let slot = rx.borrow_and_update();
+        let gap = crate::grid_watch::watch_dropped_frames(last_seq, slot.seq);
+        // Retain the exact fallback even if a new frame arrives during resync.
+        (slot.seq, gap, slot.frame.clone())
+    };
+    let frame = if gap {
+        full_frame(seq).map(bytes::Bytes::from).unwrap_or(delta)
+    } else {
+        delta
+    };
+    (seq, frame)
+}
+
 /// Handle a WebSocket connection in grid mode (`?format=grid`).
 ///
 /// Streams binary grid frames (same format as Tauri Channel) using the
@@ -2259,10 +2200,14 @@ async fn handle_ws_grid_session(
     // so this connect does not cost the desktop channel its next frame.
     let initial_frame = full_frame_for_single_client(&state, &session_id);
     let sent = match initial_frame {
-        Some(frame) => ws_sender.binary(frame).await,
+        Some(frame) => ws_sender.binary(frame.into()).await,
         // A live watch channel can precede its grid buffer. Silence would look
         // like a lost replay to the client, even for a healthy idle PTY.
-        None => ws_sender.text(r#"{"type":"grid-replay-empty"}"#).await,
+        None => {
+            ws_sender
+                .text(r#"{"type":"grid-replay-empty"}"#.to_owned())
+                .await
+        }
     };
     if sent.is_err() {
         return;
@@ -2279,10 +2224,6 @@ async fn handle_ws_grid_session(
             tokio::select! {
                 result = frame_rx.changed() => {
                     if result.is_err() { break; } // sender dropped
-                    let (seq, frame) = {
-                        let slot = frame_rx.borrow_and_update();
-                        (slot.seq, slot.frame.clone())
-                    };
                     // Frames the channel dropped carried dirty rows that exist
                     // nowhere else. Sending this delta on top of a row map missing
                     // them would leave stale content on screen with no error, so
@@ -2295,17 +2236,15 @@ async fn handle_ws_grid_session(
                     // subscriber, which is a second piece of per-client state on a
                     // path that only skips frames when the client is already too slow
                     // to keep up. Revisit if a missed bell is ever reported.
-                    let frame = if crate::grid_watch::watch_dropped_frames(last_seq, seq) {
+                    let (seq, frame) = select_grid_frame(&mut frame_rx, last_seq, |seq| {
                         tracing::debug!(
                             session_id = %resync_sid,
                             last_seq,
                             seq,
                             "grid watch dropped frames, resyncing with a full frame"
                         );
-                        full_frame_for_single_client(&resync_state, &resync_sid).unwrap_or(frame)
-                    } else {
-                        frame
-                    };
+                        full_frame_for_single_client(&resync_state, &resync_sid)
+                    });
                     last_seq = seq;
                     if !frame.is_empty() && ws_sender.binary(frame).await.is_err() {
                         break;
@@ -2315,7 +2254,7 @@ async fn handle_ws_grid_session(
                     match result {
                         Ok(event) => {
                             let Some(payload) = grid_ws_frame(&event) else { continue };
-                            if ws_sender.text(&payload.to_string()).await.is_err() {
+                            if ws_sender.text(payload.to_string()).await.is_err() {
                                 break;
                             }
                         }
@@ -2416,19 +2355,14 @@ fn trim_screen_chrome(rows: &[String]) -> TrimResult {
     if interaction_footer || open_picker {
         return TrimResult { cutoff: rows.len() };
     }
-    let refs: Vec<&str> = rows.iter().map(|s| s.as_str()).collect();
-    let cutoff = find_chrome_cutoff(&refs).unwrap_or(rows.len());
+    let cutoff = find_chrome_cutoff(rows).unwrap_or(rows.len());
     TrimResult { cutoff }
 }
 
-/// Chrome cutoff for the buffer's current screen, borrowing the grid's cached
-/// rows. The owned fallback is only for a buffer whose `process()` has never
-/// run, which has no snapshot to lend.
+/// Chrome cutoff for the current screen, including when the row cache is absent.
+#[cfg(test)]
 fn screen_chrome_cutoff(buf: &crate::state::VtLogBuffer) -> TrimResult {
-    match buf.screen_rows_ref() {
-        Some(rows) => trim_screen_chrome(rows),
-        None => trim_screen_chrome(&buf.screen_rows()),
-    }
+    buf.with_screen_rows(trim_screen_chrome)
 }
 
 /// What one log-WS poll found on the screen.
@@ -2456,29 +2390,21 @@ fn poll_screen(buf: &crate::state::VtLogBuffer, prev_hash: u64, agent_active: bo
     // Only a live agent owns composer chrome. After identity release, a
     // retained prompt/selection cannot truncate later shell output or become
     // the mobile input line. REST and WS share this projection.
-    let cutoff = if agent_active {
-        screen_chrome_cutoff(buf).cutoff
-    } else {
-        buf.grid_screen_lines()
-    };
-    let input_line = agent_active.then(|| buf.prompt_input_text()).flatten();
+    let (cutoff, input_line, hash) = buf.with_screen_rows(|rows| {
+        let cutoff = if agent_active {
+            trim_screen_chrome(rows).cutoff
+        } else {
+            buf.grid_screen_lines()
+        };
+        let input_line = agent_active.then(|| buf.prompt_input_text()).flatten();
 
-    let owned;
-    let rows: &[String] = match buf.screen_rows_ref() {
-        Some(rows) => rows,
-        None => {
-            owned = buf.screen_rows();
-            &owned
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for row in &rows[..cutoff.min(rows.len())] {
+            row.hash(&mut hasher);
         }
-    };
-    let visible = &rows[..cutoff.min(rows.len())];
-
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for row in visible {
-        row.hash(&mut hasher);
-    }
-    input_line.hash(&mut hasher);
-    let hash = hasher.finish();
+        input_line.hash(&mut hasher);
+        (cutoff, input_line, hasher.finish())
+    });
 
     if hash == prev_hash {
         return ScreenPoll {
@@ -2530,16 +2456,16 @@ pub(super) async fn terminal_scroll(
     Path(session_id): Path<String>,
     Json(body): Json<super::types::TerminalScrollRequest>,
 ) -> impl IntoResponse {
-    let Some(vt) = state.grid.vt_log_buffers.get(&session_id) else {
-        return session_not_found();
-    };
-    let frame = {
-        let mut vt = vt.lock();
-        vt.grid_scroll(body.delta);
-        vt.serialize_dirty_rows()
-    };
-    crate::pty::send_grid_frame(&state, &session_id, frame);
-    (StatusCode::OK, Json(serde_json::json!({"ok": true})))
+    grid_mutation_response(crate::pty::grid_scroll(&state, session_id, body.delta).await)
+}
+
+/// The answer of a grid mutation shared with the desktop command.
+fn grid_mutation_response(result: Result<bool, String>) -> axum::response::Response {
+    match result {
+        Ok(true) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Ok(false) => session_not_found().into_response(),
+        Err(e) => read_failed_response(&e),
+    }
 }
 
 pub(super) async fn terminal_scroll_to(
@@ -2633,7 +2559,7 @@ pub(super) async fn terminal_search(
     Json(body): Json<super::types::TerminalSearchRequest>,
 ) -> impl IntoResponse {
     match crate::pty::vt_try_read(&state, session_id, move |vt| vt.grid_search(&body.query)).await {
-        Ok(Some(matches)) => Json(serde_json::json!({"matches": matches})).into_response(),
+        Ok(Some(outcome)) => Json(outcome).into_response(),
         Ok(None) => not_found_response(),
         Err(e) => read_failed_response(&e),
     }
@@ -2862,16 +2788,7 @@ pub(super) async fn terminal_request_frame(
     State(state): State<Arc<AppState>>,
     Path(session_id): Path<String>,
 ) -> impl IntoResponse {
-    let Some(vt) = state.grid.vt_log_buffers.get(&session_id) else {
-        return session_not_found();
-    };
-    let frame = {
-        let mut vt = vt.lock();
-        vt.grid_force_full_damage();
-        vt.serialize_dirty_rows()
-    };
-    crate::pty::send_grid_frame(&state, &session_id, frame);
-    (StatusCode::OK, Json(serde_json::json!({"ok": true})))
+    grid_mutation_response(crate::pty::grid_full_frame(&state, session_id).await)
 }
 
 /// `GET /sessions/{id}/shell-family` — mirror of the `get_session_shell_family`
@@ -3012,6 +2929,26 @@ mod tests {
         }
         assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
     }
+    // Catches: a single-key lookup choosing the PTY fallback over a registration.
+    #[test]
+    fn live_tuic_session_for_pty_prefers_registered_identity() {
+        let state = super::super::tests::test_state();
+        state.bind_live_pty("unrelated-agent", "pty-2");
+        assert_eq!(super::live_tuic_session_for_pty(&state, "pty-1"), None);
+
+        state.bind_live_pty("pty-1", "pty-1");
+        assert_eq!(
+            super::live_tuic_session_for_pty(&state, "pty-1").as_deref(),
+            Some("pty-1"),
+        );
+
+        state.bind_live_pty("registered-agent", "pty-1");
+        assert_eq!(
+            super::live_tuic_session_for_pty(&state, "pty-1").as_deref(),
+            Some("registered-agent"),
+        );
+    }
+
     // Catches: POST /sessions binds the PTY key but publishes null to native
     // tabs, so later worktree declarations cannot find the caller.
     #[cfg(feature = "desktop")]
@@ -3174,7 +3111,7 @@ mod tests {
             };
             {
                 let mut session = state.session_maps.session_states.get_mut(sid).unwrap();
-                session.agent_type = preset.map(str::to_string);
+                session.agent_type = preset.map(Arc::from);
                 session.agent_type_from_run_config = preset.is_some();
             }
             let response = get_foreground_process(State(state.clone()), Path(sid.into()))
@@ -3633,12 +3570,11 @@ mod tests {
         server.abort();
     }
 
-    /// Catches: the empty-replay marker path returns or skips the live
-    /// subscription, so a session that is idle at attach and prints later
-    /// never reaches the client after the marker.
+    /// Catches dropping or changing a live grid frame for one of two clients
+    /// that attached before the first frame was published.
     #[cfg(unix)]
     #[tokio::test]
-    async fn grid_ws_empty_replay_marker_is_followed_by_later_live_frames() {
+    async fn grid_ws_two_clients_receive_exact_live_frames_after_empty_replay() {
         let state = super::super::tests::test_state();
         let sid = "empty-grid-then-output";
         crate::state::tests_support::insert_dummy_session(&state, sid);
@@ -3659,27 +3595,49 @@ mod tests {
             )
             .await;
         });
-        let (mut socket, _) = tokio_tungstenite::connect_async(format!(
-            "ws://{addr}/sessions/{sid}/stream?format=grid"
-        ))
-        .await
-        .expect("complete WS setup before replay deadline");
-        let marker = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
-            .await
-            .expect("marker must arrive")
-            .expect("stream open")
-            .expect("marker message");
-        assert!(marker.is_text(), "the empty replay is a text control frame");
+        let url = format!("ws://{addr}/sessions/{sid}/stream?format=grid");
+        let timeout = std::time::Duration::from_secs(10);
+        let mut sockets = Vec::new();
+        for _ in 0..2 {
+            let (mut socket, _) =
+                tokio::time::timeout(timeout, tokio_tungstenite::connect_async(url.as_str()))
+                    .await
+                    .expect("WS setup deadline")
+                    .expect("connect to test router");
+            // The handler subscribes to the frame watch before sending this marker.
+            let marker = tokio::time::timeout(timeout, socket.next())
+                .await
+                .expect("empty replay deadline")
+                .expect("stream open")
+                .expect("empty replay marker");
+            assert_eq!(
+                marker.to_text().expect("text replay marker"),
+                r#"{"type":"grid-replay-empty"}"#
+            );
+            sockets.push(socket);
+        }
 
         let tx = state.grid.watch.get(sid).expect("watch channel").clone();
-        crate::grid_watch::publish_grid_frame(&tx, vec![7, 7, 7]);
-        let live = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
-            .await
-            .expect("a frame published after the marker must be delivered")
-            .expect("stream must stay open after the marker")
-            .expect("live frame message");
-        assert!(live.is_binary(), "live output is a binary grid frame");
-        socket.close(None).await.expect("close disposable client");
+        for expected in [&[0x00, 0x7f, 0xff][..], &[0x81, 0x00, 0x01, 0xfe][..]] {
+            crate::grid_watch::publish_grid_frame(&tx, expected.to_vec());
+            // This watch keeps only the latest frame. Drain both clients before
+            // publishing again so this tests delivery, not gap recovery.
+            for (client, socket) in sockets.iter_mut().enumerate() {
+                let live = tokio::time::timeout(timeout, socket.next())
+                    .await
+                    .unwrap_or_else(|_| panic!("client {client} did not receive a frame"))
+                    .expect("stream stays open after the marker")
+                    .expect("live grid frame");
+                assert!(
+                    live.is_binary(),
+                    "client {client} must receive a binary frame"
+                );
+                assert_eq!(live.into_data().as_ref(), expected, "client {client}");
+            }
+        }
+        for mut socket in sockets {
+            socket.close(None).await.expect("close disposable client");
+        }
         server.abort();
     }
 
@@ -4116,7 +4074,7 @@ mod tests {
         state.session_maps.session_states.insert(
             session_id.to_string(),
             crate::state::SessionState {
-                agent_type: Some("codex".to_string()),
+                agent_type: Some("codex".into()),
                 ..Default::default()
             },
         );
@@ -4144,7 +4102,7 @@ mod tests {
         state.session_maps.session_states.insert(
             session_id.to_string(),
             crate::state::SessionState {
-                agent_type: Some("codex".to_string()),
+                agent_type: Some("codex".into()),
                 awaiting_input: true,
                 question_text: Some("Apply these edits?".to_string()),
                 question_confident: true,
@@ -4242,7 +4200,7 @@ mod tests {
                 }
                 let data = utf8.push(&record.data);
                 let data = escape.push(&data);
-                let (clean, _) = crate::state::strip_kitty_sequences(&data);
+                let clean: &str = &data;
                 grid.process(clean.as_bytes());
                 let (log, _) = grid.lines_since_owned(0, usize::MAX);
                 let mut mobile: Vec<_> = log.iter().map(|line| line.text()).collect();
@@ -4299,7 +4257,7 @@ mod tests {
             if record.direction == crate::pty_capture::CaptureDirection::Output {
                 let data = utf8.push(&record.data);
                 let data = escape.push(&data);
-                let (clean, _) = crate::state::strip_kitty_sequences(&data);
+                let clean: &str = &data;
                 grid.process(clean.as_bytes());
                 let rows = grid.screen_rows();
                 if rows
@@ -4351,7 +4309,7 @@ mod tests {
             }
             let data = utf8.push(&record.data);
             let data = escape.push(&data);
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
+            let clean: &str = &data;
             grid.process(clean.as_bytes());
             let rows = grid.screen_rows();
             if rows.iter().any(|row| row.trim() == "❯") {
@@ -4392,8 +4350,7 @@ mod tests {
                 );
             }
             // Rendering a modal is not permission to widen the parser's input.
-            let refs: Vec<_> = rows.iter().map(String::as_str).collect();
-            assert!(find_chrome_cutoff(&refs).is_some());
+            assert!(find_chrome_cutoff(&rows).is_some());
             dialog_rows = Some(rows);
         }
         assert!(populated, "capture must contain the populated picker");
@@ -4424,7 +4381,7 @@ mod tests {
             }
             let data = utf8.push(&record.data);
             let data = escape.push(&data);
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
+            let clean: &str = &data;
             grid.process(clean.as_bytes());
             let screen = grid.screen_rows();
             if !screen
@@ -4467,7 +4424,7 @@ mod tests {
             }
             let data = utf8.push(&record.data);
             let data = escape.push(&data);
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
+            let clean: &str = &data;
             grid.process(clean.as_bytes());
             let rows = grid.screen_rows();
             if !expected
@@ -5239,6 +5196,49 @@ mod tests {
         map
     }
 
+    fn watcher_wire_fixture() -> (crate::state::AppEvent, serde_json::Value) {
+        use crate::output_watchers::WatcherLine;
+
+        let event = crate::state::AppEvent::PluginWatcherLines {
+            session_id: "watcher-wire".into(),
+            lines: [
+                WatcherLine {
+                    text: "Build finished ".into(),
+                    matched_ids: vec!["client/build".into(), "client/all".into()],
+                },
+                WatcherLine {
+                    text: "No Rust match".into(),
+                    matched_ids: vec![],
+                },
+            ]
+            .into(),
+        };
+        let expected = serde_json::json!({
+            "session_id": "watcher-wire",
+            "lines": [
+                {"text": "Build finished ", "matched_ids": ["client/build", "client/all"]},
+                {"text": "No Rust match", "matched_ids": []}
+            ]
+        });
+        (event, expected)
+    }
+
+    /// Catches watcher wire drift: lost whitespace, reordered IDs, or a missing empty array.
+    #[test]
+    fn watcher_lines_match_wire_contract_on_sse_and_grid_ws() {
+        use super::super::sse_routes::{event_payload_for_test, event_type_name_for_test};
+
+        let (event, expected) = watcher_wire_fixture();
+        assert_eq!(event_type_name_for_test(&event), "plugin-watcher-lines");
+        assert_eq!(event_payload_for_test(&event), expected);
+
+        let frame = grid_ws_frame(&event).expect("grid WS must carry watcher lines");
+        assert_eq!(
+            frame.to_string().as_bytes(),
+            br#"{"type":"watcher-lines","session_id":"watcher-wire","lines":[{"text":"Build finished ","matched_ids":["client/build","client/all"]},{"text":"No Rust match","matched_ids":[]}]}"#,
+        );
+    }
+
     /// Catches browser bells disappearing after desktop stops decoding hidden frames.
     #[test]
     fn grid_ws_bell_is_independent_of_grid_frames() {
@@ -5353,6 +5353,122 @@ mod tests {
         );
     }
 
+    /// Catches: a raw PTY socket whose output queue overflowed stays open and silent,
+    /// so the browser never sees `onclose` and never reconnects.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn raw_ws_closes_when_its_output_queue_is_evicted() {
+        let state = super::super::tests::test_state();
+        let sid = "raw-evicted-wire";
+        crate::state::tests_support::insert_dummy_session(&state, sid);
+        state
+            .session_maps
+            .output_buffers
+            .insert(sid.into(), Mutex::new(OutputRingBuffer::new(1024)));
+        let app = super::super::build_router(state.clone(), false, true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/sessions/{sid}/stream"))
+                .await
+                .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while state
+                .ws_clients
+                .get(sid)
+                .is_none_or(|clients| clients.is_empty())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("WS client registration");
+
+        // What `broadcast_to_ws_clients` does to a client whose queue is full.
+        state.ws_clients.get_mut(sid).unwrap().clear();
+
+        let end = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match socket.next().await {
+                    None
+                    | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+                    | Some(Err(_)) => {
+                        break;
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
+        server.abort();
+        assert!(end.is_ok(), "the socket must be closed after the eviction");
+    }
+
+    /// Catches dropping watcher batches or altering their raw WebSocket payload.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn raw_ws_delivers_watcher_lines_with_the_expected_payload() {
+        let state = super::super::tests::test_state();
+        let sid = "watcher-wire";
+        crate::state::tests_support::insert_dummy_session(&state, sid);
+        state
+            .session_maps
+            .output_buffers
+            .insert(sid.into(), Mutex::new(OutputRingBuffer::new(1024)));
+        let app = super::super::build_router(state.clone(), false, true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let (event, _) = watcher_wire_fixture();
+        let received = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{addr}/sessions/{sid}/stream?format=raw"
+            ))
+            .await
+            .unwrap();
+            // The raw handler subscribes to events before registering its output queue.
+            while state
+                .ws_clients
+                .get(sid)
+                .is_none_or(|clients| clients.is_empty())
+            {
+                tokio::task::yield_now().await;
+            }
+            state.emit_pty_event(event);
+            while let Some(message) = socket.next().await {
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message.unwrap() {
+                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if frame["type"] == "watcher-lines" {
+                        return Some(text);
+                    }
+                }
+            }
+            None
+        })
+        .await;
+        server.abort();
+        let text = received
+            .expect("raw WS watcher delivery timed out")
+            .expect("raw WS closed without delivering watcher lines");
+        assert_eq!(
+            text.as_bytes(),
+            br#"{"type":"watcher-lines","session_id":"watcher-wire","lines":[{"text":"Build finished ","matched_ids":["client/build","client/all"]},{"text":"No Rust match","matched_ids":[]}]}"#,
+        );
+    }
+
     /// Catches: a title bus event never reaches raw/log/text WS consumers.
     #[cfg(unix)]
     #[tokio::test]
@@ -5461,6 +5577,86 @@ mod tests {
     }
 
     // --- Grid watch channel (format=grid WS endpoint) ---
+
+    /// Catches a per-reader payload copy or a change in the untagged binary bytes.
+    #[test]
+    fn grid_websocket_two_readers_share_the_untagged_payload() {
+        let tx = crate::grid_watch::new_grid_watch();
+        let mut first = tx.subscribe();
+        let mut second = tx.subscribe();
+        // Replay one second at a nominal 16 ms cadence without sleeping.
+        let expected = include_bytes!("../../../src/__tests__/fixtures/remote-idle-grid-1421.bin");
+        let mut last_seq = 0;
+        for _ in (0..1000).step_by(16) {
+            crate::grid_watch::publish_grid_frame(&tx, expected.to_vec());
+
+            assert!(first.has_changed().unwrap());
+            assert!(second.has_changed().unwrap());
+            let unexpected_resync = |_| panic!("consecutive frames do not need resync");
+            let (first_seq, first_frame) =
+                super::select_grid_frame(&mut first, last_seq, unexpected_resync);
+            let (second_seq, second_frame) =
+                super::select_grid_frame(&mut second, last_seq, unexpected_resync);
+            last_seq = first_seq;
+            let origin = tx.borrow();
+            assert_eq!((first_seq, second_seq), (origin.seq, origin.seq));
+            let [first_payload, second_payload] = [first_frame, second_frame].map(|frame| {
+                let super::Message::Binary(payload) =
+                    super::WsCompression::Off.binary_message(frame)
+                else {
+                    panic!("an untagged grid frame must remain a binary WebSocket message");
+                };
+                assert_eq!(payload.as_ref(), expected.as_slice());
+                assert_eq!(payload.as_ptr(), origin.frame.as_ptr());
+                payload
+            });
+            assert_eq!(first_payload.as_ptr(), second_payload.as_ptr());
+        }
+    }
+
+    /// Catches losing the observed fallback or consuming a newer watch update.
+    #[test]
+    fn grid_gap_observation_retains_fallback_when_full_frame_is_missing() {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let tx = crate::grid_watch::new_grid_watch();
+        let mut rx = tx.subscribe();
+        let last_seq = rx.borrow_and_update().seq;
+        crate::grid_watch::publish_grid_frame(&tx, vec![0x10]);
+        crate::grid_watch::publish_grid_frame(&tx, vec![0x20, 0x21]);
+
+        let (observed_seq, observed) = super::select_grid_frame(&mut rx, last_seq, |seq| {
+            assert_eq!(seq, 2);
+            // Bound the test if a watch guard blocks publication during resync.
+            let (sent, published) = std::sync::mpsc::channel();
+            let tx = tx.clone();
+            let publisher = std::thread::spawn(move || {
+                crate::grid_watch::publish_grid_frame(&tx, vec![0x30]);
+                let _ = sent.send(());
+            });
+            published
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("new delta was blocked during resync");
+            publisher.join().unwrap();
+            super::full_frame_for_single_client(&state, "missing-grid")
+        });
+
+        let super::Message::Binary(fallback) = super::WsCompression::Off.binary_message(observed)
+        else {
+            panic!("uncompressed grid fallback must remain binary");
+        };
+        assert_eq!(observed_seq, 2);
+        assert_eq!(fallback.as_ref(), &[0x20, 0x21]);
+        assert!(rx.has_changed().unwrap());
+        let (next_seq, next) = super::select_grid_frame(&mut rx, observed_seq, |_| {
+            panic!("next sequence is consecutive")
+        });
+        assert_eq!(next_seq, 3);
+        assert_eq!(next.as_ref(), &[0x30]);
+        assert!(!crate::grid_watch::watch_dropped_frames(
+            observed_seq,
+            next_seq
+        ));
+    }
 
     /// Verifies that the grid_watch channel delivers frames with latest-frame-wins
     /// semantics: a slow receiver that misses intermediate sends still gets the

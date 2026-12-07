@@ -155,10 +155,17 @@ function derived(line: LogLine): LineDerived {
 /** Whether a line contains Unicode box-drawing characters (U+2500–U+257F). */
 const BOX_DRAWING_RE = /[\u2500-\u257F]/;
 
+/**
+ * A single vertical bar (│ ┃ ║) opening the line is an indent gutter, as in an
+ * agent's thinking or a quoted reply (Grok prints "┃ text"), not a table column.
+ */
+const GUTTER_RE = /^\s*[│┃║](?=\s|$)/;
+
 export function hasBoxDrawing(line: LogLine): boolean {
 	const d = derived(line);
 	if (d.boxDrawing === undefined) {
-		d.boxDrawing = line.spans.some((span) => BOX_DRAWING_RE.test(span.text));
+		const text = line.spans.map((span) => span.text).join("");
+		d.boxDrawing = BOX_DRAWING_RE.test(text.replace(GUTTER_RE, ""));
 	}
 	return d.boxDrawing;
 }

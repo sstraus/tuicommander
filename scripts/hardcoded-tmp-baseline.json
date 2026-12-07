@@ -32,7 +32,7 @@
 		"src-tauri/src/prompt.rs": 1,
 		"src-tauri/src/provider_quota/fixtures/claude-status-line-stdin.json": 1,
 		"src-tauri/src/pty/claude_hook_tests.rs": 1,
-		"src-tauri/src/pty/core_tests.rs": 6,
+		"src-tauri/src/pty/core_tests.rs": 5,
 		"src-tauri/src/relay_client.rs": 1,
 		"src-tauri/src/remote_transfer_critic_tests.rs": 2,
 		"src-tauri/src/secrets/argv_consent_tests.rs": 1,

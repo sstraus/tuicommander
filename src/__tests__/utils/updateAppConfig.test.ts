@@ -3,7 +3,9 @@ import { updateAppConfig } from "../../utils/updateAppConfig";
 import { mockInvoke } from "../mocks/tauri";
 
 describe("updateAppConfig", () => {
-	beforeEach(() => mockInvoke.mockReset());
+	beforeEach(() => {
+		mockInvoke.mockReset();
+	});
 
 	it("serializes complete-config updates so concurrent writers do not clobber each other", async () => {
 		let current: Record<string, unknown> = { theme: "dark", server_enabled: false };

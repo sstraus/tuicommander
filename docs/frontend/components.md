@@ -2,8 +2,7 @@
 
 ### Catalog workflow authoring
 
-`WorkflowDesigner` preserves the legacy editor and lazily mounts `NeutralDesigner`
-through **Catalog authoring**. Both views retain unsaved state while switching.
+`WorkflowsDialog` mounts `NeutralDesigner` for **Catalog authoring**.
 `neutralClient.ts` owns the proposed `workflow_neutral_action` wire types;
 `useNeutralDraft` reads project catalog/draft metadata on repository revisions,
 without replacing unsaved definitions. `CatalogInspector` and `SchemaFields`
@@ -96,7 +95,6 @@ App.tsx (central orchestrator)
 │   │   ├── BlameTab          # Line-by-line git blame viewer
 │   │   ├── HistoryTab        # Per-file commit history
 │   │   ├── CommitGraph       # Visual commit graph with lane assignments
-│   │   └── SyncRow           # Push/pull/fetch action bar
 │   ├── DiffTab/              # Individual file diff tab (with Cmd+F search)
 │   │   └── AllChangesView  # All-files scroll view (scroll mode): Uncommitted, Branch vs base, Commit / range
 │   ├── PrDiffTab/            # PR diff viewer tab
@@ -224,6 +222,8 @@ transcript projection settles unfinished calls when their turn ends, so a
 missing final tool update cannot leave an old dot animating.
 AI Chat context-overflow recovery reuses the manual compact action, opens the continuation and resubmits the original prompt once. Progress uses existing informational notices; publication, load and repeated-overflow failures remain visible.
 
+The agent badge opens a read-only quota overview. The overview uses the shared registry and marks the active account without filtering out inactive accounts.
+
 The status-bar AI Chat toggle uses the shared `CountBadge` to show pending ACP
 questions while the panel is hidden.
 The composer stages pasted images in its shared draft and sends ACP image
@@ -322,7 +322,7 @@ without a pending count or accepted local enqueue leaves the optional queue view
 hidden, so older hosts do not add an error to every empty session. Other read
 failures, and 404 responses with known pending work, remain visible and retryable.
 
-`FilesScreen` receives the existing mobile session list and the originating session ID from `MobileApp`. Its Markdown review controls prefer the document opener from published desktop metadata, resolve the stable TUIC identity to a live repository agent, and preserve an explicit user choice. Without an opener, the originating mobile session remains the default; an unavailable opener falls back to the first eligible repository agent. The controls call `enqueue_agent_command` over HTTP. Desktop and mobile use `buildMarkdownReviewPrompt` for the same path, checkbox, and tweak-comment contract. Both views retain the pre-save review baseline across local saves and invalidate it on external reload. Before sending, `markdown_review_changed_lines` checks the captured content against disk and computes current-file ranges in Rust; the shared one-sentence prompt requests those ranges with their enclosing sections. Missing, unchanged, or stale snapshots retain whole-file reading. Successful sends acknowledge only the captured review window; failed sends retain it and later edits remain sendable.
+`FilesScreen` receives the existing mobile session list and the originating session ID from `MobileApp`. Its Markdown review controls prefer the document opener from published desktop metadata, resolve the stable TUIC identity to a live repository agent, and preserve an explicit user choice. Without an opener, the originating mobile session remains the default; an unavailable opener falls back to the first eligible repository agent. The controls call `enqueue_agent_command` over HTTP. Desktop and mobile use `buildMarkdownReviewPrompt` for the same path, checkbox, and tweak-comment contract. Both views retain the pre-save review baseline across local saves and invalidate it on external reload. Before sending, `markdown_review_changed_lines` checks the captured content against disk and computes current-file ranges in Rust; the shared one-sentence prompt requests those ranges with their enclosing sections. Without tweak comments, a short change that removes no line travels in the prompt as numbered current lines, and the agent is told not to re-read the file. Missing, unchanged, or stale snapshots retain whole-file reading. Successful sends acknowledge only the captured review window; failed sends retain it and later edits remain sendable.
 
 The embedded Progress list clamps long messages to four lines until More is
 pressed. Activity presents local 24-hour times, minute durations, and singular
@@ -387,7 +387,9 @@ actions in a full-height tray after a horizontal left swipe. A Sidebar-owned
 row identity permits one open tray across repositories; vertical scrolling and
 mouse interactions keep their existing behavior.
 
-Branch rows keep the status icon separate from the always-visible agents disclosure button. Clicking status selects the workspace; the chevron toggles its agents.
+Branch rows keep the status icon separate from the always-visible agents disclosure button. Clicking status selects the workspace; the chevron toggles its agents. The rich Merged pill shares the row’s Remove worktree eligibility and opens the same removal workflow without selecting the workspace.
+
+The Command Palette uses `revealRepoInSidebar` to expand and scroll to the selected repository. The reveal path uses the same repository filter as the sidebar and clears it only when the filter excludes the target.
 
 **Features:**
 - Expandable/collapsible repository entries
@@ -406,8 +408,8 @@ Branch rows keep the status icon separate from the always-visible agents disclos
 - Keyboard redirect to active terminal
 
 Shared PR presentation (`PrStateBadge`) and merge eligibility are leaf modules
-below the sidebar views. `RepoSection`, `GitHubPanel`, `PrSection`, and
-`RemoteOnlyPrPopover` do not import back through one another.
+below the sidebar views. `RepoSection`, `GitHubPanel`, and `PrSection`
+do not import back through one another.
 
 ### TabBar (`TabBar/`)
 
@@ -419,6 +421,7 @@ Terminal tab management.
 - Tab rename (double-click)
 - Close button per tab
 - Activity indicator (dot) for background terminals
+- Progress bar for reported percentages only
 - Awaiting input indicator (question/error icons)
 - Context menu: Close, Close Others, Close to Right
 - Context menu, debug builds only (`isPerfDebug()`): **Capture Session** — arms the raw PTY
@@ -579,18 +582,19 @@ order.
 
 ### PrDetailPopover (`PrDetailPopover/`)
 
-Rich PR detail popup shown on hover/click in sidebar.
+Rich PR detail popup shown on hover/click in sidebar. `PrDetailContent` is the shared body,
+laid out per UI v3 (`docs/frontend/ui-v3.md`); the sidebar PR rows, the remote-only PR popover
+and this popover all render it.
 
 **Displays:**
-- PR title, number, author
-- State (open, merged, closed, draft)
-- Merge readiness (ready, conflicts, behind, blocked)
-- Review decision (approved, changes requested, review required)
-- CI check summary (passed/failed/pending ring)
-- Individual CI check details
-- Labels with computed colors
-- Line change counts (+additions/-deletions)
-- Timestamps (created, updated)
+- PR title (wrapping, never truncated), number, author, last update
+- Status row: readiness, merge state, review decision, and a comments pill that opens the conversation
+- Next-action block chosen by `prNextAction` (Approve, Merge, Resolve conflicts, Open in Tasks) with the agent prompt split button
+- The caller's fixed toolbar (`shared/PanelToolbar.tsx`)
+- Sections (`ui/PanelSection.tsx`): Description, Checks (failed and pending first), Threads, AI Review
+- Labels with computed colors and line change counts (+additions/-deletions)
+
+`IssueDetailPopover/IssueDetailContent.tsx` is the issue counterpart with the same layers.
 
 ### StatusBar (`StatusBar/`)
 
@@ -653,6 +657,8 @@ Ideas panel with per-repo filtering and terminal integration.
 
 ### StoriesDialog (`StoriesDialog/`)
 
+The **List / Kanban** switch sits in the Stories column header, immediately before **New story**. Status, type and archive filters stay below it.
+
 Choose **All plans** in the Plans column to show stories from every non-archived plan together in List or Kanban. Each story row and card shows its plan title. Status, type and archived-story filters apply to the combined view. **Archived plans** switches the combined view to archived plans only, as it does for a single-plan view. Select a specific plan to filter back and enable plan editing or story creation. Story detail, status actions, workflow starts and run history use the selected story’s own plan; dependency choices stay inside that plan.
 
 Archive and restore controls send the selected record revision to the shared native service. Independent Archived plans and Archived stories toggles select archived records; Rust projects list ids and Kanban columns. Archived details stay readable, but work actions and new-story creation under archived plans are unavailable until restoration. Ownership refusals use the existing error banner.
@@ -661,7 +667,7 @@ QA stories have a separate status label, QA-only filter and Kanban column. Crite
 
 Story details show the persisted origin, plan step, revision and claiming session. A live terminal name appears beside the stable session ID; closed or unavailable terminals retain the ID. Transition history shows committed commands, revisions and actors in backend order, with Refresh history and explicit loading, error and empty states. New story offers Native or Plan step origin; a plan-step story requires a step label.
 
-The project-scoped plan and story dialog creates manual plans and stories, presents criteria and dependency status, and sends revision-checked actions through the shared IPC/HTTP transport. It uses wire status types generated from Rust with `python3 scripts/generate-story-types.py` (`--check` detects drift). The selected plan state stays visible beside cancellation counts while a story is selected. It renders the Rust `plan_view` projection, including transitive abandoned dependency labels and the WontFix count or all-cancelled label. Only a direct WontFix dependency on a Backlog story offers the human Remove action; the backend decides whether the dependent becomes Ready. Visible labels use `t()` and English catalog entries, the controls use style-guide tokens and button variants, and the close button takes focus when the dialog opens.
+The project-scoped plan and story dialog creates manual plans and stories, presents criteria and dependency status, and sends revision-checked actions through the shared IPC/HTTP transport. It uses wire status types generated from Rust with `python3 scripts/generate-story-types.py` (`--check` detects drift). The body is a fixed three-column grid (plans, stories, inspector) under a single Stories bar for filters and the List/Kanban switch. The inspector shows the selected story or, without one, the selected plan; a plan strip at its top keeps the plan state, cancellation counts and Edit/Archive plan actions visible in both cases. Empty Kanban statuses collapse to drop-target rails. It renders the Rust `plan_view` projection, including transitive abandoned dependency labels and the WontFix count or all-cancelled label. Only a direct WontFix dependency on a Backlog story offers the human Remove action; the backend decides whether the dependent becomes Ready. Visible labels use `t()` and English catalog entries, the controls use style-guide tokens and button variants, and the close button takes focus when the dialog opens.
 
 The Plans and Stories toolbar button (`StoriesButton.tsx`) widens into a pill while the project has an active plan: active plans, stories in progress and a done/total bar, with the breakdown in its tooltip and `aria-label`. Counts come from the Rust `summary` story action. Nothing signals story changes, so it re-reads on repo change, window focus or visibility, dialog close, and every 60 s while the window is visible; a failed call leaves the plain icon.
 
@@ -722,6 +728,8 @@ Reusable in-app confirmation dialog that replaces native Tauri `ask()` dialogs (
 Native SolidJS component (not a plugin) showing Claude API usage data. Displayed as a tab in the markdown/editor area. Features rate bucket gauges, per-model token breakdown, daily usage chart, and project stats. Clicking the Claude Usage ticker opens it for that terminal session's credential profile. The rate-limit API follows `CLAUDE_CONFIG_DIR`; transcript statistics still use the default Claude projects directory.
 
 Quota presentation is fed by `providerQuotaStore`: the initial `get_provider_quotas` response includes each key's `session_ids`. The store subscribes to quota and binding events before it applies that response. Session changes select cached entries; they do not start a provider read. A native agent badge accepts only its own registry owner and provider; an ego badge accepts only the ego owner. A previous agent's binding on the same PTY cannot supply quota text or a dashboard action while reconciliation is pending. An explicit refresh cannot store a different subscription's response under the requested key. Claude plan and extra-usage sections use the optional typed `detail` response, while quota bars use the registry windows. The local session statistics and timeline still refresh separately.
+
+The remaining-credits ticker keeps the last good quota during transient read failures. The first two actual failed reads stay quiet; from the third, it adds `retry`. Without a previous value it shows `updating` before that threshold. A successful read or newer passive quota clears the warning. Authentication and response-contract errors remain immediate. This display policy does not change provider reads, retry timing or cooldowns.
 
 ### CodexUsageDashboard (`CodexUsageDashboard/`)
 
@@ -821,7 +829,7 @@ Browser HTML and Markdown previews load local images only from open repositories
 
 Rich `RepoSection` metadata shows PR and worktree count chips only for positive counts, with reactive store updates.
 
-In rich mode, sessions idle for more than two hours fold into an expandable count. Backend activity timestamps determine age; busy sessions, awaiting input, unread output, selected rows and parents of visible children stay visible. Expanding preserves row order. Compact mode does not fold idle sessions.
+Sessions are never folded by idle age: every session row stays visible in its own order.
 
 Rich working agent rows reserve two clamped intent lines. Idle, awaiting-input and error rows stay on one line with status dots; their full intent, task or prompt remains in the tooltip. Compact rows keep their one-line layout.
 
@@ -929,6 +937,8 @@ GitHub Tasks boards (#1846-55d7): the optional provider `listBoards(signal)` por
 
 TasksDetail provides Follow task / Unfollow task in its toolbar. Settings → Notifications has a Tasks section with an independent default-off OS notice preference.
 
+`PanelOrchestrator` wraps the inline File Browser and Git views in `RetainedPanel`. To opt in another panel, pass its effective `visible` flag to both the wrapper and the child, plus `retain` while eviction would lose unfinished work. The wrapper cancels pending eviction on reopen or disposal and never mounts a panel before first use. Keep small restorable values in the parent, outside the retained subtree, and scope repository state by filesystem root. Keep DOM, live requests, listings and caches inside the child. Detached window owners do not use the retention wrapper. File Browser restores the viewport by row identity and offset after expanded listings settle, even when a quick reopen reuses the mounted instance.
+
 FileBrowserPanel subscribes to successful folder-drop completion and routes it through its existing mutation refresh. The subscription is scoped to the filesystem root and owning connection, and is removed when the panel unmounts.
 
 External changes use nonrecursive directory watches for the current listing and each visible expanded tree node. The panel reconciles this set without restarting unchanged watches, invalidates the changed relative cache key, and reloads cached children when their watch resumes after a collapse or hidden panel. Watches stop when their directory leaves the visible tree, during search, or when the panel closes. This path does not depend on Git status or repository revisions. The backend shares one native watch per absolute path and counts successful acquisitions across IPC and HTTP consumers, so one panel releasing a path does not stop another panel's watch.
@@ -970,7 +980,7 @@ Shell-folder rows offer the same available-agent menu as Git workspace rows.
 Launching an agent uses the folder as its working directory, without creating a
 branch or worktree. The Add Terminal button also offers agents on a long press.
 
-Detached worktree inventory is rendered by `RepoSection` as informational rows, outside the selectable branch-workspace list. The header retains a detached count while folded; no branch or terminal actions are attached to detached rows.
+Detached worktree inventory is rendered by `DetachedWorktreeRow`, outside the selectable branch-workspace list. A row click never selects a branch. Hover actions reattach the checkout to a new branch or remove it through `resolve_detached_worktree_cmd`; a `head_not_on_any_ref` outcome shows Branch & remove / Remove anyway. The header retains a detached count while folded.
 
 FileBrowserPanel and TreeNode render the backend link target and target kind with a link icon instead of a file-size badge. Delete refreshes the listing after success and shows a persistent error notification after failure. Navigation stays unchanged. The code editor shows the backend target-specific refusal when an outside-repository link is opened.
 
@@ -1089,3 +1099,19 @@ The Stories dialog run history expands **Inspect delivery and cost** on demand. 
 - `AgentHealthView` (Activity Dashboard, including detached windows) renders health entries only: Failed, Stalled, Input stalled and Blocked. A missing live stage alone is not a health warning, even for a managed agent. Detached navigation is routed back to the main window.
 
 The bounded correction-region section renders the backend-generated criteria, selected activity, correction limit and full input/output/control/loop/subflow contract. It opens the exact selected child publication read only and validates before adopting the generated definition. Retained inspection displays consumed corrections from the durable correction loop iteration, excluding the initial attempt; there is no independent UI budget counter.
+
+`RunList` opens active/recent neutral runs from `NeutralInspection`. `RunGraph`
+renders the exact retained graph and Rust-authored node states, independently of
+the editable draft or event page. `workflowApprovals` reconciles retained pending
+questions and attention entries; `WorkflowApprovalHost` mounts in both desktop
+application overlays and the mobile shell and submits the existing fenced answers.
+
+### AI Chat reply choices
+
+`ReplyChoices` gives task-list items in an assistant reply local binary checkbox
+state. It uses `ContentRenderer` source-line metadata, preserves nesting and raw
+option text, and never edits the ACP transcript. **Send choices** sends selected
+and unselected task items through the conversation's existing suggestion/send
+callback, then locks that reply. Desktop and mobile both use `Transcript` and
+the same callback; there is no new IPC or HTTP endpoint. Read-only transcripts
+keep these checkboxes disabled.
