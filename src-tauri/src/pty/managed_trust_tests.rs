@@ -98,9 +98,9 @@ fn replay_recorded_managed_trust(agent: &str, managed: bool) -> Vec<u8> {
             if record.direction == crate::pty_capture::CaptureDirection::Input {
                 break;
             }
-            let data = escapes.push(&utf8.push(&record.data));
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
-            processor.process_chunk(&clean, &silence, sid, &state);
+            let data = escapes.push(utf8.push(&record.data));
+            let clean: &str = &data;
+            processor.process_chunk(clean, &silence, sid, &state);
         }
     }
     let result = written.lock().unwrap().clone();
@@ -187,9 +187,9 @@ fn replay_managed_first_run(
                 }
                 continue;
             }
-            let data = escapes.push(&utf8.push(&record.data));
-            let (clean, _) = crate::state::strip_kitty_sequences(&data);
-            processor.process_chunk(&clean, silence, sid, state);
+            let data = escapes.push(utf8.push(&record.data));
+            let clean: &str = &data;
+            processor.process_chunk(clean, silence, sid, state);
         }
     }
     // Drop the emulator's own answers to the capture's terminal queries

@@ -1,6 +1,7 @@
 import { type Component, createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { invoke } from "../../invoke";
 import { appLogger } from "../../stores/appLogger";
+import { toastsStore } from "../../stores/toasts";
 import { tunnelPanelStore } from "../../stores/tunnelPanel";
 import type { TunnelProfile } from "../../stores/tunnels";
 import { tunnelsStore } from "../../stores/tunnels";
@@ -35,8 +36,10 @@ export const TunnelsPanel: Component = () => {
 			const entries = await invoke<AuditEntry[]>("get_tunnel_audit", { id, limit: 20 });
 			if (expandedId() !== id) return;
 			setAuditEntries(entries ?? []);
-		} catch {
+		} catch (err) {
 			if (expandedId() !== id) return;
+			appLogger.error("app", "Failed to load tunnel audit", err);
+			toastsStore.add("Could not load tunnel audit", String(err), "error", true);
 			setAuditEntries([]);
 		}
 	};

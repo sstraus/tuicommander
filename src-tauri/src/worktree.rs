@@ -13,14 +13,25 @@ use tauri::State;
 
 pub(crate) use tuic_git::worktree::*;
 
+use crate::provider_gateway::contracts::Origin;
+
 /// Call only on a blocking thread; the domain callback stays synchronous.
 pub(crate) fn pr_proof(
     state: Arc<AppState>,
     rt: tokio::runtime::Handle,
 ) -> impl Fn(&Path, &str, &str) -> bool {
     move |repo, branch, tip| {
-        rt.block_on(query_merged_github_pr(&state, repo, branch, tip))
-            .unwrap_or(false)
+        preflight_pr_proof(&PR_PROOFS, repo, branch, tip, || {
+            proof_lookup(&state, repo, branch, tip, || {
+                rt.block_on(query_merged_github_pr(
+                    &state,
+                    repo,
+                    branch,
+                    tip,
+                    Origin::interactive("worktree.removal_preflight"),
+                ))
+            })
+        })
     }
 }
 
@@ -32,14 +43,62 @@ fn merged_github_pr_proves_tip(state: &Arc<AppState>) -> impl Fn(&Path, &str, &s
     move |repo, branch, tip| proof.as_ref().is_some_and(|proof| proof(repo, branch, tip))
 }
 
+/// How long a failed lookup is not retried.
+const FAILED_PR_LOOKUP_TTL: Duration = Duration::from_secs(60);
+
+static FAILED_PR_LOOKUPS: std::sync::LazyLock<moka::sync::Cache<(PathBuf, String, String), ()>> =
+    std::sync::LazyLock::new(|| {
+        moka::sync::Cache::builder()
+            .max_capacity(1024)
+            .time_to_live(FAILED_PR_LOOKUP_TTL)
+            .build()
+    });
+
 /// How long the sidebar refresh trusts a GitHub answer for one branch tip.
+/// Domain cache, not a gateway entry: the key is a branch tip and the value a
+/// derived verdict ("a merged PR proves this tip"), which no HTTP response or write tag maps to.
 const PR_PROOF_TTL: Duration = Duration::from_secs(300);
+
+/// A merged PR at this exact tip stays merged, so a positive outlives the
+/// 10-minute re-inspection of the auto-archive sweep.
+const MERGED_PR_PROOF_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn pr_proof_ttl(proven: bool) -> Duration {
+    if proven {
+        MERGED_PR_PROOF_TTL
+    } else {
+        PR_PROOF_TTL
+    }
+}
+
+struct PrProofExpiry;
+
+impl moka::Expiry<(PathBuf, String, String), bool> for PrProofExpiry {
+    fn expire_after_create(
+        &self,
+        _: &(PathBuf, String, String),
+        proven: &bool,
+        _: std::time::Instant,
+    ) -> Option<Duration> {
+        Some(pr_proof_ttl(*proven))
+    }
+
+    fn expire_after_update(
+        &self,
+        _: &(PathBuf, String, String),
+        proven: &bool,
+        _: std::time::Instant,
+        _: Option<Duration>,
+    ) -> Option<Duration> {
+        Some(pr_proof_ttl(*proven))
+    }
+}
 
 static PR_PROOFS: std::sync::LazyLock<moka::sync::Cache<(PathBuf, String, String), bool>> =
     std::sync::LazyLock::new(|| {
         moka::sync::Cache::builder()
             .max_capacity(1024)
-            .time_to_live(PR_PROOF_TTL)
+            .expire_after(PrProofExpiry)
             .build()
     });
 
@@ -53,22 +112,72 @@ pub(crate) fn merged_github_pr_proves_tip_cached(repo: &Path, branch: &str, tip:
 
 /// Sidebar monitoring variant: every repository refresh asked GitHub about every
 /// unmerged branch (one paginated GraphQL lookup each), many times a minute under agent
-/// writes. A definitive answer is reused for `PR_PROOF_TTL`; a failed lookup is
-/// not remembered. Removal preflights keep the uncached function above.
+/// writes. A definitive answer is reused for `pr_proof_ttl`; a failed lookup is
+/// not retried for `FAILED_PR_LOOKUP_TTL`. Removal preflights reuse only a positive answer
+/// (`preflight_pr_proof`).
 pub(crate) fn merged_github_pr_proves_tip_monitoring(
     state: &Arc<AppState>,
     repo: &Path,
     branch: &str,
     tip: &str,
 ) -> bool {
-    cached_pr_proof(&PR_PROOFS, repo, branch, tip, || {
-        let rt = tokio::runtime::Handle::try_current().ok()?;
-        rt.block_on(query_merged_github_pr(state, repo, branch, tip))
+    cached_pr_proof(&PR_PROOFS, &FAILED_PR_LOOKUPS, repo, branch, tip, || {
+        proof_lookup(state, repo, branch, tip, || {
+            let rt = tokio::runtime::Handle::try_current().ok()?;
+            rt.block_on(query_merged_github_pr(
+                state,
+                repo,
+                branch,
+                tip,
+                Origin::background("worktree.monitoring"),
+            ))
+        })
     })
+}
+
+/// The poller already holds every PR it polled; ask GitHub only on a miss.
+fn proof_lookup(
+    state: &AppState,
+    repo: &Path,
+    branch: &str,
+    tip: &str,
+    network: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    let known_merged = repo.to_str().is_some_and(|repo| {
+        state
+            .github
+            .poller
+            .lock()
+            .as_ref()
+            .is_some_and(|poller| poller.merged_pr_proves_tip(repo, branch, tip))
+    });
+    if known_merged { Some(true) } else { network() }
+}
+
+/// Removal preflight: only a positive answer is reused. A merged PR at this tip
+/// stays merged; a negative or a failure is asked fresh, because the PR may have
+/// merged since.
+fn preflight_pr_proof(
+    cache: &moka::sync::Cache<(PathBuf, String, String), bool>,
+    repo: &Path,
+    branch: &str,
+    tip: &str,
+    lookup: impl FnOnce() -> Option<bool>,
+) -> bool {
+    let key = (repo.to_path_buf(), branch.to_owned(), tip.to_owned());
+    if cache.get(&key) == Some(true) {
+        return true;
+    }
+    let proven = lookup() == Some(true);
+    if proven {
+        cache.insert(key, true);
+    }
+    proven
 }
 
 fn cached_pr_proof(
     cache: &moka::sync::Cache<(PathBuf, String, String), bool>,
+    failures: &moka::sync::Cache<(PathBuf, String, String), ()>,
     repo: &Path,
     branch: &str,
     tip: &str,
@@ -78,12 +187,18 @@ fn cached_pr_proof(
     if let Some(answer) = cache.get(&key) {
         return answer;
     }
+    if failures.contains_key(&key) {
+        return false;
+    }
     match lookup() {
         Some(answer) => {
             cache.insert(key, answer);
             answer
         }
-        None => false,
+        None => {
+            failures.insert(key, ());
+            false
+        }
     }
 }
 
@@ -93,8 +208,9 @@ async fn query_merged_github_pr(
     repo: &Path,
     branch: &str,
     tip: &str,
+    origin: Origin,
 ) -> Option<bool> {
-    let api = crate::github_pr_api::RepoApi::resolve(state, repo.to_str()?)
+    let api = crate::github_pr_api::RepoApi::resolve(state, repo.to_str()?, origin)
         .await
         .ok()?;
     let variables = serde_json::json!({"owner":api.owner, "name":api.repo, "branch":branch});
@@ -153,14 +269,20 @@ pub(crate) struct WorktreeRemovalPreview {
     pub live_sessions: Vec<WorktreeLiveSession>,
     pub warnings: Vec<String>,
     pub archive_checklist: ArchiveChecklist,
+    pub cleanup_decision: crate::worktree_policy::CleanupDecision,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ArchiveChecklist {
     pub checks: Vec<ArchiveCheck>,
     pub can_delete: bool,
+    /// Clean, session-free checkout whose commits lack integration proof: the
+    /// folder can go while the local branch keeps every commit.
+    pub can_remove_keeping_branch: bool,
     pub archive_explanation: String,
     pub delete_explanation: String,
+    /// Empty unless `can_remove_keeping_branch`.
+    pub remove_explanation: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,6 +295,8 @@ pub(crate) struct ArchiveCheck {
 pub(crate) struct WorktreeLiveSession {
     pub session_id: String,
     pub name: String,
+    #[serde(skip)]
+    closable_pty: bool,
 }
 
 /// Durable tabs still own their checkout even though their PTY has ended.
@@ -198,6 +322,7 @@ fn suspended_users_in(checkout: &Path) -> Result<Vec<WorktreeLiveSession>, Strin
         })
         .map(|record| WorktreeLiveSession {
             session_id: record.tuic_session.clone(),
+            closable_pty: false,
             name: format!(
                 "Suspended tab: {}",
                 record.name.as_deref().unwrap_or(&record.tuic_session)
@@ -232,15 +357,23 @@ pub(crate) fn live_sessions_in(state: &AppState, checkout: &Path) -> Vec<Worktre
     let mut live_sessions = Vec::new();
     for entry in &state.session_maps.sessions {
         let session = entry.value().lock();
-        let cwd = session.cwd.as_ref().map(PathBuf::from).or_else(|| {
-            session
-                .worktree
-                .as_ref()
-                .map(|worktree| worktree.path.clone())
-        });
-        if cwd.is_some_and(|cwd| cwd.canonicalize().unwrap_or(cwd).starts_with(&root)) {
+        let in_checkout = |path: &Path| {
+            path.canonicalize()
+                .unwrap_or_else(|_| path.to_path_buf())
+                .starts_with(&root)
+        };
+        let cwd_matches = session
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| in_checkout(Path::new(cwd)));
+        let declared_here = session
+            .worktree
+            .as_ref()
+            .is_some_and(|worktree| in_checkout(&worktree.path));
+        if cwd_matches || declared_here {
             live_sessions.push(WorktreeLiveSession {
                 session_id: entry.key().clone(),
+                closable_pty: cwd_matches,
                 name: session
                     .display_name
                     .clone()
@@ -255,6 +388,7 @@ pub(crate) fn live_sessions_in(state: &AppState, checkout: &Path) -> Vec<Worktre
             tracing::error!(%error, "Cannot inspect suspended checkout users");
             live_sessions.push(WorktreeLiveSession {
                 session_id: "suspended-storage-unavailable".into(),
+                closable_pty: false,
                 name: format!("Suspended tabs unavailable: {error}"),
             });
         }
@@ -269,9 +403,15 @@ pub(crate) fn inspect_worktree_removal(
     workspace_id: &str,
 ) -> WorktreeRemovalPreview {
     let lifecycle = inspect_workspace_lifecycle(state, repo_path, workspace_id);
-    let worktree_path = tuic_git::worktree::resolve_removable_workspace(repo_path, workspace_id)
-        .ok()
-        .map(|workspace| PathBuf::from(workspace.path));
+    let workspace = tuic_git::worktree::resolve_removable_workspace(repo_path, workspace_id).ok();
+    let worktree_path = workspace
+        .as_ref()
+        .map(|workspace| PathBuf::from(&workspace.path));
+    // A squash or rebase merge integrates the changes without the commits.
+    let content_proof = workspace
+        .as_ref()
+        .and_then(|workspace| lifecycle.content_integration_proof(repo_path, &workspace.branch))
+        .map(str::to_owned);
     let untracked_files = worktree_path.as_ref().and_then(|path| {
         git_cmd(path)
             .args([
@@ -353,7 +493,14 @@ pub(crate) fn inspect_worktree_removal(
         lifecycle.commit_status,
         WorkspaceCommitStatus::Merged | WorkspaceCommitStatus::InSync
     );
-    let commits_passed = integrated && commits.as_ref().is_ok_and(|(_, count)| *count == 0);
+    // Commits outside the default branch whose changes are already in it.
+    let squashed = content_proof
+        .is_some()
+        .then(|| commits.as_ref().ok().filter(|(_, count)| *count > 0))
+        .flatten()
+        .cloned();
+    let commits_passed =
+        integrated && (squashed.is_some() || commits.as_ref().is_ok_and(|(_, count)| *count == 0));
     let sessions_unknown = live_sessions
         .iter()
         .any(|session| session.session_id == "suspended-storage-unavailable");
@@ -368,9 +515,10 @@ pub(crate) fn inspect_worktree_removal(
         },
         ArchiveCheck {
             passed: commits_passed,
-            label: match &commits {
-                Ok((base, 0)) if integrated => format!("All commits are in {base}"),
-                Ok((base, count)) if *count > 0 => format!("{count} commits not in {base}"),
+            label: match (&commits, &squashed) {
+                (_, Some((base, _))) => format!("All changes are in {base} (squash merge)"),
+                (Ok((base, 0)), _) if integrated => format!("All commits are in {base}"),
+                (Ok((base, count)), _) if *count > 0 => format!("{count} commits not in {base}"),
                 _ => "Branch integration could not be verified".into(),
             },
         },
@@ -396,20 +544,62 @@ pub(crate) fn inspect_worktree_removal(
             ),
         });
     }
-    let can_delete = checks.iter().all(|check| check.passed)
-        && lifecycle.removal_safety == WorkspaceRemovalSafety::Safe
-        && !lifecycle.missing_checkout;
+    let removable_checkout =
+        lifecycle.removal_safety == WorkspaceRemovalSafety::Safe && !lifecycle.missing_checkout;
+    let can_delete = removable_checkout
+        && dirty == Some(0)
+        && commits_passed
+        && lifecycle.submodule_unpushed_commits.is_empty()
+        && live_sessions.iter().all(|session| session.closable_pty);
+    // Keeping the branch keeps every commit, so only work outside the commits
+    // (changes, sessions, submodule commits) can be lost by removing the folder.
+    let can_remove_keeping_branch = !can_delete
+        && removable_checkout
+        && workspace.is_some()
+        && dirty == Some(0)
+        && live_sessions.is_empty()
+        && lifecycle.submodule_unpushed_commits.is_empty();
+    let unproven = match &commits {
+        Ok((base, count)) if *count > 0 => {
+            format!("{count} commits are not proven to be in {base}")
+        }
+        _ => "branch integration is not proven".into(),
+    };
+    let remove_explanation = match &workspace {
+        Some(workspace) if can_remove_keeping_branch => {
+            let kept = match &commits {
+                Ok((_, count)) if *count > 0 => format!("its {count} commits"),
+                _ => "all its commits".into(),
+            };
+            format!(
+                "removes the folder only. The local branch {} and {kept} are kept, so nothing is lost.",
+                workspace.branch
+            )
+        }
+        _ => String::new(),
+    };
     let mut losses = Vec::new();
     if let Some(count) = dirty.filter(|count| *count > 0) {
         losses.push(format!("{count} changes"));
     }
     if let Ok((_, count)) = &commits
         && *count > 0
+        && squashed.is_none()
     {
         losses.push(format!("{count} commits"));
     }
-    let delete_explanation = if can_delete {
-        "removes the folder and the local branch. Nothing is lost.".into()
+    let mut delete_explanation = if can_remove_keeping_branch {
+        format!("{unproven}, so the branch is not deleted.")
+    } else if let (true, Some((base, count))) = (can_delete, &squashed) {
+        format!(
+            "removes the folder and the local branch. Its {count} commits are not kept, but their changes are already in {base}."
+        )
+    } else if can_delete {
+        if live_sessions.is_empty() {
+            "removes the folder and the local branch. Nothing is lost.".into()
+        } else {
+            "removes the folder and the local branch.".into()
+        }
     } else if !losses.is_empty() {
         format!(
             "you would lose {}.{}",
@@ -436,9 +626,21 @@ pub(crate) fn inspect_worktree_removal(
     } else {
         "workspace safety could not be verified. Review the failed checks.".into()
     };
+    if can_delete && !live_sessions.is_empty() {
+        delete_explanation.push_str(&format!(
+            " Delete closes {} before removing the workspace.",
+            if live_sessions.len() == 1 {
+                "the open terminal or agent".into()
+            } else {
+                format!("all {} open terminals or agents", live_sessions.len())
+            }
+        ));
+    }
     let archive_checklist = ArchiveChecklist {
         checks,
         can_delete,
+        can_remove_keeping_branch,
+        remove_explanation,
         archive_explanation: if can_delete {
             "the folder is kept for reuse, the branch stays."
         } else {
@@ -447,6 +649,8 @@ pub(crate) fn inspect_worktree_removal(
         .into(),
         delete_explanation,
     };
+    let cleanup_decision =
+        crate::worktree_policy::cleanup_decision(&lifecycle, untracked_files, &live_sessions);
     WorktreeRemovalPreview {
         lifecycle,
         untracked_files,
@@ -454,6 +658,7 @@ pub(crate) fn inspect_worktree_removal(
         live_sessions,
         warnings,
         archive_checklist,
+        cleanup_decision,
     }
 }
 
@@ -558,14 +763,29 @@ pub(crate) fn remove_worktree_with_presence_confirmation(
     if permanent_delete {
         // Delete is not force removal: a stale dialog must never discard new work
         // or close an agent before the ownership check can see it.
+        // Without branch deletion it removes only the folder: the branch keeps
+        // every commit, so integration proof is not required, cleanliness is.
+        // DEFERRED (2026-12-02) — session admission and cwd changes are not
+        // serialized with Git removal. This is a fresh check, not an atomic guard.
         let preview = inspect_worktree_removal(state, Path::new(repo_path), workspace_id);
-        if !delete_branch
-            || force
+        let checklist = &preview.archive_checklist;
+        let allowed = if delete_branch {
+            checklist.can_delete
+        } else {
+            checklist.can_delete || checklist.can_remove_keeping_branch
+        };
+        if force
             || override_lock
             || confirm_missing_checkout
-            || !preview.archive_checklist.can_delete
+            || !allowed
+            || !preview.live_sessions.is_empty()
         {
-            return Err("Cannot delete workspace: it must be clean, integrated and have no live sessions; review its current state".into());
+            return Err(if delete_branch {
+                "Cannot delete workspace: it must be clean, integrated and have no live sessions; review its current state"
+            } else {
+                "Cannot remove workspace: it must be clean and have no live sessions or unpushed submodule commits; review its current state"
+            }
+            .into());
         }
     }
     if !permanent_delete
@@ -660,18 +880,6 @@ pub(crate) fn sweep_archive_retention_impl(
         state.invalidate_repo_caches(repo_path);
     }
     Ok(report)
-}
-
-#[cfg(feature = "desktop")]
-#[tauri::command]
-pub(crate) async fn sweep_archive_retention(
-    state: State<'_, Arc<AppState>>,
-    repo_path: String,
-) -> Result<ArchiveRetentionReport, String> {
-    let state = state.inner().clone();
-    tokio::task::spawn_blocking(move || sweep_archive_retention_impl(&state, &repo_path))
-        .await
-        .map_err(|error| format!("Task panic: {error}"))?
 }
 
 /// Resolve the effective archive_script for a repo from the three-tier config:
@@ -870,7 +1078,7 @@ pub(crate) fn get_worktrees_dir(
 
 /// Branch labels are branch-keyed, so a removed worktree drops the label only
 /// when the branch itself is gone. Recycling and `delete_branch=false` keep it.
-fn drop_label_of_deleted_branch(repo_path: &str, outcome: &RemoveWorktreeOutcome) {
+pub(crate) fn drop_label_of_deleted_branch(repo_path: &str, outcome: &RemoveWorktreeOutcome) {
     let branch_survives = git_cmd(Path::new(repo_path))
         .args([
             "show-ref",
@@ -982,6 +1190,7 @@ pub(crate) async fn delete_local_branch(
     branch_name: String,
     workspace_id: String,
     keep_worktree: Option<bool>,
+    automatic: Option<bool>,
 ) -> Result<(), String> {
     let keep_worktree = keep_worktree.unwrap_or(false);
     {
@@ -989,6 +1198,12 @@ pub(crate) async fn delete_local_branch(
         let branch_name = branch_name.clone();
         let workspace_id = workspace_id.clone();
         tokio::task::spawn_blocking(move || {
+            let _policy_guard = automatic
+                .unwrap_or(false)
+                .then(crate::worktree_policy::lock);
+            if automatic.unwrap_or(false) {
+                crate::worktree_policy::guard_automatic_delete(&repo_path, &workspace_id)?;
+            }
             guard_suspended_workspace(Path::new(&repo_path), &workspace_id)?;
             delete_local_branch_impl(&repo_path, &branch_name, &workspace_id, keep_worktree)
         })
@@ -1025,11 +1240,11 @@ pub(crate) fn archive_pool_for_repo(repo_path: &Path, app_worktrees_dir: &Path) 
     resolve_worktree_dir_for_repo(&root, app_worktrees_dir).join("__archived")
 }
 
-/// Cached workspaces (id -> checkout) for synchronous callers (MCP handlers, etc.).
+/// Shared cached inventory for synchronous callers (MCP handlers, etc.).
 pub(crate) fn get_worktree_paths_cached(
     state: &crate::state::AppState,
     repo_path: &str,
-) -> Result<HashMap<String, WorkspaceWorktree>, String> {
+) -> Result<std::sync::Arc<WorktreeInventory>, String> {
     let p = repo_path.to_string();
     state
         .git_cache
@@ -1040,7 +1255,6 @@ pub(crate) fn get_worktree_paths_cached(
                 .worktree_inventory(Path::new(&p), Some(&pool))
                 .map(std::sync::Arc::new)
         })
-        .map(|inventory| inventory.worktree_paths.clone())
         .map_err(|error| format!("Worktree discovery failed: {error}"))
 }
 
@@ -1054,6 +1268,35 @@ pub(crate) fn remove_orphan_checkout(
     confirmed_sessions: &[String],
     expected_fingerprint: Option<&str>,
 ) -> Result<(), String> {
+    remove_orphan_checkout_impl(
+        state,
+        repo_path,
+        worktree_path,
+        safe_only,
+        confirmed_sessions,
+        expected_fingerprint,
+        safe_only,
+    )
+}
+
+pub(crate) fn remove_orphan_checkout_explicit(
+    state: &AppState,
+    repo_path: &str,
+    worktree_path: &str,
+) -> Result<(), String> {
+    remove_orphan_checkout_impl(state, repo_path, worktree_path, true, &[], None, false)
+}
+
+fn remove_orphan_checkout_impl(
+    state: &AppState,
+    repo_path: &str,
+    worktree_path: &str,
+    safe_only: bool,
+    confirmed_sessions: &[String],
+    expected_fingerprint: Option<&str>,
+    automatic: bool,
+) -> Result<(), String> {
+    let _policy_guard = crate::worktree_policy::lock();
     validate_worktree_path(repo_path, worktree_path)?;
     orphan_removal_guard(
         state,
@@ -1062,6 +1305,20 @@ pub(crate) fn remove_orphan_checkout(
         safe_only,
         confirmed_sessions,
     )?;
+    let _allocation = if automatic {
+        let guard = allocation_guard(Path::new(repo_path))?;
+        guard_recent_allocation(Path::new(repo_path), Path::new(worktree_path))?;
+        orphan_removal_guard(
+            state,
+            repo_path,
+            worktree_path,
+            safe_only,
+            confirmed_sessions,
+        )?;
+        Some(guard)
+    } else {
+        None
+    };
 
     let path = PathBuf::from(worktree_path);
     let worktree = WorktreeInfo {
@@ -1130,6 +1387,34 @@ pub(crate) async fn resolve_worktree_diagnostic_cmd(
         resolve_worktree_diagnostic(&repo_path, &worktree_path, action)?;
         state.invalidate_repo_caches(&repo_path);
         Ok(())
+    })
+    .await
+    .map_err(|e| format!("Task panic: {e}"))?
+}
+
+/// Reattach (create a branch in) or remove one detached checkout shown in the sidebar.
+/// The path must be a current detached checkout of the repository.
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub(crate) async fn resolve_detached_worktree_cmd(
+    state: State<'_, Arc<AppState>>,
+    repo_path: String,
+    worktree_path: String,
+    action: tuic_git::detached_worktree::DetachedWorktreeAction,
+    branch: Option<String>,
+    allow_unreferenced_head: Option<bool>,
+) -> Result<tuic_git::detached_worktree::DetachedWorktreeOutcome, String> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let outcome = tuic_git::detached_worktree::resolve_detached_worktree(
+            &repo_path,
+            &worktree_path,
+            action,
+            branch.as_deref(),
+            allow_unreferenced_head.unwrap_or(false),
+        )?;
+        state.invalidate_repo_caches(&repo_path);
+        Ok(outcome)
     })
     .await
     .map_err(|e| format!("Task panic: {e}"))?
@@ -1217,10 +1502,20 @@ pub(crate) fn switch_branch_impl(
     }
     args.push(&branch_name);
 
-    git_cmd(&base_repo).args(&args).run().map_err(|e| {
-        crate::git_locks::describe_stale_lock(&base_repo)
-            .unwrap_or_else(|| format!("Checkout failed: {e}"))
-    })?;
+    if let Err(e) = git_cmd(&base_repo).args(&args).run() {
+        let reason = crate::git_locks::describe_stale_lock(&base_repo)
+            .unwrap_or_else(|| format!("Checkout failed: {e}"));
+        // The changes were stashed for the switch that did not happen: give them
+        // back instead of leaving a clean tree and a forgotten stash entry.
+        let note = if !did_stash {
+            ""
+        } else if git_cmd(&base_repo).args(["stash", "pop"]).run().is_ok() {
+            " (your stashed changes were restored)"
+        } else {
+            " (your changes are still in the stash: run `git stash pop`)"
+        };
+        return Err(format!("{reason}{note}"));
+    }
 
     state.invalidate_repo_caches(&repo_path);
 
@@ -1330,6 +1625,18 @@ fn cleanup_needs_lifecycle_confirmation(
         || (require_merged && preview.lifecycle.commit_status != WorkspaceCommitStatus::Merged)
 }
 
+/// An agent peer that created a worktree through MCP owns it until it exits: its
+/// processes can run there from any cwd, so only the creator removes it while alive.
+fn guard_live_creator(state: &AppState, repo: &Path, workspace_id: &str) -> Result<(), String> {
+    let workspace = resolve_workspace(repo, workspace_id)?;
+    match tuic_git::worktree::worktree_creator_session(Path::new(&workspace.path)) {
+        Some(creator) if state.live_pty_for_peer(&creator).is_some() => Err(format!(
+            "Automatic cleanup waits for creator session {creator} to exit"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Archive the checkout and drop its branch (recovery ref kept). Only the
 /// unattended merged-worktree sweep asks for it; plain "archive" keeps the branch.
 pub(crate) const ARCHIVE_AND_DROP_BRANCH: &str = "archive_and_drop_branch";
@@ -1342,9 +1649,16 @@ pub(crate) fn finalize_merged_worktree_impl_with_confirmation(
     force: bool,
     expected_fingerprint: Option<&str>,
 ) -> Result<MergeArchiveResult, String> {
+    let _policy_guard = (action == ARCHIVE_AND_DROP_BRANCH).then(crate::worktree_policy::lock);
     let script = resolve_archive_script(&repo_path);
     let base_repo = std::path::PathBuf::from(&repo_path);
     guard_suspended_workspace(&base_repo, &workspace_id)?;
+    if action == ARCHIVE_AND_DROP_BRANCH {
+        let workspace = resolve_any_workspace(&base_repo, &workspace_id)?;
+        if crate::worktree_policy::is_kept(&repo_path, &workspace.path)? {
+            return Err("Worktree kept by the shared cleanup policy".into());
+        }
+    }
 
     if let Some(expected) = expected_fingerprint {
         let workspace = resolve_any_workspace(&base_repo, &workspace_id)?;
@@ -1386,10 +1700,20 @@ pub(crate) fn finalize_merged_worktree_impl_with_confirmation(
             // show. Resolution here is also still safe to fail — nothing has been
             // mutated yet.
             let branch = resolve_workspace(&base_repo, &workspace_id)?.branch;
-            let archive_path = archive_worktree(&base_repo, &workspace_id, script.as_deref())?;
-            let branch_delete_warning = if action == ARCHIVE_AND_DROP_BRANCH
-                && outside.as_ref().is_ok_and(|(_, count)| *count == 0)
-            {
+            // A squash merge leaves the commits outside the default branch, but
+            // the archive keeps a recovery ref at the tip either way.
+            let integrated = outside.as_ref().is_ok_and(|(_, count)| *count == 0)
+                || (action == ARCHIVE_AND_DROP_BRANCH
+                    && inspect_workspace_lifecycle(state, &base_repo, &workspace_id)
+                        .content_integration_proof(&base_repo, &branch)
+                        .is_some());
+            let archive_path = if action == ARCHIVE_AND_DROP_BRANCH {
+                guard_live_creator(state, &base_repo, &workspace_id)?;
+                archive_worktree_automatic(&base_repo, &workspace_id, script.as_deref())?
+            } else {
+                archive_worktree(&base_repo, &workspace_id, script.as_deref())?
+            };
+            let branch_delete_warning = if action == ARCHIVE_AND_DROP_BRANCH && integrated {
                 tuic_git::worktree::retire_archived_branch(
                     &base_repo,
                     Path::new(&archive_path),
@@ -1529,6 +1853,10 @@ pub(crate) fn merge_and_archive_worktree_impl_with_confirmation(
     force: bool,
     expected_fingerprint: Option<&str>,
 ) -> Result<MergeArchiveResult, String> {
+    // Both names reach `git checkout` / `git merge` as bare arguments: a leading
+    // `-` would parse as an option (`-f` discards the base checkout's edits).
+    crate::git::validate_branch_name(&target_branch)?;
+    crate::git::validate_branch_name(&branch_name)?;
     let script = resolve_archive_script(&repo_path);
     let base_repo = PathBuf::from(&repo_path);
     if after_merge == "archive" || after_merge == "delete" {
@@ -1803,6 +2131,9 @@ pub(crate) fn orphan_removal_guard(
     safe_only: bool,
     confirmed_sessions: &[String],
 ) -> Result<(), String> {
+    if crate::worktree_policy::is_kept(repo_path, worktree_path)? {
+        return Err("Worktree kept by the shared cleanup policy".into());
+    }
     guard_suspended_users(Path::new(worktree_path))?;
     if safe_only {
         return orphan_cleanup_safety_with_sessions(state, repo_path, worktree_path);
@@ -1829,7 +2160,13 @@ pub(crate) fn assess_orphan_cleanup_with_sessions(
     state: &AppState,
     repo_path: &str,
 ) -> Result<Vec<OrphanCleanupReview>, String> {
-    Ok(tuic_git::worktree::assess_orphan_worktrees(repo_path)?
+    let mut assessments = Vec::new();
+    for entry in tuic_git::worktree::assess_orphan_worktrees(repo_path)? {
+        if !crate::worktree_policy::is_kept(repo_path, &entry.path)? {
+            assessments.push(entry);
+        }
+    }
+    Ok(assessments
         .into_iter()
         .map(|mut assessment| {
             let live_sessions = if Path::new(&assessment.path).exists() {
@@ -1896,6 +2233,21 @@ pub(crate) fn begin_orphan_cleanup_internal(
     {
         return Err("Pending cleanup must list current orphan worktrees".into());
     }
+    if paths
+        .iter()
+        .any(|path| crate::worktree_policy::is_kept(repo_path, path).unwrap_or(true))
+    {
+        return Err("Worktree kept by the shared cleanup policy".into());
+    }
+    if let Some(entry) = state.pending_orphan_cleanup.get(repo_path)
+        && !entry.settled
+    {
+        return if entry.paths == paths {
+            Ok(())
+        } else {
+            Err("A different orphan cleanup is already pending".into())
+        };
+    }
     state.pending_orphan_cleanup.insert(
         repo_path.to_string(),
         PendingOrphanCleanup {
@@ -1931,6 +2283,9 @@ pub(crate) fn answer_orphan_cleanup_internal(
     if current.paths != pending || current.answer.is_some() {
         return Err("Orphan cleanup changed while it was being answered".into());
     }
+    if !remove {
+        crate::worktree_policy::keep_pending(repo_path, &pending)?;
+    }
     current.answer = Some(remove);
     Ok(())
 }
@@ -1963,19 +2318,32 @@ pub(crate) fn pending_orphan_cleanup_answer(
 /// End a client's cleanup dialog. A Keep stays on the shared entry as `answer =
 /// Some(false)` so other clients polling it close their own dialog instead of
 /// counting down to a removal; anything else drops the entry.
-pub(crate) fn clear_orphan_cleanup_internal(state: &AppState, repo_path: &str, kept: bool) {
+pub(crate) fn clear_orphan_cleanup_internal(
+    state: &AppState,
+    repo_path: &str,
+    kept: bool,
+) -> Result<(), String> {
     if kept && let Some(mut entry) = state.pending_orphan_cleanup.get_mut(repo_path) {
+        crate::worktree_policy::keep_pending(repo_path, &entry.paths)?;
         entry.answer = Some(false);
         entry.settled = true;
-        return;
+        return Ok(());
     }
     state.pending_orphan_cleanup.remove(repo_path);
+    Ok(())
 }
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub(crate) fn clear_orphan_cleanup(state: State<'_, Arc<AppState>>, repo_path: String, kept: bool) {
-    clear_orphan_cleanup_internal(&state, &repo_path, kept);
+pub(crate) async fn clear_orphan_cleanup(
+    state: State<'_, Arc<AppState>>,
+    repo_path: String,
+    kept: bool,
+) -> Result<(), String> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || clear_orphan_cleanup_internal(&state, &repo_path, kept))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[cfg(feature = "desktop")]
@@ -2012,6 +2380,10 @@ pub(crate) fn run_setup_script(script: String, cwd: String) -> Result<serde_json
 }
 
 #[cfg(test)]
+#[path = "worktree_keep_branch_removal_tests.rs"]
+mod keep_branch_removal_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::WorktreeStorage;
@@ -2044,29 +2416,24 @@ mod tests {
     }
 
     // Catches: every sidebar refresh re-running `gh api graphql` per unmerged branch
-    // (answered definitively before), while a failed lookup must stay retryable.
+    // once answered definitively; the 60 s failure window is `failed_lookup_is_cached_briefly`.
     #[test]
-    fn pr_proof_monitoring_reuses_definitive_answers_and_retries_failures_1491() {
+    fn pr_proof_monitoring_reuses_definitive_answers_1491() {
         let cache = moka::sync::Cache::builder().max_capacity(8).build();
+        let failures = moka::sync::Cache::builder().max_capacity(8).build();
         let repo = Path::new("/repo");
         let calls = std::cell::Cell::new(0);
-        let ask = |answer: Option<bool>| {
-            cached_pr_proof(&cache, repo, "branch", "tip", || {
+        let ask = |tip: &str, answer: Option<bool>| {
+            cached_pr_proof(&cache, &failures, repo, "branch", tip, || {
                 calls.set(calls.get() + 1);
                 answer
             })
         };
-        assert!(!ask(None));
-        assert!(ask(Some(true)));
-        assert!(ask(None));
-        assert_eq!(calls.get(), 2, "the failure was retried, the answer reused");
-        assert!(!cached_pr_proof(
-            &cache,
-            repo,
-            "branch",
-            "newer-tip",
-            || Some(false)
-        ));
+        assert!(ask("tip", Some(true)));
+        assert!(ask("tip", None));
+        assert_eq!(calls.get(), 1, "the answer was reused");
+        assert!(!ask("newer-tip", Some(false)));
+        assert_eq!(calls.get(), 2);
     }
 
     // Catches accepting an empty or unregistered orphan list after weakening
@@ -2127,7 +2494,7 @@ mod tests {
         let state = crate::state::tests_support::make_test_app_state();
         pending_cleanup(&state, "/repo");
 
-        clear_orphan_cleanup_internal(&state, "/repo", true);
+        clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
 
         assert_eq!(pending_answer(&state, "/repo"), Some(false));
     }
@@ -2139,7 +2506,7 @@ mod tests {
     fn answering_a_dialog_that_was_already_kept_reports_nothing_pending() {
         let state = crate::state::tests_support::make_test_app_state();
         pending_cleanup(&state, "/repo");
-        clear_orphan_cleanup_internal(&state, "/repo", true);
+        clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
 
         let error = answer_orphan_cleanup_internal(&state, "/repo", true).unwrap_err();
 
@@ -2153,7 +2520,7 @@ mod tests {
         let state = crate::state::tests_support::make_test_app_state();
         pending_cleanup(&state, "/repo");
 
-        clear_orphan_cleanup_internal(&state, "/repo", false);
+        clear_orphan_cleanup_internal(&state, "/repo", false).unwrap();
 
         assert!(state.pending_orphan_cleanup.get("/repo").is_none());
     }
@@ -2163,7 +2530,7 @@ mod tests {
     fn keeping_without_a_pending_cleanup_creates_nothing() {
         let state = crate::state::tests_support::make_test_app_state();
 
-        clear_orphan_cleanup_internal(&state, "/repo", true);
+        clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
 
         assert!(state.pending_orphan_cleanup.get("/repo").is_none());
     }
@@ -2174,8 +2541,8 @@ mod tests {
         let state = crate::state::tests_support::make_test_app_state();
         pending_cleanup(&state, "/repo");
 
-        clear_orphan_cleanup_internal(&state, "/repo", true);
-        clear_orphan_cleanup_internal(&state, "/repo", true);
+        clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
+        clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
 
         assert_eq!(pending_answer(&state, "/repo"), Some(false));
     }
@@ -2186,7 +2553,7 @@ mod tests {
         let state = crate::state::tests_support::make_test_app_state();
         pending_cleanup(&state, "/repo");
         pending_cleanup(&state, "/other");
-        clear_orphan_cleanup_internal(&state, "/repo", true);
+        clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
         assert_eq!(pending_answer(&state, "/other"), None);
 
         pending_cleanup(&state, "/repo"); // what begin_orphan_cleanup does for a new dialog
@@ -2239,6 +2606,7 @@ mod tests {
             vec![WorktreeLiveSession {
                 session_id: "pty-active".to_string(),
                 name: "Codex: gate work".to_string(),
+                closable_pty: true,
             }]
         );
         assert!(
@@ -2293,6 +2661,50 @@ mod tests {
                     && warning.contains("no common ancestor")),
             "{preview:?}"
         );
+    }
+
+    // Catches: an open PTY blocks the dialog or the backend deletes before it closes.
+    #[test]
+    fn archive_checklist_warns_for_live_pty_but_delete_requires_it_closed() {
+        let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+        let repo = setup_test_repo();
+        let worktree = worktree_with(repo.path(), "live-delete", false);
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        crate::state::tests_support::insert_dummy_session(&state, "pty-reviewed");
+        crate::state::tests_support::set_session_cwd(
+            &state,
+            "pty-reviewed",
+            &worktree.to_string_lossy(),
+        );
+
+        let preview = inspect_worktree_removal(&state, repo.path(), "live-delete");
+        assert!(preview.archive_checklist.can_delete, "{preview:?}");
+        assert!(
+            preview
+                .archive_checklist
+                .delete_explanation
+                .contains("Delete closes the open terminal or agent")
+        );
+        let remove = || {
+            remove_worktree_with_presence_confirmation(
+                &state,
+                &repo.path().to_string_lossy(),
+                "live-delete",
+                true,
+                None,
+                false,
+                false,
+                None,
+                false,
+                true,
+            )
+        };
+        assert!(remove().is_err());
+        assert!(worktree.exists());
+        state.session_maps.sessions.remove("pty-reviewed");
+        remove().unwrap();
+        assert!(!worktree.exists());
     }
 
     // Catches: the archive checklist hides dirty files/unmerged commits or allows stale Delete.
@@ -2372,6 +2784,67 @@ mod tests {
                 .args(["show-ref", "--verify", "refs/heads/checklist-work"])
                 .run()
                 .is_ok()
+        );
+    }
+
+    // Catches: a squash-merged branch keeps "N commits not in main" and blocks Delete,
+    // although the delete gate accepts its content proof.
+    #[test]
+    fn archive_checklist_allows_delete_after_squash_merge() {
+        let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+        let repo = setup_test_repo();
+        let worktree = worktree_with(repo.path(), "checklist-squash", false);
+        for name in ["one.txt", "two.txt"] {
+            fs::write(worktree.join(name), name).unwrap();
+            git_cmd(&worktree).args(["add", name]).run().unwrap();
+            git_cmd(&worktree)
+                .args(["commit", "-m", name])
+                .run()
+                .unwrap();
+        }
+        git_cmd(repo.path())
+            .args(["merge", "--squash", "checklist-squash"])
+            .run()
+            .unwrap();
+        git_cmd(repo.path())
+            .args(["commit", "-m", "feat: squash checklist-squash"])
+            .run()
+            .unwrap();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let preview = inspect_worktree_removal(&state, repo.path(), "checklist-squash");
+        let checklist = &preview.archive_checklist;
+        assert!(checklist.can_delete, "{preview:?}");
+        assert!(checklist.checks[1].passed);
+        assert!(
+            checklist.checks[1].label.ends_with("(squash merge)"),
+            "{preview:?}"
+        );
+        assert!(
+            checklist
+                .delete_explanation
+                .contains("Its 2 commits are not kept, but their changes are already in "),
+            "{preview:?}"
+        );
+        remove_worktree_with_presence_confirmation(
+            &state,
+            &repo.path().to_string_lossy(),
+            "checklist-squash",
+            true,
+            None,
+            false,
+            false,
+            preview.lifecycle.dirty_fingerprint.as_deref(),
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(!worktree.exists());
+        assert!(
+            git_cmd(repo.path())
+                .args(["show-ref", "--verify", "refs/heads/checklist-squash"])
+                .run()
+                .is_err()
         );
     }
 
@@ -2677,6 +3150,34 @@ mod tests {
         );
     }
 
+    // Catches: a `-f` target reaching `git checkout` as an option and discarding
+    // the base checkout's uncommitted edits (review #121, story 3202-fdeb).
+    #[test]
+    fn merge_and_archive_rejects_an_option_shaped_target_branch() {
+        let (_cfg, _guard) = isolated_config();
+        let repo = setup_test_repo();
+        worktree_with(repo.path(), "feat-opt-target", true);
+        fs::write(repo.path().join("README.md"), "# uncommitted edit").unwrap();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+
+        let res = merge_and_archive_worktree_impl(
+            &state,
+            repo.path().to_string_lossy().to_string(),
+            "feat-opt-target".to_string(),
+            "feat-opt-target".to_string(),
+            "-f".to_string(),
+            "archive".to_string(),
+            false,
+        );
+
+        assert!(res.is_err(), "an option-shaped target must be refused");
+        assert_eq!(
+            fs::read_to_string(repo.path().join("README.md")).unwrap(),
+            "# uncommitted edit",
+            "the base checkout's edit survived"
+        );
+    }
+
     #[test]
     fn merge_and_archive_proceeds_once_the_user_confirms() {
         let (_cfg, _guard) = isolated_config();
@@ -2937,6 +3438,97 @@ mod tests {
         assert!(wt.join("scratch.txt").exists());
     }
 
+    // Catches: the sweep archiving an MCP-created checkout while its creator peer is alive,
+    // e.g. a cargo job the creator started from the main checkout (#3163-d93b).
+    #[test]
+    fn sweep_keeps_merged_worktree_while_its_creator_peer_lives() {
+        let (_cfg, _guard) = isolated_config();
+        let repo = setup_test_repo();
+        let git = |args: &[&str]| {
+            git_cmd(repo.path())
+                .args(args.iter().copied())
+                .run()
+                .unwrap();
+        };
+        git(&["checkout", "-b", "feat/geo"]);
+        fs::write(repo.path().join("geo.txt"), "geo").unwrap();
+        git(&["add", "geo.txt"]);
+        git(&["commit", "-m", "geo work"]);
+        let storage = TempDir::new().unwrap();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let config = WorktreeConfig {
+            task_name: "owned".into(),
+            base_repo: repo.path().to_string_lossy().into_owned(),
+            branch: Some("owned".into()),
+            create_branch: true,
+        };
+        let (created, _) =
+            allocate_workspace_with_creator(&state, storage.path(), &config, None, Some("creator"))
+                .unwrap();
+        backdate_worktree_creation(repo.path(), "owned");
+        // The creator works from the main checkout, never from inside the worktree.
+        crate::state::tests_support::insert_dummy_session(&state, "creator");
+        crate::state::tests_support::set_session_cwd(
+            &state,
+            "creator",
+            &repo.path().to_string_lossy(),
+        );
+        let finalize = || {
+            finalize_merged_worktree_impl(
+                &state,
+                repo.path().to_string_lossy().into_owned(),
+                "owned".into(),
+                ARCHIVE_AND_DROP_BRANCH.into(),
+                false,
+            )
+        };
+        let Err(error) = finalize() else {
+            panic!("a live creator must stop automatic archive");
+        };
+        assert!(error.contains("creator"), "{error}");
+        assert!(created.path.exists());
+        assert!(branch_exists(repo.path(), "owned"));
+
+        // Once the creator exits, the merged checkout is ordinary cleanup again.
+        state.session_maps.sessions.remove("creator");
+        assert_eq!(finalize().expect("finalize").action, "archived");
+        assert!(!created.path.exists());
+    }
+
+    // Catches: the sweep archiving a merged checkout whose live owner's cwd is elsewhere,
+    // once the five-minute allocation guard has expired.
+    #[test]
+    fn sweep_keeps_merged_worktree_owned_by_a_live_session() {
+        let (_cfg, _guard) = isolated_config();
+        let repo = setup_test_repo();
+        let agent = checked_out_feature_with_agent(repo.path(), "o1");
+        backdate_worktree_creation(repo.path(), "agent-o1");
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        crate::state::tests_support::insert_dummy_session(&state, "owner");
+        {
+            let entry = state.session_maps.sessions.get("owner").unwrap();
+            let mut session = entry.lock();
+            session.cwd = Some(repo.path().to_string_lossy().into_owned());
+            session.worktree = Some(WorktreeInfo {
+                name: "agent-o1".into(),
+                path: agent.clone(),
+                branch: Some("worktree-agent-o1".into()),
+                base_repo: repo.path().into(),
+            });
+        }
+        let result = finalize_merged_worktree_impl(
+            &state,
+            repo.path().to_string_lossy().into_owned(),
+            "worktree-agent-o1".into(),
+            ARCHIVE_AND_DROP_BRANCH.into(),
+            false,
+        )
+        .expect("finalize");
+        assert_eq!(result.action, "needs_confirmation");
+        assert!(agent.exists());
+        assert!(branch_exists(repo.path(), "worktree-agent-o1"));
+    }
+
     #[test]
     fn finalize_refuses_to_destroy_a_dirty_worktree() {
         let (_cfg, _guard) = isolated_config();
@@ -3007,11 +3599,48 @@ mod tests {
 
     /// Catches: the unattended sweep archiving a merged, clean agent worktree but
     /// leaving its branch behind forever, or deleting it without a recovery ref.
+    /// Age a plain `git worktree add` checkout past the five-minute cleanup grace.
+    fn backdate_worktree_creation(repo: &Path, admin_name: &str) {
+        let admin = repo.join(".git/worktrees").join(admin_name);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(301);
+        // A TUIC allocation marker, when present, decides the age instead of gitdir.
+        for file in ["gitdir", "tuic-allocation"] {
+            let Ok(handle) = fs::OpenOptions::new().write(true).open(admin.join(file)) else {
+                continue;
+            };
+            handle
+                .set_times(fs::FileTimes::new().set_modified(old))
+                .unwrap();
+        }
+    }
+
+    // Catches: the sweep archiving an agent's own fresh worktree (no TUIC marker) before it starts.
+    #[test]
+    fn sweep_keeps_a_fresh_worktree_tuic_did_not_allocate() {
+        let (_cfg, _guard) = isolated_config();
+        let repo = setup_test_repo();
+        let agent = checked_out_feature_with_agent(repo.path(), "f1");
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let Err(error) = finalize_merged_worktree_impl(
+            &state,
+            repo.path().to_string_lossy().to_string(),
+            "worktree-agent-f1".to_string(),
+            ARCHIVE_AND_DROP_BRANCH.to_string(),
+            false,
+        ) else {
+            panic!("a fresh worktree was archived");
+        };
+        assert!(error.contains("five minutes"), "{error}");
+        assert!(agent.exists());
+        assert!(branch_exists(repo.path(), "worktree-agent-f1"));
+    }
+
     #[test]
     fn sweep_drops_branch_of_merged_clean_agent_worktree_keeping_recovery_ref() {
         let (_cfg, _guard) = isolated_config();
         let repo = setup_test_repo();
         let _agent = checked_out_feature_with_agent(repo.path(), "b1");
+        backdate_worktree_creation(repo.path(), "agent-b1");
         let tip = git_cmd(repo.path())
             .args(["rev-parse", "worktree-agent-b1"])
             .run()
@@ -3071,6 +3700,9 @@ mod tests {
             .unwrap();
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
 
+        for id in ["c1", "c2", "c3"] {
+            backdate_worktree_creation(repo.path(), &format!("agent-{id}"));
+        }
         for id in ["c1", "c2", "c3"] {
             let outcome = finalize_merged_worktree_impl(
                 &state,
@@ -3203,6 +3835,45 @@ mod tests {
                 .run()
                 .is_ok()
         );
+    }
+
+    // Catches: a failed checkout after an auto-stash leaving a clean tree and a hidden stash.
+    #[test]
+    fn failed_checkout_after_stash_restores_the_changes() {
+        let repo = setup_test_repo();
+        let root = repo.path();
+        let path = root.to_string_lossy().to_string();
+        std::fs::write(root.join("tracked.txt"), "v1").unwrap();
+        git_cmd(root).args(["add", "."]).run().unwrap();
+        git_cmd(root)
+            .args(["commit", "-m", "tracked"])
+            .run()
+            .unwrap();
+        let base = crate::git::read_branch_from_head(root).unwrap();
+        git_cmd(root)
+            .args(["checkout", "-b", "other"])
+            .run()
+            .unwrap();
+        std::fs::write(root.join("clash.txt"), "from other").unwrap();
+        git_cmd(root).args(["add", "."]).run().unwrap();
+        git_cmd(root).args(["commit", "-m", "clash"]).run().unwrap();
+        git_cmd(root).args(["checkout", &base]).run().unwrap();
+        // An untracked file the checkout would overwrite makes it fail after the stash.
+        std::fs::write(root.join("clash.txt"), "untracked").unwrap();
+        std::fs::write(root.join("tracked.txt"), "v2 edited").unwrap();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+
+        let Err(err) = switch_branch_impl(&state, path, "other".into(), false, true) else {
+            panic!("checkout must fail on the untracked clash");
+        };
+
+        assert!(err.contains("restored"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+            "v2 edited"
+        );
+        let stashes = git_cmd(root).args(["stash", "list"]).run().unwrap();
+        assert!(stashes.stdout.trim().is_empty(), "stash left behind");
     }
 
     // Catches: label dropped on every removal regardless of branch survival (#2147-d735).
@@ -3652,6 +4323,23 @@ mod tests {
             )
         }
 
+        // Catches: automatic orphan cleanup removes a recent allocation, or the grace blocks an explicit request.
+        #[test]
+        fn recent_orphan_survives_automatic_cleanup_but_explicit_removal_works() {
+            let repo = setup_test_repo();
+            let linked = detached(repo.path(), "recent-detached");
+            reserve_worktree(repo.path(), &linked).unwrap();
+            let state = crate::state::tests_support::make_test_app_state();
+            let repo_path = repo.path().to_string_lossy();
+            let linked_path = linked.to_string_lossy();
+            let error = remove_orphan_checkout(&state, &repo_path, &linked_path, true, &[], None)
+                .unwrap_err();
+            assert!(error.contains("five minutes"), "{error}");
+            assert!(linked.exists());
+            remove_orphan_checkout_explicit(&state, &repo_path, &linked_path).unwrap();
+            assert!(!linked.exists());
+        }
+
         // Catches: confirmed removal bypassing the temp exclusion used by automatic cleanup.
         #[test]
         fn temporary_orphan_removal_refuses_automatic_and_confirmed_requests() {
@@ -4054,7 +4742,7 @@ mod tests {
         fn a_keep_answer_after_a_keep_reports_nothing_pending() {
             let state = crate::state::tests_support::make_test_app_state();
             pending_cleanup(&state, "/repo");
-            clear_orphan_cleanup_internal(&state, "/repo", true);
+            clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
 
             let error = answer_orphan_cleanup_internal(&state, "/repo", false).unwrap_err();
 
@@ -4065,20 +4753,16 @@ mod tests {
         // Keep) from the entry it replaces, so after one Keep every later dialog is
         // unanswerable by agents and closes at once on the stale Keep.
         #[test]
-        fn a_dialog_begun_after_a_keep_is_pending_and_answerable_again() {
+        fn a_second_client_cannot_replace_a_kept_dialog() {
             let repo = setup_test_repo();
             let linked = detached(repo.path(), "linked");
             let repo_path = repo.path().to_string_lossy().to_string();
             let paths = vec![linked.to_string_lossy().to_string()];
             let state = crate::state::tests_support::make_test_app_state();
             begin_orphan_cleanup_internal(&state, &repo_path, paths.clone()).unwrap();
-            clear_orphan_cleanup_internal(&state, &repo_path, true);
+            clear_orphan_cleanup_internal(&state, &repo_path, true).unwrap();
 
-            begin_orphan_cleanup_internal(&state, &repo_path, paths).unwrap();
-
-            assert_eq!(pending_answer(&state, &repo_path), None);
-            answer_orphan_cleanup_internal(&state, &repo_path, false)
-                .expect("a fresh dialog is answerable");
+            assert!(begin_orphan_cleanup_internal(&state, &repo_path, paths).is_err());
             assert_eq!(pending_answer(&state, &repo_path), Some(false));
         }
 
@@ -4089,8 +4773,8 @@ mod tests {
         fn clearing_without_a_dialog_leaves_nothing_to_answer() {
             let state = crate::state::tests_support::make_test_app_state();
 
-            clear_orphan_cleanup_internal(&state, "/repo", true);
-            clear_orphan_cleanup_internal(&state, "/repo", false);
+            clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
+            clear_orphan_cleanup_internal(&state, "/repo", false).unwrap();
 
             let error = answer_orphan_cleanup_internal(&state, "/repo", true).unwrap_err();
             assert_eq!(error, "No pending orphan cleanup for this repository");

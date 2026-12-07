@@ -9,7 +9,6 @@ import { cleanup, render } from "@solidjs/testing-library";
 import { createRoot, createSignal } from "solid-js";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import recordedCommands from "../fixtures/ego-available-commands-2393.json";
-import recordedCompacted from "../fixtures/ego-compacted-2812.json";
 import missingCatalogue from "../fixtures/ego-missing-catalogue-2383.json";
 import missingSession from "../fixtures/ego-missing-session-2348.json";
 import currentMissingSession from "../fixtures/ego-missing-session-2957.json";
@@ -63,10 +62,6 @@ vi.mock("../../panelRouter", () => ({
 	detachPanel: mockDetachPanel,
 	reattachPanel: mockReattachPanel,
 	closePanel: mockClosePanel,
-}));
-
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
 vi.mock("../../stores/ui", () => ({
@@ -123,8 +118,7 @@ const client = vi.hoisted(() => ({
 	listSessions: vi.fn(),
 	prompt: vi.fn(),
 	cancel: vi.fn(),
-	cancelQueued: vi.fn(),
-	recallQueued: vi.fn().mockResolvedValue(null),
+
 	answerPermission: vi.fn(),
 	cancelPermission: vi.fn(),
 	answerElicitation: vi.fn(),
@@ -132,6 +126,7 @@ const client = vi.hoisted(() => ({
 	pause: vi.fn(),
 	resumeTurn: vi.fn(),
 	compact: vi.fn(),
+	retryProvider: vi.fn(),
 	forkSession: vi.fn(),
 	deleteSession: vi.fn(),
 }));
@@ -165,6 +160,7 @@ import type {
 	AcpSessionConfigOption,
 } from "../../types/acp";
 import { handleExternalLinkClick } from "../../utils/externalLinkClick";
+import { recordedConfig } from "../fixtures/recordedConfig";
 
 const ROOT = "/repo/tuicommander";
 /** Where every chat runs: the whole workspace, never one repository. */
@@ -189,7 +185,7 @@ function pasteFile(textarea: HTMLTextAreaElement, file: File): Event {
 }
 
 const MODEL_OPTION: AcpSessionConfigOption = {
-	id: "model",
+	configId: "model",
 	name: "Model",
 	type: "select",
 	currentValue: "opus",
@@ -208,7 +204,6 @@ function attachment(overrides: Partial<AcpAttachmentSnapshot> = {}): AcpAttachme
 		configOptions: [MODEL_OPTION],
 		usage: null,
 		activeTurn: null,
-		queuedPrompts: [],
 		pendingPermissionIds: [],
 		pendingElicitationIds: [],
 		...overrides,
@@ -234,9 +229,8 @@ function snapshot(overrides: Partial<AcpConnectionSnapshot> = {}): AcpConnection
 			promptAudio: false,
 			promptEmbeddedContext: false,
 			mcpStdio: false,
-			mcpHttp: true,
 			mcpSse: false,
-			mcpAcp: true,
+			mcpAcp: false,
 			clientFormElicitation: true,
 			clientBooleanConfig: false,
 			egoHoldVersion: 1,
@@ -264,7 +258,32 @@ async function openSession(session: string): Promise<string> {
 
 let sequence = 0;
 
+/** A terminal ACP v2 overflow projected from the idle state update. */
+const CONTEXT_OVERFLOW = {
+	kind: "turnFailed",
+	message: "The conversation exceeded the provider's context limit and could not be compacted.",
+	state: "idle",
+	code: 1020,
+	data: { kind: "context_overflow" },
+} as const satisfies AcpClientEvent;
+
 /** One event frame, as the stream would deliver it. */
+let testUserMessage = 0;
+function feedUser(text: string, sessionId: string | null = SESSION, turnId: string | null = null): void {
+	feed(
+		{
+			kind: "sessionUpdate",
+			update: {
+				sessionUpdate: "user_message",
+				messageId: `test-user-${++testUserMessage}`,
+				content: [{ type: "text", text }],
+			},
+		},
+		sessionId,
+		turnId,
+	);
+}
+
 function feed(event: AcpClientEvent, sessionId: string | null = SESSION, turnId: string | null = null): void {
 	sequence += 1;
 	const frame = {
@@ -293,14 +312,14 @@ async function renderPanel() {
 	return view;
 }
 
-/** Type a message and press the active Send or Queue control. */
+/** Type a message and press the active Send or Steer control. */
 async function typeAndSend(container: HTMLElement, text: string): Promise<void> {
 	const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
 	textarea.value = text;
 	textarea.dispatchEvent(new Event("input", { bubbles: true }));
 	(
 		[...container.querySelectorAll("button")].find((button) =>
-			["Send", "Queue"].includes(button.getAttribute("aria-label") ?? ""),
+			["Send", "Steer"].includes(button.getAttribute("aria-label") ?? ""),
 		) as HTMLButtonElement
 	).click();
 	await settle();
@@ -317,7 +336,7 @@ beforeEach(() => {
 	vi.clearAllMocks();
 	window.history.replaceState(null, "", "/");
 	vi.mocked(invoke).mockImplementation(async (command) => {
-		if (command === "load_config") return { ai_chat_sessions: {} };
+		if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 		if (command === "acp_workspace_root") return CHAT_ROOT;
 		return undefined;
 	});
@@ -353,7 +372,6 @@ beforeEach(() => {
 		"loadSession",
 		"closeSession",
 		"cancel",
-		"cancelQueued",
 		"answerPermission",
 		"cancelPermission",
 		"answerElicitation",
@@ -369,6 +387,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	cleanup();
+	aiChatDraft.reset();
 	cleanupToasts();
 });
 
@@ -377,7 +396,7 @@ it("starts a new chat after closing a refused push-linked conversation in a fres
 	aiChatTabs.add("global", SECOND_SESSION);
 	client.loadSession.mockRejectedValueOnce(
 		new Error(
-			'RPC acp_session_load failed: 502 {"kind":"agent_error","message":"the session last run has an uncertain effect; close it with session/close and start a new chat","retryable":false}',
+			'RPC acp_session_load failed: 502 {"code":"agent_error","message":"the session last run has an uncertain effect","retryable":false,"agentCode":1012,"agentData":{"kind":"effect_uncertain"}}',
 		),
 	);
 	let dispose = () => {};
@@ -404,7 +423,7 @@ it("starts a new chat after closing a refused push-linked conversation in a fres
 // Catches: a hot-reloaded frontend offers Retry for a command absent from the running backend.
 it("dev_missing_command_explains_backend_frontend_mismatch_without_retry", async () => {
 	vi.mocked(invoke).mockImplementation(async (command) => {
-		if (command === "load_config") return { ai_chat_sessions: {} };
+		if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 		if (command === "acp_workspace_root") return CHAT_ROOT;
 		if (command === "select_ai_chat_conversation") {
 			// Recorded incident: story 2409-aa48, Boss's 2026-10-28 AI Chat error.
@@ -482,6 +501,32 @@ it("chat clicks own keyboard input without stealing focus from controls or text 
 	}
 });
 
+// Catches the first character being lost when typing from the focused transcript.
+it("returns to the composer and inserts the triggering key without hijacking copy or controls", async () => {
+	const { container } = await renderPanel();
+	const panel = container.querySelector<HTMLElement>("#ai-chat-panel")!;
+	const transcript = panel.querySelector<HTMLElement>('[aria-label="Chat transcript"]')!;
+	const composer = panel.querySelector<HTMLTextAreaElement>('textarea[data-control-layout="composer-editor"]')!;
+	aiChatDraft.set("ab");
+	composer.setSelectionRange(1, 1);
+	const press = (target: HTMLElement, key: string, options: KeyboardEventInit = {}) =>
+		target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options }));
+
+	transcript.focus();
+	expect(press(transcript, "c", { metaKey: true })).toBe(true);
+	expect(document.activeElement).toBe(transcript);
+	const control = panel.querySelector<HTMLButtonElement>('button[aria-label="Park draft"]')!;
+	control.focus();
+	expect(press(control, " ")).toBe(true);
+	expect(document.activeElement).toBe(control);
+
+	transcript.focus();
+	expect(press(transcript, "X", { shiftKey: true })).toBe(false);
+	expect(document.activeElement).toBe(composer);
+	expect(aiChatDraft.text()).toBe("aXb");
+	expect(composer.selectionStart).toBe(2);
+});
+
 describe("AIChatPanel: repository profile warnings", () => {
 	// Catches an authoritative ego clamp silently discarded by the chat host.
 	it("shows recorded ego clamp warnings once for the attached conversation", async () => {
@@ -493,7 +538,7 @@ describe("AIChatPanel: repository profile warnings", () => {
 				snapshot({
 					attachments: [
 						attachment({
-							profileWarnings: recorded._meta.ego.warnings,
+							profileWarnings: recorded._meta["it.straus.ego/warnings"],
 						}),
 					],
 				}),
@@ -517,7 +562,7 @@ describe("AIChatPanel: repository profile warnings", () => {
 			snapshot({
 				attachments: [
 					attachment({
-						profileWarnings: recorded._meta.ego.warnings,
+						profileWarnings: recorded._meta["it.straus.ego/warnings"],
 					}),
 				],
 			}),
@@ -633,7 +678,7 @@ describe("AIChatPanel: transcript actions", () => {
 		try {
 			const { container } = await renderPanel();
 			await settle();
-			feed({ kind: "promptSent", text: "Question" });
+			feedUser("Question");
 			feed({
 				kind: "sessionUpdate",
 				update: {
@@ -644,7 +689,7 @@ describe("AIChatPanel: transcript actions", () => {
 			feed({
 				kind: "sessionUpdate",
 				update: {
-					sessionUpdate: "tool_call",
+					sessionUpdate: "tool_call_update",
 					toolCallId: "one",
 					title: "Inspect",
 					status: "completed",
@@ -698,6 +743,50 @@ describe("AIChatPanel: transcript actions", () => {
 		expect(transcript.scrollTop).toBe(300);
 	});
 
+	it("jumps from older messages on Enter and follows the streamed reply", async () => {
+		const { container } = await renderPanel();
+		await settle();
+		const transcript = container.querySelector<HTMLDivElement>('[aria-label="Chat transcript"]')!;
+		let height = 900;
+		let top = 0;
+		Object.defineProperties(transcript, {
+			clientHeight: { value: 200 },
+			scrollHeight: { get: () => height },
+			scrollTop: {
+				get: () => top,
+				set: (value: number) => {
+					top = Math.min(value, height - 200);
+				},
+			},
+		});
+		transcript.scrollTop = 700;
+		transcript.dispatchEvent(new Event("scroll"));
+		transcript.scrollTop = 300;
+		transcript.dispatchEvent(new Event("scroll"));
+		const composer = container.querySelector<HTMLTextAreaElement>("textarea")!;
+		composer.value = "Follow this work";
+		composer.dispatchEvent(new Event("input", { bubbles: true }));
+		composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+		await settle();
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			SESSION,
+			"Follow this work",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
+		expect(transcript.scrollTop).toBe(700);
+		height = 1100;
+		feed({
+			kind: "sessionUpdate",
+			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Work in progress" } },
+		});
+		await settle();
+		expect(transcript.scrollTop).toBe(900);
+	});
+
 	it("brings the typing indicator into view when a turn starts at the bottom", async () => {
 		const { container } = await renderPanel();
 		await settle();
@@ -713,6 +802,47 @@ describe("AIChatPanel: transcript actions", () => {
 		expect(container.querySelector('[role="status"][aria-label="Working…"]')).not.toBeNull();
 		expect(transcript.scrollTop).toBe(900);
 	});
+	it("shows Stopping until agent settlement — catches Stop leaving the transcript on Working", async () => {
+		const { container } = await renderPanel();
+		const status = (label: string) => container.querySelector(`[role="status"][aria-label="${label}"]`);
+		feed({ kind: "turnStarted" }, SESSION, "stopped-turn");
+		await settle();
+		expect(status("Working…")).not.toBeNull();
+		container.querySelector<HTMLButtonElement>('button[title="Stop"]')!.click();
+		expect(client.cancel).toHaveBeenCalledExactlyOnceWith(CONNECTION, SESSION);
+		await settle();
+		expect(status("Stopping…")).toBeNull();
+
+		feed({ kind: "attachmentState", state: "cancelling" }, SESSION, "stopped-turn");
+		await settle();
+		expect(status("Stopping…")).not.toBeNull();
+		expect(status("Working…")).toBeNull();
+		feed({ kind: "turnSettled", stopReason: "cancelled", usage: null }, SESSION, "stopped-turn");
+		await settle();
+		expect(status("Stopping…")).toBeNull();
+		expect(container.textContent).toContain("Turn cancelled.");
+	});
+	it("keeps the same Working row as a long tool title appears and clears during a turn", async () => {
+		const { container } = await renderPanel();
+		feed({ kind: "turnStarted" }, SESSION, "tool-turn");
+		await settle();
+		const status = () => container.querySelector('[role="status"][aria-label="Working…"]');
+		const initial = status();
+		expect(initial).not.toBeNull();
+		const title = "bash -c " + "inspect this checkout and report the results ".repeat(12);
+		for (const [revision, tools] of [
+			[1, [{ toolCallId: "long-command", title }]],
+			[2, []],
+		] as const) {
+			feed({
+				kind: "activityChanged",
+				activity: { state: "busy", humanWaits: [], tools: [...tools], children: [], interrupted: false, revision },
+			});
+			await settle();
+			expect(status()).toBe(initial);
+			expect(initial?.textContent).toBe("Working…");
+		}
+	});
 	// Catches: a live background child after the turn ended either hiding the
 	// working indicator, or being read as a running turn so the composer turns
 	// into Stop and the next prompt cannot be sent.
@@ -725,14 +855,38 @@ describe("AIChatPanel: transcript actions", () => {
 				state: "busy",
 				humanWaits: [],
 				tools: [],
-				children: [{ turnId: "t", itemId: "i", child: { kind: "durable" } }],
+				children: [{ sessionId: "child-1", title: null }],
 				interrupted: false,
 				revision: 1,
 			},
 		});
 		await settle();
-		expect(container.querySelector('[role="status"][aria-label="Working…"]')).not.toBeNull();
+		expect(container.querySelector('[role="status"][aria-label="Waiting for 1 delegated agent…"]')).not.toBeNull();
 		expect(container.querySelector('button[aria-label="Send"]')).not.toBeNull();
+	});
+	// Catches: the busy send keeping a "Queue" label (ACP v2 has no queue), or offering Steer when no turn runs.
+	it("labels the send control Steer only while a turn is running and Send otherwise", async () => {
+		const { container } = await renderPanel();
+		acpStore.applySnapshot(snapshot({ attachments: [attachment()] }));
+		const input = container.querySelector("textarea")!;
+		input.value = "Tell me what is happening";
+		input.dispatchEvent(new Event("input", { bubbles: true }));
+		await settle();
+		expect(container.querySelector('button[aria-label="Send"]')).not.toBeNull();
+		expect(container.querySelector('button[aria-label="Steer"]')).toBeNull();
+		acpStore.applySnapshot(
+			snapshot({
+				attachments: [
+					attachment({
+						state: "prompting",
+						activeTurn: { turnId: "active-turn", state: "running", stopReason: null, usage: null },
+					}),
+				],
+			}),
+		);
+		await settle();
+		expect(container.querySelector('button[aria-label="Steer"]')).not.toBeNull();
+		expect(container.querySelector('button[aria-label="Queue"]')).toBeNull();
 	});
 	// Catches: Quote reply sending the message, dropping an existing draft, or targeting another session.
 	it("quote reply appends the quoted answer to the composer draft without sending", async () => {
@@ -766,7 +920,7 @@ describe("AIChatPanel: transcript actions", () => {
 		try {
 			const { container } = await renderPanel();
 			await settle();
-			feed({ kind: "promptSent", text: "Question" });
+			feedUser("Question");
 			feed({
 				kind: "sessionUpdate",
 				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Answer" } },
@@ -793,7 +947,7 @@ describe("AIChatPanel: transcript actions", () => {
 		try {
 			const { container } = await renderPanel();
 			await settle();
-			feed({ kind: "promptSent", text: "Question" });
+			feedUser("Question");
 			feed({
 				kind: "sessionUpdate",
 				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "```sh\necho answer\n```" } },
@@ -801,7 +955,7 @@ describe("AIChatPanel: transcript actions", () => {
 			feed({
 				kind: "sessionUpdate",
 				update: {
-					sessionUpdate: "tool_call",
+					sessionUpdate: "tool_call_update",
 					toolCallId: "selectable-output",
 					title: "Run",
 					status: "completed",
@@ -821,7 +975,7 @@ describe("AIChatPanel: transcript actions", () => {
 	it("sends a detached file link to the main-window terminal opener", async () => {
 		window.history.replaceState(null, "", "/?mode=panel");
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_sessions: {} };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			if (command === "resolve_terminal_path") return { absolute_path: "/repo/tuicommander/src/main.ts" };
 			return undefined;
@@ -846,7 +1000,7 @@ describe("AIChatPanel: transcript actions", () => {
 	});
 	it("keeps a file link's line and column when opening the resolved file", async () => {
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_sessions: {} };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			if (command === "resolve_terminal_path")
 				return { absolute_path: "/repo/tuicommander/src/main.ts", is_directory: false };
@@ -865,7 +1019,7 @@ describe("AIChatPanel: transcript actions", () => {
 	});
 	it("reveals a resolved directory link in the file browser", async () => {
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_sessions: {} };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			if (command === "resolve_terminal_path") return { absolute_path: "/repo/tuicommander/src", is_directory: true };
 			return undefined;
@@ -885,7 +1039,7 @@ describe("AIChatPanel: transcript actions", () => {
 	it("sends a detached directory link to the main-window file browser", async () => {
 		window.history.replaceState(null, "", "/?mode=panel");
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_sessions: {} };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			if (command === "resolve_terminal_path") return { absolute_path: "/repo/tuicommander/src", is_directory: true };
 			return undefined;
@@ -911,7 +1065,7 @@ describe("AIChatPanel: transcript actions", () => {
 	it("copies whole messages including fenced code without redundant code-only actions", async () => {
 		const { container } = await renderPanel();
 		await settle();
-		feed({ kind: "promptSent", text: "Question <one>" });
+		feedUser("Question <one>");
 		feed({
 			kind: "sessionUpdate",
 			update: {
@@ -935,7 +1089,7 @@ describe("AIChatPanel: transcript actions", () => {
 
 	it("opens web links externally and file links through the terminal file opener", async () => {
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_sessions: {} };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			if (command === "resolve_terminal_path") return { absolute_path: "/repo/tuicommander/src/main.ts" };
 			return undefined;
@@ -961,9 +1115,9 @@ describe("AIChatPanel: transcript actions", () => {
 	});
 
 	// Catches: a card rendered as plain assistant text, with no button.
-	it("renders a salience=card notice as a card with its action, and opens the result file from it", async () => {
+	it("renders a notice update as a card with its action, and opens the result file from it", async () => {
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_sessions: {} };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			if (command === "resolve_terminal_path") return { absolute_path: "/repo/tuicommander/results/worker.md" };
 			return undefined;
@@ -973,9 +1127,10 @@ describe("AIChatPanel: transcript actions", () => {
 		feed({
 			kind: "sessionUpdate",
 			update: {
-				sessionUpdate: "agent_message_chunk",
-				content: { type: "text", text: "Worker finished: RESULT" },
-				_meta: { ego: { salience: "card", action: { kind: "open_result", path: "results/worker.md" } } },
+				sessionUpdate: "notice",
+				severity: "info",
+				title: "Worker finished: RESULT",
+				_meta: { "it.straus.ego/action": { kind: "open_result", path: "results/worker.md" } },
 			},
 		});
 		await settle();
@@ -998,9 +1153,9 @@ describe("AIChatPanel: transcript actions", () => {
 		feed({
 			kind: "sessionUpdate",
 			update: {
-				sessionUpdate: "agent_message_chunk",
-				content: { type: "text", text: "Conversation compacted\n\n# Objective\n\nImplement the update" },
-				_meta: { ego: { salience: "card" } },
+				sessionUpdate: "notice",
+				severity: "info",
+				title: "Conversation compacted\n\n# Objective\n\nImplement the update",
 			},
 		});
 		await settle();
@@ -1022,9 +1177,9 @@ describe("AIChatPanel: transcript actions", () => {
 		feed({
 			kind: "sessionUpdate",
 			update: {
-				sessionUpdate: "agent_message_chunk",
-				content: { type: "text", text: "Worker finished: RESULT" },
-				_meta: { ego: { salience: "card" } },
+				sessionUpdate: "notice",
+				severity: "info",
+				title: "Worker finished: RESULT",
 			},
 		});
 		await settle();
@@ -1037,7 +1192,7 @@ describe("AIChatPanel: transcript actions", () => {
 	// disclosure, so it is hidden or dead until the operator expands the card.
 	it("keeps the action of a collapsed multi-line card visible and working", async () => {
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_sessions: {} };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			if (command === "resolve_terminal_path") return { absolute_path: "/repo/tuicommander/results/worker.md" };
 			return undefined;
@@ -1047,9 +1202,10 @@ describe("AIChatPanel: transcript actions", () => {
 		feed({
 			kind: "sessionUpdate",
 			update: {
-				sessionUpdate: "agent_message_chunk",
-				content: { type: "text", text: "Worker finished: RESULT\nChanged 3 files\nAll checks passed" },
-				_meta: { ego: { salience: "card", action: { kind: "open_result", path: "results/worker.md" } } },
+				sessionUpdate: "notice",
+				severity: "info",
+				title: "Worker finished: RESULT\nChanged 3 files\nAll checks passed",
+				_meta: { "it.straus.ego/action": { kind: "open_result", path: "results/worker.md" } },
 			},
 		});
 		await settle();
@@ -1080,7 +1236,7 @@ describe("AIChatPanel: transcript actions", () => {
 
 	it("makes a bare source path clickable only after the backend resolves it", async () => {
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_sessions: {} };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			if (command === "resolve_terminal_path") return { absolute_path: "/repo/tuicommander/src/main.ts" };
 			return undefined;
@@ -1108,14 +1264,14 @@ describe("AIChatPanel: transcript actions", () => {
 
 	it("opens links in a user message through the same URL and file handlers", async () => {
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_sessions: {} };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			if (command === "resolve_terminal_path") return { absolute_path: "/repo/tuicommander/src/main.ts" };
 			return undefined;
 		});
 		const { container } = await renderPanel();
 		await settle();
-		feed({ kind: "promptSent", text: "Open https://example.com/help and src/main.ts" });
+		feedUser("Open https://example.com/help and src/main.ts");
 		await settle();
 		const links = [...container.querySelectorAll<HTMLAnchorElement>(".userMsg a")];
 		expect(links.map((link) => link.textContent)).toEqual(["https://example.com/help", "src/main.ts"]);
@@ -1128,7 +1284,7 @@ describe("AIChatPanel: transcript actions", () => {
 	// Catches: the transcript's own onClick and the document-level handler both opening the same web link.
 	it("opens a web link in a user message exactly once when the document handler is installed", async () => {
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_sessions: {} };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			return undefined;
 		});
@@ -1136,7 +1292,7 @@ describe("AIChatPanel: transcript actions", () => {
 		try {
 			const { container } = await renderPanel();
 			await settle();
-			feed({ kind: "promptSent", text: "Open https://example.com/help" });
+			feedUser("Open https://example.com/help");
 			await settle();
 			container.querySelector<HTMLAnchorElement>(".userMsg a")?.click();
 			await settle();
@@ -1148,7 +1304,7 @@ describe("AIChatPanel: transcript actions", () => {
 
 	it("keeps a failed file lookup inside the panel without opening a path", async () => {
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_sessions: {} };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			if (command === "resolve_terminal_path") throw new Error("resolver unavailable");
 			return undefined;
@@ -1236,7 +1392,15 @@ describe("AIChatPanel: one chat across repositories", () => {
 		await settle();
 		expect(tabs()).toEqual(before);
 		await send(container, "still here");
-		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SECOND_SESSION, "still here", [], "/repo/other");
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			CONNECTION,
+			SECOND_SESSION,
+			"still here",
+			[],
+			"/repo/other",
+			[],
+			expect.any(String),
+		);
 		expect(client.connect).toHaveBeenCalledTimes(1);
 		expect(client.loadSession).not.toHaveBeenCalled();
 	});
@@ -1246,7 +1410,7 @@ describe("AIChatPanel: one chat across repositories", () => {
 	it("does not replay a conversation the running ego already has attached", async () => {
 		vi.mocked(invoke).mockImplementation(async (command) => {
 			if (command === "ai_chat_selection") return { workspace: CHAT_ROOT, sessionId: SESSION };
-			if (command === "load_config") return { ai_chat_sessions: { [CHAT_ROOT]: SESSION } };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: { [CHAT_ROOT]: SESSION } });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			return undefined;
 		});
@@ -1261,24 +1425,81 @@ describe("AIChatPanel: one chat across repositories", () => {
 		await send(container, "carry on");
 		expect(client.loadSession).not.toHaveBeenCalled();
 		expect(client.newSession).not.toHaveBeenCalled();
-		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "carry on", [], ROOT);
+		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "carry on", [], ROOT, [], expect.any(String));
 	});
 
 	it("sends the viewed repository with each prompt as context, never as the session's cwd", async () => {
 		const { container, setRepo } = renderSwitchable();
 		await settle();
 		await send(container, "what is here");
-		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "what is here", [], ROOT);
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			CONNECTION,
+			SESSION,
+			"what is here",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 		setRepo(null);
 		await settle();
 		await send(container, "and now");
-		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "and now", [], null);
+		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "and now", [], null, [], expect.any(String));
 		expect(client.newSession).toHaveBeenCalledWith(CONNECTION, CHAT_ROOT);
 		expect(client.newSession).not.toHaveBeenCalledWith(CONNECTION, ROOT);
 	});
 });
 
 describe("AIChatPanel: parallel tabs", () => {
+	it("updates a background tab without marking the selected conversation busy", async () => {
+		aiChatTabs.add("global", SECOND_SESSION);
+		aiChatTabs.add("global", SESSION);
+		const { container } = renderIdlePanel();
+		await settle();
+		acpStore.applySnapshot(snapshot({ attachments: [attachment(), attachment({ sessionId: SECOND_SESSION })] }));
+		const tab = (session: string) => container.querySelector(`button[data-chat-session="${session}"]`)!;
+		const activity = (state: "busy" | "awaiting" | "idle", revision: number) =>
+			feed(
+				{
+					kind: "activityChanged",
+					activity: { state, revision, humanWaits: [], tools: [], children: [], interrupted: false },
+				},
+				SECOND_SESSION,
+			);
+		activity("busy", 1);
+		expect(tab(SECOND_SESSION).getAttribute("title")).toContain("Working");
+		expect(tab(SESSION).getAttribute("title")).toContain("Idle");
+		activity("awaiting", 2);
+		expect(tab(SECOND_SESSION).getAttribute("title")).toContain("Waiting for input");
+		activity("idle", 3);
+		expect(tab(SECOND_SESSION).getAttribute("title")).toContain("Idle");
+	});
+
+	it("renames only the double-clicked tab, persists it across remounts, and cancels with Escape", async () => {
+		aiChatTabs.add("global", SECOND_SESSION);
+		aiChatTabs.add("global", SESSION);
+		const first = renderIdlePanel();
+		await settle();
+		const tab = (container: HTMLElement, session: string) =>
+			container.querySelector(`button[data-chat-session="${session}"]`)!;
+		const edit = (container: HTMLElement, session: string, title: string, key: string) => {
+			tab(container, session).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+			const input = container.querySelector<HTMLInputElement>('input[aria-label="Rename chat tab"]')!;
+			input.value = title;
+			input.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+		};
+		edit(first.container, SECOND_SESSION, "Release notes and follow-up", "Enter");
+		expect(tab(first.container, SECOND_SESSION).textContent).toBe("Release notes and follow-up");
+		expect(tab(first.container, SESSION).textContent).not.toBe("Release notes and follow-up");
+		first.unmount();
+		aiChatTabs.resetMemory();
+		const second = renderIdlePanel();
+		await settle();
+		expect(tab(second.container, SECOND_SESSION).textContent).toBe("Release notes and follow-up");
+		edit(second.container, SECOND_SESSION, "Discard this", "Escape");
+		expect(tab(second.container, SECOND_SESSION).textContent).toBe("Release notes and follow-up");
+	});
+
 	// Catches: a late startup owner read replaces an explicit tab click (also used by mobile push links).
 	it("keeps an explicit tab selection when the initial shared selection arrives late", async () => {
 		let finishSubscription!: (unsubscribe: () => void) => void;
@@ -1289,7 +1510,7 @@ describe("AIChatPanel: parallel tabs", () => {
 				}),
 		);
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_sessions: {} };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			if (command === "ai_chat_selection") return { workspace: CHAT_ROOT, sessionId: SESSION };
 			return undefined;
@@ -1386,7 +1607,15 @@ describe("AIChatPanel: parallel tabs", () => {
 			await settle();
 			await chat.send("Phone reply");
 			expect(client.loadSession).toHaveBeenCalledWith(CONNECTION, SECOND_SESSION, CHAT_ROOT);
-			expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SECOND_SESSION, "Phone reply", [], ROOT);
+			expect(client.prompt).toHaveBeenCalledWith(
+				CONNECTION,
+				SECOND_SESSION,
+				"Phone reply",
+				[],
+				ROOT,
+				[],
+				expect.any(String),
+			);
 			dispose();
 		});
 	});
@@ -1394,7 +1623,7 @@ describe("AIChatPanel: parallel tabs", () => {
 	// Catches: the optional session/list refusal replaces successful attachment
 	// with a fatal missing-session error for both new and restored conversations.
 	it.each(["new", "restored"])(
-		"keeps a %s conversation usable when ego catalogue reports session not found",
+		"keeps a %s conversation usable when the ego catalogue reports a missing session",
 		async (kind) => {
 			client.listSessions.mockRejectedValue(missingCatalogue);
 			client.loadSession.mockImplementation(async () => {
@@ -1411,7 +1640,15 @@ describe("AIChatPanel: parallel tabs", () => {
 				expect(chat.error()).toBeNull();
 				expect(chat.phase()).toBe("live");
 				await chat.send("Still connected");
-				expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "Still connected", [], ROOT);
+				expect(client.prompt).toHaveBeenCalledWith(
+					CONNECTION,
+					SESSION,
+					"Still connected",
+					[],
+					ROOT,
+					[],
+					expect.any(String),
+				);
 				dispose();
 			});
 		},
@@ -1431,7 +1668,15 @@ describe("AIChatPanel: parallel tabs", () => {
 			expect(container.textContent).not.toContain("Connecting conversation");
 			expect(container.querySelector("textarea")?.disabled).toBe(false);
 			await typeAndSend(container, "Do not wait for the picker");
-			expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "Do not wait for the picker", [], ROOT);
+			expect(client.prompt).toHaveBeenCalledWith(
+				CONNECTION,
+				SESSION,
+				"Do not wait for the picker",
+				[],
+				ROOT,
+				[],
+				expect.any(String),
+			);
 		} finally {
 			finish({ sessions: [], nextCursor: null });
 			await settle();
@@ -1481,9 +1726,17 @@ describe("AIChatPanel: parallel tabs", () => {
 		const { container } = renderIdlePanel();
 		await settle();
 		expect(client.loadSession).toHaveBeenCalledWith(CONNECTION, SECOND_SESSION, CHAT_ROOT);
-		expect(container.textContent).not.toContain("session not found");
+		expect(container.textContent).not.toContain(missingSession.message);
 		await typeAndSend(container, "The selected chat still works");
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "The selected chat still works", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			SESSION,
+			"The selected chat still works",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 	});
 
 	// Catches: opening one missing conversation leaves a stale second tab or a retry-only panel.
@@ -1494,7 +1747,7 @@ describe("AIChatPanel: parallel tabs", () => {
 			aiChatTabs.add("global", stale);
 			vi.mocked(invoke).mockImplementation(async (command) => {
 				if (command === "ai_chat_selection") return { workspace: CHAT_ROOT, sessionId: stale };
-				if (command === "load_config") return { ai_chat_sessions: { [CHAT_ROOT]: stale } };
+				if (command === "load_config") return recordedConfig({ ai_chat_sessions: { [CHAT_ROOT]: stale } });
 				if (command === "acp_workspace_root") return CHAT_ROOT;
 				return undefined;
 			});
@@ -1514,11 +1767,30 @@ describe("AIChatPanel: parallel tabs", () => {
 		aiChatTabs.add("global", stale);
 		vi.mocked(invoke).mockImplementation(async (command) => {
 			if (command === "ai_chat_selection") return { workspace: CHAT_ROOT, sessionId: stale };
-			if (command === "load_config") return { ai_chat_sessions: { [CHAT_ROOT]: stale } };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: { [CHAT_ROOT]: stale } });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			return undefined;
 		});
 		client.loadSession.mockRejectedValue(currentMissingSession);
+		const { container } = await renderPanel();
+		await settle();
+		expect(client.newSession).not.toHaveBeenCalled();
+		expect(container.textContent).toContain("Retry");
+	});
+
+	// Catches: a missing session recognized from the refusal text instead of
+	// the agent's -32002 code (plan acp-v2-client Step 5).
+	it("keeps a saved tab when the refusal says the session is missing without the agent code", async () => {
+		const stale = "00000000-0000-4000-8000-000000002957";
+		aiChatTabs.add("global", stale);
+		vi.mocked(invoke).mockImplementation(async (command) => {
+			if (command === "ai_chat_selection") return { workspace: CHAT_ROOT, sessionId: stale };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: { [CHAT_ROOT]: stale } });
+			if (command === "acp_workspace_root") return CHAT_ROOT;
+			return undefined;
+		});
+		const { agentCode: _code, agentData: _data, ...textOnly } = currentMissingSession;
+		client.loadSession.mockRejectedValue(textOnly);
 		const { container } = await renderPanel();
 		await settle();
 		expect(client.newSession).not.toHaveBeenCalled();
@@ -1539,7 +1811,7 @@ describe("AIChatPanel: parallel tabs", () => {
 		const { container } = renderIdlePanel();
 		await settle();
 
-		expect(container.textContent).not.toContain("session not found");
+		expect(container.textContent).not.toContain(missingSession.message);
 		expect(container.querySelector("textarea")).not.toBeNull();
 		expect(container.textContent).toContain("Opus");
 		expect(container.querySelector(`button[data-chat-session="${CHILD_SESSION}"]`)?.getAttribute("aria-selected")).toBe(
@@ -1567,7 +1839,15 @@ describe("AIChatPanel: parallel tabs", () => {
 			);
 			await chat.send("Recover my phone chat");
 			expect(client.newSession).toHaveBeenCalledExactlyOnceWith(CONNECTION, CHAT_ROOT);
-			expect(client.prompt).toHaveBeenCalledExactlyOnceWith(CONNECTION, SESSION, "Recover my phone chat", [], ROOT);
+			expect(client.prompt).toHaveBeenCalledExactlyOnceWith(
+				CONNECTION,
+				SESSION,
+				"Recover my phone chat",
+				[],
+				ROOT,
+				[],
+				expect.any(String),
+			);
 			expect(aiChatTabs.ids("global")).toEqual([SESSION]);
 			expect(chat.error()).toBeNull();
 			expect(chat.configOptions()).toEqual([MODEL_OPTION]);
@@ -1605,6 +1885,62 @@ describe("AIChatPanel: parallel tabs", () => {
 		(container.querySelector(`button[data-chat-session="${session}"]`) as HTMLButtonElement).click();
 	}
 
+	// Catches: goals rendered as worklist steps or leaking between selected tabs.
+	it("renders the selected conversation goal separately from its worklist", async () => {
+		restoreTabs();
+		client.loadSession.mockImplementation(async (_id, session) => {
+			await openSession(session);
+		});
+		const { container } = renderIdlePanel();
+		await settle();
+		selectTab(container, SESSION);
+		await settle();
+		feed({
+			kind: "sessionUpdate",
+			update: {
+				sessionUpdate: "plan_update",
+				plan: {
+					type: "items",
+					planId: "p1",
+					entries: [{ content: "Check the artifact", priority: "medium", status: "in_progress" }],
+				},
+			},
+		});
+		feed({
+			kind: "sessionUpdate",
+			update: {
+				sessionUpdate: "session_info_update",
+				_meta: {
+					"it.straus.ego/objective": "Verify the fixture artifact",
+					"it.straus.ego/goalId": "01a22153-722b-7493-828f-0027690f3f5d",
+					"it.straus.ego/goalState": "active",
+					"it.straus.ego/goalStop": "goal check returned an invalid verdict",
+					"it.straus.ego/goalContinuationTurns": 0,
+					"it.straus.ego/goalStatus": "stopped",
+				},
+			},
+		});
+		const goal = container.querySelector('[role="status"][aria-label="Goal"]');
+		expect(goal?.textContent).toContain("Verify the fixture artifact");
+		expect(goal?.textContent).toContain("goal check returned an invalid verdict");
+		expect(goal?.textContent).not.toContain("Check the artifact");
+		expect(container.querySelector("li")?.textContent).toContain("Check the artifact");
+		const goalButton = [...container.querySelectorAll("button")].find(
+			(button) => button.textContent?.trim() === "Hide goal",
+		)!;
+		goalButton.click();
+		expect(container.querySelector('[role="status"][aria-label="Goal"]')).toBeNull();
+		expect(goalButton.textContent).toContain("Show goal");
+		goalButton.click();
+		expect(container.querySelector('[role="status"][aria-label="Goal"]')?.textContent).toContain(
+			"Verify the fixture artifact",
+		);
+		selectTab(container, SECOND_SESSION);
+		await settle();
+		expect(container.querySelector('[role="status"][aria-label="Goal"]')).toBeNull();
+		expect(container.textContent).not.toContain("Check the artifact");
+	});
+
 	// Catches: an unattached saved tab looks idle and hides its model row during connect.
 	it("shows connecting until a saved tab attaches, then its model below the input", async () => {
 		restoreTabs();
@@ -1623,7 +1959,7 @@ describe("AIChatPanel: parallel tabs", () => {
 		selectTab(container, SECOND_SESSION);
 		await settle();
 		expect(container.textContent).toContain("Connecting conversation…");
-		expect(container.querySelector("textarea")).toBeNull();
+		expect(container.querySelector('textarea[data-control-layout="composer-editor"]')).not.toBeNull();
 		expect(
 			container.querySelector(`button[data-chat-session="${SECOND_SESSION}"]`)?.getAttribute("aria-selected"),
 		).toBe("true");
@@ -1827,11 +2163,16 @@ describe("AIChatPanel: parallel tabs", () => {
 		});
 		acpStore.applySnapshot(empty);
 		expect((container.querySelector('[aria-label="Session settings"]') as HTMLButtonElement).disabled).toBe(true);
-		const recording = readFileSync(resolve("src-tauri/tests/fixtures/acp/ego-async-config.jsonl"), "utf8")
+		// The option set ego 0.4.23 answered to set_config_option in the v2 recording (id 3).
+		const answer = readFileSync(resolve("src-tauri/tests/fixtures/acp/recordings/config.rec.jsonl"), "utf8")
 			.trim()
 			.split("\n")
-			.map((line) => JSON.parse(line));
-		const offer = JSON.parse(recording.at(-1).raw).params.update;
+			.map((line) => JSON.parse(line) as { dir: string; frame: { id?: number; result?: { configOptions: unknown[] } } })
+			.find((row) => row.dir === "in" && row.frame.id === 3)!.frame.result!;
+		const offer = {
+			sessionUpdate: "config_option_update",
+			configOptions: answer.configOptions as AcpSessionConfigOption[],
+		};
 		const actual = await vi.importActual<typeof import("../../services/acpClient")>("../../services/acpClient");
 		let receive!: (frame: import("../../types/acp").AcpStreamFrame) => void;
 		const realClient = actual.createAcpClient(async (options) => {
@@ -1859,11 +2200,26 @@ describe("AIChatPanel: parallel tabs", () => {
 		});
 		await settle();
 		expect(container.querySelector('[aria-label="Session settings"]')).not.toBeNull();
-		expect(container.textContent).toContain("default");
+		expect(container.textContent).toContain("claude-opus-5-5");
 		expect(container.textContent).not.toContain("Model: pending");
 		expect(acpStore.attachment(CONNECTION, SECOND_SESSION)?.configOptions).toEqual([MODEL_OPTION]);
 		expect(client.prompt).not.toHaveBeenCalled();
 		await realClient.disconnect(CONNECTION);
+	});
+
+	// Catches: a session ego is still measuring shown as one with no settings,
+	// or a failed measurement shown as still loading (ego 1233 contract).
+	it("shows settings loading while ego measures, then the failure when it fails", async () => {
+		const { container } = await renderPanel();
+		acpStore.applySnapshot(snapshot({ attachments: [attachment({ configOptions: [], configPending: true })] }));
+		expect(container.textContent).toContain("Settings loading…");
+		acpStore.applySnapshot(
+			snapshot({
+				attachments: [attachment({ configOptions: [], configFailure: "ego session setup failed: no seatbelt" })],
+			}),
+		);
+		expect(container.textContent).toContain("Settings unavailable");
+		expect(container.textContent).not.toContain("Settings loading…");
 	});
 
 	// Catches: an attached tab with late config options loses the entire model/mode row.
@@ -1872,7 +2228,7 @@ describe("AIChatPanel: parallel tabs", () => {
 		{
 			configOptions: [
 				{
-					id: "effort",
+					configId: "effort",
 					name: "Effort",
 					type: "select",
 					currentValue: "high",
@@ -1900,7 +2256,7 @@ describe("AIChatPanel: parallel tabs", () => {
 			peerId: "observer-peer",
 		};
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_launches: { [SESSION]: launch } };
+			if (command === "load_config") return recordedConfig({ ai_chat_launches: { [SESSION]: launch } });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			return undefined;
 		});
@@ -1936,7 +2292,7 @@ describe("AIChatPanel: parallel tabs", () => {
 			peerId: "observer-peer",
 		};
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_launches: { [SESSION]: launch } };
+			if (command === "load_config") return recordedConfig({ ai_chat_launches: { [SESSION]: launch } });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			return undefined;
 		});
@@ -1967,6 +2323,8 @@ describe("AIChatPanel: parallel tabs", () => {
 			"Continue the default conversation",
 			[],
 			ROOT,
+			[],
+			expect.any(String),
 		);
 		expect(client.newSession).not.toHaveBeenCalled();
 	});
@@ -2105,7 +2463,15 @@ describe("AIChatPanel: parallel tabs", () => {
 			expect(repeated.defaultPrevented).toBe(true);
 			expect(textarea.value).toBe("");
 			await typeAndSend(container, "Quick interruption");
-			expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "Quick interruption", [], ROOT);
+			expect(client.prompt).toHaveBeenCalledWith(
+				CONNECTION,
+				SESSION,
+				"Quick interruption",
+				[],
+				ROOT,
+				[],
+				expect.any(String),
+			);
 			expect(textarea.value).toBe("Long-running thought");
 			expect(container.querySelector('button[aria-pressed="true"][aria-label$="parked draft"]')).toBeNull();
 		},
@@ -2149,6 +2515,8 @@ describe("AIChatPanel: parallel tabs", () => {
 			"Describe this image",
 			[{ type: "image", mimeType: "image/png", data: PNG_1X1 }],
 			ROOT,
+			[],
+			expect.any(String),
 		);
 		expect((second.container.querySelector("textarea") as HTMLTextAreaElement).value).toBe("Different draft");
 	});
@@ -2179,7 +2547,7 @@ describe("AIChatPanel: parallel tabs", () => {
 			) as HTMLButtonElement
 		).click();
 		await settle();
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, longPaste, [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, longPaste, [], ROOT, [], expect.any(String));
 	});
 	it("middle-click closes the chosen tab — catches missing auxclick handling", async () => {
 		client.newSession
@@ -2285,7 +2653,7 @@ describe("AIChatPanel: parallel tabs", () => {
 		client.loadSession.mockImplementation(async (_id, session) => {
 			if (session === SECOND_SESSION)
 				throw new Error(
-					'RPC acp_session_load failed: 502 {"message":"uncertain effect; start a new chat","retryable":false}',
+					'RPC acp_session_load failed: 502 {"message":"uncertain effect","retryable":false,"agentCode":1012,"agentData":{"kind":"effect_uncertain"}}',
 				);
 			await openSession(session);
 		});
@@ -2346,11 +2714,27 @@ describe("AIChatPanel: parallel tabs", () => {
 		expect(container.querySelector('button[aria-label="Unpin repository"]')?.getAttribute("aria-pressed")).toBe("true");
 		setRepo("/other/repo");
 		await typeAndSend(container, "Pinned context");
-		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "Pinned context", [], ROOT);
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			CONNECTION,
+			SESSION,
+			"Pinned context",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 		expect(container.querySelector('button[aria-label="Park draft"]')).not.toBeNull();
 		(container.querySelector('button[aria-label="Unpin repository"]') as HTMLButtonElement).click();
 		await typeAndSend(container, "Follow context");
-		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "Follow context", [], "/other/repo");
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			CONNECTION,
+			SESSION,
+			"Follow context",
+			[],
+			"/other/repo",
+			[],
+			expect.any(String),
+		);
 	});
 
 	it("routes prompts to the selected session and returns to the neighbor when closing it", async () => {
@@ -2370,7 +2754,15 @@ describe("AIChatPanel: parallel tabs", () => {
 			) as HTMLButtonElement
 		).click();
 		await settle();
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SECOND_SESSION, "Second request", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			SECOND_SESSION,
+			"Second request",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 		(container.querySelector(`button[aria-label="Close chat tab ${SECOND_SESSION}"]`) as HTMLButtonElement).click();
 		await settle();
 		textarea = container.querySelector("textarea") as HTMLTextAreaElement;
@@ -2382,7 +2774,7 @@ describe("AIChatPanel: parallel tabs", () => {
 			) as HTMLButtonElement
 		).click();
 		await settle();
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "First request", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "First request", [], ROOT, [], expect.any(String));
 		expect(client.disconnect).not.toHaveBeenCalled();
 	});
 	it("opens a new tab with the focused-panel shortcut", async () => {
@@ -2494,7 +2886,7 @@ describe("AIChatPanel: transcript keyboard", () => {
 	it("selects only the transcript, finds a term, and clears this tab's view", async () => {
 		const { container } = await renderPanel();
 		await settle();
-		feed({ kind: "promptSent", text: "First question" });
+		feedUser("First question");
 		feed({
 			kind: "sessionUpdate",
 			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Second answer" } },
@@ -2526,7 +2918,7 @@ describe("AIChatPanel: transcript keyboard", () => {
 	it("Escape closes an open message menu without stopping a busy turn — catches the menu Escape reaching the panel stop", async () => {
 		const { container } = await renderPanel();
 		await typeAndSend(container, "Start work");
-		feed({ kind: "promptSent", text: "Start work" });
+		feedUser("Start work");
 		acpStore.applySnapshot(
 			snapshot({
 				attachments: [
@@ -2552,7 +2944,7 @@ describe("AIChatPanel: transcript keyboard", () => {
 	it("clicking the composer while a message menu is open keeps focus there — catches close stealing focus back to the trigger", async () => {
 		const { container } = await renderPanel();
 		await settle();
-		feed({ kind: "promptSent", text: "Question" });
+		feedUser("Question");
 		await settle();
 		container.querySelector<HTMLButtonElement>('button[aria-label="User message actions"]')!.click();
 		await settle();
@@ -2777,7 +3169,7 @@ describe("AIChatPanel: a turn", () => {
 		expect(textarea.value).toBe("[Pasted text #1 +201 words]");
 		(container.querySelector('button[aria-label="Send"]') as HTMLButtonElement).click();
 		await settle();
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, pasted, [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, pasted, [], ROOT, [], expect.any(String));
 	});
 
 	it("preserves ordinary paste at the 200-word boundary", async () => {
@@ -2807,7 +3199,15 @@ describe("AIChatPanel: a turn", () => {
 		expect(textarea.value).toBe("Before [Pasted text #1 +201 words]after");
 		(container.querySelector('button[aria-label="Send"]') as HTMLButtonElement).click();
 		await settle();
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, `Before ${pasted}after`, [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			SESSION,
+			`Before ${pasted}after`,
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 	});
 
 	it("grows the composer with input until its maximum height", async () => {
@@ -2871,17 +3271,34 @@ describe("AIChatPanel: a turn", () => {
 		]);
 		(choices[1] as HTMLButtonElement).click();
 		await settle();
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "Una decisione aperta", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			SESSION,
+			"Una decisione aperta",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
+		const bubbles = () => [...container.querySelectorAll(".userMsg")];
+		expect(bubbles()).toHaveLength(1);
+		expect(bubbles()[0]).toHaveAttribute("data-delivery", "sending");
 		feed({ kind: "promptSent", text: "Una decisione aperta" });
 		feed({
 			kind: "sessionUpdate",
-			update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Una decisione aperta" } },
+			update: {
+				sessionUpdate: "user_message",
+				messageId: "suggested-reply",
+				content: [{ type: "text", text: "Una decisione aperta" }],
+			},
 		});
+		// The echo must not create another bubble or confirm a suggestion by text.
+		expect(bubbles()).toHaveLength(1);
+		expect(bubbles()[0]).toHaveAttribute("data-delivery", "sending");
+		feed({ kind: "promptAccepted", messageId: "suggested-reply", idempotencyKey: client.prompt.mock.lastCall![6] });
 		await settle();
-		// Catches: the suggestion click creates a bubble that doubles when ego echoes the prompt.
-		expect(
-			[...container.querySelectorAll(".userMsg")].map((message) => message.textContent?.replace("Copy", "")),
-		).toEqual(["Una decisione aperta"]);
+		expect(bubbles().map((message) => message.textContent?.replace("Copy", ""))).toEqual(["Una decisione aperta"]);
+		expect(container.textContent).not.toContain("Sending…");
 	});
 
 	// Catches: an inline token at the end of the answer remaining visible as raw text.
@@ -3051,7 +3468,7 @@ describe("AIChatPanel: a turn", () => {
 	it("shows that a normally settled turn without an agent reply ended", async () => {
 		const { container } = await renderPanel();
 		await settle();
-		feed({ kind: "promptSent", text: "ciao" });
+		feedUser("ciao");
 		feed({ kind: "turnSettled", stopReason: "end_turn", usage: null });
 		await settle();
 		expect(container.textContent).toContain("Turn ended without a reply");
@@ -3060,44 +3477,12 @@ describe("AIChatPanel: a turn", () => {
 	it("shows an agent refusal after the prompt settles", async () => {
 		const { container } = await renderPanel();
 		await settle();
-		feed({ kind: "promptSent", text: "ciao" });
+		feedUser("ciao");
 		feed({ kind: "turnSettled", stopReason: "refusal", usage: null });
 		await settle();
 		expect(container.textContent).toContain("The agent refused this turn.");
 	});
 
-	it("shows the shared queue, can remove the phone prompt, and accepts a desktop prompt while busy", async () => {
-		const { container } = await renderPanel();
-		await settle();
-		acpStore.applySnapshot(
-			snapshot({
-				attachments: [
-					attachment({
-						state: "prompting",
-						activeTurn: { turnId: "running", state: "running", stopReason: null, usage: null },
-						queuedPrompts: [{ turnId: "phone-queued", summary: "[image: /repo/phone.png]\nfrom phone" }],
-					}),
-				],
-			}),
-		);
-		await settle();
-		expect(container.textContent).toContain("from phone");
-		expect(container.querySelectorAll('[data-prompt-images="single"] img')).toHaveLength(1);
-		expect(container.querySelector('[aria-label="Queued prompts"]')?.textContent).not.toContain("[image:");
-		const remove = container.querySelector('button[aria-label^="Cancel queued prompt"]') as HTMLButtonElement;
-		expect(remove).not.toBeNull();
-		remove.click();
-		await settle();
-		expect(client.cancelQueued).toHaveBeenCalledWith(CONNECTION, SESSION, "phone-queued");
-
-		const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
-		textarea.value = "desktop next";
-		textarea.dispatchEvent(new Event("input", { bubbles: true }));
-		await settle();
-		[...container.querySelectorAll("button")].find((button) => button.getAttribute("aria-label") === "Queue")?.click();
-		await settle();
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "desktop next", [], ROOT);
-	});
 	// Catches: an image paste is ignored even though ego advertises image prompts.
 	it("stages a pasted PNG and sends it with the next turn", async () => {
 		supportsImages = true;
@@ -3119,6 +3504,44 @@ describe("AIChatPanel: a turn", () => {
 			"",
 			[{ type: "image", mimeType: "image/png", data: PNG_1X1 }],
 			ROOT,
+			[],
+			expect.any(String),
+		);
+	});
+
+	// Catches: a busy image draft being refused or held back instead of joining the running turn at once.
+	it("sends a busy image draft at once through Steer", async () => {
+		supportsImages = true;
+		const { container } = await renderPanel();
+		acpStore.applySnapshot(
+			snapshot({
+				attachments: [
+					attachment({
+						state: "prompting",
+						activeTurn: { turnId: "active-turn", state: "running", stopReason: null, usage: null },
+					}),
+				],
+			}),
+		);
+		await settle();
+		const textarea = container.querySelector("textarea")!;
+		pasteFile(
+			textarea,
+			new File([Uint8Array.from(atob(PNG_1X1), (byte) => byte.charCodeAt(0))], "clip.png", { type: "image/png" }),
+		);
+		await vi.waitFor(() => expect(container.querySelector('img[alt="Pasted image"]')).not.toBeNull());
+		const action = container.querySelector<HTMLButtonElement>('button[aria-label="Steer"]')!;
+		expect(action).not.toBeNull();
+		action.click();
+		await settle();
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			SESSION,
+			"",
+			[{ type: "image", mimeType: "image/png", data: PNG_1X1 }],
+			ROOT,
+			[],
+			expect.any(String),
 		);
 	});
 
@@ -3182,7 +3605,7 @@ describe("AIChatPanel: a turn", () => {
 		await settle();
 		[...container.querySelectorAll("button")].find((button) => button.getAttribute("aria-label") === "Send")?.click();
 		await settle();
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "text only", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "text only", [], ROOT, [], expect.any(String));
 	});
 
 	// Catches: intercepting all paste events breaks the browser's text insertion.
@@ -3218,7 +3641,15 @@ describe("AIChatPanel: a turn", () => {
 		send?.click();
 		await settle();
 
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "what does acp/mod.rs do?", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			SESSION,
+			"what does acp/mod.rs do?",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 
 		feed({
 			kind: "sessionUpdate",
@@ -3325,7 +3756,15 @@ describe("AIChatPanel: durable conversations", () => {
 		expect(container.querySelector('[class*="conversationLabel"]')?.textContent).toBe("Selected design review");
 		expect(container.textContent).toContain("Selected transcript");
 		await typeAndSend(container, "Continue the selected review");
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "Continue the selected review", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			SESSION,
+			"Continue the selected review",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 
 		picker.value = SECOND_SESSION;
 		picker.dispatchEvent(new Event("change", { bubbles: true }));
@@ -3352,7 +3791,15 @@ describe("AIChatPanel: durable conversations", () => {
 		expect(picker.value).toBe(SECOND_SESSION);
 		expect(picker.selectedOptions[0].textContent).toBe("Renamed background review");
 		await typeAndSend(container, "Continue the other review");
-		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SECOND_SESSION, "Continue the other review", [], ROOT);
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			CONNECTION,
+			SECOND_SESSION,
+			"Continue the other review",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 	});
 
 	it("labels untitled conversations without exposing an id as the option text", async () => {
@@ -3404,19 +3851,24 @@ describe("AIChatPanel: durable conversations", () => {
 		await settle();
 
 		// Catches: the card footer showing a stale or incorrect context numerator, capacity or remainder.
-		expect(container.querySelector('[aria-label="Context usage"]')?.textContent).toContain(
-			"Ctx 25% · 50K/200K · ~150K free",
-		);
+		const trigger = container.querySelector<HTMLElement>('summary[aria-label="Context menu"]')!;
+		expect(trigger.textContent?.trim()).toBe("75% free");
+		expect((trigger.parentElement as HTMLDetailsElement).open).toBe(false);
+		trigger.click();
+		expect((trigger.parentElement as HTMLDetailsElement).open).toBe(true);
+		const details = container.querySelector('[aria-label="Context details"]');
+		expect(details?.textContent).toContain("50K of 200K tokens");
+		expect(details?.textContent).toContain("150K tokens nominally remaining");
 		expect(container.textContent).toContain("USD 0.001035");
 	});
 
-	it("renders context occupancy without a missing cost", async () => {
+	it("shows free context rather than used context when no cost is reported", async () => {
 		const { container } = await renderPanel();
 		await settle();
-		feed({ kind: "sessionUpdate", update: { sessionUpdate: "usage_update", used: 100, size: 400 } });
+		feed({ kind: "sessionUpdate", update: { sessionUpdate: "usage_update", used: 32, size: 400 } });
 		await settle();
 
-		expect(container.textContent).toContain("Ctx 25%");
+		expect(container.querySelector('summary[aria-label="Context menu"]')?.textContent?.trim()).toBe("92% free");
 		expect(container.textContent).not.toContain("NaN");
 		expect(container.textContent).not.toContain("USD");
 	});
@@ -3431,7 +3883,7 @@ describe("AIChatPanel: durable conversations", () => {
 		feed({ kind: "sessionUpdate", update: { sessionUpdate: "usage_update", used: 200, size: 400 } });
 		await settle();
 
-		expect(container.textContent).toContain("Ctx 50%");
+		expect(container.textContent).toContain("50% free");
 		expect(container.textContent).not.toContain("USD 2");
 	});
 
@@ -3486,7 +3938,7 @@ describe("AIChatPanel: durable conversations", () => {
 		const saved: Record<string, string> = {};
 		vi.mocked(invoke).mockImplementation(async (command, args) => {
 			if (command === "ai_chat_selection") return { workspace: CHAT_ROOT, sessionId: saved[CHAT_ROOT] ?? null };
-			if (command === "load_config") return { ai_chat_sessions: { ...saved } };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: { ...saved } });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			if (command === "select_ai_chat_conversation") saved[CHAT_ROOT] = (args as { sessionId: string }).sessionId;
 			return undefined;
@@ -3545,7 +3997,7 @@ describe("AIChatPanel: durable conversations", () => {
 	it("loads the saved conversation after a fresh document opens", async () => {
 		vi.mocked(invoke).mockImplementation(async (command) => {
 			if (command === "ai_chat_selection") return { workspace: CHAT_ROOT, sessionId: "prior-session" };
-			if (command === "load_config") return { ai_chat_sessions: { [CHAT_ROOT]: "prior-session" } };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: { [CHAT_ROOT]: "prior-session" } });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			return undefined;
 		});
@@ -3633,7 +4085,7 @@ describe("AIChatPanel: tool activity", () => {
 		feed({
 			kind: "sessionUpdate",
 			update: {
-				sessionUpdate: "tool_call",
+				sessionUpdate: "tool_call_update",
 				toolCallId: `call-${id}`,
 				title: `Inspect file ${id}`,
 				kind: "read",
@@ -3649,7 +4101,7 @@ describe("AIChatPanel: tool activity", () => {
 		feed({
 			kind: "sessionUpdate",
 			update: {
-				sessionUpdate: "tool_call",
+				sessionUpdate: "tool_call_update",
 				toolCallId: "bash",
 				title: "bash -lc command -v tuic || true; ls tools/*",
 				kind: "execute",
@@ -3728,7 +4180,7 @@ describe("AIChatPanel: tool activity", () => {
 			requestId: "req-activity",
 			request: {
 				sessionId: SESSION,
-				toolCall: { title: "Write file" },
+				title: "Write file",
 				options: [{ optionId: "reject", name: "Reject", kind: "reject_once" }],
 			},
 		});
@@ -3805,7 +4257,12 @@ describe("AIChatPanel: tool activity", () => {
 			await settle();
 			feed({
 				kind: "sessionUpdate",
-				update: { sessionUpdate: "tool_call", toolCallId: "transition", title: "Inspect file", status: "pending" },
+				update: {
+					sessionUpdate: "tool_call_update",
+					toolCallId: "transition",
+					title: "Inspect file",
+					status: "pending",
+				},
 			});
 			await settle();
 
@@ -3840,7 +4297,12 @@ describe("AIChatPanel: tool activity", () => {
 		await settle();
 		feed({
 			kind: "sessionUpdate",
-			update: { sessionUpdate: "tool_call", toolCallId: "unfinished", title: "Inspect file", status: "in_progress" },
+			update: {
+				sessionUpdate: "tool_call_update",
+				toolCallId: "unfinished",
+				title: "Inspect file",
+				status: "in_progress",
+			},
 		});
 		await settle();
 		const activity = container.querySelector("details[class*=toolActivity]") as HTMLDetailsElement;
@@ -3889,7 +4351,7 @@ describe("AIChatPanel: permission", () => {
 			requestId: "req-persistent",
 			request: {
 				sessionId: SESSION,
-				toolCall: { title: "Edit src/main.rs" },
+				title: "Edit src/main.rs",
 				options: [
 					{ optionId: "approve-this-run", name: "Allow once", kind: "allow_once" },
 					{ optionId: "persist-rule", name: "Allow always", kind: "allow_always" },
@@ -3925,7 +4387,7 @@ describe("AIChatPanel: permission", () => {
 			requestId: "req-1",
 			request: {
 				sessionId: SESSION,
-				toolCall: { title: "Write src/main.rs" },
+				title: "Write src/main.rs",
 				options: [
 					{ optionId: "allow-once", name: "Allow once", kind: "allow_once" },
 					{ optionId: "reject-once", name: "Reject", kind: "reject_once" },
@@ -4175,7 +4637,7 @@ describe("AIChatPanel: a gap", () => {
 
 describe("AIChatPanel: the session's own knobs", () => {
 	const mode: AcpSessionConfigOption = {
-		id: "mode",
+		configId: "mode",
 		name: "Mode",
 		description: "How ego handles tools",
 		type: "select",
@@ -4189,7 +4651,7 @@ describe("AIChatPanel: the session's own knobs", () => {
 	// Catches: the composer reports settings as inert text instead of opening their controls.
 	it("opens model reasoning and mode controls from the composer summary and applies each choice", async () => {
 		const effort: AcpSessionConfigOption = {
-			id: "effort",
+			configId: "effort",
 			name: "Reasoning",
 			type: "select",
 			currentValue: "medium",
@@ -4211,16 +4673,16 @@ describe("AIChatPanel: the session's own knobs", () => {
 		const dialog = container.querySelector('[role="dialog"]')!;
 		expect(dialog).not.toBeNull();
 		for (const [name, id, value] of [
-			["Model", "model", "sonnet"],
 			["Reasoning", "effort", "high"],
 			["Mode", "mode", "auto"],
+			["Model", "model", "sonnet"],
 		]) {
 			const picker = dialog.querySelector<HTMLSelectElement>(`select[aria-label="${name}"]`)!;
 			expect(picker.disabled).toBe(false);
 			picker.value = value;
 			picker.dispatchEvent(new Event("change", { bubbles: true }));
 			await settle();
-			expect(client.setConfigOption).toHaveBeenCalledWith(CONNECTION, SESSION, id, { value });
+			expect(client.setConfigOption).toHaveBeenCalledWith(CONNECTION, SESSION, id, { type: "id", value });
 		}
 		acpStore.applySnapshot(
 			snapshot({
@@ -4254,7 +4716,7 @@ describe("AIChatPanel: the session's own knobs", () => {
 			snapshot({
 				attachments: [
 					attachment({
-						configOptions: recordedModelChange.before as AcpSessionConfigOption[],
+						configOptions: v2Options(recordedModelChange.before),
 					}),
 				],
 			}),
@@ -4270,13 +4732,14 @@ describe("AIChatPanel: the session's own knobs", () => {
 		picker.dispatchEvent(new Event("change", { bubbles: true }));
 		await settle();
 		expect(client.setConfigOption).toHaveBeenCalledWith(CONNECTION, SESSION, "model", {
+			type: "id",
 			value: "ollama/gemma4:12b-mlx",
 		});
 		acpStore.applySnapshot(
 			snapshot({
 				attachments: [
 					attachment({
-						configOptions: recordedModelChange.after as AcpSessionConfigOption[],
+						configOptions: v2Options(recordedModelChange.after),
 					}),
 				],
 			}),
@@ -4290,9 +4753,18 @@ describe("AIChatPanel: the session's own knobs", () => {
 		expect(client.reconnect).not.toHaveBeenCalled();
 		expect(client.loadSession).not.toHaveBeenCalled();
 		await typeAndSend(container, "Continue with the selected model");
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "Continue with the selected model", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			SESSION,
+			"Continue with the selected model",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 		expect(
-			acpStore.attachment(CONNECTION, SESSION)?.configOptions.find((option) => option.id === "model")?.currentValue,
+			acpStore.attachment(CONNECTION, SESSION)?.configOptions.find((option) => option.configId === "model")
+				?.currentValue,
 		).toBe("ollama/gemma4:12b-mlx");
 	});
 
@@ -4335,7 +4807,7 @@ describe("AIChatPanel: the session's own knobs", () => {
 
 	it("renders ACP grouped choices with their group label and selected value", async () => {
 		const grouped: AcpSessionConfigOption = {
-			id: "mode",
+			configId: "mode",
 			name: "Mode",
 			type: "select",
 			currentValue: "auto",
@@ -4395,7 +4867,7 @@ describe("AIChatPanel: the session's own knobs", () => {
 		picker.value = "sonnet";
 		picker.dispatchEvent(new Event("change", { bubbles: true }));
 		await settle();
-		expect(client.setConfigOption).toHaveBeenCalledWith(CONNECTION, SESSION, "model", { value: "sonnet" });
+		expect(client.setConfigOption).toHaveBeenCalledWith(CONNECTION, SESSION, "model", { type: "id", value: "sonnet" });
 		expect(container.querySelector(".composerMeta")?.textContent).toContain("Opus");
 		acpStore.applySnapshot(
 			snapshot({ attachments: [attachment({ configOptions: [{ ...MODEL_OPTION, currentValue: "sonnet" }] })] }),
@@ -4432,10 +4904,12 @@ describe("AIChatPanel: fork", () => {
 		});
 	});
 
-	// Catches: fork replacing the parent binding instead of adding a tab.
-	it("opens the child in a new tab and keeps the parent tab", async () => {
+	// Catches: fork replacing the parent binding instead of adding a tab, or the frontend copying the
+	// parent's transcript into the child (the backend replays it, so a copy would show it twice).
+	it("opens the child in a new tab, keeps the parent tab and copies no transcript", async () => {
 		const { container } = await renderPanel();
 		await settle();
+		acpTranscript.restore(SESSION, [{ id: "reply", kind: "agent", text: "Parent answer", messageId: "parent-reply" }]);
 
 		forkButton(container)?.click();
 		await settle();
@@ -4446,6 +4920,8 @@ describe("AIChatPanel: fork", () => {
 		expect(acpStore.attachment(CONNECTION, SESSION)).not.toBeNull();
 		// The fork already attached the child; a load would be refused as a duplicate.
 		expect(client.loadSession).not.toHaveBeenCalledWith(CONNECTION, CHILD_SESSION, expect.anything());
+		expect(acpTranscript.entries(CHILD_SESSION)).toEqual([]);
+		expect(acpTranscript.entries(SESSION)).toHaveLength(1);
 	});
 
 	// Catches: a fork request hitting ego's busy refusal while a turn streams.
@@ -4472,6 +4948,19 @@ describe("AIChatPanel: fork", () => {
 		expect(forkButton(container)).toBeNull();
 	});
 });
+
+/** The 2388 recording predates v2 and names each option `id`; v2 names it `configId`. */
+function v2Options(options: ReadonlyArray<{ id: string }>): AcpSessionConfigOption[] {
+	return options.map(({ id, ...rest }) => ({ ...rest, configId: id }) as unknown as AcpSessionConfigOption);
+}
+
+/** ego's v2 compaction receipt: the session keeps its id. */
+const COMPACTED = {
+	sessionId: SESSION,
+	compactionId: "compaction-1",
+	sourceSeq: 4,
+	publication: { kind: "published_durably", diagnostic: null },
+} as const;
 
 describe("AIChatPanel: pause, resume and compact", () => {
 	// Catches: text controls wrapping below a long model summary or icons losing accessible names.
@@ -4528,118 +5017,16 @@ describe("AIChatPanel: pause, resume and compact", () => {
 		expect(client.resumeTurn).toHaveBeenCalledWith(CONNECTION, SESSION);
 	});
 
-	it.each(["stop", "v1 failure"])(
-		"overflow stop compacts and retries (%s) — catches overflow left to the user and infinite retry loops",
-		async (shape) => {
-			client.compact.mockResolvedValueOnce({
-				sourceSessionId: SESSION,
-				targetSessionId: SECOND_SESSION,
-				publication: { kind: "published_durably", diagnostic: null },
-			});
-			client.loadSession.mockImplementationOnce(() => openSession(SECOND_SESSION));
-			client.prompt.mockResolvedValueOnce("overflow-turn").mockResolvedValueOnce("retry-turn");
-			const { container } = await renderPanel();
-			await typeAndSend(container, "Continue my work");
-			feed({ kind: "turnStarted" }, SESSION, "overflow-turn");
-			if (shape === "stop") {
-				feed({ kind: "turnSettled", stopReason: "_context_overflow", usage: null }, SESSION, "overflow-turn");
-			} else {
-				feed(
-					{
-						kind: "turnFailed",
-						message: "the provider context window is exhausted; invoke _ego/compact",
-						state: "idle",
-					},
-					SESSION,
-					"overflow-turn",
-				);
-			}
-			await settle();
-			expect(client.compact).toHaveBeenCalledExactlyOnceWith(CONNECTION, SESSION);
-			expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SECOND_SESSION, "Continue my work", [], ROOT);
-			expect(client.prompt).toHaveBeenCalledTimes(2);
-			expect(toastsStore.toasts.map((toast) => toast.title)).toContain("Conversation compacted");
-			feed({ kind: "turnStarted" }, SECOND_SESSION, "retry-turn");
-			feed({ kind: "turnSettled", stopReason: "_context_overflow", usage: null }, SECOND_SESSION, "retry-turn");
-			await settle();
-			expect(client.compact).toHaveBeenCalledTimes(1);
-			expect(client.prompt).toHaveBeenCalledTimes(2);
-			expect(container.textContent).toContain("still exhausted after compaction");
-		},
-	);
-
-	// Catches: after a compacted update and an app restart the chat reopens the source session instead of the successor.
-	it("follows an announced automatic compaction to the successor and persists it", async () => {
-		client.loadSession.mockImplementationOnce(() => openSession(SECOND_SESSION));
-		client.listSessions.mockResolvedValue({ sessions: [], nextCursor: null });
+	it("does not compact or resubmit after ego settles a context overflow", async () => {
 		const { container } = await renderPanel();
+		client.prompt.mockResolvedValueOnce("overflow-turn");
+		await typeAndSend(container, "Continue my work");
+		feed({ kind: "turnStarted" }, SESSION, "overflow-turn");
+		feed(CONTEXT_OVERFLOW, SESSION, "overflow-turn");
 		await settle();
-		expect(aiChatTabs.active("global")).toBe(SESSION);
-		const announced = {
-			...recordedCompacted,
-			_meta: {
-				ego: {
-					compacted: {
-						...recordedCompacted._meta.ego.compacted,
-						sourceSessionId: SESSION,
-						targetSessionId: SECOND_SESSION,
-					},
-				},
-			},
-		};
-		acpStore.applySnapshot(snapshot({ attachments: [attachment({ state: "prompting" })] }));
-		feed({ kind: "sessionUpdate", update: announced as never }, SESSION, "turn-1");
-		await settle();
-		// The turn still streams in the source: nothing moves until it settles.
-		expect(client.loadSession).not.toHaveBeenCalled();
-		expect(aiChatTabs.active("global")).toBe(SESSION);
-		acpStore.applySnapshot(snapshot({ attachments: [attachment({ state: "idle" })] }));
-		await settle();
-		expect(client.loadSession).toHaveBeenCalledExactlyOnceWith(CONNECTION, SECOND_SESSION, expect.anything());
-		// What a restart reads back.
-		expect(aiChatTabs.active("global")).toBe(SECOND_SESSION);
-		expect(JSON.parse(localStorage.getItem("tuic-ai-chat-tabs") ?? "{}").global.active).toBe(SECOND_SESSION);
-		expect(toastsStore.toasts.map((toast) => toast.title)).toContain("Conversation compacted");
-		expect(container).toBeTruthy();
-	});
-
-	// Catches: an automatic compaction leaving the stale source tab next to the successor (2957-469c:
-	// Boss found a second "Untitled conversation" tab holding a compacted thread he never opened).
-	it("keeps one tab when ego compacts automatically: the successor takes the source tab and its pin", async () => {
-		client.loadSession.mockImplementationOnce(() => openSession(SECOND_SESSION));
-		const { container } = await renderPanel();
-		await settle();
-		aiChatTabs.pinRepo("global", SESSION, ROOT);
-		feed(
-			{
-				kind: "sessionUpdate",
-				update: {
-					...recordedCompacted,
-					_meta: {
-						ego: {
-							compacted: {
-								...recordedCompacted._meta.ego.compacted,
-								sourceSessionId: SESSION,
-								targetSessionId: SECOND_SESSION,
-							},
-						},
-					},
-				} as never,
-			},
-			SESSION,
-		);
-		await settle();
-		expect(client.loadSession).toHaveBeenCalledExactlyOnceWith(CONNECTION, SECOND_SESSION, expect.anything());
-		expect(aiChatTabs.ids("global")).toEqual([SECOND_SESSION]);
-		expect(container.querySelector('[role="tablist"]')).toBeNull();
-		expect(aiChatTabs.pinnedRepo("global", SECOND_SESSION)).toBe(ROOT);
-		// What the next panel open reads back.
-		expect(JSON.parse(localStorage.getItem("tuic-ai-chat-tabs") ?? "{}").global.ids).toEqual([SECOND_SESSION]);
-		// Catches: the host publishing the successor without its source, so a follower cannot replace it.
-		expect(invoke).toHaveBeenCalledWith("select_ai_chat_conversation", {
-			sessionId: SECOND_SESSION,
-			replacing: SESSION,
-		});
+		expect(client.compact).not.toHaveBeenCalled();
+		expect(client.prompt).toHaveBeenCalledTimes(1);
+		expect(container.textContent).toContain(CONTEXT_OVERFLOW.message);
 	});
 
 	// Catches: a phone or browser following the host appending the compaction successor beside its
@@ -4651,7 +5038,7 @@ describe("AIChatPanel: pause, resume and compact", () => {
 		};
 		vi.mocked(invoke).mockImplementation(async (command) => {
 			if (command === "ai_chat_selection") return selection;
-			if (command === "load_config") return { ai_chat_sessions: { [CHAT_ROOT]: SESSION } };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: { [CHAT_ROOT]: SESSION } });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			return undefined;
 		});
@@ -4673,8 +5060,8 @@ describe("AIChatPanel: pause, resume and compact", () => {
 		expect(aiChatTabs.pinnedRepo("global", SECOND_SESSION)).toBe(ROOT);
 	});
 
-	// Catches: Compact replacing the wrong tab, or reordering the tabs around it.
-	it("Compact replaces only its own tab, in place", async () => {
+	// Catches: Compact opening a successor, replacing the wrong tab, or reordering the tabs around it.
+	it("Compact keeps every tab and its order because the session keeps its id", async () => {
 		client.newSession.mockImplementationOnce(() => openSession(SESSION));
 		const { container } = await renderPanel();
 		await settle();
@@ -4685,130 +5072,13 @@ describe("AIChatPanel: pause, resume and compact", () => {
 		await settle();
 		expect(aiChatTabs.ids("global")).toEqual([SESSION, CHILD_SESSION]);
 		expect(aiChatTabs.active("global")).toBe(SESSION);
-		client.loadSession.mockImplementationOnce(() => openSession(SECOND_SESSION));
-		client.compact.mockResolvedValueOnce({
-			sourceSessionId: SESSION,
-			targetSessionId: SECOND_SESSION,
-			publication: { kind: "published_durably", diagnostic: null },
-		});
+		client.compact.mockResolvedValueOnce(COMPACTED);
 		container.querySelector<HTMLButtonElement>('button[aria-label="Compact the conversation"]')!.click();
 		await settle();
-		expect(aiChatTabs.ids("global")).toEqual([SECOND_SESSION, CHILD_SESSION]);
-		expect(aiChatTabs.active("global")).toBe(SECOND_SESSION);
+		expect(client.loadSession).not.toHaveBeenCalled();
+		expect(aiChatTabs.ids("global")).toEqual([SESSION, CHILD_SESSION]);
+		expect(aiChatTabs.active("global")).toBe(SESSION);
 		expect(container.querySelectorAll('[role="tab"]')).toHaveLength(2);
-	});
-
-	it("keeps original attachments and repository on overflow replay — catches changed context on retry", async () => {
-		let dispose = () => {};
-		let repo = ROOT;
-		const chat = createRoot((cleanup) => {
-			dispose = cleanup;
-			return createAcpChat(
-				() => repo,
-				() => true,
-				client,
-			);
-		});
-		const images = [{ type: "image" as const, data: "png", mimeType: "image/png" }];
-		const files = [{ name: "notes.txt", path: "/repo/notes.txt" }];
-		client.prompt.mockResolvedValueOnce("overflow-turn").mockResolvedValueOnce("retry-turn");
-		client.compact.mockResolvedValueOnce({
-			sourceSessionId: SESSION,
-			targetSessionId: SECOND_SESSION,
-			publication: { kind: "published_durably", diagnostic: null },
-		});
-		client.loadSession.mockImplementationOnce(() => openSession(SECOND_SESSION));
-		try {
-			await chat.send("Read these", images, files);
-			repo = "/different/repository";
-			feed({ kind: "turnStarted" }, SESSION, "overflow-turn");
-			feed({ kind: "turnSettled", stopReason: "_context_overflow", usage: null }, SESSION, "overflow-turn");
-			await settle();
-			expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SECOND_SESSION, "Read these", images, ROOT, files);
-		} finally {
-			dispose();
-		}
-	});
-
-	it.each(["refused", "unpublished", "load refused", "unsupported"])(
-		"stops overflow recovery when %s — catches replay without a usable continuation",
-		async (failure) => {
-			const { container } = await renderPanel();
-			client.prompt.mockResolvedValueOnce("overflow-turn");
-			if (failure === "refused") client.compact.mockRejectedValueOnce(new Error("compact refused"));
-			else if (failure !== "unsupported")
-				client.compact.mockResolvedValueOnce({
-					sourceSessionId: SESSION,
-					targetSessionId: SECOND_SESSION,
-					publication:
-						failure === "unpublished"
-							? { kind: "not_published", diagnostic: "checkpoint refused" }
-							: { kind: "published_durably", diagnostic: null },
-				});
-			if (failure === "load refused") client.loadSession.mockRejectedValueOnce(new Error("successor refused"));
-			if (failure === "unsupported")
-				acpStore.applySnapshot(
-					snapshot({
-						capabilities: { ...snapshot().capabilities!, egoCompactVersion: null },
-						attachments: [attachment()],
-					}),
-				);
-			await typeAndSend(container, "Continue my work");
-			feed({ kind: "turnStarted" }, SESSION, "overflow-turn");
-			feed({ kind: "turnSettled", stopReason: "_context_overflow", usage: null }, SESSION, "overflow-turn");
-			await settle();
-			expect(client.prompt).toHaveBeenCalledTimes(1);
-			expect(client.compact).toHaveBeenCalledTimes(failure === "unsupported" ? 0 : 1);
-			expect(toastsStore.toasts.map((toast) => toast.title)).not.toContain("Conversation compacted");
-			expect(container.textContent).toContain(
-				failure === "refused"
-					? "compact refused"
-					: failure === "unpublished"
-						? "checkpoint refused"
-						: failure === "load refused"
-							? "successor refused"
-							: "cannot compact",
-			);
-		},
-	);
-
-	it("ignores overflow from another turn — catches replaying the wrong user's prompt", async () => {
-		const { container } = await renderPanel();
-		await typeAndSend(container, "My prompt");
-		feed({ kind: "turnStarted" }, SESSION, "other-turn");
-		feed({ kind: "turnSettled", stopReason: "_context_overflow", usage: null }, SESSION, "other-turn");
-		await settle();
-		expect(client.compact).not.toHaveBeenCalled();
-		expect(client.prompt).toHaveBeenCalledTimes(1);
-	});
-
-	it("recovers overflow arriving before prompt acknowledgement — catches a lost early completion", async () => {
-		client.prompt
-			.mockImplementationOnce(async () => {
-				feed({ kind: "turnStarted" }, SESSION, "early-turn");
-				feed(
-					{
-						kind: "turnFailed",
-						message: "the provider context window is exhausted; invoke _ego/compact",
-						state: "idle",
-					},
-					SESSION,
-					"early-turn",
-				);
-				return "early-turn";
-			})
-			.mockResolvedValueOnce("retry-turn");
-		client.compact.mockResolvedValueOnce({
-			sourceSessionId: SESSION,
-			targetSessionId: SECOND_SESSION,
-			publication: { kind: "published_durably", diagnostic: null },
-		});
-		client.loadSession.mockImplementationOnce(() => openSession(SECOND_SESSION));
-		const { container } = await renderPanel();
-		await typeAndSend(container, "Continue");
-		await settle();
-		expect(client.compact).toHaveBeenCalledExactlyOnceWith(CONNECTION, SESSION);
-		expect(client.prompt).toHaveBeenCalledTimes(2);
 	});
 
 	it("keeps a newer selection while compact waits — catches switching and replaying into another tab", async () => {
@@ -4829,20 +5099,15 @@ describe("AIChatPanel: pause, resume and compact", () => {
 			);
 		});
 		try {
-			await chat.send("Continue");
-			feed({ kind: "turnStarted" }, SESSION, "turn-1");
-			feed({ kind: "turnSettled", stopReason: "_context_overflow", usage: null }, SESSION, "turn-1");
+			await settle();
+			const compacting = chat.compact();
 			await settle();
 			await openSession(SECOND_SESSION);
 			await chat.selectSession(SECOND_SESSION);
-			finish({
-				sourceSessionId: SESSION,
-				targetSessionId: "compacted-session",
-				publication: { kind: "published_durably", diagnostic: null },
-			});
-			await settle();
+			finish(COMPACTED);
+			await compacting;
 			expect(chat.sessionId()).toBe(SECOND_SESSION);
-			expect(client.prompt).toHaveBeenCalledTimes(1);
+			expect(client.prompt).not.toHaveBeenCalled();
 		} finally {
 			dispose();
 		}
@@ -4856,7 +5121,6 @@ describe("AIChatPanel: pause, resume and compact", () => {
 					finish = resolve;
 				}),
 		);
-		client.loadSession.mockImplementationOnce(() => openSession(SECOND_SESSION));
 		let dispose = () => {};
 		const chat = createRoot((cleanup) => {
 			dispose = cleanup;
@@ -4871,15 +5135,19 @@ describe("AIChatPanel: pause, resume and compact", () => {
 			const compacting = chat.compact();
 			const sending = chat.send("Next message");
 			expect(client.prompt).toHaveBeenCalledTimes(1);
-			finish({
-				sourceSessionId: SESSION,
-				targetSessionId: SECOND_SESSION,
-				publication: { kind: "published_durably", diagnostic: null },
-			});
+			finish(COMPACTED);
 			await compacting;
 			await sending;
 			expect(client.prompt).toHaveBeenCalledTimes(2);
-			expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SECOND_SESSION, "Next message", [], ROOT);
+			expect(client.prompt).toHaveBeenLastCalledWith(
+				CONNECTION,
+				SESSION,
+				"Next message",
+				[],
+				ROOT,
+				[],
+				expect.any(String),
+			);
 		} finally {
 			dispose();
 		}
@@ -4905,16 +5173,20 @@ describe("AIChatPanel: pause, resume and compact", () => {
 		textarea.dispatchEvent(new Event("input", { bubbles: true }));
 		textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
 		await settle();
-		finish({
-			sourceSessionId: SESSION,
-			targetSessionId: "compacted-session",
-			publication: { kind: "published_durably", diagnostic: null },
-		});
+		finish(COMPACTED);
 		await settle();
-		expect(client.prompt).toHaveBeenCalledExactlyOnceWith(CONNECTION, SECOND_SESSION, "Message for B", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledExactlyOnceWith(
+			CONNECTION,
+			SECOND_SESSION,
+			"Message for B",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 	});
 
-	it.each(["overflow", "manual", "leave"])(
+	it.each(["manual", "leave"])(
 		"waits for another conversation compaction (%s) — catches swallowed, duplicated or stale B actions",
 		async (action) => {
 			let finish!: (value: unknown) => void;
@@ -4926,11 +5198,7 @@ describe("AIChatPanel: pause, resume and compact", () => {
 							finish = resolve;
 						}),
 				)
-				.mockResolvedValue({
-					sourceSessionId: SECOND_SESSION,
-					targetSessionId: CHILD_SESSION,
-					publication: { kind: "published_durably", diagnostic: null },
-				});
+				.mockResolvedValue({ ...COMPACTED, sessionId: SECOND_SESSION });
 			const { container } = await renderPanel();
 			container.querySelector<HTMLButtonElement>('button[aria-label="Compact the conversation"]')!.click();
 			await settle();
@@ -4938,27 +5206,16 @@ describe("AIChatPanel: pause, resume and compact", () => {
 			aiChatTabs.add("global", SECOND_SESSION);
 			container.querySelector<HTMLButtonElement>(`button[data-chat-session="${SECOND_SESSION}"]`)!.click();
 			await settle();
-			if (action !== "leave") client.loadSession.mockImplementationOnce(() => openSession(CHILD_SESSION));
-			if (action === "overflow") {
-				await typeAndSend(container, "Continue B");
-				feed({ kind: "turnStarted" }, SECOND_SESSION, "turn-1");
-				feed({ kind: "turnSettled", stopReason: "_context_overflow", usage: null }, SECOND_SESSION, "turn-1");
-			} else {
-				const button = container.querySelector<HTMLButtonElement>('button[aria-label="Compact the conversation"]')!;
-				button.click();
-				button.click();
-			}
+			const button = container.querySelector<HTMLButtonElement>('button[aria-label="Compact the conversation"]')!;
+			button.click();
+			button.click();
 			await settle();
 			expect(client.compact).toHaveBeenCalledExactlyOnceWith(CONNECTION, SESSION);
 			if (action === "leave") {
 				container.querySelector<HTMLButtonElement>(`button[data-chat-session="${SESSION}"]`)!.click();
 				await settle();
 			}
-			finish({
-				sourceSessionId: SESSION,
-				targetSessionId: "compacted-A",
-				publication: { kind: "published_durably", diagnostic: null },
-			});
+			finish(COMPACTED);
 			await settle();
 			if (action === "leave") {
 				expect(client.compact).toHaveBeenCalledTimes(1);
@@ -4968,11 +5225,8 @@ describe("AIChatPanel: pause, resume and compact", () => {
 			}
 			expect(client.compact).toHaveBeenCalledTimes(2);
 			expect(client.compact).toHaveBeenLastCalledWith(CONNECTION, SECOND_SESSION);
-			expect(aiChatTabs.active("global")).toBe(CHILD_SESSION);
-			if (action === "overflow") {
-				expect(client.prompt).toHaveBeenCalledTimes(2);
-				expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, CHILD_SESSION, "Continue B", [], ROOT);
-			} else expect(client.prompt).not.toHaveBeenCalled();
+			expect(aiChatTabs.active("global")).toBe(SECOND_SESSION);
+			expect(client.prompt).not.toHaveBeenCalled();
 		},
 	);
 
@@ -4996,14 +5250,9 @@ describe("AIChatPanel: pause, resume and compact", () => {
 			const textarea = container.querySelector("textarea")!;
 			textarea.value = "Keep this message";
 			textarea.dispatchEvent(new Event("input", { bubbles: true }));
-			container.querySelector<HTMLButtonElement>('button[aria-label="Queue"]')!.click();
+			container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click();
 			if (failure === "refused") refuse(new Error("compact refused"));
-			else
-				finish({
-					sourceSessionId: SESSION,
-					targetSessionId: SECOND_SESSION,
-					publication: { kind: "not_published", diagnostic: "checkpoint refused" },
-				});
+			else finish({ ...COMPACTED, publication: { kind: "not_published", diagnostic: "checkpoint refused" } });
 			await settle();
 			expect(client.prompt).not.toHaveBeenCalled();
 			expect(textarea.value).toBe("Keep this message");
@@ -5012,11 +5261,7 @@ describe("AIChatPanel: pause, resume and compact", () => {
 	);
 
 	it("compacts the conversation", async () => {
-		client.compact.mockResolvedValueOnce({
-			sourceSessionId: SESSION,
-			targetSessionId: "sess-compacted",
-			publication: { kind: "published_durably", diagnostic: null },
-		});
+		client.compact.mockResolvedValueOnce(COMPACTED);
 		const { container } = await renderPanel();
 		await settle();
 
@@ -5027,26 +5272,23 @@ describe("AIChatPanel: pause, resume and compact", () => {
 		expect(client.compact).toHaveBeenCalledWith(CONNECTION, SESSION);
 	});
 
-	it("opens the compacted successor session, which is where the conversation continues", async () => {
-		client.compact.mockResolvedValueOnce({
-			sourceSessionId: SESSION,
-			targetSessionId: "sess-compacted",
-			publication: { kind: "published_durably", diagnostic: null },
-		});
+	// Catches: v1 behaviour returning, a successor session loaded after a v2 compaction.
+	it("continues in the same session after compaction without loading another", async () => {
+		client.compact.mockResolvedValueOnce(COMPACTED);
 		const { container } = await renderPanel();
 		await settle();
 
 		container.querySelector<HTMLButtonElement>('button[aria-label="Compact the conversation"]')?.click();
 		await settle();
 
-		expect(client.loadSession).toHaveBeenCalledWith(CONNECTION, "sess-compacted", expect.anything());
+		expect(client.loadSession).not.toHaveBeenCalled();
+		expect(aiChatTabs.active("global")).toBe(SESSION);
 	});
 
 	it("reports a compaction ego did not publish instead of announcing success", async () => {
 		for (const toast of [...toastsStore.toasts]) toastsStore.remove(toast.id);
 		client.compact.mockResolvedValueOnce({
-			sourceSessionId: SESSION,
-			targetSessionId: "sess-compacted",
+			...COMPACTED,
 			publication: { kind: "not_published", diagnostic: "checkpoint write refused" },
 		});
 		const { container } = await renderPanel();
@@ -5062,11 +5304,7 @@ describe("AIChatPanel: pause, resume and compact", () => {
 
 	it("tells the person the conversation was compacted", async () => {
 		client.loadSession.mockImplementationOnce(() => openSession("sess-compacted"));
-		client.compact.mockResolvedValueOnce({
-			sourceSessionId: SESSION,
-			targetSessionId: "sess-compacted",
-			publication: { kind: "published_durably", diagnostic: null },
-		});
+		client.compact.mockResolvedValueOnce(COMPACTED);
 		for (const toast of [...toastsStore.toasts]) toastsStore.remove(toast.id);
 		const { container } = await renderPanel();
 		await settle();
@@ -5157,7 +5395,10 @@ describe("AIChatPanel: provider retry status", () => {
 					};
 		feed({
 			kind: "sessionUpdate",
-			update: { sessionUpdate: "session_info_update", _meta: { ego: { providerRetry } } } as never,
+			update: {
+				sessionUpdate: "session_info_update",
+				_meta: { "it.straus.ego/providerRetry": providerRetry },
+			} as never,
 		});
 	}
 	const statusLines = (container: HTMLElement) => [...container.querySelectorAll("[class*=providerRetry]")];
@@ -5181,7 +5422,7 @@ describe("AIChatPanel: provider retry status", () => {
 		document.head.append(style);
 		try {
 			const { container } = await retryingPanel();
-			feed({ kind: "promptSent", text: "A real user prompt" });
+			feedUser("A real user prompt");
 			const copy = container.querySelector<HTMLElement>('[aria-label="User message actions"]');
 			expect(copy).not.toBeNull();
 			expect(getComputedStyle(copy!.parentElement!).position).toBe("absolute");
@@ -5205,7 +5446,7 @@ describe("AIChatPanel: provider retry status", () => {
 			const { container } = await retryingPanel();
 			const panel = container.querySelector<HTMLElement>("#ai-chat-panel")!;
 			panel.style.width = "500px";
-			feed({ kind: "promptSent", text: "Question for geometry verification" });
+			feedUser("Question for geometry verification");
 			feed({
 				kind: "sessionUpdate",
 				update: {
@@ -5246,6 +5487,41 @@ describe("AIChatPanel: provider retry status", () => {
 			cleanup();
 			vi.useRealTimers();
 		}
+	});
+
+	it("wakes the waiting turn once without resending its prompt", async () => {
+		const { container } = await retryingPanel();
+		const current = snapshot({ attachments: [attachment({ state: "prompting" })] });
+		const update = {
+			...recordedProviderRetry,
+			_meta: {
+				"it.straus.ego/providerRetry": {
+					...recordedProviderRetry._meta["it.straus.ego/providerRetry"],
+					force: { version: 1, method: "_it.straus.ego/retry" },
+				},
+			},
+		};
+		feed({ kind: "sessionUpdate", update: update as never });
+		const find = () => statusLines(container)[0]?.querySelector<HTMLButtonElement>("button");
+		expect(find()).toBeNull();
+		acpStore.applySnapshot(
+			snapshot({
+				...current,
+				capabilities: { ...current.capabilities!, egoRetryVersion: 1 },
+			}),
+		);
+		client.retryProvider.mockResolvedValueOnce({ v: 1, state: "accepted" });
+		const button = find()!;
+		expect(button.textContent).toBe("Retry now");
+		const prompts = client.prompt.mock.calls.length;
+		button.click();
+		button.click();
+		await settle();
+		expect(button.disabled).toBe(true);
+		expect(client.retryProvider).toHaveBeenCalledExactlyOnceWith(current.connectionId, SESSION);
+		expect(client.prompt.mock.calls).toHaveLength(prompts);
+		retry(null);
+		expect(find()).toBeUndefined();
 	});
 
 	// Catches: one line per retry, or a retry that never shows its n/6 counter.
@@ -5389,7 +5665,7 @@ it("renders inherited replay above a boundary and child turns below", async () =
 		update: {
 			sessionUpdate: "user_message_chunk",
 			content: { type: "text", text: "Parent question" },
-			_meta: { ego: { inherited: true } },
+			_meta: { "it.straus.ego/inherited": true },
 		},
 	});
 	feed({
@@ -5398,7 +5674,7 @@ it("renders inherited replay above a boundary and child turns below", async () =
 			sessionUpdate: "agent_message_chunk",
 			messageId: "parent",
 			content: { type: "text", text: "Parent answer" },
-			_meta: { ego: { inherited: true } },
+			_meta: { "it.straus.ego/inherited": true },
 		},
 	});
 	feed({
@@ -5448,7 +5724,12 @@ describe("AIChatPanel: lineage picker", () => {
 					title: "Grandchild",
 					updatedAt: "2026-10-05",
 					_meta: {
-						ego: { lineage: { kind: "fork", sourceSessionId: "deleted", rootSessionId: "root", sourceDeleted: true } },
+						"it.straus.ego/lineage": {
+							kind: "fork",
+							sourceSessionId: "deleted",
+							rootSessionId: "root",
+							sourceDeleted: true,
+						},
 						tuicommander: { lineageDepth: 2 },
 					},
 				},
@@ -5464,6 +5745,28 @@ describe("AIChatPanel: lineage picker", () => {
 	});
 });
 
+describe("saved AI Chat master prompt", () => {
+	it.each(["first open", "new tab"])(
+		"opens a configured conversation on %s instead of using the promptless ACP process",
+		async (path) => {
+			const view = path === "new tab" ? await renderPanel() : null;
+			vi.mocked(invoke).mockImplementation(async (command) => {
+				if (command === "load_config") return { ai_chat_master_prompt: "Use the saved instructions." };
+				if (command === "acp_workspace_root") return CHAT_ROOT;
+				return undefined;
+			});
+			// Stop at the transport boundary; the Rust chat-open test verifies launch argv.
+			client.openConversation.mockRejectedValueOnce(new Error("test launch stopped"));
+			const legacyStarts = client.newSession.mock.calls.length;
+			if (view) (view.container.querySelector('button[aria-label="New chat tab"]') as HTMLButtonElement).click();
+			else renderIdlePanel();
+			await settle();
+			expect(client.openConversation).toHaveBeenCalledExactlyOnceWith({});
+			expect(client.newSession).toHaveBeenCalledTimes(legacyStarts);
+		},
+	);
+});
+
 describe("conversation launch overrides", () => {
 	// Catches: creating a coordinator chat changes settings or sends its next turn through the daily connection.
 	it("opens options on a dedicated conversation and returns default chats to their connection", async () => {
@@ -5476,7 +5779,8 @@ describe("conversation launch overrides", () => {
 			peerId: "observer-peer",
 		};
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_sessions: {}, ai_chat_launches: { [SECOND_SESSION]: launch } };
+			if (command === "load_config")
+				return recordedConfig({ ai_chat_sessions: {}, ai_chat_launches: { [SECOND_SESSION]: launch } });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			return undefined;
 		});
@@ -5513,11 +5817,19 @@ describe("conversation launch overrides", () => {
 		});
 		expect(view.container.textContent).toContain("coordinator · /srv/observer · /opt/observer/ego");
 		await typeAndSend(view.container, "observe");
-		expect(client.prompt).toHaveBeenLastCalledWith(customConnection, SECOND_SESSION, "observe", [], ROOT);
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			customConnection,
+			SECOND_SESSION,
+			"observe",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 		(view.container.querySelector(`button[data-chat-session="${SESSION}"]`) as HTMLButtonElement).click();
 		await settle();
 		await typeAndSend(view.container, "daily");
-		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "daily", [], ROOT);
+		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "daily", [], ROOT, [], expect.any(String));
 		expect(settings.egoExecutable).toBe("/usr/local/bin/ego");
 	});
 
@@ -5531,7 +5843,7 @@ describe("conversation launch overrides", () => {
 		};
 		aiChatTabs.add("global", SECOND_SESSION);
 		vi.mocked(invoke).mockImplementation(async (command) => {
-			if (command === "load_config") return { ai_chat_launches: { [SECOND_SESSION]: launch } };
+			if (command === "load_config") return recordedConfig({ ai_chat_launches: { [SECOND_SESSION]: launch } });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			return undefined;
 		});
@@ -5570,7 +5882,15 @@ describe("AIChatPanel: new chat after saved-tab selection", () => {
 			"true",
 		);
 		await typeAndSend(view.container, "Work in this new conversation");
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, CHILD_SESSION, "Work in this new conversation", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			CHILD_SESSION,
+			"Work in this new conversation",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 	});
 
 	// Catches an older saved-tab replay replacing the chat the user opened while it was loading.
@@ -5632,7 +5952,15 @@ describe("AIChatPanel: new chat during cold saved connection", () => {
 		expect(client.loadSession).toHaveBeenCalledTimes(1);
 		expect(acpTranscript.title(SECOND_SESSION)).toBe("ciao");
 		await typeAndSend(view.container, "Start a new task");
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "Start a new task", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			SESSION,
+			"Start a new task",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 	});
 
 	// Catches New chat waiting for an older saved replay and aborting when that replay fails.
@@ -5664,7 +5992,15 @@ describe("AIChatPanel: new chat during cold saved connection", () => {
 			"true",
 		);
 		await typeAndSend(view.container, "Continue in the fresh conversation");
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "Continue in the fresh conversation", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			SESSION,
+			"Continue in the fresh conversation",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 	});
 });
 
@@ -5722,8 +6058,8 @@ describe("desktop composer icon controls", () => {
 		expect(textarea.value).toBe("Keep this draft");
 	});
 
-	it("names the busy play icon Queue and keeps empty prompts disabled", async () => {
-		// Catches: busy changes remove the icon name or allow an empty queued turn.
+	it("names the busy play icon Steer and keeps empty prompts disabled", async () => {
+		// Catches: busy changes remove the icon name, keep the v1 "Queue" name, or allow an empty steering turn.
 		const view = await renderPanel();
 		acpStore.applySnapshot(
 			snapshot({
@@ -5741,21 +6077,22 @@ describe("desktop composer icon controls", () => {
 			}),
 		);
 		await settle();
-		const queue = view.getByRole("button", { name: "Queue" }) as HTMLButtonElement;
-		expect(queue.title).toBe("Queue");
+		expect(view.queryByRole("button", { name: "Queue" })).toBeNull();
+		const queue = view.getByRole("button", { name: "Steer" }) as HTMLButtonElement;
+		expect(queue.title).toBe("Steer the current turn: the agent takes it at its next safe point");
 		expect(queue.disabled).toBe(true);
-		expect(queue.querySelector("svg")).not.toBeNull();
+		expect(queue.textContent).toContain("Steer");
 		const park = view.getByRole("button", { name: "Park draft" }) as HTMLButtonElement;
 		expect(park.disabled).toBe(true);
 		expect(park.getAttribute("aria-pressed")).toBe("false");
 		const textarea = view.container.querySelector("textarea") as HTMLTextAreaElement;
-		textarea.value = "Queue this";
+		textarea.value = "Steer this";
 		textarea.dispatchEvent(new Event("input", { bubbles: true }));
 		expect(queue.disabled).toBe(false);
 		expect(park.disabled).toBe(false);
 		queue.click();
 		await settle();
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "Queue this", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "Steer this", [], ROOT, [], expect.any(String));
 	});
 });
 
@@ -5782,6 +6119,8 @@ describe("AI Chat shared image paste", () => {
 			"",
 			[{ type: "image", mimeType: "image/png", data: PNG_1X1 }],
 			ROOT,
+			[],
+			expect.any(String),
 		);
 	});
 });
@@ -5819,6 +6158,8 @@ describe("AI Chat clipboard precedence", () => {
 			"",
 			[{ type: "image", mimeType: "image/png", data: PNG_1X1 }],
 			ROOT,
+			[],
+			expect.any(String),
 		);
 	});
 
@@ -5840,6 +6181,8 @@ describe("AI Chat clipboard precedence", () => {
 			"",
 			[{ type: "image", mimeType: "image/png", data: PNG_1X1 }],
 			ROOT,
+			[],
+			expect.any(String),
 		);
 	});
 
@@ -5860,7 +6203,7 @@ describe("AI Chat clipboard precedence", () => {
 		expect(textarea.value).toBe("[Pasted text #1 +201 words]");
 		(container.querySelector('button[aria-label="Send"]') as HTMLButtonElement).click();
 		await settle();
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, longText, [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, longText, [], ROOT, [], expect.any(String));
 	});
 });
 
@@ -5901,8 +6244,31 @@ it("mobile plus Chat shares the control order and restores its parked text", asy
 	vi.unstubAllGlobals();
 });
 
-// Catches: the moved Chat picker stages no image, or Queue sends through a different path.
-it("mobile plus Chat stages a captured image and queues it through ACP while busy", async () => {
+// Catches: cancelling ACP turns expose a retired Queue alias for the direct Send action.
+it("mobile cancelling menu labels the direct action Send instead of Queue", async () => {
+	let chat!: ReturnType<typeof createAcpChat>;
+	const view = render(() => {
+		chat = createAcpChat(
+			() => ROOT,
+			() => true,
+			client,
+		);
+		return <Composer chat={chat} mobileAttachments />;
+	});
+	await chat.ensureStarted();
+	await settle();
+	acpStore.applySnapshot(snapshot({ attachments: [attachment({ state: "cancelling" })] }));
+	const textarea = view.container.querySelector("textarea")!;
+	textarea.value = "Next turn";
+	textarea.dispatchEvent(new Event("input", { bubbles: true }));
+	view.getByRole("button", { name: "More composer actions" }).click();
+	expect(view.queryByRole("menuitem", { name: "Queue" })).toBeNull();
+	expect(view.queryByRole("menuitem", { name: "Steer" })).toBeNull();
+	expect(view.getByRole("menuitem", { name: "Send" })).toBeTruthy();
+});
+
+// Catches: the moved Chat picker stages no image, or Steer sends through a different path.
+it("mobile plus Chat stages a captured image and steers the running turn through ACP", async () => {
 	supportsImages = true;
 	let chat!: ReturnType<typeof createAcpChat>;
 	const view = render(() => {
@@ -5938,7 +6304,7 @@ it("mobile plus Chat stages a captured image and queues it through ACP while bus
 	camera.dispatchEvent(new Event("change", { bubbles: true }));
 	await vi.waitFor(() => expect(view.getByAltText("Pasted image")).toBeTruthy());
 	plus.click();
-	view.getByRole("menuitem", { name: "Queue" }).click();
+	view.getByRole("menuitem", { name: "Steer" }).click();
 	await settle();
 	expect(client.prompt).toHaveBeenCalledWith(
 		CONNECTION,
@@ -5946,6 +6312,8 @@ it("mobile plus Chat stages a captured image and queues it through ACP while bus
 		"",
 		[{ type: "image", mimeType: "image/png", data: PNG_1X1 }],
 		ROOT,
+		[],
+		expect.any(String),
 	);
 	expect(view.queryByAltText("Pasted image")).toBeNull();
 });
@@ -5991,7 +6359,15 @@ it("mobile plus Chat dictates into the visible draft and ignores speech after an
 		expect(textarea.value).toBe("Review this change carefully");
 		view.getByRole("button", { name: "Send" }).click();
 		await settle();
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "Review this change carefully", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			SESSION,
+			"Review this change carefully",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 	} finally {
 		vi.unstubAllGlobals();
 	}
@@ -6071,7 +6447,7 @@ it("does not let a delayed async offer snapshot revert a confirmed model selecti
 			update: { sessionUpdate: "config_option_update", configOptions: [MODEL_OPTION] },
 		},
 	});
-	await realClient.setConfigOption(CONNECTION, SESSION, "model", { value: "sonnet" });
+	await realClient.setConfigOption(CONNECTION, SESSION, "model", { type: "id", value: "sonnet" });
 	expect(acpStore.attachment(CONNECTION, SESSION)?.configOptions[0].currentValue).toBe("sonnet");
 	releaseOffer(offered);
 	await settle();
@@ -6204,7 +6580,7 @@ it("does not invent observed execution time for loaded chat history", async () =
 	feed({
 		kind: "sessionUpdate",
 		update: {
-			sessionUpdate: "tool_call",
+			sessionUpdate: "tool_call_update",
 			toolCallId: "history-read",
 			title: "Read history",
 			kind: "read",
@@ -6289,7 +6665,15 @@ describe("AIChatPanel: ACP slash commands", () => {
 				},
 			});
 			await typeAndSend(container, `/${name} exact arguments`);
-			expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, `/${name} exact arguments`, [], ROOT);
+			expect(client.prompt).toHaveBeenCalledWith(
+				CONNECTION,
+				SESSION,
+				`/${name} exact arguments`,
+				[],
+				ROOT,
+				[],
+				expect.any(String),
+			);
 		},
 	);
 
@@ -6313,11 +6697,7 @@ describe("AIChatPanel: ACP slash commands", () => {
 	});
 	it("runs the existing compact action — catches /compact sent to the model", async () => {
 		const { container } = await renderPanel();
-		client.compact.mockResolvedValueOnce({
-			sourceSessionId: SESSION,
-			targetSessionId: "compacted",
-			publication: { kind: "not_published", diagnostic: "empty" },
-		});
+		client.compact.mockResolvedValueOnce({ ...COMPACTED, publication: { kind: "not_published", diagnostic: "empty" } });
 		await typeAndSend(container, "/compact");
 		expect(client.compact).toHaveBeenCalledWith(CONNECTION, SESSION);
 		expect(client.prompt).not.toHaveBeenCalled();
@@ -6345,7 +6725,15 @@ describe("AIChatPanel: ACP slash commands", () => {
 		expect(input.value).toBe("/capture-meeting ");
 		expect(client.prompt).not.toHaveBeenCalled();
 		await typeAndSend(container, "/capture-meeting notes with spaces");
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "/capture-meeting notes with spaces", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			SESSION,
+			"/capture-meeting notes with spaces",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 		type(container, "/ima");
 		container.querySelector<HTMLButtonElement>('[role="option"]')!.click();
 		expect(input.value).toBe("/imagegen ");
@@ -6373,7 +6761,7 @@ describe("AIChatPanel: ACP slash commands", () => {
 		async (text) => {
 			const { container } = await renderPanel();
 			await typeAndSend(container, text);
-			expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, text, [], ROOT);
+			expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, text, [], ROOT, [], expect.any(String));
 			expect(container.querySelector("textarea")!.value).toBe("");
 			expect(container.textContent).not.toContain("not available in AI Chat");
 			expect(client.disconnect).not.toHaveBeenCalled();
@@ -6451,7 +6839,97 @@ describe("AIChatPanel: ACP slash commands", () => {
 		expect(client.deleteSession).not.toHaveBeenCalled();
 		expect(client.prompt).not.toHaveBeenCalled();
 		await typeAndSend(container, "A fresh start");
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SECOND_SESSION, "A fresh start", [], ROOT);
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			SECOND_SESSION,
+			"A fresh start",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
+	});
+	it("shows the previous prompt above Fresh start but sends only the next prompt to the new session", async () => {
+		const { container } = await renderPanel();
+		feedUser("Previous context should stay visible");
+		await settle();
+		client.newSession.mockImplementationOnce(() => openSession(SECOND_SESSION));
+		const trigger = container.querySelector<HTMLElement>('summary[aria-label="Context menu"]')!;
+		trigger.click();
+		const popup = container.querySelector('[aria-label="Context details"]');
+		const button = [...(popup?.querySelectorAll("button") ?? [])].find(
+			(item) => item.textContent?.trim() === "Fresh start",
+		);
+		expect(button).toBeDefined();
+		button!.click();
+		await settle();
+		const boundary = container.querySelector('[aria-label="Fresh start: earlier messages are not sent to the agent"]');
+		expect(boundary?.textContent).toContain("Messages above this line");
+		const prior = [...container.querySelectorAll("div")].find(
+			(item) => item.textContent === "Previous context should stay visible",
+		);
+		expect(prior && boundary && !!(prior.compareDocumentPosition(boundary) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(
+			true,
+		);
+		expect(client.prompt).not.toHaveBeenCalled();
+		await typeAndSend(container, "Only this goes to the agent");
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			CONNECTION,
+			SECOND_SESSION,
+			"Only this goes to the agent",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
+		// Flush the browser’s deferred draft save through its production lifecycle.
+		window.dispatchEvent(new Event("pagehide"));
+	});
+	// Catches: the history above the divider is a live read of the source tab, so a
+	// later turn there appears above the reset as though it preceded it.
+	it("freezes the Fresh start history at the reset while the source tab keeps working", async () => {
+		const { container } = await renderPanel();
+		feedUser("Before the reset");
+		await settle();
+		client.newSession.mockImplementationOnce(() => openSession(SECOND_SESSION));
+		await typeAndSend(container, "/clear");
+		await settle();
+		expect(aiChatTabs.active("global")).toBe(SECOND_SESSION);
+		feedUser("Later turn in the source tab", SESSION);
+		await settle();
+		expect(
+			acpTranscript
+				.entries(SESSION)
+				.some((entry) => entry.kind === "user" && entry.text === "Later turn in the source tab"),
+		).toBe(true);
+		expect(container.textContent).toContain("Before the reset");
+		expect(container.textContent).not.toContain("Later turn in the source tab");
+	});
+	// Catches: the rows above a Fresh start rebuilt as new objects on every read, so each
+	// streamed chunk remounts them and closes what the person opened there.
+	it("keeps the Fresh start history rows mounted while the new session streams", async () => {
+		const { container } = await renderPanel();
+		feedUser("Before the reset");
+		await settle();
+		client.newSession.mockImplementationOnce(() => openSession(SECOND_SESSION));
+		await typeAndSend(container, "/clear");
+		await settle();
+		const historical = () =>
+			[...container.querySelectorAll('[aria-label="Chat transcript"] div')].find(
+				(item) => item.textContent === "Before the reset",
+			);
+		const before = historical();
+		expect(before).toBeDefined();
+		for (const text of ["Stream", "ing", " on"]) {
+			feed(
+				{ kind: "sessionUpdate", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } },
+				SECOND_SESSION,
+			);
+			await settle();
+		}
+		expect(container.textContent).toContain("Streaming on");
+		expect(historical()).toBe(before);
+		expect(before?.isConnected).toBe(true);
 	});
 	it("retains clear when disconnected — catches unavailable reset deleting attachments", async () => {
 		const { container } = await renderPanel();
@@ -6493,7 +6971,7 @@ describe("AIChatPanel: ACP slash commands", () => {
 		const before = client.newSession.mock.calls.length;
 		type(container, "/clear");
 		const send = container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!;
-		// Two clicks before New replaces the composer with the starting view.
+		// Two clicks while resetting must start only one new conversation.
 		send.click();
 		send.click();
 		await settle();
@@ -6542,7 +7020,7 @@ describe("AI Chat reconnect lifecycle", () => {
 	it("loads saved history on opening — catches a blank disconnected transcript", async () => {
 		vi.mocked(invoke).mockImplementation(async (command) => {
 			if (command === "ai_chat_selection") return { workspace: CHAT_ROOT, sessionId: SESSION };
-			if (command === "load_config") return { ai_chat_sessions: { [CHAT_ROOT]: SESSION } };
+			if (command === "load_config") return recordedConfig({ ai_chat_sessions: { [CHAT_ROOT]: SESSION } });
 			if (command === "acp_workspace_root") return CHAT_ROOT;
 			return undefined;
 		});
@@ -6693,12 +7171,28 @@ it("follows shared selection events and reconnect without republishing the adopt
 	await settle();
 	expect(view.container.querySelector(`[data-chat-session="${SECOND_SESSION}"]`)).not.toBeNull();
 	await typeAndSend(view.container, "from the phone");
-	expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SECOND_SESSION, "from the phone", [], ROOT);
+	expect(client.prompt).toHaveBeenLastCalledWith(
+		CONNECTION,
+		SECOND_SESSION,
+		"from the phone",
+		[],
+		ROOT,
+		[],
+		expect.any(String),
+	);
 	selected = CHILD_SESSION;
 	options?.onResync?.("reconnect");
 	await settle();
 	await typeAndSend(view.container, "after reconnect");
-	expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, CHILD_SESSION, "after reconnect", [], ROOT);
+	expect(client.prompt).toHaveBeenLastCalledWith(
+		CONNECTION,
+		CHILD_SESSION,
+		"after reconnect",
+		[],
+		ROOT,
+		[],
+		expect.any(String),
+	);
 	expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "select_ai_chat_conversation")).toHaveLength(
 		writesBefore,
 	);
@@ -6709,7 +7203,7 @@ it("follows shared selection events and reconnect without republishing the adopt
 it("leaves starting when a shared-selection resync arrives during the conversation load", async () => {
 	vi.mocked(invoke).mockImplementation(async (command) => {
 		if (command === "ai_chat_selection") return { workspace: CHAT_ROOT, sessionId: SESSION };
-		if (command === "load_config") return { ai_chat_sessions: { [CHAT_ROOT]: SESSION } };
+		if (command === "load_config") return recordedConfig({ ai_chat_sessions: { [CHAT_ROOT]: SESSION } });
 		if (command === "acp_workspace_root") return CHAT_ROOT;
 		return undefined;
 	});
@@ -6739,7 +7233,7 @@ it("leaves starting when a shared-selection resync arrives during the conversati
 	// Catches: the retry reuses the revoked attempt, which loads but never binds the conversation.
 	expect(view.container.textContent).not.toContain("Conversation disconnected");
 	await typeAndSend(view.container, "after resume");
-	expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "after resume", [], ROOT);
+	expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "after resume", [], ROOT, [], expect.any(String));
 });
 
 // Catches: a selection that arrives during a cold launch reuses the revoked launch, which never clears "starting".
@@ -6747,7 +7241,7 @@ it("leaves starting when a shared selection arrives during a cold launch", async
 	let selected: string | null = null;
 	vi.mocked(invoke).mockImplementation(async (command) => {
 		if (command === "ai_chat_selection") return { workspace: CHAT_ROOT, sessionId: selected };
-		if (command === "load_config") return { ai_chat_sessions: {} };
+		if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 		if (command === "acp_workspace_root") return CHAT_ROOT;
 		return undefined;
 	});
@@ -6766,6 +7260,18 @@ it("leaves starting when a shared selection arrives during a cold launch", async
 	const view = renderIdlePanel();
 	await settle();
 	expect(view.container.textContent).toContain("Connecting conversation…");
+	// Catches: connecting removes the editor or permits submission without an attachment.
+	const composer = view.container.querySelector<HTMLTextAreaElement>(
+		'textarea[data-control-layout="composer-editor"]',
+	)!;
+	expect(composer).not.toBeNull();
+	composer.value = "draft while connecting";
+	composer.dispatchEvent(new Event("input", { bubbles: true }));
+	const send = view.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+	expect(send.disabled).toBe(true);
+	send.click();
+	expect(composer.value).toBe("draft while connecting");
+	expect(client.prompt).not.toHaveBeenCalled();
 	selected = SECOND_SESSION;
 	const [handlers] = vi
 		.mocked(subscribeEvents)
@@ -6779,8 +7285,122 @@ it("leaves starting when a shared selection arrives during a cold launch", async
 });
 
 describe("AIChatPanel: local sending receipts", () => {
-	it("shows Sending before the receipt and only backend-confirmed queue controls — catches the disappearing delayed submission", async () => {
+	it("keeps Sending after dispatch until the matching admission arrives — catches the immediate delivery false alarm", async () => {
 		const { container } = await renderPanel();
+		client.prompt.mockResolvedValueOnce("shared-turn");
+		await typeAndSend(container, "waiting for admission");
+		const receipt = () => container.querySelector('[data-delivery]:not([data-delivery="confirmed"])');
+		expect(receipt()?.textContent).toContain("Sending…");
+		expect(receipt()?.textContent).not.toContain("Delivery not confirmed");
+		expect(receipt()?.querySelector('[aria-label^="Dismiss receipt"]')).toBeNull();
+		feed({ kind: "turnStarted" }, SESSION, "shared-turn");
+		feed(
+			{ kind: "promptAccepted", messageId: "another-message", idempotencyKey: "another-key" },
+			SESSION,
+			"shared-turn",
+		);
+		expect(receipt()?.textContent).toContain("Sending…");
+		feed(
+			{ kind: "promptAccepted", messageId: "our-message", idempotencyKey: client.prompt.mock.lastCall![6] },
+			SESSION,
+			"shared-turn",
+		);
+		expect(receipt()).toBeNull();
+		expect(client.prompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("confirms only the matching one of two identical messages in a shared turn", async () => {
+		const { container } = await renderPanel();
+		client.prompt.mockResolvedValue("shared-turn");
+		await typeAndSend(container, "same outgoing prompt");
+		await typeAndSend(container, "same outgoing prompt");
+		const transcript = container.querySelector('[aria-label="Chat transcript"]')!;
+		const count = () => transcript.textContent!.split("same outgoing prompt").length - 1;
+		const pending = () => transcript.querySelectorAll('[data-delivery="sending"]').length;
+		const [, second] = client.prompt.mock.calls;
+		expect(count()).toBe(2);
+		expect(pending()).toBe(2);
+		feed({ kind: "promptAccepted", messageId: "second-committed", idempotencyKey: second[6] }, SESSION, "shared-turn");
+		expect(count()).toBe(2);
+		expect(pending()).toBe(1);
+		feed(
+			{
+				kind: "sessionUpdate",
+				update: {
+					sessionUpdate: "user_message",
+					messageId: "second-committed",
+					content: [{ type: "text", text: "same outgoing prompt" }],
+				},
+			},
+			SESSION,
+			"shared-turn",
+		);
+		expect(count()).toBe(2);
+		expect(pending()).toBe(1);
+	});
+
+	it("keeps replayed user history and shows one bubble when its echo beats a late acknowledgement", async () => {
+		const { container } = await renderPanel();
+		const transcript = container.querySelector('[aria-label="Chat transcript"]')!;
+		const old = {
+			kind: "sessionUpdate",
+			update: {
+				sessionUpdate: "user_message",
+				messageId: "saved-id",
+				content: [{ type: "text", text: "Prior replayed history" }],
+			},
+		} satisfies AcpClientEvent;
+		const echo = {
+			kind: "sessionUpdate",
+			update: {
+				sessionUpdate: "user_message",
+				messageId: "late-id",
+				content: [{ type: "text", text: "Late outgoing" }],
+			},
+		} satisfies AcpClientEvent;
+		const dispatch = Promise.withResolvers<string>();
+		client.prompt.mockReturnValueOnce(dispatch.promise);
+		feed(old);
+		vi.useFakeTimers();
+		try {
+			const send = typeAndSend(container, "Late outgoing");
+			await vi.advanceTimersByTimeAsync(1);
+			await send;
+			acpTranscript.clear(SESSION);
+			feed(old);
+			expect(transcript.textContent).toContain("Prior replayed history");
+			feed(echo);
+			expect(transcript.textContent!.split("Late outgoing")).toHaveLength(2);
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(transcript.textContent!.split("Late outgoing")).toHaveLength(2);
+			expect(transcript.textContent).toContain("Delivery not confirmed");
+			expect(transcript.querySelector('[aria-label="Dismiss receipt for Late outgoing"]')).not.toBeNull();
+			feed(
+				{ kind: "promptAccepted", messageId: "late-id", idempotencyKey: client.prompt.mock.lastCall![6] },
+				SESSION,
+				"late-turn",
+			);
+			dispatch.resolve("late-turn");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(transcript.textContent!.split("Late outgoing")).toHaveLength(2);
+			expect(transcript.textContent).not.toContain("Delivery not confirmed");
+			expect(client.prompt).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("scrolls on send without duplicating the pending text when the echo beats the receipt", async () => {
+		const { container } = await renderPanel();
+		const transcript = container.querySelector<HTMLElement>('[aria-label="Chat transcript"]')!;
+		Object.defineProperties(transcript, {
+			clientHeight: { configurable: true, value: 200 },
+			scrollHeight: { configurable: true, value: 900 },
+		});
+		transcript.scrollTop = 700;
+		transcript.dispatchEvent(new Event("scroll"));
+		transcript.scrollTop = 300;
+		transcript.dispatchEvent(new Event("scroll"));
 		acpStore.applySnapshot(
 			snapshot({
 				attachments: [
@@ -6799,20 +7419,37 @@ describe("AIChatPanel: local sending receipts", () => {
 				}),
 		);
 		await typeAndSend(container, "visible while sending");
-		expect(container.querySelector('[aria-label="Sending prompts"]')?.textContent).toContain("visible while sending");
-		expect(container.textContent).toContain("Sending…");
+		expect(container.querySelector('[data-delivery]:not([data-delivery="confirmed"])')?.textContent).toContain(
+			"Sending…",
+		);
+		expect(transcript.textContent?.split("visible while sending")).toHaveLength(2);
+		expect(transcript.scrollTop).toBe(900);
 		expect(container.querySelector('[aria-label^="Cancel queued prompt"]')).toBeNull();
-		accept("queued-receipt");
+		feed(
+			{
+				kind: "sessionUpdate",
+				update: {
+					sessionUpdate: "user_message",
+					messageId: "confirmed",
+					content: [{ type: "text", text: "visible while sending" }],
+				},
+			},
+			SESSION,
+			"active-receipt",
+		);
+		// Withhold an ambiguous echo until the keyed result; never drop unrelated text.
+		feedUser("external client message", SESSION, "active-receipt");
+		expect(transcript.textContent?.split("visible while sending")).toHaveLength(2);
+
+		feed(
+			{ kind: "promptAccepted", messageId: "confirmed", idempotencyKey: client.prompt.mock.lastCall![6] },
+			SESSION,
+			"active-receipt",
+		);
+		accept("active-receipt");
 		await settle();
-		expect(container.querySelector('[aria-label="Sending prompts"]')?.textContent).toContain("visible while sending");
-		expect(container.querySelector('[aria-label="Queued prompts"]')).toBeNull();
-		feed({
-			kind: "promptQueueChanged",
-			queuedPrompts: [{ turnId: "queued-receipt", summary: "visible while sending" }],
-		});
-		await settle();
-		expect(container.querySelector('[aria-label="Sending prompts"]')).toBeNull();
-		expect(container.querySelector('[aria-label="Queued prompts"]')?.textContent).toContain("visible while sending");
+		expect(container.textContent?.split("visible while sending")).toHaveLength(2);
+		expect(transcript.textContent).toContain("external client message");
 		expect(client.prompt).toHaveBeenCalledTimes(1);
 	});
 
@@ -6832,16 +7469,30 @@ describe("AIChatPanel: local sending receipts", () => {
 		reject(new Error("submission refused"));
 		await settle();
 		expect(textarea.value).toBe("newer draft");
-		expect(container.querySelector('[aria-label="Sending prompts"]')?.textContent).toContain("recover this submission");
+		expect(container.querySelector('[data-delivery]:not([data-delivery="confirmed"])')?.textContent).toContain(
+			"recover this submission",
+		);
 		const retry = container.querySelector('[aria-label="Retry sending recover this submission"]') as HTMLButtonElement;
 		expect(retry).not.toBeNull();
 		retry.click();
 		await settle();
-		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "recover this submission", [], ROOT);
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			CONNECTION,
+			SESSION,
+			"recover this submission",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
 		expect(textarea.value).toBe("newer draft");
-		feed({ kind: "turnStarted" }, SESSION, "turn-1");
+		feed(
+			{ kind: "promptAccepted", messageId: "retried-message", idempotencyKey: client.prompt.mock.lastCall![6] },
+			SESSION,
+			"turn-1",
+		);
 		await settle();
-		expect(container.querySelector('[aria-label="Sending prompts"]')).toBeNull();
+		expect(container.querySelector('[data-delivery]:not([data-delivery="confirmed"])')).toBeNull();
 	});
 
 	it("retries the captured file payload without consuming new attachments — catches failure recovery dropping or stealing files", async () => {
@@ -6852,9 +7503,15 @@ describe("AIChatPanel: local sending receipts", () => {
 		aiChatDraft.stageFile({ name: "new.txt", path: "/uploads/new.txt" });
 		(container.querySelector('[aria-label="Retry sending original file request"]') as HTMLButtonElement).click();
 		await settle();
-		expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "original file request", [], ROOT, [
-			{ name: "original.txt", path: "/uploads/original.txt" },
-		]);
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			CONNECTION,
+			SESSION,
+			"original file request",
+			[],
+			ROOT,
+			[{ name: "original.txt", path: "/uploads/original.txt" }],
+			expect.any(String),
+		);
 		expect(aiChatDraft.files()).toEqual([{ name: "new.txt", path: "/uploads/new.txt" }]);
 	});
 
@@ -6877,14 +7534,16 @@ describe("AIChatPanel: local sending receipts", () => {
 		reject(new Error("source failure"));
 		await settle();
 		expect(textarea.value).toBe("other tab draft");
-		expect(container.querySelector('[aria-label="Sending prompts"]')).toBeNull();
+		expect(container.querySelector('[data-delivery]:not([data-delivery="confirmed"])')).toBeNull();
 		expect(container.textContent).not.toContain("source failure");
 		(container.querySelector(`button[aria-label="Close chat tab ${SECOND_SESSION}"]`) as HTMLButtonElement).click();
 		await settle();
-		expect(container.querySelector('[aria-label="Sending prompts"]')?.textContent).toContain("source tab payload");
+		expect(container.querySelector('[data-delivery]:not([data-delivery="confirmed"])')?.textContent).toContain(
+			"source tab payload",
+		);
 	});
 
-	it("remembers settlement before a delayed receipt even after a later outcome — catches stale pending after fast consecutive turns", async () => {
+	it("remembers per-submission admission before a delayed dispatch reply — catches stale pending after fast consecutive turns", async () => {
 		const { container } = await renderPanel();
 		let accept!: (id: string) => void;
 		client.prompt.mockImplementationOnce(
@@ -6895,115 +7554,33 @@ describe("AIChatPanel: local sending receipts", () => {
 		);
 		await typeAndSend(container, "fast settled before receipt");
 		feed({ kind: "turnStarted" }, SESSION, "early-turn");
+		feed(
+			{ kind: "promptAccepted", messageId: "early-message", idempotencyKey: client.prompt.mock.lastCall![6] },
+			SESSION,
+			"early-turn",
+		);
 		feed({ kind: "turnSettled", stopReason: "end_turn", usage: null }, SESSION, "early-turn");
 		await settle();
 		feed({ kind: "turnStarted" }, SESSION, "later-turn");
 		feed({ kind: "turnSettled", stopReason: "end_turn", usage: null }, SESSION, "later-turn");
 		accept("early-turn");
 		await settle();
-		expect(container.querySelector('[aria-label="Sending prompts"]')).toBeNull();
+		expect(container.querySelector('[data-delivery]:not([data-delivery="confirmed"])')).toBeNull();
 		expect(client.prompt).toHaveBeenCalledTimes(1);
 	});
 
 	it("removes fast accepted receipts without inventing a queue — catches phantom queued sends", async () => {
 		const { container } = await renderPanel();
-		client.prompt.mockImplementationOnce(async () => {
+		client.prompt.mockImplementationOnce(async (_id, _session, _text, _images, _repo, _files, idempotencyKey) => {
 			feed({ kind: "turnStarted" }, SESSION, "turn-1");
+			feed({ kind: "promptAccepted", messageId: "fast-message", idempotencyKey }, SESSION, "turn-1");
 			feed({ kind: "turnSettled", stopReason: "end_turn", usage: null }, SESSION, "turn-1");
 			return "turn-1";
 		});
 		await typeAndSend(container, "accepted immediately");
-		expect(container.querySelector('[aria-label="Sending prompts"]')).toBeNull();
+		expect(container.querySelector('[data-delivery]:not([data-delivery="confirmed"])')).toBeNull();
 		expect(container.querySelector('[aria-label="Queued prompts"]')).toBeNull();
 		expect(client.prompt).toHaveBeenCalledTimes(1);
-	});
-});
-
-describe("queued prompt recall", () => {
-	async function queuedPanel() {
-		const view = await renderPanel();
-		acpStore.applySnapshot(
-			snapshot({
-				attachments: [
-					attachment({
-						state: "prompting",
-						activeTurn: { turnId: "running", state: "running", stopReason: null, usage: null },
-						queuedPrompts: [
-							{ turnId: "older", summary: "older" },
-							{ turnId: "latest", summary: "short preview" },
-						],
-					}),
-				],
-			}),
-		);
-		await settle();
-		return { ...view, textarea: view.container.querySelector("textarea") as HTMLTextAreaElement };
-	}
-
-	it("restores the latest full text only after withdrawal — catches summary recall and duplicate queued delivery", async () => {
-		const { textarea, container } = await queuedPanel();
-		let acknowledge!: (text: string) => void;
-		client.recallQueued.mockImplementationOnce(
-			() =>
-				new Promise<string>((resolve) => {
-					acknowledge = resolve;
-				}),
-		);
-		const event = new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true });
-		textarea.dispatchEvent(event);
-		expect(event.defaultPrevented).toBe(true);
-		expect(client.recallQueued).toHaveBeenCalledWith(CONNECTION, SESSION, "latest");
-		expect(textarea.value).toBe("");
-		expect(container.textContent).toContain("short preview");
-		const original = "complete prompt\n".repeat(30);
-		feed({ kind: "promptQueueChanged", queuedPrompts: [{ turnId: "older", summary: "older" }] });
-		acknowledge(original);
-		await settle();
-		expect(textarea.value).toBe(original);
-		expect(container.textContent).not.toContain("short preview");
-		expect(client.prompt).not.toHaveBeenCalled();
-		await typeAndSend(container, "edited prompt");
-		expect(client.prompt).toHaveBeenCalledTimes(1);
-	});
-
-	it("keeps native ArrowUp for text and slash menus — catches recall stealing caret or command navigation", async () => {
-		const { textarea } = await queuedPanel();
-		for (const text of ["already typing", "/"]) {
-			textarea.value = text;
-			textarea.dispatchEvent(new Event("input", { bubbles: true }));
-			textarea.setSelectionRange(0, 0);
-			textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
-			expect(textarea.value).toBe(text);
-		}
-		expect(client.recallQueued).not.toHaveBeenCalled();
-	});
-
-	it("keeps edits made during withdrawal — catches acknowledged recall overwriting the next draft", async () => {
-		const { textarea } = await queuedPanel();
-		let acknowledge!: (text: string) => void;
-		client.recallQueued.mockImplementationOnce(
-			() =>
-				new Promise<string>((resolve) => {
-					acknowledge = resolve;
-				}),
-		);
-		textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
-		textarea.value = "new typing";
-		textarea.dispatchEvent(new Event("input", { bubbles: true }));
-		acknowledge("recalled");
-		await settle();
-		expect(textarea.value).toBe("recalled\n\nnew typing");
-	});
-
-	it("leaves the queue and draft alone on refusal — catches already-dispatched or multimodal prompts being fabricated locally", async () => {
-		const { textarea, container } = await queuedPanel();
-		client.recallQueued.mockRejectedValueOnce(new Error("queued prompt not found"));
-		textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
-		await settle();
-		expect(textarea.value).toBe("");
-		expect(container.textContent).toContain("short preview");
-		expect(container.textContent).toContain("queued prompt not found");
-		expect(client.prompt).not.toHaveBeenCalled();
 	});
 });
 
@@ -7078,7 +7655,7 @@ describe("detached AI Chat dictation", () => {
 			});
 			let recording = false;
 			vi.mocked(invoke).mockImplementation(async (command) => {
-				if (command === "load_config") return { ai_chat_sessions: {} };
+				if (command === "load_config") return recordedConfig({ ai_chat_sessions: {} });
 				if (command === "acp_workspace_root") return CHAT_ROOT;
 				if (command === "get_dictation_config")
 					return {
@@ -7221,4 +7798,32 @@ it("message actions reread backend marks after a stale receipt", async () => {
 	} finally {
 		dispose();
 	}
+});
+
+// Catches: the desktop panel forgets to wire the transient accessor, or shows two busy rows.
+it("keeps Working stable during dispatched public reasoning", async () => {
+	const { container } = await renderPanel();
+	feed({ kind: "promptSent", text: "Question" }, SESSION, "reasoning-turn");
+	feed({ kind: "turnStarted" }, SESSION, "reasoning-turn");
+	await settle();
+	const working = container.querySelector('[aria-label="Working…"]');
+	expect(working).not.toBeNull();
+	feed(
+		{
+			kind: "sessionUpdate",
+			update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Inspect the input." } },
+		},
+		SESSION,
+		"reasoning-turn",
+	);
+	await settle();
+	expect(container.querySelector('[aria-label="Working…"]')).toBe(working);
+	expect(container.textContent).not.toContain("Inspect the input.");
+	acpStore.markStopped(CONNECTION);
+	await settle();
+	expect(container.querySelector('[aria-label="Working…"]')).toBeNull();
+	// Losing the stream hides presentation, not the public transcript evidence.
+	expect(
+		acpTranscript.entries(SESSION).some((entry) => entry.kind === "thought" && entry.text === "Inspect the input."),
+	).toBe(true);
 });

@@ -66,7 +66,11 @@ fn claude_tool_result_is_error_marks_card_failed() {
     let status = |id: &str| {
         updates
             .iter()
-            .find(|u| u["sessionUpdate"] == "tool_call_update" && u["toolCallId"] == id)
+            .find(|u| {
+                u["sessionUpdate"] == "tool_call_update"
+                    && u["toolCallId"] == id
+                    && u.get("title").is_none()
+            })
             .map(|u| u["status"].as_str().unwrap().to_owned())
     };
     assert_eq!(status("toolu_1").as_deref(), Some("completed"));
@@ -78,7 +82,7 @@ fn claude_tool_card_is_titled_by_tool_and_first_argument_line() {
     let (updates, _) = run(SESSION);
     let calls: Vec<&Value> = updates
         .iter()
-        .filter(|u| u["sessionUpdate"] == "tool_call")
+        .filter(|u| u["sessionUpdate"] == "tool_call_update" && u.get("title").is_some())
         .collect();
     assert_eq!(calls[0]["title"], "Bash: echo PLACEHOLDER");
     assert_eq!(calls[0]["kind"], "execute");
@@ -184,7 +188,7 @@ fn claude_secrets_are_redacted_in_prompts() {
 fn claude_compaction_summary_becomes_a_card_without_the_summary_body() {
     let line = r#"{"type":"user","uuid":"x","isCompactSummary":true,"message":{"role":"user","content":"PLACEHOLDER long summary"}}"#;
     let (updates, _) = run(line);
-    assert_eq!(updates[0]["_meta"]["ego"]["salience"], "card");
+    assert_eq!(updates[0]["_meta"]["it.straus.ego/salience"], "card");
     assert!(!updates[0].to_string().contains("long summary"));
 }
 

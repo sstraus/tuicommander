@@ -1,6 +1,6 @@
 import { render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { VisibleIntersectionObserver } from "../helpers/visibleIntersectionObserver";
+import { installCanvasTerminalFixture } from "../helpers/canvasTerminalFixture";
 
 const { invoke, subscribed } = vi.hoisted(() => ({ invoke: vi.fn(), subscribed: vi.fn() }));
 vi.mock("../../components/Terminal/canvasTerminalTransport", async (original) => ({
@@ -39,10 +39,7 @@ describe("CanvasTerminal Enter delivery", () => {
 		invoke.mockReset().mockResolvedValue(undefined);
 		subscribed.mockReset().mockResolvedValue(undefined);
 		vi.spyOn(navigator, "maxTouchPoints", "get").mockReturnValue(5);
-		Object.defineProperty(document, "fonts", {
-			configurable: true,
-			value: { load: () => Promise.resolve([]), ready: Promise.resolve() },
-		});
+		installCanvasTerminalFixture({ box: { width: 800, height: 1000 } });
 		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
 			new Proxy(
 				{},
@@ -54,25 +51,7 @@ describe("CanvasTerminal Enter delivery", () => {
 				},
 			) as unknown as CanvasRenderingContext2D,
 		);
-		vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-			width: 800,
-			height: 1000,
-			top: 0,
-			left: 0,
-			right: 800,
-			bottom: 1000,
-			x: 0,
-			y: 0,
-			toJSON: () => ({}),
-		});
-		vi.stubGlobal(
-			"ResizeObserver",
-			class {
-				observe() {}
-				disconnect() {}
-			},
-		);
-		vi.stubGlobal("IntersectionObserver", VisibleIntersectionObserver);
+
 		terminalId = terminalsStore.add({
 			sessionId: "enter-delivery",
 			cwd: "/repo",
@@ -138,30 +117,60 @@ describe("CanvasTerminal Enter delivery", () => {
 		}
 	});
 
+	/** Push a full 24x80 frame whose header carries the given key-mode bytes. */
+	const pushFrame = (keyboardFlags: number, cursorFlags = 1) => {
+		const frame = new ArrayBuffer(26 + 24 * (4 + 80 * 11));
+		const header = new DataView(frame);
+		header.setUint16(0, 24, true);
+		header.setUint8(6, cursorFlags);
+		header.setUint8(16, keyboardFlags);
+		header.setUint16(18, 24, true);
+		header.setUint16(20, 80, true);
+		for (let row = 0; row < 24; row++) {
+			const offset = 26 + row * (4 + 80 * 11);
+			header.setUint16(offset, row, true);
+			header.setUint16(offset + 2, 80, true);
+		}
+		subscribed.mock.calls[0][0](frame);
+	};
+	const press = async (key: string, modifiers: KeyboardEventInit, expected: string) => {
+		invoke.mockClear();
+		input.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...modifiers }));
+		await waitFor(() => expect(writes()).toEqual([expected]));
+	};
+
 	// Catches: ignoring negotiated flags or keeping CSI u after the application pops the mode.
 	it("follows negotiated Kitty frames without requiring ego identity", async () => {
 		for (const [flags, expected] of [
 			[1, "\x1b[13;5u"],
 			[0, "\r"],
 		] as const) {
-			const frame = new ArrayBuffer(26 + 24 * (4 + 80 * 11));
-			const header = new DataView(frame);
-			header.setUint16(0, 24, true);
-			header.setUint8(16, flags);
-			header.setUint16(18, 24, true);
-			header.setUint16(20, 80, true);
-			for (let row = 0; row < 24; row++) {
-				const offset = 26 + row * (4 + 80 * 11);
-				header.setUint16(offset, row, true);
-				header.setUint16(offset + 2, 80, true);
-			}
-			subscribed.mock.calls[0][0](frame);
-			invoke.mockClear();
-			input.dispatchEvent(
-				new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }),
-			);
-			await waitFor(() => expect(writes()).toEqual([expected]));
+			pushFrame(flags);
+			await press("Enter", { ctrlKey: true }, expected);
 		}
+	});
+
+	// Catches: the modifyOtherKeys level (keyboard_flags bits 6-7) never reaching the
+	// encoder, the Shift+Enter ESC CR shortcut overriding it, or it overriding Kitty.
+	it("follows the modifyOtherKeys level from the frame, below Kitty", async () => {
+		pushFrame(2 << 6);
+		await press("Enter", { ctrlKey: true }, "\x1b[27;5;13~");
+		await press("Enter", { shiftKey: true }, "\x1b[27;2;13~");
+		await press("Enter", {}, "\r");
+		pushFrame((2 << 6) | 1);
+		await press("Enter", { ctrlKey: true }, "\x1b[13;5u");
+		await press("Enter", { shiftKey: true }, "\x1b\r");
+		pushFrame(0);
+		await press("Enter", { ctrlKey: true }, "\r");
+		await press("Enter", { shiftKey: true }, "\x1b\r");
+	});
+
+	// Catches: the DECCKM bit (cursor byte bit1) never reaching keyToSequence.
+	it("sends SS3 arrows while the frame reports application cursor keys", async () => {
+		pushFrame(0, 0x03);
+		await press("ArrowUp", {}, "\x1bOA");
+		pushFrame(0, 0x01);
+		await press("ArrowUp", {}, "\x1b[A");
 	});
 
 	// Catches: stealing Cmd+Enter from document-level user shortcuts.

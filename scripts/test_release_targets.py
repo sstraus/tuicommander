@@ -37,6 +37,7 @@ class ReleaseTargets(unittest.TestCase):
         self.public = self.git('rev-parse', 'HEAD')
         self.git('remote', 'add', 'origin', str(self.remote))
         self.git('push', 'origin', 'main')
+        self.git('branch', '-m', 'main', 'master')
         (self.repo / 'stories').mkdir()
         (self.repo / 'stories/private.md').write_text('Private development record\n')
         (self.repo / 'app.txt').write_text('new public behavior\n')
@@ -69,11 +70,11 @@ class ReleaseTargets(unittest.TestCase):
         result = self.run_cmd('git', 'merge-base', '--is-ancestor', self.private, commit, ok=False)
         self.assertEqual(result.returncode, 1, 'private development ancestry reached public remote')
 
-    # Catches: make nightly sends private main and moves a different tag.
+    # Catches: make nightly sends private master and moves a different tag.
     def test_nightly_keeps_main_private_and_moves_only_nightly_snapshot_and_tag(self):
         self.make('nightly', 'NIGHTLY_DATE=2026-11-02')
         self.assertEqual(self.remote_ref('refs/heads/main'), self.public,
-                         'make nightly published private main')
+                         'make nightly published private master')
         commit = self.remote_ref('refs/heads/nightly')
         self.assert_snapshot(commit, self.public)
         self.assertEqual(self.remote_ref('refs/tags/nightly'), commit)
@@ -82,36 +83,92 @@ class ReleaseTargets(unittest.TestCase):
         self.assert_snapshot(self.remote_ref('refs/heads/nightly'), commit)
         self.assertNotEqual(self.make('nightly', 'NIGHTLY_DATE=2026-11-03', ok=False).returncode, 0)
 
-    # Catches: nightly publishes a clean, unmerged branch instead of private main.
-    def test_nightly_never_publishes_unmerged_head_instead_of_private_main(self):
+    # Catches: nightly reads stale local main or unmerged HEAD instead of private master.
+    def test_nightly_never_publishes_stale_main_or_unmerged_head_instead_of_private_master(self):
+        self.git('branch', 'main', self.public)
         self.git('branch', 'unmerged-preview')
         self.git('symbolic-ref', 'HEAD', 'refs/heads/unmerged-preview')
-        (self.repo / 'app.txt').write_text('unfinished feature, not merged into main\n')
+        (self.repo / 'app.txt').write_text('unfinished feature, not merged into master\n')
         self.git('add', 'app.txt')
         self.git('commit', '-m', 'unfinished feature')
-        before = self.git('ls-remote', 'origin')
-        result = self.make('nightly', 'NIGHTLY_DATE=2026-11-02', ok=False)
-        if result.returncode:
-            self.assertEqual(self.git('ls-remote', 'origin'), before)
-        else:
-            snapshot = self.remote_ref('refs/heads/nightly')
-            self.assertEqual(self.git('show', f'{snapshot}:app.txt'),
-                             'new public behavior',
-                             'nightly published unmerged HEAD instead of private main')
+        self.make('nightly', 'NIGHTLY_DATE=2026-11-02')
+        snapshot = self.remote_ref('refs/heads/nightly')
+        self.assertEqual(self.git('show', f'{snapshot}:app.txt'),
+                         'new public behavior',
+                         'nightly must publish private master, not stale main or unmerged HEAD')
 
     # Catches: release tags private HEAD before the public PR is integrated.
     def test_release_tags_only_the_integrated_snapshot(self):
-        self.make('github-release')
-        commit = self.remote_ref('refs/heads/release/2.0.1')
-        self.assert_snapshot(commit, self.public)
+        commit = self.candidate()['commit']
+        self.assertNotEqual(self.make('github-release', 'RELEASE_PHASE=tag',
+                                      f'RELEASE_COMMIT={commit}', ok=False).returncode, 0)
         self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/v2.0.1'), '')
-        self.assertNotEqual(self.make('github-release', f'RELEASE_COMMIT={commit}', ok=False).returncode, 0)
-        self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/v2.0.1'), '')
+        # Seed the integrated state, not the release-branch publication prerequisite.
         self.git('push', 'origin', f'{commit}:refs/heads/main')
-        self.make('github-release', f'RELEASE_COMMIT={commit}')
+        self.make('github-release', 'RELEASE_PHASE=tag', f'RELEASE_COMMIT={commit}')
         self.assertEqual(self.remote_ref('refs/tags/v2.0.1'), commit)
         self.assertEqual(self.git('show', '-s', '--format=%B', commit),
                          'release: tuicommander 2.0.1\n\nFixes: Preserve saved preferences')
+
+    def candidate(self):
+        output = self.make('github-release', 'RELEASE_PHASE=prepare').stdout
+        return json.loads(output)
+
+    # Catches: candidate preparation publishes before review, or a phase dispatches
+    # to an action the shared tool no longer has (the removed private CI precheck).
+    def test_prepare_is_local_and_only_supported_phases_dispatch(self):
+        before = self.git('ls-remote', 'origin')
+        candidate = self.candidate()
+        self.assert_snapshot(candidate['commit'], self.public)
+        self.assertEqual(candidate['tree'], self.git('rev-parse', f"{candidate['commit']}^{{tree}}"))
+        self.assertEqual(candidate['source'], self.private)
+        self.assertEqual(self.git('ls-remote', 'origin'), before)
+        wrong_version = self.make('github-release', 'RELEASE_PHASE=prepare', 'V=2.0.2', ok=False)
+        self.assertNotEqual(wrong_version.returncode, 0)
+        self.assertIn('source manifest', wrong_version.stderr)
+        precheck = self.make('github-release', 'RELEASE_PHASE=precheck',
+                             f"RELEASE_COMMIT={candidate['commit']}", ok=False)
+        self.assertNotEqual(precheck.returncode, 0)
+        # Refused by the Make wrapper itself, before the shared tool is called.
+        self.assertIn("argument --phase: invalid choice: 'precheck'", precheck.stderr)
+        self.assertEqual(self.git('ls-remote', 'origin'), before)
+
+    # Catches: publish moves public main before public CI, a phase regenerates the
+    # reviewed candidate from a new HEAD, verify actually pushes, or integrate skips CI.
+    def test_publish_verify_integrate_move_the_same_candidate_in_order(self):
+        commit = self.candidate()['commit']
+        self.git('commit', '--allow-empty', '-m', 'later private development')
+        adapter = self.base / 'ci-fixture.py'
+        green = self.base / 'ci-green'
+        # Replace only the shared tool's hosted CI query. Git guard, dry-run,
+        # and push still run against the disposable bare remote.
+        adapter.write_text(
+            'import pathlib, sys\n'
+            f'sys.path.insert(0, {str(TOOL.parent)!r})\n'
+            'import snapshot\n'
+            'def check_ci(repo, commit):\n'
+            f' assert commit == {commit!r}, commit\n'
+            f' if not pathlib.Path({str(green)!r}).exists(): raise ValueError("public CI is not green")\n'
+            ' return 42\n'
+            'snapshot.check_ci = check_ci\n'
+            "snapshot.github_slug = lambda url: 'fixture/tuicommander'\n"
+            'sys.exit(snapshot.main())\n')
+        args = (f'RELEASE_COMMIT={commit}', f'SNAPSHOT_TOOL={adapter}')
+        self.make('github-release', 'RELEASE_PHASE=publish', *args)
+        self.assertEqual(self.remote_ref('refs/heads/release/2.0.1'), commit)
+        self.assertEqual(self.remote_ref('refs/heads/main'), self.public)
+        refused = self.make('github-release', 'RELEASE_PHASE=integrate', *args, ok=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('public CI is not green', refused.stderr)
+        self.assertEqual(self.remote_ref('refs/heads/main'), self.public)
+        green.touch()
+        receipt = json.loads(self.make('github-release', 'RELEASE_PHASE=verify', *args).stdout)
+        self.assertTrue(receipt['dry_run'])
+        self.assertEqual(receipt['ci_run'], 42)
+        self.assertEqual(self.remote_ref('refs/heads/main'), self.public)
+        self.make('github-release', 'RELEASE_PHASE=integrate', *args)
+        self.assertEqual(self.remote_ref('refs/heads/main'), commit)
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/v2.0.1'), '')
 
     # Catches: a target trusts snapshot creation and transmits private ancestors.
     def test_both_targets_guard_creation_output_before_sending_private_ancestry(self):
@@ -130,7 +187,8 @@ class ReleaseTargets(unittest.TestCase):
                     'else:\n'
                     f' sys.exit(subprocess.call([sys.executable, {str(TOOL)!r}, *sys.argv[1:]]))\n')
                 before = self.git('ls-remote', 'origin')
-                result = self.make(target, f'SNAPSHOT_TOOL={adapter}', ok=False)
+                phase = ('RELEASE_PHASE=prepare',) if target == 'github-release' else ()
+                result = self.make(target, f'SNAPSHOT_TOOL={adapter}', *phase, ok=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('sole parent', result.stderr)
                 self.assertEqual(self.git('ls-remote', 'origin'), before)
@@ -143,7 +201,8 @@ class ReleaseTargets(unittest.TestCase):
         before = self.git('ls-remote', 'origin')
         for target in ('nightly', 'github-release'):
             with self.subTest(target=target):
-                result = self.make(target, ok=False)
+                phase = ('RELEASE_PHASE=prepare',) if target == 'github-release' else ()
+                result = self.make(target, *phase, ok=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('secret pattern', result.stderr)
                 self.assertEqual(self.git('ls-remote', 'origin'), before)

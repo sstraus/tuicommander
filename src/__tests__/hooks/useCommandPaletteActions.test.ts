@@ -51,7 +51,7 @@ const {
 
 vi.mock("../../actions/actionRegistry", () => ({ getActionEntries: mockGetActionEntries }));
 vi.mock("../../utils/revealRepoInSidebar", () => ({ revealRepoInSidebar: mockReveal }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { error: vi.fn(), warn: vi.fn() } }));
+
 vi.mock("../../stores/commandPalette", () => ({ commandPaletteStore: { openWithQuery: vi.fn() } }));
 vi.mock("../../stores/contextMenuActionsStore", () => ({ contextMenuActionsStore: mockContextActions }));
 vi.mock("../../stores/pluginStore", () => ({ pluginStore: mockPluginStore }));
@@ -81,9 +81,7 @@ describe("useCommandPaletteActions", () => {
 		mockGetActionEntries.mockImplementation(() => [
 			{ id: "static", label: "Static", category: "Test", keybinding: "", execute: vi.fn() },
 		]);
-		mockPluginStore.state.plugins = [
-			{ id: "plugin-1", enabled: true, builtIn: false, manifest: { name: "Plugin One" } },
-		];
+		mockPluginStore.state.plugins = [{ id: "plugin-1", enabled: true, manifest: { name: "Plugin One" } }];
 		mockPluginStore.getPlugin.mockReturnValue({ id: "plugin-1", enabled: true });
 		mockContextActions.getActions.mockReturnValue([
 			{ id: "inspect", label: "Inspect", action: vi.fn(), disabled: vi.fn() },

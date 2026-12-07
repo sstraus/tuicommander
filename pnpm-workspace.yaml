@@ -1,5 +1,24 @@
-# Delay every direct and transitive release by seven days. No exclusions.
+# Delay every direct and transitive release by seven days. The only exclusions
+# are listed below, pinned to exact versions.
 minimumReleaseAge: 10080
+# Boss explicit order 2026-11-29 (Tauri 2.13); the 7-day rule guards automatic
+# updates, not explicit orders. The npm api/cli minor must match the tauri crate.
+# DEFERRED (2026-12-05) — remove this exclusion once 2.13.0 is older than seven
+# days (api published 2026-11-28 11:50 UTC, cli 15:00 UTC).
+minimumReleaseAgeExclude:
+  - "@tauri-apps/api@2.13.0"
+  - "@tauri-apps/cli@2.13.0"
+  - "@tauri-apps/cli-darwin-x64@2.13.0"
+  - "@tauri-apps/cli-darwin-arm64@2.13.0"
+  - "@tauri-apps/cli-linux-x64-gnu@2.13.0"
+  - "@tauri-apps/cli-linux-x64-musl@2.13.0"
+  - "@tauri-apps/cli-linux-arm64-gnu@2.13.0"
+  - "@tauri-apps/cli-linux-arm64-musl@2.13.0"
+  - "@tauri-apps/cli-linux-arm-gnueabihf@2.13.0"
+  - "@tauri-apps/cli-linux-riscv64-gnu@2.13.0"
+  - "@tauri-apps/cli-win32-x64-msvc@2.13.0"
+  - "@tauri-apps/cli-win32-ia32-msvc@2.13.0"
+  - "@tauri-apps/cli-win32-arm64-msvc@2.13.0"
 
 allowBuilds:
   esbuild: true

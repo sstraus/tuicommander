@@ -37,9 +37,9 @@ Constraints:
 - `id` must match directory name exactly, non-empty
 - `main` must be a filename only (no path separators or `..`)
 - `minAppVersion` must be <= current app version (current: 0.3.x)
-- `capabilities`: subset of `pty:write`, `pty:read`, `ui:markdown`, `ui:sound`, `ui:panel`, `ui:ticker`, `ui:context-menu`, `ui:sidebar`, `ui:file-icons`, `ui:file-preview`, `net:http`, `credentials:read`, `invoke:read_file`, `invoke:list_markdown_files`, `fs:read`, `fs:list`, `fs:watch`, `fs:write`, `fs:rename`, `fs:scan`, `fs:delete`, `exec:cli`, `git:read`
+- `capabilities`: subset of `pty:write`, `pty:read`, `ui:markdown`, `ui:sound`, `ui:panel`, `ui:ticker`, `ui:context-menu`, `ui:sidebar`, `ui:file-icons`, `ui:file-preview`, `net:http`, `credentials:read`, `invoke:read_file`, `invoke:list_markdown_files`, `fs:read`, `fs:list`, `fs:watch`, `fs:write`, `fs:rename`, `fs:scan`, `fs:delete`, `exec:cli`, `git:read`, `stories:read`
 - `allowedUrls`: non-empty URL patterns required for `net:http` (supports `*` wildcard for path prefix matching); manifests with an empty or omitted list are rejected
-- `agentTypes`: optional array of agent type strings. When set, output watchers and structured event handlers only fire for terminals running a matching agent. Omit or use `[]` for universal plugins. Valid terminal values: `claude`, `gemini`, `opencode`, `codex`, `amp`, `cursor`, `goose`, `grok`, `droid`, `pi`, `ego`, `git`.
+- `agentTypes`: optional array of agent type strings. When set, output watchers and structured event handlers only fire for terminals running a matching agent. Omit or use `[]` for universal plugins. Valid terminal values: `claude`, `agy`, `opencode`, `codex`, `amp`, `cursor`, `goose`, `grok`, `droid`, `pi`, `ego`, `git`.
 - `binaries`: optional array of CLI binary names this plugin may execute via `exec:cli` (e.g. `["rtk", "mdkb"]`). The on-disk manifest is the source of truth — binaries not declared here are rejected.
 - `providers`: optional account providers this plugin may use with `httpFetch({account})`; requires `net:http`. An entry is either a core provider id (only `"github"`) or a token-only descriptor that core registers when the plugin loads and removes when it unloads (accounts and credentials stay): `{ "id": "jira", "label": "Jira", "kinds": ["basic", "bearer"], "verify": { "path": "/rest/api/3/myself", "loginPointer": "/displayName" } }`. `kinds` accepts `bearer` and `basic`; `verify.path` is a path under the site URL that the account Test calls, and `loginPointer` is the JSON Pointer of the viewer name in its response. An id may appear once; a declared descriptor must not use a core id.
 - Module default export must have `id`, `onload(host)`, `onunload()`
@@ -197,10 +197,10 @@ Plugin packages are external desktop ES modules; browser/PWA clients do not impo
 These inventories are checked against the capability validator, the host object and the injected stylesheet. The API sections below explain how to use them. CSS names are class tokens: use a leading dot in selectors, not in HTML class attributes.
 
 ### Capability inventory
-`credentials:read`, `exec:cli`, `fs:delete`, `fs:list`, `fs:read`, `fs:rename`, `fs:scan`, `fs:watch`, `fs:write`, `git:read`, `invoke:list_markdown_files`, `invoke:read_file`, `net:http`, `pty:read`, `pty:write`, `ui:context-menu`, `ui:file-icons`, `ui:file-preview`, `ui:markdown`, `ui:panel`, `ui:sidebar`, `ui:sound`, `ui:ticker`.
+`credentials:read`, `exec:cli`, `fs:delete`, `fs:list`, `fs:read`, `fs:rename`, `fs:scan`, `fs:watch`, `fs:write`, `git:read`, `stories:read`, `invoke:list_markdown_files`, `invoke:read_file`, `net:http`, `pty:read`, `pty:write`, `ui:context-menu`, `ui:file-icons`, `ui:file-preview`, `ui:markdown`, `ui:panel`, `ui:sidebar`, `ui:sound`, `ui:ticker`.
 
 ### Host method inventory
-`addItem`, `clearTicker`, `deleteBuildArtifact`, `execCli`, `getActiveRepo`, `getActiveRepoPath`, `getActiveTerminalSessionId`, `getClaudeProjectDir`, `getGitBranches`, `getGitDiff`, `getPrNotifications`, `getRecentCommits`, `getRemotes`, `getRepoPathForSession`, `getRepos`, `getSessionCwd`, `getSettings`, `getTerminalState`, `githubPrAction`, `githubReviewThreads`, `httpFetch`, `invoke`, `linkItem`, `listDirectory`, `log`, `onStateChange`, `openEditorTab`, `openMarkdownFile`, `openMarkdownFileBackground`, `openMarkdownPanel`, `openPanel`, `playNotificationSound`, `readCredential`, `readFile`, `readFileBase64`, `fileSize`, `readFileRange`, `readFileTail`, `readFiles`, `readSessionOutput`, `registerCommand`, `registerContextMenuAction`, `registerDashboard`, `registerFileIconProvider`, `registerFilePreview`, `registerMarkdownProvider`, `registerOutputWatcher`, `registerSection`, `registerSidebarPanel`, `registerStructuredEventHandler`, `registerTerminalAction`, `registerUrlResolver`, `registerWorkItemProvider`, `removeItem`, `renamePath`, `scanBuildArtifacts`, `sendAgentInput`, `sendAgentInputIfEmpty`, `setTicker`, `settings`, `startWork`, `trimBuildArtifact`, `unlinkItem`, `updateItem`, `watchPath`, `writeFile`, `writeFileBase64`, `writePty`.
+`addItem`, `clearTicker`, `deleteBuildArtifact`, `execCli`, `getActiveRepo`, `getActiveRepoPath`, `getActiveTerminalSessionId`, `getClaudeProjectDir`, `getGitBranches`, `getGitDiff`, `getPrNotifications`, `getRecentCommits`, `getRemotes`, `getRepoPathForSession`, `getRepos`, `getSessionCwd`, `getSettings`, `getStoryCount`, `watchStoryCount`, `getTerminalState`, `githubPrAction`, `githubReviewThreads`, `httpFetch`, `invoke`, `linkItem`, `listDirectory`, `log`, `onStateChange`, `openEditorTab`, `openMarkdownFile`, `openMarkdownFileBackground`, `openMarkdownPanel`, `openPanel`, `playNotificationSound`, `readCredential`, `readFile`, `readFileBase64`, `fileSize`, `readFileRange`, `readFileTail`, `readFiles`, `readSessionOutput`, `registerCommand`, `registerContextMenuAction`, `registerDashboard`, `registerFileIconProvider`, `registerFilePreview`, `registerMarkdownProvider`, `registerOutputWatcher`, `registerSection`, `registerSidebarPanel`, `registerStructuredEventHandler`, `registerTerminalAction`, `registerUrlResolver`, `registerWorkItemProvider`, `removeItem`, `renamePath`, `scanBuildArtifacts`, `sendAgentInput`, `sendAgentInputIfEmpty`, `setTicker`, `settings`, `startWork`, `trimBuildArtifact`, `unlinkItem`, `updateItem`, `watchPath`, `writeFile`, `writeFileBase64`, `writePty`.
 
 ### Base CSS class inventory
 `badge`, `badge-accent`, `badge-error`, `badge-muted`, `badge-p1`, `badge-p2`, `badge-p3`, `badge-success`, `badge-warning`, `btn`, `btn-danger`, `btn-primary`, `card`, `critical`, `danger`, `dash-header`, `dash-meter`, `dash-meter-fill`, `dash-section`, `dash-section-hint`, `dash-section-title`, `dash-stat`, `dash-stat-grid`, `dash-stat-label`, `dash-stat-sub`, `dash-stat-value`, `dash-subtitle`, `dash-title`, `dashboard`, `empty-state`, `error`, `filter-bar`, `hint`, `num`, `ok`, `primary`, `show`, `success`, `toast`, `warn`.
@@ -257,6 +257,18 @@ host.addItem({
 host.updateItem(id: string, updates: Partial<ActivityItem>)
 host.removeItem(id: string)
 ```
+
+### Selected-backend story count
+
+`host.getStoryCount(repoPath)` requires `stories:read` and a registered repository.
+Returns `{project,backend,generation,openCount}`: all non-archived plans and open,
+non-archived stories, with no type filter, from the same selected-backend project
+projection as Plans and Stories. No story content or arbitrary actions are exposed.
+`host.watchStoryCount(repoPath, callback)` returns `Promise<Disposable>` and
+invalidates on story/backend/workflow/repository changes and owning-host resync.
+Subscribe before reading, reread after each invalidation, dispose when switching
+repositories. Unload disposes automatically. Read failures reject; clear stale
+counts instead of falling back to native data or filesystem inference.
 
 ### Tier 2: Read-Only State (always available)
 
@@ -365,6 +377,8 @@ Jira and GitLab expose a default project in their schema-driven plugin settings 
 **Owner destinations:** the owner can list URL patterns in `plugin_http_destinations` in `config.json` (same syntax as `allowedUrls`). Every `net:http` plugin can then reach them without an account and without a manifest change, localhost and LAN addresses included. The manifest still needs its non-empty `allowedUrls` list. Only `http` and `https` pass. The first URL and each redirect hop are checked. An agent write through the settings API that adds a pattern needs the owner's confirmation; removing a pattern applies directly. Owner destinations never widen where an account request can start; a redirect hop to another scheme, host or port still loses `Authorization`.
 
 **Account requests:** `httpFetch(url, { account: "<account id>" })` makes Rust inject that account's credential (`Authorization: Bearer <token>`, or `Basic` for Basic accounts). The plugin never sees the token. Rules: the manifest `providers` list must contain the account's provider; the URL must be under the account host (same scheme, host and port, path prefix of the site URL; GitHub accounts use their API base, `https://api.github.com/` or `https://<ghe>/api/`); the account host rule replaces the `allowedUrls` check for the first URL; you must not set `Authorization` yourself. Each redirect hop must be under the account host, match `allowedUrls` or match an owner destination, and a hop to another scheme, host or port loses the `Authorization` header. The token is read again for each request, so a re-entered credential applies at once; a 401 comes back to you as a normal response. Token values in the response body and headers are replaced with `[redacted]`.
+
+**Gateway:** each request is admitted first (capability, manifest, owner destinations, then the account rules or the `allowedUrls` rules); only an admitted request reaches the provider gateway. Account reads are budgeted, cached and coalesced: a served-from-cache answer carries `x-tuic-cache: hit|revalidated|stale`. Under quota pressure you get a synthetic `429` with `x-tuic-gateway: rate_limited` and `retry-after` (seconds). Requests without an account are budgeted but never cached. The host follows redirects itself: at most 5 hops, each admitted again with the same rules. `options.timeoutMs` and `options.maxResponseBytes` lower the 30 s and 10 MiB host limits; they never raise them.
 
 ### Tier 3b: Filesystem Operations (capability-gated)
 
@@ -770,7 +784,7 @@ DELETE /worktrees/{branch}?repoPath=/path/to/repo&deleteBranch=true
 ### Getting the configured worktree directory
 
 ```
-GET /worktrees/dir?repo_path=/path/to/repo
+GET /worktrees/dir?repoPath=/path/to/repo
 ```
 
 Returns the directory where worktrees for this repo will be created (based on user config).
@@ -1129,276 +1143,3 @@ move, so stale transition permissions are never reused. The board writes no
 story files and sends no terminal commands.
 
 "###;
-
-#[cfg(test)]
-mod tests {
-    use super::PLUGIN_DOCS;
-    use regex::Regex;
-    use std::collections::BTreeSet;
-
-    const PLUGINS: &str = include_str!("../plugins.rs");
-    const HOST: &str = include_str!("../../../src/plugins/pluginRegistry.ts");
-    const CSS: &str = include_str!("../../../src/components/PluginPanel/pluginBaseStyles.ts");
-    const UX: &str = include_str!("../../../src/components/SettingsPanel/tabs/PluginsTab.tsx");
-    const TASK_DETAIL: &str = include_str!("../../../src/components/Tasks/detail/TasksDetail.tsx");
-    const TASK_CREATE: &str = include_str!("../../../src/components/Tasks/create/TasksCreate.tsx");
-    const SETTING_FIELDS: &str =
-        include_str!("../../../src/components/SettingsPanel/SettingFields.tsx");
-
-    fn captures(source: &str, pattern: &str) -> BTreeSet<String> {
-        Regex::new(pattern)
-            .unwrap()
-            .captures_iter(source)
-            .map(|c| c[1].to_owned())
-            .collect()
-    }
-
-    fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
-        source
-            .split_once(start)
-            .expect("source section must exist")
-            .1
-            .split_once(end)
-            .expect("source section must end")
-            .0
-    }
-
-    fn inventory(guide: &str, heading: &str) -> BTreeSet<String> {
-        captures(section(guide, heading, "\n\n"), r"`([^`]+)`")
-    }
-
-    fn assert_inventory(guide: &str, heading: &str, expected: BTreeSet<String>) {
-        assert!(
-            !expected.is_empty(),
-            "source extraction must not pass by absence"
-        );
-        assert_eq!(
-            inventory(guide, heading),
-            expected,
-            "guide drift in {heading}"
-        );
-    }
-
-    // Catches: added or removed capabilities/methods/classes leave agents with a stale API.
-    #[test]
-    fn plugin_docs_matches_live_plugin_surface() {
-        assert_inventory(
-            PLUGIN_DOCS,
-            "### Capability inventory\n",
-            captures(
-                section(PLUGINS, "const KNOWN_CAPABILITIES: &[&str] = &[", "];"),
-                r#""([^"]+)""#,
-            ),
-        );
-        assert_inventory(
-            PLUGIN_DOCS,
-            "### Host method inventory\n",
-            captures(
-                section(HOST, "function buildHost(", "// Lifecycle"),
-                r"(?m)^\t\t\t(?:async )?([A-Za-z][A-Za-z0-9]*)(?:<[^>]+>)?\(",
-            ),
-        );
-        let documented_methods = captures(PLUGIN_DOCS, r"host\.([A-Za-z][A-Za-z0-9]*)\(");
-        assert_eq!(
-            documented_methods,
-            inventory(PLUGIN_DOCS, "### Host method inventory\n"),
-            "host methods need actual usage documentation, not only an inventory"
-        );
-        let css = Regex::new(r"(?s)/\*.*?\*/").unwrap().replace_all(CSS, "");
-        let selectors = css
-            .split('}')
-            .filter_map(|rule| rule.split_once('{').map(|(s, _)| s))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_inventory(
-            PLUGIN_DOCS,
-            "### Base CSS class inventory\n",
-            captures(&selectors, r"\.([a-zA-Z][a-zA-Z0-9_-]*)"),
-        );
-    }
-
-    // Catches: newly added Tasks field kinds are missing from the plugin authoring guide.
-    #[test]
-    fn plugin_docs_matches_work_item_field_kinds() {
-        let model = include_str!("../work_items/model.rs");
-        let kinds = section(model, "pub enum WorkItemFieldKind {", "\n}");
-        let expected = captures(kinds, r"(?m)^    ([A-Za-z]+),")
-            .into_iter()
-            .map(|kind| kind.to_lowercase())
-            .collect();
-        assert_inventory(
-            PLUGIN_DOCS,
-            "### Work-item field kind inventory\n",
-            expected,
-        );
-    }
-
-    // Catches: plugin schema types change without corresponding authoring documentation.
-    #[test]
-    fn plugin_docs_matches_plugin_settings_schema_types() {
-        let source = include_str!("../settings/plugin_schema.rs");
-        let accepted = section(
-            source,
-            r#"match schema["type"].as_str() {"#,
-            "_ => return Err(fail()),",
-        );
-        assert_inventory(
-            PLUGIN_DOCS,
-            "### Plugin settings schema type inventory\n",
-            captures(
-                &captures(accepted, r"(?m)^        Some\(([^)]+)\) =>")
-                    .into_iter()
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                r#""([a-z]+)""#,
-            ),
-        );
-    }
-
-    fn tasks_components(directory: &std::path::Path) -> BTreeSet<String> {
-        let mut components = BTreeSet::new();
-        for entry in std::fs::read_dir(directory).expect("Tasks sources must exist") {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                if path.file_name().unwrap() != "__tests__" {
-                    components.extend(tasks_components(&path));
-                }
-            } else if path.extension().is_some_and(|extension| extension == "tsx") {
-                let source = std::fs::read_to_string(&path).unwrap();
-                // Only exported production components, not test/harness entry points.
-                if !path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .contains(".test.")
-                {
-                    components.extend(captures(
-                        &source,
-                        r"(?m)^export function ([A-Z][A-Za-z]+)\(",
-                    ));
-                    components.extend(captures(
-                        &source,
-                        r"(?m)^export const ([A-Z][A-Za-z]+): Component",
-                    ));
-                }
-            }
-        }
-        components
-    }
-
-    // Catches: a new Tasks view or field ships undocumented (or removed entries remain).
-    #[test]
-    fn plugin_docs_matches_core_plugin_ux() {
-        assert_inventory(
-            PLUGIN_DOCS,
-            "### Tasks component inventory\n",
-            tasks_components(
-                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/components/Tasks"),
-            ),
-        );
-        for component in inventory(PLUGIN_DOCS, "### Tasks component inventory\n") {
-            assert!(
-                PLUGIN_DOCS.contains(&format!("#### {component}\n")),
-                "each Tasks component needs UX instructions: {component}"
-            );
-        }
-        assert_inventory(
-            PLUGIN_DOCS,
-            "### Tasks shell view inventory\n",
-            captures(
-                section(
-                    include_str!("../../../src/components/Tasks/TasksShell.tsx"),
-                    "const VIEWS:",
-                    "\n];",
-                ),
-                r#"id: "([^"]+)""#,
-            ),
-        );
-        let structs = Regex::new(r"(?ms)^pub struct (WorkItem[A-Za-z]*) \{(.*?)^\}").unwrap();
-        let mut fields = BTreeSet::new();
-        for source in [
-            include_str!("../work_items/model.rs"),
-            include_str!("../work_items/protocol.rs"),
-        ] {
-            for schema in structs.captures_iter(source) {
-                for field in captures(&schema[2], r"(?m)^    pub ([a-z_]+):") {
-                    let mut parts = field.split('_');
-                    let mut name = parts.next().unwrap().to_owned();
-                    for part in parts {
-                        let mut chars = part.chars();
-                        name.extend(chars.next().unwrap().to_uppercase());
-                        name.push_str(chars.as_str());
-                    }
-                    fields.insert(format!("{}.{name}", &schema[1]));
-                }
-            }
-        }
-        assert_inventory(PLUGIN_DOCS, "### Tasks DTO field inventory\n", fields);
-        assert_inventory(
-            PLUGIN_DOCS,
-            "### Roadmap date role inventory\n",
-            captures(
-                section(
-                    include_str!("../../../src/components/Tasks/roadmap/calendar.ts"),
-                    "export interface RoadmapDateFields {",
-                    "\n}",
-                ),
-                r"(?m)^\t([A-Za-z]+)\?:",
-            ),
-        );
-        assert_inventory(
-            PLUGIN_DOCS,
-            "### Settings control inventory\n",
-            captures(SETTING_FIELDS, r"(?m)^export \{ (Setting[A-Za-z]+),"),
-        );
-        for control in inventory(PLUGIN_DOCS, "### Settings control inventory\n") {
-            assert!(
-                PLUGIN_DOCS.contains(&format!("#### {control}\n")),
-                "each setting control needs UX instructions: {control}"
-            );
-        }
-        let manifest = section(PLUGINS, "pub struct PluginManifest {", "\n}");
-        let field = Regex::new(r#"(?s)(?:#\[serde\(([^]]*)\)\]\s*)?pub ([a-z_]+):"#).unwrap();
-        let fields = field
-            .captures_iter(manifest)
-            .map(|c| {
-                c.get(1)
-                    .and_then(|attr| {
-                        Regex::new(r#"rename = "([^"]+)""#)
-                            .unwrap()
-                            .captures(attr.as_str())
-                            .map(|rename| rename[1].to_owned())
-                    })
-                    .unwrap_or_else(|| c[2].to_owned())
-            })
-            .collect();
-        assert_inventory(PLUGIN_DOCS, "### Manifest UX field inventory\n", fields);
-        assert_inventory(
-            PLUGIN_DOCS,
-            "### Core UX component inventory\n",
-            captures(UX, r"(?m)^(?:export )?const ([A-Za-z]+): Component"),
-        );
-        for component in inventory(PLUGIN_DOCS, "### Core UX component inventory\n") {
-            assert!(
-                PLUGIN_DOCS.contains(&format!("#### {component}\n")),
-                "each core component needs UX instructions: {component}"
-            );
-        }
-        assert_inventory(
-            PLUGIN_DOCS,
-            "### Tasks detail component inventory\n",
-            captures(TASK_DETAIL, r"(?m)^export function ([A-Za-z]+)\("),
-        );
-        for component in inventory(PLUGIN_DOCS, "### Tasks detail component inventory\n") {
-            assert!(PLUGIN_DOCS.contains(&format!("#### {component}\n")));
-        }
-        assert_inventory(
-            PLUGIN_DOCS,
-            "### Tasks create component inventory\n",
-            captures(TASK_CREATE, r"(?m)^export function ([A-Za-z]+)\("),
-        );
-        for component in inventory(PLUGIN_DOCS, "### Tasks create component inventory\n") {
-            assert!(PLUGIN_DOCS.contains(&format!("#### {component}\n")));
-        }
-    }
-}

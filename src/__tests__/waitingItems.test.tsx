@@ -1,10 +1,8 @@
 import { fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { listen } from "@tauri-apps/api/event";
-import { createRoot } from "solid-js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ActivityDashboard } from "../components/ActivityDashboard/ActivityDashboard";
-import { WaitingOnYou } from "../components/StoriesDialog/WaitingOnYou";
-import { useWaitingItems } from "../hooks/useWaitingItems";
+import { AgentsSection } from "../components/Sidebar/AgentsSection";
 import { activityDashboardStore } from "../stores/activityDashboard";
 import { activityStore } from "../stores/activityStore";
 import { storiesUi } from "../stores/storiesUi";
@@ -30,7 +28,6 @@ beforeEach(async () => {
 	mockInvoke.mockImplementation(async (command: string) =>
 		command === "boss_attention" ? structuredClone(snapshot) : undefined,
 	);
-	// The bell sync starts after persisted notifications load, as in the app.
 	await activityStore.hydrate();
 });
 
@@ -58,15 +55,6 @@ async function emitChanged(): Promise<void> {
 	await waitFor(() => expect(waitingItemsStore.loading()).toBe(false));
 }
 
-const waitingBell = () => activityStore.state.items.filter((item) => item.sectionId === "waiting");
-
-function startBellSync(): () => void {
-	return createRoot((dispose) => {
-		useWaitingItems();
-		return dispose;
-	});
-}
-
 // Catches: the section is still mounted in the dashboard.
 it("attention_section_absent_from_activity_dashboard", async () => {
 	snapshot.health = [
@@ -79,75 +67,13 @@ it("attention_section_absent_from_activity_dashboard", async () => {
 	expect(screen.queryByRole("button", { name: "Open Plans and Stories" })).not.toBeInTheDocument();
 });
 
-// Catches: a refresh or reseed re-notifies the same item.
-it("new_item_notifies_bell_once", async () => {
-	const dispose = startBellSync();
-	try {
-		await waitFor(() => expect(waitingBell()).toHaveLength(1));
-		const first = waitingBell()[0];
-		expect(first.title).toBe("Review the layout");
-		expect(first.dismissible).toBe(true);
-		const createdAt = first.createdAt;
-		activityStore.dismissItem(first.id);
-		// A changed snapshot re-runs the sync; the item already notified must not notify again.
-		snapshot = {
-			items: [manualCheck, { ...manualCheck, id: "story:s2", title: "Check the colors" }],
-			health: [],
-			warnings: [],
-		};
-		await emitChanged();
-		expect(waitingBell()).toHaveLength(2);
-		const again = waitingBell().find((item) => item.title === "Review the layout");
-		expect(again?.createdAt).toBe(createdAt);
-		expect(again?.dismissed).toBe(true);
-	} finally {
-		dispose();
-	}
-});
-
-// Catches: a bell entry stays after the story leaves qa.
-it("resolved_item_clears_bell", async () => {
-	const dispose = startBellSync();
-	try {
-		await waitFor(() => expect(waitingBell()).toHaveLength(1));
-		snapshot = { items: [], health: [], warnings: [] };
-		await emitChanged();
-		expect(waitingBell()).toHaveLength(0);
-	} finally {
-		dispose();
-	}
-});
-
-// Catches: an unreadable project drops its items from the snapshot, the bell
-// clears them, and the next readable snapshot notifies them again.
-it("partial_snapshot_does_not_clear_or_renotify_the_bell", async () => {
-	const dispose = startBellSync();
-	try {
-		await waitFor(() => expect(waitingBell()).toHaveLength(1));
-		const createdAt = waitingBell()[0].createdAt;
-		snapshot = { items: [], health: [], warnings: ["/reviewed-project: locked"] };
-		await emitChanged();
-		expect(waitingBell()).toHaveLength(1);
-		snapshot = { items: [manualCheck], health: [], warnings: [] };
-		await emitChanged();
-		expect(waitingBell()[0].createdAt).toBe(createdAt);
-	} finally {
-		dispose();
-	}
-});
-
-// Catches: the bell entry does not lead to the item's story in Plans and Stories.
-it("bell_click_reveals_the_story_in_plans_and_stories", async () => {
-	const dispose = startBellSync();
-	try {
-		await waitFor(() => expect(waitingBell()).toHaveLength(1));
-		waitingBell()[0].onClick?.();
-		expect(storiesUi.visible()).toBe(true);
-		expect(storiesUi.project()).toBe("/reviewed-project");
-		expect(storiesUi.takeTarget("/reviewed-project")).toMatchObject({ planId: "p1", storyId: "s1" });
-	} finally {
-		dispose();
-	}
+// Catches: the section row does not lead to the item's story in Plans and Stories.
+it("section_row_reveals_the_story", async () => {
+	render(() => <AgentsSection onShowPrDetail={() => {}} />);
+	await fireEvent.click(await screen.findByRole("button", { name: /Review the layout/ }));
+	expect(storiesUi.visible()).toBe(true);
+	expect(storiesUi.project()).toBe("/reviewed-project");
+	expect(storiesUi.takeTarget("/reviewed-project")).toMatchObject({ planId: "p1", storyId: "s1" });
 });
 
 // Catches: a failed refresh leaves old health visible as if it were current.
@@ -181,9 +107,24 @@ it("refresh_failure_replaces_cached_health_with_an_explicit_error", async () => 
 	expect(screen.queryByText("Failed · worker")).not.toBeInTheDocument();
 });
 
+// Catches: folding Needs you hiding its items with no trace on the label, or the fold
+// not reversing.
+it("folded_needs_you_keeps_a_per_kind_summary_and_unfolds", async () => {
+	render(() => <AgentsSection onShowPrDetail={() => {}} />);
+	await screen.findByRole("button", { name: /Review the layout/ });
+	const label = screen.getByTestId("agents-block-needs-you");
+	expect(label).toHaveAttribute("aria-expanded", "true");
+	await fireEvent.click(label);
+	expect(label).toHaveAttribute("aria-expanded", "false");
+	expect(screen.queryByRole("button", { name: /Review the layout/ })).toBeNull();
+	expect(label.querySelector('[title="checks and requests"]')).toHaveTextContent("1");
+	await fireEvent.click(label);
+	expect(await screen.findByRole("button", { name: /Review the layout/ })).toBeInTheDocument();
+});
+
 // Catches: every session-state-changed remounts all rows and rereads every story store.
 it("unchanged_snapshot_keeps_row_identity", async () => {
-	render(() => <WaitingOnYou project="/reviewed-project" onSelect={() => {}} />);
+	render(() => <AgentsSection onShowPrDetail={() => {}} />);
 	const row = await screen.findByRole("button", { name: /Review the layout/ });
 	const item = waitingItemsStore.snapshot()?.items[0];
 	await emitChanged();

@@ -12,6 +12,7 @@ import {
 } from "../../../../transport";
 import { mergeSettingsSnapshot } from "../../../../utils/mergeSettingsSnapshot";
 import { handleOpenUrl } from "../../../../utils/openUrl";
+import { randomUuid } from "../../../../utils/randomId";
 import { reconcileById } from "../../../../utils/reconcileById";
 import { ConfirmDialog } from "../../../ConfirmDialog";
 import { Button } from "../../../ui/Button";
@@ -117,7 +118,7 @@ const HeaderRows: Component<{
 				class={s.copyBtn}
 				title="Add secret header"
 				onClick={() =>
-					props.onChange([...props.rows, { name: "", credential_ref: crypto.randomUUID(), value: "", saved: false }])
+					props.onChange([...props.rows, { name: "", credential_ref: randomUuid(), value: "", saved: false }])
 				}
 			>
 				+
@@ -263,6 +264,7 @@ export const UpstreamMcpPanel: Component = () => {
 	const [form, setForm] = createSignal(emptyForm());
 	const [saving, setSaving] = createSignal(false);
 	const [error, setError] = createSignal("");
+	const [loadError, setLoadError] = createSignal("");
 	const [editingId, setEditingId] = createSignal<string | null>(null);
 	const [editForm, setEditForm] = createSignal(emptyForm());
 	let pendingEdit: UpstreamMcpServer | undefined;
@@ -278,8 +280,11 @@ export const UpstreamMcpPanel: Component = () => {
 		});
 
 	const refreshStatus = async () => {
+		const target = machine();
 		try {
-			const snapshot = await rpc<{ upstreams: UpstreamStatusEntry[] }>("get_mcp_upstream_status", {}, machine());
+			const snapshot = await rpc<{ upstreams: UpstreamStatusEntry[] }>("get_mcp_upstream_status", {}, target);
+			// The machine was switched while this was in flight: it describes the old one.
+			if (machine() !== target) return;
 			setUpstreamStatus((prev) => reconcileById(snapshot.upstreams ?? [], prev, (u) => u.name));
 		} catch {
 			// Upstream status not available (e.g. server not running)
@@ -318,10 +323,17 @@ export const UpstreamMcpPanel: Component = () => {
 			);
 			setUpstreams([]);
 			setUpstreamStatus([]);
-			rpc<UpstreamMcpConfig>("load_mcp_upstreams", {}, machine())
-				.then((config) => setUpstreams(config.servers ?? []))
-				.catch(() => {
-					// Not in Tauri — silently skip
+			const target = machine();
+			rpc<UpstreamMcpConfig>("load_mcp_upstreams", {}, target)
+				.then((config) => {
+					if (machine() !== target) return;
+					setLoadError("");
+					setUpstreams(config.servers ?? []);
+				})
+				.catch((e) => {
+					if (machine() !== target) return;
+					appLogger.error("mcp", "Failed to load upstream servers", e);
+					setLoadError(e instanceof Error ? e.message : String(e));
 				});
 			void refreshStatus();
 			const interval = setInterval(refreshStatus, 3000);
@@ -357,7 +369,7 @@ export const UpstreamMcpPanel: Component = () => {
 	async function saveHeaderRows(name: string, url: string, rows: HeaderRow[]): Promise<UpstreamHeader[]> {
 		const headers: UpstreamHeader[] = [];
 		for (const row of rows) {
-			const header = { name: row.name, credential_ref: row.value ? crypto.randomUUID() : row.credential_ref };
+			const header = { name: row.name, credential_ref: row.value ? randomUuid() : row.credential_ref };
 			if (row.value) await rpc("save_mcp_upstream_credential", { name, url, token: row.value, header }, machine());
 			headers.push(header);
 		}
@@ -404,7 +416,7 @@ export const UpstreamMcpPanel: Component = () => {
 					};
 
 		const server: UpstreamMcpServer = {
-			id: crypto.randomUUID(),
+			id: randomUuid(),
 			name: f.name.trim(),
 			transport,
 			enabled: true,
@@ -416,7 +428,7 @@ export const UpstreamMcpPanel: Component = () => {
 		const credentials: { server_id: string; token: string; header?: UpstreamHeader }[] = [];
 		if (f.transportType === "http") {
 			server.headers = f.headers.map((row) => {
-				const header = { name: row.name, credential_ref: row.value ? crypto.randomUUID() : row.credential_ref };
+				const header = { name: row.name, credential_ref: row.value ? randomUuid() : row.credential_ref };
 				if (row.value) credentials.push({ server_id: server.id, token: row.value, header });
 				return header;
 			});
@@ -832,7 +844,12 @@ export const UpstreamMcpPanel: Component = () => {
 				</Show>
 
 				{/* Upstream list */}
-				<Show when={upstreams().length === 0 && !showAdd()}>
+				<Show when={loadError()}>
+					<p role="alert" class={s.hint} style={{ color: "var(--error, #e06c75)" }}>
+						Could not load upstream servers: {loadError()}
+					</p>
+				</Show>
+				<Show when={upstreams().length === 0 && !showAdd() && !loadError()}>
 					<p class={s.hint} style={{ color: "var(--text-dimmed)" }}>
 						No upstream servers configured.
 					</p>

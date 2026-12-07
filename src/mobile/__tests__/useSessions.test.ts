@@ -48,17 +48,16 @@ function makeSession(id: string, overrides: Partial<SessionInfo> = {}): SessionI
 }
 
 describe("mobile completion visibility", () => {
-	it("opening a working session does not hide its later completion", async () => {
-		const working = makeSession("agent", {
-			state: { awaiting_input: false, rate_limited: false, last_activity_ms: 1, agent_state: "working" },
+	it("tracks backend completion receipts across poll and SSE", async () => {
+		// Catches: agent_state invents completions, or acknowledging one sequence hides later work.
+		const state = (agent_state: string, sequence?: number) => ({
+			awaiting_input: false,
+			rate_limited: false,
+			last_activity_ms: 1,
+			agent_state,
+			...(sequence === undefined ? {} : { completion: { sequence, duration_ms: 500 } }),
 		});
-		const completed = makeSession("agent", {
-			state: { awaiting_input: false, rate_limited: false, last_activity_ms: 2, agent_state: "completed" },
-		});
-		mockRpc
-			.mockReset()
-			.mockResolvedValueOnce([working] as never)
-			.mockResolvedValueOnce([completed] as never);
+		mockRpc.mockReset().mockResolvedValue([makeSession("agent", { state: state("completed") })]);
 		let hook!: ReturnType<typeof useSessions>;
 		const dispose = createRoot((dispose) => {
 			hook = useSessions();
@@ -66,10 +65,29 @@ describe("mobile completion visibility", () => {
 		});
 		try {
 			await vi.waitFor(() => expect(hook.sessions()).toHaveLength(1));
-			hook.markSeen("agent");
+			expect(hook.sessions()[0].unseen).toBe(false);
+			hook.markSeen("agent"); // Opening without a receipt cannot acknowledge a future cycle.
+			mockRpc.mockResolvedValue([makeSession("agent", { state: state("idle", 1) })]);
 			hook.refresh();
-			await vi.waitFor(() => expect(hook.sessions()[0].state?.agent_state).toBe("completed"));
+			await vi.waitFor(() => expect(hook.sessions()[0].state?.completion?.sequence).toBe(1));
 			expect(hook.sessions()[0].unseen).toBe(true);
+			hook.markSeen("agent");
+			expect(hook.sessions()[0].unseen).toBe(false);
+			const emit = (agentState: string, sequence?: number) =>
+				sseHandlers.get("session-state-changed")?.({ session_id: "agent", state: state(agentState, sequence) });
+			emit("working", 1);
+			expect(hook.sessions()[0].unseen).toBe(false);
+			emit("idle", 2);
+			expect(hook.sessions()[0].unseen).toBe(true);
+			hook.markSeen("agent");
+			emit("idle", 2);
+			expect(hook.sessions()[0].unseen).toBe(false);
+			mockRpc.mockResolvedValue([makeSession("agent", { state: state("idle", 3) })]);
+			hook.refresh();
+			await vi.waitFor(() => expect(hook.sessions()[0].state?.completion?.sequence).toBe(3));
+			expect(hook.sessions()[0].unseen).toBe(true);
+			emit("completed");
+			expect(hook.sessions()[0].unseen).toBe(false);
 		} finally {
 			dispose();
 		}
@@ -338,7 +356,7 @@ describe("useSessions — refreshing signal", () => {
 		dispose();
 	});
 
-	it("pty-parsed SSE with shell-state updates session in-place", async () => {
+	it("session-state-changed SSE with activity updates session in-place", async () => {
 		const initialD = deferred<SessionInfo[]>();
 		mockRpc.mockReturnValue(initialD.promise as Promise<never>);
 
@@ -365,20 +383,20 @@ describe("useSessions — refreshing signal", () => {
 
 		expect(sessions()[0].state?.shell_state).toBe("busy");
 
-		const handler = sseHandlers.get("pty-parsed");
+		const handler = sseHandlers.get("session-state-changed");
 		expect(handler).toBeDefined();
 
 		handler!({
 			session_id: "s1",
-			parsed: { type: "shell-state", state: "idle" },
+			state: { activity: "idle", awaiting_input: false, rate_limited: false, last_activity_ms: 2 },
 		});
 
-		expect(sessions()[0].state?.shell_state).toBe("idle");
+		expect(sessions()[0].state?.activity).toBe("idle");
 
 		dispose();
 	});
 
-	it("pty-parsed SSE ignores non-shell-state events", async () => {
+	it("session-state-changed SSE ignores unknown session IDs", async () => {
 		const initialD = deferred<SessionInfo[]>();
 		mockRpc.mockReturnValue(initialD.promise as Promise<never>);
 
@@ -403,46 +421,10 @@ describe("useSessions — refreshing signal", () => {
 		await initialD.promise;
 		await Promise.resolve();
 
-		const handler = sseHandlers.get("pty-parsed");
-		handler!({
-			session_id: "s1",
-			parsed: { type: "question", text: "Continue?" },
-		});
-
-		expect(sessions()[0].state?.shell_state).toBe("busy");
-
-		dispose();
-	});
-
-	it("pty-parsed SSE ignores unknown session IDs", async () => {
-		const initialD = deferred<SessionInfo[]>();
-		mockRpc.mockReturnValue(initialD.promise as Promise<never>);
-
-		let sessions: () => SessionInfo[] = () => [];
-
-		const dispose = createRoot((dispose) => {
-			const hook = useSessions();
-			sessions = hook.sessions;
-			return dispose;
-		});
-
-		initialD.resolve([
-			makeSession("s1", {
-				state: {
-					awaiting_input: false,
-					rate_limited: false,
-					shell_state: "busy",
-					last_activity_ms: Date.now(),
-				},
-			}),
-		]);
-		await initialD.promise;
-		await Promise.resolve();
-
-		const handler = sseHandlers.get("pty-parsed");
+		const handler = sseHandlers.get("session-state-changed");
 		handler!({
 			session_id: "unknown",
-			parsed: { type: "shell-state", state: "idle" },
+			state: { activity: "idle", awaiting_input: false, rate_limited: false, last_activity_ms: 2 },
 		});
 
 		expect(sessions()[0].state?.shell_state).toBe("busy");
@@ -523,9 +505,9 @@ describe("useSessions — SSE subscription", () => {
 		const handlers = mockSubscribeEvents.mock.calls[0][0];
 		expect(Object.keys(handlers).sort()).toEqual([
 			"chat-view-changed",
-			"pty-parsed",
 			"session-closed",
 			"session-created",
+			"session-state-changed",
 			"settings-changed",
 		]);
 

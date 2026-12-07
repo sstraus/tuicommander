@@ -1,5 +1,6 @@
 import { render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { installCanvasTerminalFixture } from "../helpers/canvasTerminalFixture";
 
 const { invoke, subscribed } = vi.hoisted(() => ({ invoke: vi.fn(), subscribed: vi.fn() }));
 vi.mock("../../components/Terminal/canvasTerminalTransport", async (original) => ({
@@ -54,10 +55,7 @@ describe("CanvasTerminal touch input focus", () => {
 		invoke.mockReset().mockResolvedValue(undefined);
 		subscribed.mockReset().mockResolvedValue(undefined);
 		vi.spyOn(navigator, "maxTouchPoints", "get").mockReturnValue(5);
-		Object.defineProperty(document, "fonts", {
-			configurable: true,
-			value: { load: () => Promise.resolve([]), ready: Promise.resolve() },
-		});
+		installCanvasTerminalFixture({ observers: false });
 		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
 			new Proxy(
 				{},

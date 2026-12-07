@@ -37,3 +37,5 @@ model) at 32 rows by 110 columns. Its source log kept output bytes only
 after each OSC 7770 frame), put the answer Enter before the `modal_end` frame
 and `/quit` after `turn_end`, and dropped the cursor-position replies. The
 timing is synthetic. Windows was not recorded.
+
+`record_claude_2634.py` and `ego_raw_to_tcap_2634.py` were deleted in 3284-513d because no test reads them; recover them from git history.

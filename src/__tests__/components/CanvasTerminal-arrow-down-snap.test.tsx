@@ -1,6 +1,6 @@
 import { render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { VisibleIntersectionObserver } from "../helpers/visibleIntersectionObserver";
+import { installCanvasTerminalFixture } from "../helpers/canvasTerminalFixture";
 
 const { invoke, subscribed } = vi.hoisted(() => ({ invoke: vi.fn(), subscribed: vi.fn() }));
 vi.mock("../../components/Terminal/canvasTerminalTransport", async (original) => ({
@@ -50,10 +50,7 @@ describe("CanvasTerminal plain Down while scrolled back", () => {
 		vi.spyOn(appLogger.diag, "info").mockImplementation(() => {});
 		invoke.mockReset().mockResolvedValue(undefined);
 		subscribed.mockReset().mockResolvedValue(undefined);
-		Object.defineProperty(document, "fonts", {
-			configurable: true,
-			value: { load: () => Promise.resolve([]), ready: Promise.resolve() },
-		});
+		installCanvasTerminalFixture({ box: { width: 800, height: 1000 } });
 		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
 			new Proxy(
 				{},
@@ -65,25 +62,7 @@ describe("CanvasTerminal plain Down while scrolled back", () => {
 				},
 			) as unknown as CanvasRenderingContext2D,
 		);
-		vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-			width: 800,
-			height: 1000,
-			top: 0,
-			left: 0,
-			right: 800,
-			bottom: 1000,
-			x: 0,
-			y: 0,
-			toJSON: () => ({}),
-		});
-		vi.stubGlobal(
-			"ResizeObserver",
-			class {
-				observe() {}
-				disconnect() {}
-			},
-		);
-		vi.stubGlobal("IntersectionObserver", VisibleIntersectionObserver);
+
 		terminalId = terminalsStore.add({
 			sessionId: "down-snap",
 			cwd: "/repo",

@@ -26,14 +26,18 @@ export const McpPopup: Component<{ onOpenSettings: (tab: string, section?: strin
 
 		// Listen for upstream-status-changed events
 		let unlistenFn: (() => void) | undefined;
+		let disposed = false;
 		mcpPopupStore.listenForStatusChanges().then((fn) => {
-			unlistenFn = fn;
+			// Registration is async: a popup closed meanwhile releases it at once.
+			if (disposed) fn();
+			else unlistenFn = fn;
 		});
 
 		// Slow fallback poll (10s) for robustness
 		const timer = setInterval(() => mcpPopupStore.refreshStatus(), 10_000);
 
 		onCleanup(() => {
+			disposed = true;
 			clearInterval(timer);
 			unlistenFn?.();
 		});

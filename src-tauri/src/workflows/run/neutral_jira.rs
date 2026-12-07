@@ -1,8 +1,4 @@
 //! Installed Jira activities share the neutral admission/effect owner and HTTP authority.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "011 awaits host composition in 008")
-)]
 use super::neutral_effects::{EffectObservation, EffectPreparation, NeutralEffect};
 use super::neutral_http::{HttpAuthority, HttpContext};
 use super::neutral_jira_client::JiraClient;
@@ -104,6 +100,7 @@ impl JiraHost {
                 .then(|| self.approval.clone())
                 .flatten(),
             model_tools: None,
+            hold_resources_for_run: false,
         }
     }
 }

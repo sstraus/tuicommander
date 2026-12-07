@@ -1,12 +1,6 @@
 //! Internal host admission checks for neutral publications. No effects are run.
 //! The host must supply real adapters and context; this module grants nothing.
 
-// DEFERRED (2026-11-10) — contract entry points await the 004-2809 runtime consumer.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "002-eeb6 contract; first consumer 004-2809")
-)]
-
 use super::WorkflowStore;
 use super::catalog::{
     ActivityDescriptor, ActivityInstance, HandlerRef, ReusableTarget, WorkflowCatalog,
@@ -343,6 +337,7 @@ impl NeutralAdmissionService<'_> {
     /// The host checks current subject freshness and authority, not an effect permit.
     // DEFERRED (2026-11-10) — 004 must admit each activity's fully resolved inputs
     // at every actual dispatch; never use this whole-publication preflight as a permit.
+    #[cfg(test)]
     pub(crate) fn check_dispatch(
         &self,
         context: Option<&dyn HostContext>,

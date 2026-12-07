@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { projectChatProtocolText } from "../../components/AIChatPanel/protocolText";
+import { projectChatProtocolText } from "../../utils/replyMarkers";
 
 // Catches: the end-anchored title parser consumes a reply ending in parentheses as status text.
 it("keeps a same-line reply ending in parentheses in the message body", () => {

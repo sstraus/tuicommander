@@ -17,8 +17,11 @@ export function CorrectionRegionEditor(props: { state: ReturnType<typeof useNeut
 	const [view, setView] = createSignal<CorrectionRegionView>();
 	const [child, setChild] = createSignal<NeutralPublication>();
 	return (
-		<details class={s.panel}>
-			<summary>Bounded correction region</summary>
+		<section class={s.panel} aria-label="Bounded correction region">
+			<header>
+				<h4>Bounded correction region</h4>
+				<p>Inspect a region contract and the definition the backend generates for it.</p>
+			</header>
 			<label>
 				Correction region (JSON)
 				<Textarea
@@ -101,7 +104,7 @@ export function CorrectionRegionEditor(props: { state: ReturnType<typeof useNeut
 					</section>
 				)}
 			</Show>
-		</details>
+		</section>
 	);
 }
 

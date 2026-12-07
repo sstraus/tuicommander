@@ -3,9 +3,6 @@ import QRCode from "qrcode";
 import { ErrorBoundary } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../../../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() },
-}));
 // Only `rpc` is replaced: `invoke` (the config defaults) needs the real
 // `isTauri` and connection resolver to reach the Tauri mock.
 vi.mock("../../../transport", async (importOriginal) => ({
@@ -27,6 +24,7 @@ vi.mock("../../../stores/ui", async () => {
 import { RemoteQrDialog } from "../../../components/RemoteQrDialog/RemoteQrDialog";
 import { RemoteAccessPanel } from "../../../components/SettingsPanel/tabs/services/RemoteAccessPanel";
 import { settingsExpertStore } from "../../../stores/settingsExpert";
+import { toastsStore } from "../../../stores/toasts";
 import { uiStore } from "../../../stores/ui";
 import { rpc } from "../../../transport";
 import { updateAppConfig } from "../../../utils/updateAppConfig";
@@ -419,6 +417,29 @@ describe("RemoteAccessPanel", () => {
 		fireEvent.click(view.getByRole("button", { name: "Regenerate token" }));
 		await vi.advanceTimersByTimeAsync(0);
 		expect(vi.mocked(rpc).mock.calls.filter(([command]) => command === "regenerate_session_token")).toHaveLength(1);
+		view.unmount();
+	});
+
+	it("does not claim the password is set when the config write fails", async () => {
+		vi.mocked(rpc).mockImplementation(async (command: string) => {
+			if (command === "hash_password") return "hashed";
+			return undefined;
+		});
+		const view = await renderWith({
+			server: { enabled: true, port: 9876, ipv6_enabled: false },
+			auth: { username: "", password_hash: "", session_token_duration_secs: 86400, lan_auth_bypass: false },
+			relay: { enabled: false, url: "", session_id: "" },
+		});
+		vi.mocked(updateAppConfig).mockRejectedValueOnce(new Error("disk full"));
+		const field = view.container.querySelector<HTMLInputElement>(
+			'[data-setting-id="app.services.auth.password_hash"]',
+		)!;
+		fireEvent.input(field, { target: { value: "hunter2" } });
+		fireEvent.change(field);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(field.placeholder).toBe("Enter password");
+		expect(field.value).toBe("hunter2");
+		expect(toastsStore.toasts.some((toast) => toast.level === "error")).toBe(true);
 		view.unmount();
 	});
 

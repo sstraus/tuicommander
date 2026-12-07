@@ -45,12 +45,11 @@ vi.mock("../../invoke", () => ({
 	}),
 }));
 vi.mock("../../stores/modalStack", () => ({ registerModal: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), error: vi.fn() } }));
-vi.mock("../../components/WorkflowDesigner/WorkflowDesigner", () => ({
-	WorkflowDesigner: () => <div>Designer content</div>,
-}));
 
-beforeEach(() => storiesUi.setVisibility("all"));
+beforeEach(() => {
+	storiesUi.reveal({ project: "/phase-colour-fixture", planId: "Alpha", storyId: null });
+	storiesUi.setVisibility("all");
+});
 afterEach(cleanup);
 
 it("tints each phase selector by its story status", async () => {

@@ -3,12 +3,6 @@
 //! Capability names are requirements, not grants. This module performs no
 //! authority checks and does not execute handlers.
 
-// DEFERRED (2026-11-10) — contract entry points await the 004-2809 runtime consumer.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "002-eeb6 contract; first consumer 004-2809")
-)]
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -355,6 +349,7 @@ pub struct ActivityInstance {
 
 /// Resolved data only. Its public fields are forgeable; it is not a dispatch permit.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg(test)]
 pub struct ValidatedInstance {
     pub descriptor: ActivityDescriptor,
     pub config: BTreeMap<String, Value>,
@@ -365,6 +360,9 @@ pub struct ValidatedInstance {
 pub struct WorkflowCatalog {
     descriptors: BTreeMap<DescriptorId, ActivityDescriptor>,
 }
+
+/// Existing reusable script invocation cap, also used to bound file capture.
+pub(super) const MAX_REUSABLE_SCRIPT_BYTES: usize = 32_768;
 
 impl WorkflowCatalog {
     pub fn new() -> Self {
@@ -406,7 +404,7 @@ impl WorkflowCatalog {
                     && !program.is_empty()
                     && !script.is_empty()
                     && program.len() <= 32_768
-                    && script.len() <= 32_768
+                    && script.len() <= MAX_REUSABLE_SCRIPT_BYTES
                     && !program.contains('\0')
                     && !script.contains('\0') => {}
                 _ => {
@@ -497,6 +495,7 @@ impl WorkflowCatalog {
 
     /// Validate adapter output before a future runtime consumes it. Unknown
     /// outcomes and missing required fields are protocol failures, not success.
+    #[cfg(test)]
     pub fn validate_output(
         &self,
         pin: &DescriptorPin,
@@ -513,6 +512,7 @@ impl WorkflowCatalog {
 
     /// Validate against the caller's current host handler inventory. This only
     /// checks availability: the host must separately check current authority.
+    #[cfg(test)]
     pub fn validate_instance(
         &self,
         instance: &ActivityInstance,

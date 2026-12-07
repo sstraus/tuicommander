@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Chat, three months later — TUICommander Blog</title>
+  <meta name="description" content="Since the June beta, AI Chat can fork a conversation at an earlier reply, take reactions and comments, quote a message, accept pasted images, apply a master prompt, and says honestly when a message is sending or stopping." />
+
+  <meta property="og:title" content="AI Chat, three months later — TUICommander" />
+  <meta property="og:description" content="Since the June beta, AI Chat can fork a conversation at an earlier reply, take reactions and comments, quote a message, accept pasted images, apply a master prompt, and says honestly when a message is sending or stopping." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/ai-chat-update.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-12-04">December 4, 2026</time>
+      <h1>AI Chat, three months later</h1>
+      <p class="blog-post-summary">Since the June beta, AI Chat can fork a conversation at an earlier reply, take reactions and comments, quote a message, accept pasted images, apply a master prompt, and says honestly when a message is sending or stopping.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>What the June post did not cover</h2>
+      <p>In June we introduced <a href="/blog/ai-chat.html">AI Chat</a>: an agent that reads structured terminal state instead of a transcribed screenshot. This post is only about what changed since.</p>
+    </div>
+
+    <figure class="blog-figure">
+      <img src="/shots/o-ai-chat.webp" alt="The AI Chat panel docked on the right of a Claude terminal, answering the question 'What shipped today?'" width="2000" height="1181" loading="lazy" />
+      <figcaption>AI Chat alongside the terminals it reads.</figcaption>
+    </figure>
+
+    <div class="blog-section">
+      <h2>Fork from an earlier reply</h2>
+      <p>When a conversation goes the wrong way three answers back, you do not want to start over. <strong>Fork</strong> sits under a reply when ego advertises message-point forks. The new tab keeps history through that reply’s successful completed turn, and the parent stays open and can keep running. An unfinished or failed turn is not a valid cut-off, and a refusal creates no tab.</p>
+      <p>While a turn runs, <strong>Fork conversation</strong> and <code>/fork</code> use the last successful completed turn observed on the connection, never partial output. Forked tabs label the inherited history with a separator, and the conversation picker groups forks and compaction descendants under their ancestors.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Reactions, comments and quotes</h2>
+      <p>Each message has a <strong>⋯</strong> menu. <strong>Quote reply</strong> appends the message to your draft as a <code>&gt;</code> quote and focuses the composer; it never sends. On answers that carry a native message ID, the menu also offers <strong>Thumbs up</strong>, <strong>Thumbs down</strong>, <strong>Heart</strong>, <strong>Celebrate</strong> and <strong>Comment on message</strong>.</p>
+      <p>These are conversational. Adding one sends an ordinary user turn that carries the exact message ID and a readable excerpt of up to 4,000 characters. They are not model evaluations and they do not authorise anything. The backend saves accepted marks, so they survive reopening and agree between desktop and phone. A mark means the host accepted the action, not that the model understood it; removing one sends another turn and cannot erase what the agent already received.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Images and long pastes</h2>
+      <p>Paste a PNG, JPEG, GIF or WebP into the composer to preview it, and remove it with the close button if you change your mind. An image can be sent without text. The composer refuses images when the connected agent did not advertise image prompts, or when the pasted images exceed 10 MiB in total. Pastes longer than 200 words appear as a numbered <code>[Pasted text #… +N words]</code> placeholder.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>A master prompt, and a clear that clears</h2>
+      <p>Settings &gt; AI &gt; AI Chat &gt; Chat behavior has a multiline <strong>Master prompt</strong>. It adds your instructions to new conversations, including ones from <strong>New chat tab</strong>, without replacing TUIC’s launch rules. The limit is 8,192 UTF-8 bytes. Existing conversations keep the instructions they started with. Do not store secrets in it.</p>
+      <p><code>/clear</code> now does what it says: it starts a fresh agent context, the same as <strong>Fresh start</strong> in the context popup, without deleting the old conversation. Earlier messages stay above a timestamped divider for reference, and they are not sent to the new session. It is unavailable until the current turn, including a paused one, has finished. Separately, Cmd/Ctrl+K only clears the local view; a notice confirms that saved history and agent context are unchanged.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Honest status</h2>
+      <p>A message you send appears at once in a gray bubble with <strong>Sending…</strong> below, even while another turn runs. It takes the normal sent colour only when ego confirms that specific submission. If the submission fails, the bubble says <strong>Send failed</strong>. After you stop a turn, the transcript shows <strong>Stopping…</strong> until the agent settles it. While ego waits to retry a provider request, you see the cause, the attempt number and a live countdown, with <strong>Retry now</strong> to skip the wait.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <ul>
+        <li>Fork needs an ego that advertises message-point forks; other agents do not get the button.</li>
+        <li>Messages without a native ID have Copy and Quote reply, but no reactions or comments, and the answer that is still streaming cannot receive one.</li>
+        <li>The master prompt applies to AI Chat only. Smart Prompts, PR reviews, changelog generation and story drafting do not use it.</li>
+      </ul>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Everything above is described in the <a href="https://tuicommander.com/docs/user-guide/ai-chat.html">AI Chat guide</a>. If you want to read an agent that already runs in a terminal, rather than talk to TUIC’s own, see <a href="/blog/cli-or-chat.html">CLI or Chat</a>.</p>
+    </div>
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

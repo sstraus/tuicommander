@@ -94,7 +94,7 @@ export function useCommandPaletteActions(options: CommandPaletteActionOptions): 
 			},
 			{
 				id: "reset-panel-sizes",
-				label: "Reset Panel Sizes",
+				label: "Unsplit Panes / Reset Panel Sizes",
 				category: "Application",
 				keybinding: "",
 				execute: () => options.splitPanes.resetLayout(),
@@ -123,7 +123,6 @@ export function useCommandPaletteActions(options: CommandPaletteActionOptions): 
 		);
 
 		for (const plugin of pluginStore.state.plugins) {
-			if (plugin.builtIn) continue;
 			const name = plugin.manifest?.name ?? plugin.id;
 			entries.push({
 				id: `toggle-plugin:${plugin.id}`,

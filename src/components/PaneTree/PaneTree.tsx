@@ -1,6 +1,5 @@
 import { type Component, createMemo, createSignal, For, lazy, Match, Show, Suspense, Switch } from "solid-js";
 import { initMouseDrag } from "../../hooks/useMouseDrag";
-import { invoke } from "../../invoke";
 import { diffTabsStore } from "../../stores/diffTabs";
 import { findPaneGroupAtPoint } from "../../stores/dragDrop";
 import { editorTabsStore } from "../../stores/editorTabs";
@@ -21,6 +20,7 @@ import { uiStore } from "../../stores/ui";
 import { markdownDocumentPanelId } from "../../utils/markdownDocumentPanelId";
 import { pathBasename } from "../../utils/pathUtils";
 import { getRepoColor } from "../../utils/repoColor";
+import { CodeEditorTabHost } from "../CodeEditorPanel/CodeEditorTabHost";
 import { ContextMenu, type ContextMenuItem, createContextMenu } from "../ContextMenu/ContextMenu";
 import { GlobeIcon } from "../GlobeIcon";
 import { MdTabContent } from "../shared/MdTabContent";
@@ -28,9 +28,6 @@ import { Terminal } from "../Terminal";
 import { applyEdgeDrop, edgeDropTargetAt, hideEdgeDropPreview, showEdgeDropPreview } from "./paneEdgeDrop";
 import "./PaneTree.css";
 
-const CodeEditorTab = lazy(() =>
-	import("../CodeEditorPanel/CodeEditorTab").then((module) => ({ default: module.CodeEditorTab })),
-);
 const DiffTab = lazy(() => import("../DiffTab/DiffTab").then((module) => ({ default: module.DiffTab })));
 
 // ---- PaneNodeView: recursive tree renderer ----
@@ -246,12 +243,6 @@ const PaneGroupView: Component<{
 					label: isGlobal ? "Remove from Global Workspace" : "Promote to Global Workspace",
 					action: () => globalWorkspaceStore.togglePromote(id),
 				},
-				{
-					label: "Toggle AI Suggestions",
-					action: () => {
-						invoke("toggle_ai_suggestions", { sessionId: id });
-					},
-				},
 			);
 		}
 		return items;
@@ -302,19 +293,12 @@ const PaneGroupView: Component<{
 											const targetGroup = findPaneGroupAtPoint(x, y);
 											if (targetGroup && targetGroup !== props.groupId) {
 												paneLayoutStore.moveTab(props.groupId, targetGroup, tab.id);
-												const srcGroup = paneLayoutStore.state.groups[props.groupId];
-												if (srcGroup && srcGroup.tabs.length === 0) {
-													paneLayoutStore.reset();
-												} else {
-													paneLayoutStore.setActiveGroup(targetGroup);
-												}
+												paneLayoutStore.closePaneIfEmpty(props.groupId);
+												paneLayoutStore.setActiveGroup(targetGroup);
 											} else if (!targetGroup) {
 												// Dropped outside split area — detach
 												paneLayoutStore.removeTab(props.groupId, tab.id);
-												const groups = Object.values(paneLayoutStore.state.groups);
-												if (groups.some((g) => g.tabs.length === 0)) {
-													paneLayoutStore.reset();
-												}
+												paneLayoutStore.closePaneIfEmpty(props.groupId);
 											}
 										},
 									});
@@ -467,9 +451,9 @@ const TerminalPane: Component<{
 		<Show when={terminal()}>
 			<Terminal
 				id={props.tabId}
+				paneHosted
 				cwd={terminal()?.cwd || null}
 				onFocus={props.onFocus}
-				onSessionCreated={() => {}}
 				onOpenFilePath={props.onOpenFilePath}
 				metaHotkeys={metaHotkeys()}
 				onCwdChange={props.onCwdChange}
@@ -512,17 +496,16 @@ const EditorPane: Component<{ tabId: string; onClose: (id: string) => void }> = 
 	return (
 		<Show when={tab()}>
 			{(editTab) => (
-				<Suspense>
-					<CodeEditorTab
-						id={props.tabId}
-						repoPath={editTab().repoPath}
-						filePath={editTab().filePath}
-						initialLine={editTab().initialLine}
-						initialCol={editTab().initialCol}
-						externalEditable={editTab().externalEditable}
-						onClose={() => props.onClose(props.tabId)}
-					/>
-				</Suspense>
+				<CodeEditorTabHost
+					id={props.tabId}
+					repoPath={editTab().repoPath}
+					fsRoot={editTab().fsRoot}
+					filePath={editTab().filePath}
+					initialLine={editTab().initialLine}
+					initialCol={editTab().initialCol}
+					externalEditable={editTab().externalEditable}
+					onClose={() => props.onClose(props.tabId)}
+				/>
 			)}
 		</Show>
 	);

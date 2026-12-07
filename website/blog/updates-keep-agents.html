@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Updating the app without losing twelve agents — TUICommander Blog</title>
+  <meta name="description" content="After an update, TUICommander waits until no agent is busy, restarts, and resumes every agent session on every branch. Idle agents hibernate and background windows unload in the meantime." />
+
+  <meta property="og:title" content="Updating the app without losing twelve agents — TUICommander" />
+  <meta property="og:description" content="After an update, TUICommander waits until no agent is busy, restarts, and resumes every agent session on every branch. Idle agents hibernate and background windows unload in the meantime." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/updates-keep-agents.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-18">November 18, 2026</time>
+      <h1>Updating the app without losing twelve agents</h1>
+      <p class="blog-post-summary">After an update, TUICommander waits until no agent is busy, restarts, and resumes every agent session on every branch. Idle agents hibernate and background windows unload in the meantime.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>The update nobody wants to click</h2>
+      <p>A new version is ready, and a dozen agents are in the middle of something. Restarting the app ends their processes. Whatever they were doing is interrupted, and you spend the next ten minutes finding each session and resuming it by hand. So you postpone the update, and the postponed update becomes a month-old build.</p>
+      <p>We changed what “restart after update” means so that it is safe to do at any time.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Step one: wait for the agents</h2>
+      <p>After an update installs, the restart waits until no session is busy or awaiting input. The APP UPDATE notification offers <strong>Restart now</strong> together with the number of busy sessions, so you can still override the wait when you know better.</p>
+      <p>The behaviour is on by default. <strong>Settings → General → Updates → Wait for agents before restarting</strong> (<code>defer_update_relaunch</code>) turns it off.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Step two: every agent resumes, on every branch</h2>
+      <p>When the app comes back, every agent tab with a session the agent has confirmed resumes on its own. That includes every branch, not only the one you had selected.</p>
+      <p>The behaviour is on by default. <strong>Settings → General → Updates → Resume all agents after an update</strong> (<code>eager_resume_after_update</code>) turns it off. Tabs without a confirmed session keep the click-to-resume banner and you resume them with one click.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Fewer agents to resume: hibernation</h2>
+      <p>An agent sitting idle in a background tab still occupies a process. The backend checks unattended top-level agent tabs every five seconds, and by default hibernates an agent after 60 awake minutes of idleness (<code>agents.hibernate_idle_minutes</code>; zero disables the sweep). The default scope is <code>background_only</code>; <code>agents.hibernate_scope</code> set to <code>always</code> also allows the foreground tab. Both controls are in <strong>Settings → Agents</strong> in Expert Mode.</p>
+      <p>Hibernation needs an idle agent with a verified resume session in its saved profile. Plain shells and agents without a verifiable session stay live. These also prevent it: unread peer mail, pending commands or background work, awaiting input, attached readers, keep-open tabs and open automation runs. Sleep gaps longer than 30 seconds do not advance the idle clock.</p>
+      <p>Opening the tab, typing into it or sending it peer mail wakes it through the same path as resume. If storage or resume verification fails, the live session is left alone.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>And when the window is hidden</h2>
+      <p>The same idea applies to the app’s own memory. Background desktop windows unload their WebView after a configurable awake delay (default 10 minutes, 0 disables) and reconnect their tabs when you show the window again. The Rust sessions keep running while it is unloaded, so agents keep working. Frontend plugins pause while the window is unloaded.</p>
+      <p>The <a href="/blog/auto-standby.html">auto-standby</a> post covers the neighbouring power-saving behaviour.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>What this does not do</h2>
+      <p>A session the agent never confirmed is not resumed automatically; it keeps the click-to-resume banner. Hibernation skips agents without a verifiable resume session. On macOS a restart after an update relaunches the app without taking focus.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Leave the two Updates settings on. Next time an update lands while agents work, you will see the busy count in the notification, and the restart will happen when they are done. Settings reference: <a href="https://tuicommander.com/docs/user-guide/settings.html">Settings guide</a>.</p>
+    </div>
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

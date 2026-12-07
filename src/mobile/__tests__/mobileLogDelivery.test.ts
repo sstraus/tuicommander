@@ -1,4 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
+
+vi.unmock("../../stores/appLogger");
+
 import { appLogger } from "../../stores/appLogger";
 import { rpc } from "../../transport";
 

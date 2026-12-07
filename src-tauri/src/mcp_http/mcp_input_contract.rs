@@ -72,6 +72,8 @@ pub(super) fn complete_schema(tool: &mut Value) {
                     "worktree_lifecycle",
                     "worktree_create",
                     "worktree_remove",
+                    "archived_list",
+                    "archived_remove",
                     "orphan_cleanup_answer",
                     "branch_delete",
                     "progress_list",
@@ -129,6 +131,32 @@ pub(super) fn complete_schema(tool: &mut Value) {
             conditions.push(json!({"if":{"properties":{"action":{"const":"tab"}},"required":["action"]},"then":{"oneOf":[{"required":["html"]},{"required":["url"]}]}}));
             conditions.push(json!({"if":{"properties":{"action":{"const":"confirm"}},"required":["action"]},"then":{"anyOf":[{"required":["title"]},{"required":["proposalId"]}]}}));
         }
+        "browser" => {
+            required(
+                &[
+                    "click",
+                    "fill",
+                    "hover",
+                    "focus",
+                    "check",
+                    "select_option",
+                    "upload",
+                    "text",
+                ],
+                &["ref"],
+            );
+            required(&["navigate", "open"], &["url"]);
+            required(&["select"], &["tab"]);
+            required(&["press"], &["key"]);
+            required(&["type", "insert_text"], &["text"]);
+            required(&["upload"], &["paths"]);
+            required(&["drag"], &["from", "to"]);
+            required(&["mouse"], &["x", "y"]);
+            conditions.push(json!({"if":{"properties":{"action":{"const":"viewport"}},"required":["action"]},"then":{"anyOf":[{"required":["reset"]},{"required":["width","height"]}]}}));
+            conditions.push(json!({"if":{"properties":{"action":{"const":"fill"}},"required":["action"]},"then":{"anyOf":[{"required":["value"]},{"required":["secret"]}]}}));
+            conditions.push(json!({"if":{"properties":{"action":{"const":"eval"}},"required":["action"]},"then":{"anyOf":[{"required":["function"]},{"required":["script"]}]}}));
+            conditions.push(json!({"if":{"properties":{"action":{"const":"wait"}},"required":["action"]},"then":{"anyOf":[{"required":["text"]},{"required":["url"]},{"required":["selector"]},{"required":["load"]}]}}));
+        }
         "voice" => required(&["speak"], &["text"]),
         "debug" => required(&["invoke_js"], &["script"]),
         "remote" => required(&["update"], &["confirmed_sessions", "expected_sha256"]),
@@ -140,7 +168,8 @@ pub(super) fn complete_schema(tool: &mut Value) {
     if matches!(name.as_str(), "session" | "agent") {
         for field in ["rows", "cols"] {
             schema["properties"][field]["minimum"] = json!(1);
-            schema["properties"][field]["maximum"] = json!(super::MAX_TERMINAL_DIMENSION);
+            schema["properties"][field]["maximum"] =
+                json!(crate::launch_service::validation::MAX_TERMINAL_DIMENSION);
         }
     }
     if name == "agent" {
@@ -547,9 +576,55 @@ fn semantic_violation(name: &str, args: &Value) -> Option<Value> {
     ))
 }
 
+/// One repairable sentence per violation. A failed `oneOf`/`anyOf` only says "not valid under any
+/// schema"; its constraint lists the alternatives, so name the required fields instead.
+fn violation_text(violation: &Value) -> String {
+    let path = violation["path"].as_str().unwrap_or("");
+    let alternatives = violation["constraint"].as_array().and_then(|options| {
+        options
+            .iter()
+            .map(|option| {
+                let required = option["required"].as_array()?;
+                let names: Vec<&str> = required.iter().filter_map(Value::as_str).collect();
+                // A tagged union names its branch by the `action` constant, so the
+                // caller reads `publish(id+expected_revision)`, not `action+id+...`.
+                if let Some(tag) = option["properties"]["action"]["const"].as_str() {
+                    let fields: Vec<&str> =
+                        names.into_iter().filter(|name| *name != "action").collect();
+                    return Some(if fields.is_empty() {
+                        tag.to_owned()
+                    } else {
+                        format!("{tag}({})", fields.join("+"))
+                    });
+                }
+                (!names.is_empty()).then(|| names.join("+"))
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    let schema_path = violation["schema_path"].as_str().unwrap_or("");
+    let quantifier = if schema_path.ends_with("/oneOf") {
+        "exactly one"
+    } else if schema_path.ends_with("/anyOf") {
+        "at least one"
+    } else {
+        ""
+    };
+    let body = match alternatives {
+        Some(names) if !quantifier.is_empty() => {
+            format!("{quantifier} of {} is required", names.join(", "))
+        }
+        _ => violation["message"]
+            .as_str()
+            .unwrap_or("invalid arguments")
+            .to_owned(),
+    };
+    format!("{path}: {body}")
+}
+
 fn rejection(name: &str, violations: Vec<Value>) -> Value {
+    let summary: Vec<String> = violations.iter().take(8).map(violation_text).collect();
     json!({
-        "error": format!("{name}: {}: {}", violations[0]["path"].as_str().unwrap_or(""), violations[0]["message"].as_str().unwrap_or("invalid arguments")),
+        "error": format!("{name}: {}", summary.join("; ")),
         "code":"invalid_arguments", "effect":"not_started", "outcome":"rejected",
         "retryable":false, "repair":{"retry_after_correction":true}, "violations":violations
     })
@@ -579,6 +654,21 @@ mod tests {
             paths.iter().all(|path| path.len() <= "/input".len()),
             "{error}"
         );
+    }
+
+    /// Catches: an unknown nested action answered with `action, action, ...`, which names
+    /// no action the caller could send instead.
+    #[test]
+    fn unknown_nested_action_names_every_action_and_its_fields() {
+        let error = validate(
+            "workflow",
+            &json!({"action":"neutral","input":{"action":"help"}}),
+        )
+        .unwrap();
+        let text = error["error"].as_str().unwrap();
+        assert!(text.contains("list_runs,"), "{text}");
+        assert!(text.contains("publish(id+expected_revision)"), "{text}");
+        assert!(text.contains("start_pr_review(pull_request)"), "{text}");
     }
 
     /// Catches: a matched action whose own field is missing being reported as the generic union
@@ -686,3 +776,7 @@ mod tests {
         assert_eq!(error["retryable"], false);
     }
 }
+
+#[cfg(test)]
+#[path = "mcp_input_contract_rejection_tests.rs"]
+mod rejection_tests;

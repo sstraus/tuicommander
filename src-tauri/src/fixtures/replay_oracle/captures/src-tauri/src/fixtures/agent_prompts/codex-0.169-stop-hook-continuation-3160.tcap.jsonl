@@ -1,0 +1,21 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/codex-0.169-stop-hook-continuation-3160.tcap","agent":"codex","geometry":[41,128]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":2,"event":{"type":"shell-state","state":"busy","agent_type":"codex"}}
+{"record":2,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":27,"event":{"type":"shell-state","state":"idle","agent_type":"codex"}}
+{"record":27,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":27,"state":{"shell":2,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":34,"event":{"type":"shell-state","state":"busy","agent_type":"codex"}}
+{"record":34,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":34,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":51,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":57,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":65,"event":{"type":"status-line","task_name":"Working","full_line":"• Working (0s • esc to interrupt)","time_info":"0s","token_info":null,"_turn_epoch":0}}
+{"record":109,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":354,"event":{"type":"user-input","content":"","line":22,"_turn_epoch":0}}
+{"record":645,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":709,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":1341,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":1376,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":1381,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"ring_len":47635}

@@ -1,21 +1,9 @@
 import { createEffect, on } from "solid-js";
-import { activityStore } from "../stores/activityStore";
 import { repositoriesStore } from "../stores/repositories";
 import { terminalsStore } from "../stores/terminals";
 
-/** Synchronizes active-terminal context with activity and repository state. */
+/** Synchronizes active-terminal context with repository state. */
 export function useActiveTerminalSync(): void {
-	createEffect(
-		on(
-			() => terminalsStore.state.activeId,
-			(id) => {
-				if (!id) return;
-				activityStore.dismissItem(`terminal-done-${id}`);
-			},
-			{ defer: true },
-		),
-	);
-
 	createEffect(
 		on(
 			() => terminalsStore.state.activeId,

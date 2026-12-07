@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Configure MCP servers once: the MCP proxy hub — TUICommander Blog</title>
+  <meta name="description" content="Add an MCP server to TUICommander once and every agent you run reaches its tools through a single /mcp endpoint. No more copying the same config into each client." />
+
+  <meta property="og:title" content="Configure MCP servers once: the MCP proxy hub — TUICommander" />
+  <meta property="og:description" content="Add an MCP server to TUICommander once and every agent you run reaches its tools through a single /mcp endpoint. No more copying the same config into each client." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/mcp-proxy-hub.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-10-28">October 28, 2026</time>
+      <h1>Configure MCP servers once: the MCP proxy hub</h1>
+      <p class="blog-post-summary">Add an MCP server to TUICommander once and every agent you run reaches its tools through a single /mcp endpoint. No more copying the same config into each client.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>The same server, configured four times</h2>
+      <p>You add a GitHub MCP server to Claude Code. A week later you add it to Codex, and again to your editor. Each client has its own config file, its own syntax and its own place for tokens. When a token changes, you edit three files.</p>
+      <p>We wanted one place for this. TUICommander already runs a local MCP endpoint for its own tools, so we made it a proxy as well.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>One endpoint, every upstream</h2>
+      <p>You configure upstream servers in TUICommander. Your AI clients connect to TUICommander's single <code>/mcp</code> endpoint and see every upstream tool there.</p>
+      <pre><code>Claude Code ──┐
+Codex ────────┼──▶  TUICommander /mcp  ──┬──▶ GitHub MCP
+Your editor ──┘                           ├──▶ Filesystem MCP
+                                          └──▶ Any MCP server</code></pre>
+      <p>A tool call arrives, TUICommander routes it to the right upstream and returns the result. Upstream tools carry the server name as a prefix: <code>search_code</code> from an upstream called <code>github</code> becomes <code>github__search_code</code>, so two servers can never clash.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Adding a server</h2>
+      <p>Open <strong>Settings &gt; MCP &gt; Upstream MCP Servers</strong> and click <strong>+</strong>. There are two kinds:</p>
+      <ul><li><strong>HTTP</strong> for servers with a Streamable HTTP endpoint. You give a name, a URL (<code>http://</code> or <code>https://</code>) and a timeout in seconds; 0 means no timeout.</li><li><strong>Stdio</strong> for local servers, such as an npm package. You give a command, arguments and optional environment variables.</li></ul>
+      <p>Names may use lowercase letters, digits, hyphens and underscores. Click <strong>Save</strong> and TUICommander connects at once. No restart.</p>
+      <figure class="blog-figure"><img src="/shots/e-mcp.webp" alt="The MCP page of Settings listing upstream servers with their status, tool count and call count" width="2000" height="1181" loading="lazy" /><figcaption>Settings &gt; MCP: each upstream shows its status, how many tools it exposes and its call and error counts.</figcaption></figure>
+    </div>
+
+    <div class="blog-section">
+      <h2>Tokens stay out of config files</h2>
+      <p>For an HTTP upstream that needs a Bearer token, click the key icon next to the server and enter it. The token goes to the OS keyring (Keychain on macOS, Credential Manager on Windows). The upstream config file, <code>mcp-upstreams.json</code>, holds the server name only. If you rename a server, enter the token again: the keyring lookup uses the name.</p>
+      <p>Upstreams that use OAuth show <strong>Authorize</strong> when consent is needed. TUICommander shows a confirmation that names the authorization server before it opens your browser.</p>
+      <p>Stdio servers start with a sanitized environment. Your shell secrets, such as <code>ANTHROPIC_API_KEY</code>, are not passed down. Only <code>PATH</code>, <code>HOME</code>, <code>USER</code>, <code>LANG</code>, <code>LC_ALL</code>, <code>TMPDIR</code>, <code>TEMP</code>, <code>TMP</code>, <code>SHELL</code> and <code>TERM</code> go through. Anything else you add in the <strong>Env</strong> field.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Filtering, health and reloads</h2>
+      <p>Not every tool should reach every agent. Each upstream can have a filter, either an allow list or a deny list. Patterns match an exact name or a trailing <code>*</code> prefix:</p>
+      <pre><code>Mode: deny
+Patterns: delete_*, rm, drop_*, exec_*</code></pre>
+      <p>TUICommander probes every <code>Ready</code> upstream every 60 seconds. If an upstream fails 3 times in a row, a circuit breaker stops requests to it and retries with exponential backoff, from 1 second up to 60. After 10 retry cycles without recovery the server is marked <strong>Failed</strong>, and you click <strong>Reconnect</strong>.</p>
+      <p>Changes are hot-reloaded. TUICommander compares the new list with the old one and reconnects only the servers that changed. Servers you did not touch keep their connection.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Fewer tokens for tool lists</h2>
+      <p>Many upstreams mean many tool definitions in the agent's context. An expert setting, <strong>Collapse tools</strong>, replaces the full list with three meta-tools: <code>search_tools</code>, <code>get_tool_schema</code> and <code>call_tool</code>. Our changelog records the effect as a drop from about 35k tokens of MCP context to about 500. The agent looks a tool up when it needs it.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <p>An HTTP URL that points back at TUICommander's own MCP port is rejected as a circular proxy. Only <code>http://</code> and <code>https://</code> schemes are accepted. A stdio server cannot be respawned more than once every 5 seconds; a call inside that window fails with <code>respawning too fast</code>.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Add one upstream, point an agent at it, and look for the prefixed tools. The full walkthrough, with filesystem and remote HTTP examples and troubleshooting, is in the <a href="https://tuicommander.com/docs/user-guide/mcp-proxy.html">MCP Proxy Hub guide</a>. How the bridge reaches your agents in the first place is the subject of <a href="/blog/zero-config-agents.html">Zero-config agents</a>.</p>
+    </div>
+
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

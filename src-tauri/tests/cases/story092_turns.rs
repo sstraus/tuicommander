@@ -11,7 +11,7 @@
 //! reports it in the order it happened, does not invent an ending, and does not
 //! quietly send content the agent said it cannot read.
 
-use agent_client_protocol::schema::v1;
+use tuicommander_lib::acp::schema as acp;
 use tuicommander_lib::acp::{
     AcpAttachKind, AcpAttachmentState, AcpChatActivityState, AcpClientErrorCode, AcpClientEvent,
     AcpDetachKind, AcpOperation, AcpTurnState,
@@ -24,7 +24,7 @@ use acp_support::{Fixture, authority, chunk, text, until, until_settled};
 const SESSION: &str = "01932d5e-0000-7000-8000-0000000000aa";
 
 #[tokio::test]
-async fn a_turn_streams_its_updates_in_wire_order_and_settles_on_its_response() {
+async fn a_turn_streams_its_updates_in_wire_order_and_settles_on_idle() {
     let fixture = Fixture::with("prompt-turn");
     let connection = fixture.connect().await;
     let session = fixture
@@ -64,15 +64,19 @@ async fn a_turn_streams_its_updates_in_wire_order_and_settles_on_its_response() 
 
     // Chunks arrive in the order the agent wrote them, not the order they were
     // convenient to process in.
+    // Recorded from ego counting to 30 in eight chunks.
     let chunks: Vec<_> = seen.iter().filter_map(chunk).collect();
-    assert_eq!(chunks, vec!["one".to_owned(), "two".to_owned()]);
+    assert_eq!(chunks.len(), 8, "{chunks:?}");
+    let numbers: Vec<_> = chunks.concat().lines().map(str::to_owned).collect();
+    let expected: Vec<_> = (1..=30).map(|n| n.to_string()).collect();
+    assert_eq!(numbers, expected);
 
     let AcpClientEvent::TurnSettled { stop_reason, .. } =
         seen.last().expect("something was seen").event.clone()
     else {
         panic!("the last event settles the turn: {seen:?}");
     };
-    assert_eq!(stop_reason, v1::StopReason::EndTurn);
+    assert_eq!(stop_reason, acp::StopReason::EndTurn);
 
     // Sequence numbers are dense and increasing, which is what lets a host
     // resume where it left off and know it missed nothing.
@@ -82,7 +86,37 @@ async fn a_turn_streams_its_updates_in_wire_order_and_settles_on_its_response() 
         "sequences are not contiguous: {sequences:?}"
     );
 
+    // The settlement is followed by the chat's activity going idle
+    // (#2637-c6d3). The prompt answer may still trail it: v2 does not order the
+    // answer against the updates, so it is read here too and nothing else is.
+    let accepted = |events: &[tuicommander_lib::acp::AcpEventEnvelope]| {
+        events
+            .iter()
+            .any(|event| matches!(event.event, AcpClientEvent::PromptAccepted { .. }))
+    };
+    let mut tail = Vec::new();
+    while !tail
+        .iter()
+        .any(|event: &tuicommander_lib::acp::AcpEventEnvelope| {
+            matches!(event.event, AcpClientEvent::ActivityChanged { .. })
+        })
+        || !(accepted(&seen) || accepted(&tail))
+    {
+        tail.extend(until(&mut stream, |_| true).await);
+    }
+    for event in &tail {
+        match &event.event {
+            AcpClientEvent::ActivityChanged { activity } => {
+                assert_eq!(activity.state, AcpChatActivityState::Idle);
+            }
+            AcpClientEvent::PromptAccepted { .. } => {}
+            other => panic!("only the activity change and the prompt answer follow: {other:?}"),
+        }
+    }
+    assert_eq!(tail[0].sequence, *sequences.last().unwrap() + 1);
+
     let snapshot = fixture.manager.snapshot(connection.connection_id).unwrap();
+    assert_eq!(snapshot.latest_sequence, tail.last().unwrap().sequence);
     let attachment = &snapshot.attachments[0];
     assert_eq!(attachment.state, AcpAttachmentState::Idle);
     let turn = attachment
@@ -90,22 +124,7 @@ async fn a_turn_streams_its_updates_in_wire_order_and_settles_on_its_response() 
         .as_ref()
         .expect("the turn is recorded");
     assert_eq!(turn.state, AcpTurnState::Settled);
-    assert_eq!(turn.stop_reason, Some(v1::StopReason::EndTurn));
-    // The settlement is followed by exactly one more event: the chat's activity
-    // going idle (#2637-c6d3). It is the newest thing the journal holds.
-    let after = until(&mut stream, |event| {
-        matches!(event, AcpClientEvent::ActivityChanged { .. })
-    })
-    .await;
-    let [idle] = after.as_slice() else {
-        panic!("only the activity change follows the settlement: {after:?}");
-    };
-    let AcpClientEvent::ActivityChanged { activity } = &idle.event else {
-        unreachable!()
-    };
-    assert_eq!(activity.state, AcpChatActivityState::Idle);
-    assert_eq!(idle.sequence, *sequences.last().unwrap() + 1);
-    assert_eq!(snapshot.latest_sequence, idle.sequence);
+    assert_eq!(turn.stop_reason, Some(acp::StopReason::EndTurn));
 
     fixture
         .manager
@@ -160,13 +179,13 @@ async fn a_session_takes_a_second_turn_once_the_first_one_has_settled() {
     let seen = until_settled(&mut stream).await;
     assert_eq!(seen.iter().filter_map(chunk).collect::<Vec<_>>(), ["two"]);
 
-    // The second turn ends on its own answer, not on a repeat of the first.
+    // The second turn ends on its own idle, not on a repeat of the first.
     let settled = seen.last().expect("something was seen");
     assert_eq!(settled.turn_id, Some(second));
     let AcpClientEvent::TurnSettled { stop_reason, .. } = settled.event.clone() else {
         panic!("the last event settles the turn: {seen:?}");
     };
-    assert_eq!(stop_reason, v1::StopReason::MaxTokens);
+    assert_eq!(stop_reason, acp::StopReason::EndTurn);
 
     let snapshot = fixture.manager.snapshot(connection.connection_id).unwrap();
     let turn = snapshot.attachments[0]
@@ -174,7 +193,7 @@ async fn a_session_takes_a_second_turn_once_the_first_one_has_settled() {
         .as_ref()
         .expect("the turn is recorded");
     assert_eq!(turn.turn_id, second);
-    assert_eq!(turn.stop_reason, Some(v1::StopReason::MaxTokens));
+    assert_eq!(turn.stop_reason, Some(acp::StopReason::EndTurn));
 
     fixture
         .manager
@@ -183,15 +202,16 @@ async fn a_session_takes_a_second_turn_once_the_first_one_has_settled() {
         .unwrap();
 }
 
-/// An answer to a turn the session no longer has is dropped.
+/// A session closed mid-turn ends that turn, and the resumed session's next
+/// turn ends only on its own idle.
 ///
-/// Closing a session with a prompt outstanding leaves an answer with nowhere to
-/// land. Loading the session again gives it somewhere that merely looks right:
-/// the same id, a fresh attachment, possibly a turn of its own. Applying the
-/// old answer there would end a turn the agent has not finished, on a stop
-/// reason it gave for something else entirely.
+/// ego cancels the running turn when the session is closed and says so with an
+/// idle `cancelled` before it answers the close. Resuming then sends an idle
+/// snapshot with no stop reason. Taking that snapshot as the end of the next
+/// turn, or the old turn's ending as the new one's, would end a turn the agent
+/// has not finished.
 #[tokio::test]
-async fn an_answer_to_a_turn_the_session_no_longer_has_is_dropped() {
+async fn a_closed_turn_ends_cancelled_and_the_resumed_turn_ends_on_its_own_idle() {
     let fixture = Fixture::with("prompt-stale-response");
     let connection = fixture.connect().await;
     let session = fixture
@@ -247,18 +267,26 @@ async fn an_answer_to_a_turn_the_session_no_longer_has_is_dropped() {
         .await
         .expect("the prompt the reloaded session does run");
 
-    let seen = until_settled(&mut stream).await;
+    let mut seen = until_settled(&mut stream).await;
+    let closed = seen.last().expect("something was seen");
+    assert_eq!(closed.turn_id, Some(stale), "{seen:?}");
+    assert!(matches!(
+        &closed.event,
+        AcpClientEvent::TurnSettled {
+            stop_reason: acp::StopReason::Cancelled,
+            ..
+        }
+    ));
+    seen = until_settled(&mut stream).await;
     let settled = seen.last().expect("something was seen");
-    assert_eq!(
-        settled.turn_id,
-        Some(fresh),
-        "the first settlement belongs to the live turn: {seen:?}"
-    );
-    assert!(
-        !seen.iter().any(|event| event.turn_id == Some(stale)
-            && matches!(event.event, AcpClientEvent::TurnSettled { .. })),
-        "an answer to the closed session's turn was applied: {seen:?}"
-    );
+    assert_eq!(settled.turn_id, Some(fresh), "{seen:?}");
+    assert!(matches!(
+        &settled.event,
+        AcpClientEvent::TurnSettled {
+            stop_reason: acp::StopReason::EndTurn,
+            ..
+        }
+    ));
     assert_eq!(seen.iter().filter_map(chunk).collect::<Vec<_>>(), ["fresh"]);
 
     fixture
@@ -275,7 +303,7 @@ async fn an_answer_to_a_turn_the_session_no_longer_has_is_dropped() {
 /// ending the agent never gave — including on the race where the turn had
 /// already finished its own way.
 #[tokio::test]
-async fn a_cancel_reaches_a_running_turn_and_the_response_still_settles_it() {
+async fn a_cancel_reaches_a_running_turn_and_the_idle_still_settles_it() {
     let fixture = Fixture::with("prompt-cancel");
     let connection = fixture.connect().await;
     let session = fixture
@@ -309,17 +337,33 @@ async fn a_cancel_reaches_a_running_turn_and_the_response_still_settles_it() {
 
     let seen = until_settled(&mut stream).await;
 
-    // Both chunks are kept: the one before the cancel and the one the agent
-    // sent after it, which is still part of what the turn produced.
+    // The chunk streamed before the cancel stays, and so does the whole
+    // message the agent sent after it, which is still part of the turn.
     let chunks: Vec<_> = seen.iter().filter_map(chunk).collect();
-    assert_eq!(chunks, vec!["before".to_owned(), "after".to_owned()]);
+    assert_eq!(chunks, vec!["1\n2\n3\n4".to_owned()]);
+    let cancel_sent = seen
+        .iter()
+        .position(|event| {
+            matches!(
+                event.event,
+                AcpClientEvent::AttachmentState {
+                    state: AcpAttachmentState::Cancelling
+                }
+            )
+        })
+        .expect("the cancel was recorded");
+    assert!(seen[cancel_sent..].iter().any(|event| matches!(
+        &event.event,
+        AcpClientEvent::SessionUpdate { update }
+            if matches!(**update, acp::SessionUpdate::AgentMessage(_))
+    )));
 
     let AcpClientEvent::TurnSettled { stop_reason, .. } =
         seen.last().expect("something was seen").event.clone()
     else {
         panic!("the last event settles the turn: {seen:?}");
     };
-    assert_eq!(stop_reason, v1::StopReason::Cancelled);
+    assert_eq!(stop_reason, acp::StopReason::Cancelled);
 
     let snapshot = fixture.manager.snapshot(connection.connection_id).unwrap();
     let turn = snapshot.attachments[0]
@@ -350,7 +394,7 @@ async fn a_prompt_carrying_unadvertised_content_never_reaches_the_agent() {
         .await
         .expect("session/new");
 
-    let audio = v1::ContentBlock::Audio(v1::AudioContent::new("...", "audio/wav"));
+    let audio = acp::ContentBlock::Audio(acp::AudioContent::new("...", "audio/wav"));
     let error = fixture
         .manager
         .prompt(
@@ -425,13 +469,13 @@ async fn a_prompt_for_an_unattached_session_is_not_found() {
         .manager
         .prompt(
             connection.connection_id,
-            v1::SessionId::new(SESSION),
+            acp::SessionId::new(SESSION),
             vec![text("hello")],
         )
         .await
         .expect_err("nothing is attached yet");
     assert_eq!(error.code, AcpClientErrorCode::NotFound);
-    assert_eq!(error.session_id, Some(v1::SessionId::new(SESSION)));
+    assert_eq!(error.session_id, Some(acp::SessionId::new(SESSION)));
 
     fixture
         .manager

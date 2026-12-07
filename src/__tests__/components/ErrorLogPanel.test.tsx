@@ -1,4 +1,8 @@
 import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
+
+// This subject observes real log entries, not only logging calls.
+vi.unmock("../../stores/appLogger");
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ErrorLogPanel } from "../../components/ErrorLogPanel/ErrorLogPanel";
 import { appLogger } from "../../stores/appLogger";

@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { CommandInput } from "../components/CommandInput";
 
 vi.mock("../../transport", () => ({
+	subscribeEvents: vi.fn(async () => () => {}),
 	buildHttpUrl: (path: string) => `http://localhost${path}`,
 	rpc: vi.fn(async () => undefined),
 	HttpRpcError: class extends Error {},

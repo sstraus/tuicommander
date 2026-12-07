@@ -1,9 +1,10 @@
-import { type Component, createEffect, createSignal, For, on, Show } from "solid-js";
+import { type Component, createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { useSmartPrompts } from "../../hooks/useSmartPrompts";
 import { invoke } from "../../invoke";
 import { appLogger } from "../../stores/appLogger";
 import { promptLibraryStore } from "../../stores/promptLibrary";
 import { repositoriesStore } from "../../stores/repositories";
+import { toastsStore } from "../../stores/toasts";
 import { cx } from "../../utils";
 import { ConfirmDialog } from "../ConfirmDialog/ConfirmDialog";
 import { Button } from "../ui/Button";
@@ -19,6 +20,7 @@ interface StashEntry {
 }
 
 export interface StashesTabProps {
+	onRetainChange?: (retain: boolean) => void;
 	repoPath: string | null;
 }
 
@@ -47,18 +49,48 @@ export const StashesTab: Component<StashesTabProps> = (props) => {
 	const [confirmTitle, setConfirmTitle] = createSignal("");
 	const [confirmMessage, setConfirmMessage] = createSignal("");
 	const [confirmAction, setConfirmAction] = createSignal<(() => void) | null>(null);
+	createEffect(() => props.onRetainChange?.(Boolean(confirmVisible() || busyRef())));
+	onCleanup(() => props.onRetainChange?.(false));
+
+	const [loadError, setLoadError] = createSignal<string | null>(null);
+	let fetchSeq = 0;
+	let fetchedRepo: string | null = null;
+
+	/** Drop the per-ref diff, check note and expansion of every ref whose stash changed.
+	 *  `stash@{n}` is positional: a pop, drop or push moves a different stash onto it. */
+	function pruneStaleRefs(next: StashEntry[], sameRepo: boolean) {
+		const nextHash = new Map(next.map((e) => [e.ref_name, e.hash]));
+		const prevHash = new Map(stashes().map((e) => [e.ref_name, e.hash]));
+		const stale = (ref: string) => !sameRepo || nextHash.get(ref) !== prevHash.get(ref);
+		const keep = <T,>(rec: Record<string, T>) =>
+			Object.fromEntries(Object.entries(rec).filter(([ref]) => ref === "" || !stale(ref)));
+		setDiffs(keep);
+		setDiffLoading(keep);
+		setCheckNotes(keep);
+		const expanded = expandedRef();
+		if (expanded && stale(expanded)) setExpandedRef(null);
+	}
 
 	async function fetchStashes(repoPath: string) {
-		if (stashes().length === 0) setLoading(true);
+		const seq = ++fetchSeq;
+		const sameRepo = fetchedRepo === repoPath;
+		if (!sameRepo || stashes().length === 0) setLoading(true);
+		let result: StashEntry[] = [];
+		let failure: string | null = null;
 		try {
-			const result = await invoke<StashEntry[]>("get_stash_list", { path: repoPath });
-			setStashes(result);
+			result = await invoke<StashEntry[]>("get_stash_list", { path: repoPath });
 		} catch (err) {
+			if (seq !== fetchSeq) return;
 			appLogger.warn("git", "Failed to load stash list", err);
-			setStashes([]);
-		} finally {
-			setLoading(false);
+			failure = String(err);
 		}
+		// A newer fetch (repo switch or git-state bump) owns the state now.
+		if (seq !== fetchSeq) return;
+		pruneStaleRefs(result, sameRepo);
+		fetchedRepo = repoPath;
+		setStashes(result);
+		setLoadError(failure);
+		setLoading(false);
 	}
 
 	// Re-fetch when the repo changes or its git state moves. The GIT revision,
@@ -87,6 +119,7 @@ export const StashesTab: Component<StashesTabProps> = (props) => {
 			await fetchStashes(repoPath);
 		} catch (err) {
 			appLogger.error("git", `${command} failed`, err);
+			toastsStore.add("Stash action failed", `${command}: ${String(err)}`, "error", true);
 		} finally {
 			setBusyRef(null);
 		}
@@ -215,7 +248,14 @@ export const StashesTab: Component<StashesTabProps> = (props) => {
 	return (
 		<div class={s.container} onKeyDown={handleListKeyDown} tabIndex={-1}>
 			<Show when={!loading()} fallback={<div class={s.empty}>Loading stashes...</div>}>
-				<Show when={stashes().length > 0} fallback={<div class={s.empty}>No stashes</div>}>
+				<Show
+					when={stashes().length > 0}
+					fallback={
+						<div class={s.empty} role={loadError() ? "alert" : undefined}>
+							{loadError() ? `Failed to load stashes: ${loadError()}` : "No stashes"}
+						</div>
+					}
+				>
 					<div class={s.scrollContainer}>
 						<div class={s.stashActions}>
 							<Button

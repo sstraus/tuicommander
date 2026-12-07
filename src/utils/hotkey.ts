@@ -108,11 +108,11 @@ function uiKeyToPluginKey(uiKey: string): string {
 	if (UI_KEY_TO_PLUGIN[uiKey]) return UI_KEY_TO_PLUGIN[uiKey];
 	// Single letter → "KeyA"
 	if (uiKey.length === 1 && /^[A-Z]$/i.test(uiKey)) return `Key${uiKey.toUpperCase()}`;
-	// Single digit → "Num0"
-	if (uiKey.length === 1 && /^[0-9]$/.test(uiKey)) return `Num${uiKey}`;
+	// Single digit → "Digit0" (KeyboardEvent.code; the numpad is "Numpad0")
+	if (uiKey.length === 1 && /^[0-9]$/.test(uiKey)) return `Digit${uiKey}`;
 	// Punctuation keys
 	const PUNCT: Record<string, string> = {
-		"`": "Grave",
+		"`": "Backquote",
 		"-": "Minus",
 		"=": "Equal",
 		"[": "BracketLeft",

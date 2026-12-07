@@ -44,11 +44,11 @@ def under_scratch(path):
 
 
 def recording_output(data):
-    if not data.startswith(b"TUICCAP2\n") or len(data) <= 13:
-        raise ValueError("promotion requires a nonempty TUICCAP2 recording")
+    if not data.startswith((b"TUICCAP2\n", b"TUICCAP3\n")) or len(data) <= 13:
+        raise ValueError("promotion requires a nonempty TUICCAP2/3 recording")
     cursor, records, output = 13, 0, []
     while cursor < len(data):
-        if len(data) - cursor < 13 or data[cursor] not in (0, 1):
+        if len(data) - cursor < 13 or data[cursor] not in (0, 1, 2):
             raise ValueError("truncated or invalid capture record")
         length = struct.unpack_from("<I", data, cursor + 9)[0]
         direction = data[cursor]

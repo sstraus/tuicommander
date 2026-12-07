@@ -50,6 +50,17 @@ pub(crate) struct PkceChallengePair {
     pub(crate) verifier: String,
 }
 
+/// Bound on one token-endpoint request. A refresh holds `refresh_lock`, so a
+/// stalled endpoint would otherwise block every request of the upstream.
+const TOKEN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn token_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(TOKEN_REQUEST_TIMEOUT)
+        .build()
+        .context("Failed to build token HTTP client")
+}
+
 fn pkce_s256(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
@@ -103,7 +114,7 @@ impl TokenManager {
         code_verifier: &str,
         redirect_uri: &str,
     ) -> Result<OAuthTokenSet> {
-        let http_client = reqwest::Client::new();
+        let http_client = token_http_client()?;
         let mut params = vec![
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -191,7 +202,7 @@ impl TokenManager {
             .ok_or_else(|| anyhow::anyhow!("Token expired and no refresh_token available"))?;
 
         // Still expired — perform refresh
-        let http_client = reqwest::Client::new();
+        let http_client = token_http_client()?;
         let mut params = vec![
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.as_str()),
@@ -735,6 +746,7 @@ mod tests {
     /// to the AS.
     #[tokio::test]
     async fn refresh_if_needed_renews_a_revoked_token_the_keyring_still_calls_valid() {
+        const REVOKED_TOKEN: &str = "fixture-stale";
         let mut server = mockito::Server::new_async().await;
         let mock = server
             .mock("POST", "/token")
@@ -758,7 +770,7 @@ mod tests {
 
         // What the keyring holds: the revoked token, with a far-future expiry.
         let stored = OAuthTokenSet {
-            access_token: "revoked-but-unexpired".into(),
+            access_token: REVOKED_TOKEN.into(),
             refresh_token: Some("rt".into()),
             expires_at: Some(i64::MAX / 2),
             token_endpoint: endpoint.clone(),
@@ -783,7 +795,7 @@ mod tests {
             None,
         );
         let refreshed = mgr
-            .refresh_after_rejection(&stored, "revoked-but-unexpired")
+            .refresh_after_rejection(&stored, REVOKED_TOKEN)
             .await
             .expect("refresh must reach the AS")
             .expect("a revoked token must yield a new one");
@@ -840,5 +852,41 @@ mod tests {
         assert_eq!(result.access_token, "rotated-by-a-peer");
 
         mock.assert_async().await;
+    }
+
+    // Catches: a token endpoint that accepts the connection and never answers
+    // blocks the refresh forever while `refresh_lock` is held (review #176).
+    #[tokio::test(start_paused = true)]
+    async fn refresh_if_needed_times_out_on_a_stalled_endpoint() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let _stall = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok(conn) = listener.accept().await {
+                held.push(conn);
+            }
+        });
+        let mgr = TokenManager::new(
+            "test-stalled-refresh".into(),
+            "https://api.example.com/mcp".into(),
+            "client".into(),
+            None,
+            endpoint.clone(),
+            None,
+        );
+        let expired = OAuthTokenSet {
+            access_token: "expired-at".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: Some(0),
+            token_endpoint: endpoint,
+            client_id: "client".into(),
+            client_secret: None,
+            scope: None,
+            resource: None,
+        };
+        let outcome =
+            tokio::time::timeout(TOKEN_REQUEST_TIMEOUT * 4, mgr.refresh_if_needed(&expired)).await;
+        assert!(outcome.expect("refresh never timed out").is_err());
+        assert!(mgr.refresh_lock.try_lock().is_ok());
     }
 }

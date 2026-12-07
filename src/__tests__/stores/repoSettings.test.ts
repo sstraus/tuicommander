@@ -148,6 +148,21 @@ describe("repoSettingsStore", () => {
 			});
 		});
 
+		// Catches: the first visit returning the plain object, so a page bound to it never re-rendered on updates (review #92).
+		it("returns the reactive store entry on the first visit", () => {
+			const seen: Array<string | null> = [];
+			const dispose = createRoot((stop) => {
+				const settings = store.getOrCreate("/repo", "my-repo");
+				createEffect(() => {
+					seen.push(settings.baseBranch);
+				});
+				return stop;
+			});
+			store.update("/repo", { baseBranch: "main" });
+			dispose();
+			expect(seen).toEqual([null, "main"]);
+		});
+
 		it("returns existing settings", () => {
 			testInScope(() => {
 				store.getOrCreate("/repo", "my-repo");
@@ -537,6 +552,18 @@ describe("repoSettingsStore", () => {
 					base: expect.anything(),
 					config: { repos: { "/repo": { path: "/repo", display_name: "my-repo", base_branch: "main" } } },
 				});
+			});
+		});
+
+		// Catches: deleting the only copy of the legacy settings after a failed backend save.
+		it("keeps the legacy localStorage copy when the backend save fails", async () => {
+			localStorage.setItem("tui-commander-repo-settings", JSON.stringify({ "/repo": { path: "/repo" } }));
+			mockInvoke.mockImplementation((cmd: string) =>
+				cmd === "save_repo_settings" ? Promise.reject(new Error("cas conflict")) : Promise.resolve({ repos: {} }),
+			);
+			await testInScopeAsync(async () => {
+				await store.hydrate();
+				expect(localStorage.getItem("tui-commander-repo-settings")).not.toBeNull();
 			});
 		});
 	});

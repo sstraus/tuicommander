@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { generateWorkspaceId, migrateActiveWorkspaceId, migrateRepoWorkspaces } from "../../stores/workspaceIdentity";
+import { migrateActiveWorkspaceId, migrateRepoWorkspaces } from "../../stores/workspaceIdentity";
 import type { SavedTerminal } from "../../types";
 import { compareBranches } from "../../utils/branchSort";
 import { joinPath } from "../../utils/pathUtils";
@@ -331,29 +331,5 @@ describe("migrateActiveWorkspaceId", () => {
 		// would index `workspaces` to undefined on every read.
 		const record = { ...legacyRepoRecord(), activeBranch: "deleted-elsewhere" };
 		expect(migrateActiveWorkspaceId(record)).toBeNull();
-	});
-});
-
-describe("generateWorkspaceId", () => {
-	it("produces a different id every time for the same branch", () => {
-		const ids = new Set(Array.from({ length: 50 }, () => generateWorkspaceId("feat/x", [])));
-		expect(ids.size).toBe(50);
-	});
-
-	it("sanitizes a branch name that would otherwise read as a path", () => {
-		const id = generateWorkspaceId("feat/shared-identity", []);
-		expect(id).not.toContain("/");
-		expect(id).toMatch(/^feat-shared-identity~[0-9a-f]{8}$/);
-	});
-
-	it("never collides with an id already in use", () => {
-		// Force the generator to notice a taken id rather than trusting randomness.
-		const taken: string[] = [];
-		for (let i = 0; i < 20; i++) taken.push(generateWorkspaceId("dup", taken));
-		expect(new Set(taken).size).toBe(20);
-	});
-
-	it("keeps a branch name that is already safe intact ahead of the suffix", () => {
-		expect(generateWorkspaceId("main", [])).toMatch(/^main~[0-9a-f]{8}$/);
 	});
 });

@@ -16,6 +16,7 @@
     "!vitest.config.ts",
     "!scripts/ts-mutants.mjs",
     "!scripts/build-stall-replay.mjs",
+    "!scripts/test-tmp-root.mjs",
     "!tsconfig.json",
     "!package.json"
   ],

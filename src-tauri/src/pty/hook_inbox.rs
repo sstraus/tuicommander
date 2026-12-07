@@ -203,10 +203,7 @@ pub(crate) fn deliver_hook_frames(
     let flush = std::mem::take(&mut processor.queued_idle_flush);
     drop(processor);
     // A hook event is agent activity even when the terminal stays silent.
-    let ended_stall = state.agent_reports.health.lock().restart(&session_id);
-    if ended_stall {
-        state.republish_session_state(&session_id);
-    }
+    crate::agent_health::restart_silence(state, &session_id);
     if flush {
         super::flush_pending_injections(state, &session_id);
     }

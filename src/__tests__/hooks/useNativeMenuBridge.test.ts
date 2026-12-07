@@ -39,7 +39,7 @@ import { invoke } from "../../invoke";
 
 vi.mock("../../menuDedup", () => ({ setLastMenuActionTime: mockSetLastMenuActionTime }));
 vi.mock("../../panelRouter", () => ({ togglePanel: mockTogglePanel }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { error: vi.fn(), warn: vi.fn() } }));
+
 vi.mock("../../stores/commandPalette", () => ({ commandPaletteStore: mockStores.commandPalette }));
 vi.mock("../../stores/diffTabs", () => ({ diffTabsStore: mockStores.diffTabs }));
 vi.mock("../../stores/errorLog", () => ({ errorLogStore: mockStores.errorLog }));

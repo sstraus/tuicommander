@@ -5,7 +5,6 @@ import { CommandPalette } from "./components/CommandPalette";
 import { urlPasteActions } from "./components/CommandPalette/urlPaste";
 import { createContextMenu } from "./components/ContextMenu";
 import { PanelOrchestrator } from "./components/PanelOrchestrator";
-import type { CleanupStep, StepId, StepStatus } from "./components/PostMergeCleanupDialog/PostMergeCleanupDialog";
 import { PromptDrawer } from "./components/PromptDrawer";
 import { PromptInspector } from "./components/PromptInspector/PromptInspector";
 import { PromptOverlay } from "./components/PromptOverlay";
@@ -17,7 +16,7 @@ import { TabBar } from "./components/TabBar";
 import { TerminalArea } from "./components/TerminalArea";
 import { Toolbar } from "./components/Toolbar";
 import { useOpenMarkdownPublication } from "./hooks/useOpenMarkdownPublication";
-import { executeCleanup } from "./hooks/usePostMergeCleanup";
+import { usePostMergeCleanup } from "./hooks/usePostMergeCleanup";
 import { registerTaskWorkspaceOpener } from "./services/taskNavigation";
 import { editorTabsStore } from "./stores/editorTabs";
 import { getAppTheme } from "./themes";
@@ -72,7 +71,6 @@ import { useTerminalContextMenus } from "./hooks/useTerminalContextMenus";
 import { useTerminalLifecycle } from "./hooks/useTerminalLifecycle";
 import { useTerminalReattachBridge } from "./hooks/useTerminalReattachBridge";
 import { useTerminalShellExit } from "./hooks/useTerminalShellExit";
-import { useWaitingItems } from "./hooks/useWaitingItems";
 import { useWorktreeConsolidation } from "./hooks/useWorktreeConsolidation";
 import { useWorktreeSwitchPrompt } from "./hooks/useWorktreeSwitchPrompt";
 import { t } from "./i18n";
@@ -119,7 +117,6 @@ import { worktreeManagerStore } from "./stores/worktreeManager";
 import { isTauri } from "./transport";
 import { openFileAction, openTerminalFilePath } from "./utils/filePreview";
 import { markdownDocumentPanelId } from "./utils/markdownDocumentPanelId";
-import { navigateToTerminal } from "./utils/navigateToTerminal";
 import { registerLinkConfirm } from "./utils/openUrl";
 import { initPaneTabAssignment } from "./utils/paneTabAssign";
 import { quickSwitcherHints } from "./utils/quickSwitcherHints";
@@ -359,45 +356,25 @@ const App: Component = () => {
 	});
 
 	// ── Post-merge worktree cleanup dialog state ──
-	const [worktreeCleanupExecuting, setWorktreeCleanupExecuting] = createSignal(false);
-	const [worktreeCleanupStepStatuses, setWorktreeCleanupStepStatuses] = createSignal<
-		Partial<Record<StepId, StepStatus>>
-	>({});
-	const [worktreeCleanupStepErrors, setWorktreeCleanupStepErrors] = createSignal<Partial<Record<StepId, string>>>({});
-	const [worktreeCleanupStepNotes, setWorktreeCleanupStepNotes] = createSignal<Partial<Record<StepId, string>>>({});
 	const [worktreeCleanupAction, setWorktreeCleanupAction] = createSignal<"archive" | "delete">("archive");
 
-	const handleWorktreeCleanupExecute = async (steps: CleanupStep[], options?: { unstash?: boolean }) => {
+	const {
+		executing: worktreeCleanupExecuting,
+		stepStatuses: worktreeCleanupStepStatuses,
+		stepErrors: worktreeCleanupStepErrors,
+		stepNotes: worktreeCleanupStepNotes,
+		execute: handleWorktreeCleanupExecute,
+	} = usePostMergeCleanup(() => {
 		const ctx = gitOps.mergePendingCtx();
-		if (!ctx) return;
-		setWorktreeCleanupExecuting(true);
-		setWorktreeCleanupStepStatuses({});
-		setWorktreeCleanupStepErrors({});
-		setWorktreeCleanupStepNotes({});
-		await executeCleanup({
-			repoPath: ctx.repoPath,
-			workspaceId: ctx.workspaceId,
-			branchName: ctx.branchName,
-			baseBranch: ctx.baseBranch,
-			steps: steps.map((s) => ({ id: s.id, checked: s.checked })),
-			worktreeAction: worktreeCleanupAction(),
-			worktreeDirty: ctx.worktreeDirty,
-			worktreeFingerprint: ctx.worktreeFingerprint,
-			unstash: options?.unstash,
-			onStepStart: (id) => setWorktreeCleanupStepStatuses((prev) => ({ ...prev, [id]: "running" as StepStatus })),
-			onStepDone: (id, result, error) => {
-				setWorktreeCleanupStepStatuses((prev) => ({ ...prev, [id]: result as StepStatus }));
-				if (error) setWorktreeCleanupStepErrors((prev) => ({ ...prev, [id]: error }));
-			},
-			onStepNote: (id, note) => setWorktreeCleanupStepNotes((prev) => ({ ...prev, [id]: note })),
-			closeTerminalsForBranch: gitOps.closeTerminalsForBranch,
-		});
-		// Brief delay so user sees final statuses
-		setTimeout(() => {
-			setWorktreeCleanupExecuting(false);
-			gitOps.dismissMergePending();
-		}, 600);
-	};
+		return ctx
+			? {
+					...ctx,
+					isCrossRepository: githubStore.getBranchPrData(ctx.repoPath, ctx.branchName)?.is_cross_repository,
+					worktreeAction: worktreeCleanupAction(),
+					closeTerminalsForBranch: gitOps.closeTerminalsForBranch,
+				}
+			: null;
+	}, gitOps.dismissMergePending);
 
 	const handleWorktreeCleanupSkip = () => {
 		gitOps.dismissMergePending();
@@ -449,9 +426,6 @@ const App: Component = () => {
 		closeTerminalsForBranch: gitOps.closeTerminalsForBranch,
 	});
 
-	// Notify manual checks once in the bell; clear them when resolved.
-	useWaitingItems();
-
 	// Register built-in activity sections for git and worktree notifications
 	activityStore.registerSection({ id: "terminals", label: "TERMINALS", priority: 10, canDismissAll: true });
 	activityStore.registerSection({
@@ -501,7 +475,7 @@ const App: Component = () => {
 
 	useTerminalShellExit(terminalLifecycle.closeTerminal);
 
-	useTerminalCompletionNotifications({ navigateToTerminal });
+	useTerminalCompletionNotifications();
 
 	const [promptInspectorSessionId, setPromptInspectorSessionId] = createSignal<string | null>(null);
 	const terminalContextMenus = useTerminalContextMenus({
@@ -526,7 +500,7 @@ const App: Component = () => {
 	};
 
 	/** Open a file path from terminal output — .md/.mdx in MD viewer, others in internal editor */
-	const handleOpenFilePath = (absolutePath: string, line?: number, col?: number) => {
+	const handleOpenFilePath = (absolutePath: string, line?: number, col?: number, openingRepoPath?: string) => {
 		// Scoped to the repo that owns the PATH. It used to relativize against the
 		// active worktree, so a path printed by an agent working in another repo
 		// opened as a tab filed under whichever repo the user happened to be on.
@@ -537,6 +511,7 @@ const App: Component = () => {
 			},
 			line,
 			col,
+			openingRepoPath,
 		);
 	};
 
@@ -861,7 +836,7 @@ const App: Component = () => {
 							getNewAgentMenuItems={() => {
 								const target = gitOps.resolveNewTabTarget();
 								if (!target) return [];
-								return terminalContextMenus.buildSidebarAgentMenuItems(target.repoPath, target.branchName, true);
+								return terminalContextMenus.buildNewTabAgentMenuItems(target.repoPath, target.branchName);
 							}}
 							onReorder={(from, to) => {
 								const activeRepo = repositoriesStore.getActive();
@@ -871,6 +846,7 @@ const App: Component = () => {
 							}}
 							onDetachTab={handleDetachTab}
 							onReattachTab={handleReattachTab}
+							onUnsplit={splitPanes.resetLayout}
 							onFocusDetachedTab={handleFocusDetachedTab}
 							getWorktreeTargets={gitOps.getWorktreeTargets}
 							onMoveToWorktree={gitOps.moveTerminalToWorktree}

@@ -65,6 +65,8 @@ vi.mock("../../stores/repositories", () => ({
 			staleTempCandidates: [] as Array<{ path: string; displayName: string }>,
 		},
 		getActive: mockGetActive,
+		getRevision: () => 0,
+		workspaceIdOnBranch: vi.fn(() => null),
 		getOrderedRepos: mockGetOrderedRepos,
 		reorderRepo: mockReorderRepo,
 		toggleExpanded: mockToggleExpanded,
@@ -101,7 +103,9 @@ vi.mock("../../stores/repoSettings", () => ({
 }));
 
 vi.mock("../../stores/terminals", () => ({
+	registerBlockFoldingGate: vi.fn(),
 	terminalsStore: {
+		getIds: vi.fn(() => []),
 		get: mockTerminalsGet,
 		getSubAgentTag: mockGetSubAgentTag,
 		isBusy: vi.fn(() => false),

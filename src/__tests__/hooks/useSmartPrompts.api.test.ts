@@ -9,14 +9,13 @@
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { invoke, settings, terminals, repositories, markAsUsed, writeClipboard, warn, toast } = vi.hoisted(() => ({
+const { invoke, settings, terminals, repositories, markAsUsed, writeClipboard, toast } = vi.hoisted(() => ({
 	invoke: vi.fn(),
 	settings: { configured: true },
 	terminals: { active: null as { id: string; cwd?: string; agentType?: string } | null },
 	repositories: { active: null as { path: string } | null },
 	markAsUsed: vi.fn(),
 	writeClipboard: vi.fn(async () => {}),
-	warn: vi.fn(),
 	toast: vi.fn(),
 }));
 
@@ -52,10 +51,6 @@ vi.mock("../../stores/agentConfigs", () => ({
 		getHeadlessTemplate: () => undefined,
 		getRunConfigs: () => [],
 	},
-}));
-
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { info: vi.fn(), warn, error: vi.fn(), debug: vi.fn() },
 }));
 
 vi.mock("../../utils/clipboard", () => ({ writeClipboard }));
