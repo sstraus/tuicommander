@@ -1,6 +1,19 @@
 name: Release
 
 on:
+  workflow_call:
+    inputs:
+      candidate:
+        description: Use candidate packaging when called by CI.
+        type: boolean
+        default: true
+      candidate_platform:
+        description: One desktop platform label from the release matrix.
+        type: string
+        required: true
+      candidate_release_id:
+        description: Numeric ID returned by candidate-draft.yml. If empty, packaging succeeds and draft attachment fails.
+        type: string
   workflow_dispatch:
   push:
     tags:
@@ -21,14 +34,14 @@ env:
   RUST_VERSION: "1.99.1"
 
 jobs:
-  build:
-    timeout-minutes: 90
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
+  select-platforms:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      platforms: ${{ steps.select.outputs.platforms }}
+    env:
+      DESKTOP_PLATFORMS: |
           - platform: macos-latest
             args: '--target aarch64-apple-darwin'
             label: macOS-ARM
@@ -47,6 +60,41 @@ jobs:
           - platform: windows-latest
             args: '--bundles nsis --features vulkan'
             label: Windows-x64
+    steps:
+      - name: Select desktop platforms
+        id: select
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          CANDIDATE_PLATFORM: ${{ inputs.candidate_platform }}
+        run: |
+          ruby -ryaml -rjson <<'RUBY' >> "$GITHUB_OUTPUT"
+          platforms = YAML.safe_load(ENV.fetch("DESKTOP_PLATFORMS"))
+          if ENV["CANDIDATE"] == "true"
+            unless ENV.fetch("GITHUB_REF").match?(%r{\Arefs/heads/release/2\.1\.4-candidate-[0-9]+\z}) &&
+                   %w[push workflow_dispatch].include?(ENV.fetch("GITHUB_EVENT_NAME"))
+              abort "Candidate packaging requires a v2.1.4 candidate branch run."
+            end
+            platforms.select! { |platform| platform.fetch("label") == ENV["CANDIDATE_PLATFORM"] }
+            abort "Unknown candidate platform." unless platforms.length == 1
+          elsif !ENV["CANDIDATE_PLATFORM"].to_s.empty?
+            abort "A platform selector requires candidate mode."
+          end
+          puts "platforms=#{JSON.generate(platforms)}"
+          RUBY
+
+  build:
+    # macOS needs more than 90m: nightly run 47104249889 spent 87m14s in Cargo
+    # alone (see docs/guides/ci.md "Nightly build limits").
+    timeout-minutes: ${{ matrix.platform == 'macos-latest' && 135 || 90 }}
+    permissions:
+      contents: write
+    needs: select-platforms
+    outputs:
+      candidate_artifact_id: ${{ steps.candidate-artifact.outputs.artifact-id }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select-platforms.outputs.platforms) }}
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -56,6 +104,8 @@ jobs:
           # they live in the `plugins` submodule. Without this the crate
           # cannot compile at all.
           submodules: recursive
+          ref: ${{ inputs.candidate && github.sha || '' }}
+          persist-credentials: ${{ !inputs.candidate }}
 
       # shell: bash — the Windows leg defaults to pwsh, where "$GITHUB_REF_NAME"
       # and "$GITHUB_OUTPUT" are unset PowerShell variables.
@@ -70,6 +120,23 @@ jobs:
         id: flags
         shell: bash
         run: bash scripts/release-flags.sh "$(jq -r '.version' src-tauri/tauri.conf.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Validate v2.1.4 release lane
+        shell: bash
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -er '.version' src-tauri/tauri.conf.json)
+          if [[ "$CANDIDATE" == true ]]; then
+            test "$version" = 2.1.4
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          elif [[ "$version" == 2.1.4 ]]; then
+            # A stable run must never adopt the candidate draft by tag name.
+            test "$GITHUB_REF" = refs/tags/v2.1.4
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+              jq -es 'add | all(.tag_name != "v2.1.4" or ((.body // "") | contains("<!-- tuic-candidate-sha:") | not))' >/dev/null
+          fi
 
       - name: Install Linux dependencies
         if: startsWith(matrix.platform, 'ubuntu-')
@@ -105,7 +172,7 @@ jobs:
       - name: Short CARGO_TARGET_DIR (Windows)
         if: matrix.platform == 'windows-latest'
         shell: bash
-        run: echo "CARGO_TARGET_DIR=C:/t" >> $GITHUB_ENV
+        run: echo "CARGO_TARGET_DIR=C:/t" >> "$GITHUB_ENV"
 
       # whisper-rs-sys adds every directory below its CMake build tree as a rustc
       # -L path. The Visual Studio generator of CMake 4.5 (3.29 does not) makes
@@ -128,10 +195,14 @@ jobs:
         if: matrix.platform == 'windows-latest'
         uses: lukka/get-cmake@latest
 
-      - name: Install LLVM 22 for bindgen (Windows)
+      # MSVC 14.52 (VS 18) rejects any Clang older than 22 with a static_assert
+      # (STL1000) in yvals_core.h, so bindgen's libclang parse of the
+      # webrtc-audio-processing headers fails. bindgen only reads declarations:
+      # use MSVC's documented opt-out for that check.
+      - name: Let bindgen parse the VS 18 STL (Windows)
         if: matrix.platform == 'windows-latest'
-        shell: pwsh
-        run: ./.github/scripts/install-ci-llvm.ps1
+        shell: bash
+        run: echo "BINDGEN_EXTRA_CLANG_ARGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v5
         with:
@@ -228,9 +299,14 @@ jobs:
 
           security set-key-partition-list -S apple-tool:,apple:,codesign: \
             -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          keychains=()
+          while IFS= read -r keychain; do
+            keychains+=("$keychain")
+          done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"([^"]+)"[[:space:]]*$/\1/')
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${keychains[@]}"
 
-          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep "Developer ID Application:" | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          IDENTITY="Developer ID Application: STEFANO STRAUS (J728B48HPY)"
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -F "$IDENTITY" >/dev/null
           echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
           echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
 
@@ -240,13 +316,15 @@ jobs:
           NOTARIZE_KEY_BASE64: ${{ secrets.NOTARIZE_KEY_BASE64 }}
           NOTARIZE_KEY_ID: ${{ secrets.NOTARIZE_KEY_ID }}
         run: |
+          test -n "$NOTARIZE_KEY_ID"
+          test -n "$NOTARIZE_KEY_BASE64"
           KEY_PATH="$RUNNER_TEMP/AuthKey_${NOTARIZE_KEY_ID}.p8"
           echo "$NOTARIZE_KEY_BASE64" | base64 --decode > "$KEY_PATH"
           echo "APPLE_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
 
       - uses: tauri-apps/tauri-action@v0
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ !inputs.candidate && secrets.GITHUB_TOKEN || '' }}
           # sccache
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
@@ -281,12 +359,12 @@ jobs:
           CMAKE_CXX_FLAGS: ${{ matrix.label == 'macOS-ARM' && '-march=armv8.4-a' || matrix.label == 'Linux-ARM64' && '-fPIC -march=armv8-a' || matrix.label == 'Linux-x64' && '-fPIC' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
         with:
           tauriScript: pnpm tauri
-          tagName: v__VERSION__
-          releaseName: 'TUICommander v__VERSION__'
+          tagName: ${{ !inputs.candidate && 'v__VERSION__' || '' }}
+          releaseName: ${{ !inputs.candidate && 'TUICommander v__VERSION__' || '' }}
           releaseBody: 'Download the appropriate installer for your platform.'
           releaseDraft: true
           prerelease: ${{ steps.flags.outputs.prerelease == 'true' }}
-          includeUpdaterJson: true
+          includeUpdaterJson: ${{ !inputs.candidate }}
           # tauri.conf.json enables the non-default dictation feature for bundles.
           args: ${{ matrix.args }}
 
@@ -306,10 +384,62 @@ jobs:
       - name: Verify native Linux desktop packages and publish checksums
         if: startsWith(matrix.label, 'Linux-')
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE: ${{ inputs.candidate }}
+          GH_TOKEN: ${{ !inputs.candidate && secrets.GITHUB_TOKEN || '' }}
         run: |
           bash scripts/check-linux-desktop-packages.sh src-tauri/target/release "${{ matrix.label }}"
-          gh release upload "v$(jq -r .version src-tauri/tauri.conf.json)" src-tauri/target/release/bundle/SHA256SUMS-${{ matrix.label }}.txt --clobber
+          if [[ "$CANDIDATE" != true ]]; then
+            gh release upload "v$(jq -r .version src-tauri/tauri.conf.json)" src-tauri/target/release/bundle/SHA256SUMS-${{ matrix.label }}.txt --clobber
+          fi
+
+      - name: Collect verified candidate installers and signatures
+        if: inputs.candidate
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.label }}
+        run: |
+          python - <<'PY'
+          import os
+          import shutil
+          from pathlib import Path
+
+          platform = os.environ["PLATFORM"]
+          target = Path(os.environ.get("CARGO_TARGET_DIR", "src-tauri/target"))
+          if platform == "macOS-ARM":
+              target /= "aarch64-apple-darwin"
+              patterns = ["dmg/*.dmg", "macos/*.app.tar.gz", "macos/*.app.tar.gz.sig"]
+          elif platform == "Windows-x64":
+              patterns = ["nsis/*.exe", "nsis/*.exe.sig"]
+          else:
+              patterns = ["deb/*.deb", "rpm/*.rpm", "appimage/*.AppImage",
+                          "appimage/*.AppImage.sig", f"SHA256SUMS-{platform}.txt"]
+
+          bundle = target / "release" / "bundle"
+          output = Path(os.environ["RUNNER_TEMP"]) / "candidate-assets"
+          output.mkdir()
+          for pattern in patterns:
+              matches = list(bundle.glob(pattern))
+              if len(matches) != 1 or not matches[0].is_file() or matches[0].stat().st_size == 0:
+                  raise SystemExit(f"Expected one nonempty candidate asset for {bundle / pattern}")
+              asset = matches[0]
+              shutil.copy2(asset, output / asset.name)
+
+          if platform.startswith("Linux-"):
+              for pattern in ("deb/*.deb.sig", "rpm/*.rpm.sig"):
+                  for signature in bundle.glob(pattern):
+                      if signature.is_file() and signature.stat().st_size:
+                          shutil.copy2(signature, output / signature.name)
+          PY
+
+      - name: Store candidate packages in Actions
+        id: candidate-artifact
+        if: inputs.candidate
+        uses: actions/upload-artifact@v6
+        with:
+          name: candidate-${{ github.sha }}-${{ matrix.label }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate-assets
+          if-no-files-found: error
+          compression-level: 0
 
       - name: Cleanup macOS keychain
         if: always() && startsWith(matrix.platform, 'macos-')
@@ -317,9 +447,118 @@ jobs:
           security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
           rm -f "$APPLE_API_KEY_PATH" 2>/dev/null || true
 
+  attach-candidate:
+    if: inputs.candidate
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download the exact build artifact from this run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.build.outputs.candidate_artifact_id }}
+          PLATFORM: ${{ inputs.candidate_platform }}
+          RELEASE_ID: ${{ inputs.candidate_release_id }}
+        run: |
+          if [[ ! "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::SHA-bound candidate draft unavailable. The platform build's Actions artifact is available."
+            exit 1
+          fi
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          endpoint="repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
+
+          # A failed-job rerun keeps the successful build's output, even when
+          # its artifact belongs to an earlier attempt of this same run.
+          digest=$(gh api "$endpoint" | jq -er \
+            --argjson id "$ARTIFACT_ID" --argjson run "$GITHUB_RUN_ID" \
+            --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg sha "$GITHUB_SHA" --arg prefix "candidate-$GITHUB_SHA-$PLATFORM-" '
+              select(.id == $id and .workflow_run.id == $run and
+                     .workflow_run.head_sha == $sha and .expired == false and .size_in_bytes > 0) |
+              select(.name | startswith($prefix)) |
+              (.name | ltrimstr($prefix) | select(test("^[1-9][0-9]*$")) | tonumber) as $built |
+              select($built <= $attempt) |
+              .digest | select(test("^sha256:[a-f0-9]{64}$")) | ltrimstr("sha256:")
+            ')
+          archive="$RUNNER_TEMP/candidate-assets.zip"
+          gh api "$endpoint/zip" > "$archive"
+          echo "$digest  $archive" | sha256sum --check --status
+          mkdir "$RUNNER_TEMP/candidate-assets"
+          unzip -q "$archive" -d "$RUNNER_TEMP/candidate-assets"
+
+      - name: Attach candidate packages to the SHA-bound draft
+        shell: bash
+        working-directory: ${{ runner.temp }}/candidate-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.candidate_release_id }}
+        run: |
+          endpoint="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
+          assert_draft() {
+            gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v2.1.4" |
+              jq -es 'add | all(.ref != "refs/tags/v2.1.4")' >/dev/null
+            local body="<!-- tuic-candidate-sha: $GITHUB_SHA -->"
+            if [[ "$GITHUB_REF" == refs/heads/release/2.1.4-candidate-9 ]]; then
+              body+=$'\n\n<!-- tuic-windows-assets: a40a66f309acde47c93af0d58af130267541154b / run 47928225202 attempt 2 -->'
+            fi
+            gh api "$endpoint" | jq -e --arg sha "$GITHUB_SHA" --arg body "$body" '
+              .draft and .prerelease and .tag_name == "v2.1.4" and .target_commitish == $sha and
+              .body == $body
+            ' >/dev/null
+          }
+
+          shopt -s nullglob dotglob
+          payload=(*)
+          if [[ "${#payload[@]}" -eq 0 ]]; then
+            echo "::error::Candidate payload is empty."
+            exit 1
+          fi
+          for asset in "${payload[@]}"; do
+            if [[ ! -f "$asset" || ! -s "$asset" || -L "$asset" ]]; then
+              echo "::error::Candidate payload contains an invalid file: $asset"
+              exit 1
+            fi
+          done
+
+          assert_draft
+          existing=$(gh api --paginate "$endpoint/assets?per_page=100" | jq -cs add)
+          pending=()
+          for asset in "${payload[@]}"; do
+            matches=$(jq -c --arg name "$asset" 'map(select(.name == $name))' <<< "$existing")
+            if [[ "$(jq length <<< "$matches")" == 0 ]]; then
+              pending+=("$asset")
+              continue
+            fi
+            digest=$(sha256sum < "$asset")
+            size=$(stat -c %s -- "$asset")
+            if ! jq -e --arg digest "sha256:${digest%% *}" --argjson size "$size" '
+              length == 1 and (.[0] | .state == "uploaded" and .digest == $digest and .size == $size)
+            ' <<< "$matches" >/dev/null; then
+              echo "::error::Existing draft asset differs from the verified payload: $asset"
+              exit 1
+            fi
+            echo "Draft already contains the verified asset: $asset"
+          done
+
+          for asset in "${pending[@]}"; do
+            assert_draft
+            encoded_name=$(jq -nr --arg name "$asset" '$name | @uri')
+            curl --fail-with-body --silent --show-error --request POST \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header "Content-Type: application/octet-stream" \
+              --upload-file "$asset" \
+              "https://uploads.github.com/$endpoint/assets?name=$encoded_name" |
+              jq -e --arg name "$asset" '.state == "uploaded" and .name == $name' >/dev/null
+          done
+
   remote-daemon:
     # tauri-action creates the draft at the end of the desktop build. Fast daemon
     # builds must not upload by tag before that release exists.
+    if: ${{ !inputs.candidate }}
     needs: build
     permissions:
       contents: write
@@ -327,6 +566,7 @@ jobs:
 
   finalize-release:
     timeout-minutes: 15
+    if: ${{ !inputs.candidate }}
     needs: [build, remote-daemon]
     runs-on: ubuntu-latest
     permissions:
@@ -470,3 +710,13 @@ jobs:
       prerelease: ${{ needs.finalize-release.outputs.prerelease == 'true' }}
     secrets:
       HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+  notify-discord:
+    # Same reason as notify-tap: a GITHUB_TOKEN publish emits no release.published event.
+    needs: finalize-release
+    uses: ./.github/workflows/notify-discord.yml
+    with:
+      tag: ${{ needs.finalize-release.outputs.tag }}
+      prerelease: ${{ needs.finalize-release.outputs.prerelease == 'true' }}
+    secrets:
+      DISCORD_CHANGELOG_WEBHOOK: ${{ secrets.DISCORD_CHANGELOG_WEBHOOK }}

@@ -151,3 +151,84 @@ pub(crate) fn snapshot_schema(kind: &str) -> Result<super::ObjectSchema, String>
     }
     Ok(super::ObjectSchema { fields })
 }
+
+/// Adapt the recorded REST list shape to the same admitted snapshot as webhooks.
+pub(crate) fn poll_snapshot(
+    install: &GitLabInstall,
+    kind: &str,
+    row: &Value,
+) -> Result<GitLabEvent, String> {
+    if row.get("project_id").and_then(Value::as_u64) != Some(install.project) {
+        return Err("GitLab poll snapshot belongs to another installed project".into());
+    }
+    let mut attrs = row
+        .as_object()
+        .cloned()
+        .ok_or("GitLab poll snapshot must be an object")?;
+    attrs.insert(
+        "action".into(),
+        row.get("state")
+            .or_else(|| row.get("status"))
+            .cloned()
+            .ok_or("GitLab poll snapshot has no state")?,
+    );
+    if kind == "merge_request" {
+        attrs.insert("last_commit".into(), serde_json::json!({"id":row.get("sha").and_then(Value::as_str).ok_or("GitLab MR poll snapshot has no head")?}));
+    }
+    // Identity and state only: an edit that leaves them unchanged (a comment, a label) must not
+    // become a new generation, or a workflow that writes to its subject re-triggers itself.
+    let identity = (
+        row.get("iid")
+            .or_else(|| row.get("id"))
+            .and_then(Value::as_u64),
+        row.get("state").or_else(|| row.get("status")),
+        row.get("sha"),
+    );
+    let delivery = content_digest(&(install.connector.id.as_str(), kind, &identity))?;
+    let mut event = normalize(
+        install,
+        &delivery,
+        &serde_json::json!({"object_kind":kind,"project":{"id":install.project},"object_attributes":attrs,"user":null}),
+    )?;
+    event.generation = content_digest(&(&install.base, install.project, kind, &identity))?;
+    Ok(event)
+}
+
+/// Canonical hierarchical address: gitlab:<account>:<project>:[issue|mr|pipeline]:[id].
+pub(crate) fn resource_prefix(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    let parts: Vec<_> = value
+        .strip_suffix(':')
+        .unwrap_or(value)
+        .split(':')
+        .collect();
+    let positive = |value: &str| {
+        value
+            .parse::<u64>()
+            .is_ok_and(|n| n > 0 && n.to_string() == value)
+    };
+    if !(3..=5).contains(&parts.len())
+        || parts[0] != "gitlab"
+        || parts[1].is_empty()
+        || !parts[1]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        || !positive(parts[2])
+        || (parts.len() >= 4 && !matches!(parts[3], "issue" | "mr" | "pipeline"))
+        || (parts.len() == 5 && !positive(parts[4]))
+    {
+        return Err("invalid GitLab resource prefix; expected gitlab:<account>:<project>:[issue|mr|pipeline]:[id]".into());
+    }
+    Ok(if parts.len() < 5 {
+        format!("{}:", parts.join(":"))
+    } else {
+        parts.join(":")
+    })
+}
+
+pub(crate) fn resource_matches(prefix: &str, resource: &str) -> bool {
+    resource == prefix
+        || resource
+            .strip_prefix(prefix)
+            .is_some_and(|tail| prefix.ends_with(':') || tail.starts_with(':'))
+}

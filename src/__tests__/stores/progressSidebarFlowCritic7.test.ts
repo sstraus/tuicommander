@@ -10,7 +10,6 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
 vi.mock("../../invoke", () => ({ invoke: invokeMock }));
 vi.mock("../../stores/notifications", () => ({ notificationsStore: { isSessionSilenced: () => false } }));
 vi.mock("../../stores/toasts", () => ({ toastsStore: { add: vi.fn() } }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { error: vi.fn() } }));
 vi.mock("../../stores/repositories", () => ({
 	repositoriesStore: { state: { activeRepoPath: "/repo" }, getPaths: () => ["/repo"], get: () => undefined },
 }));

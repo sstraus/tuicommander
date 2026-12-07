@@ -122,8 +122,8 @@ fn write_voice(state: &AppState, target: &str, text: &str) -> Result<VoiceWrite,
     tauri::async_runtime::block_on(state.acp.prompt_with_context(
         connection,
         attachment.session_id,
-        vec![agent_client_protocol::schema::v1::ContentBlock::Text(
-            agent_client_protocol::schema::v1::TextContent::new(text),
+        vec![crate::acp::schema::ContentBlock::Text(
+            crate::acp::schema::TextContent::new(text),
         )],
         viewed_repo,
     ))

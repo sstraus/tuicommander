@@ -33,7 +33,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Legacy fixture signature retained by the decoder for existing captures.
 const CAPTURE_MAGIC_V1: &[u8] = b"TUICCAP1\n";
-const CAPTURE_MAGIC: &[u8] = b"TUICCAP2\n";
+/// Same layout as the current format, without reply records. Still decoded.
+const CAPTURE_MAGIC_V2: &[u8] = b"TUICCAP2\n";
+/// TUICCAP3 adds [`CaptureDirection::Reply`]; the layout is unchanged.
+const CAPTURE_MAGIC: &[u8] = b"TUICCAP3\n";
 const GEOMETRY_BYTES: usize = 4; // rows:u16 + cols:u16
 const RECORD_HEADER_BYTES: usize = 13; // direction:u8 + elapsed_us:u64 + len:u32
 
@@ -41,6 +44,10 @@ const RECORD_HEADER_BYTES: usize = 13; // direction:u8 + elapsed_us:u64 + len:u3
 pub enum CaptureDirection {
     Output = 0,
     Input = 1,
+    /// Bytes the terminal emulator answered on its own (DA, CPR, DECRQM,
+    /// Kitty, colour replies). Kept apart from user input so a capture proves
+    /// whether TUIC answered a query.
+    Reply = 2,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,6 +122,11 @@ pub fn record_input(session_id: &str, data: &[u8]) {
 
 pub fn record_input_with_geometry(session_id: &str, data: &[u8], geometry: Option<(u16, u16)>) {
     record_direction(session_id, CaptureDirection::Input, data, geometry);
+}
+
+/// Record a reply the terminal emulator wrote to the PTY for a query.
+pub fn record_reply(session_id: &str, data: &[u8]) {
+    record_direction(session_id, CaptureDirection::Reply, data, None);
 }
 
 /// Current recording status, without choosing an application configuration directory.
@@ -224,10 +236,12 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<CaptureRecord>, String> {
     Ok(decode_capture(bytes)?.records)
 }
 
-/// Decode records plus capture metadata. TUICCAP1 remains byte-compatible and
+/// Decode records plus capture metadata. TUICCAP2 and TUICCAP3 share a layout
+/// (TUICCAP2 never holds a reply record); TUICCAP1 remains byte-compatible and
 /// reports unknown geometry; raw fixtures remain one output record.
 pub fn decode_capture(bytes: &[u8]) -> Result<DecodedCapture, String> {
-    if !bytes.starts_with(CAPTURE_MAGIC) && !bytes.starts_with(CAPTURE_MAGIC_V1) {
+    let has_geometry = bytes.starts_with(CAPTURE_MAGIC) || bytes.starts_with(CAPTURE_MAGIC_V2);
+    if !has_geometry && !bytes.starts_with(CAPTURE_MAGIC_V1) {
         return Ok(DecodedCapture {
             geometry: None,
             records: vec![CaptureRecord {
@@ -237,7 +251,7 @@ pub fn decode_capture(bytes: &[u8]) -> Result<DecodedCapture, String> {
             }],
         });
     }
-    let (mut cursor, geometry) = if bytes.starts_with(CAPTURE_MAGIC) {
+    let (mut cursor, geometry) = if has_geometry {
         if bytes.len() < CAPTURE_MAGIC.len() + GEOMETRY_BYTES {
             return Err("truncated capture geometry".to_string());
         }
@@ -259,6 +273,7 @@ pub fn decode_capture(bytes: &[u8]) -> Result<DecodedCapture, String> {
         let direction = match bytes[cursor] {
             0 => CaptureDirection::Output,
             1 => CaptureDirection::Input,
+            2 => CaptureDirection::Reply,
             value => return Err(format!("invalid capture direction {value}")),
         };
         let elapsed_us = u64::from_le_bytes(bytes[cursor + 1..cursor + 9].try_into().unwrap());
@@ -401,5 +416,48 @@ mod tests {
         assert_eq!(decoded.geometry, None);
         assert_eq!(decoded.records[0].elapsed_us, 7);
         assert_eq!(decoded.records[0].data, b"old");
+
+        // Catches: the format bump orphaning the TUICCAP2 fixture corpus.
+        let mut v2 = CAPTURE_MAGIC_V2.to_vec();
+        v2.extend_from_slice(&24_u16.to_le_bytes());
+        v2.extend_from_slice(&80_u16.to_le_bytes());
+        v2.push(CaptureDirection::Input as u8);
+        v2.extend_from_slice(&9_u64.to_le_bytes());
+        v2.extend_from_slice(&1_u32.to_le_bytes());
+        v2.extend_from_slice(b"\r");
+        let decoded = decode_capture(&v2).unwrap();
+        assert_eq!(decoded.geometry, Some((24, 80)));
+        assert_eq!(decoded.records[0].direction, CaptureDirection::Input);
+        assert_eq!(decoded.records[0].data, b"\r");
+    }
+
+    // Catches: replies recorded as user input (or not at all), so a capture
+    // cannot tell a typed key from an answered query.
+    #[test]
+    fn replies_are_recorded_in_their_own_direction() {
+        let _guard = TEST_LOCK.lock();
+        let scratch = tempfile::tempdir_in(tuic_test_support::test_temp_root()).unwrap();
+        let dir = scratch.path().join("reply");
+        set_enabled(true, Some("s".into()), dir.clone());
+        record_with_geometry("s", b"\x1b[c", Some((24, 80)));
+        record_reply("s", b"\x1b[?6c");
+        record_input("s", b"x");
+        set_enabled(false, None, dir.clone());
+
+        let bytes = std::fs::read(dir.join("s.tcap")).unwrap();
+        assert!(bytes.starts_with(b"TUICCAP3\n"));
+        let directions: Vec<_> = decode(&bytes)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.direction, r.data))
+            .collect();
+        assert_eq!(
+            directions,
+            [
+                (CaptureDirection::Output, b"\x1b[c".to_vec()),
+                (CaptureDirection::Reply, b"\x1b[?6c".to_vec()),
+                (CaptureDirection::Input, b"x".to_vec()),
+            ]
+        );
     }
 }

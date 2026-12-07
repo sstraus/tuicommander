@@ -8,7 +8,6 @@ import { nativeBackendStatusReply } from "../fixtures/nativeBackendStatus";
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
 vi.mock("../../stores/modalStack", () => ({ registerModal: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), error: vi.fn() } }));
 
 const plan = { id: "p1", project: "/actions", title: "Action plan", source: "action.md", revision: 1 };
 const story = {
@@ -28,6 +27,8 @@ const story = {
 };
 
 beforeEach(() => {
+	// This subject exercises an explicitly selected plan, not the project-wide landing view.
+	storiesUi.reveal({ project: "/actions", planId: "p1", storyId: null });
 	storiesUi.setVisibility("all");
 	storiesUi.setStoryType("all");
 	storiesUi.setView("list");

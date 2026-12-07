@@ -10,6 +10,11 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "desktop")]
 use tauri::State;
 
+use tuic_gateway::model::Provider;
+
+use crate::provider_gateway::AppGateway;
+use crate::provider_gateway::contracts::Origin;
+use crate::provider_gateway::direct::{self, Direct};
 use crate::state::AppState;
 
 use crate::credentials::Credential;
@@ -51,25 +56,34 @@ struct GithubTokenResponse {
 // Device Flow API calls
 // ---------------------------------------------------------------------------
 
+const DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
+const DEVICE_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+
+/// The account the login endpoints spend: they belong to no account yet.
+const LOGIN_ACCOUNT: &str = "oauth-device";
+
+/// An OAuth call is a user action; it caches nothing and keeps the default
+/// redirect policy it always had.
+fn login_call() -> Direct<'static> {
+    Direct::new(
+        Origin::interactive("github_auth.device_flow"),
+        Provider::Generic,
+        LOGIN_ACCOUNT,
+    )
+}
+
 /// Construct the device-code wire request shared by every authentication entry point.
-fn device_flow_request(client: &reqwest::Client) -> reqwest::RequestBuilder {
-    client
-        .post("https://github.com/login/device/code")
+fn device_flow_request(url: &str) -> reqwest::RequestBuilder {
+    direct::builder(reqwest::Method::POST, url)
         .header("Accept", "application/json")
         .form(&[("client_id", CLIENT_ID), ("scope", OAUTH_SCOPES.trim())])
 }
 
 /// Start the Device Flow by requesting a device code from GitHub.
-pub(crate) async fn start_device_flow(
-    client: &reqwest::Client,
-) -> Result<DeviceCodeResponse, String> {
-    crate::github_debug::log_api(
-        "POST",
-        "https://github.com/login/device/code",
-        "start_device_flow",
-    );
-    let response = device_flow_request(client)
-        .send()
+pub(crate) async fn start_device_flow() -> Result<DeviceCodeResponse, String> {
+    crate::github_debug::log_api("POST", DEVICE_CODE_URL, "start_device_flow");
+    let response = login_call()
+        .send(device_flow_request(DEVICE_CODE_URL))
         .await
         .map_err(|e| format!("Failed to start Device Flow: {e}"))?;
 
@@ -89,8 +103,16 @@ pub(crate) async fn start_device_flow(
 }
 
 /// Make a single poll attempt to exchange the device code for an access token.
-pub(crate) async fn poll_device_flow(
-    client: &reqwest::Client,
+pub(crate) async fn poll_device_flow(device_code: &str) -> Result<PollResult, String> {
+    poll_device_flow_at(&direct::shared(), DEVICE_TOKEN_URL, device_code).await
+}
+
+/// One poll against `url` through `gateway`. A `slow_down` answer is a poll
+/// result for the caller to back off on; a failing host is remembered by the
+/// gateway, so the next poll is refused until the back-off ends.
+async fn poll_device_flow_at(
+    gateway: &AppGateway,
+    url: &str,
     device_code: &str,
 ) -> Result<PollResult, String> {
     let params = [
@@ -99,16 +121,14 @@ pub(crate) async fn poll_device_flow(
         ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
     ];
 
-    crate::github_debug::log_api(
-        "POST",
-        "https://github.com/login/oauth/access_token",
-        "poll_device_flow",
-    );
-    let response = client
-        .post("https://github.com/login/oauth/access_token")
-        .header("Accept", "application/json")
-        .form(&params)
-        .send()
+    crate::github_debug::log_api("POST", url, "poll_device_flow");
+    let response = login_call()
+        .send_via(
+            gateway,
+            direct::builder(reqwest::Method::POST, url)
+                .header("Accept", "application/json")
+                .form(&params),
+        )
         .await
         .map_err(|e| format!("Failed to poll Device Flow: {e}"))?;
 
@@ -156,10 +176,8 @@ fn interpret_poll_body(status: reqwest::StatusCode, body: &str) -> Result<PollRe
 /// for display in the UI.
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub(crate) async fn github_start_login(
-    state: State<'_, Arc<AppState>>,
-) -> Result<DeviceCodeResponse, String> {
-    start_device_flow(&state.http_client).await
+pub(crate) async fn github_start_login() -> Result<DeviceCodeResponse, String> {
+    start_device_flow().await
 }
 
 /// Poll GitHub for the Device Flow token. The frontend calls this repeatedly
@@ -187,7 +205,7 @@ pub(crate) async fn github_poll_login_impl_at_epoch(
     device_code: String,
     epoch: u64,
 ) -> Result<PollResult, String> {
-    let result = poll_device_flow(&state.http_client, &device_code).await?;
+    let result = poll_device_flow(&device_code).await?;
 
     let _commit = state.github.login_commit.lock().await;
     if state.github.login_epoch.load(Ordering::SeqCst) != epoch {
@@ -216,8 +234,10 @@ pub(crate) async fn github_poll_login_impl_at_epoch(
         // The token may belong to a different user than the one we cached, and the
         // cached login drives `author:@me` and the issue filters.
         crate::github::invalidate_viewer_login(state);
-        // Reset the github.com circuit breaker so we retry any previously-failed repos
-        state.github.circuit_breaker.reset();
+        // Forget the gateway's limits and cache for github.com so we retry any
+        // previously-failed repos with the new identity.
+        crate::github::gateway::reset_account(state, &crate::github::github_com_account(state))
+            .await;
         // Clear only github.com cooldowns ("owner/name", no ':'), leaving GHE
         // cooldowns ("{id}:owner/name") untouched — github.com login must not
         // disturb other accounts' state.
@@ -265,7 +285,7 @@ pub(crate) async fn github_poll_add_account_impl_at_epoch(
     device_code: String,
     epoch: u64,
 ) -> Result<PollResult, String> {
-    let result = poll_device_flow(&state.http_client, &device_code).await?;
+    let result = poll_device_flow(&device_code).await?;
 
     let _commit = state.github.login_commit.lock().await;
     if state.github.login_epoch.load(Ordering::SeqCst) != epoch {
@@ -277,10 +297,17 @@ pub(crate) async fn github_poll_add_account_impl_at_epoch(
     {
         let host = crate::github_account::GitHubHost::new("github.com")
             .expect("github.com is a valid host");
-        let login =
-            crate::github_account::fetch_account_login(&state.http_client, &host, access_token)
-                .await?
-                .ok_or_else(|| "GitHub did not return a login for this token".to_string())?;
+        let login = crate::github_account::fetch_account_login(
+            Direct::new(
+                Origin::interactive("github_auth.add_account"),
+                Provider::GitHub,
+                LOGIN_ACCOUNT,
+            ),
+            &host,
+            access_token,
+        )
+        .await?
+        .ok_or_else(|| "GitHub did not return a login for this token".to_string())?;
 
         if login == crate::github_account::GitHubAccount::GITHUB_COM_ID {
             // Defensive: a real GitHub login can never be "github.com", but never
@@ -310,6 +337,15 @@ pub(crate) async fn github_logout(state: State<'_, Arc<AppState>>) -> Result<(),
     github_logout_impl(state.inner()).await
 }
 
+/// A github.com logout or disconnect drops the cached provider data of the default account.
+fn notify_github_com_cleared() {
+    let account = crate::github_account::GitHubAccount::github_com(
+        crate::github_account::AccountKind::GithubComOauth,
+        None,
+    );
+    crate::accounts::notify_cleared(&account.id, Some(&account));
+}
+
 pub(crate) async fn github_logout_impl(state: &Arc<AppState>) -> Result<(), String> {
     let _commit = state.github.login_commit.lock().await;
     state.github.login_epoch.fetch_add(1, Ordering::SeqCst);
@@ -330,6 +366,7 @@ pub(crate) async fn github_logout_impl(state: &Arc<AppState>) -> Result<(), Stri
     }
     // The fallback token (env) is very likely a different user.
     crate::github::invalidate_viewer_login(state);
+    notify_github_com_cleared();
 
     tracing::info!(
         source = "github",
@@ -367,6 +404,7 @@ pub(crate) async fn github_disconnect_impl(state: &Arc<AppState>) -> Result<(), 
         *state.github.token_source.write() = TokenSource::None;
     }
     crate::github::invalidate_viewer_login(state);
+    notify_github_com_cleared();
     tracing::info!(
         source = "github",
         "GitHub disconnected (runtime token cleared)"
@@ -402,20 +440,9 @@ pub(crate) struct RepoAccessErrorGroup {
 /// Pure seam (no `State`/network) so the Step 0 characterization net can pin
 /// the diagnostics shape for a github.com-only setup.
 pub(crate) fn compute_diagnostics(state: &AppState) -> GitHubDiagnostics {
-    let cloud_status = state.github.circuit_breaker.check();
-    // A GHE account whose breaker is open also counts as "open" for the UI, but
-    // never changes the github.com-only output (ghe_state is empty then).
-    let ghe_open = state
-        .github
-        .ghe_state
-        .iter()
-        .any(|e| e.value().circuit_breaker.check().is_err());
-    let circuit_breaker_open = cloud_status.is_err() || ghe_open;
-    let circuit_breaker_status = match &cloud_status {
-        Ok(()) if ghe_open => "An Enterprise account is backing off".to_string(),
-        Ok(()) => "OK".to_string(),
-        Err(msg) => msg.clone(),
-    };
+    let backoff = crate::github::gateway::backoff_status(state);
+    let circuit_breaker_open = backoff.is_some();
+    let circuit_breaker_status = backoff.unwrap_or_else(|| "OK".to_string());
 
     let now = std::time::Instant::now();
     let repos_not_found: Vec<String> = state
@@ -503,6 +530,7 @@ pub(crate) async fn github_diagnostics_impl(
 ) -> Result<GitHubDiagnostics, String> {
     if refresh {
         state.git_cache.github_repo_cooldown.clear();
+        refresh_gh_cli_token(state).await;
     }
     Ok(compute_diagnostics(state))
 }
@@ -546,6 +574,12 @@ pub(crate) async fn github_auth_status(
 }
 
 pub(crate) async fn github_auth_status_impl(state: &Arc<AppState>) -> Result<AuthStatus, String> {
+    let mut status = token_auth_status(state).await?;
+    status.gh_cli = tokio::task::spawn_blocking(gh_cli_status).await.ok();
+    Ok(status)
+}
+
+async fn token_auth_status(state: &Arc<AppState>) -> Result<AuthStatus, String> {
     let (token, source) = resolve_runtime_token(state).await?;
 
     let Some(token) = token else {
@@ -556,6 +590,7 @@ pub(crate) async fn github_auth_status_impl(state: &Arc<AppState>) -> Result<Aut
             source: TokenSource::None,
             scopes: None,
             error: None,
+            gh_cli: None,
         });
     };
 
@@ -565,15 +600,19 @@ pub(crate) async fn github_auth_status_impl(state: &Arc<AppState>) -> Result<Aut
     let host = crate::github_account::GitHubHost::new("github.com").expect("github.com is valid");
     let user_url = crate::github_account::github_rest_url(&host, "/user");
     crate::github_debug::log_api("GET", &user_url, "validate_token_impl");
-    let resp = crate::github::github_rest_request(
-        &state.http_client,
+    let resp = Direct::new(
+        Origin::interactive("github_auth.auth_status"),
+        Provider::GitHub,
+        crate::github_account::GitHubAccount::GITHUB_COM_ID,
+    )
+    .send(crate::github::github_rest_request(
+        direct::builder_client(),
         reqwest::Method::GET,
         &host,
         "/user",
         &token,
         crate::github::GITHUB_JSON,
-    )
-    .send()
+    ))
     .await;
 
     match resp {
@@ -595,6 +634,7 @@ pub(crate) async fn github_auth_status_impl(state: &Arc<AppState>) -> Result<Aut
                 source,
                 scopes,
                 error: None,
+                gh_cli: None,
             })
         }
         Ok(r) if r.status() == 401 => {
@@ -604,15 +644,21 @@ pub(crate) async fn github_auth_status_impl(state: &Arc<AppState>) -> Result<Aut
                 match source {
                     TokenSource::Env => "environment variable",
                     TokenSource::OAuth => "OAuth",
+                    TokenSource::GhCli => "gh CLI",
                     TokenSource::Pat => "Personal Access Token",
                     TokenSource::None => "current",
                 }
             );
-            if source == TokenSource::OAuth {
-                if let Err(e) = tokio::task::spawn_blocking(delete_github_oauth_token)
-                    .await
-                    .map_err(|e| format!("keyring task panicked: {e}"))
-                    .and_then(|r| r)
+            if source == TokenSource::GhCli {
+                // gh may hold a newer token (`gh auth refresh`): read it again.
+                forget_gh_cli_token();
+            }
+            if matches!(source, TokenSource::OAuth | TokenSource::GhCli) {
+                if source == TokenSource::OAuth
+                    && let Err(e) = tokio::task::spawn_blocking(delete_github_oauth_token)
+                        .await
+                        .map_err(|e| format!("keyring task panicked: {e}"))
+                        .and_then(|r| r)
                 {
                     tracing::warn!(source = "github", error = %e, "Failed to delete stale OAuth token from keyring");
                 }
@@ -633,6 +679,7 @@ pub(crate) async fn github_auth_status_impl(state: &Arc<AppState>) -> Result<Aut
                 source: TokenSource::None,
                 scopes: None,
                 error: Some(error_msg),
+                gh_cli: None,
             })
         }
         Ok(r) => {
@@ -649,6 +696,7 @@ pub(crate) async fn github_auth_status_impl(state: &Arc<AppState>) -> Result<Aut
                     "GitHub API error (HTTP {status}): {}",
                     body.lines().next().unwrap_or("unknown error")
                 )),
+                gh_cli: None,
             })
         }
         Err(e) => {
@@ -660,6 +708,7 @@ pub(crate) async fn github_auth_status_impl(state: &Arc<AppState>) -> Result<Aut
                 source,
                 scopes: None,
                 error: Some(format!("Could not reach GitHub API: {e}")),
+                gh_cli: None,
             })
         }
     }
@@ -674,9 +723,225 @@ fn env_token(var: &str) -> Option<String> {
     std::env::var(var).ok().filter(|t| !t.is_empty())
 }
 
+// ---------------------------------------------------------------------------
+// Opt-in gh CLI token source (#3165-147e)
+// ---------------------------------------------------------------------------
+
+/// How long one `gh auth token` may run.
+///
+/// gh reads the OS credential store, which is not guaranteed to answer: a
+/// locked keychain or a wedged credential helper never returns. A timeout is
+/// reported as "no token", and the chain falls through to OAuth.
+const GH_CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Why gh supplied no token. Its message reaches the settings page; it never
+/// carries anything gh printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GhCliProblem {
+    NotFound,
+    NotLoggedIn,
+    TimedOut,
+    NoToken,
+}
+
+impl GhCliProblem {
+    fn message(self) -> &'static str {
+        match self {
+            Self::NotFound => "gh CLI was not found",
+            Self::NotLoggedIn => "gh CLI is not logged in to github.com",
+            Self::TimedOut => "gh CLI did not answer within 5 seconds",
+            Self::NoToken => "gh CLI printed no token",
+        }
+    }
+}
+
+/// One remembered `gh auth token` outcome. `Ok(None)`: gh has a token, but the
+/// setting was off when it was read, so the value was not kept.
+type GhCliRead = Result<Option<String>, GhCliProblem>;
+
+/// The setting mirror and the in-memory result of the last gh read.
+///
+/// Process-global like the env vars it ranks between: the chain functions take
+/// no state. The setting reaches it through [`sync_gh_cli_setting`].
+struct GhCliSource {
+    enabled: std::sync::atomic::AtomicBool,
+    last: parking_lot::Mutex<Option<GhCliRead>>,
+}
+
+static GH_CLI: GhCliSource = GhCliSource::new();
+
+/// Number of real `gh auth token` processes started (the stubbed tests do not count).
+#[cfg(test)]
+static GH_CLI_SPAWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl GhCliSource {
+    const fn new() -> Self {
+        Self {
+            enabled: std::sync::atomic::AtomicBool::new(false),
+            last: parking_lot::const_mutex(None),
+        }
+    }
+
+    /// Answer from the remembered outcome, or run gh once and remember it.
+    ///
+    /// A failure is remembered too, so a missing or hung gh costs one spawn per
+    /// refresh, not one per poll. The lock is held while gh runs on purpose: two
+    /// resolvers never start two gh processes. `keep` is false for detection
+    /// with the setting off: the token is then dropped at once.
+    fn read(&self, keep: bool, run: impl FnOnce() -> Result<String, GhCliProblem>) -> GhCliRead {
+        let mut last = self.last.lock();
+        match &*last {
+            Some(Err(problem)) => return Err(*problem),
+            Some(Ok(Some(token))) => return Ok(keep.then(|| token.clone())),
+            Some(Ok(None)) if !keep => return Ok(None),
+            _ => {}
+        }
+        let fresh = run();
+        if let Err(problem) = fresh {
+            tracing::warn!(
+                source = "github",
+                problem = problem.message(),
+                "gh CLI token source unavailable"
+            );
+        }
+        let fresh = fresh.map(|token| keep.then_some(token));
+        *last = Some(fresh.clone());
+        fresh
+    }
+
+    fn forget(&self) {
+        *self.last.lock() = None;
+    }
+}
+
+/// The single gh spawn site of the application: `gh auth token --hostname github.com`.
+fn run_gh_auth_token() -> Result<String, GhCliProblem> {
+    #[cfg(test)]
+    GH_CLI_SPAWNS.fetch_add(1, Ordering::Relaxed);
+    let mut cmd = std::process::Command::new(crate::agent::resolve_cli("gh"));
+    cmd.args(["auth", "token", "--hostname", "github.com"]);
+    crate::cli::apply_no_window(&mut cmd);
+    token_from_cli_command(cmd, GH_CLI_TIMEOUT)
+}
+
+/// Run a prepared token command without a shell, read its stdout, and give up
+/// after `timeout`. The command is the seam the tests drive with stubs.
+fn token_from_cli_command(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<String, GhCliProblem> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().map_err(|_| GhCliProblem::NotFound)?;
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // We own this child: end it, or it holds the credential store for
+            // as long as the app runs.
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(GhCliProblem::TimedOut);
+            }
+        }
+    };
+    if !status.success() {
+        return Err(GhCliProblem::NotLoggedIn);
+    }
+    // A token is far below the pipe buffer, so reading after exit cannot deadlock.
+    let mut out = String::new();
+    let mut stdout = child.stdout.take().ok_or(GhCliProblem::NoToken)?;
+    std::io::Read::read_to_string(&mut stdout, &mut out).map_err(|_| GhCliProblem::NoToken)?;
+    let token = out.trim();
+    if token.is_empty() {
+        Err(GhCliProblem::NoToken)
+    } else {
+        Ok(token.to_string())
+    }
+}
+
+/// The gh candidate of the chain: nothing, and no process, while the setting is off.
+fn gh_cli_candidate() -> Option<String> {
+    if !GH_CLI.enabled.load(Ordering::Relaxed) {
+        return None;
+    }
+    GH_CLI.read(true, run_gh_auth_token).ok().flatten()
+}
+
+/// Forget the remembered gh outcome, so the next resolution reads gh again.
+/// Called on an auth error and on Refresh status.
+pub(crate) fn forget_gh_cli_token() {
+    GH_CLI.forget();
+}
+
+/// Mirror `github_use_gh_cli` into the chain. Runs at boot and after every
+/// config write. Turning the source off drops a gh token at once; turning it
+/// on takes effect at the next resolution (the settings page refreshes).
+pub(crate) fn sync_gh_cli_setting(state: &AppState) {
+    let enabled = state.config.read().github_use_gh_cli;
+    if GH_CLI.enabled.swap(enabled, Ordering::Relaxed) == enabled {
+        return;
+    }
+    GH_CLI.forget();
+    if !enabled {
+        let mut slot = state.github.token.write();
+        if *state.github.token_source.read() == TokenSource::GhCli {
+            *slot = None;
+            *state.github.token_source.write() = TokenSource::None;
+            drop(slot);
+            crate::github::invalidate_viewer_login(state);
+        }
+    }
+}
+
+/// The gh CLI part of the GitHub settings page: one bounded detection, shared
+/// with the chain. With the setting off the token is not kept.
+pub(crate) fn gh_cli_status() -> GhCliStatus {
+    let enabled = GH_CLI.enabled.load(Ordering::Relaxed);
+    let read = GH_CLI.read(enabled, run_gh_auth_token);
+    GhCliStatus {
+        enabled,
+        available: read.is_ok(),
+        problem: read.err().map(|problem| problem.message().to_string()),
+    }
+}
+
+/// Refresh status: read gh again and re-run the ambient chain unless an env
+/// token decides it. A changed token drops the cached viewer login and nudges
+/// the poller.
+async fn refresh_gh_cli_token(state: &Arc<AppState>) {
+    forget_gh_cli_token();
+    if *state.github.token_source.read() == TokenSource::Env
+        || state.github.disconnected.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let Ok((token, source)) = tokio::task::spawn_blocking(resolve_token_with_source).await else {
+        return;
+    };
+    {
+        let mut slot = state.github.token.write();
+        if state.github.disconnected.load(Ordering::Relaxed) || *slot == token {
+            return;
+        }
+        *slot = token;
+        *state.github.token_source.write() = source;
+    }
+    crate::github::invalidate_viewer_login(state);
+    tracing::info!(source = "github", token_source = ?source, "GitHub token source refreshed");
+    let _ =
+        crate::github_poller::send_poller_cmd(state, crate::github_poller::PollerCmd::ForceResync);
+}
+
 /// Collect all non-empty GitHub token candidates with their source, in priority order.
 /// Single source of truth for token priority — used at startup, fallback, and logout.
-/// Priority: GH_TOKEN env → GITHUB_TOKEN env → keyring OAuth.
+/// Priority: GH_TOKEN env → GITHUB_TOKEN env → gh CLI (opt-in) → keyring OAuth.
 pub(crate) fn resolve_all_candidates() -> Vec<(String, TokenSource)> {
     resolve_all_candidates_inner(true)
 }
@@ -686,29 +951,32 @@ fn resolve_all_candidates_inner(include_keychain: bool) -> Vec<(String, TokenSou
     // the priority ordering + value-dedup to the pure `order_token_candidates` seam.
     let gh_token_env = env_token("GH_TOKEN");
     let github_token_env = env_token("GITHUB_TOKEN");
+    let gh_cli = gh_cli_candidate();
     let keychain_oauth = if include_keychain {
         read_github_oauth_token().ok().flatten()
     } else {
         None
     };
-    order_token_candidates(gh_token_env, github_token_env, keychain_oauth)
+    order_token_candidates(gh_token_env, github_token_env, gh_cli, keychain_oauth)
 }
 
 /// Pure priority-ordering + value-dedup of token candidates.
 ///
 /// Seam pinned by the Step 0 characterization net so the github.com fallback
 /// order can't drift during the multi-account refactor. Order is fixed:
-/// GH_TOKEN env → GITHUB_TOKEN env → keyring OAuth.
+/// GH_TOKEN env → GITHUB_TOKEN env → gh CLI (opt-in) → keyring OAuth.
 /// A later source is dropped when its token value already appeared earlier.
 pub(crate) fn order_token_candidates(
     gh_token_env: Option<String>,
     github_token_env: Option<String>,
+    gh_cli: Option<String>,
     keychain_oauth: Option<String>,
 ) -> Vec<(String, TokenSource)> {
     let mut candidates: Vec<(String, TokenSource)> = Vec::new();
     for (tok, src) in [
         (gh_token_env, TokenSource::Env),
         (github_token_env, TokenSource::Env),
+        (gh_cli, TokenSource::GhCli),
         (keychain_oauth, TokenSource::OAuth),
     ] {
         if let Some(t) = tok
@@ -740,6 +1008,7 @@ pub(crate) fn resolve_token_from_env() -> (Option<String>, TokenSource) {
     first_of(order_token_candidates(
         env_token("GH_TOKEN"),
         env_token("GITHUB_TOKEN"),
+        None,
         None,
     ))
 }
@@ -795,6 +1064,7 @@ pub(crate) fn resolve_token_without_keychain() -> (Option<String>, TokenSource) 
 /// No-op when the environment already won — nothing lower in the chain can
 /// outrank that value.
 pub(crate) fn spawn_deferred_token_resolution(state: Arc<AppState>) {
+    sync_gh_cli_setting(&state);
     if state.github.token.read().is_some() {
         return;
     }
@@ -1211,6 +1481,7 @@ mod tests {
         let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(32);
         *state.github.poller.lock() = Some(crate::github_poller::GitHubPoller {
+            task: None,
             neutral_intake_paths: Vec::new(),
             cmd_tx,
             previous_prs: Default::default(),
@@ -1262,6 +1533,8 @@ mod tests {
             .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
             .build()
             .unwrap();
+        state.gateway =
+            crate::provider_gateway::ProviderGateway::l1_only(state.http_client.clone());
         let state = Arc::new(state);
         *state.github.token.write() = Some("fake-disconnect-token".into());
         *state.github.token_source.write() = TokenSource::Env;
@@ -1274,6 +1547,7 @@ mod tests {
         let result = crate::github::graphql_with_retry(
             &state,
             &account,
+            crate::provider_gateway::contracts::Origin::interactive("test"),
             "query { viewer { login } }",
             serde_json::json!({}),
             None,
@@ -1281,6 +1555,197 @@ mod tests {
         .await;
         assert_eq!(result.unwrap_err(), "No GitHub token available");
         assert_eq!(*state.github.token.read(), None);
+    }
+
+    // --- opt-in gh CLI token source (#3165-147e) ---
+
+    /// Restores the process-global gh setting mirror and forgets its read.
+    struct GhCliEnabled(bool);
+
+    impl GhCliEnabled {
+        fn set(enabled: bool) -> Self {
+            GH_CLI.forget();
+            Self(GH_CLI.enabled.swap(enabled, Ordering::Relaxed))
+        }
+    }
+
+    impl Drop for GhCliEnabled {
+        fn drop(&mut self) {
+            GH_CLI.enabled.store(self.0, Ordering::Relaxed);
+            GH_CLI.forget();
+        }
+    }
+
+    // Catches: the chain spawning gh while the setting is off (the default).
+    #[test]
+    #[serial_test::serial]
+    fn gh_cli_off_spawns_no_gh() {
+        let _gh = EnvVar::unset("GH_TOKEN");
+        let _github = EnvVar::unset("GITHUB_TOKEN");
+        let _off = GhCliEnabled::set(false);
+
+        let before = GH_CLI_SPAWNS.load(Ordering::Relaxed);
+        let all = resolve_all_candidates_inner(false);
+
+        assert!(all.iter().all(|(_, source)| *source != TokenSource::GhCli));
+        assert_eq!(GH_CLI_SPAWNS.load(Ordering::Relaxed), before);
+    }
+
+    // Catches: an env token, which outranks gh, still paying a gh spawn of up to 5 s.
+    #[test]
+    #[serial_test::serial]
+    fn gh_cli_on_with_an_env_token_spawns_no_gh() {
+        let _gh = EnvVar::set("GH_TOKEN", "ghp_env_wins");
+        let _github = EnvVar::unset("GITHUB_TOKEN");
+        let _on = GhCliEnabled::set(true);
+
+        let before = GH_CLI_SPAWNS.load(Ordering::Relaxed);
+        let resolved = resolve_token_without_keychain();
+
+        assert_eq!(resolved, (Some("ghp_env_wins".into()), TokenSource::Env));
+        assert_eq!(GH_CLI_SPAWNS.load(Ordering::Relaxed), before);
+    }
+
+    // Catches: a config file without the key, or a fresh install, leaving the
+    // gh login unused (Boss 2026-11-24: on by default).
+    #[test]
+    fn gh_cli_login_is_on_by_default() {
+        use crate::config::AppConfig;
+        assert!(AppConfig::default().github_use_gh_cli);
+        let mut saved = serde_json::to_value(AppConfig::default()).unwrap();
+        saved.as_object_mut().unwrap().remove("github_use_gh_cli");
+        let missing: AppConfig = serde_json::from_value(saved.clone()).unwrap();
+        assert!(missing.github_use_gh_cli);
+        saved["github_use_gh_cli"] = false.into();
+        let saved_off: AppConfig = serde_json::from_value(saved).unwrap();
+        assert!(!saved_off.github_use_gh_cli);
+    }
+
+    // Catches: turning the setting off leaving the gh token in use until restart.
+    #[test]
+    #[serial_test::serial]
+    fn turning_gh_cli_off_drops_its_runtime_token() {
+        let _on = GhCliEnabled::set(true);
+        let state = crate::state::tests_support::make_test_app_state();
+        state.config.write().github_use_gh_cli = false;
+        *state.github.token.write() = Some("gho_from_gh".into());
+        *state.github.token_source.write() = TokenSource::GhCli;
+        *state.github.viewer_login.write() = Some("gh-user".into());
+
+        sync_gh_cli_setting(&state);
+
+        assert_eq!(*state.github.token.read(), None);
+        assert_eq!(*state.github.token_source.read(), TokenSource::None);
+        assert_eq!(*state.github.viewer_login.read(), None);
+        assert!(!GH_CLI.enabled.load(Ordering::Relaxed));
+    }
+
+    // Catches: a missing or broken gh re-spawned on every resolution (one 5 s
+    // stall per poll), and detection with the setting off keeping the token.
+    #[test]
+    fn gh_cli_read_remembers_failures_and_keeps_no_token_when_off() {
+        let source = GhCliSource::new();
+        let mut runs = 0;
+        assert_eq!(
+            source.read(true, || {
+                runs += 1;
+                Err(GhCliProblem::NotLoggedIn)
+            }),
+            Err(GhCliProblem::NotLoggedIn)
+        );
+        assert_eq!(
+            source.read(true, || unreachable!("a failure is remembered")),
+            Err(GhCliProblem::NotLoggedIn)
+        );
+        assert_eq!(runs, 1);
+
+        source.forget();
+        assert_eq!(source.read(false, || Ok("gho_detect".into())), Ok(None));
+        assert_eq!(
+            *source.last.lock(),
+            Some(Ok(None)),
+            "detection kept the token"
+        );
+        assert_eq!(
+            source.read(true, || Ok("gho_kept".into())),
+            Ok(Some("gho_kept".into())),
+            "an enabled read after detection must read gh, not answer None"
+        );
+    }
+
+    // Catches: a hung gh holding token resolution past its bound.
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_gh_is_abandoned_at_its_bound() {
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("120");
+        let started = std::time::Instant::now();
+        let read = token_from_cli_command(cmd, std::time::Duration::from_millis(300));
+        assert_eq!(read, Err(GhCliProblem::TimedOut));
+        // Far above the 300 ms bound, far below the 120 s sleep: a loaded box cannot fire it.
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    }
+
+    // Catches: a failing gh (not logged in) or an absent gh read as a token, and
+    // a trailing newline sent as part of the token.
+    #[cfg(unix)]
+    #[test]
+    fn gh_exit_status_and_presence_decide_the_token() {
+        let bound = std::time::Duration::from_secs(30);
+        let mut echo = std::process::Command::new("echo");
+        echo.arg("gho_from_stub");
+        assert_eq!(
+            token_from_cli_command(echo, bound),
+            Ok("gho_from_stub".into())
+        );
+        assert_eq!(
+            token_from_cli_command(std::process::Command::new("false"), bound),
+            Err(GhCliProblem::NotLoggedIn)
+        );
+        assert_eq!(
+            token_from_cli_command(std::process::Command::new("true"), bound),
+            Err(GhCliProblem::NoToken)
+        );
+        assert_eq!(
+            token_from_cli_command(
+                std::process::Command::new("/nonexistent/tuic-3165/gh"),
+                bound
+            ),
+            Err(GhCliProblem::NotFound)
+        );
+    }
+
+    /// Live check on this machine: the real gh login reaches a repository that
+    /// an org OAuth-app restriction hides from the TUIC OAuth token. Prints only
+    /// the repository name, never the token.
+    #[tokio::test]
+    #[serial_test::serial]
+    #[ignore = "live: needs an authenticated gh CLI with access to Lansweeper/wiz-agents"]
+    async fn live_gh_cli_token_reads_an_org_restricted_repository() {
+        let _gh = EnvVar::unset("GH_TOKEN");
+        let _github = EnvVar::unset("GITHUB_TOKEN");
+        let _on = GhCliEnabled::set(true);
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+
+        let (token, source) = resolve_token_without_keychain();
+        assert_eq!(source, TokenSource::GhCli);
+        *state.github.token.write() = token;
+        *state.github.token_source.write() = source;
+
+        let account = crate::github::github_com_account(&state);
+        let response = crate::github::graphql_with_retry(
+            &state,
+            &account,
+            crate::provider_gateway::contracts::Origin::interactive("test.gh_cli_live"),
+            r#"query { repository(owner: "Lansweeper", name: "wiz-agents") { nameWithOwner } }"#,
+            serde_json::json!({}),
+            None,
+        )
+        .await
+        .expect("GraphQL through the gh CLI token");
+        let name = response["data"]["repository"]["nameWithOwner"].as_str();
+        println!("gh CLI token reads: {name:?}");
+        assert_eq!(name, Some("Lansweeper/wiz-agents"));
     }
 
     // --- resolve_token_for_account (Step 4) ---
@@ -1356,7 +1821,7 @@ mod device_scope_tests {
     /// Catches: a newly authorized TUIC account cannot move Projects v2 cards because consent omits project.
     #[test]
     fn device_flow_requests_projects_write_scope() {
-        let request = super::device_flow_request(&reqwest::Client::new())
+        let request = super::device_flow_request(super::DEVICE_CODE_URL)
             .build()
             .expect("valid device-code request");
         assert_eq!(request.method(), reqwest::Method::POST);
@@ -1382,6 +1847,67 @@ mod device_scope_tests {
         assert!(
             scopes.contains("project"),
             "Projects v2 mutations require project consent"
+        );
+    }
+}
+
+#[cfg(test)]
+mod device_poll_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{Router, routing::post};
+
+    use super::{PollResult, poll_device_flow_at};
+    use crate::provider_gateway::ProviderGateway;
+
+    async fn serve(hits: Arc<AtomicUsize>, body: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/token",
+            post(move || {
+                hits.fetch_add(1, Ordering::SeqCst);
+                async move { body }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/token")
+    }
+
+    // Catches: a poll that drops GitHub's `slow_down` (the caller keeps its old
+    // interval and is throttled), and one that keeps hitting a host the gateway
+    // already saw fail three times.
+    #[tokio::test]
+    async fn device_flow_poll_honours_slow_down_and_failure_memory() {
+        let gateway = ProviderGateway::l1_only(reqwest::Client::new()).gateway;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let slow = serve(hits.clone(), r#"{"error":"slow_down"}"#).await;
+
+        let result = poll_device_flow_at(&gateway, &slow, "code").await.unwrap();
+        assert!(matches!(result, PollResult::SlowDown), "{result:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://127.0.0.1:{}/token", l.local_addr().unwrap().port())
+        };
+        for _ in 0..tuic_gateway::failure::TRANSPORT_THRESHOLD {
+            assert!(
+                poll_device_flow_at(&gateway, &closed, "code")
+                    .await
+                    .is_err()
+            );
+        }
+
+        let refused = poll_device_flow_at(&gateway, &slow, "code")
+            .await
+            .unwrap_err();
+        assert!(refused.contains("backing off"), "{refused}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "a backed-off host is not sent to"
         );
     }
 }

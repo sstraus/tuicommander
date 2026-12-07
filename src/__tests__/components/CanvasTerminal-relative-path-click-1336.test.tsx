@@ -1,6 +1,6 @@
 import { render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { VisibleIntersectionObserver } from "../helpers/visibleIntersectionObserver";
+import { installCanvasTerminalFixture } from "../helpers/canvasTerminalFixture";
 
 /**
  * #1336-7755: a relative path with directory segments, printed by an agent and resolved against
@@ -116,40 +116,7 @@ describe.each([
 			},
 		);
 		frameSink.current = null;
-		Object.defineProperty(document, "fonts", {
-			configurable: true,
-			value: { load: () => Promise.resolve([]), ready: Promise.resolve() },
-		});
-		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
-			new Proxy(
-				{},
-				{
-					get: (_t, prop) =>
-						prop === "measureText"
-							? () => ({ width: CELL_W, fontBoundingBoxAscent: 10, fontBoundingBoxDescent: 3 })
-							: vi.fn(),
-				},
-			) as unknown as CanvasRenderingContext2D,
-		);
-		vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-			width: 800,
-			height: 1000,
-			top: 0,
-			left: 0,
-			right: 800,
-			bottom: 1000,
-			x: 0,
-			y: 0,
-			toJSON: () => ({}),
-		});
-		vi.stubGlobal(
-			"ResizeObserver",
-			class {
-				observe() {}
-				disconnect() {}
-			},
-		);
-		vi.stubGlobal("IntersectionObserver", VisibleIntersectionObserver);
+		installCanvasTerminalFixture({ cellWidth: CELL_W, box: { width: 800, height: 1000 } });
 
 		const terminalId = terminalsStore.add({
 			name: "t",
@@ -181,7 +148,7 @@ describe.each([
 	// without the open request being sent, for a multi-segment relative path.
 	it("opens the file at the cwd-resolved absolute path and keeps the press from the app", async () => {
 		click(canvas, PATH_COL);
-		await waitFor(() => expect(onOpen).toHaveBeenCalledWith(`${SESSION_CWD}/${REL}`, undefined, undefined));
+		await waitFor(() => expect(onOpen).toHaveBeenCalledWith(`${SESSION_CWD}/${REL}`, undefined, undefined, undefined));
 		expect(onOpen).toHaveBeenCalledTimes(1);
 		if (mouseMode !== 0) expect(ptyWrites()).toEqual([]);
 	});
@@ -193,7 +160,7 @@ describe.each([
 		const resolves = invoke.mock.calls.filter(([c]) => c === "resolve_terminal_path");
 		expect(resolves.map(([, a]) => a)).toContainEqual({ cwd: SESSION_CWD, candidate: REL });
 		for (const [, a] of resolves) expect(a).toMatchObject({ cwd: SESSION_CWD });
-		expect(onOpen).toHaveBeenCalledWith(`${SESSION_CWD}/${REL}`, undefined, undefined);
+		expect(onOpen).toHaveBeenCalledWith(`${SESSION_CWD}/${REL}`, undefined, undefined, undefined);
 	});
 
 	// Catches: the open firing for a click beside the path.

@@ -38,6 +38,17 @@
   max-width: min(480px, calc(60vw - 16px));
 }
 
+/* A surface whose bottom-left holds controls (the workflow Designer palette)
+   asks for the stack at the bottom centre instead, over its canvas. */
+:global(body:has([data-toast-placement="center"])) .container {
+  top: auto;
+  right: auto;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(var(--status-bar-height, 28px) + 8px);
+  max-height: 40vh;
+}
+
 .toast {
   pointer-events: auto;
   flex-shrink: 0;
@@ -179,4 +190,9 @@
     opacity: 1;
     transform: translateX(0);
   }
+}
+
+.toast > :global([data-progress-reply="composer"]) {
+  grid-column: 2;
+  min-width: 0;
 }

@@ -168,7 +168,7 @@ async fn authenticated_remote_mcp_manages_owned_sessions_and_agents() {
 
     let own_task = state.tasks.create(
         crate::tasks::TaskKind::AgentSpawn,
-        &super::super::mcp_transport_peer::task_owner_identity(Some(OWNER), Some(&sid)),
+        &crate::launch_service::identity::task_owner_identity(Some(OWNER), Some(&sid)),
         None,
     );
     let (_, cancelled) = call(
@@ -235,7 +235,7 @@ async fn remote_mcp_cannot_forge_owner_or_mutate_foreign_session() {
     .await;
     let own = state.tasks.create(
         crate::tasks::TaskKind::AgentSpawn,
-        &super::super::mcp_transport_peer::task_owner_identity(Some(OWNER), Some(&sid)),
+        &crate::launch_service::identity::task_owner_identity(Some(OWNER), Some(&sid)),
         None,
     );
     let foreign = state

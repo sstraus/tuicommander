@@ -1,5 +1,6 @@
 import { createEffect, createSignal, onCleanup } from "solid-js";
 import { invoke } from "../invoke";
+import { isWindows } from "../platform";
 import { appLogger } from "../stores/appLogger";
 import {
 	clearDropPayload,
@@ -15,6 +16,7 @@ import { toastsStore } from "../stores/toasts";
 import { isTauri, rpc } from "../transport";
 import { classifyFile, openFileAction } from "../utils/filePreview";
 import { pathStartsWith, pathStripPrefix } from "../utils/pathUtils";
+import { getShellFamily, type ShellFamily } from "../utils/sendCommand";
 import { dispatchNativeFileDropTarget } from "./nativeFileDropTargets";
 
 // Re-export for existing callsites that import from useFileDrop
@@ -41,19 +43,23 @@ function resolveRepoPaths(absolutePath: string): [repoPath: string, filePath: st
 }
 
 /**
- * Quote a path for shell consumption when writing to a PTY.
- * Uses single quotes and escapes embedded single quotes as `'\''`.
- * Needed because absolute paths may contain spaces, parens, etc.
+ * Quote a path for the terminal's shell when writing it to a PTY.
+ * POSIX shells get a backslash before every unsafe character. cmd and PowerShell
+ * get double quotes, because a backslash is a path separator there and `:` is a
+ * drive letter; a Windows path cannot contain `"`.
  */
-function shellQuote(path: string): string {
+export function quoteDroppedPath(path: string, family: ShellFamily): string {
+	const windowsNative = family === "windows-native" || (family === "unknown" && isWindows());
+	if (windowsNative) return `"${path}"`;
 	return path.replace(/([^A-Za-z0-9_\-.~/])/g, "\\$1");
 }
 
 /** Write absolute paths to the active terminal as a bracketed paste (like Cmd+V). */
-function writePathsToTerminal(paths: string[]): boolean {
+async function writePathsToTerminal(paths: string[]): Promise<boolean> {
 	const active = terminalsStore.getActive();
 	if (!active?.sessionId || !terminalsStore.state.activeId) return false;
-	const joined = paths.map(shellQuote).join(" ");
+	const family = await getShellFamily(active.sessionId);
+	const joined = paths.map((p) => quoteDroppedPath(p, family)).join(" ");
 	const bracketed = `\x1b[200~${joined}\x1b[201~`;
 	rpc("write_pty", { sessionId: active.sessionId, data: bracketed }).catch((err) => {
 		appLogger.error("terminal", "Failed to write dropped file paths", err);
@@ -209,7 +215,7 @@ export async function dispatchTauriDrop(paths: string[], x: number, y: number): 
 	}
 
 	if (target?.kind === "pane") {
-		writePathsToTerminal(paths);
+		await writePathsToTerminal(paths);
 		terminalsStore.getActive()?.ref?.focus();
 		return;
 	}

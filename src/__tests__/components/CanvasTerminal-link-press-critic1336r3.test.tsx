@@ -1,6 +1,6 @@
 import { render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { VisibleIntersectionObserver } from "../helpers/visibleIntersectionObserver";
+import { installCanvasTerminalFixture } from "../helpers/canvasTerminalFixture";
 
 /**
  * Round 3: the context menu of a hover-only link opens from the hover. A left press on an underlined path while the app reports the mouse (Claude
@@ -125,40 +125,7 @@ describe("CanvasTerminal link press, critic 1336 round 3", () => {
 			},
 		);
 		frameSink.current = null;
-		Object.defineProperty(document, "fonts", {
-			configurable: true,
-			value: { load: () => Promise.resolve([]), ready: Promise.resolve() },
-		});
-		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
-			new Proxy(
-				{},
-				{
-					get: (_t, prop) =>
-						prop === "measureText"
-							? () => ({ width: CELL_W, fontBoundingBoxAscent: 10, fontBoundingBoxDescent: 3 })
-							: vi.fn(),
-				},
-			) as unknown as CanvasRenderingContext2D,
-		);
-		vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-			width: 800,
-			height: 1000,
-			top: 0,
-			left: 0,
-			right: 800,
-			bottom: 1000,
-			x: 0,
-			y: 0,
-			toJSON: () => ({}),
-		});
-		vi.stubGlobal(
-			"ResizeObserver",
-			class {
-				observe() {}
-				disconnect() {}
-			},
-		);
-		vi.stubGlobal("IntersectionObserver", VisibleIntersectionObserver);
+		installCanvasTerminalFixture({ cellWidth: CELL_W, box: { width: 800, height: 1000 } });
 
 		const view = render(() => (
 			<CanvasTerminal sessionId="link-1336r3" terminalId="link-1336r3" onOpenFilePath={onOpen} />
@@ -222,8 +189,8 @@ describe("CanvasTerminal link press, critic 1336 round 3", () => {
 		expect(ev.defaultPrevented).toBe(true);
 		await waitFor(() => expect(document.body.textContent ?? "").toContain("Copy link"));
 		clickMenuItem("Open");
-		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/other.md", undefined, undefined));
-		expect(onOpen).not.toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined);
+		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/other.md", undefined, undefined, undefined));
+		expect(onOpen).not.toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined, undefined);
 	});
 
 	// Catches: starting against the focused tab instead of the terminal that owns the link,
@@ -277,7 +244,7 @@ describe("CanvasTerminal link press, critic 1336 round 3", () => {
 		contextMenu(OSC8_COL);
 		await waitFor(() => expect(document.body.textContent ?? "").toContain("Copy link"));
 		clickMenuItem("Open");
-		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined));
+		await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined, undefined));
 	});
 
 	// Catches: the hover branch firing for a cell outside the hovered link, so a right press next to

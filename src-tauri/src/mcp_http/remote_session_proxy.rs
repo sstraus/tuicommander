@@ -95,7 +95,12 @@ pub(super) async fn proxy_http(
     let response = match upstream.body(bytes).send().await {
         Ok(response) => response,
         Err(error) => {
-            tracing::warn!(session_id, "remote session request failed: {error}");
+            // The URL carries the owner token as `?token=`.
+            tracing::warn!(
+                session_id,
+                "remote session request failed: {}",
+                error.without_url()
+            );
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
@@ -104,7 +109,11 @@ pub(super) async fn proxy_http(
     let bytes = match response.bytes().await {
         Ok(bytes) => bytes,
         Err(error) => {
-            tracing::warn!(session_id, "remote session response failed: {error}");
+            tracing::warn!(
+                session_id,
+                "remote session response failed: {}",
+                error.without_url()
+            );
             return StatusCode::BAD_GATEWAY.into_response();
         }
     };

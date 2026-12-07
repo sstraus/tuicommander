@@ -1,6 +1,6 @@
 import { render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { VisibleIntersectionObserver } from "../helpers/visibleIntersectionObserver";
+import { installCanvasTerminalFixture } from "../helpers/canvasTerminalFixture";
 
 /**
  * Critic round 2 for #1324-015a: the press tracker against a drag-select ending
@@ -108,40 +108,8 @@ describe("CanvasTerminal link press tracker (critic round 2)", () => {
 			return null;
 		});
 		frameSink.current = null;
-		Object.defineProperty(document, "fonts", {
-			configurable: true,
-			value: { load: () => Promise.resolve([]), ready: Promise.resolve() },
-		});
-		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
-			new Proxy(
-				{},
-				{
-					get: (_t, prop) =>
-						prop === "measureText"
-							? () => ({ width: CELL_W, fontBoundingBoxAscent: 10, fontBoundingBoxDescent: 3 })
-							: vi.fn(),
-				},
-			) as unknown as CanvasRenderingContext2D,
-		);
-		vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-			width: 800,
-			height: 1000,
-			top: 0,
-			left: 0,
-			right: 800,
-			bottom: 1000,
-			x: 0,
-			y: 0,
-			toJSON: () => ({}),
-		});
-		vi.stubGlobal(
-			"ResizeObserver",
-			class {
-				observe() {}
-				disconnect() {}
-			},
-		);
-		vi.stubGlobal("IntersectionObserver", VisibleIntersectionObserver);
+		installCanvasTerminalFixture({ cellWidth: CELL_W, box: { width: 800, height: 1000 } });
+
 		const view = render(() => (
 			<CanvasTerminal sessionId="link-1324c" terminalId="link-1324c" onOpenFilePath={onOpen} />
 		));
@@ -178,7 +146,7 @@ describe("CanvasTerminal link press tracker (critic round 2)", () => {
 			fire(canvas, "mouseup", NAME_COL);
 			fire(canvas, "click", NAME_COL);
 			await sleep(200);
-			expect(onOpen).not.toHaveBeenCalledWith("/cwd/otherfile.md", undefined, undefined);
+			expect(onOpen).not.toHaveBeenCalledWith("/cwd/otherfile.md", undefined, undefined, undefined);
 		});
 
 		// Catches: the click's own link check being superseded by the 100 ms hover probe a
@@ -192,7 +160,7 @@ describe("CanvasTerminal link press tracker (critic round 2)", () => {
 			fire(canvas, "mouseup", NAME_COL);
 			fire(canvas, "click", NAME_COL); // its check runs 60..120 ms; the probe starts at 100 ms
 			await sleep(400);
-			await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined));
+			await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined, undefined));
 		});
 
 		// Catches: a leftover Shift-drag selection making every later link click dead,
@@ -207,7 +175,7 @@ describe("CanvasTerminal link press tracker (critic round 2)", () => {
 			fire(canvas, "mouseup", NAME_COL);
 			fire(canvas, "click", NAME_COL);
 			await sleep(300);
-			await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined));
+			await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined, undefined));
 		});
 
 		// Catches: a claim that outlives a release outside the canvas (no click ever fires)
@@ -232,7 +200,7 @@ describe("CanvasTerminal link press tracker (critic round 2)", () => {
 			fire(canvas, "mousedown", NAME_COL, { buttons: 1 });
 			fire(canvas, "mouseup", NAME_COL);
 			fire(canvas, "click", NAME_COL);
-			await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined));
+			await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/cwd/followups.md", undefined, undefined, undefined));
 		});
 
 		// Catches: a text drag-select that ends on a path opening the file.

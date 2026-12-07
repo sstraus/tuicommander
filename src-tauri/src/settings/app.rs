@@ -158,6 +158,8 @@ impl Store for AppSettingsStore {
             || cached.collapse_tools != next.collapse_tools;
         let server_changed = server_settings_changed(&cached, &next);
         let reflow_changed = cached.scrollback_reflow != next.scrollback_reflow;
+        let chat_selection_changed = cached.ai_chat_sessions != next.ai_chat_sessions
+            || cached.ai_chat_workspace != next.ai_chat_workspace;
         drop(cached);
         // Preserve the existing vault snapshot/rollback and atomic config-file write.
         save_app_config_with(next.clone(), |disk| file.write_atomic(disk))
@@ -168,6 +170,15 @@ impl Store for AppSettingsStore {
             .ok_or_else(|| Error::new("app", "unavailable"))?
             .config
             .write() = next;
+        // The runtime effects the legacy commit runs after it stores the config.
+        crate::github_auth::sync_gh_cli_setting(&state);
+        if chat_selection_changed {
+            crate::ai_chat_selection::publish(&state);
+        }
+        #[cfg(feature = "desktop")]
+        if let Some(app) = state.app_handle.read().as_ref() {
+            crate::background_mode::tray::desktop::schedule_sync(app);
+        }
         reply.persisted = true;
         for (enabled, effect) in [
             (tools_changed, "tools_changed"),

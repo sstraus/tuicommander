@@ -15,6 +15,7 @@
   "github_accounts.auth.source": "Read-only runtime credential provenance from the GitHub owner; account/login workflows select the source, not an editable source-kind preference.",
   "keybindings.bindings.{action}.action": "Read-only action identity; built-in actions and frontend plugin registrations define it.",
   "pane_layout.root": "Structured pane geometry is controlled by the split-pane UI and existing layout owner, not an opaque JSON Settings editor.",
+  "preferences.split_widths.{key}": "Pane widths owned by the split resizers in Tasks, Stories and Workflows; set by dragging the divider, not typed.",
   "preferences.tasks_view_preferences.{key}": "Serialized TaskViewPreference envelope owned by Tasks view controls and ui.ts; a free-text field would be an opaque JSON editor.",
   "preferences.detached_panels.{key}": "Native detached-window lifecycle mapping owned by setDetached/clearDetached in ui.ts, not a configurable window-label string.",
   "prompts.prompts.{id}.text": "Serialized SavedPrompt envelope owned by promptLibrary.ts and the structured Smart Prompts editor; plain-text replacement would destroy the prompt record.",

@@ -4,8 +4,6 @@ import { describe, expect, it, vi } from "vitest";
 import { ProgressFlow } from "../../components/ProgressDialog/ProgressFlow";
 import type { ProgressFlow as Flow } from "../../stores/progress";
 
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), error: vi.fn() } }));
-
 function flow(): Flow {
 	return {
 		project: "/repo",

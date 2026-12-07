@@ -77,7 +77,6 @@ impl QuotaOwner for Ego {
 /// answers from its own fresh snapshot when it has one and owns the provider
 /// cadence across processes; TUIC only bounds the process.
 async fn auth_usage(program: &Path, key: &SubscriptionKey) -> Result<Value, QuotaError> {
-    let unavailable = || QuotaError::Unavailable("ego auth usage unavailable".into());
     let mut command = std::process::Command::new(program);
     command.arg("auth");
     if let Some(connection) = &key.connection {
@@ -85,8 +84,57 @@ async fn auth_usage(program: &Path, key: &SubscriptionKey) -> Result<Value, Quot
     } else {
         command.args(["usage", &key.provider, "--json"]);
     }
+    read_auth_json(command, &key.credential).await
+}
+
+/// The presence contract exposes configured account IDs, never credentials.
+/// Accounts without a quota API can still be listed as unavailable.
+impl Ego {
+    pub(super) async fn host_keys(&self) -> Vec<SubscriptionKey> {
+        let Some(home) = std::env::var_os("EGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".ego")))
+            .filter(|home| home.is_absolute())
+        else {
+            return Vec::new();
+        };
+        let Ok(program) = self.program().await else {
+            return Vec::new();
+        };
+        let mut command = std::process::Command::new(program);
+        command.args(["auth", "status", "--json"]);
+        let home = home.to_string_lossy();
+        let Ok(output) = read_auth_json(command, &home).await else {
+            return Vec::new();
+        };
+        if output["v"].as_u64() != Some(1) {
+            return Vec::new();
+        }
+        output["credentials"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row["present"].as_bool() == Some(true))
+            .filter_map(|row| {
+                let provider = row["provider"].as_str().filter(|value| !value.is_empty())?;
+                let account = row["connection"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())?;
+                let mut key = SubscriptionKey::new("ego", provider, home.as_ref());
+                key.connection = Some(account.to_owned());
+                Some(key)
+            })
+            .collect()
+    }
+}
+
+async fn read_auth_json(
+    mut command: std::process::Command,
+    home: &str,
+) -> Result<Value, QuotaError> {
+    let unavailable = || QuotaError::Unavailable("ego auth usage unavailable".into());
     command
-        .env("EGO_HOME", &key.credential)
+        .env("EGO_HOME", home)
         .env_remove("EGO_PROFILE")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -135,11 +183,15 @@ fn parse_auth_usage(
 ) -> Result<QuotaSnapshot, QuotaError> {
     // A removed connection still identifies its error, but no longer has a known vendor.
     // This applies to errors only; a quota value always needs both identity fields.
+    let expected_connection = match connection {
+        Some(id) => QuotaConnection::Named(id),
+        None => QuotaConnection::Legacy,
+    };
     let issue = output["errors"].as_array().into_iter().flatten().find(|e| {
         ((e["provider"].as_str() == Some(provider)
             || (connection.is_some() && e["provider"].is_null()))
-            && quota_connection(e) == Ok(connection))
-            || (e["provider"] == "all" && quota_connection(e) == Ok(None))
+            && quota_connection(e) == expected_connection)
+            || (e["provider"] == "all" && quota_connection(e) == QuotaConnection::Legacy)
     });
     if let Some(issue) = issue {
         let message = issue["message"]
@@ -162,7 +214,12 @@ fn parse_auth_usage(
         .into_iter()
         .find(|(p, account, _)| p == provider && account.as_deref() == connection)
         .map(|(_, _, snapshot)| snapshot)
-        .ok_or_else(|| QuotaError::Contract("No ego quota for provider".into()))
+        .ok_or_else(|| match connection {
+            // ego 0.4.15 removed provider-keyed logins: a session started without a named
+            // account has no quota source left, which is not a schema change.
+            None => QuotaError::Unavailable("ego session has no named account; restart it".into()),
+            Some(_) => QuotaError::Contract("No ego quota for provider".into()),
+        })
 }
 
 /// Model scope of an ego window name, spelled as the native adapters spell it:
@@ -178,12 +235,19 @@ fn window_model(name: &str) -> Option<String> {
     (!matches!(scope, "primary" | "secondary")).then(|| scope.replace('_', " "))
 }
 
+#[derive(PartialEq, Eq)]
+enum QuotaConnection<'a> {
+    Legacy,
+    Named(&'a str),
+    Invalid,
+}
+
 /// Missing/null is explicitly legacy; malformed identity must never become legacy.
-fn quota_connection(entry: &Value) -> Result<Option<&str>, ()> {
+fn quota_connection(entry: &Value) -> QuotaConnection<'_> {
     match &entry["connection"] {
-        Value::Null => Ok(None),
-        Value::String(id) if !id.is_empty() => Ok(Some(id)),
-        _ => Err(()),
+        Value::Null => QuotaConnection::Legacy,
+        Value::String(id) if !id.is_empty() => QuotaConnection::Named(id),
+        _ => QuotaConnection::Invalid,
     }
 }
 
@@ -198,7 +262,11 @@ fn rate_limits(value: &Value) -> Vec<(String, Option<String>, QuotaSnapshot)> {
 }
 
 fn rate_limit(entry: &Value) -> Option<(String, Option<String>, QuotaSnapshot)> {
-    let connection = quota_connection(entry).ok()?.map(str::to_owned);
+    let connection = match quota_connection(entry) {
+        QuotaConnection::Legacy => None,
+        QuotaConnection::Named(id) => Some(id.to_owned()),
+        QuotaConnection::Invalid => return None,
+    };
     let (Some(provider), Some(observed_at_ms)) =
         (entry["provider"].as_str(), entry["observed_at"].as_u64())
     else {
@@ -228,7 +296,16 @@ fn rate_limit(entry: &Value) -> Option<(String, Option<String>, QuotaSnapshot)> 
         detail: None,
         plan: entry["plan"].as_str().map(str::to_owned),
         credits: entry["credits"]["balance"].as_str().map(str::to_owned),
-        account: None,
+        // Only Codex defines this as an account fingerprint rather than a token fingerprint.
+        account: (provider == "openai" || provider == "openai-codex")
+            .then(|| {
+                entry["credential"]
+                    .as_str()
+                    .and_then(|id| id.strip_prefix("sha256:"))
+            })
+            .flatten()
+            .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|digest| format!("sha256:{digest}")),
         observed_at_ms,
         source: if entry["source"] == "passive" {
             QuotaSource::Passive
@@ -399,6 +476,23 @@ exec /bin/cat "$EGO_HOME/auth-usage.json""#,
                 .used_percent,
             72.0,
             "a known different vendor cannot supply this account's error"
+        );
+    }
+
+    // Catches: a legacy session under an ego without provider-keyed logins shows a contract
+    // error, or borrows the named account's quota of the same vendor.
+    #[test]
+    fn ego_legacy_key_without_legacy_publication_is_unavailable() {
+        let mut report = named_contract();
+        report["rate_limits"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|entry| !entry["connection"].is_null());
+        assert_eq!(
+            parse_auth_usage(&report, "anthropic", None, 0),
+            Err(QuotaError::Unavailable(
+                "ego session has no named account; restart it".into()
+            ))
         );
     }
 

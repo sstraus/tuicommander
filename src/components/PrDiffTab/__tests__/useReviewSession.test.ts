@@ -153,4 +153,48 @@ describe("createReviewSession", () => {
 			after: null,
 		});
 	});
+
+	// Catches #165: one shared busy slot, so a reply in flight on thread A is posted twice
+	// once thread B starts, and B finishing clears A's busy state.
+	it("tracks every thread mutation in flight and posts a reply only once", async () => {
+		const [a, b] = threads.slice(0, 2);
+		const comment = (id: string) => ({ id, body: id, author: { login: "me" }, createdAt: "2026-10-11T10:00:00Z" });
+		const pending: Record<string, (c: unknown) => void> = {};
+		mockInvoke.mockImplementation((cmd: string, args: { threadId?: string }) =>
+			cmd === "reply_pr_thread"
+				? new Promise((resolve) => {
+						pending[args.threadId as string] = resolve;
+					})
+				: Promise.resolve(page()),
+		);
+		const s = session();
+		await s.refresh();
+		const first = s.reply(a.id, "one");
+		const other = s.reply(b.id, "two");
+		expect(await s.reply(a.id, "one")).toBe(false);
+		expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "reply_pr_thread")).toHaveLength(2);
+		pending[b.id](comment("b1"));
+		await other;
+		expect(s.busyThreads().has(a.id)).toBe(true);
+		expect(s.busyThreads().has(b.id)).toBe(false);
+		pending[a.id](comment("a1"));
+		await first;
+		expect(s.busyThreads().size).toBe(0);
+	});
+
+	// Catches #165: a draft added while the submit request is in flight is wiped with the
+	// submitted ones although GitHub never received it.
+	it("keeps a draft added during a submit and clears only the submitted ones", async () => {
+		mockInvoke.mockResolvedValueOnce(page());
+		const s = session();
+		await s.refresh();
+		s.addDraft({ path: "a.ts", line: 4, side: "LEFT", body: "Nit" });
+		let accept: (v: unknown) => void = () => {};
+		mockInvoke.mockReturnValueOnce(new Promise((resolve) => (accept = resolve))).mockResolvedValueOnce(page());
+		const submitted = s.submit("", "COMMENT");
+		s.addDraft({ path: "b.ts", line: 9, side: "RIGHT", body: "Late" });
+		accept({ id: 1, url: "u", state: "COMMENTED" });
+		expect(await submitted).toBe(true);
+		expect(s.drafts().map((d) => d.body)).toEqual(["Late"]);
+	});
 });

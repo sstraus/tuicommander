@@ -3,10 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
 	openFileAction: vi.fn(),
-	info: vi.fn(),
 	activeRepoPath: "/repo",
 }));
-const { openFileAction, info } = mocks;
+const { openFileAction } = mocks;
 vi.mock("../../utils/filePreview", () => ({
 	classifyFile: (path: string) => (path.endsWith(".md") ? "markdown" : "editor"),
 	openFileAction: mocks.openFileAction,
@@ -14,10 +13,10 @@ vi.mock("../../utils/filePreview", () => ({
 vi.mock("../../stores/repositories", () => ({
 	repositoriesStore: { state: { activeRepoPath: mocks.activeRepoPath } },
 }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { info: mocks.info, error: vi.fn(), warn: vi.fn() } }));
 vi.mock("../../transport", () => ({ isTauri: () => false, rpc: vi.fn() }));
 
 import { classifyDroppedFile, openPathsAsTabs, useFileDrop } from "../../hooks/useFileDrop";
+import { appLogger } from "../../stores/appLogger";
 
 function drag(type: string, target: HTMLElement, relatedTarget: EventTarget | null = null): DragEvent {
 	const event = new Event(type, { bubbles: true, cancelable: true }) as DragEvent;
@@ -32,7 +31,6 @@ function drag(type: string, target: HTMLElement, relatedTarget: EventTarget | nu
 describe("useFileDrop", () => {
 	beforeEach(() => {
 		openFileAction.mockReset();
-		info.mockReset();
 		document.body.replaceChildren();
 	});
 	afterEach(() => document.body.replaceChildren());
@@ -43,7 +41,7 @@ describe("useFileDrop", () => {
 		openPathsAsTabs(["/repo/src/main.ts", "/outside/readme.md"]);
 		expect(openFileAction).toHaveBeenNthCalledWith(1, "src/main.ts", "/repo");
 		expect(openFileAction).toHaveBeenNthCalledWith(2, "/outside/readme.md", "");
-		expect(info).toHaveBeenCalledWith("app", "Opened 2 file(s) via drag & drop");
+		expect(appLogger.info).toHaveBeenCalledWith("app", "Opened 2 file(s) via drag & drop");
 	});
 
 	it("shows the overlay only for file drags, clears it on drop, and detaches listeners on cleanup", () => {

@@ -1,5 +1,6 @@
 import { createSignal, onCleanup, onMount } from "solid-js";
 import { appLogger } from "../../../../stores/appLogger";
+import { toastsStore } from "../../../../stores/toasts";
 import { rpc } from "../../../../transport";
 import { sameData } from "../../../../utils/reconcileById";
 import { updateAppConfig } from "../../../../utils/updateAppConfig";
@@ -48,12 +49,18 @@ export interface AppConfig {
 	mcp_usage_rollup_enabled: boolean;
 }
 
-/** Save a single config field (load-modify-save pattern matching other tabs) */
-export async function saveConfigField(updater: (config: AppConfig) => void): Promise<void> {
+/** Save a single config field (load-modify-save pattern matching other tabs).
+ *  Resolves `true` when persisted. On failure it raises an error toast and resolves
+ *  `false`, so a caller that must not claim success can check the result while the
+ *  fire-and-forget toggles still surface the failure. */
+export async function saveConfigField(updater: (config: AppConfig) => void): Promise<boolean> {
 	try {
 		await updateAppConfig<AppConfig>(updater);
+		return true;
 	} catch (e) {
 		appLogger.error("config", "Failed to save config", e);
+		toastsStore.add("Failed to save settings", String(e), "error");
+		return false;
 	}
 }
 

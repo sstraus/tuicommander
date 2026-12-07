@@ -122,6 +122,8 @@ pub(crate) fn matches(draft: &TriggerBindingDraft, event: &TriggerEvent) -> bool
     draft.source == event.source
         && if draft.source == TriggerSource::Scheduled {
             event.resource == draft.resource_prefix
+        } else if draft.source == TriggerSource::Gitlab {
+            super::gitlab::event::resource_matches(&draft.resource_prefix, &event.resource)
         } else {
             event.resource.starts_with(&draft.resource_prefix)
         }

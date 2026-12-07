@@ -194,6 +194,30 @@ describe("sendCommand", () => {
 		expect(calls).toEqual(["\x15", `\x1b[200~${longLine}\x1b[201~`, "\r"]);
 	});
 
+	// Catches: a short plain prompt swallows a CR at 50 ms, despite separate reads.
+	// Native 0.174.0 PTY capture: 50.568 ms stayed in the composer; 204.459 ms submitted.
+	it("waits out short prompt paste suppression before submitting", async () => {
+		vi.useFakeTimers();
+		try {
+			const writes: { data: string; at: number }[] = [];
+			const sending = sendCommand(
+				async (data) => {
+					writes.push({ data, at: Date.now() });
+				},
+				"Reply with OK only",
+				"codex",
+				"posix",
+			);
+			await vi.runAllTimersAsync();
+			await sending;
+			expect(writes.map(({ data }) => data)).toEqual(["\x15", "Reply with OK only", "\r"]);
+			expect(writes[1].at - writes[0].at).toBe(50);
+			expect(writes[2].at - writes[1].at).toBe(200);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("keeps the existing Enter gap for Claude", async () => {
 		// Assert the chosen delay, not wall-clock time: a late timer on a loaded
 		// machine is not a defect, so no upper bound belongs here.
@@ -309,7 +333,7 @@ describe("sendCommand framing (critic 1163)", () => {
 	// shell, which would paste "ls" into a shell prompt as literal escape bytes.
 	it("frames long verified paste payloads, and keeps other agents plain", async () => {
 		const long = "x".repeat(1000);
-		for (const agent of ["gemini", "opencode", "grok", "pi", "future-agent", null]) {
+		for (const agent of ["agy", "opencode", "grok", "pi", "future-agent", null]) {
 			const { writeFn, calls } = makeRecorder();
 			await sendCommand(writeFn, long, agent, "posix");
 			expect(calls.at(-2)!, String(agent)).not.toContain("\x1b[200~");

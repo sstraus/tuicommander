@@ -1,7 +1,7 @@
 //! The ACP wake signal that the mobile push consumer reads must still name a
 //! real, answerable interaction when it reaches the host.
 
-use agent_client_protocol::schema::v1;
+use tuicommander_lib::acp::schema as acp;
 use tuicommander_lib::acp::{
     AcpClientEvent, AcpConnectionId, AcpEventEnvelope, AcpNotice, AcpNoticeKind,
     AcpPendingInteraction,
@@ -59,8 +59,8 @@ async fn a_permission_notice_names_a_live_seat_and_the_desktop_answer_removes_it
         .respond_permission(
             connection.connection_id,
             *request_id,
-            v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new(
-                v1::PermissionOptionId::new("allow"),
+            acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
+                acp::PermissionOptionId::new("allow-once"),
             )),
         )
         .await
@@ -128,14 +128,19 @@ async fn a_form_elicitation_notice_names_the_seat_the_phone_can_answer() {
     assert_eq!(notice.session_id.as_ref(), Some(session_id));
     assert_eq!(notice.request_id, Some(*request_id));
 
-    let mut accepted = v1::ElicitationAcceptAction::new();
-    accepted.content = Some([("branch".to_owned(), "main".into())].into_iter().collect());
+    let mut accepted = acp::ElicitationAcceptAction::new();
+    // ego's recorded workspace-trust question, answered as the recording did.
+    accepted.content = Some(
+        [("answer".to_owned(), "untrusted".into())]
+            .into_iter()
+            .collect(),
+    );
     fixture
         .manager
         .respond_elicitation(
             connection.connection_id,
             *request_id,
-            v1::ElicitationAction::Accept(accepted),
+            acp::ElicitationAction::Accept(accepted),
         )
         .await
         .unwrap();
@@ -148,49 +153,49 @@ async fn a_form_elicitation_notice_names_the_seat_the_phone_can_answer() {
 
 #[test]
 fn ordinary_acp_activity_does_not_generate_a_mobile_wake_notice() {
-    let mut call = v1::ToolCall::new(v1::ToolCallId::new("call-1"), "Read a file");
-    call.kind = v1::ToolKind::Read;
+    let call = acp::ToolCallUpdate::new(acp::ToolCallId::new("call-1"))
+        .title("Read a file")
+        .kind(acp::ToolKind::Read);
     let envelope = AcpEventEnvelope {
         connection_id: AcpConnectionId::new(),
         generation: 1,
         sequence: 4,
-        session_id: Some(v1::SessionId::new("conversation-1")),
+        session_id: Some(acp::SessionId::new("conversation-1")),
         turn_id: None,
         event: AcpClientEvent::SessionUpdate {
-            update: Box::new(v1::SessionUpdate::ToolCall(call)),
+            update: Box::new(acp::SessionUpdate::ToolCallUpdate(call)),
         },
     };
     assert_eq!(AcpNotice::from_envelope(&envelope), None);
 }
 
-// Catches: card SessionUpdates silently discarded before the push pump, or
+// Catches: notice updates silently discarded before the push pump, or
 // ordinary/activity messages promoted to phone alerts.
 #[test]
-fn ego_cards_wake_the_phone_but_activity_and_plain_text_do_not() {
-    for (salience, expected) in [
-        (Some("card"), true),
-        (Some("activity"), false),
-        (None, false),
-    ] {
-        let mut chunk = v1::ContentChunk::new(text("Worker finished: RESULT"));
-        chunk.meta = salience.map(|salience| {
-            serde_json::Map::from_iter([(
-                "ego".to_string(),
-                serde_json::json!({ "salience": salience }),
-            )])
-        });
+fn notices_wake_the_phone_but_plain_text_does_not() {
+    let notice: acp::SessionUpdate = serde_json::from_value(serde_json::json!({
+        "sessionUpdate": "notice",
+        "severity": "warning",
+        "title": "Worker finished: RESULT",
+    }))
+    .unwrap();
+    let plain = acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+        text("Worker finished: RESULT"),
+        "m1",
+    ));
+    for (update, expected) in [(notice, true), (plain, false)] {
         let envelope = AcpEventEnvelope {
             connection_id: AcpConnectionId::new(),
             generation: 1,
             sequence: 9,
-            session_id: Some(v1::SessionId::new("conversation-1")),
+            session_id: Some(acp::SessionId::new("conversation-1")),
             turn_id: None,
             event: AcpClientEvent::SessionUpdate {
-                update: Box::new(v1::SessionUpdate::AgentMessageChunk(chunk)),
+                update: Box::new(update),
             },
         };
         let notice = AcpNotice::from_envelope(&envelope);
-        assert_eq!(notice.is_some(), expected, "{salience:?}");
+        assert_eq!(notice.is_some(), expected);
         if let Some(notice) = notice {
             assert_eq!(notice.kind, AcpNoticeKind::Card);
             assert_eq!(notice.session_id, envelope.session_id);

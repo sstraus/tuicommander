@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+	freeCopyName,
 	isAbsolutePath,
 	joinPath,
 	normalizeSep,
@@ -273,5 +274,13 @@ describe("replaceBasename", () => {
 
 	it("handles single-segment path", () => {
 		expect(replaceBasename("old.md", "new.md")).toBe("new.md");
+	});
+});
+
+describe("freeCopyName", () => {
+	it("skips taken copy names and keeps the extension", () => {
+		expect(freeCopyName("a.md", false, new Set())).toBe("a copy.md");
+		expect(freeCopyName("a.md", false, new Set(["a copy.md", "a copy 2.md"]))).toBe("a copy 3.md");
+		expect(freeCopyName("dir.v2", true, new Set(["dir.v2 copy"]))).toBe("dir.v2 copy 2");
 	});
 });

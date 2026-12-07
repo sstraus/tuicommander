@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { CommandInput } from "../components/CommandInput";
 
 vi.mock("../../transport", () => ({
+	subscribeEvents: vi.fn(async () => () => {}),
 	rpc: vi.fn(async () => ({ accepted: true, typed: false })),
 	HttpRpcError: class extends Error {},
 }));

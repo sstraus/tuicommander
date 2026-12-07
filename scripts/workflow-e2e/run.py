@@ -33,7 +33,10 @@ def admission(args):
     if not re.fullmatch(r'agent-test-[a-z0-9-]+', instance):
         raise ValueError('requires a named agent-test instance')
     digest = hashlib.sha256(instance.encode()).hexdigest()[:16]
-    expected = Path.home() / f'Gits/.tuic/tuic-at/{digest}/tuic-mcp-{digest}.sock'
+    # Match scripts/agent-test.py runtime_root(), including its explicit override.
+    runtime = Path(os.environ.get('TUIC_AGENT_TEST_ROOT') or
+        Path(os.environ.get('TUIC_TEST_HOST_TMPDIR') or tempfile.gettempdir()) / 'tuic-at')
+    expected = runtime / digest[:8] / f'tuic-mcp-{digest}.sock'
     if Path(manifest['socket']) != expected:
         raise ValueError('socket does not match the isolated instance')
     binary = Path(manifest['binary']).resolve(strict=True)

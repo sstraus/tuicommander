@@ -8,9 +8,6 @@ import { mockInvoke } from "./mocks/tauri";
 // nowhere is an assertion about `invoke`. Stubbed so that `invoke` means
 // "something happened" again, which is the only reading that can catch the bug
 // these tests exist for.
-vi.mock("../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-}));
 
 // isTauri() checks __TAURI_INTERNALS__ — set to ensure `initDeepLinkHandler`
 // (which bails in a non-Tauri context) would run. `handleDeepLink` is

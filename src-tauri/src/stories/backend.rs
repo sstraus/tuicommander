@@ -18,6 +18,12 @@ use serde::Serialize;
 use std::borrow::Cow;
 
 pub trait StoryBackend: Send + Sync {
+    /// True for the native SQLite store, whose transitions are one transaction:
+    /// an `Err` there means nothing was written. An external adapter may have
+    /// applied a change whose reply was lost.
+    fn is_native(&self) -> bool {
+        false
+    }
     fn create_plan(&self, input: NewPlan) -> Result<Plan, String>;
     /// Atomic native issue preparation; unsupported adapters refuse before writing.
     fn create_plan_once(&self, _run: &str, _key: &str, _input: NewPlan) -> Result<Plan, String> {
@@ -261,6 +267,9 @@ pub fn execution_ledger() -> Result<StoryStore, String> {
 }
 
 impl StoryBackend for StoryStore {
+    fn is_native(&self) -> bool {
+        true
+    }
     fn create_plan_once(&self, run: &str, key: &str, input: NewPlan) -> Result<Plan, String> {
         StoryStore::create_plan_once(self, run, key, input)
     }

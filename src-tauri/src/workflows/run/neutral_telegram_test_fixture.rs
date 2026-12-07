@@ -52,6 +52,7 @@ pub(super) fn fixture() -> Fixture {
             mutation: true,
             resources: BTreeSet::from(["file:exact".into()]),
             model_tools: None,
+            hold_resources_for_run: false,
             approval: Some(EffectQuestion {
                 revision: 1,
                 title: "Write exact value?".into(),

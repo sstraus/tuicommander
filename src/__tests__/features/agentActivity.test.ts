@@ -4,17 +4,26 @@ import { activityStore } from "../../stores/activityStore";
 import { appLogger } from "../../stores/appLogger";
 import { statusBarTicker } from "../../stores/statusBarTicker";
 import { terminalsStore } from "../../stores/terminals";
+import { terminalActivity } from "../../utils/terminalVisualState";
 
 describe("countAgentSessions", () => {
+	it("does not count a rate-limited idle agent as working", () => {
+		const activity = terminalActivity({
+			agentType: "codex",
+			activity: "idle",
+		});
+		expect(countAgentSessions([{ agentType: "codex", activity }])).toEqual({ working: 0, idle: 1 });
+	});
 	it("counts working and idle agent sessions only", () => {
 		const counts = countAgentSessions([
-			{ agentType: "claude", agentState: "working" },
-			{ agentType: "claude", agentState: "starting" },
-			{ agentType: "codex", agentState: "idle" },
-			{ agentType: "codex", agentState: "completed" },
-			{ agentType: "claude", agentState: "awaiting_input" },
-			{ agentType: null, agentState: "working" }, // a plain shell is not an agent
-			{ agentType: "claude", agentState: null },
+			{ agentType: "claude", activity: "busy" },
+			{ agentType: "claude", activity: "background" },
+			{ agentType: "codex", activity: "idle" },
+			{ agentType: "codex", activity: "idle" },
+			{ agentType: "claude", activity: "question" },
+			{ agentType: "claude", activity: "stalled" },
+			{ agentType: null, activity: "busy" }, // a plain shell is not an agent
+			{ agentType: "claude", activity: "default" },
 		]);
 		expect(counts).toEqual({ working: 2, idle: 2 });
 	});
@@ -32,7 +41,7 @@ describe("agent activity ticker", () => {
 			awaitingInput: null,
 			agentType: "claude",
 		});
-		terminalsStore.update(id, { agentState });
+		terminalsStore.update(id, { sessionActivity: agentState === "working" ? "busy" : "idle" });
 		ids.push(id);
 		return id;
 	};
@@ -55,7 +64,7 @@ describe("agent activity ticker", () => {
 		initAgentActivity();
 		expect(text()).toBe("1 working · 1 idle");
 
-		terminalsStore.update(second, { agentState: "working" });
+		terminalsStore.update(second, { sessionActivity: "busy" });
 		expect(text()).toBe("2 working · 0 idle");
 	});
 

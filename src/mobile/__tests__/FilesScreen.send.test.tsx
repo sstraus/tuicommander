@@ -36,7 +36,7 @@ beforeEach(() => {
 		}
 		if (command === "markdown_review_changed_lines") {
 			// Fixed backend response for this fixture: only the task on line 3 changes.
-			return args?.baseline != null && args.expected === disk ? "3" : null;
+			return args?.baseline != null && args.expected === disk ? { ranges: "3", lines: null } : null;
 		}
 		if (command === "enqueue_agent_command") return enqueue();
 		throw new Error(`Unexpected command ${command}`);

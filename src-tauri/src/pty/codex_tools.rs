@@ -43,10 +43,8 @@ const MAX_CHILDREN: usize = 16;
 pub(super) struct CodexTools {
     session: Option<String>,
     turn: Option<String>,
-    waiting: Option<String>,
-    /// The normalized payload of the open wait (`waiting`).
-    card: Option<crate::agent_hook_payload::QuestionCard>,
-    retired: VecDeque<String>,
+    /// The open user-input wait and the settled request ids.
+    wait: super::native_wait::NativeWait,
     /// Live tool calls of the bound turn, for the tool readout.
     pub(super) tools: crate::agent_tool_readout::ToolReadout,
     /// `(agent_id, agent_type)` of the native children in flight (#2635-8052).
@@ -85,8 +83,7 @@ impl CodexTools {
             "UserPromptSubmit" => {
                 self.session = Some(receipt.session_id);
                 self.turn = receipt.turn_id;
-                self.waiting = None;
-                self.retired.clear();
+                self.wait.reset();
                 self.tools.clear();
                 // A new lead turn never inherits an old child's busy latch.
                 self.forget_children();
@@ -150,29 +147,21 @@ impl CodexTools {
     }
 
     pub(super) fn awaiting(&self) -> bool {
-        self.waiting.is_some()
+        self.wait.is_open()
     }
 
     /// The native tool call id of the open wait, if any.
     pub(super) fn wait_request(&self) -> Option<&str> {
-        self.waiting.as_deref()
+        self.wait.request()
     }
 
     /// The payload card of the open wait; never one of a settled request.
     pub(super) fn wait_card(&self) -> Option<&crate::agent_hook_payload::QuestionCard> {
-        self.card
-            .as_ref()
-            .filter(|card| Some(&card.request_id) == self.waiting.as_ref())
+        self.wait.card()
     }
 
     pub(super) fn clear(&mut self) {
-        self.card = None;
-        if let Some(id) = self.waiting.take() {
-            if self.retired.len() == 64 {
-                self.retired.pop_front();
-            }
-            self.retired.push_back(id);
-        }
+        self.wait.settle_open();
     }
 
     pub(super) fn receive(
@@ -226,9 +215,6 @@ impl CodexTools {
         }
         match receipt.hook_event_name.as_str() {
             "PreToolUse" if receipt.tool_name.as_deref() == Some("request_user_input") => {
-                if self.retired.contains(&id) {
-                    return None;
-                }
                 let input = receipt.tool_input?;
                 let card = crate::agent_hook_payload::codex_card(&id, &input);
                 let questions = serde_json::from_value::<Input>(input).ok()?.questions?;
@@ -240,14 +226,9 @@ impl CodexTools {
                 if text.is_empty() {
                     return None;
                 }
-                self.waiting = Some(id);
-                self.card = card;
-                Some(Activity::Question(text))
+                self.wait.open(id, card).then_some(Activity::Question(text))
             }
-            "PostToolUse" if self.waiting.as_ref() == Some(&id) => {
-                self.clear();
-                Some(Activity::Answered)
-            }
+            "PostToolUse" if self.wait.settle(&id) => Some(Activity::Answered),
             "PreToolUse" | "PostToolUse" => Some(Activity::Busy),
             _ => None, // PermissionRequest is deliberately not consumed.
         }

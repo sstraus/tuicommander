@@ -1,11 +1,5 @@
 //! Typed loop-carried results. Iteration scheduling remains with the run owner.
 
-// DEFERRED (2026-11-10) — contract entry points await the 004-2809 runtime consumer.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "003-e678 contract; first consumer 004-2809")
-)]
-
 use super::catalog::ObjectSchema;
 use super::collection::CollectionIdentity;
 use super::data_binding::{

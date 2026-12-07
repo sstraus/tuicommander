@@ -3,6 +3,7 @@ import "../mocks/tauri";
 import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { BranchSwitcher } from "../../components/BranchSwitcher/BranchSwitcher";
 import { branchSwitcherStore } from "../../stores/branchSwitcher";
+import { toastsStore } from "../../stores/toasts";
 import { mockInvoke } from "../mocks/tauri";
 
 const MOCK_BRANCHES = [
@@ -35,6 +36,18 @@ describe("BranchSwitcher", () => {
 
 	afterEach(() => {
 		vi.useRealTimers();
+	});
+
+	it("tells the user when the branch list cannot be loaded", async () => {
+		mockInvoke.mockImplementation((cmd: string) =>
+			cmd === "get_git_branches" ? Promise.reject("git exploded") : Promise.resolve(undefined),
+		);
+		const addSpy = vi.spyOn(toastsStore, "add");
+		branchSwitcherStore.open();
+		render(() => <BranchSwitcher {...defaultProps()} />);
+
+		await waitFor(() => expect(addSpy).toHaveBeenCalledWith("Could not load branches", "git exploded", "error", true));
+		addSpy.mockRestore();
 	});
 
 	it("does not render when closed", () => {

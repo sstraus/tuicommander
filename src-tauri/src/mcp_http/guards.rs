@@ -27,7 +27,7 @@ pub(super) struct Authenticated;
 
 /// Actual credential verification, distinct from transport admission.
 #[derive(Clone, Copy)]
-pub(super) struct UserAuthenticated;
+pub(crate) struct UserAuthenticated;
 
 /// Server-issued authority of one request that manages sessions, agents,
 /// launches and mail.
@@ -112,6 +112,14 @@ pub(super) fn require_local_or_auth(
                 "error": "This endpoint requires loopback access or authentication"
             })),
         ))
+    }
+}
+
+impl From<crate::mcp_http::guards::CallerAuthority> for crate::launch_service::Authority {
+    fn from(caller: crate::mcp_http::guards::CallerAuthority) -> Self {
+        Self::Caller {
+            owner: caller.is_owner(),
+        }
     }
 }
 

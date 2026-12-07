@@ -27,6 +27,8 @@ jobs:
   cleanup:
     timeout-minutes: 10
     permissions:
+      # actions: read lets a rerun read when this run started.
+      actions: read
       contents: write
     runs-on: ubuntu-latest
     outputs:
@@ -61,6 +63,21 @@ jobs:
           # asset-only cleanup. --cleanup-tag=false preserves the nightly tag (and the
           # stable /releases/tag/nightly URL); `|| true` tolerates the first-ever run
           # when no release exists yet.
+          #
+          # A rerun keeps the release that an earlier attempt of THIS run published
+          # (story 3161-17af): jobs that passed have uploaded to it. GitHub reruns this
+          # job on "Re-run all jobs" or when cleanup itself failed; deleting then would
+          # drop the assets of every job that is not rerun. A release published before
+          # the run started belongs to the previous nightly and is still replaced, and a
+          # missing release (cleanup failed between delete and create) is recreated.
+          if [ "$GITHUB_RUN_ATTEMPT" -gt 1 ]; then
+            run_created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+            published=$(gh release view nightly --repo "$GITHUB_REPOSITORY" --json publishedAt --jq .publishedAt 2>/dev/null || true)
+            if [ -n "$published" ] && ! [[ "$published" < "$run_created" ]]; then
+              echo "Attempt $GITHUB_RUN_ATTEMPT: keep the nightly release published at $published by this run"
+              exit 0
+            fi
+          fi
           gh release delete nightly --repo "$GITHUB_REPOSITORY" --cleanup-tag=false --yes || true
           gh release create nightly \
             --repo "$GITHUB_REPOSITORY" \
@@ -71,8 +88,8 @@ jobs:
             --latest=false
 
   build:
-    # Leave 15 minutes outside the macOS build step for setup and post actions.
-    timeout-minutes: ${{ matrix.platform == 'macos-latest' && 105 || 90 }}
+    # Leave 15 minutes outside the build steps for setup and post actions.
+    timeout-minutes: ${{ matrix.platform == 'macos-latest' && 135 || ((matrix.platform == 'windows-latest' || matrix.label == 'Linux-x64') && 105 || 90) }}
     needs: cleanup
     permissions:
       contents: write
@@ -169,6 +186,15 @@ jobs:
       - name: Upgrade CMake (Windows)
         if: matrix.platform == 'windows-latest'
         uses: lukka/get-cmake@latest
+
+      # MSVC 14.52 (VS 18) rejects any Clang older than 22 with a static_assert
+      # (STL1000) in yvals_core.h, so bindgen's libclang parse of the
+      # webrtc-audio-processing headers fails. bindgen only reads declarations:
+      # use MSVC's documented opt-out for that check.
+      - name: Let bindgen parse the VS 18 STL (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: bash
+        run: echo "BINDGEN_EXTRA_CLANG_ARGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v5
         with:
@@ -284,7 +310,11 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         # Run 40706484667 exhausted 60m with no Cargo cache (863 Rust misses).
         # Allow 50% more for cold macOS builds; see docs/guides/ci.md.
-        timeout-minutes: ${{ matrix.platform == 'macos-latest' && 90 || 60 }}
+        # Windows and Linux x64 get the same 90m: cold builds reach 52-60m and
+        # the Cargo target cache is evicted between nightlies (story 3161-17af).
+        # macOS gets 120m: run 47104249889 spent 87m14s in Cargo (79m on the
+        # tuicommander crate alone) and timed out while bundling the DMG.
+        timeout-minutes: ${{ matrix.platform == 'macos-latest' && 120 || ((matrix.platform == 'windows-latest' || matrix.label == 'Linux-x64') && 90 || 60) }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # sccache
@@ -380,6 +410,7 @@ jobs:
           fetch-tags: true
 
       - name: Verify complete desktop updater target selection
+        if: needs.build.result == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -458,18 +489,3 @@ jobs:
             --title "TUICommander $TAG" \
             --notes "Nightly build from \`nightly\`. Download the latest rolling build from the [nightly release](https://github.com/sstraus/tuicommander/releases/tag/nightly)." \
             --prerelease
-
-  retry-failed:
-    timeout-minutes: 15
-    needs: build
-    if: failure()
-    permissions:
-      actions: write
-    runs-on: ubuntu-latest
-    steps:
-      - name: Retry failed jobs
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "Retrying failed jobs for run ${{ github.run_id }}..."
-          gh run rerun ${{ github.run_id }} --failed --repo "$GITHUB_REPOSITORY"

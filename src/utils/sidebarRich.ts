@@ -71,11 +71,13 @@ export function branchFacts(i: BranchFactsInput, nowMs: number): BranchFacts {
 	};
 }
 
-export type AgentRowState = "working" | "idle" | "input" | "error";
+export type AgentRowState = "working" | "stalled" | "idle" | "input" | "error";
 
 export interface AgentFactsInput {
 	awaitingInput: "question" | "error" | string | null;
 	busy: boolean;
+	/** Backend stall flag: a silent "working" agent is not shown as working. */
+	stalled?: boolean;
 	agentIntent: string | null;
 	currentTask: string | null;
 	lastPrompt: string | null;
@@ -90,7 +92,15 @@ export interface AgentFacts {
 /** `task` is the already-displayable current task (see `displayTask`). */
 export function agentFacts(i: AgentFactsInput, task: string | null): AgentFacts {
 	const state: AgentRowState =
-		i.awaitingInput === "error" ? "error" : i.awaitingInput === "question" ? "input" : i.busy ? "working" : "idle";
+		i.awaitingInput === "error"
+			? "error"
+			: i.awaitingInput === "question"
+				? "input"
+				: i.stalled
+					? "stalled"
+					: i.busy
+						? "working"
+						: "idle";
 	return {
 		state,
 		// Blank is absent: an empty intent must not hide the task or the prompt.
@@ -169,8 +179,9 @@ export interface SubagentRow {
 	id: string;
 	title: string;
 	running: boolean;
+	interrupted: boolean;
 	toolCalls: number;
-	/** Compact age: since spawn while running, since the return once done. */
+	/** Compact age: since spawn until returned, since the return once done. */
 	age: string;
 }
 
@@ -190,9 +201,51 @@ export function subagentRows(flow: ProgressFlow | undefined, sessionId: string |
 				id: p.id,
 				title: p.title,
 				running,
+				interrupted: p.state === "interrupted",
 				toolCalls: p.toolCalls,
-				age: compactAge(at.get(`${p.id}:${running ? "spawn" : "return"}`), nowMs),
+				age: compactAge(at.get(`${p.id}:${p.state === "done" ? "return" : "spawn"}`), nowMs),
 			};
 		});
 	return [...rows.filter((r) => r.running), ...rows.filter((r) => !r.running)];
+}
+
+/** `feat/pgw/cache` → `["feat/pgw/", "cache"]`: the path up to the last slash renders muted. */
+export function splitBranchPath(name: string): [prefix: string, leaf: string] {
+	const cut = name.lastIndexOf("/") + 1;
+	return [name.slice(0, cut), name.slice(cut)];
+}
+
+export interface QuietBranchInput {
+	isMainCheckout: boolean;
+	isSelected: boolean;
+	isShell?: boolean;
+	sessions: number;
+	additions: number;
+	deletions: number;
+	dirtyFiles: number | null | undefined;
+	hasPr: boolean;
+	/** The lifecycle chip the row prints (`BranchFacts.state`), null when it prints none. */
+	lifecycleChip: BranchFacts["state"];
+	/** A kept checkout carries the Reset Keep control. */
+	kept: boolean;
+}
+
+/**
+ * A branch with nothing to say: no session, no uncommitted work, no pull request
+ * and no lifecycle chip. R and C fold these into the repository's Quiet section.
+ * The main checkout and the selected branch always stay in sight.
+ */
+export function isQuietBranch(i: QuietBranchInput): boolean {
+	return (
+		!i.isMainCheckout &&
+		!i.isSelected &&
+		!i.isShell &&
+		i.sessions === 0 &&
+		i.additions === 0 &&
+		i.deletions === 0 &&
+		!i.dirtyFiles &&
+		!i.hasPr &&
+		i.lifecycleChip === null &&
+		!i.kept
+	);
 }

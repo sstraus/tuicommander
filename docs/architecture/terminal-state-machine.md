@@ -385,57 +385,36 @@ Stored in **both** Rust (`AppState.active_sub_tasks`) and frontend (`terminalsSt
 
 ## 7. Completion Notification
 
-Fires when an agent was busy for ≥5s then truly goes idle.
+One definition, in the backend (#3281-3a0d). The session-state accumulator
+(`state.rs` `CompletionCycle::observe`, called from `publish_session_state_change`)
+watches the session `activity` and issues a completion receipt,
+`SessionState.completion = {sequence, duration_ms, muted}`:
 
-**Two signals share one per-busy-cycle completion latch:**
+- A cycle starts when the session goes `busy`, `background` or `stalled`. A plain shell
+  with OSC 133 integration starts it only on a `C` marker, so a prompt redraw is not work.
+- When the session is back to `idle`/`completed` with no sub-tasks, a cycle of at least
+  5 s settles: 10 s for an agent, 800 ms for a shell. Going busy again inside the settle
+  cancels it. A question or error ends the cycle without a receipt.
+- A process exit delivers a pending cycle at once.
+- `sequence` grows by one per receipt; `muted` is set for a spawned (parented) session
+  when `silence_remote_completions` is on.
 
-### Path 1: Session exit (Terminal.tsx)
+The same receipt drives three deliveries, and none of them decides completion:
 
-```
-Process exits → reader thread ends → exit callback fires
-         │
-         ├── terminal is active tab? → SKIP
-         ├── cycle already notified? → SKIP
-         │
-         └── mark cycle notified → play("completion")
-             (does NOT set unseen — user may switch soon)
-```
+- Desktop (`useTerminalCompletionNotifications.ts`, through `onSessionCompletion` in
+  `useAgentPolling.ts`): plays the chime unless muted, sets `unseen`, adds the activity
+  item. It skips the tab in view and the 15 s system-wake grace window. The listener
+  remembers the tab of each session, so the receipt that follows a process exit still
+  reaches the tab that cleared its PTY id.
+- Mobile (`useMobileNotifications.ts`): plays the chime when `sequence` grows while the
+  Sessions list is visible, unless muted. `useSessions.ts` also keys the unseen badge
+  on this receipt sequence, not `agent_state`. Opening a session acknowledges only
+  its current sequence; a later receipt becomes unseen through polling or SSE.
+- Phone push (`state.rs`): sends `"completed"` when push is ready, the receipt is not
+  muted and the desktop is away; questions share the per-session push window.
 
-### Path 2: Busy-to-idle (App.tsx) — sets unseen
-
-```
-onBusyToIdle(id, durationMs)
-         │
-         ├── durationMs < 5s? ────────────────────── SKIP
-         ├── terminal is active tab? ─────────────── SKIP
-         │
-         ├── agentType set? ── YES ─► defer 10s ──► fireCompletion()
-         │                 NO ──────► fireCompletion()
-         │
-         ▼
-    fireCompletion()
-         │
-	     ├── cycle already notified? ───── SKIP (exit won the race)
-         ├── terminal is active tab? ──── SKIP (user switched to it)
-         ├── debouncedBusy still true? ── SKIP (went busy again)
-         ├── terminal removed? ────────── SKIP
-         ├── activeSubTasks > 0? ──────── SKIP (agents still running)
-         ├── awaitingInput set? ────────── SKIP (question/error active)
-         │
-         ▼
-    mark cycle notified
-    play("completion")
-    set unseen = true
-    → tab turns purple (Unseen)
-    → when user views: tab turns green (Done)
-```
-
-### Sound deduplication
-
-The first path to handle a busy cycle marks `completionNotified`. The other path
-then exits without calling the notification manager. A subsequent idle→busy
-transition resets the latch. This deduplicates an immediate process exit and a
-delayed BUSY→IDLE callback even when they are more than the audio cooldown apart.
+The first snapshot a client sees is its baseline; a receipt it already holds never
+plays again.
 
 ### Timing under the new architecture
 

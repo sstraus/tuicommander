@@ -23,7 +23,6 @@ vi.mock("../../hooks/usePty", () => ({
 		resize,
 		sendCommand,
 		close: vi.fn(),
-		getKittyFlags: vi.fn().mockResolvedValue(0),
 	}),
 }));
 vi.mock("../../transport", async (importOriginal) => ({
@@ -186,7 +185,8 @@ describe("Pending agent launch readiness", () => {
 		await waitFor(() => expect(ptyOptions.has("live-session")).toBe(true));
 		terminalsStore.update(id, { shellState: "busy", pendingInitCommand: "claude" });
 		expect(sendCommand).not.toHaveBeenCalled();
-		shellIdle("live-session");
+		// An agent tab reads the shell edge from the normalized snapshot only.
+		ptyOptions.get("live-session")?.onStateChange?.({ shell_state: "idle" });
 		await waitFor(() => expect(sendCommand).toHaveBeenCalledWith("live-session", "claude", null));
 	});
 });

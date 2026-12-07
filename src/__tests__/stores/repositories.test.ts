@@ -1,5 +1,8 @@
 import { batch } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.unmock("../../stores/appLogger");
+
 import { testInScope, testInScopeAsync } from "../helpers/store";
 
 const mockInvoke = vi.fn().mockResolvedValue(undefined);
@@ -105,6 +108,21 @@ describe("repositoriesStore", () => {
 				vi.advanceTimersByTime(500);
 				const repo = lastRepositoryMutation().repos.find((mutation) => mutation.id === "/repo")?.after;
 				expect(repo).not.toHaveProperty("worktreeDiagnostics");
+			});
+		});
+
+		// Catches: a saved UI record becomes a second owner of the backend Keep decision.
+		it("never persists backend Keep projections or legacy cleanup decisions", () => {
+			testInScope(() => {
+				store.add({ path: "/repo", displayName: "test" });
+				const legacy = { cleanupKept: true, cleanup: { eligible: false, reason: "kept" } };
+				store.setWorkspace("/repo", "feature", legacy);
+				vi.advanceTimersByTime(500);
+				const repo = lastRepositoryMutation().repos.find((mutation) => mutation.id === "/repo")?.after;
+				expect(repo).toHaveProperty("workspaces.feature");
+				expect(repo).not.toHaveProperty("workspaces.feature.cleanupKept");
+				expect(repo).not.toHaveProperty("workspaces.feature.cleanup");
+				expect(store.get("/repo")?.workspaces.feature.cleanupKept).toBe(true);
 			});
 		});
 
@@ -268,6 +286,26 @@ describe("repositoriesStore", () => {
 				store.setWorkspace("/repo", "main");
 				store.setWorkspace("/repo", "main", { additions: 5, deletions: 3 });
 				expect(store.get("/repo")!.workspaces["main"].additions).toBe(5);
+			});
+		});
+
+		// Catches: a terminal focus switch (lastActiveTerminal) or a diffstat tick
+		// rewriting repositories.json and echoing a re-read to every window.
+		it("setWorkspace with only derived fields does not write repositories.json", async () => {
+			await testInScopeAsync(async () => {
+				store.add({ path: "/repo", displayName: "test" });
+				store.setWorkspace("/repo", "main");
+				await vi.advanceTimersByTimeAsync(500);
+				mockInvoke.mockClear();
+
+				store.setWorkspace("/repo", "main", { lastActiveTerminal: "term-2", additions: 4, deletions: 1 });
+				await vi.advanceTimersByTimeAsync(500);
+				expect(mockInvoke.mock.calls.filter((call: unknown[]) => call[0] === "save_repositories")).toHaveLength(0);
+				expect(store.get("/repo")!.workspaces["main"].lastActiveTerminal).toBe("term-2");
+
+				store.setWorkspace("/repo", "main", { worktreePath: "/repo/wt" });
+				await vi.advanceTimersByTimeAsync(500);
+				expect(lastRepositoryMutation().repos.map((entry) => entry.id)).toEqual(["/repo"]);
 			});
 		});
 

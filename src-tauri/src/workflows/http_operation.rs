@@ -1,8 +1,4 @@
 //! Typed HTTP configuration and pure request/response projection.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "009 HTTP awaits host composition in 008")
-)]
 
 use super::catalog::{ActivityDescriptor, ObjectSchema, ValueType};
 use super::connector::{BoundedValue, ConnectorContract, safe_header};

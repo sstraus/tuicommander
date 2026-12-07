@@ -90,3 +90,14 @@ export function normalizePathSegments(path: string): string {
 	}
 	return root + (root && !root.endsWith("/") && parts.length ? "/" : "") + parts.join("/");
 }
+
+/** First free "name copy.ext", "name copy 2.ext", ... among `existing` sibling names. */
+export function freeCopyName(name: string, isDir: boolean, existing: ReadonlySet<string>): string {
+	const idx = name.lastIndexOf(".");
+	const hasExt = !isDir && idx > 0;
+	const base = hasExt ? name.slice(0, idx) : name;
+	const ext = hasExt ? name.slice(idx) : "";
+	let candidate = `${base} copy${ext}`;
+	for (let n = 2; existing.has(candidate); n++) candidate = `${base} copy ${n}${ext}`;
+	return candidate;
+}

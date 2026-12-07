@@ -1,6 +1,6 @@
 <div class="docs-hero">
   <h1 class="docs-hero__title">TUICommander Documentation</h1>
-  <p class="docs-hero__tagline">Run multiple AI coding agents in parallel across isolated Git worktrees. Observe, control, and merge AI development from a single terminal workspace.</p>
+  <p class="docs-hero__tagline">Organize dozens of repositories at once and orchestrate multiple AI agents and models across them, each on its own Git worktree. Observe, control, and merge from a single window.</p>
   <div id="tuic-hero-search" class="docs-hero__search"></div>
 </div>
 
@@ -32,13 +32,14 @@
 ## Key Features
 
 - **Terminal Management** — Tabbed terminals with split panes, drag-and-drop reordering, and per-branch isolation via Git worktrees
-- **AI Agent Support** — Auto-detect Claude Code, Codex, Gemini CLI and more. Monitor progress, costs, and active subtasks in real time
+- **AI Agent Support** — Auto-detect Claude Code, Codex, Antigravity CLI and more. Monitor progress, costs, and active subtasks in real time
 - **Git Worktrees** — Each branch gets its own working directory. Create, merge, archive, and batch-manage worktrees from the UI
 - **GitHub Integration** — PR badges, CI status rings, merge from the UI, post-merge cleanup, and notification bell for PR events
 - **Plugin System** — Extend TUICommander with JavaScript plugins. Full API for terminals, git, notifications, and status bar widgets
 - **MCP Bridge** — Expose app capabilities to AI agents via Model Context Protocol
 - **[Project Progress](./user-guide/project-progress.md)** — Append-only journal per project: agent `done` and `blocked` reports plus the `intent:` markers TUICommander captures, surfaced through the toolbar bell
 - **[Design Mode](./user-guide/design-mode.md)** — Pick an element in a dedicated Chrome window and add its context to an agent terminal's editable draft
+- **[Browser tab](./user-guide/browser-tab.md)** — An installed Chrome, Edge or Chromium streamed into a tab, driven by you and by agents through the `browser` tool
 - **[Remote Daemon](./user-guide/remote-access.md#tuic-remote-beta)** — `tuic-remote` runs the backend headless on a server or build host: same HTTP/WebSocket API, no Tauri, no GUI
 
 The complete, always-current capability inventory lives in the [Feature Reference](./FEATURES.md).

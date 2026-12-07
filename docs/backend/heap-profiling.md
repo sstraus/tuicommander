@@ -150,8 +150,3 @@ Profiles contain code addresses, binary/source paths and allocation/thread metad
 application logs and throwaway data can still contain sensitive information.
 Keep raw captures, executable, symbols and process snapshots local; share a redacted
 numeric/stack summary. Do not capture the daily instance or read its credentials.
-
-## Recorded application experiment
-
-See [the measured isolated run](heap-profiling-results.md) for source/symbol identity,
-retained allocation stacks, process split, overhead and unresolved attribution.

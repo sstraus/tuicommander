@@ -16,7 +16,6 @@ vi.mock("@tauri-apps/api/webviewWindow", async (importOriginal) => importOrigina
 vi.mock("@tauri-apps/api/core", async (importOriginal) => importOriginal());
 vi.mock("../../stores/dictation", () => ({ dictationStore: { state: native.state } }));
 vi.mock("../../transport", () => ({ isTauri: () => true }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { error: vi.fn() } }));
 
 import { useDictationHotkey } from "../../hooks/useDictationHotkey";
 

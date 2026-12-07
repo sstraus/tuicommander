@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Point at the bug: Design Mode — TUICommander Blog</title>
+  <meta name="description" content="Click an element on your dev server in Edge or Chrome, add a comment, and your agent receives its selector, styles, design tokens and source location. It can also read page errors and take screenshots." />
+
+  <meta property="og:title" content="Point at the bug: Design Mode — TUICommander" />
+  <meta property="og:description" content="Click an element on your dev server in Edge or Chrome, add a comment, and your agent receives its selector, styles, design tokens and source location. It can also read page errors and take screenshots." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/design-mode.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-08">November 8, 2026</time>
+      <h1>Point at the bug: Design Mode</h1>
+      <p class="blog-post-summary">Click an element on your dev server in Edge or Chrome, add a comment, and your agent receives its selector, styles, design tokens and source location. It can also read page errors and take screenshots.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>“The button on the right, the second one”</h2>
+      <p>Describing a UI bug to an agent in words is slow and lossy. “The padding is off on the card in the sidebar” could be any of five cards. You end up pasting a screenshot and hoping the agent finds the component.</p>
+      <p>Design Mode lets you point instead. You pick elements on the running page, comment on each, and send the batch to an agent that is working in the same repository.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Starting it</h2>
+      <p>Open an agent terminal in your repository and choose <strong>Start Design Mode</strong> from its context menu or the Command Palette. TUIC opens a dedicated browser profile for that repository, in Edge or Chrome (Safari is unsupported), and loads the extension from that profile’s own folder. You do not install anything by hand. Start succeeds only after the extension acknowledges the launched page, so a broken launch reports <code>browser_not_ready</code> and closes.</p>
+      <p>A single discovered dev server opens directly. Otherwise the sidebar lists the configured and running dev servers, accepts a URL in its address bar, and offers <strong>Start dev server</strong> if you set a <strong>Run Script</strong> in Repository Settings. You can also right-click an HTTP(S) link in a terminal and choose <strong>Start in Design Mode</strong>.</p>
+      <p>Branded Google Chrome 137 and later ignores automatic extension loading. TUIC reports that and asks you to pick Edge or Chromium.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Pick, comment, send</h2>
+      <p>Open the extension sidebar, choose <strong>Pick element</strong> and click. A numbered card appears and normal browsing resumes. <strong>Multi</strong> keeps collecting until you press Stop, Escape, or the two-minute timeout ends it. A tab holds at most 32 picks.</p>
+      <p>Each card shows the source file and line when the page exposes them, the DOM path, a screenshot, a collapsible raw-data section and its own comment. The agent receives selectors, DOM paths, snippets, selected styles, CSS tokens and framework source hints. Tokens include references in shorthand declarations such as <code>padding: var(--gap)</code>.</p>
+      <p>Pick the receiving agent, then click <strong>Send</strong>. The terminal that launched Design Mode is selected first; other live local agents in the same Git repository, linked worktrees included, are listed. Only commented picks are sent. If the agent is idle the feedback is delivered at once; otherwise it queues for the next idle window, and the sidebar says which happened. A failed send keeps your cards.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Page errors, without copying the console</h2>
+      <p>The extension records uncaught errors, unhandled promise rejections, <code>console.error</code> calls and failed <code>&lt;script&gt;</code>, <code>&lt;link&gt;</code> and <code>&lt;img&gt;</code> loads (a 404 module included), from the start of page load, in every frame. The sidebar keeps the last 50 per tab and shows an <strong>Errors</strong> section. Tick <strong>Attach to feedback</strong> or use <strong>Send errors only</strong>. Failed <code>fetch</code> and XHR requests are not observed.</p>
+      <p>Everything from the page is untrusted. Rust strips terminal controls and URL queries, redacts recognised secrets, bounds the text and fences it before the agent reads it.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>When the agent drives the page</h2>
+      <p>The agent can also act on the reviewed tab through the <code>ui</code> tool: <code>design_navigate</code>, <code>design_reload</code>, <code>design_screenshot</code>, <code>design_errors</code> and <code>design_eval</code>. Screenshots default to WebP at quality 25 and can be PNG, with an optional <code>max_long_edge</code>.</p>
+      <p>Local pages need no consent to reload, navigate, read errors or screenshot. Running JavaScript with <code>design_eval</code>, and any command on a remote host, needs your click on <strong>Allow agents on this host</strong> in the sidebar settings. That consent covers one session and one host and ends when the browser closes.</p>
+      <p>There is also a <strong>Chat</strong> tab in the side panel that shows the transcript of the live agent, with its question options as buttons, so you can talk to the agent without leaving the page.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <ul>
+        <li>Windows discovery offers configured URLs and the address bar; it does not attribute listeners to sessions.</li>
+        <li>Cross-origin frame picks keep DOM evidence but have no frame screenshot.</li>
+        <li>Close an existing Design Mode browser window before starting again: Chromium ignores new extension flags on a running profile.</li>
+        <li>Design Mode stops by itself 60 seconds after the browser goes away. <strong>Stop Design Mode</strong> closes only the browser it opened.</li>
+      </ul>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>The full flow, permissions and the extension’s messages are in the <a href="https://tuicommander.com/docs/user-guide/design-mode.html">Design Mode guide</a>. Next to it, the new <a href="/blog/browser-tab.html">Browser tab</a> shows a page inside TUIC for agents to drive.</p>
+    </div>
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

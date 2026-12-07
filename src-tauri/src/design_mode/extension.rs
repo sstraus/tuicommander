@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// Page text cannot close its evidence fence, forge comments, or emit controls.
-pub(super) fn fenced(text: &str) -> String {
+pub(crate) fn fenced(text: &str) -> String {
     let clean: String = text
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
@@ -114,6 +114,10 @@ pub(crate) async fn message(
             }
             Some("heartbeat") => heartbeat(&state, &body).await,
             Some("send") => super::send::send(state, body.clone()).await,
+            Some("chat_read") => super::extension_chat::read(&state, &body).await,
+            Some("chat_cancel") => super::extension_chat::cancel(&state, &body).await,
+            Some("chat_wait") => super::extension_chat::wait(&state, &body).await,
+            Some("chat_send") => super::extension_chat::send(state, body.clone()).await,
             Some("pick") => pick_evidence(&body["raw"]).map(Value::String),
             _ => Err("Unknown Design Mode action".into()),
         }

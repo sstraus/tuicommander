@@ -3,6 +3,7 @@ import { t } from "../../i18n";
 import { registerModal } from "../../stores/modalStack";
 import { HttpRpcError, rpc } from "../../transport";
 import type { DirEntry } from "../../types/fs";
+import { isOnActivatableControl } from "../../utils/enterKey";
 import d from "../shared/dialog.module.css";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
@@ -110,7 +111,7 @@ export const RemoteRepoPicker: Component<RemoteRepoPickerProps> = (props) => {
 		registerModal(props.onClose);
 
 		const handleKeydown = (e: KeyboardEvent) => {
-			if (e.key === "Enter" && !loading() && cwd().trim()) {
+			if (e.key === "Enter" && !loading() && cwd().trim() && !isOnActivatableControl(e)) {
 				e.preventDefault();
 				props.onConfirm(cwd().trim());
 				props.onClose();

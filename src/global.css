@@ -198,6 +198,8 @@
 }
 
 :root {
+  /* Space after a tab's close control; the button owns its hit area. */
+  --tab-close-end-gutter: 4px;
   --bg-primary: #1e1e1e;
   --bg-secondary: #252526;
   --bg-tertiary: #2d2d30;
