@@ -739,7 +739,7 @@ async fn failed_link_confirmation_preserves_same_batch_mail_order() {
             .unwrap()
             .iter()
             .any(|event| event["direction"] == "out"
-                && event["outcome"] == "failed: telegram_transport_unavailable"),
+                && event["outcome"] == "failed: telegram_upstream_failure: status 502"),
         "{events}"
     );
 }

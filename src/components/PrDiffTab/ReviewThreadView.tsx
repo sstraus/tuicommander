@@ -12,7 +12,7 @@ import type { ReviewSession } from "./useReviewSession";
 /** One GitHub review thread: replies, resolve/unresolve, reply box. State changes only after the backend confirms. */
 export const ReviewThreadView: Component<{ thread: ReviewThread; session: ReviewSession }> = (props) => {
 	const [draft, setDraft] = createSignal("");
-	const busy = () => props.session.busyThread() === props.thread.id;
+	const busy = () => props.session.busyThreads().has(props.thread.id);
 	const line = () => props.thread.line ?? props.thread.originalLine;
 	const reply = async () => {
 		const body = draft().trim();

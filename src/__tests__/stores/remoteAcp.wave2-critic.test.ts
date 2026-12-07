@@ -11,7 +11,6 @@ vi.mock("../../invoke", () => ({
 	}),
 }));
 vi.mock("../../transport", () => ({ rpc: remoteRpc }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { debug: vi.fn() } }));
 vi.mock("../../stores/toasts", () => ({ toastsStore: { add: vi.fn() } }));
 vi.mock("../../stores/ui", () => ({ uiStore: { setAiChatPanelVisible: vi.fn() } }));
 
@@ -24,7 +23,7 @@ it("retains a remote permission refresh when a card arrives before the response"
 			sessionId: "chat-1",
 			request: {
 				sessionId: "chat-1",
-				toolCall: { title: "Run tests" },
+				title: "Run tests",
 				options: [{ optionId: "allow", name: "Allow", kind: "allow_once" as const }],
 			},
 		},

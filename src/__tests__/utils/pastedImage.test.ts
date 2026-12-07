@@ -1,9 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
-}));
 
 import { invoke } from "../../invoke";
 import { pastedImageFiles, savePastedImage } from "../../utils/pastedImage";

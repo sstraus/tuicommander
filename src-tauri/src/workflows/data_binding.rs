@@ -1,11 +1,5 @@
 //! Explicit top-level data projections. Values and provenance are data, not grants.
 
-// DEFERRED (2026-11-10) — contract entry points await the 004-2809 runtime consumer.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "003-e678 contract; first consumer 004-2809")
-)]
-
 use super::catalog::{FieldSchema, ObjectSchema, ValueType};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -352,6 +346,25 @@ pub(crate) fn validate_bindings(
     Ok(())
 }
 
+/// One bound field, as preview and execution both resolve it. An absent source
+/// takes the target default; an unknown source never does.
+pub(crate) fn resolve_bound(
+    source: &DataSource,
+    field: &FieldSchema,
+    workflow: &BTreeMap<String, Datum>,
+    outputs: &BTreeMap<usize, BTreeMap<String, Datum>>,
+    scopes: &super::scope_data::ScopeValues,
+) -> Datum {
+    let datum = source.resolve(workflow, outputs, scopes);
+    match (&datum.state, &field.default) {
+        (DataState::Absent, Some(value)) => Datum {
+            state: DataState::Present(value.clone()),
+            provenance: BTreeSet::from([DataOrigin::Default]),
+        },
+        _ => datum,
+    }
+}
+
 /// Resolve against an immutable producer snapshot. A missing producer is unknown,
 /// not an omitted field, and cannot be masked by a target default.
 pub(crate) fn resolve_bindings(
@@ -364,10 +377,10 @@ pub(crate) fn resolve_bindings(
     let mut values = BTreeMap::new();
     let mut provenance = BTreeMap::new();
     for (name, source) in bindings {
-        if !target.fields.contains_key(name) {
+        let Some(field) = target.fields.get(name) else {
             return Err(format!("binding.{name}: unknown target field"));
-        }
-        let datum = source.resolve(workflow, outputs, scopes);
+        };
+        let datum = resolve_bound(source, field, workflow, outputs, scopes);
         match datum.state {
             DataState::Unknown => return Err(format!("binding.{name}: source is unknown")),
             DataState::Absent => {}

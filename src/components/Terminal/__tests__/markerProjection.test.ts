@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { type DecodedRow, decodeBinaryFrame, rowText } from "../canvasTerminalUtils";
 import { hiddenMarkerRows, planSuggestOverlay } from "../suggestOverlay";
+import { ViewportProjection } from "../viewportProjection";
 import claude from "./fixtures/claude-markers-1873.json";
 import paragraphs from "./fixtures/codex-answer-paragraphs-1872.json";
 import codex from "./fixtures/codex-markers-1873.json";
@@ -96,4 +97,53 @@ it("removes the marker indent on both real Claude paragraphs while the second wr
 	}
 	const second = answers[1];
 	expect(rowText(rows.get(second.index + 1)!)).toContain("enough to wrap");
+});
+
+/** One terminal row from text; the speech balloon is wide, so a spacer cell follows it. */
+function textRow(index: number, text: string): DecodedRow {
+	const cells: number[] = [];
+	for (const char of text) {
+		const cp = char.codePointAt(0)!;
+		cells.push(cp);
+		if (cp === 0x1f4ac) cells.push(0);
+	}
+	const count = cells.length;
+	return {
+		index,
+		count,
+		wrapped: false,
+		codepoints: Uint32Array.from(cells),
+		fg: new Uint32Array(count),
+		bg: new Uint32Array(count),
+		attrs: new Uint8Array(count),
+	};
+}
+
+describe("inline answer markers", () => {
+	// Catches: a marker written after prose on its row ("**Result:** 💬 …") painted as a
+	// glyph because only row-start markers are omitted, while code and prompts that quote
+	// the glyph lose it.
+	it("omits_a_marker_after_prose_but_keeps_fenced_and_prompt_text", () => {
+		const lines = [
+			"⏺ Done.",
+			"  **Selected row:** 💬 the blue bar is gone.",
+			"  ```",
+			"  echo 💬 literal",
+			"  ```",
+			"❯ please print 💬 here",
+		];
+		const rows = new Map(lines.map((line, i) => [i, textRow(i, line)]));
+		const plan = planSuggestOverlay(rows.size, (i) => {
+			const row = rows.get(i);
+			return row ? { text: rowText(row), isWrapped: false } : null;
+		});
+		expect([...plan.answerMarkers]).toEqual([1]);
+		const projection = new ViewportProjection(rows, hiddenMarkerRows(plan.blocks), plan.answerMarkers);
+		const shown = (i: number) => rowText(projection.projectRow(rows.get(i)!)!);
+		expect(shown(1)).toBe("  **Selected row:** the blue bar is gone.");
+		expect(shown(3)).toContain("💬");
+		expect(shown(5)).toContain("💬");
+		// The row is not an answer: hiding the glyph must not add the green bar.
+		expect(plan.blocks.some((block) => block.row === 1)).toBe(false);
+	});
 });

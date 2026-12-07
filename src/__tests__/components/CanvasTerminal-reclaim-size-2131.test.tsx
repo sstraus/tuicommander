@@ -1,7 +1,7 @@
 import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import fixture from "../../dev/fixtures/ego-intent-1948.json";
-import { VisibleIntersectionObserver } from "../helpers/visibleIntersectionObserver";
+import { installCanvasTerminalFixture } from "../helpers/canvasTerminalFixture";
 
 const { transport } = vi.hoisted(() => ({
 	transport: {
@@ -34,21 +34,8 @@ const FOREIGN = { rows: 24, cols: 80 };
 beforeEach(() => {
 	transport.sink = null;
 	transport.invoke.mockReset().mockResolvedValue(undefined);
-	Object.defineProperty(document, "fonts", {
-		configurable: true,
-		value: { load: async () => [], ready: Promise.resolve() },
-	});
-	vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-		width: 400,
-		height: 300,
-		top: 0,
-		left: 0,
-		right: 400,
-		bottom: 300,
-		x: 0,
-		y: 0,
-		toJSON: () => ({}),
-	});
+	installCanvasTerminalFixture({ box: { width: 400, height: 300 } });
+
 	const ctx = new Proxy({} as Record<string, unknown>, {
 		get: (t, k: string) =>
 			k === "measureText"
@@ -56,14 +43,6 @@ beforeEach(() => {
 				: (t[k] ?? (() => {})),
 	});
 	vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
-	vi.stubGlobal(
-		"ResizeObserver",
-		class {
-			observe() {}
-			disconnect() {}
-		},
-	);
-	vi.stubGlobal("IntersectionObserver", VisibleIntersectionObserver);
 });
 afterEach(() => {
 	vi.restoreAllMocks();

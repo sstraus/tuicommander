@@ -72,10 +72,6 @@ vi.mock("../../stores/remoteConnections", () => ({
 	},
 }));
 
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { error: vi.fn() },
-}));
-
 import { RemoteMachinesPanel } from "../../components/SettingsPanel/tabs/services/RemoteMachinesPanel";
 
 function sshConnection(deploy: "never" | "on_connect" | "installed" = "never") {

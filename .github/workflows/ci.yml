@@ -1,12 +1,17 @@
 name: CI
 
 on:
+  # Dispatch on main when publication does not produce a main push CI run.
+  # Checking out main from a tag run still saves in the tag cache scope.
+  workflow_dispatch:
   pull_request:
   push:
     branches:
       - main
       - 'release/**'
-      - 'fix/release-*-public'
+  # Seeds the native target caches on the default branch (docs/guides/ci-native-rust.md).
+  schedule:
+    - cron: '0 3 * * 0'
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -26,7 +31,17 @@ concurrency:
 # See docs/guides/ci.md.
 env:
   SCCACHE_IDLE_TIMEOUT: "0"
+  # One bounded local compiler store inside each Rust archive, not thousands
+  # of branch-scoped GHA objects competing with the target artifacts.
+  SCCACHE_GHA_ENABLED: "false"
+  # Keep the compiler store outside the source checkout (tests inspect repos).
+  SCCACHE_DIR: ${{ github.workspace }}/../.sccache
+  SCCACHE_CACHE_SIZE: "256M"
+  # DEFERRED (2026-12-06) — release/nightly/remote-daemon keep their own cache
+  # policies outside this CI change; measure their usage in the public proof.
   RUST_VERSION: "1.99.1"
+  # Archive producers and partition runners must use one nextest.
+  NEXTEST_VERSION: "0.9.140"
 
 jobs:
   socket:
@@ -109,6 +124,12 @@ jobs:
       - name: Remote daemon release workflow contracts
         run: python3 .github/workflows/tests/test-remote-daemon-release.py
 
+      - name: Discord changelog workflow contracts
+        run: python3 .github/workflows/tests/test-discord-changelog.py
+
+      - name: Nightly cleanup rerun workflow contracts
+        run: python3 .github/workflows/tests/test-nightly-release-cleanup.py
+
       - name: Linux desktop release workflow contracts
         run: |
           python3 .github/workflows/tests/test-linux-desktop-release.py
@@ -123,9 +144,10 @@ jobs:
       - name: Typecheck
         run: pnpm exec tsc --noEmit
 
-      # A `scripts/*` gitignore rule once hid a script that CI and package.json call.
-      - name: Referenced scripts are tracked
-        run: grep -ohE 'scripts/[A-Za-z0-9_./-]+\.(mjs|sh|js|py)' package.json .github/workflows/*.yml | sort -u | xargs git ls-files --error-unmatch
+      # Same command as `make check`: import cycles, HOME-relative Gits paths
+      # and hard-coded temp dirs, each with its self-test.
+      - name: Source policy
+        run: pnpm check:source
 
       - name: Third-party notices (JavaScript)
         run: |
@@ -165,7 +187,11 @@ jobs:
 
       # File-level timings stay visible without a line per passing test.
       # Keep isolation, async-leak detection and the config's four-worker cap.
+      # Release candidates skip Vitest: the frontend is platform independent and
+      # already passed in the master validation of its wave. The shard jobs and the
+      # required gate still run, so the check names and results do not change.
       - name: Tests
+        if: ${{ !startsWith(github.ref, 'refs/heads/release/') }}
         run: bash scripts/with-test-tmp.sh pnpm exec vitest run --reporter=default --shard=${{ matrix.shard }}/4
 
   # Preserve the existing required check name. A failed/cancelled/skipped shard
@@ -185,7 +211,6 @@ jobs:
 
   # Always runs: clippy + tests on Linux (fastest, catches most issues)
   rust:
-    # Leave headroom for cold builds and the post-job cache upload.
     timeout-minutes: 80
     name: Rust (Linux-x64)
     runs-on: ubuntu-22.04
@@ -231,10 +256,17 @@ jobs:
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.10
 
+      # Saved by trusted default-branch runs only; see the Rust cache note in rust-cross.
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
+          prefix-key: v1-local-sccache-rust
+          # Candidate/PR caches cannot warm sibling candidates. Keep one writer
+          # scope; all branches can restore these default-branch archives.
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
           workspaces: './src-tauri -> target'
+          cache-directories: ${{ env.SCCACHE_DIR }}
+          cache-on-failure: true
 
       - name: Install nextest
         uses: taiki-e/install-action@nextest
@@ -262,7 +294,6 @@ jobs:
       - name: Clippy
         working-directory: src-tauri
         env:
-          SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
           CARGO_INCREMENTAL: "0"
           CMAKE_C_COMPILER_LAUNCHER: "sccache"
@@ -271,12 +302,18 @@ jobs:
           CMAKE_CXX_FLAGS: '-fPIC'
           RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
         # bm25 is a vendored third-party patch (patches/bm25): not ours to lint.
-        run: cargo clippy --workspace --exclude bm25 --all-targets --features dictation -- -D warnings
+        # ipc-mock-test lints the mock-IPC tests that the Tests step below runs.
+        # test-fixtures stays off: linting the fixture binaries fails today
+        # (clippy::zombie_processes in mcp_fixture_server.rs:277, rb run 20261205T204725Z-89383).
+        run: cargo clippy --workspace --exclude bm25 --all-targets --features dictation,ipc-mock-test -- -D warnings
 
+      # ipc-mock-test compiles the nine mock-IPC tests that no other lane runs
+      # (repo info/diff/GitHub/PR/branches HTTP-vs-IPC parity, the native
+      # one-shot dispatch, the desktop watcher event). Headless coverage stays in
+      # the Remote daemon job, which builds without the desktop feature.
       - name: Tests
         working-directory: src-tauri
         env:
-          SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
           CARGO_INCREMENTAL: "0"
           CMAKE_C_COMPILER_LAUNCHER: "sccache"
@@ -284,8 +321,12 @@ jobs:
           CMAKE_C_FLAGS: '-fPIC'
           CMAKE_CXX_FLAGS: '-fPIC'
           RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
-          TUIC_FIXTURE_FEATURES: dictation,test-fixtures
-        run: bash ../scripts/with-test-tmp.sh cargo nextest run --workspace --features dictation,test-fixtures --profile ci
+          TUIC_FIXTURE_FEATURES: dictation,test-fixtures,ipc-mock-test
+        # Release candidates run the platform-sensitive selection (docs/guides/ci-native-rust.md).
+        run: |
+          select=()
+          if [[ "$GITHUB_REF" == refs/heads/release/* ]]; then select=(-E "$(cat .config/nextest-release-filter.txt)"); fi
+          bash ../scripts/with-test-tmp.sh cargo nextest run --workspace --features dictation,test-fixtures,ipc-mock-test --profile ci "${select[@]}"
 
 
       # This check invokes nextest and compiled Rust tests. Keep it out of the
@@ -301,7 +342,6 @@ jobs:
       - name: Doctests
         working-directory: src-tauri
         env:
-          SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
           CARGO_INCREMENTAL: "0"
           CMAKE_C_COMPILER_LAUNCHER: "sccache"
@@ -343,13 +383,21 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
 
+      # Local sccache store, carried inside the Rust cache archive (3400); the GHA
+      # backend measured 4 hits in 1777 requests here (run 47536246755).
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.10
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
+          prefix-key: v1-local-sccache-rust
+          # Candidate/PR caches cannot warm sibling candidates. Keep one writer
+          # scope; all branches can restore these default-branch archives.
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
           workspaces: './src-tauri -> target'
+          cache-directories: ${{ env.SCCACHE_DIR }}
+          cache-on-failure: true
 
       - name: Install nextest
         uses: taiki-e/install-action@nextest
@@ -357,11 +405,8 @@ jobs:
       - name: Check tuic-remote
         working-directory: src-tauri
         env:
-          SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
           CARGO_INCREMENTAL: "0"
-          CMAKE_C_COMPILER_LAUNCHER: "sccache"
-          CMAKE_CXX_COMPILER_LAUNCHER: "sccache"
           CMAKE_C_FLAGS: '-fPIC'
           CMAKE_CXX_FLAGS: '-fPIC'
           RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
@@ -372,23 +417,26 @@ jobs:
       - name: Headless tests
         working-directory: src-tauri
         env:
-          SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
           CARGO_INCREMENTAL: "0"
-          CMAKE_C_COMPILER_LAUNCHER: "sccache"
-          CMAKE_CXX_COMPILER_LAUNCHER: "sccache"
           CMAKE_C_FLAGS: '-fPIC'
           CMAKE_CXX_FLAGS: '-fPIC'
           RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
         run: bash ../scripts/with-test-tmp.sh cargo nextest run --no-default-features --workspace --exclude tuic-dictation --profile ci
 
-  # Push to main only: verify build on macOS and Windows.
+  # macOS and Windows build once and test in parallel:
+  # - `checks` lanes run the compile checks and Clippy.
+  # - `tests` lanes build one nextest archive and upload it.
+  # - rust-native-tests runs four partitions of that archive on the same OS.
+  # - rust-native keeps the required check names Rust (macOS-ARM) and
+  #   Rust (Windows-x64): it fails unless every lane and partition passed and
+  #   all four partitions saw the same suite size.
+  # Layout, cache and sccache decisions: docs/guides/ci-native-rust.md.
   # GPU notes:
   # - macOS: whisper-rs compiled with Metal (target-specific dep) — always GPU.
   # - Windows: this compile check is CPU-only; releases add --features vulkan.
   #   CUDA support is optional (add Jimver/cuda-toolkit + --features cuda if needed).
   rust-cross:
-    # Separate macOS checks from the full native suite so each has its own budget.
     timeout-minutes: ${{ matrix.timeout }}
     name: Rust (${{ matrix.label }})
     # Runs on pull_request too, not just push. Gating it on push meant macOS and
@@ -398,7 +446,7 @@ jobs:
       matrix:
         include:
           - platform: macos-latest
-            label: macOS-ARM
+            label: macOS-ARM archive
             lane: tests
             timeout: 120
           - platform: macos-latest
@@ -406,11 +454,23 @@ jobs:
             lane: checks
             timeout: 60
           - platform: windows-latest
-            label: Windows-x64
-            lane: all
+            label: Windows-x64 archive
+            lane: tests
             timeout: 120
+          - platform: windows-latest
+            label: Windows-x64 Clippy
+            lane: checks
+            timeout: 75
 
     runs-on: ${{ matrix.platform }}
+    # Local sccache store inside the Rust cache archive (3400). The GHA backend
+    # measured 0.14% (macOS) and 1.88% (Windows) hits in run 47536246755.
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: '0'
+      # Git Bash converts /Z7 into a Windows path before native Cargo.
+      CMAKE_C_FLAGS: ${{ matrix.platform == 'macos-latest' && '-march=armv8.4-a' || '-Z7' }}
+      CMAKE_CXX_FLAGS: ${{ matrix.platform == 'macos-latest' && '-march=armv8.4-a' || '-Z7' }}
     steps:
       # Git for Windows defaults to core.autocrlf=true, which rewrites every
       # checked-out file to CRLF. The suite compares file bytes it wrote itself
@@ -419,7 +479,7 @@ jobs:
       # checkout, because the test fixtures create their own repositories in
       # temp directories, which no .gitattributes of ours would reach.
       - name: Keep line endings verbatim (Windows)
-        if: matrix.label == 'Windows-x64'
+        if: matrix.platform == 'windows-latest'
         shell: bash
         run: git config --global core.autocrlf false
 
@@ -429,6 +489,15 @@ jobs:
           # See the rust job: include_str! reaches into the `plugins` submodule.
           submodules: recursive
 
+      # MSVC 14.52 (VS 18) rejects any Clang older than 22 with a static_assert
+      # (STL1000) in yvals_core.h, so bindgen's libclang parse of the
+      # webrtc-audio-processing headers fails. bindgen only reads declarations:
+      # use MSVC's documented opt-out for that check.
+      - name: Let bindgen parse the VS 18 STL (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: bash
+        run: echo "BINDGEN_EXTRA_CLANG_ARGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" >> "$GITHUB_ENV"
+
       # Keep the Windows build/target dir short (C:/t): whisper.cpp's nested
       # CMake TryCompile paths can exceed the 260-char MAX_PATH that MSBuild's
       # FileTracker enforces (it ignores LongPathsEnabled). The bundled WebRTC
@@ -436,15 +505,9 @@ jobs:
       # hashtablez_sampler_force_weak_definition.cc resolves one character past
       # 260 from the meson build dir under a normal target path.
       - name: Short CARGO_TARGET_DIR (Windows)
-        if: matrix.label == 'Windows-x64'
+        if: matrix.platform == 'windows-latest'
         shell: bash
-        run: echo "CARGO_TARGET_DIR=C:/t" >> $GITHUB_ENV
-
-      # VS 2026's STL requires Clang 22. Bindgen loads libclang, not clang.exe.
-      - name: Install LLVM 22 for bindgen (Windows)
-        if: matrix.label == 'Windows-x64'
-        shell: pwsh
-        run: ./.github/scripts/install-ci-llvm.ps1
+        run: echo "CARGO_TARGET_DIR=C:/t" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v5
         with:
@@ -458,11 +521,6 @@ jobs:
         shell: bash
         run: python -m pip install --upgrade meson ninja
 
-      # The launch matrix is #[cfg(unix)], so only the macOS leg needs it.
-      - name: Install launch-matrix shells
-        if: matrix.platform == 'macos-latest'
-        run: scripts/install-launch-shells.sh
-
       - name: Install Rust ${{ env.RUST_VERSION }}
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -472,31 +530,44 @@ jobs:
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.10
 
+      # Only a trusted default-branch run saves the target cache (a push to main
+      # or the weekly schedule). Every branch gets its own copy of a 1-3 GB
+      # target dir otherwise, which filled the 10 GB repository quota and evicted
+      # the seed (docs/guides/ci-native-rust.md). Every other ref restores it. A miss still
+      # builds everything and skips no check or test.
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
+          prefix-key: v1-local-sccache-rust
+          # Candidate/PR caches cannot warm sibling candidates. Keep one writer
+          # scope; all branches can restore these default-branch archives.
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
           workspaces: './src-tauri -> target'
-          key: ${{ matrix.lane == 'checks' && 'macos-checks' || '' }}
+          key: ${{ matrix.lane }}
           # On Windows the real target dir is CARGO_TARGET_DIR=C:/t (MAX_PATH workaround).
           # rust-cache's `workspaces` input joins target with root, so it can't point at
           # an absolute path — use `cache-directories` instead.
-          cache-directories: ${{ matrix.label == 'Windows-x64' && 'C:/t' || '' }}
+          cache-directories: |
+            ${{ env.SCCACHE_DIR }}
+            ${{ matrix.platform == 'windows-latest' && 'C:/t' || '' }}
           # A failed/cancelled test run must not discard an hour of compilation.
           # sccache cannot cache linked test/binary targets; retain C:/t too.
-          cache-on-failure: ${{ matrix.label == 'Windows-x64' }}
+          cache-on-failure: ${{ matrix.platform == 'windows-latest' }}
 
       - name: Install nextest
-        if: matrix.lane != 'checks'
-        uses: taiki-e/install-action@nextest
+        if: matrix.lane == 'tests'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@${{ env.NEXTEST_VERSION }}
+          fallback: none
 
       # A restored Windows build cache (C:/t) may hold a CMakeCache.txt from an
       # older VS generator (e.g. VS 17 2022). When the runner image moves to a
       # newer VS (18 2026), CMake aborts: "generator does not match the generator
       # used previously". Drop the stale CMake config so whisper-rs-sys
-      # reconfigures against the current toolchain (sccache still caches the
-      # actual compiles, so the rebuild cost is minimal).
+      # reconfigures against the current toolchain.
       - name: Clear stale CMake cache (Windows)
-        if: matrix.label == 'Windows-x64'
+        if: matrix.platform == 'windows-latest'
         shell: pwsh
         run: |
           if (Test-Path C:/t) {
@@ -526,48 +597,174 @@ jobs:
           fi
 
       - name: Desktop frontend embedding
-        if: matrix.lane != 'tests'
+        if: matrix.lane == 'checks'
         shell: bash
         run: bash scripts/check-desktop-embedding.sh
 
       - name: Windows library compile check
-        if: matrix.label == 'Windows-x64'
-        # Reject platform-only source errors before building test targets.
+        if: matrix.lane == 'checks' && matrix.platform == 'windows-latest'
+        # Reject platform-only source errors early in the checks lane.
         run: cargo check --locked --manifest-path src-tauri/Cargo.toml --lib --target x86_64-pc-windows-msvc
 
+      # test-fixtures stays off here, see the Linux Clippy step.
       - name: Clippy
-        if: matrix.lane != 'tests'
+        if: matrix.lane == 'checks'
         working-directory: src-tauri
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-          CARGO_INCREMENTAL: "0"
-          CMAKE_C_COMPILER_LAUNCHER: "sccache"
-          CMAKE_CXX_COMPILER_LAUNCHER: "sccache"
-          # Use -Z7: Git Bash converts /Z7 into a Windows path before native Cargo.
-          CMAKE_C_FLAGS: ${{ matrix.platform == 'macos-latest' && '-march=armv8.4-a' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
-          CMAKE_CXX_FLAGS: ${{ matrix.platform == 'macos-latest' && '-march=armv8.4-a' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
         # bm25 is a vendored third-party patch (patches/bm25): not ours to lint.
         run: cargo clippy --workspace --exclude bm25 --all-targets --features dictation -- -D warnings
 
       # Windows runs the suite too. It used to be skipped, which is why Windows
       # regressions only ever surfaced in a user's build.
-      - name: Tests
-        if: matrix.lane != 'checks'
+      #
+      # The archive holds the test binaries and the fixture executables; the
+      # relay is built once here too, so a partition never needs a toolchain.
+      - name: Build test archive
+        if: matrix.lane == 'tests'
+        shell: bash
         working-directory: src-tauri
         env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-          CARGO_INCREMENTAL: "0"
           # Windows d27aa1739 spent 45m36s compiling tests before the fixture
           # setup rebuilt dev for 18m15s. As on macOS, skip optimizing workspace
           # harnesses; Cargo.toml keeps dependencies and tuic-terminal at O1.
           CARGO_PROFILE_TEST_OPT_LEVEL: "0"
-          # The setup build must share nextest's profile and feature graph.
-          TUIC_FIXTURE_FEATURES: dictation,test-fixtures
-          CMAKE_C_COMPILER_LAUNCHER: "sccache"
-          CMAKE_CXX_COMPILER_LAUNCHER: "sccache"
-          # Use -Z7: Git Bash converts /Z7 into a Windows path before native Cargo.
-          CMAKE_C_FLAGS: ${{ matrix.platform == 'macos-latest' && '-march=armv8.4-a' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
-          CMAKE_CXX_FLAGS: ${{ matrix.platform == 'macos-latest' && '-march=armv8.4-a' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
-        run: bash ../scripts/with-test-tmp.sh cargo nextest run --workspace --features dictation,test-fixtures --profile ci
+        run: |
+          tmp="$RUNNER_TEMP"; if command -v cygpath > /dev/null; then tmp=$(cygpath -u "$RUNNER_TEMP"); fi
+          native() { if command -v cygpath > /dev/null; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
+          exe=""; if [[ "$RUNNER_OS" == "Windows" ]]; then exe=".exe"; fi
+          out="$tmp/nextest-archive"
+          mkdir -p "$out"
+          bash ../scripts/with-test-tmp.sh cargo nextest archive --locked --workspace \
+            --features dictation,test-fixtures --profile ci \
+            --archive-file "$(native "$out")/tests.tar.zst"
+          # The partitions run these prebuilt (build-fixture-bins.sh and .ps1).
+          for fixture in tuic-acp-fixture-agent tuic-mcp-fixture-server; do
+            test -f "${CARGO_TARGET_DIR:-target}/debug/$fixture$exe"
+          done
+          NEXTEST_ENV="$(native "$tmp")/relay-env" python scripts/build-relay-test.py
+          relay=$(sed -n 's/^TUIC_RELAY_BIN=//p' "$tmp/relay-env")
+          if command -v cygpath > /dev/null; then relay=$(cygpath -u "$relay"); fi
+          test -x "$relay"
+          tar -cf "$out/relay.tar" -C "$(dirname "$relay")" "$(basename "$relay")"
+          git rev-parse HEAD > "$out/commit"
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.lane == 'tests'
+        with:
+          name: nextest-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nextest-archive/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  rust-native-tests:
+    timeout-minutes: 45
+    name: Native tests (${{ matrix.label }} ${{ matrix.partition }}/4)
+    needs: rust-cross
+    # A failed Clippy lane must not hide test results: run whenever the run lives.
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [macOS-ARM, Windows-x64]
+        partition: [1, 2, 3, 4]
+        include:
+          - label: macOS-ARM
+            platform: macos-latest
+          - label: Windows-x64
+            platform: windows-latest
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Keep line endings verbatim (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      # The launch matrix is #[cfg(unix)], so only the macOS leg needs it.
+      - name: Install launch-matrix shells
+        if: matrix.platform == 'macos-latest'
+        run: scripts/install-launch-shells.sh
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@${{ env.NEXTEST_VERSION }}
+          fallback: none
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: nextest-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nextest-archive
+
+      - name: Run archived partition
+        shell: bash
+        working-directory: src-tauri
+        env:
+          PARTITION: ${{ matrix.partition }}
+        run: |
+          tmp="$RUNNER_TEMP"; if command -v cygpath > /dev/null; then tmp=$(cygpath -u "$RUNNER_TEMP"); fi
+          native() { if command -v cygpath > /dev/null; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
+          exe=""; if [[ "$RUNNER_OS" == "Windows" ]]; then exe=".exe"; fi
+          out="$tmp/nextest-archive"
+          test "$(cat "$out/commit")" = "$(git rev-parse HEAD)"
+          tar -xf "$out/relay.tar" -C "$out"
+          test -x "$out/tuic-relay$exe"
+          TUIC_RELAY_BIN="$(native "$out/tuic-relay$exe")"
+          TUIC_PREBUILT_FIXTURE_DIR="$(native "$PWD/target/debug")"
+          export TUIC_RELAY_BIN TUIC_PREBUILT_FIXTURE_DIR
+          # Release candidates run the platform-sensitive selection (docs/guides/ci-native-rust.md).
+          select=()
+          if [[ "$GITHUB_REF" == refs/heads/release/* ]]; then select=(-E "$(cat .config/nextest-release-filter.txt)"); fi
+          bash ../scripts/with-test-tmp.sh cargo-nextest nextest run --profile ci \
+            --archive-file "$(native "$out")/tests.tar.zst" --extract-to "$(native "$PWD")" \
+            --partition "hash:$PARTITION/4" --no-tests=fail "${select[@]}" 2>&1 | tee "$out/run.log"
+          # run + skipped is the whole suite; the result job compares it across partitions.
+          counts="$tmp/counts"
+          mkdir -p "$counts"
+          line=$(grep -E 'Summary .* tests? run:' "$out/run.log" | tail -1)
+          run=$(printf '%s' "$line" | sed -n 's/.* \([0-9][0-9]*\) tests\{0,1\} run:.*/\1/p')
+          skipped=$(printf '%s' "$line" | sed -n 's/.* \([0-9][0-9]*\) skipped.*/\1/p')
+          test -n "$run" && test -n "$skipped"
+          echo "$run $skipped" > "$counts/$PARTITION.txt"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-counts-${{ matrix.label }}-${{ matrix.partition }}
+          path: ${{ runner.temp }}/counts/
+          if-no-files-found: ignore
+
+  # Required check names stay Rust (macOS-ARM) and Rust (Windows-x64). A failed,
+  # cancelled or skipped lane or partition fails both: attribution is in the
+  # lane and partition jobs themselves.
+  rust-native:
+    timeout-minutes: 5
+    name: Rust (${{ matrix.label }})
+    needs: [rust-cross, rust-native-tests]
+    if: always()
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        label: [macOS-ARM, Windows-x64]
+    steps:
+      - uses: actions/download-artifact@v4
+        if: needs.rust-native-tests.result == 'success'
+        with:
+          pattern: native-counts-${{ matrix.label }}-*
+          merge-multiple: true
+          path: counts
+
+      - name: Require every lane, every partition and one suite size
+        env:
+          LANES_RESULT: ${{ needs.rust-cross.result }}
+          TESTS_RESULT: ${{ needs.rust-native-tests.result }}
+        run: |
+          test "$LANES_RESULT" = success && test "$TESTS_RESULT" = success
+          test "$(find counts -name '*.txt' | wc -l)" -eq 4
+          cat counts/*.txt
+          # Ignored tests count as skipped in every partition, so the run counts do not add
+          # up to the total; only the total itself must agree across partitions.
+          awk '{total[$1 + $2] = 1} END {n = 0; for (t in total) n++; if (n != 1) { print "partitions disagree on the suite size (distinct totals: " n ")"; exit 1 } }' counts/*.txt

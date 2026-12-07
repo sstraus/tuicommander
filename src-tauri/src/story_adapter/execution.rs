@@ -7,7 +7,9 @@
 //! adapter reports `complete` without that receipt was completed outside TUIC: it
 //! shows as such and releases no dependent.
 
-use super::{ApplyOp, ExternalStories, ExternalStory, revision, status_of, text, unsupported};
+use super::{
+    AdapterError, ApplyOp, ExternalStories, ExternalStory, revision, status_of, text, unsupported,
+};
 use crate::stories::{
     AvailableTransitions, ExternalExecution, ExternalTransition, Story, StoryCommand, StoryOrigin,
     StoryPhaseMove, StoryStatus, StoryStore, StoryTransition, StoryTransitionActor,
@@ -156,7 +158,14 @@ impl ExternalStories {
         for id in dependencies {
             let accepted = match known.get(id) {
                 Some(raw) => ledger.accepted(raw),
-                None => ledger.accepted(&self.backend.get_story(id).map_err(text)?),
+                None => match self.backend.get_story(id) {
+                    Ok(raw) => ledger.accepted(&raw),
+                    // The backend archived or deleted it (Wiz archives completed
+                    // stories): a dependency nobody can show no longer holds work back,
+                    // and one vanished id must not fail every read of the project.
+                    Err(AdapterError::NotFound(_)) => true,
+                    Err(error) => return Err(text(error)),
+                },
             };
             if !accepted {
                 return Ok(false);

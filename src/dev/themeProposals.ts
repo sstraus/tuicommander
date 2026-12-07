@@ -17,5 +17,5 @@ export interface ThemeProposal {
 }
 
 // The 2026-09-22 review was applied to the shipped themes; its state before
-// the edits is kept in docs/design/theme-gallery-2026-09-22/.
+// the edits is kept in stories/artifacts/3335-c85f/theme-gallery-2026-09-22/.
 export const THEME_PROPOSALS: Record<string, ThemeProposal> = {};

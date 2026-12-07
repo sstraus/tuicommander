@@ -118,11 +118,11 @@
 }
 
 .agentBadge {
+  color: inherit;
+  line-height: inherit;
   font-family: var(--font-ui);
   font-size: var(--font-sm);
   font-weight: 500;
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
   background: var(--bg-tertiary);
   white-space: nowrap;
   flex: 0 1 auto;
@@ -448,3 +448,36 @@
 
 .toggleBtn { position: relative; overflow: visible; }
 @media (max-width: 600px) { .bar { height: auto; min-height: 44px; } }
+
+.quotaOverview {
+  --quota-width: min(480px, calc(100vw - 24px));
+  position: fixed;
+  bottom: calc(var(--status-height) + 8px);
+  left: clamp(12px, var(--quota-anchor, 12px), calc(100vw - var(--quota-width) - 12px));
+  z-index: 1001;
+  width: var(--quota-width);
+  max-height: calc(100dvh - var(--status-height) - 24px);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-secondary);
+  color: var(--fg-primary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-bottom-anchor);
+}
+
+.quotaOverview header, .quotaOverview footer { padding: 8px 12px; }
+.quotaOverview h2 { margin: 0; font-size: var(--font-lg); }
+.quotaOverview footer { display: flex; justify-content: flex-end; border-top: 1px solid var(--border); }
+.quotaAccounts { overflow-y: auto; border-top: 1px solid var(--border); }
+.quotaAccounts p { margin: 12px; }
+.quotaAccount { display: grid; gap: 6px; padding: 8px 12px; overflow-wrap: anywhere; }
+.quotaAccount + .quotaAccount { border-top: 1px solid var(--border); }
+.quotaLine { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px; }
+.quotaLine > strong { font-family: var(--font-mono); }
+.quotaAccount small { color: var(--fg-secondary); font-size: var(--font-xs); }
+.quotaActive { color: var(--accent); }
+.quotaWindow { display: grid; gap: 4px; }
+.quotaTrack { height: 4px; background: var(--bg-highlight); border-radius: var(--radius-sm); overflow: hidden; }
+.quotaTrack span { display: block; height: 100%; background: var(--success); }
+.quotaTrack span[data-low="true"] { background: var(--warning); }

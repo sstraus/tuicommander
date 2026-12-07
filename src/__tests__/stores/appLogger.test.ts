@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// This subject observes real log entries, not only logging calls.
+vi.unmock("../../stores/appLogger");
+
 import { isPerfDebug, setPerfDebug } from "../../utils/perfDebug";
 import { testInScope, testInScopeAsync } from "../helpers/store";
 
@@ -479,6 +483,32 @@ describe("appLogger", () => {
 			await appLogger.hydrateFromRust();
 			// Should only add 1 new entry (id=999), not duplicate the local one
 			expect(appLogger.entryCount()).toBe(countBefore + 1);
+		});
+	});
+
+	// Catches: id-based dedupe across two independent counters — a Rust entry whose id
+	// equals a local id is dropped, and the frontend's own mirrored entry (other id) is duplicated.
+	it("hydrateFromRust dedupes by content and keeps Rust entries whose id collides with a local one", async () => {
+		let localId: number;
+		testInScope(() => {
+			appLogger.info("app", "mirrored-line");
+			localId = appLogger.getEntries()[0].id;
+		});
+		mockRpc.mockImplementation((cmd: string) => {
+			if (cmd === "get_logs") {
+				return Promise.resolve([
+					{ id: localId!, timestamp_ms: 1000, level: "info", source: "git", message: "rust-startup", data_json: null },
+					{ id: 500, timestamp_ms: 2000, level: "info", source: "app", message: "mirrored-line", data_json: null },
+				]);
+			}
+			return Promise.resolve(undefined);
+		});
+		await testInScopeAsync(async () => {
+			await appLogger.hydrateFromRust();
+			const entries = appLogger.getEntries();
+			expect(entries.filter((e) => e.message === "mirrored-line")).toHaveLength(1);
+			expect(entries.filter((e) => e.message === "rust-startup")).toHaveLength(1);
+			expect(new Set(entries.map((e) => e.id)).size).toBe(entries.length);
 		});
 	});
 

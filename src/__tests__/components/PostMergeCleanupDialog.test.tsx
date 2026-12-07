@@ -26,6 +26,16 @@ describe("PostMergeCleanupDialog", () => {
 		expect(labels.length).toBe(4);
 	});
 
+	// Catches review #167: the delete-remote option offered for a fork PR.
+	it("offers no remote branch deletion for a fork pull request", () => {
+		const props = { ...defaultProps(), isCrossRepository: true };
+		const { container } = render(() => <PostMergeCleanupDialog {...props} />);
+		expect(container.querySelector("[data-testid='step-check-delete-remote']")).toBeNull();
+		fireEvent.click(container.querySelector("[data-testid='execute-btn']")!);
+		const steps: CleanupStep[] = props.onExecute.mock.calls[0][0];
+		expect(steps.map((s) => s.id)).not.toContain("delete-remote");
+	});
+
 	it("toggling a checkbox updates its checked state", () => {
 		const { container } = render(() => <PostMergeCleanupDialog {...defaultProps()} />);
 		const checkbox = container.querySelector("input[data-testid='step-check-switch']") as HTMLInputElement;
@@ -73,6 +83,23 @@ describe("PostMergeCleanupDialog", () => {
 		const skipBtn = container.querySelector("[data-testid='skip-btn']") as HTMLButtonElement;
 		expect(executeBtn.disabled).toBe(true);
 		expect(skipBtn.disabled).toBe(true);
+	});
+
+	// Catches: Escape or an overlay click dismissing the dialog while cleanup steps still run (review #166).
+	it("ignores Escape and overlay clicks while steps execute", () => {
+		const props = defaultProps();
+		const { container } = render(() => <PostMergeCleanupDialog {...props} executing={true} />);
+		fireEvent.keyDown(document, { key: "Escape" });
+		fireEvent.click(container.firstElementChild as HTMLElement);
+		expect(props.onSkip).not.toHaveBeenCalled();
+	});
+
+	it("dismisses on Escape and overlay click when idle", () => {
+		const props = defaultProps();
+		const { container } = render(() => <PostMergeCleanupDialog {...props} />);
+		fireEvent.keyDown(document, { key: "Escape" });
+		fireEvent.click(container.firstElementChild as HTMLElement);
+		expect(props.onSkip).toHaveBeenCalledTimes(2);
 	});
 
 	it("shows per-step status icons", () => {

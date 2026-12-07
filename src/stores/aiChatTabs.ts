@@ -4,6 +4,7 @@ interface ChatTabs {
 	ids: string[];
 	active: string;
 	pinnedRepos?: Record<string, string>;
+	titles?: Record<string, string>;
 }
 
 const STORAGE_KEY = "tuic-ai-chat-tabs";
@@ -25,7 +26,7 @@ function read(): Record<string, ChatTabs> {
 						([session, path]) => ids.includes(session) && typeof path === "string" && path.length > 0,
 					),
 				);
-				valid[root] = { ids, active: candidate.active, pinnedRepos };
+				valid[root] = { ids, active: candidate.active, pinnedRepos, titles: openTitles(ids, candidate.titles) };
 			}
 		}
 		return valid;
@@ -34,13 +35,20 @@ function read(): Record<string, ChatTabs> {
 	}
 }
 
+function openTitles(ids: string[], titles: ChatTabs["titles"]): Record<string, string> {
+	return Object.fromEntries(
+		Object.entries(titles ?? {}).filter(([id, title]) => ids.includes(id) && typeof title === "string" && title.trim()),
+	);
+}
+
 function save(root: string, tabs: ChatTabs): void {
 	const pinnedRepos = Object.fromEntries(
 		Object.entries(tabs.pinnedRepos ?? byRoot()[root]?.pinnedRepos ?? {}).filter(([session]) =>
 			tabs.ids.includes(session),
 		),
 	);
-	const next = { ...byRoot(), ...read(), [root]: { ...tabs, pinnedRepos } };
+	const titles = openTitles(tabs.ids, tabs.titles ?? byRoot()[root]?.titles);
+	const next = { ...byRoot(), ...read(), [root]: { ...tabs, pinnedRepos, titles } };
 	setByRoot(next);
 	try {
 		localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
@@ -51,6 +59,12 @@ function save(root: string, tabs: ChatTabs): void {
 
 export const aiChatTabs = {
 	ids: (root: string) => byRoot()[root]?.ids ?? [],
+	title: (root: string, session: string) => byRoot()[root]?.titles?.[session],
+	rename(root: string, session: string, title: string): void {
+		const current = byRoot()[root];
+		if (!current?.ids.includes(session)) return;
+		save(root, { ...current, titles: { ...current.titles, [session]: title.trim() } });
+	},
 	pinnedRepo: (root: string, session: string) => byRoot()[root]?.pinnedRepos?.[session] ?? null,
 	pinRepo(root: string, session: string, repo: string | null): void {
 		const current = byRoot()[root];
@@ -89,10 +103,14 @@ export const aiChatTabs = {
 		const pinnedRepos = { ...current?.pinnedRepos };
 		if (pinnedRepos[replacing]) pinnedRepos[session] = pinnedRepos[replacing];
 		delete pinnedRepos[replacing];
+		const titles = { ...current?.titles };
+		if (titles[replacing]) titles[session] = titles[replacing];
+		delete titles[replacing];
 		save(root, {
 			ids: ids.filter((id) => id !== session).map((id) => (id === replacing ? session : id)),
 			active: session,
 			pinnedRepos,
+			titles,
 		});
 	},
 	replace(root: string, session: string): void {

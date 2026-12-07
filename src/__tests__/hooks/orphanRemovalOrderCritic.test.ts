@@ -30,7 +30,6 @@ describe("orphan removal order and session binding (critic-1188 r2)", () => {
 				merged_branches: [],
 			})),
 			getRepoDiffStats: vi.fn().mockResolvedValue({ diff_stats: {}, last_commit_ts: {}, workspace_statuses: {} }),
-			detectOrphanWorktrees: vi.fn().mockResolvedValue([]),
 			assessOrphanCleanup: vi.fn(async () => assessments),
 			beginOrphanCleanup: vi.fn().mockResolvedValue(undefined),
 			pendingOrphanCleanupAnswer: vi.fn().mockResolvedValue(null),

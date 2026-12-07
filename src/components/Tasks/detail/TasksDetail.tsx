@@ -7,6 +7,7 @@ import { appLogger } from "../../../stores/appLogger";
 import type { WorkItemDetail, WorkItemRef } from "../../../types/work-items.gen";
 import { writeClipboard } from "../../../utils/clipboard";
 import { handleOpenUrl } from "../../../utils/openUrl";
+import { PrReviewWorkflowAction } from "../../PrReviewWorkflow/PrReviewWorkflowAction";
 import { Button } from "../../ui/Button";
 import { Textarea } from "../../ui/Textarea";
 import { START_WORK_NEEDS_REPO, suggestedBranch, useStartWork } from "../startWork";
@@ -75,7 +76,14 @@ export function TasksDetail(props: TasksDetailProps) {
 	}
 	return (
 		<section class={styles.detail} aria-label="Task detail" hidden={props.visible === false || !props.reference}>
-			<Show when={model.detail()} fallback={<p>{model.loading() ? "Loading task…" : "No task selected"}</p>}>
+			<Show
+				when={model.detail()}
+				fallback={
+					<p class={styles.placeholder} role="status">
+						{model.loading() ? "Loading task…" : "No task selected"}
+					</p>
+				}
+			>
 				{(detail) => (
 					<>
 						<header class={styles.header}>
@@ -127,6 +135,13 @@ export function TasksDetail(props: TasksDetailProps) {
 									</Button>
 								</Show>
 							</div>
+							<Show when={detail().item.itemType === "pull" && (workspace()?.repoPath ?? props.repoPath)}>
+								{(project) => (
+									<div class={styles.workflow}>
+										<PrReviewWorkflowAction project={project()} pullRequestUrl={detail().item.url} compact />
+									</div>
+								)}
+							</Show>
 							<h2>{detail().item.title}</h2>
 							<Show when={detail().item.assignees.length || detail().item.labels.length}>
 								<div class={styles.metadata}>

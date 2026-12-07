@@ -11,11 +11,8 @@ vi.mock("../../invoke", () => ({
 	invoke: mockInvoke,
 	listen: mockListen,
 }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() },
-}));
 
-import { handleAgentExitCompletion } from "../../components/Terminal/agentExitCompletion";
+import { applySessionStateEvent } from "../../hooks/useAgentPolling";
 import { useTerminalCompletionNotifications } from "../../hooks/useTerminalCompletionNotifications";
 import { activityStore } from "../../stores/activityStore";
 import { notificationsStore } from "../../stores/notifications";
@@ -24,22 +21,31 @@ import { terminalsStore } from "../../stores/terminals";
 
 type SystemWakeHandler = (event: { payload: number }) => void;
 
-const addTerminal = (agentType: "claude" | null = null) =>
-	terminalsStore.add({
-		sessionId: null,
+let nextSession = 0;
+const addTerminal = () => {
+	const sessionId = `s${++nextSession}`;
+	const id = terminalsStore.add({
+		sessionId,
 		fontSize: 14,
-		name: agentType ? "Claude" : "Shell",
+		name: "Claude",
 		cwd: "/repo",
 		awaitingInput: null,
-		agentType,
+		agentType: "claude",
 	});
-
-const runBusyCycle = async (id: string, durationMs = 6_000) => {
-	terminalsStore.update(id, { shellState: "busy" });
-	await vi.advanceTimersByTimeAsync(durationMs);
-	terminalsStore.update(id, { shellState: "idle" });
-	await vi.advanceTimersByTimeAsync(2_000);
+	return { id, sessionId };
 };
+
+/** One backend `session-state-changed` push carrying completion receipt `sequence`. */
+const push = (sessionId: string, sequence: number, muted = false) =>
+	applySessionStateEvent({
+		session_id: sessionId,
+		state: {
+			agent_type: "claude",
+			agent_state: "idle",
+			activity: "idle",
+			...(sequence > 0 ? { completion: { sequence, duration_ms: 6_000, muted } } : {}),
+		},
+	});
 
 const resetStores = () => {
 	for (const id of terminalsStore.getIds()) terminalsStore.remove(id);
@@ -51,8 +57,6 @@ describe("useTerminalCompletionNotifications", () => {
 	let dispose: (() => void) | undefined;
 	let systemWakeHandler: SystemWakeHandler | undefined;
 	let playCompletion: ReturnType<typeof vi.spyOn>;
-	let addActivityItem: ReturnType<typeof vi.spyOn>;
-	const navigateToTerminal = vi.fn();
 
 	beforeEach(() => {
 		vi.useFakeTimers();
@@ -64,12 +68,10 @@ describe("useTerminalCompletionNotifications", () => {
 			return Promise.resolve(mockUnlisten);
 		});
 		mockUnlisten.mockClear();
-		navigateToTerminal.mockClear();
 		playCompletion = vi.spyOn(notificationsStore, "playCompletion").mockResolvedValue(undefined);
-		addActivityItem = vi.spyOn(activityStore, "addItem");
 		createRoot((rootDispose) => {
 			dispose = rootDispose;
-			useTerminalCompletionNotifications({ navigateToTerminal });
+			useTerminalCompletionNotifications();
 		});
 	});
 
@@ -77,117 +79,87 @@ describe("useTerminalCompletionNotifications", () => {
 		dispose?.();
 		dispose = undefined;
 		playCompletion.mockRestore();
-		addActivityItem.mockRestore();
 		resetStores();
 		vi.useRealTimers();
 	});
 
-	it("notifies after a background shell completes meaningful work", async () => {
-		const id = addTerminal();
+	// Catches: a desktop that decides completion itself instead of rendering the receipt.
+	it("delivers each new backend receipt once to a background tab", () => {
+		const { id, sessionId } = addTerminal();
 		terminalsStore.setActive(null);
 
-		await runBusyCycle(id);
-		await vi.advanceTimersByTimeAsync(800);
+		push(sessionId, 0);
+		push(sessionId, 1);
+		push(sessionId, 1);
+
+		expect(playCompletion).toHaveBeenCalledTimes(1);
+		expect(playCompletion).toHaveBeenCalledWith(id);
+		expect(terminalsStore.get(id)).toMatchObject({ activity: true, unseen: true });
+	});
+
+	// Catches: a receipt already held at the first snapshot replayed as a new completion.
+	it("treats the first snapshot as the baseline", () => {
+		const { sessionId } = addTerminal();
+		terminalsStore.setActive(null);
+
+		push(sessionId, 3);
+
+		expect(playCompletion).not.toHaveBeenCalled();
+	});
+
+	// Catches: the exit receipt lost because the tab dropped its PTY id first.
+	it("delivers the receipt that follows a process exit", () => {
+		const { id, sessionId } = addTerminal();
+		terminalsStore.setActive(null);
+		push(sessionId, 0);
+
+		terminalsStore.update(id, { shellState: "exited", sessionId: null });
+		push(sessionId, 1);
 
 		expect(playCompletion).toHaveBeenCalledWith(id);
-		expect(terminalsStore.get(id)).toMatchObject({ activity: true, unseen: true, completionNotified: true });
-		expect(addActivityItem).toHaveBeenCalledWith(expect.objectContaining({ id: `terminal-done-${id}` }));
-
-		const activity = addActivityItem.mock.calls[0][0];
-		activity.onClick?.();
-		expect(navigateToTerminal).toHaveBeenCalledWith(id);
 	});
 
-	it("opens a fresh notification cycle when the terminal becomes busy again", async () => {
-		const id = addTerminal("claude");
+	// Catches: a muted (orchestrated) receipt that still chimes.
+	it("keeps a muted receipt silent", () => {
+		const { sessionId } = addTerminal();
 		terminalsStore.setActive(null);
+		push(sessionId, 0);
 
-		await runBusyCycle(id);
-		await vi.advanceTimersByTimeAsync(10_000);
-		expect(terminalsStore.get(id)?.completionNotified).toBe(true);
+		push(sessionId, 1, true);
 
-		terminalsStore.update(id, { shellState: "busy" });
-		expect(terminalsStore.get(id)?.completionNotified).toBe(false);
-	});
-
-	it("notifies exactly once when the agent exits before its deferred completion", async () => {
-		const id = addTerminal("claude");
-		terminalsStore.setActive(null);
-
-		await runBusyCycle(id);
-		expect(handleAgentExitCompletion(id)).toBe(true);
-		terminalsStore.update(id, { shellState: "exited", agentType: null });
-
-		await vi.advanceTimersByTimeAsync(10_000);
-		expect(playCompletion).toHaveBeenCalledTimes(1);
-	});
-
-	it("does not notify again when the agent exits after deferred completion", async () => {
-		const id = addTerminal("claude");
-		terminalsStore.setActive(null);
-
-		await runBusyCycle(id);
-		await vi.advanceTimersByTimeAsync(10_000);
-		expect(terminalsStore.get(id)?.completionNotified).toBe(true);
-
-		expect(handleAgentExitCompletion(id)).toBe(false);
-		expect(playCompletion).toHaveBeenCalledTimes(1);
-	});
-
-	it("keeps a remote exit fallback silent while still claiming the cycle", async () => {
-		const id = addTerminal("claude");
-		terminalsStore.update(id, { isExternallyCreated: true });
-		terminalsStore.setActive(null);
-		notificationsStore.setSilenceRemoteCompletions(true);
-
-		expect(handleAgentExitCompletion(id)).toBe(true);
-		expect(terminalsStore.get(id)?.completionNotified).toBe(true);
 		expect(playCompletion).not.toHaveBeenCalled();
-		notificationsStore.setSilenceRemoteCompletions(false);
 	});
 
-	it("suppresses completion for the active terminal", async () => {
-		const id = addTerminal();
+	it("suppresses completion for the active terminal", () => {
+		const { id, sessionId } = addTerminal();
 		terminalsStore.setActive(id);
+		push(sessionId, 0);
 
-		await runBusyCycle(id);
-		await vi.advanceTimersByTimeAsync(10_000);
-
-		expect(playCompletion).not.toHaveBeenCalled();
-	});
-
-	it("defers agent completion and cancels it when the agent resumes", async () => {
-		const id = addTerminal("claude");
-		terminalsStore.setActive(null);
-
-		await runBusyCycle(id);
-		await vi.advanceTimersByTimeAsync(5_000);
-		terminalsStore.update(id, { shellState: "busy" });
-		await vi.advanceTimersByTimeAsync(10_000);
+		push(sessionId, 1);
 
 		expect(playCompletion).not.toHaveBeenCalled();
 	});
 
 	it("suppresses completions during the system-wake grace window", async () => {
-		const id = addTerminal();
+		const { sessionId } = addTerminal();
 		terminalsStore.setActive(null);
+		push(sessionId, 0);
 		await Promise.resolve();
 		systemWakeHandler?.({ payload: Date.now() });
 
-		await runBusyCycle(id);
-		await vi.advanceTimersByTimeAsync(10_000);
+		push(sessionId, 1);
 
 		expect(playCompletion).not.toHaveBeenCalled();
 	});
 
-	it("unsubscribes from system and terminal events when disposed", async () => {
+	it("unsubscribes from system and session events when disposed", async () => {
 		await Promise.resolve();
+		const { sessionId } = addTerminal();
+		push(sessionId, 0);
 		dispose?.();
 		dispose = undefined;
-		const id = addTerminal();
 
-		await runBusyCycle(id);
-		await vi.advanceTimersByTimeAsync(10_000);
+		push(sessionId, 1);
 
 		expect(mockUnlisten).toHaveBeenCalledOnce();
 		expect(playCompletion).not.toHaveBeenCalled();

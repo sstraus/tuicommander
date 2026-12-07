@@ -9,6 +9,9 @@ vi.mock("../../transport", async (importOriginal) => ({
 }));
 
 import { listen } from "@tauri-apps/api/event";
+import { createComponent } from "solid-js";
+import { render } from "solid-js/web";
+import { Sidebar } from "../../components/Sidebar/Sidebar";
 import { handleIntentEvent, shouldApplyIntentTitle } from "../../components/Terminal/intentTitle";
 import { type AppInitDeps, browserCreatedSessions, initApp } from "../../hooks/useAppInit";
 import { notificationManager } from "../../notifications";
@@ -22,13 +25,15 @@ import { mdTabsStore } from "../../stores/mdTabs";
 import { notificationsStore } from "../../stores/notifications";
 import { paneLayoutStore, resetGroupCounter } from "../../stores/paneLayout";
 import { repositoriesStore } from "../../stores/repositories";
+import { settingsStore } from "../../stores/settings";
 import { reconcileTerminalOwnership } from "../../stores/terminalOwnership";
 import { terminalsStore } from "../../stores/terminals";
 import { toastsStore } from "../../stores/toasts";
 import * as transport from "../../transport";
+import { notifyRemoteConnectionChange, setRemoteBaseUrlLookup } from "../../transportRuntime";
 import egoAwaiting2103 from "../fixtures/ego-awaiting-2103.json";
 import { makeTerminal, testInScopeAsync } from "../helpers/store";
-import { mockInvoke } from "../mocks/tauri";
+import { mockInvoke, registerVoidTauriCommands } from "../mocks/tauri";
 
 function resetStores() {
 	activityStore.clearAll();
@@ -78,19 +83,26 @@ function createMockDeps(overrides: Partial<AppInitDeps> = {}): AppInitDeps {
 	};
 }
 
+/** Warnings and errors a test must not see beyond a known set; judged in afterEach, never inside the spy. */
+let logWatch: { messages: string[]; allowed: RegExp } | undefined;
+function watchLogs(allowed: RegExp) {
+	const messages: string[] = [];
+	for (const level of ["warn", "error"] as const)
+		vi.spyOn(appLogger, level).mockImplementation((_source, message) => {
+			messages.push(message);
+		});
+	logWatch = { messages, allowed };
+}
+
 describe("initApp", () => {
 	// Catches: successful backend renames never reaching the live terminal store.
 	it("applies a backend custom rename and protects it from later agent intent", async () => {
 		await activityStore.hydrate();
 		vi.spyOn(appLogger, "info").mockImplementation(() => {});
 		vi.spyOn(appLogger, "debug").mockImplementation(() => {});
-		for (const level of ["warn", "error"] as const) {
-			vi.spyOn(appLogger, level).mockImplementation((_source, message) => {
-				expect(message).toMatch(
-					/Failed to load themes|Unknown theme|Settings reload failed|Failed to register progress-recorded|Failed to sync native window background/,
-				);
-			});
-		}
+		watchLogs(
+			/Failed to load themes|Unknown theme|Settings reload failed|Failed to register progress-recorded|Failed to sync native window background/,
+		);
 		let renamed: ((event: { payload: unknown }) => void) | undefined;
 		vi.mocked(listen).mockImplementation(((event: string, handler: (event: { payload: unknown }) => void) => {
 			if (event === "session-renamed") renamed = handler;
@@ -252,10 +264,9 @@ describe("initApp", () => {
 		expect(local).toMatchObject({ isRemote: false, isExternallyCreated: true });
 		expect(chatViewAvailability(local)).toEqual({ available: true });
 		expect(remote?.isRemote).toBe(true);
-		expect(chatViewAvailability(remote)).toEqual({
-			available: false,
-			reason: "The chat view is not available for remote terminals",
-		});
+		// TEST-CHANGE: the old pin expected a refusal; remote terminals now support the chat view.
+		expect(remote?.connectionId).toBe("saved-host");
+		expect(chatViewAvailability(remote)).toEqual({ available: true });
 	});
 
 	it("explains the browser fallback when desktop navigation blocks an external iframe link", async () => {
@@ -278,13 +289,9 @@ describe("initApp", () => {
 		) {
 			vi.spyOn(appLogger, "info").mockImplementation(() => {});
 			vi.spyOn(appLogger, "debug").mockImplementation(() => {});
-			for (const level of ["warn", "error"] as const) {
-				vi.spyOn(appLogger, level).mockImplementation((_source, message) => {
-					expect(message).toMatch(
-						/Failed to save activity|Failed to load themes|Unknown theme|Settings reload failed|Failed to register progress-recorded|Failed to sync native window background|owned by no registered repo/,
-					);
-				});
-			}
+			watchLogs(
+				/Failed to save activity|Failed to load themes|Unknown theme|Settings reload failed|Failed to register progress-recorded|Failed to sync native window background|owned by no registered repo/,
+			);
 		}
 		if (task.name === "settings sync starts every owner and disposes on re-init and unload") {
 			// resetStores intentionally saves before hydration; capture its expected rejection too.
@@ -298,6 +305,9 @@ describe("initApp", () => {
 	});
 
 	afterEach(() => {
+		const watched = logWatch;
+		logWatch = undefined;
+		if (watched) expect(watched.messages.filter((message) => !watched.allowed.test(message))).toEqual([]);
 		vi.restoreAllMocks();
 		vi.useRealTimers();
 		repositoriesStore._testCancelPendingSave();
@@ -431,6 +441,8 @@ describe("initApp", () => {
 		vi.resetModules();
 		const { mdTabsStore: reloaded } = await import("../../stores/mdTabs");
 		reloaded.restoreAfterReload();
+		// Match initApp: pane selection is applied after all domain snapshots.
+		(await import("../../stores/tabReload")).restoreNonTerminalTabsAfterReload();
 		expect(reloaded.getActive()).toMatchObject({
 			mcpUiId: "boss-digest",
 			filePath: "/Users/boss/Gits/digest.md",
@@ -691,13 +703,9 @@ describe("initApp", () => {
 	it("2466 copies a redundant-root tuic open link as a home-relative path", async () => {
 		vi.spyOn(appLogger, "info").mockImplementation(() => {});
 		vi.spyOn(appLogger, "debug").mockImplementation(() => {});
-		for (const level of ["warn", "error"] as const) {
-			vi.spyOn(appLogger, level).mockImplementation((_source, message) => {
-				expect(message).toMatch(
-					/Failed to save activity|Failed to load themes|Unknown theme|Settings reload failed|Failed to register progress-recorded|Failed to sync native window background/,
-				);
-			});
-		}
+		watchLogs(
+			/Failed to save activity|Failed to load themes|Unknown theme|Settings reload failed|Failed to register progress-recorded|Failed to sync native window background/,
+		);
 		let send: ((event: { payload: unknown }) => void) | undefined;
 		vi.mocked(listen).mockImplementation(((event: string, handler: (event: { payload: unknown }) => void) => {
 			if (event === "ui-tab") send = handler;
@@ -707,6 +715,7 @@ describe("initApp", () => {
 		send!({ payload: { id: "2466", title: "Report", html: "", pinned: false, url: "tuic://open///Users/boss/x.md" } });
 		const tab = mdTabsStore.getActive();
 		if (tab?.type !== "file") throw new Error("Expected a native file tab");
+		registerVoidTauriCommands("write_clipboard_text");
 		const { copyPathToClipboard } = await import("../../utils/clipboard");
 		copyPathToClipboard(tab.filePath);
 		expect(mockInvoke).toHaveBeenCalledWith("write_clipboard_text", { text: "~/x.md" });
@@ -946,6 +955,56 @@ describe("initApp", () => {
 		expect(terminalsStore.get(ids[0])?.sessionId).toBe("sess-1");
 		expect(terminalsStore.get(ids[1])?.sessionId).toBe("sess-2");
 		expect(terminalsStore.get(ids[0])?.nameIsCustom).toBe(false);
+	});
+
+	// Catches: a remote that connects after boot keeps its live sessions tab-less,
+	// or a reconnect status push adopting the same session twice.
+	it("adopts the live sessions of a remote that connects after boot, once", async () => {
+		let connected = false;
+		const late = {
+			session_id: "late-brew",
+			cwd: "/remote",
+			connection_id: "late-host",
+			tuic_session: "late-tab",
+			state: { agent_type: "claude" },
+		};
+		const saved = {
+			frontendId: "term-820",
+			tuicSession: "late-tab",
+			name: "Saved remote tab",
+			cwd: "/remote",
+			fontSize: 19,
+			agentType: null,
+		};
+		repositoriesStore.add({ path: "/remote", displayName: "Remote restore fixture" });
+		repositoriesStore.setWorkspace("/remote", "main", { worktreePath: "/remote", savedTerminals: [saved] });
+		const listActiveSessions = vi.fn().mockImplementation(async () => (connected ? [late] : []));
+		const callsBeforeInit = mockRpc.mock.calls.length;
+		await initApp(createMockDeps({ pty: { listActiveSessions, close: vi.fn().mockResolvedValue(undefined) } }));
+		expect(terminalsStore.getTerminalForSession("late-brew")).toBeNull();
+		expect(terminalsStore.get(saved.frontendId)).toBeUndefined();
+		setRemoteBaseUrlLookup((id) => (connected && id === "late-host" ? "http://late" : undefined));
+		try {
+			notifyRemoteConnectionChange("late-host");
+			await Promise.resolve();
+			expect(terminalsStore.getTerminalForSession("late-brew")).toBeNull();
+			connected = true;
+			notifyRemoteConnectionChange("late-host");
+			notifyRemoteConnectionChange("late-host");
+			await vi.waitFor(() => expect(terminalsStore.getTerminalForSession("late-brew")).not.toBeNull());
+			expect(terminalsStore.getTerminalForSession("late-brew")).toBe(saved.frontendId);
+			expect(terminalsStore.get(saved.frontendId)).toMatchObject({
+				sessionId: "late-brew",
+				isRemote: true,
+				connectionId: "late-host",
+				tuicSession: "late-tab",
+				fontSize: 19,
+			});
+			expect(terminalsStore.getIds().filter((id) => terminalsStore.get(id)?.sessionId === "late-brew")).toHaveLength(1);
+			expect(mockRpc.mock.calls.slice(callsBeforeInit).filter(([command]) => command === "create_pty")).toEqual([]);
+		} finally {
+			setRemoteBaseUrlLookup(() => undefined);
+		}
 	});
 
 	// Catches: reload disables desktop ego Chat for a pending prompt in the Global Workspace.
@@ -1468,6 +1527,247 @@ describe("initApp", () => {
 		// still opens its tab, so the guard is not "session-created is ignored".
 		sessionCreated!({ payload: { session_id: "sess-local", cwd: "/repo" } });
 		expect(terminalsStore.getCount()).toBe(1);
+	});
+
+	// Catches: a child spawned on an already connected daemon stays absent until reload.
+	it("adopts a remote child spawned after init on an already connected host", async () => {
+		const handlers = new Map<string, (event: { payload: unknown }) => void>();
+		vi.mocked(listen).mockImplementation(((event: string, handler: (event: { payload: unknown }) => void) => {
+			handlers.set(event, handler);
+			return Promise.resolve(vi.fn());
+		}) as unknown as typeof listen);
+		const parent = {
+			session_id: "daemon-parent-pty",
+			tuic_session: "daemon-parent",
+			display_name: "Late spawn remote parent",
+			cwd: "/remote/repo",
+			connection_id: "connected-host",
+		};
+		const child = {
+			session_id: "daemon-child-pty",
+			tuic_session: "daemon-child",
+			display_name: "Late spawn remote child",
+			cwd: parent.cwd,
+			connection_id: "connected-host",
+			parent_session: parent.tuic_session,
+		};
+		repositoriesStore.add({ path: parent.cwd, displayName: "Late spawn fixture" });
+		repositoriesStore.setWorkspace(parent.cwd, "main", { branchName: "main", worktreePath: parent.cwd });
+		repositoriesStore.setActive(parent.cwd);
+		repositoriesStore.setActiveWorkspace(parent.cwd, "main");
+		const mount = document.createElement("div");
+		const sidebarRows = (label: string) =>
+			[...mount.querySelectorAll("button.branchTabItem")].filter((button) =>
+				button.getAttribute("aria-label")?.includes(label),
+			);
+		const previousTabTree = settingsStore.state.tabTreeEnabled;
+		let dispose: (() => void) | undefined;
+		let sessions = [parent];
+		const listActiveSessions = vi.fn(async () => sessions);
+		setRemoteBaseUrlLookup((id) => (id === "connected-host" ? "http://connected-host" : undefined));
+		try {
+			await initApp(createMockDeps({ pty: { listActiveSessions, close: vi.fn().mockResolvedValue(undefined) } }));
+			expect(terminalsStore.getTerminalForSession(parent.session_id)).not.toBeNull();
+			expect(terminalsStore.getTerminalForSession(child.session_id)).toBeNull();
+			settingsStore.setTabTreeEnabled(true);
+			dispose = render(
+				() =>
+					createComponent(Sidebar, {
+						onBranchSelect: vi.fn(),
+						onAddTerminal: vi.fn(),
+						onRemoveBranch: vi.fn(),
+						onRenameBranch: vi.fn(),
+						onAddWorktree: vi.fn(),
+						onAddRepo: vi.fn(),
+						onRepoSettings: vi.fn(),
+						onRemoveRepo: vi.fn(),
+						onOpenSettings: vi.fn(),
+					}),
+				mount,
+			);
+			const parentRows = () => sidebarRows(parent.display_name);
+			const childRows = () => sidebarRows(child.display_name);
+			await vi.waitFor(() => expect(parentRows()).toHaveLength(1));
+			expect(childRows()).toHaveLength(0);
+
+			sessions = [parent, child];
+			handlers.get("session-created")!({
+				payload: {
+					session_id: child.session_id,
+					tuic_session: child.tuic_session,
+					cwd: child.cwd,
+					parent_session: child.parent_session,
+					__tuic_origin: { connection: "connected-host" },
+				},
+			});
+			expect(terminalsStore.getTerminalForSession(child.session_id)).toBeNull();
+			handlers.get("remote-session-list-changed")!({ payload: { __tuic_origin: { connection: "connected-host" } } });
+			await vi.waitFor(() => {
+				const rows = terminalsStore.getIds().map((id) => terminalsStore.get(id));
+				expect(rows.filter((row) => row?.sessionId === child.session_id)).toMatchObject([
+					{ isRemote: true, connectionId: "connected-host", parentSession: "daemon-parent" },
+				]);
+				expect(parentRows()).toHaveLength(1);
+				expect(childRows()).toHaveLength(1);
+				const childGroup = parentRows()[0].closest(".branchTabNode")?.querySelector(":scope > .branchTabChildren");
+				expect(childGroup?.contains(childRows()[0])).toBe(true);
+			});
+		} finally {
+			dispose?.();
+			settingsStore.setTabTreeEnabled(previousTabTree);
+			setRemoteBaseUrlLookup(() => undefined);
+		}
+	});
+
+	// Catches: a connection's empty seed removes terminals owned by someone else.
+	it("reconciles only the connection named by the remote session list notice", async () => {
+		const local = { session_id: "scope-local", cwd: null };
+		const sibling = { session_id: "scope-sibling", cwd: null, connection_id: "other-host" };
+		const stale = { session_id: "scope-stale", cwd: null, connection_id: "seeded-host" };
+		const listActiveSessions = vi.fn().mockResolvedValueOnce([local, sibling, stale]).mockResolvedValue([]);
+		let onSeed!: (event: { payload: unknown }) => void;
+		vi.mocked(listen).mockImplementation(((event: string, handler: (event: { payload: unknown }) => void) => {
+			if (event === "remote-session-list-changed") onSeed = handler;
+			return Promise.resolve(vi.fn());
+		}) as unknown as typeof listen);
+		setRemoteBaseUrlLookup((id) => (id === "seeded-host" ? "http://seeded-host" : undefined));
+		try {
+			await initApp(createMockDeps({ pty: { listActiveSessions, close: vi.fn().mockResolvedValue(undefined) } }));
+			const localId = terminalsStore.getTerminalForSession(local.session_id)!;
+			const siblingId = terminalsStore.getTerminalForSession(sibling.session_id)!;
+			expect(terminalsStore.getTerminalForSession(stale.session_id)).not.toBeNull();
+
+			onSeed({ payload: { __tuic_origin: { connection: "seeded-host" } } });
+			await vi.waitFor(() => expect(terminalsStore.getTerminalForSession(stale.session_id)).toBeNull());
+			expect(terminalsStore.get(localId)).toMatchObject({ sessionId: local.session_id, isRemote: false });
+			expect(terminalsStore.get(siblingId)).toMatchObject({
+				sessionId: sibling.session_id,
+				connectionId: "other-host",
+			});
+		} finally {
+			setRemoteBaseUrlLookup(() => undefined);
+		}
+	});
+
+	// Catches: reconnect skips adopting a previously removed row with the same session ID.
+	it("restores the same remote session after reconnect without reinitializing", async () => {
+		const connectionId = "same-session-host";
+		const repoPath = "/same-session-repo";
+		const label = "Reconnected remote agent";
+		const row = {
+			session_id: "same-remote-child",
+			cwd: repoPath,
+			connection_id: connectionId,
+			display_name: label,
+		};
+		repositoriesStore.add({ path: repoPath, displayName: "Reconnect fixture" });
+		repositoriesStore.setWorkspace(repoPath, "main", { branchName: "main", worktreePath: repoPath });
+		repositoriesStore.setActive(repoPath);
+		repositoriesStore.setActiveWorkspace(repoPath, "main");
+		const listActiveSessions = vi.fn<() => Promise<(typeof row)[]>>().mockResolvedValue([row]);
+		let onSeed!: (event: { payload: unknown }) => void;
+		vi.mocked(listen).mockImplementation(((event: string, handler: (event: { payload: unknown }) => void) => {
+			if (event === "remote-session-list-changed") onSeed = handler;
+			return Promise.resolve(vi.fn());
+		}) as unknown as typeof listen);
+		let connected = true;
+		setRemoteBaseUrlLookup((id) => (connected && id === connectionId ? "http://same-session-host" : undefined));
+		const mount = document.createElement("div");
+		const sidebarRows = () =>
+			[...mount.querySelectorAll("button.branchTabItem")].filter((button) =>
+				button.getAttribute("aria-label")?.includes(label),
+			);
+		let dispose: (() => void) | undefined;
+		const previousTabTree = settingsStore.state.tabTreeEnabled;
+		try {
+			await initApp(createMockDeps({ pty: { listActiveSessions, close: vi.fn().mockResolvedValue(undefined) } }));
+			expect(terminalsStore.getTerminalForSession(row.session_id)).not.toBeNull();
+			settingsStore.setTabTreeEnabled(true);
+			dispose = render(
+				() =>
+					createComponent(Sidebar, {
+						onBranchSelect: vi.fn(),
+						onAddTerminal: vi.fn(),
+						onRemoveBranch: vi.fn(),
+						onRenameBranch: vi.fn(),
+						onAddWorktree: vi.fn(),
+						onAddRepo: vi.fn(),
+						onRepoSettings: vi.fn(),
+						onRemoveRepo: vi.fn(),
+						onOpenSettings: vi.fn(),
+					}),
+				mount,
+			);
+			await vi.waitFor(() => expect(sidebarRows()).toHaveLength(1));
+
+			// A disconnect alone does not evict the row. Simulate a seed with no live rows.
+			listActiveSessions.mockResolvedValue([]);
+			onSeed({ payload: { __tuic_origin: { connection: connectionId } } });
+			await vi.waitFor(() => {
+				expect(terminalsStore.getTerminalForSession(row.session_id)).toBeNull();
+				expect(sidebarRows()).toHaveLength(0);
+			});
+
+			connected = false;
+			notifyRemoteConnectionChange(connectionId);
+			listActiveSessions.mockResolvedValue([row]);
+			connected = true;
+			notifyRemoteConnectionChange(connectionId);
+			await vi.waitFor(() => {
+				const matching = terminalsStore
+					.getIds()
+					.map((id) => terminalsStore.get(id))
+					.filter((terminal) => terminal?.sessionId === row.session_id);
+				expect(matching).toHaveLength(1);
+				expect(matching[0]).toMatchObject({ isRemote: true, connectionId });
+				expect(sidebarRows()).toHaveLength(1);
+			});
+		} finally {
+			dispose?.();
+			settingsStore.setTabTreeEnabled(previousTabTree);
+			setRemoteBaseUrlLookup(() => undefined);
+		}
+	});
+
+	// Catches: an old seed response resurrects a closed row and removes its replacement.
+	it("ignores a late remote session list from before reconnect", async () => {
+		const connectionId = "reconnected-host";
+		const row = (sessionId: string) => ({ session_id: sessionId, cwd: null, connection_id: connectionId });
+		let resolveOld!: (rows: ReturnType<typeof row>[]) => void;
+		const oldReply = new Promise<ReturnType<typeof row>[]>((resolve) => {
+			resolveOld = resolve;
+		});
+		const listActiveSessions = vi.fn<() => Promise<ReturnType<typeof row>[]>>().mockResolvedValue([]);
+		let onSeed!: (event: { payload: unknown }) => void;
+		vi.mocked(listen).mockImplementation(((event: string, handler: (event: { payload: unknown }) => void) => {
+			if (event === "remote-session-list-changed") onSeed = handler;
+			return Promise.resolve(vi.fn());
+		}) as unknown as typeof listen);
+		let connected = true;
+		setRemoteBaseUrlLookup((id) => (connected && id === connectionId ? "http://reconnected-host" : undefined));
+		const announceSeed = () => onSeed({ payload: { __tuic_origin: { connection: connectionId } } });
+		try {
+			await initApp(createMockDeps({ pty: { listActiveSessions, close: vi.fn().mockResolvedValue(undefined) } }));
+			listActiveSessions.mockReturnValueOnce(oldReply);
+			announceSeed();
+			expect(listActiveSessions.mock.results.at(-1)?.value).toBe(oldReply);
+
+			connected = false;
+			notifyRemoteConnectionChange(connectionId);
+			connected = true;
+			notifyRemoteConnectionChange(connectionId);
+			listActiveSessions.mockResolvedValue([row("new-child")]);
+			announceSeed();
+			await vi.waitFor(() => expect(terminalsStore.getTerminalForSession("new-child")).not.toBeNull());
+
+			resolveOld([row("obsolete-child")]);
+			await oldReply;
+			expect(terminalsStore.getTerminalForSession("obsolete-child")).toBeNull();
+			const newId = terminalsStore.getTerminalForSession("new-child")!;
+			expect(terminalsStore.get(newId)).toMatchObject({ isRemote: true, connectionId });
+		} finally {
+			setRemoteBaseUrlLookup(() => undefined);
+		}
 	});
 
 	it("does not overwrite a newer shell event while reconciling a deduplicated surviving session", async () => {
@@ -2222,6 +2522,56 @@ describe("initApp", () => {
 		});
 	});
 
+	// Catches: the desktop listener skips the fresh layout write or acknowledges while it is pending.
+	it("acknowledges a desktop background snapshot only after saving the fresh pane layout", async () => {
+		vi.spyOn(appLogger, "info").mockImplementation(() => {});
+		vi.spyOn(appLogger, "debug").mockImplementation(() => {});
+		const warnings = vi.spyOn(appLogger, "warn").mockImplementation(() => {});
+		const errors = vi.spyOn(appLogger, "error").mockImplementation(() => {});
+		let onSnapshot: ((event: { payload: { request_id: string } }) => void) | undefined;
+		vi.mocked(listen).mockImplementation(((event: string, handler: typeof onSnapshot) => {
+			if (event === "snapshot-now") onSnapshot = handler;
+			return Promise.resolve(vi.fn());
+		}) as unknown as typeof listen);
+
+		paneLayoutStore.reset();
+		let finishLayoutSave!: () => void;
+		const layoutSaved = new Promise<void>((resolve) => {
+			finishLayoutSave = resolve;
+		});
+		const invokeNormally = mockInvoke.getMockImplementation();
+		const ackCalls = () => mockInvoke.mock.calls.filter(([command]) => command === "ack_background_snapshot");
+		await mockInvoke.withImplementation(
+			(command, ...args) => {
+				if (command === "load_pane_layout") return Promise.resolve(null);
+				if (command === "save_pane_layout") return layoutSaved;
+				return invokeNormally?.(command, ...args);
+			},
+			async () => {
+				await initApp(createMockDeps());
+				expect(mockInvoke).toHaveBeenCalledWith("load_pane_layout");
+				mockInvoke.mockClear();
+				try {
+					expect(onSnapshot).toBeTypeOf("function");
+					onSnapshot!({ payload: { request_id: "fresh-layout-snapshot" } });
+					await vi.advanceTimersByTimeAsync(0);
+					const emptyLayout = { root: null, groups: {}, activeGroupId: null };
+					expect(mockInvoke).toHaveBeenCalledWith("save_pane_layout", { base: emptyLayout, layout: emptyLayout });
+					expect(ackCalls()).toEqual([]);
+				} finally {
+					finishLayoutSave();
+					await vi.advanceTimersByTimeAsync(0);
+				}
+				expect(ackCalls()).toEqual([["ack_background_snapshot", { requestId: "fresh-layout-snapshot" }]]);
+			},
+		);
+		for (const [, message] of [...warnings.mock.calls, ...errors.mock.calls]) {
+			expect(message).toMatch(
+				/^(Failed to load themes|Unknown theme|Settings reload failed|Failed to register progress-recorded|Failed to sync native window background|Repositories save blocked)/,
+			);
+		}
+	});
+
 	it("snapshots agentSessionId into savedTerminals on beforeunload", async () => {
 		repositoriesStore.add({ path: "/repo", displayName: "Repo" });
 		repositoriesStore.setWorkspace("/repo", "main", { worktreePath: "/repo" });
@@ -2358,14 +2708,16 @@ describe("initApp", () => {
 		// Register sess-1 as browser-created (beforeunload only closes these)
 		browserCreatedSessions.add("sess-1");
 
-		// Temporarily disable Tauri flag — beforeunload only closes in browser mode
-		const saved = (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
-		delete (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
-
-		window.dispatchEvent(new Event("beforeunload"));
-		expect(closeSpy).toHaveBeenCalledWith("sess-1");
-
-		(globalThis as Record<string, unknown>).__TAURI_INTERNALS__ = saved;
+		// Browser mode without removing the Tauri internals: the settings subscription's unlisten
+		// still needs them when this dispatch stops it.
+		const globals = globalThis as Record<string, unknown>;
+		globals.__TAURI_SHIM__ = true;
+		try {
+			window.dispatchEvent(new Event("beforeunload"));
+			expect(closeSpy).toHaveBeenCalledWith("sess-1");
+		} finally {
+			delete globals.__TAURI_SHIM__;
+		}
 		browserCreatedSessions.delete("sess-1");
 	});
 
@@ -2881,9 +3233,6 @@ describe("initApp", () => {
 			const { getCallback } = captureSessionClosed();
 			const deps = createMockDeps();
 			await initApp(deps);
-			const playCompletion = vi.spyOn(notificationsStore, "playCompletion").mockResolvedValue(undefined);
-			notificationsStore.setSilenceRemoteCompletions(true);
-
 			const termId = terminalsStore.add({
 				sessionId: "remote-sess",
 				fontSize: 14,
@@ -2900,11 +3249,6 @@ describe("initApp", () => {
 			expect(terminalsStore.get(termId)?.sessionId).toBeNull();
 			expect(terminalsStore.get(termId)?.agentState).toBeNull();
 			expect(terminalsStore.get(termId)?.backgroundWork).toBe(false);
-			expect(terminalsStore.get(termId)?.completionNotified).toBe(true);
-			expect(playCompletion).not.toHaveBeenCalled();
-
-			notificationsStore.setSilenceRemoteCompletions(false);
-			playCompletion.mockRestore();
 		});
 
 		it("does not set shellState when session_id has no matching terminal", async () => {
@@ -2925,7 +3269,12 @@ describe("initApp", () => {
 			display_name?: string | null;
 			parent_session?: string | null;
 		};
-		type SessionClosedPayload = { session_id: string; reason: string; agent_type?: string | null };
+		type SessionClosedPayload = {
+			session_id: string;
+			reason: string;
+			agent_type?: string | null;
+			__tuic_origin?: { connection: string };
+		};
 
 		/** Captures both session-created and session-closed callbacks in a single mock pass. */
 		function captureCreatedAndClosed() {
@@ -2964,6 +3313,44 @@ describe("initApp", () => {
 
 			// Tab must be gone
 			expect(terminalsStore.get(termId)).toBeUndefined();
+		});
+
+		// Catches: the launch-origin filter leaves a closed daemon-owned row in the sidebar.
+		it("removes a daemon-owned child after a mirrored close without removing its parent", async () => {
+			const { getClosed } = captureCreatedAndClosed();
+			const parent = {
+				session_id: "close-parent-pty",
+				tuic_session: "close-parent",
+				cwd: null,
+				connection_id: "close-host",
+			};
+			const child = {
+				...parent,
+				session_id: "close-child-pty",
+				tuic_session: "close-child",
+				parent_session: parent.tuic_session,
+				is_remote: false,
+			};
+			let sessions = [parent, child];
+			const listActiveSessions = vi.fn(async () => sessions);
+			await initApp(createMockDeps({ pty: { listActiveSessions, close: vi.fn().mockResolvedValue(undefined) } }));
+			const parentId = terminalsStore.getTerminalForSession(parent.session_id)!;
+			const childId = terminalsStore.getTerminalForSession(child.session_id)!;
+			expect(terminalsStore.get(parentId)).toMatchObject({ isRemote: true, connectionId: "close-host" });
+			expect(terminalsStore.get(childId)).toMatchObject({ isRemote: true, connectionId: "close-host" });
+
+			sessions = [parent];
+			getClosed()!({
+				payload: {
+					session_id: child.session_id,
+					reason: "process_exit",
+					agent_type: "claude",
+					__tuic_origin: { connection: "close-host" },
+				},
+			});
+			await vi.advanceTimersByTimeAsync(10_001);
+			expect(terminalsStore.get(childId)).toBeUndefined();
+			expect(terminalsStore.get(parentId)?.sessionId).toBe(parent.session_id);
 		});
 
 		// Suspend closes the PTY, so the backend reports session-closed; for a tab opened over
@@ -3210,7 +3597,9 @@ describe("initApp", () => {
 		])("1439 discards malformed remote text fields with a content-free debug log: %j", async (malformed) => {
 			const { getCallback } = captureMcpToast();
 			await initApp(createMockDeps());
+			// The logger is a shared mock: drop the debug calls initApp already made.
 			const debug = vi.spyOn(appLogger, "debug").mockImplementation(() => {});
+			debug.mockClear();
 			const play = vi.spyOn(notificationsStore, "play").mockResolvedValue(undefined);
 			const payload = Object.assign(
 				{

@@ -1,9 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type {
-	effectiveActivityState as EffectiveStateFn,
-	terminalStatusLabel as LabelFn,
-	reconcileActivityOrder as ReconcileFn,
-} from "../../utils/activitySnapshot";
+import type { reconcileActivityOrder as ReconcileFn } from "../../utils/activitySnapshot";
 
 const mockInvoke = vi.fn().mockResolvedValue(undefined);
 
@@ -46,7 +42,7 @@ describe("activitySnapshot", () => {
 			agentType: "claude",
 		});
 		terminalsStore.update(id, {
-			shellState: "busy",
+			sessionActivity: "busy",
 			agentIntent: "Writing tests",
 			lastPrompt: "Write tests for panelSync",
 		});
@@ -57,8 +53,7 @@ describe("activitySnapshot", () => {
 		const t = snap.terminals[0];
 		expect(t.id).toBe(id);
 		expect(t.name).toBe("Terminal 1");
-		expect(t.shellState).toBe("busy");
-		expect(t.awaitingInput).toBeNull();
+		expect(t.activity).toBe("busy");
 		expect(t.sessionId).toBe("sess1");
 		expect(t.agentType).toBe("claude");
 		expect(t.agentIntent).toBe("Writing tests");
@@ -66,7 +61,6 @@ describe("activitySnapshot", () => {
 		expect(t.lastPrompt).toBe("Write tests for panelSync");
 		expect(t.cwd).toBe("/Users/test/project");
 		expect(typeof t.isActive).toBe("boolean");
-		expect(typeof t.isRateLimited).toBe("boolean");
 		expect(typeof t.isPromoted).toBe("boolean");
 	});
 
@@ -108,7 +102,7 @@ describe("activitySnapshot", () => {
 			awaitingInput: null,
 			agentType: "codex",
 		});
-		terminalsStore.update(id, { shellState: "busy", agentState: "completed", backgroundWork: false });
+		terminalsStore.update(id, { shellState: "busy", sessionActivity: "completed" });
 
 		const row = snapshotToRows(buildActivitySnapshot())[0];
 		expect(row.status.label).toBe("Completed");
@@ -122,8 +116,7 @@ describe("activitySnapshot", () => {
 					id: "omitted-session",
 					name: "Terminal 5",
 					project: null,
-					shellState: "exited",
-					awaitingInput: null,
+					activity: "unknown",
 					sessionId: null,
 					agentType: "claude",
 					agentIntent: null,
@@ -134,10 +127,6 @@ describe("activitySnapshot", () => {
 					lastDataAt: null,
 					idleSince: null,
 					isActive: false,
-					isRateLimited: false,
-					agentState: null,
-					backgroundWork: false,
-					isBusy: true,
 					isPromoted: false,
 					subAgentTag: null,
 				},
@@ -145,83 +134,6 @@ describe("activitySnapshot", () => {
 		})[0];
 		expect(row.status.label).toBe("—");
 		expect(row.isWorking).toBe(false);
-	});
-});
-
-describe("terminalStatusLabel", () => {
-	let terminalStatusLabel: typeof LabelFn;
-	let effectiveActivityState: typeof EffectiveStateFn;
-	beforeEach(async () => {
-		vi.resetModules();
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
-		terminalStatusLabel = (await import("../../utils/activitySnapshot")).terminalStatusLabel;
-		effectiveActivityState = (await import("../../utils/activitySnapshot")).effectiveActivityState;
-	});
-
-	const cls = { rateLimited: "RL", error: "ERR", waiting: "WAIT", working: "WORK", idle: "IDLE" };
-
-	it("rate-limited wins over everything", () => {
-		expect(terminalStatusLabel("busy", "error", true, cls)).toEqual({ label: "Rate limited", className: "RL" });
-	});
-
-	it("labels an API error as Error, NOT Waiting for input", () => {
-		// Regression: an errored agent must not be collapsed into "Waiting for input".
-		expect(terminalStatusLabel("idle", "error", false, cls)).toEqual({ label: "Error", className: "ERR" });
-	});
-
-	it("labels a question as Waiting for input", () => {
-		expect(terminalStatusLabel("idle", "question", false, cls)).toEqual({
-			label: "Waiting for input",
-			className: "WAIT",
-		});
-	});
-
-	it("maps shellState busy/idle when no awaiting input", () => {
-		expect(terminalStatusLabel("busy", null, false, cls)).toEqual({ label: "Working", className: "WORK" });
-		expect(terminalStatusLabel("idle", null, false, cls)).toEqual({ label: "Idle", className: "IDLE" });
-		expect(terminalStatusLabel(null, null, false, cls)).toEqual({ label: "—", className: "IDLE" });
-	});
-
-	it("shows a ready composer as idle even when Codex retains a background terminal", () => {
-		expect(effectiveActivityState("idle", null, false, "working", true)).toBe("idle");
-		expect(terminalStatusLabel("idle", null, false, cls, "working", true)).toEqual({
-			label: "Idle",
-			className: "IDLE",
-		});
-	});
-
-	it("keeps background work authoritative until the composer is ready", () => {
-		expect(effectiveActivityState("busy", null, false, "working", true)).toBe("working");
-		expect(effectiveActivityState(null, null, false, "working", true)).toBe("working");
-	});
-
-	it("preserves completed instead of reviving stale shell activity", () => {
-		expect(effectiveActivityState("busy", null, false, "completed", false)).toBe("completed");
-		expect(terminalStatusLabel("busy", null, false, cls, "completed", false)).toEqual({
-			label: "Completed",
-			className: "IDLE",
-		});
-	});
-
-	it("lets live shell activity override a lagging idle lifecycle snapshot", () => {
-		expect(effectiveActivityState("busy", null, false, "idle", false)).toBe("working");
-		expect(terminalStatusLabel("busy", null, false, cls, "idle", false)).toEqual({
-			label: "Working",
-			className: "WORK",
-		});
-	});
-
-	it("uses lifecycle awaiting-input when the parsed frontend event is stale or absent", () => {
-		expect(effectiveActivityState("idle", null, false, "awaiting_input", false)).toBe("awaiting_input");
-		expect(terminalStatusLabel("idle", null, false, cls, "awaiting_input", false)).toEqual({
-			label: "Waiting for input",
-			className: "WAIT",
-		});
-	});
-
-	it("lets a fresh idle lifecycle clear a prior working lifecycle", () => {
-		expect(effectiveActivityState("busy", null, false, "working", true)).toBe("working");
-		expect(effectiveActivityState("idle", null, false, "idle", false)).toBe("idle");
 	});
 });
 

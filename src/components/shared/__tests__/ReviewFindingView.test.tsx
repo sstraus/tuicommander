@@ -69,7 +69,7 @@ describe("ReviewFindingView", () => {
 
 	// Catches: the PR Files tab drops the backend finding, or renders its untrusted prompt as markup.
 	it("pr_files_thread_shows_finding_as_inert_text", () => {
-		const session = { busyThread: () => null } as unknown as ReviewSession;
+		const session = { busyThreads: () => new Set() } as unknown as ReviewSession;
 		const { container } = render(() => (
 			<ReviewThreadView
 				session={session}
@@ -98,7 +98,7 @@ describe("ReviewFindingView", () => {
 	// Catches: a comment with nothing parsed (a human, or a bot without a title) hidden behind
 	// "Show original", leaving the thread with no visible text at all.
 	it("unparsed_comment_body_stays_visible", () => {
-		const session = { busyThread: () => null } as unknown as ReviewSession;
+		const session = { busyThreads: () => new Set() } as unknown as ReviewSession;
 		const thread = (parsed: WorkItemReviewFinding | null) =>
 			render(() => (
 				<ReviewThreadView

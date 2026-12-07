@@ -1,9 +1,5 @@
 # Terminal Stress Regression Suite
 
-For the complete evidence-capture, replay, classification, and regression
-workflow, follow [`SKILL.md`](SKILL.md). It is a repository-local operational
-skill intended for both humans and coding agents.
-
 This directory contains repeatable end-to-end regressions for terminal data
 integrity and agent lifecycle detection. It complements the in-process Rust
 tests in `src-tauri/crates/tuic-terminal/src/terminal_grid.rs` and `src-tauri/src/pty.rs` by driving a

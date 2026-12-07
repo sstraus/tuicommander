@@ -1,11 +1,5 @@
 //! Typed references contain host-resolved IDs, not credentials or grants.
 
-// DEFERRED (2026-11-10) — contract entry points await the 004-2809 runtime consumer.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "003-e678 contract; first consumer 004-2809")
-)]
-
 use super::catalog::{ObjectSchema, ValueType};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

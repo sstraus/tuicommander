@@ -32,7 +32,6 @@ describe("refresh coordinator close guard (#1317, critic)", () => {
 			getInfo: vi.fn(async (path: string) => ({ branch: "main", is_git_repo: path === "/repo" })),
 			getRepoStructure: vi.fn(async () => ({ worktree_paths: snapshot(structure), merged_branches: [] })),
 			getRepoDiffStats: vi.fn().mockResolvedValue({ diff_stats: {}, last_commit_ts: {}, workspace_statuses: {} }),
-			detectOrphanWorktrees: vi.fn().mockResolvedValue([]),
 			assessOrphanCleanup: vi.fn().mockResolvedValue([]),
 			beginOrphanCleanup: vi.fn().mockResolvedValue(undefined),
 			pendingOrphanCleanupAnswer: vi.fn().mockResolvedValue(null),

@@ -1,4 +1,16 @@
 $ErrorActionPreference = 'Stop'
+# A partition that runs a prebuilt nextest archive has no toolchain: verify the
+# executables the archive carries and stop (same contract as build-fixture-bins.sh).
+if ($env:TUIC_PREBUILT_FIXTURE_DIR) {
+    foreach ($fixture in 'tuic-acp-fixture-agent', 'tuic-mcp-fixture-server') {
+        $path = Join-Path $env:TUIC_PREBUILT_FIXTURE_DIR "$fixture.exe"
+        if (-not (Test-Path -PathType Leaf $path)) {
+            [Console]::Error.WriteLine("Missing executable fixture: $path")
+            exit 1
+        }
+    }
+    exit 0
+}
 # CI must include workspace dev-dependency unification, not just the test profile.
 if ($env:TUIC_FIXTURE_FEATURES) {
     $cargoArgs = @('test', '--workspace', '--no-run', '--features', $env:TUIC_FIXTURE_FEATURES)

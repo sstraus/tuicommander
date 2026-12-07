@@ -68,7 +68,8 @@ export type AppLogSource =
 	| "panel-sync"
 	| "editor"
 	| "outline"
-	| "references";
+	| "references"
+	| "discussion";
 
 export interface AppLogEntry {
 	id: number;
@@ -387,14 +388,29 @@ function createAppLogger() {
 
 			backendReady = true;
 
-			// Build a set of existing entry IDs (across both pools) for dedup
-			const existingIds = new Set<number>();
-			for (const entry of ringToArray(userRing)) existingIds.add(entry.id);
-			for (const entry of ringToArray(diagRing)) existingIds.add(entry.id);
+			// Local and Rust ids come from independent counters, so an id says nothing
+			// about identity. Dedupe on content: the frontend mirrors each entry to Rust,
+			// where it gets a different id (and a later timestamp, once queued).
+			const contentKey = (audience: string, level: string, source: string, message: string) =>
+				`${audience}\u0000${level}\u0000${source}\u0000${message}`;
+			const existingContent = new Set<string>();
+			const usedIds = new Set<number>();
+			for (const [audience, ring] of [
+				["user", userRing],
+				["diagnostic", diagRing],
+			] as const) {
+				for (const entry of ringToArray(ring)) {
+					existingContent.add(contentKey(audience, entry.level, entry.source, entry.message));
+					usedIds.add(entry.id);
+				}
+			}
 
 			let added = 0;
 			for (const re of rustEntries) {
-				if (existingIds.has(re.id)) continue;
+				const rustAudience = re.audience ?? "user";
+				const key = contentKey(rustAudience, re.level, re.source, re.message);
+				if (existingContent.has(key)) continue;
+				existingContent.add(key);
 
 				let data: unknown;
 				if (re.data_json) {
@@ -406,8 +422,11 @@ function createAppLogger() {
 				}
 
 				const audience: AppLogAudience = (re.audience as AppLogAudience) ?? "user";
+				// A Rust id that collides with a local one would give two entries one key.
+				const id = usedIds.has(re.id) ? nextId++ : re.id;
+				usedIds.add(id);
 				const entry: AppLogEntry = {
-					id: re.id,
+					id,
 					timestamp: re.timestamp_ms,
 					level: re.level as AppLogLevel,
 					source: re.source as AppLogSource,

@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.unmock("../../stores/appLogger");
+
 import "../mocks/tauri";
 import { ACTION_NAMES, type ActionName, DEFAULT_BINDINGS, normalizeCombo } from "../../keybindingDefaults";
 import { createKeybindingsStore } from "../../stores/keybindings";

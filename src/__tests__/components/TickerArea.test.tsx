@@ -29,7 +29,7 @@ beforeEach(() => {
 		awaitingInput: null,
 		agentType: "claude",
 	});
-	terminalsStore.update(agentId, { agentState: "working" });
+	terminalsStore.update(agentId, { agentState: "working", sessionActivity: "busy" });
 	initAgentActivity();
 });
 afterEach(() => {

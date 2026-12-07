@@ -1,0 +1,71 @@
+{
+  "agent": "codex",
+  "args": [
+    "--no-daemon",
+    "--sandbox",
+    "read-only",
+    "--ask-for-approval",
+    "never"
+  ],
+  "cwd_files": {
+    ".codex/hooks.json": "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"sh .codex/stop-block.sh\",\"timeout\":30}]}]}}",
+    ".codex/stop-block.sh": "[ -f .codex/blocked ] && exit 0\n: > .codex/blocked\nsleep 8\nprintf '%s' '{\"decision\":\"block\",\"reason\":\"Before you finish, run the shell command date with your shell tool and show its output. Then write the token made by joining STOP and OVER without a space.\"}'"
+  },
+  "steps": [
+    {
+      "action": "settle",
+      "quiet_secs": 5
+    },
+    {
+      "action": "dismiss",
+      "text": "Update available",
+      "key": "escape",
+      "timeout_secs": 5
+    },
+    {
+      "action": "dismiss",
+      "text": "Trust this folder",
+      "key": "enter",
+      "timeout_secs": 5
+    },
+    {
+      "action": "dismiss",
+      "text": "Hooks need review",
+      "key": "down",
+      "timeout_secs": 8
+    },
+    {
+      "action": "dismiss",
+      "text": "Hooks need review",
+      "key": "enter",
+      "timeout_secs": 3
+    },
+    {
+      "action": "settle",
+      "quiet_secs": 6
+    },
+    {
+      "action": "prompt",
+      "text": "Reply with the single word READY."
+    },
+    {
+      "action": "wait",
+      "expect": {
+        "agent": "working"
+      },
+      "timeout_secs": 30
+    },
+    {
+      "action": "wait",
+      "text": "STOPOVER",
+      "timeout_secs": 240
+    },
+    {
+      "action": "settle",
+      "quiet_secs": 8
+    },
+    {
+      "action": "interrupt"
+    }
+  ]
+}

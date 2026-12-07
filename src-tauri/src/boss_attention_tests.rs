@@ -29,6 +29,7 @@ fn boss_attention_health_keeps_real_problems_visible() {
         state: ReportState::Failed,
         wait_for: None,
         question: None,
+        artifacts: Vec::new(),
     });
     let mut stalled = base.clone();
     stalled.agent_report.stalled = true;

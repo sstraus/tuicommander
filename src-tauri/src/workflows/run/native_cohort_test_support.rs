@@ -87,7 +87,7 @@ pub(super) fn child(
         })
         .unwrap();
     let template = f.start("workspace.pin", json!({}));
-    let mut definition = template.publication.definition;
+    let mut definition = template.publication.definition.clone();
     definition.conditions.clear();
     definition.collections.clear();
     definition.forks.clear();
@@ -193,7 +193,7 @@ pub(super) fn parent(
         .unwrap();
     let handlers = registry.available_handlers();
     let (_, _, template, _) = super::neutral_execution_tests::fixture(20, false);
-    let mut definition = template.publication.definition;
+    let mut definition = template.publication.definition.clone();
     definition.conditions.clear();
     definition.collections.clear();
     definition.forks.clear();

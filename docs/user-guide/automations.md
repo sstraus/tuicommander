@@ -246,6 +246,15 @@ The option never removes a worktree or branch and never closes sibling sessions
 in an existing checkout. Worktree removal remains a separate explicit
 `cleanup_worktree` action with its existing safety checks.
 
+When the run session still parents a live managed child at completion, the close
+waits: a child must be able to report its RESULT to the run. TUIC closes the run
+session later, through the same session-close path, once it has no live child,
+its agent is idle or completed, and its inbox has no unread peer mail (TUIC
+lifecycle notices do not count). A line submitted to the run session after
+completion, by a human or a coordinator, means the session was taken over: the
+deferred close is cancelled and the session stays open. The pending close lives
+in memory only; after a restart nothing closes the session.
+
 ## Timezone selection
 
 The Timezone dropdown filters zone names while open. It includes the names accepted

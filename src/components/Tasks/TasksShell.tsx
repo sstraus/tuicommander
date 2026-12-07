@@ -8,6 +8,7 @@ import type { WorkItemRef } from "../../types/work-items.gen";
 import { Button } from "../ui/Button";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { Select } from "../ui/Select";
+import { SplitResizer } from "../ui/SplitResizer";
 import { TasksCreate } from "./create/TasksCreate";
 import { TasksDetail } from "./detail/TasksDetail";
 import { TasksList } from "./list/TasksList";
@@ -38,6 +39,7 @@ export function TasksShell(props: { visible?: () => boolean }) {
 	const [configuring, setConfiguring] = createSignal(false);
 	const [comments, setComments] = createSignal<object>();
 	const [reference, setReference] = createSignal<WorkItemRef | null>(null);
+	let sidePane: HTMLElement | undefined;
 	const repoPath = () => repositoriesStore.state.activeRepoPath ?? undefined;
 	const providers = () => workItemProviderRegistry.list();
 	const provider = createMemo(
@@ -172,7 +174,22 @@ export function TasksShell(props: { visible?: () => boolean }) {
 									</Switch>
 								</div>
 								<Show when={reference()}>
-									<aside class={s.side}>
+									<SplitResizer
+										splitId="tasks-detail"
+										pane={() => sidePane}
+										label="Resize task detail"
+										min={320}
+										maxShare={0.7}
+									/>
+									<aside
+										ref={sidePane}
+										class={s.side}
+										style={
+											uiStore.getSplitWidth("tasks-detail") === undefined
+												? undefined
+												: { "flex-basis": `${uiStore.getSplitWidth("tasks-detail")}px` }
+										}
+									>
 										<Button type="button" class={s.back} onClick={() => setReference(null)}>
 											Back to list
 										</Button>

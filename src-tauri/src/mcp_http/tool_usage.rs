@@ -1,10 +1,10 @@
 //! Native tools listed only while the caller's state uses them (story 2807).
 //!
-//! `workflow` is listed when the caller's project has a workflow definition or
-//! an active run; `automations` when an automation exists. A peer registered as
-//! orchestrator sees both. This gates discovery only: dispatch keeps its configuration gates.
+//! `workflow` is listed when the caller's project has a workflow definition;
+//! `automations` when an automation exists. A peer registered as orchestrator
+//! sees both. Dispatch keeps its own configuration gates.
 //!
-//! `tools/list` reads the cached [`ToolUsage`], never the stores. [`refresh`]
+//! `tools/list` reads the cached [`ToolUsage`], never the stores. The updater
 //! recomputes it and signals `tools_changed` (→ `notifications/tools/list_changed`
 //! and a search index rebuild) only when it changed.
 
@@ -13,15 +13,15 @@ use std::sync::{Arc, LazyLock};
 
 use tokio::sync::broadcast;
 
-use crate::state::{AppEvent, AppState};
+use crate::state::AppState;
 
 /// The line the instructions keep when a state-gated tool is hidden.
-pub(super) const HIDDEN_LINE: &str = "- `workflow` is listed for a bound project with an installed neutral catalog, or when this repository has a workflow definition or an active run; `automations` is listed only when an automation exists. Create one in the Workflow Designer or the Automations panel; a client that ignores `notifications/tools/list_changed` sees it after an MCP reconnect.\n";
+pub(super) const HIDDEN_LINE: &str = "- First workflow: see https://tuicommander.com/docs/user-guide/issue-to-plan.html even before `workflow` appears. Bind a managed session to a project with the neutral catalog; reconnect if discovery is stale. `automations` is listed only when an automation exists; create one in the Automations panel.\n";
 
 /// What the state-gated tools depend on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ToolUsage {
-    /// Projects with a user-made definition or an active run.
+    /// Projects with a user-made definition.
     pub(crate) workflow_projects: BTreeSet<String>,
     /// At least one automation definition exists.
     pub(crate) automations: bool,
@@ -40,7 +40,7 @@ impl ToolUsage {
     }
 }
 
-/// Read the usage from the workflow, run and automation stores.
+/// Read the usage from the workflow and automation definition stores.
 pub(crate) fn read_usage() -> Result<ToolUsage, String> {
     let workflow_projects: BTreeSet<String> = crate::workflows::WorkflowStore::open()?
         .projects_with_user_definitions()?
@@ -56,9 +56,17 @@ pub(crate) fn read_usage() -> Result<ToolUsage, String> {
     })
 }
 
+/// How the updater observes the stores; tests substitute a gated reader.
+pub(super) type UsageReader = Arc<dyn Fn() -> Result<ToolUsage, String> + Send + Sync>;
+
 /// Recompute the cache; signal a catalogue change only when it moved.
+#[cfg(test)]
 pub(crate) fn refresh(state: &AppState) {
-    let usage = match read_usage() {
+    refresh_with(state, &read_usage);
+}
+
+fn refresh_with(state: &AppState, read: &dyn Fn() -> Result<ToolUsage, String>) {
+    let usage = match read() {
         Ok(usage) => usage,
         Err(error) => {
             tracing::warn!(source = "tool_usage", %error, "tool usage not refreshed");
@@ -86,35 +94,35 @@ pub(crate) fn note_definitions_changed() {
     let _ = DEFINITIONS_CHANGED.send(());
 }
 
-/// [`refresh`] off the caller's thread. Without a Tokio runtime it does nothing.
-pub(crate) fn refresh_soon(state: &Arc<AppState>) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let state = state.clone();
-    drop(runtime.spawn_blocking(move || refresh(&state)));
+/// Build the cache, then refresh it serially when a definition changes.
+pub(crate) fn spawn_updater(state: Arc<AppState>) {
+    spawn_updater_with(state, Arc::new(read_usage));
 }
 
-/// Build the cache once, then recompute it on every run or definition change.
-pub(crate) fn spawn_updater(state: Arc<AppState>) {
-    use broadcast::error::RecvError;
-    // Subscribe first so a change during the initial read is not lost.
-    let mut events = state.event_bus.subscribe();
+pub(super) fn spawn_updater_with(state: Arc<AppState>, read: UsageReader) {
+    use broadcast::error::{RecvError, TryRecvError};
+    // Subscribe before the first read so a concurrent write is not lost.
     let mut definitions = DEFINITIONS_CHANGED.subscribe();
-    refresh_soon(&state);
     tokio::spawn(async move {
         loop {
-            let relevant = tokio::select! {
-                event = events.recv() => match event {
-                    Ok(AppEvent::WorkflowRunChanged { .. } | AppEvent::AutomationRunChanged { .. })
-                    | Err(RecvError::Lagged(_)) => true,
-                    Ok(_) => false,
-                    Err(RecvError::Closed) => break,
-                },
-                change = definitions.recv() => !matches!(change, Err(RecvError::Closed)),
-            };
-            if relevant {
-                refresh_soon(&state);
+            let state = state.clone();
+            let read = read.clone();
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || refresh_with(&state, &*read)).await
+            {
+                tracing::warn!(source = "tool_usage", %error, "tool usage refresh task failed");
+            }
+            if let Err(RecvError::Closed) = definitions.recv().await {
+                break;
+            }
+            // Coalesce the notices already queued; concurrent writes during
+            // the next read will still schedule a subsequent refresh.
+            let pending = definitions.len();
+            for _ in 0..pending {
+                match definitions.try_recv() {
+                    Ok(()) | Err(TryRecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
             }
         }
     });

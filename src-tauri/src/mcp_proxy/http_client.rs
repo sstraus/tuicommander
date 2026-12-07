@@ -28,6 +28,10 @@ const PROTOCOL_VERSION: &str = "2025-11-25";
 // from transport / protocol errors.
 // ---------------------------------------------------------------------------
 
+/// Upper bound on `tools/list` pages followed for one listing, so a server that
+/// always answers with a cursor cannot hold the client in a loop.
+pub(crate) const MAX_TOOL_LIST_PAGES: usize = 50;
+
 /// Structured error returned by [`HttpMcpClient`] methods.
 ///
 /// Callers that only need a human-readable string can use `.to_string()`;
@@ -38,26 +42,29 @@ pub(crate) enum UpstreamError {
     /// Server returned 401 with a `WWW-Authenticate: Bearer ...` header,
     /// signalling that the client must (re-)run the OAuth authorization flow.
     ///
-    /// The challenge is reduced to its scheme so an upstream cannot echo
+    /// The challenge value is not retained so an upstream cannot echo
     /// credentials into diagnostics. We do not yet parse `resource_metadata`
     /// (RFC 9728 §3.1), which would let us
     /// auto-discover the authorization server URL instead of falling back to
     /// `<origin>/.well-known/oauth-authorization-server`. See story 1284-cc3e.
-    NeedsOAuth { www_authenticate: String },
+    NeedsOAuth,
     /// Server returned 401 with no `WWW-Authenticate` header, meaning the
     /// static bearer token was invalid/expired and there's no OAuth challenge
     /// to follow up on.
     AuthFailed,
-    /// Any other error (transport, protocol, session expiry, JSON parse).
+    /// The server no longer knows this client's session (HTTP 404 on a request that
+    /// carried a session id, or 400): the handshake must be repeated.
+    SessionLost(String),
+    /// Any other error (transport, protocol, JSON parse).
     Other(String),
 }
 
 impl std::fmt::Display for UpstreamError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NeedsOAuth { .. } => f.write_str("OAuth required (Bearer challenge)"),
+            Self::NeedsOAuth => f.write_str("OAuth required (Bearer challenge)"),
             Self::AuthFailed => f.write_str("Upstream authentication failed (401)"),
-            Self::Other(s) => f.write_str(s),
+            Self::SessionLost(s) | Self::Other(s) => f.write_str(s),
         }
     }
 }
@@ -340,14 +347,17 @@ impl HttpMcpClient {
     pub(crate) async fn initialize(&mut self) -> Result<Vec<UpstreamToolDef>, UpstreamError> {
         let auth_token = self.resolve_bearer().await?;
         match self.initialize_once(auth_token.as_deref()).await {
-            Err(e @ (UpstreamError::NeedsOAuth { .. } | UpstreamError::AuthFailed)) => {
+            Err(e @ (UpstreamError::NeedsOAuth | UpstreamError::AuthFailed)) => {
                 match self.force_refresh(auth_token.as_deref()).await {
                     Ok(Some(refreshed)) => {
                         self.initialize_once(Some(&refreshed.access_token)).await
                     }
                     // No refresh token, or the AS rejected it — the user really
                     // does have to re-authorize. Report the original challenge.
-                    _ => Err(e),
+                    Ok(None) | Err(UpstreamError::NeedsOAuth | UpstreamError::AuthFailed) => Err(e),
+                    // A transient failure (token endpoint unreachable) says nothing about
+                    // the refresh token: do not ask the user to log in again.
+                    Err(transient) => Err(transient),
                 }
             }
             other => other,
@@ -382,7 +392,8 @@ impl HttpMcpClient {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
 
-        let _init_resp = self.decode_response(resp).await?;
+        // An `error` member in the reply fails the handshake (see `decode_response`).
+        self.decode_response(resp).await?;
 
         tracing::debug!(
             upstream = %self.name,
@@ -408,32 +419,26 @@ impl HttpMcpClient {
         &self,
         auth_token: Option<&str>,
     ) -> Result<Vec<UpstreamToolDef>, UpstreamError> {
-        let resp_value = self
-            .rpc("tools/list", serde_json::json!({}), auth_token)
-            .await?;
-
-        let tools_arr = match resp_value["result"]["tools"].as_array() {
-            Some(arr) => arr.clone(),
-            None => {
-                tracing::warn!(
-                    upstream = %self.name,
-                    "tools/list response missing result.tools"
-                );
-                Vec::new()
+        let mut tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_TOOL_LIST_PAGES {
+            let params = match &cursor {
+                Some(cursor) => serde_json::json!({ "cursor": cursor }),
+                None => serde_json::json!({}),
+            };
+            let resp_value = self.rpc("tools/list", params, auth_token).await?;
+            let (page, next) = parse_tools_page(resp_value)
+                .map_err(|e| UpstreamError::Other(format!("Upstream '{}': {e}", self.name)))?;
+            tools.extend(page);
+            match next {
+                Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
+                _ => return Ok(tools),
             }
-        };
-
-        let tools = tools_arr
-            .into_iter()
-            .filter_map(|tool| {
-                let original_name = tool["name"].as_str()?.to_string();
-                Some(UpstreamToolDef {
-                    original_name,
-                    definition: tool,
-                })
-            })
-            .collect();
-
+        }
+        tracing::warn!(
+            upstream = %self.name,
+            "tools/list still paginating after {MAX_TOOL_LIST_PAGES} pages; keeping what was read"
+        );
         Ok(tools)
     }
 
@@ -443,22 +448,39 @@ impl HttpMcpClient {
     pub(crate) async fn call_tool(
         &self,
         tool_name: &str,
-        args: Value,
+        args: &Value,
     ) -> Result<Value, UpstreamError> {
         let auth_token = self.resolve_bearer().await?;
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": tool_name,
-                "arguments": args
-            }
-        });
+        #[derive(serde::Serialize)]
+        struct Params<'a> {
+            name: &'a str,
+            arguments: &'a Value,
+        }
+        #[derive(serde::Serialize)]
+        struct Request<'a> {
+            jsonrpc: &'static str,
+            id: u8,
+            method: &'static str,
+            params: Params<'a>,
+        }
+        let body = Request {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: Params {
+                name: tool_name,
+                arguments: args,
+            },
+        };
 
-        let resp_value = self.rpc_with_session(&body, auth_token.as_deref()).await?;
-
-        Ok(resp_value.get("result").cloned().unwrap_or(resp_value))
+        let mut response = self.rpc_with_session(&body, auth_token.as_deref()).await?;
+        if let Some(result) = response
+            .as_object_mut()
+            .and_then(|object| object.remove("result"))
+        {
+            return Ok(result);
+        }
+        Ok(response)
     }
 
     /// Ping the upstream via tools/list and return refreshed tool definitions.
@@ -487,6 +509,11 @@ impl HttpMcpClient {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_session_id_for_test(&mut self, session_id: &str) {
+        self.session_id = Some(session_id.to_string());
+    }
+
     /// Whether this client has an active session.
     #[allow(dead_code)]
     pub(crate) fn is_connected(&self) -> bool {
@@ -497,7 +524,7 @@ impl HttpMcpClient {
     /// with an OAuth credential, force-refreshes the token and retries once.
     async fn rpc_with_session(
         &self,
-        body: &Value,
+        body: &(impl serde::Serialize + Sync),
         auth_token: Option<&str>,
     ) -> Result<Value, UpstreamError> {
         let resp = self
@@ -505,25 +532,39 @@ impl HttpMcpClient {
             .await?;
 
         if resp.status() == reqwest::StatusCode::BAD_REQUEST {
-            return Err(UpstreamError::Other(format!(
+            return Err(UpstreamError::SessionLost(format!(
                 "Upstream '{}' returned 400 (session may have expired)",
+                self.name
+            )));
+        }
+        // The spec answers a request on an unknown session with 404. Without a
+        // session id a 404 is an ordinary failure (wrong URL), not a lost session.
+        if resp.status() == reqwest::StatusCode::NOT_FOUND && self.session_id.is_some() {
+            return Err(UpstreamError::SessionLost(format!(
+                "Upstream '{}' returned 404 (session no longer exists)",
                 self.name
             )));
         }
 
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             // Single retry: if OAuth credential, force-refresh once and retry.
-            if let Ok(Some(refreshed)) = self.force_refresh(auth_token).await {
-                let retry_resp = self
-                    .send_post(
-                        body,
-                        Some(&refreshed.access_token),
-                        self.session_id.as_deref(),
-                    )
-                    .await?;
-                return self.decode_response(retry_resp).await;
+            match self.force_refresh(auth_token).await {
+                Ok(Some(refreshed)) => {
+                    let retry_resp = self
+                        .send_post(
+                            body,
+                            Some(&refreshed.access_token),
+                            self.session_id.as_deref(),
+                        )
+                        .await?;
+                    return self.decode_response(retry_resp).await;
+                }
+                Ok(None) | Err(UpstreamError::NeedsOAuth | UpstreamError::AuthFailed) => {
+                    return Err(classify_401(&resp));
+                }
+                // Transient refresh failure: keep it distinct from a login challenge.
+                Err(transient) => return Err(transient),
             }
-            return Err(classify_401(&resp));
         }
 
         self.decode_response(resp).await
@@ -551,27 +592,47 @@ impl HttpMcpClient {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|ct| ct.contains("text/event-stream"));
 
-        if is_sse {
-            let body = resp.text().await.map_err(|_| {
-                UpstreamError::Other(format!("Upstream '{}' SSE read error", self.name))
-            })?;
-            parse_sse_json(&body).ok_or_else(|| {
+        let value = if is_sse {
+            let body = resp.bytes().await.map_err(|e| {
                 UpstreamError::Other(format!(
-                    "Upstream '{}' SSE response contained no valid JSON data line",
-                    self.name
+                    "Upstream '{}' SSE read error: {}",
+                    self.name,
+                    error_cause(e)
                 ))
-            })
+            })?;
+            parse_sse_json(&body)
+                .map_err(UpstreamError::Other)?
+                .ok_or_else(|| {
+                    UpstreamError::Other(format!(
+                        "Upstream '{}' SSE response contained no valid JSON data line",
+                        self.name
+                    ))
+                })?
         } else {
-            resp.json::<Value>().await.map_err(|_| {
-                UpstreamError::Other(format!("Upstream '{}' invalid JSON response", self.name))
-            })
+            resp.json::<Value>().await.map_err(|e| {
+                UpstreamError::Other(format!(
+                    "Upstream '{}' invalid JSON response: {}",
+                    self.name,
+                    error_cause(e)
+                ))
+            })?
+        };
+        // A JSON-RPC error is a failure, not a result: returning the envelope as
+        // `Ok` showed a failed tool call as a success and fed the circuit breaker
+        // a success.
+        if let Some(error) = value.get("error") {
+            return Err(UpstreamError::Other(format!(
+                "Upstream '{}' returned a JSON-RPC error: {error}",
+                self.name
+            )));
         }
+        Ok(value)
     }
 
     /// Build and send a POST with optional bearer auth and session header.
     async fn send_post(
         &self,
-        body: &Value,
+        body: &(impl serde::Serialize + Sync),
         auth_token: Option<&str>,
         session_id: Option<&str>,
     ) -> Result<reqwest::Response, UpstreamError> {
@@ -593,7 +654,13 @@ impl HttpMcpClient {
         self.add_secret_headers(req, auth_token.is_some())?
             .send()
             .await
-            .map_err(|_| UpstreamError::Other(format!("Upstream '{}' request failed", self.name)))
+            .map_err(|e| {
+                UpstreamError::Other(format!(
+                    "Upstream '{}' request failed: {}",
+                    self.name,
+                    error_cause(e)
+                ))
+            })
     }
 
     /// Send a JSON-RPC method call (no body building, just method + params).
@@ -649,9 +716,7 @@ fn classify_401(resp: &reqwest::Response) -> UpstreamError {
         .map(|s| s.to_string());
 
     match header {
-        Some(h) if h.to_ascii_lowercase().contains("bearer") => UpstreamError::NeedsOAuth {
-            www_authenticate: "Bearer".into(),
-        },
+        Some(h) if h.to_ascii_lowercase().contains("bearer") => UpstreamError::NeedsOAuth,
         _ => UpstreamError::AuthFailed,
     }
 }
@@ -677,37 +742,67 @@ fn classify_refresh_error(msg: &str) -> UpstreamError {
     }
 }
 
+/// A transport error's text with its causes, minus the request URL (it can carry credentials).
+fn error_cause(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+/// One `tools/list` page: its tools and the cursor of the next page, if any.
+///
+/// A reply without a `result.tools` array is an error, never an empty list: an
+/// empty list would be stored and the upstream marked Ready with no tools.
+pub(crate) fn parse_tools_page(
+    mut resp: Value,
+) -> Result<(Vec<UpstreamToolDef>, Option<String>), String> {
+    if let Some(error) = resp.get("error") {
+        return Err(format!("tools/list error: {error}"));
+    }
+    let Some(result) = resp.get_mut("result").and_then(Value::as_object_mut) else {
+        return Err("tools/list response missing result.tools".to_string());
+    };
+    let Some(Value::Array(tools)) = result.remove("tools") else {
+        return Err("tools/list response missing result.tools".to_string());
+    };
+    let tools = tools
+        .into_iter()
+        .filter_map(|tool| {
+            Some(UpstreamToolDef {
+                original_name: tool["name"].as_str()?.to_owned(),
+                definition: tool,
+            })
+        })
+        .collect();
+    let next = match result.remove("nextCursor") {
+        Some(Value::String(cursor)) if !cursor.is_empty() => Some(cursor),
+        _ => None,
+    };
+    Ok((tools, next))
+}
+
 /// Extract the last JSON-RPC message from an SSE body.
 ///
 /// SSE format: lines starting with `data:` contain the payload.
 /// Multiple `data:` lines before a blank line are concatenated (per spec).
 /// We take the last complete JSON object found since earlier ones may be
 /// progress notifications.
-fn parse_sse_json(body: &str) -> Option<Value> {
-    let mut last_value: Option<Value> = None;
-    let mut current_data = String::new();
-
-    for line in body.lines() {
-        if let Some(data) = line.strip_prefix("data:") {
-            let data = data.trim_start();
-            if !current_data.is_empty() {
-                current_data.push('\n');
-            }
-            current_data.push_str(data);
-        } else if line.is_empty() && !current_data.is_empty() {
-            if let Ok(val) = serde_json::from_str::<Value>(&current_data) {
-                last_value = Some(val);
-            }
-            current_data.clear();
-        }
-    }
-    // Handle trailing data without final blank line
-    if !current_data.is_empty()
-        && let Ok(val) = serde_json::from_str::<Value>(&current_data)
-    {
-        last_value = Some(val);
-    }
-    last_value
+fn parse_sse_json(body: &[u8]) -> Result<Option<Value>, String> {
+    // The body is already in memory, so no frame can outgrow it; a fixed cap
+    // would only refuse a large reply that parsed before.
+    let mut decoder = crate::sse::Decoder::new(body.len().saturating_add(1));
+    let frames = decoder.push(body)?;
+    Ok(frames
+        .into_iter()
+        .chain(decoder.finish())
+        .rev()
+        .find_map(|frame| serde_json::from_str(&frame.data).ok()))
 }
 
 // ---------------------------------------------------------------------------
@@ -800,7 +895,7 @@ mod tests {
             HttpMcpClient::new(name.into(), url, 30, true).with_headers(headers.to_vec());
         client.initialize().await.unwrap();
         client
-            .call_tool("example", serde_json::json!({}))
+            .call_tool("example", &serde_json::json!({}))
             .await
             .unwrap();
         client.health_check().await.unwrap();
@@ -1268,7 +1363,7 @@ mod tests {
         client.initialize().await.unwrap();
 
         let result = client
-            .call_tool("search_code", serde_json::json!({"query": "foo"}))
+            .call_tool("search_code", &serde_json::json!({"query": "foo"}))
             .await
             .unwrap();
 
@@ -1333,15 +1428,7 @@ mod tests {
 
         let mut client = HttpMcpClient::new("test-401-oauth".to_string(), url, 5, true);
         let err = client.initialize().await.unwrap_err();
-        match err {
-            UpstreamError::NeedsOAuth { www_authenticate } => {
-                assert!(
-                    www_authenticate.to_ascii_lowercase().contains("bearer"),
-                    "WWW-Authenticate should mention Bearer, got: {www_authenticate}"
-                );
-            }
-            other => panic!("expected NeedsOAuth, got: {other:?}"),
-        }
+        assert!(matches!(err, UpstreamError::NeedsOAuth), "{err:?}");
     }
 
     #[tokio::test]
@@ -1375,11 +1462,11 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
 
         let err = client
-            .call_tool("search_code", serde_json::json!({}))
+            .call_tool("search_code", &serde_json::json!({}))
             .await
             .unwrap_err();
         assert!(
-            matches!(err, UpstreamError::NeedsOAuth { .. }),
+            matches!(err, UpstreamError::NeedsOAuth),
             "expected NeedsOAuth, got: {err:?}"
         );
     }
@@ -1462,7 +1549,7 @@ mod tests {
         );
 
         client
-            .call_tool("search_code", serde_json::json!({}))
+            .call_tool("search_code", &serde_json::json!({}))
             .await
             .unwrap();
         assert_eq!(
@@ -1550,7 +1637,7 @@ mod tests {
         *state.credential_replacement.lock().unwrap() = Some((name.to_string(), replacement));
 
         client
-            .call_tool("search_code", serde_json::json!({}))
+            .call_tool("search_code", &serde_json::json!({}))
             .await
             .unwrap();
 
@@ -1585,7 +1672,7 @@ mod tests {
         let mut client = HttpMcpClient::new(name.to_string(), url.clone(), 5, true);
         let err = client.initialize().await.unwrap_err();
         assert!(
-            matches!(err, UpstreamError::NeedsOAuth { .. }),
+            matches!(err, UpstreamError::NeedsOAuth),
             "expected NeedsOAuth, got: {err:?}"
         );
     }
@@ -1632,9 +1719,7 @@ mod tests {
             UpstreamError::AuthFailed.to_string(),
             "Upstream authentication failed (401)"
         );
-        let needs = UpstreamError::NeedsOAuth {
-            www_authenticate: "Bearer realm=\"x\"".to_string(),
-        };
+        let needs = UpstreamError::NeedsOAuth;
         assert!(needs.to_string().contains("OAuth required"));
         assert!(needs.to_string().contains("Bearer"));
         let other: UpstreamError = "boom".to_string().into();
@@ -1651,7 +1736,7 @@ mod tests {
     fn parse_sse_json_single_data_line() {
         let body =
             "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\n";
-        let val = parse_sse_json(body).unwrap();
+        let val = parse_sse_json(body.as_bytes()).unwrap().unwrap();
         assert_eq!(val["result"]["tools"].as_array().unwrap().len(), 0);
     }
 
@@ -1661,27 +1746,276 @@ mod tests {
             "data: {\"jsonrpc\":\"2.0\",\"method\":\"progress\"}\n\n",
             "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"foo\"}]}}\n\n",
         );
-        let val = parse_sse_json(body).unwrap();
+        let val = parse_sse_json(body.as_bytes()).unwrap().unwrap();
         assert_eq!(val["result"]["tools"][0]["name"], "foo");
     }
 
     #[test]
     fn parse_sse_json_no_trailing_blank_line() {
         let body = "data: {\"ok\":true}";
-        let val = parse_sse_json(body).unwrap();
+        let val = parse_sse_json(body.as_bytes()).unwrap().unwrap();
         assert_eq!(val["ok"], true);
     }
 
     #[test]
     fn parse_sse_json_empty_body() {
-        assert!(parse_sse_json("").is_none());
-        assert!(parse_sse_json("event: message\n\n").is_none());
+        assert!(parse_sse_json(b"").unwrap().is_none());
+        assert!(parse_sse_json(b"event: message\n\n").unwrap().is_none());
     }
 
     #[test]
     fn parse_sse_json_multiline_data() {
         let body = "data: {\"a\":\n\ndata: {\"b\":1}\n\n";
-        let val = parse_sse_json(body).unwrap();
+        let val = parse_sse_json(body.as_bytes()).unwrap().unwrap();
         assert_eq!(val["b"], 1);
+    }
+
+    // -- review findings: protocol errors, pagination, session loss, refresh errors --
+
+    /// One scripted `/mcp` endpoint: `script(body, headers)` answers each request.
+    async fn spawn_scripted_server(
+        script: impl Fn(&Value, &HeaderMap) -> axum::response::Response + Clone + Send + Sync + 'static,
+    ) -> String {
+        let app = Router::new().route(
+            "/mcp",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let script = script.clone();
+                async move { script(&body, &headers) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://127.0.0.1:{port}/mcp")
+    }
+
+    fn rpc_ok(body: &Value, result: Value) -> axum::response::Response {
+        (
+            [(MCP_SESSION_HEADER, "live-session")],
+            Json(serde_json::json!({"jsonrpc": "2.0", "id": body["id"], "result": result})),
+        )
+            .into_response()
+    }
+
+    fn rpc_error(body: &Value, message: &str) -> axum::response::Response {
+        Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": body["id"],
+            "error": {"code": -32000, "message": message},
+        }))
+        .into_response()
+    }
+
+    fn one_tool(name: &str) -> Value {
+        serde_json::json!({"name": name, "inputSchema": {"type": "object"}})
+    }
+
+    // Catches: a JSON-RPC error envelope returned as a successful tool result.
+    #[tokio::test]
+    async fn a_json_rpc_error_from_tools_call_is_an_error() {
+        let url = spawn_scripted_server(|body, _| match body["method"].as_str().unwrap() {
+            "tools/call" => rpc_error(body, "tool exploded"),
+            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+            _ => rpc_ok(body, serde_json::json!({"tools": [one_tool("t")]})),
+        })
+        .await;
+        let mut client = HttpMcpClient::new("rpc-error".into(), url, 10, false);
+        client.initialize().await.unwrap();
+
+        let err = client
+            .call_tool("t", &serde_json::json!({}))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("tool exploded"), "{err}");
+    }
+
+    // Catches: an error reply to tools/list becoming an empty tool list that the registry marks Ready.
+    #[tokio::test]
+    async fn an_error_reply_to_tools_list_is_not_an_empty_tool_list() {
+        let url = spawn_scripted_server(|body, _| match body["method"].as_str().unwrap() {
+            "tools/list" => rpc_error(body, "tools unavailable"),
+            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+            _ => rpc_ok(body, serde_json::json!({})),
+        })
+        .await;
+        let mut client = HttpMcpClient::new("list-error".into(), url, 10, false);
+
+        let err = client.initialize().await.unwrap_err();
+        assert!(err.to_string().contains("tools unavailable"), "{err}");
+        let err = client.health_check().await.unwrap_err();
+        assert!(err.to_string().contains("tools unavailable"), "{err}");
+    }
+
+    // Catches: a result without a tools array treated as zero tools.
+    #[tokio::test]
+    async fn a_tools_list_result_without_a_tools_array_is_an_error() {
+        let url = spawn_scripted_server(|body, _| match body["method"].as_str().unwrap() {
+            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+            _ => rpc_ok(body, serde_json::json!({"unexpected": true})),
+        })
+        .await;
+        let mut client = HttpMcpClient::new("malformed-list".into(), url, 10, false);
+
+        assert!(client.initialize().await.is_err());
+    }
+
+    // Catches: the initialize error body being dropped, so the handshake carries on to tools/list.
+    #[tokio::test]
+    async fn an_initialize_error_body_fails_the_handshake() {
+        let list_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen = list_calls.clone();
+        let url = spawn_scripted_server(move |body, _| match body["method"].as_str().unwrap() {
+            "initialize" => rpc_error(body, "unsupported protocol"),
+            "tools/list" => {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                rpc_ok(body, serde_json::json!({"tools": [one_tool("t")]}))
+            }
+            _ => StatusCode::ACCEPTED.into_response(),
+        })
+        .await;
+        let mut client = HttpMcpClient::new("init-error".into(), url, 10, false);
+
+        let err = client.initialize().await.unwrap_err();
+
+        assert!(err.to_string().contains("unsupported protocol"), "{err}");
+        assert_eq!(list_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    // Catches: tools/list reading only the first page.
+    #[tokio::test]
+    async fn tools_list_follows_next_cursor() {
+        let url = spawn_scripted_server(|body, _| match body["method"].as_str().unwrap() {
+            "tools/list" if body["params"]["cursor"] == "page-2" => {
+                rpc_ok(body, serde_json::json!({"tools": [one_tool("beta")]}))
+            }
+            "tools/list" => rpc_ok(
+                body,
+                serde_json::json!({"tools": [one_tool("alpha")], "nextCursor": "page-2"}),
+            ),
+            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+            _ => rpc_ok(body, serde_json::json!({})),
+        })
+        .await;
+        let mut client = HttpMcpClient::new("paged".into(), url, 10, false);
+
+        let names: Vec<_> = client
+            .initialize()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|tool| tool.original_name)
+            .collect();
+
+        assert_eq!(names, ["alpha", "beta"]);
+    }
+
+    // Catches: a server that always returns a cursor holding the client in a loop.
+    #[tokio::test]
+    async fn a_cursor_that_never_ends_stops_at_the_page_cap() {
+        let url = spawn_scripted_server(|body, _| match body["method"].as_str().unwrap() {
+            "tools/list" => rpc_ok(
+                body,
+                serde_json::json!({"tools": [one_tool("t")], "nextCursor": "again"}),
+            ),
+            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+            _ => rpc_ok(body, serde_json::json!({})),
+        })
+        .await;
+        let mut client = HttpMcpClient::new("endless".into(), url, 10, false);
+
+        assert!(client.initialize().await.unwrap().len() <= MAX_TOOL_LIST_PAGES);
+    }
+
+    // Catches: a lost session reported as a generic failure the health check never repairs.
+    #[tokio::test]
+    async fn a_request_on_a_session_the_server_forgot_is_reported_as_session_lost() {
+        let restarted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = restarted.clone();
+        let url =
+            spawn_scripted_server(
+                move |body, headers| match body["method"].as_str().unwrap() {
+                    "tools/list"
+                        if flag.load(std::sync::atomic::Ordering::SeqCst)
+                            && headers.contains_key(MCP_SESSION_HEADER) =>
+                    {
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    _ => rpc_ok(body, serde_json::json!({"tools": [one_tool("t")]})),
+                },
+            )
+            .await;
+        let mut client = HttpMcpClient::new("session-lost".into(), url, 10, false);
+        client.initialize().await.unwrap();
+        restarted.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let err = client.health_check().await.unwrap_err();
+
+        assert!(matches!(err, UpstreamError::SessionLost(_)), "{err:?}");
+    }
+
+    // Catches: a 404 on a request that carried no session being read as session loss.
+    #[tokio::test]
+    async fn a_404_before_any_session_exists_is_an_ordinary_failure() {
+        let url = spawn_scripted_server(|_, _| StatusCode::NOT_FOUND.into_response()).await;
+        let client = HttpMcpClient::new("no-session".into(), url, 10, false);
+
+        let err = client.health_check().await.unwrap_err();
+
+        assert!(matches!(err, UpstreamError::Other(_)), "{err:?}");
+    }
+
+    // Catches: a transient refresh failure reported as the original 401 challenge, parking the upstream in NeedsAuth.
+    #[tokio::test]
+    async fn a_transient_refresh_failure_is_not_reported_as_a_login_challenge() {
+        let name = "test-transient-refresh";
+        let state = MockState::default();
+        let url = spawn_mock_server(state.clone()).await;
+        *state.only_accept_bearer.lock().unwrap() = Some("never-issued".to_string());
+        let set = OAuthTokenSet {
+            access_token: "expired-token".to_string(),
+            refresh_token: Some("refresh-me".to_string()),
+            expires_at: Some(i64::MAX / 2),
+            // Nothing listens here: the refresh fails on the network, not on the grant.
+            token_endpoint: "http://127.0.0.1:1/token".to_string(),
+            client_id: "client".to_string(),
+            client_secret: None,
+            scope: None,
+            resource: None,
+        };
+        crate::mcp_upstream_credentials::save_oauth_tokens(name, &set, &url).unwrap();
+
+        let mut client = HttpMcpClient::new(name.to_string(), url, 5, true);
+        let init_err = client.initialize().await.unwrap_err();
+        let call_err = client
+            .call_tool("search_code", &serde_json::json!({}))
+            .await
+            .unwrap_err();
+
+        for err in [init_err, call_err] {
+            assert!(
+                matches!(&err, UpstreamError::Other(message) if message.contains("token refresh failed")),
+                "{err:?}"
+            );
+        }
+    }
+
+    // Catches: transport failures dropping their cause, or leaking the request URL into the message.
+    #[tokio::test]
+    async fn a_transport_failure_keeps_its_cause_without_the_url() {
+        let client = HttpMcpClient::new(
+            "unreachable".into(),
+            "http://127.0.0.1:1/mcp?token=SECRET".into(),
+            2,
+            false,
+        );
+
+        let message = client.health_check().await.unwrap_err().to_string();
+
+        assert!(message.contains("error sending request"), "{message}");
+        assert!(!message.contains("SECRET"), "{message}");
     }
 }

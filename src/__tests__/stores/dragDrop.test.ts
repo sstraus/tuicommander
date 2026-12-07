@@ -1,9 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ isTauri: vi.fn(() => false), warn: vi.fn() }));
+const mocks = vi.hoisted(() => ({ isTauri: vi.fn(() => false) }));
 const { isTauri } = mocks;
 vi.mock("../../transport", () => ({ isTauri: mocks.isTauri }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: mocks.warn } }));
 
 import {
 	clearInternalDragState,

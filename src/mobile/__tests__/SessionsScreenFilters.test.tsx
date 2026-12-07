@@ -42,13 +42,13 @@ const names = (view: ReturnType<typeof screen>) =>
 // Catches: counters act as exclusive radios, shrink their own counts, or exclude delegated Working rows.
 it("toggles states as a union and restores every state when the last selection clears", async () => {
 	const view = screen(() => [
-		session("Build", { agent_state: "working" }),
-		session("Delegate", { active_sub_tasks: 1 }),
-		session("Rest", { agent_state: "idle" }),
-		session("Ask", { awaiting_input: true }),
-		session("Done", { agent_state: "completed" }),
-		session("Error", { last_error: "Failed" }),
-		session("Limited", { rate_limited: true }),
+		session("Build", { activity: "busy" }),
+		session("Delegate", { activity: "background", active_sub_tasks: 1 }),
+		session("Rest", { activity: "idle" }),
+		session("Ask", { activity: "question", awaiting_input: true }),
+		session("Done", { activity: "completed" }),
+		session("Error", { activity: "error", last_error: "Failed" }),
+		session("Stalled", { activity: "stalled" }),
 	]);
 	const working = view.getByRole("button", { name: /^2\s*Working$/ });
 	const idle = view.getByRole("button", { name: /^1\s*Idle$/ });
@@ -72,7 +72,7 @@ it("toggles states as a union and restores every state when the last selection c
 
 // Catches: zero-count counters are disabled or disappear when their filter has no rows.
 it("keeps all counters mounted when a zero-count state is selected", async () => {
-	const view = screen(() => [session("Rest", { agent_state: "idle" })]);
+	const view = screen(() => [session("Rest", { activity: "idle" })]);
 	const awaiting = view.getByRole("button", { name: /^0\s*Awaiting$/ });
 	await fireEvent.click(awaiting);
 	expect(awaiting.getAttribute("aria-pressed")).toBe("true");
@@ -88,10 +88,10 @@ it("keeps all counters mounted when a zero-count state is selected", async () =>
 it("intersects search with state filters while retaining Recent order", async () => {
 	recordSessionOpened("API two");
 	const view = screen(() => [
-		session("API one", { agent_state: "working" }),
-		session("API idle", { agent_state: "idle" }),
-		session("API two", { agent_state: "working" }),
-		session("Other", { agent_state: "working" }),
+		session("API one", { activity: "busy" }),
+		session("API idle", { activity: "idle" }),
+		session("API two", { activity: "busy" }),
+		session("Other", { activity: "busy" }),
 	]);
 	await fireEvent.click(view.getByRole("button", { name: /^3\s*Working$/ }));
 	await fireEvent.click(view.getByRole("button", { name: "Search sessions" }));
@@ -109,15 +109,15 @@ it("intersects search with state filters while retaining Recent order", async ()
 // Catches: filtering reads raw snapshots instead of the row's Working hold or retains stale rows after a state update.
 it("updates filtered rows with the same debounced status as their badges", async () => {
 	vi.useFakeTimers();
-	const [sessions, setSessions] = createSignal([session("Build", { agent_state: "working" })]);
+	const [sessions, setSessions] = createSignal([session("Build", { activity: "busy", agent_type: undefined })]);
 	const view = screen(sessions);
 	await fireEvent.click(view.getByRole("button", { name: /^1\s*Working$/ }));
-	setSessions([session("Build", { agent_state: "idle" })]);
+	setSessions([session("Build", { activity: "idle", agent_type: undefined })]);
 	vi.advanceTimersByTime(1999);
 	expect(names(view)).toEqual(["Open session Build"]);
 	vi.advanceTimersByTime(1);
 	expect(names(view)).toEqual([]);
 	expect(view.getByRole("button", { name: /^0\s*Working$/ }).getAttribute("aria-pressed")).toBe("true");
-	setSessions([session("New", { agent_state: "working" })]);
+	setSessions([session("New", { activity: "busy" })]);
 	expect(names(view)).toEqual(["Open session New"]);
 });

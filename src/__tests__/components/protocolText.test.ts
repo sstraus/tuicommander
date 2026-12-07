@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { projectChatProtocolText } from "../../components/AIChatPanel/protocolText";
+import { projectChatProtocolText } from "../../utils/replyMarkers";
 
 describe("AI Chat protocol text", () => {
 	// Catches: a same-line reply swallowed into the status label.

@@ -6,7 +6,9 @@
 import { createEffect, createRoot } from "solid-js";
 import { activityDashboardStore } from "../stores/activityDashboard";
 import { statusBarTicker } from "../stores/statusBarTicker";
-import { type AgentLifecycleState, terminalsStore } from "../stores/terminals";
+import { terminalsStore } from "../stores/terminals";
+import { terminalActivityOf } from "../utils/terminalActivityOf";
+import { isWorkingActivity, type TerminalActivity } from "../utils/terminalVisualState";
 
 const FEATURE_ID = "agent-activity";
 const TICKER_ID = "counts";
@@ -18,21 +20,16 @@ export interface AgentCounts {
 	idle: number;
 }
 
-/** Agent states that count as working; "awaiting_input" waits for the user and is neither. */
-function classify(state: AgentLifecycleState): keyof AgentCounts | null {
-	if (state === "working" || state === "starting") return "working";
-	if (state === "idle" || state === "completed") return "idle";
-	return null;
-}
-
+/** Counts come from the shared terminal projection. A question, an error and a
+ * stall are neither working nor idle. */
 export function countAgentSessions(
-	sessions: ReadonlyArray<{ agentType: unknown; agentState: AgentLifecycleState }>,
+	sessions: ReadonlyArray<{ agentType: unknown; activity: TerminalActivity }>,
 ): AgentCounts {
 	const counts: AgentCounts = { working: 0, idle: 0 };
 	for (const session of sessions) {
 		if (!session.agentType) continue;
-		const bucket = classify(session.agentState);
-		if (bucket) counts[bucket]++;
+		if (isWorkingActivity(session.activity)) counts.working++;
+		else if (session.activity === "idle") counts.idle++;
 	}
 	return counts;
 }
@@ -49,7 +46,7 @@ export function initAgentActivity(): void {
 		createEffect(() => {
 			const sessions = terminalsStore.getIds().flatMap((id) => {
 				const t = terminalsStore.get(id);
-				return t ? [t] : [];
+				return t ? [{ agentType: t.agentType, activity: terminalActivityOf(id) }] : [];
 			});
 			const counts = countAgentSessions(sessions);
 			if (counts.working + counts.idle === 0) {

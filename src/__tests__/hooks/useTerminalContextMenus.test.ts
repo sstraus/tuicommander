@@ -1,27 +1,19 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const {
-	mockAgentConfigs,
-	mockRemoteAgentConfigs,
-	mockContextActions,
-	mockPaneLayout,
-	mockTerminals,
-	mockWriteClipboard,
-	mockRpc,
-} = vi.hoisted(() => ({
-	mockAgentConfigs: { getRunConfigs: vi.fn() },
-	mockRemoteAgentConfigs: { getRunConfigs: vi.fn() },
-	mockContextActions: { getActions: vi.fn(), getContextActions: vi.fn() },
-	mockPaneLayout: { state: { activeGroupId: null as string | null }, isSplit: vi.fn(), canSplit: vi.fn() },
-	mockTerminals: {
-		state: { activeId: null as string | null },
-		getActive: vi.fn(),
-		get: vi.fn(),
-		update: vi.fn(),
-	},
-	mockWriteClipboard: vi.fn(),
-	mockRpc: vi.fn(),
-}));
+const { mockAgentConfigs, mockRemoteAgentConfigs, mockContextActions, mockTerminals, mockWriteClipboard, mockRpc } =
+	vi.hoisted(() => ({
+		mockAgentConfigs: { getRunConfigs: vi.fn() },
+		mockRemoteAgentConfigs: { getRunConfigs: vi.fn() },
+		mockContextActions: { getActions: vi.fn(), getContextActions: vi.fn() },
+		mockTerminals: {
+			state: { activeId: null as string | null },
+			getActive: vi.fn(),
+			get: vi.fn(),
+			update: vi.fn(),
+		},
+		mockWriteClipboard: vi.fn(),
+		mockRpc: vi.fn(),
+	}));
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../../platform", () => ({ getModifierSymbol: () => "⌘", isWindows: vi.fn(() => false) }));
@@ -40,7 +32,6 @@ vi.mock("../../stores/agentConfigs", () => {
 });
 const REMOTE_REPO = "/srv/work/api";
 vi.mock("../../stores/contextMenuActionsStore", () => ({ contextMenuActionsStore: mockContextActions }));
-vi.mock("../../stores/paneLayout", () => ({ paneLayoutStore: mockPaneLayout }));
 vi.mock("../../stores/repositories", () => ({ repositoriesStore: { state: { activeRepoPath: "/repo" } } }));
 vi.mock("../../stores/settings", () => ({
 	settingsStore: { state: { shell: null as string | null }, isAgentEnabled: vi.fn(() => true) },
@@ -57,6 +48,7 @@ vi.mock("../../transport", () => ({ rpc: mockRpc }));
 import { useTerminalContextMenus } from "../../hooks/useTerminalContextMenus";
 import { isWindows } from "../../platform";
 import { appLogger } from "../../stores/appLogger";
+import { paneLayoutStore } from "../../stores/paneLayout";
 import { settingsStore } from "../../stores/settings";
 import { getShellFamily, sendCommand } from "../../utils/sendCommand";
 
@@ -85,8 +77,6 @@ describe("useTerminalContextMenus", () => {
 		mockRemoteAgentConfigs.getRunConfigs.mockReset().mockReturnValue([]);
 		mockContextActions.getActions.mockReset().mockReturnValue([]);
 		mockContextActions.getContextActions.mockReset().mockReturnValue([]);
-		mockPaneLayout.isSplit.mockReset().mockReturnValue(false);
-		mockPaneLayout.canSplit.mockReset().mockReturnValue(true);
 		mockWriteClipboard.mockReset().mockResolvedValue(undefined);
 		mockRpc.mockReset().mockImplementation(async (_command: string, args: { args?: string[] }) => args?.args ?? []);
 		vi.mocked(getShellFamily).mockResolvedValue("posix");
@@ -104,6 +94,36 @@ describe("useTerminalContextMenus", () => {
 			expect.arrayContaining(["Copy", "Paste", "Split Right", "Clear", "Close Terminal"]),
 		);
 		expect(items.find((item) => item.label === "Split Right")?.disabled).toBe(true);
+	});
+
+	describe("Remove from Split", () => {
+		afterEach(() => {
+			paneLayoutStore.reset();
+			paneLayoutStore._testCancelPendingSave();
+		});
+
+		it("removes the terminal that opened the menu even if focus changes before selection", () => {
+			const first = paneLayoutStore.createGroup();
+			paneLayoutStore.setRoot({ type: "leaf", id: first });
+			paneLayoutStore.addTab(first, { id: "term-1", type: "terminal" });
+			const second = paneLayoutStore.split(first, "vertical")!;
+			paneLayoutStore.addTab(second, { id: "term-2", type: "terminal" });
+			paneLayoutStore.addTab(second, { id: "term-3", type: "terminal" });
+			const menus = useTerminalContextMenus(createOptions() as never);
+			const removalItem = () => menus.getContextMenuItems().find(({ label }) => label === "Remove from Split");
+			mockTerminals.state.activeId = "term-2";
+			const item = removalItem();
+			expect(item).toBeDefined();
+
+			mockTerminals.state.activeId = "term-1";
+			item!.action();
+			expect(paneLayoutStore.getGroupForTab("term-2")).toBeNull();
+			expect(paneLayoutStore.getGroupForTab("term-1")).toBe(first);
+			expect(paneLayoutStore.getGroupForTab("term-3")).toBe(second);
+
+			mockTerminals.state.activeId = "term-2";
+			expect(removalItem()).toBeUndefined();
+		});
 	});
 
 	it("copies only the last command block output", async () => {
@@ -168,10 +188,9 @@ describe("useTerminalContextMenus", () => {
 			{ name: "Thorough", command: "claude", args: ["--model", "opus"], is_default: true },
 		].slice(0, count);
 		mockAgentConfigs.getRunConfigs.mockReturnValue(configs);
-		const items = useTerminalContextMenus(createOptions([{ type: "claude" }]) as never).buildSidebarAgentMenuItems(
+		const items = await useTerminalContextMenus(createOptions([{ type: "claude" }]) as never).buildNewTabAgentMenuItems(
 			"/repo",
 			"feature",
-			true,
 		);
 		expect(
 			items.map(({ label, agentType, agentName, configName, isDefault }) => ({

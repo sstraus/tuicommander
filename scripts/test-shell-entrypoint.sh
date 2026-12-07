@@ -36,9 +36,10 @@ fi
 printf '#!/usr/bin/env bash\nexit 0\n' > "$fixture"
 SHELL_TEST_DIR="$fixture_checkout" make -C "$fixture_checkout" test-shell
 
-# A local script that .gitignore hides (scripts/* is ignored unless
-# allowlisted) is not a repository test and must not run (#883-5967).
-ignored_dir="$(mktemp -d "$project_root/scripts/.shell-probe.XXXXXX")"
+# A local script that .gitignore hides (scripts/fixtures/* is ignored) is not a
+# repository test and must not run (#883-5967).
+mkdir -p "$project_root/scripts/fixtures"
+ignored_dir="$(mktemp -d "$project_root/scripts/fixtures/.shell-probe.XXXXXX")"
 trap 'rm -rf "$fixture_dir" "$ignored_dir"' EXIT
 printf '#!/usr/bin/env bash\necho IGNORED-PROBE-RAN\n' > "$ignored_dir/test-ignored.sh"
 git -C "$project_root" check-ignore -q "$ignored_dir/test-ignored.sh"

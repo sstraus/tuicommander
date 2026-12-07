@@ -119,13 +119,13 @@ def recorded_capture_staged():
         if not path.endswith(".tcap"):
             continue
         data = read_git(":" + path)
-        if not data.startswith(b"TUICCAP2\n") or len(data) < 13:
+        if not data.startswith((b"TUICCAP2\n", b"TUICCAP3\n")) or len(data) < 13:
             continue
         rows = int.from_bytes(data[9:11], "little")
         cols = int.from_bytes(data[11:13], "little")
         pos, records, valid = 13, 0, rows > 0 and cols > 0
         while valid and pos < len(data):
-            if len(data) - pos < 13 or data[pos] > 1:
+            if len(data) - pos < 13 or data[pos] > 2:
                 valid = False
                 break
             size = int.from_bytes(data[pos + 9:pos + 13], "little")

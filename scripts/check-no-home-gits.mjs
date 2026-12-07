@@ -8,7 +8,7 @@
 // tuic-test-support, scripts/test-tmp-root.mjs); this guard keeps it that way.
 //
 // Scope: code and tooling only — scripts/, tools/, src-tauri/ (Rust, its
-// scripts and nextest config), .github/, Makefile, vitest.config.ts,
+// scripts and nextest config), e2e/, .github/, Makefile, vitest.config.ts,
 // package.json. Docs are not scanned. Literal fixture strings such as a
 // recorded `~/Gits/personal/...` status line in a Rust test are not
 // filesystem access, so in Rust only HOME-derived spellings are flagged.
@@ -19,7 +19,7 @@ import path from "node:path";
 
 const selfTest = process.argv.includes("--self-test");
 
-const REAL_ROOTS = ["scripts", "tools", "src-tauri", ".github", "Makefile", "vitest.config.ts", "package.json"];
+const REAL_ROOTS = ["src", "scripts", "e2e", "tools", "src-tauri", ".github", "Makefile", "vitest.config.ts", "package.json"];
 
 // Docs under the scan roots (src-tauri/AGENTS.md, tools/*/README.md) are out
 // of scope by decision: they may describe the old convention.
@@ -38,6 +38,7 @@ const ALLOWED = new Map([
 	["src-tauri/src/config.rs", "recognized_temp_roots: classifies historical ghost rows already in users' repositories.json"],
 	["src-tauri/tauri.conf.json", "asset-protocol scope ($HOME/** skips dot-dirs); a product decision"],
 	["scripts/check-no-home-gits.mjs", "this guard's own self-test fixtures"],
+	["src/__tests__/tauriAssetScope.test.ts", "asserts the allow-listed asset-protocol scope of tauri.conf.json"],
 	// The orchestrator checkout is the maintainer's own tool location, not test scratch.
 	["scripts/publish-snapshot.py", "--tool defaults to the orchestrator's release snapshot tool; overridable"],
 	["scripts/test_release_targets.py", "locates the orchestrator's release snapshot tool, as publish-snapshot.py does"],
@@ -57,7 +58,8 @@ const HOME_PATTERNS = [
 	["path.join(HOME, Gits)", /HOME\s*,\s*["']Gits/],
 	["gitsRoot allow-list", /\bgitsRoot\b/],
 ];
-// Tilde expansion only means $HOME in shell-ish tooling, not in Rust fixtures.
+// Tilde expansion only means $HOME in shell-ish tooling, not in Rust or app
+// sources, where `~/Gits/...` is display text or test data.
 const TILDE_PATTERN = ["~/Gits path", /(?<![\w/])~\/Gits\b/];
 
 function listTrackedFiles(roots, cwd) {
@@ -72,7 +74,8 @@ function lineOf(text, index) {
 
 /** @returns {{file: string, line: number, rule: string}[]} */
 function scanFile(relPath, text) {
-	const patterns = relPath.endsWith(".rs") ? HOME_PATTERNS : [...HOME_PATTERNS, TILDE_PATTERN];
+	const data = relPath.endsWith(".rs") || relPath.startsWith("src/");
+	const patterns = data ? HOME_PATTERNS : [...HOME_PATTERNS, TILDE_PATTERN];
 	const hits = [];
 	for (const [rule, pattern] of patterns) {
 		const global = new RegExp(pattern.source, `${pattern.flags}g`);
@@ -111,6 +114,10 @@ if (selfTest) {
 			"i.ts": 'const r = path.join(os.homedir(), "Gits", ".tmp");\n',
 			"k.mjs": "const w = `${process.env.HOME}/Gits/tools/w.sh`;\n",
 			"fixtures/j.capture.py": 'assert Path.home() / "Gits" in work.parents\n',
+			// Catch root omission and a nested scripts/ path using the production roots.
+			"e2e/workflows/private-path.mjs": 'const root = join(homedir(), "Gits", "private");\n',
+			"scripts/nested/private-path.sh": 'cd "$HOME/Gits/private"\n',
+			"src/l.test.ts": 'const w = join(homedir(), "Gits/personal/tools/w.sh");\n',
 		};
 		const clean = {
 			"ok.rs": 'assert_eq!(clean("~/Gits/personal/tuicommander"), "");\n// the old `~/Gits` layout\n',
@@ -118,6 +125,7 @@ if (selfTest) {
 			"ok.py": 'root = Path(tempfile.gettempdir()) / "tuic-1419"\n',
 			"NOTES.md": "Old layout: `$HOME/Gits/.tmp/tuic-tests` and `~/Gits/.tmp`.\n",
 			"fixtures/recorded.json": '{"raw": "user@host:~/Gits/personal/repo"}\n',
+			"src/ok.test.ts": 'expect(shorten("~/Gits/personal/repo")).toBe("repo");\n',
 		};
 		for (const [name, text] of Object.entries({ ...offending, ...clean, "allowed.json": '"$HOME/Gits/**"\n' })) {
 			fs.mkdirSync(path.dirname(path.join(fixtureRoot, name)), { recursive: true });
@@ -139,8 +147,13 @@ if (selfTest) {
 				throw new Error(`allow-listed ${allowedPath} no longer mentions $HOME/Gits; drop it from ALLOWED`);
 			}
 		}
+		// Do not use ["."] here: that would pass even if REAL_ROOTS lost a root.
+		const scoped = findOffenders(REAL_ROOTS, fixtureRoot, new Map());
+		for (const required of ["e2e/workflows/private-path.mjs", "scripts/nested/private-path.sh", "src/l.test.ts"]) {
+			if (!scoped.some((hit) => hit.file === required)) throw new Error(`REAL_ROOTS misses offending fixture ${required}`);
+		}
 		const real = listTrackedFiles(REAL_ROOTS, process.cwd());
-		for (const required of ["scripts/with-test-tmp.sh", "src-tauri/crates/tuic-test-support/src/lib.rs", "src-tauri/scripts/nextest-test-tmp.sh", "vitest.config.ts"]) {
+		for (const required of ["e2e/workflows/lib.mjs", "e2e/workflows/release.mjs", "scripts/workflow-e2e/run.py", "scripts/with-test-tmp.sh", "src-tauri/crates/tuic-test-support/src/lib.rs", "src-tauri/scripts/nextest-test-tmp.sh", "vitest.config.ts", "src/__tests__/setup.ts"]) {
 			if (!real.includes(required)) throw new Error(`REAL_ROOTS no longer covers ${required}`);
 		}
 		process.stdout.write(`home-Gits checker: REAL_ROOTS covers ${real.length} tracked file(s); ${ALLOWED.size} allow-list entries are live\n`);

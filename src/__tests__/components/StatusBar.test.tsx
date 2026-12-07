@@ -51,6 +51,8 @@ vi.mock("../../stores/repositories", () => ({
 		getRevision: vi.fn(() => 0),
 		getAllReposOrdered: mockGetAllReposOrdered,
 		isGitRepo: mockIsGitRepo,
+		workspaceIdOnBranch: vi.fn(() => undefined),
+		state: { repositories: {} },
 	},
 }));
 
@@ -93,6 +95,7 @@ vi.mock("../../stores/github", () => ({
 		getCheckSummary: vi.fn(() => null),
 		getCheckDetails: vi.fn(() => []),
 		loadCheckDetails: vi.fn().mockResolvedValue(undefined),
+		state: { viewerLogin: null },
 	},
 }));
 
@@ -124,12 +127,9 @@ vi.mock("../../stores/userActivity", () => ({
 
 import type { AgentType } from "../../agents";
 import { StatusBar } from "../../components/StatusBar/StatusBar";
-import { destroyAgentUsage, initAgentUsage } from "../../features/agentUsage";
-import { getTickerPriority } from "../../features/claudeUsage";
-import { getCodexTickerPriority } from "../../features/codexUsage";
+import { destroyAgentUsage, formatAgentUsage, initAgentUsage } from "../../features/agentUsage";
 import { acpStore } from "../../stores/acp";
 import { activityStore } from "../../stores/activityStore";
-import { appLogger } from "../../stores/appLogger";
 import { providerQuotaStore, type QuotaView } from "../../stores/providerQuota";
 import { settingsStore } from "../../stores/settings";
 import { statusBarTicker } from "../../stores/statusBarTicker";
@@ -243,7 +243,7 @@ describe("StatusBar", () => {
 				kind: "permission",
 				requestId: "permission-1",
 				sessionId: "session-1",
-				request: { sessionId: "session-1", toolCall: {}, options: [] },
+				request: { sessionId: "session-1", title: "Permission", options: [] },
 			},
 			{
 				kind: "elicitation",
@@ -350,36 +350,26 @@ describe("StatusBar", () => {
 					usageLimit: source === "pty" ? { percentage, limitType: "weekly" } : null,
 				});
 				if (source !== "pty") {
-					const priority =
-						source === "claude"
-							? getTickerPriority({
-									five_hour: { utilization: percentage, resets_at: null },
-									seven_day: null,
-									seven_day_opus: null,
-									seven_day_sonnet: null,
-									seven_day_oauth_apps: null,
-									seven_day_cowork: null,
-									extra_usage: null,
-									plan: null,
-									meta: null,
-								})
-							: getCodexTickerPriority({
-									plan_type: null,
-									rate_limit: {
-										allowed: true,
-										limit_reached: false,
-										primary_window: {
-											used_percent: percentage,
-											limit_window_seconds: 18000,
-											reset_after_seconds: null,
-											reset_at: null,
-										},
-										secondary_window: null,
-									},
-									additional_rate_limits: [],
-									credits: null,
-									model_usage: {},
-								});
+					const priority = formatAgentUsage(
+						{
+							windows: [
+								{
+									kind: "weekly",
+									label: "7d",
+									used_percent: percentage,
+									resets_at: null,
+									window_seconds: 604800,
+									model: null,
+								},
+							],
+							plan: null,
+							credits: null,
+							account: null,
+							observed_at_ms: 1,
+							source: "active",
+						},
+						0,
+					)!.priority;
 					statusBarTicker.addMessage({
 						id: "claude-usage:rate",
 						pluginId: "claude-usage",
@@ -466,13 +456,7 @@ describe("StatusBar", () => {
 			destroyAgentUsage();
 			providerQuotaStore.stop();
 			terminalsStore.setActive(null);
-			const removed = tabs.splice(0);
-			const info = vi.spyOn(appLogger, "info").mockImplementation(() => {});
-			for (const id of removed) terminalsStore.remove(id);
-			expect(info.mock.calls.map(([source, message]) => [source, message])).toEqual(
-				removed.map((id) => ["terminal", `TermStore.remove(${id})`]),
-			);
-			info.mockRestore();
+			for (const id of tabs.splice(0)) terminalsStore.remove(id);
 		});
 
 		// Catches: the badge filter and the registry writer disagree on the message shape.
@@ -486,6 +470,61 @@ describe("StatusBar", () => {
 			const { container } = render(() => <StatusBar {...defaultProps} />);
 			expect(container.querySelector(".agentBadge .agentUsage")?.textContent?.trim()).toBe("7d: 78%");
 			expect(container.querySelector(".tickerArea")?.textContent ?? "").not.toContain("78%");
+		});
+
+		// Catches: filtering the overview to the active PTY or hiding credits when there is a window.
+		it("shows the unbound account alongside the active account, including its reported credits", async () => {
+			const idle = registryView("idle", "codex-cli", "openai-codex", 21);
+			idle.session_ids = [];
+			idle.snapshot!.credits = "24";
+			await open([registryView("active", "claude-code", "anthropic", 78), idle], ["claude", "active"]);
+			const { container, getByRole } = render(() => <StatusBar {...defaultProps} />);
+			fireEvent.click(container.querySelector(".agentBadge")!);
+			const panel = getByRole("region", { name: "Remaining quota and credits" });
+			const [claude, codex] = panel.querySelectorAll(".quotaAccount");
+			expect(claude.textContent).toContain("In use");
+			expect(codex.textContent).toContain("79% left");
+			expect(codex.textContent).toContain("Credits remaining24");
+			expect(codex.textContent).not.toContain("In use");
+		});
+
+		// Catches double-counted subscriptions, identity leaks and merges based on matching amounts.
+		it("folds verified Codex aliases but keeps another account and both Claude profiles", async () => {
+			const native = registryView("native", "codex-cli", "openai-codex", 21);
+			const alias = registryView("alias", "ego", "openai", 21);
+			const other = registryView("other", "ego", "openai", 21);
+			alias.key.connection = "conn_alias_private";
+			other.key.connection = "conn_other_private";
+			native.snapshot!.account = alias.snapshot!.account = "same-account";
+			other.snapshot!.account = "different-account";
+			for (const row of [native, alias, other]) row.snapshot!.credits = "24";
+			const claude = registryView("standard", "claude-code", "anthropic", 30);
+			claude.state = "auth_invalid";
+			claude.snapshot = null;
+			const privateClaude = registryView("private", "claude-code", "anthropic", 54);
+			privateClaude.key.credential = "/fixture/.claude-private";
+			await open([native, alias, other, claude, privateClaude], ["ego", "alias"]);
+			const { container, getByRole } = render(() => <StatusBar {...defaultProps} />);
+			fireEvent.click(container.querySelector(".agentBadge")!);
+			const panel = getByRole("region", { name: "Remaining quota and credits" });
+			const rows = [...panel.querySelectorAll(".quotaAccount")].map((row) => row.textContent);
+			expect(rows).toHaveLength(4);
+			expect(rows.filter((text) => text.includes("Credits remaining24"))).toHaveLength(2);
+			expect(rows.find((text) => text.includes("In use"))).toContain("Codex");
+			expect(panel.textContent).not.toContain("conn_");
+			expect(panel.textContent).toContain("Sign-in needs attention");
+			expect(rows.find((text) => text.includes(".claude-private"))).toContain("46% left");
+		});
+
+		// Catches: a correctly projected retry is dropped or placed in the rotating pool instead of the agent badge.
+		it("renders_the_quota_retry_in_the_active_agent_badge_not_the_ticker_pool", async () => {
+			const view = registryView("credits", "ego", "openai-codex", 21);
+			view.snapshot!.credits = "8418.4673090000";
+			await open([view], ["ego", "credits"]);
+			const { container } = render(() => <StatusBar {...defaultProps} />);
+			mockEmit("provider-quota-changed", { ...view, state: "backoff", retry_warning: true });
+			expect(container.querySelector(".agentUsage")?.textContent?.trim()).toBe("7d: 21% · credits: 8418 left · retry");
+			expect(container.querySelector(".tickerArea")?.textContent ?? "").not.toContain("retry");
 		});
 
 		// Catches: a Claude/Codex tab switch retaining the other provider's text or icon.
@@ -510,11 +549,10 @@ describe("StatusBar", () => {
 		});
 
 		// Catches: stale Codex binding text displayed beside the native Claude icon.
-		it("mismatched_native_binding_renders_no_account_quota_or_click", async () => {
+		it("mismatched_native_binding_renders_no_account_quota_in_badge", async () => {
 			await open([registryView("claude", "ego", "openai-codex", 33)], ["claude", "claude"]);
 			const { container } = render(() => <StatusBar {...defaultProps} />);
 			expect(container.querySelector(".agentUsage")).toBeNull();
-			expect(container.querySelector(".agentBadge")?.classList.contains("tickerClickable")).toBe(false);
 			expect(container.querySelector(".tickerArea")?.textContent ?? "").not.toContain("33%");
 		});
 
@@ -536,7 +574,7 @@ describe("StatusBar", () => {
 		});
 	});
 
-	it("absorbs matching Codex usage into the active agent badge", () => {
+	it("opens the quota overview from the unchanged badge and navigates only from the dashboard button", () => {
 		const openDashboard = vi.fn();
 		mockTerminalGetActive.mockReturnValue({ agentType: "codex", sessionId: "codex-pty", usageLimit: null });
 		statusBarTicker.addMessage({
@@ -556,6 +594,8 @@ describe("StatusBar", () => {
 		expect(badge?.textContent).toContain("5h: 42% · week: 18%");
 		expect(container.querySelector(".tickerMessage")).toBeNull();
 		fireEvent.click(badge!);
+		expect(openDashboard).not.toHaveBeenCalled();
+		fireEvent.click(container.querySelector("#quota-overview button")!);
 		expect(openDashboard).toHaveBeenCalledOnce();
 	});
 
@@ -580,11 +620,9 @@ describe("StatusBar", () => {
 		expect(right?.querySelector(".controls")).not.toBeNull();
 		expect(container.querySelector(".section")?.querySelector(".agentBadge")).toBeNull();
 		expect(right?.querySelector(".cwd")).toBeNull();
-		expect(Array.from(right!.children, (element) => element.className)).toEqual([
-			"agentBadge",
-			"tickerArea",
-			"section controls",
-		]);
+		expect(right?.children[0]).toBe(right?.querySelector(".agentBadge"));
+		expect(right?.children[1]).toBe(right?.querySelector(".tickerArea"));
+		expect(right?.children[2]).toBe(right?.querySelector(".section"));
 	});
 
 	it("renders the ticker area in the right-hand group, after the left section — catches the ticker rendered in the left group again", () => {

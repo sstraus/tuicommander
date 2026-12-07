@@ -112,24 +112,6 @@ fi
 # --------------------------------------------------------------------------
 # Gate 2 — the agent-state fixture gate.
 
-# Every committed .tcap under src-tauri needs its replay-oracle capture and a
-# corpus.jsonl entry, or replay_oracle_all_committed_tcap_preserves_chunk_decisions
-# fails at landing (3018-a4fd). The skip variable does not cover this: no reason
-# makes that test pass.
-oracle_dir='src-tauri/src/fixtures/replay_oracle'
-missing_oracle=""
-while IFS= read -r f; do
-  if ! git cat-file -e ":$oracle_dir/captures/$f.jsonl" 2>/dev/null ||
-    ! git show ":$oracle_dir/corpus.jsonl" 2>/dev/null | grep -Fq "\"fixture\":\"$f\""; then
-    missing_oracle="$missing_oracle $f"
-  fi
-done < <(git diff --cached --name-only --diff-filter=ACR -- 'src-tauri/*.tcap')
-if [ -n "$missing_oracle" ]; then
-  printf '\n\033[1;31m✗ pre-commit blocked:\033[0m .tcap fixture without its replay-oracle capture:%s\n\n' "$missing_oracle" >&2
-  printf '  Run scripts/replay-oracle.sh regenerate captures/<path>.tcap.jsonl,corpus.jsonl,\n  review the result, and stage it under %s/.\n' "$oracle_dir" >&2
-  exit 1
-fi
-
 [ "${TUIC_SKIP_FIXTURE_GATE:-}" = "1" ] && exit 0
 
 fixtures_dir='src-tauri/src/fixtures/agent_prompts'

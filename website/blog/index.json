@@ -1,6 +1,292 @@
 {
   "posts": [
     {
+      "slug": "ai-chat-update",
+      "title": "AI Chat, three months later",
+      "date": "2026-12-04",
+      "status": "published",
+      "feature": "AI Chat, three months later",
+      "summary": "Since the June beta, AI Chat can fork a conversation at an earlier reply, take reactions and comments, quote a message, accept pasted images, apply a master prompt, and says honestly when a message is sending or stopping.",
+      "screenshots": [
+        "o-ai-chat.webp"
+      ]
+    },
+    {
+      "slug": "browser-tab",
+      "title": "A browser tab inside the workspace",
+      "date": "2026-12-02",
+      "status": "published",
+      "feature": "A browser tab inside the workspace",
+      "summary": "A Browser tab shows a page from your installed Chrome, Edge or Chromium inside TUICommander, and the same page is the one your agents read and click. You stay in control of what they may do.",
+      "screenshots": []
+    },
+    {
+      "slug": "agents-at-a-glance",
+      "title": "Seeing every agent at a glance",
+      "date": "2026-11-30",
+      "status": "published",
+      "feature": "Seeing every agent at a glance",
+      "summary": "Which agent is working, which is waiting for you, and which tool is it using right now? The status bar, Activity Dashboard, sidebar cards and menu-bar icon each answer at a different distance.",
+      "screenshots": [
+        "o-activity.webp",
+        "o-sidebar.webp"
+      ]
+    },
+    {
+      "slug": "worktree-cleanup",
+      "title": "Deleting worktrees without fear",
+      "date": "2026-11-28",
+      "status": "published",
+      "feature": "Deleting worktrees without fear",
+      "summary": "Archive and Delete now show a three-point safety checklist, prove a merge even after a squash or rebase, and keep your branch whenever the proof is missing.",
+      "screenshots": []
+    },
+    {
+      "slug": "settings",
+      "title": "Settings you can find, and that agents can't quietly change",
+      "date": "2026-11-26",
+      "status": "published",
+      "feature": "Settings you can find, and that agents can't quietly change",
+      "summary": "Search finds a setting without knowing its page, Expert mode hides the ones with sensible defaults, and a confirmation appears only when an agent asks for more authority.",
+      "screenshots": [
+        "w-settings-search.webp"
+      ]
+    },
+    {
+      "slug": "plans-and-workflows",
+      "title": "Plans, stories and a workflow you can draw",
+      "date": "2026-11-25",
+      "status": "published",
+      "feature": "Plans, stories and a workflow you can draw",
+      "summary": "Plans and Stories gives you a list or Kanban board of the work, a Waiting on you inbox, and a Workflow Designer for drawing how agents deliver a story, with run history you can inspect.",
+      "screenshots": [
+        "p-designer.webp",
+        "p-kanban.webp"
+      ]
+    },
+    {
+      "slug": "cross-machine-agent-mail",
+      "title": "Agents that mail each other across machines",
+      "date": "2026-11-24",
+      "status": "published",
+      "feature": "Agents that mail each other across machines",
+      "summary": "An orchestrator on your Mac can now write to an agent on a server or another desktop with one address, and get the answer back. Mail follows the connections you already configured.",
+      "screenshots": []
+    },
+    {
+      "slug": "branch-review",
+      "title": "Reviewing a whole branch, not just what’s uncommitted",
+      "date": "2026-11-22",
+      "status": "published",
+      "feature": "Reviewing a whole branch, not just what’s uncommitted",
+      "summary": "The All Changes view now has a scope selector: Uncommitted, Branch vs base, or a commit range. Plus tab drag-to-split and a new-tab menu that puts the agents you use on this branch first.",
+      "screenshots": []
+    },
+    {
+      "slug": "telegram-agents",
+      "title": "Your agents on Telegram",
+      "date": "2026-11-21",
+      "status": "published",
+      "feature": "Your agents on Telegram",
+      "summary": "Message an agent from Telegram and watch the answer stream back, with reactions that show it was received and is being worked on. It runs in the desktop app or the headless daemon, and a Stop button halts the turn.",
+      "screenshots": []
+    },
+    {
+      "slug": "linux-arm64-gpu-dictation",
+      "title": "TUICommander on Linux ARM64, and GPU dictation everywhere",
+      "date": "2026-11-20",
+      "status": "published",
+      "feature": "TUICommander on Linux ARM64, and GPU dictation everywhere",
+      "summary": "Linux ARM64 gets deb, rpm and AppImage desktop builds, and dictation now runs on the GPU through Vulkan on Linux and Windows when a driver is present.",
+      "screenshots": []
+    },
+    {
+      "slug": "updates-keep-agents",
+      "title": "Updating the app without losing twelve agents",
+      "date": "2026-11-18",
+      "status": "published",
+      "feature": "Updating the app without losing twelve agents",
+      "summary": "After an update, TUICommander waits until no agent is busy, restarts, and resumes every agent session on every branch. Idle agents hibernate and background windows unload in the meantime.",
+      "screenshots": []
+    },
+    {
+      "slug": "tasks-panel",
+      "title": "Issues, boards and roadmaps without leaving the terminal: Tasks",
+      "date": "2026-11-17",
+      "status": "published",
+      "feature": "Issues, boards and roadmaps without leaving the terminal: Tasks",
+      "summary": "Tasks brings GitHub, GitLab and Jira work items into TUICommander as a list, a board and a roadmap, with comments, review threads and a Start work button that briefs an agent.",
+      "screenshots": [
+        "s-review.webp",
+        "s-tasks.webp"
+      ]
+    },
+    {
+      "slug": "quota-before-the-wall",
+      "title": "Know your quota before the wall",
+      "date": "2026-11-16",
+      "status": "published",
+      "feature": "Know your quota before the wall",
+      "summary": "Claude’s 5-hour and weekly quota now comes from the Claude status line, with no extra request. Codex, pi and ego show theirs too, and one cached read feeds the status bar, the phone and the dashboards.",
+      "screenshots": []
+    },
+    {
+      "slug": "tuicommander-2-1",
+      "title": "TUICommander 2.0 → 2.1: what changed",
+      "date": "2026-11-15",
+      "status": "published",
+      "feature": "TUICommander 2.0 → 2.1: what changed",
+      "summary": "A guided tour of the 2.0.0 and 2.1.0 releases, grouped by what you can do now, with a link to the post for each highlight.",
+      "screenshots": [
+        "a-phone.webp"
+      ]
+    },
+    {
+      "slug": "secret-forms",
+      "title": "Passwords your agents never see",
+      "date": "2026-11-13",
+      "status": "published",
+      "feature": "Passwords your agents never see",
+      "summary": "When an agent needs a password or token, it asks through a private form. You type the value; the agent only learns stored or declined. Approved commands receive it in their environment, and their output is masked.",
+      "screenshots": []
+    },
+    {
+      "slug": "tuic-cli",
+      "title": "Drive TUICommander from a script: the tuic CLI (and tmux)",
+      "date": "2026-11-12",
+      "status": "published",
+      "feature": "Drive TUICommander from a script: the tuic CLI (and tmux)",
+      "summary": "The tuic command opens files, manages sessions, spawns agents and calls MCP tools from a shell script. It can also stand in for tmux, and it works as your $EDITOR.",
+      "screenshots": []
+    },
+    {
+      "slug": "many-tuicommanders",
+      "title": "Many TUICommanders, one sidebar",
+      "date": "2026-11-11",
+      "status": "published",
+      "feature": "Many TUICommanders, one sidebar",
+      "summary": "One TUICommander can now show the repositories and terminals of other machines, a server, another desktop, or a box behind a firewall, in the same sidebar as your local ones.",
+      "screenshots": []
+    },
+    {
+      "slug": "orchestrators-and-webhooks",
+      "title": "Orchestrators, agents and the outside world",
+      "date": "2026-11-09",
+      "status": "published",
+      "feature": "Orchestrators, agents and the outside world",
+      "summary": "An orchestrator can be woken by a worker, a script or any HTTP caller. A silent worker gets a nudge instead of a kill, and the parent decides what happens next.",
+      "screenshots": []
+    },
+    {
+      "slug": "design-mode",
+      "title": "Point at the bug: Design Mode",
+      "date": "2026-11-08",
+      "status": "published",
+      "feature": "Point at the bug: Design Mode",
+      "summary": "Click an element on your dev server in Edge or Chrome, add a comment, and your agent receives its selector, styles, design tokens and source location. It can also read page errors and take screenshots.",
+      "screenshots": []
+    },
+    {
+      "slug": "phone-app-grew-up",
+      "title": "The phone app grew up",
+      "date": "2026-11-07",
+      "status": "published",
+      "feature": "The phone app grew up",
+      "summary": "The mobile companion now reads Claude sessions as chat, shows your queued prompts with Cancel, has a Ctrl menu for the keys phones lack, and pushes the agent’s question so you can answer away from the desk.",
+      "screenshots": [
+        "a-phone.webp"
+      ]
+    },
+    {
+      "slug": "zero-config-agents",
+      "title": "Zero-config agents: how TUICommander wires itself into your agents",
+      "date": "2026-11-05",
+      "status": "published",
+      "feature": "Zero-config agents: how TUICommander wires itself into your agents",
+      "summary": "TUICommander installs and repairs its MCP bridge in the agents you have, and gives each agent its launch rules through the agent's own instruction channel. You do not edit config files by hand.",
+      "screenshots": []
+    },
+    {
+      "slug": "automations",
+      "title": "Automations: agents on a schedule",
+      "date": "2026-11-04",
+      "status": "published",
+      "feature": "Automations: agents on a schedule",
+      "summary": "Run a saved agent profile on a schedule, with a timezone, a precheck that decides whether to launch, and one notification when a run needs you or fails.",
+      "screenshots": [
+        "p-automations.webp"
+      ]
+    },
+    {
+      "slug": "terminal-stream-compression",
+      "title": "2.2 MB became 127 KB: compressing the terminal over the wire",
+      "date": "2026-11-02",
+      "status": "published",
+      "feature": "2.2 MB became 127 KB: compressing the terminal over the wire",
+      "summary": "An agent repainting a full screen sends a lot of data. Over a remote link TUICommander now deflates the terminal stream: on a replay of a real Codex session, 2.2 MB of frames became 127 KB.",
+      "screenshots": []
+    },
+    {
+      "slug": "sqlite-viewer",
+      "title": "Open a SQLite database in a tab",
+      "date": "2026-11-01",
+      "status": "published",
+      "feature": "Open a SQLite database in a tab",
+      "summary": "Click a .db or .sqlite file in the File Browser and browse its tables, run read-only queries and read query plans in a tab. The engine ships inside the plugin and nothing leaves your machine.",
+      "screenshots": []
+    },
+    {
+      "slug": "hands-free-voice",
+      "title": "Talking with your agents, hands-free",
+      "date": "2026-10-30",
+      "status": "published",
+      "feature": "Talking with your agents, hands-free",
+      "summary": "Start a continuous voice conversation with the terminal you are looking at: speak a turn, hear the reply, talk over it to interrupt. Recognition runs on your machine.",
+      "screenshots": []
+    },
+    {
+      "slug": "mcp-proxy-hub",
+      "title": "Configure MCP servers once: the MCP proxy hub",
+      "date": "2026-10-28",
+      "status": "published",
+      "feature": "Configure MCP servers once: the MCP proxy hub",
+      "summary": "Add an MCP server to TUICommander once and every agent you run reaches its tools through a single /mcp endpoint. No more copying the same config into each client.",
+      "screenshots": [
+        "e-mcp.webp"
+      ]
+    },
+    {
+      "slug": "project-progress",
+      "title": "What changed since I last looked? Project Progress",
+      "date": "2026-10-26",
+      "status": "published",
+      "feature": "What changed since I last looked? Project Progress",
+      "summary": "Project Progress is an append-only journal of what each agent started, finished and got stuck on while you were away, with a Flow view that draws the hand-offs between agents.",
+      "screenshots": [
+        "o-flow.webp"
+      ]
+    },
+    {
+      "slug": "cli-or-chat",
+      "title": "CLI or Chat: the same agent, two ways to read it",
+      "date": "2026-10-24",
+      "status": "published",
+      "feature": "CLI or Chat: the same agent, two ways to read it",
+      "summary": "A CLI | Chat switch on Claude Code, Codex, Grok and ego terminals. Chat shows the conversation from the agent’s own session file: prompts, replies and folded tool calls, while the terminal keeps running underneath.",
+      "screenshots": [
+        "o-chat.webp"
+      ]
+    },
+    {
+      "slug": "remote-deploy-on-connect",
+      "title": "“Connect” is the whole setup: remote machines that deploy themselves",
+      "date": "2026-10-22",
+      "status": "published",
+      "feature": "“Connect” is the whole setup: remote machines that deploy themselves",
+      "summary": "Point TUICommander at an SSH host and press Connect. It fetches the right tuic-remote build, copies it over, starts it on loopback and stops it when you leave. Or install it as a service.",
+      "screenshots": []
+    },
+    {
       "slug": "composio-mcp-headers",
       "title": "Composio through TUICommander: one app, a small tool set",
       "date": "2026-10-10",

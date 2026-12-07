@@ -5,7 +5,6 @@ const { request, send, nativeInvoke } = vi.hoisted(() => ({ request: vi.fn(), se
 vi.mock("@tauri-apps/plugin-notification", () => ({ requestPermission: request, sendNotification: send }));
 vi.mock("../transport", () => ({ isTauri: () => true }));
 vi.mock("../invoke", () => ({ invoke: nativeInvoke }));
-vi.mock("../stores/appLogger", () => ({ appLogger: { warn: vi.fn() } }));
 
 const target = { kind: "terminal", id: "t1" } as const;
 

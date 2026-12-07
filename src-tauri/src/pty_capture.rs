@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[cfg(test)]
 pub(crate) use tuic_terminal::pty_capture::{CaptureDirection, decode, decode_capture};
 pub(crate) use tuic_terminal::pty_capture::{
-    capture_status as status, is_enabled, record_input, record_input_with_geometry,
+    capture_status as status, is_enabled, record_input, record_input_with_geometry, record_reply,
     record_with_geometry, set_enabled,
 };
 

@@ -20,7 +20,7 @@ pub(super) fn request(f: &Fixture, operation: &str, value: Value) -> NeutralStar
             &template.publication.project,
             &format!("public-{operation}"),
             0,
-            template.publication.definition,
+            template.publication.definition.clone(),
             &catalog,
             &handlers,
         )

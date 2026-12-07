@@ -184,11 +184,19 @@ async fn handle_callback(
     // Name the expired/cancelled case explicitly — it is the one a user hits by
     // simply taking too long at the identity provider, and "state mismatch"
     // reads like a security failure rather than "you ran out of time".
-    if manager.upstream_name_for_state(&state).is_none() {
+    let Some(pending_name) = manager.upstream_name_for_state(&state) else {
         return Err(anyhow!("{EXPIRED_REASON}"));
-    }
+    };
 
-    let (upstream_name, _tokens) = manager.complete_flow(&state, &code).await?;
+    // A failed exchange must put the upstream back itself: the panel offers only
+    // Cancel while it reads "Authenticating" (review #70).
+    let (upstream_name, _tokens) = match manager.complete_flow(&state, &code).await {
+        Ok(done) => done,
+        Err(error) => {
+            registry.rollback_authenticating(&pending_name);
+            return Err(error);
+        }
+    };
 
     registry
         .on_oauth_complete(&upstream_name)
@@ -284,6 +292,28 @@ mod tests {
         handle_callback(mgr, reg.clone(), error_params(Some(state)))
             .await
             .unwrap_err();
+        assert_eq!(reg.status("spinach"), Some(UpstreamStatus::NeedsAuth));
+    }
+
+    /// `complete_flow` removes the pending entry before it exchanges the code, so
+    /// a failed exchange must roll the upstream back itself: the panel offers
+    /// only Cancel in `Authenticating` (review #70).
+    #[tokio::test]
+    async fn a_failed_exchange_rolls_back_authenticating_status() {
+        let mgr = Arc::new(OAuthFlowManager::with_timeout(Duration::from_millis(1)));
+        let reg = Arc::new(UpstreamRegistry::new());
+        reg.inject_ready_upstream("spinach", &[]);
+        reg.set_authenticating("spinach");
+        let state = start_test_flow(&mgr, "spinach").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let params = CallbackParams {
+            code: Some("code".into()),
+            state: Some(state),
+            error: None,
+            error_description: None,
+        };
+        handle_callback(mgr, reg.clone(), params).await.unwrap_err();
         assert_eq!(reg.status("spinach"), Some(UpstreamStatus::NeedsAuth));
     }
 

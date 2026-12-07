@@ -5,7 +5,6 @@ import type { BranchDetail } from "../../components/GitPanel/types";
 const h = vi.hoisted(() => ({
 	invoke: vi.fn(),
 	writeClipboard: vi.fn(),
-	appLoggerError: vi.fn(),
 }));
 
 vi.mock("../../invoke", () => ({ invoke: h.invoke }));
@@ -13,11 +12,9 @@ vi.mock("../../utils/clipboard", () => ({ writeClipboard: h.writeClipboard }));
 vi.mock("../../utils/openUrl", () => ({ handleOpenUrl: vi.fn() }));
 vi.mock("../../components/SmartButtonStrip/SmartButtonStrip", () => ({ SmartButtonStrip: () => null }));
 vi.mock("../../stores/toasts", () => ({ toastsStore: { add: vi.fn() } }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: h.appLoggerError },
-}));
 
 import { BranchesTab } from "../../components/GitPanel/BranchesTab";
+import { appLogger } from "../../stores/appLogger";
 
 const FEATURE: BranchDetail = {
 	name: "feature/foo",
@@ -43,7 +40,6 @@ describe("BranchesTab Copy Name clipboard handling", () => {
 			return Promise.resolve(undefined);
 		});
 		h.writeClipboard.mockReset().mockResolvedValue(undefined);
-		h.appLoggerError.mockReset();
 	});
 
 	it("writes the branch name and logs nothing on success", async () => {
@@ -53,7 +49,7 @@ describe("BranchesTab Copy Name clipboard handling", () => {
 		fireEvent.click(getByText("Copy Name"));
 
 		await waitFor(() => expect(h.writeClipboard).toHaveBeenCalledWith("feature/foo"));
-		expect(h.appLoggerError).not.toHaveBeenCalled();
+		expect(vi.mocked(appLogger.error)).not.toHaveBeenCalled();
 	});
 
 	it("logs a denied clipboard write instead of leaving an unhandled rejection", async () => {
@@ -67,7 +63,9 @@ describe("BranchesTab Copy Name clipboard handling", () => {
 			fireEvent.contextMenu(getByText("feature/foo"));
 			fireEvent.click(getByText("Copy Name"));
 
-			await waitFor(() => expect(h.appLoggerError).toHaveBeenCalledWith("git", "Failed to copy branch name", err));
+			await waitFor(() =>
+				expect(vi.mocked(appLogger.error)).toHaveBeenCalledWith("git", "Failed to copy branch name", err),
+			);
 			await new Promise((r) => setTimeout(r, 20));
 			expect(unhandled).not.toHaveBeenCalled();
 		} finally {

@@ -46,23 +46,28 @@ impl Runtime {
         self.outbound.call(request.chat, method, body).await
     }
 
-    pub(super) async fn workflow_callback(&mut self, value: &Value) -> Option<bool> {
+    pub(super) async fn workflow_callback(
+        &mut self,
+        value: &Value,
+    ) -> Option<Result<bool, String>> {
         let query = &value["callback_query"];
         let data = query["data"]
             .as_str()
             .filter(|data| data.starts_with("w:"))?;
         if !self.enabled() {
-            return Some(false);
+            return Some(Ok(false));
         }
         let message = &query["message"];
         let Some(chat) = message["chat"]["id"].as_i64() else {
-            return Some(false);
+            return Some(Ok(false));
         };
         let Some(id) = query["id"].as_str().filter(|id| !id.is_empty()) else {
-            return Some(false);
+            return Some(Ok(false));
         };
-        // An undecidable tap is rejected and consumed. Propagating a ledger or
-        // configuration error here would prevent Inbound from saving its offset.
+        // An undecidable tap is consumed, never propagated: a ledger or configuration
+        // error here would prevent Inbound from saving its offset. The error is
+        // returned as data so the caller records it as a failure (review #144).
+        let mut failure = None;
         let accepted = message["chat"]["type"] == "private"
             && message["date"].as_i64().is_some_and(|date| date > 0)
             && query["from"]["id"].as_i64() == Some(chat)
@@ -72,10 +77,18 @@ impl Runtime {
                 .allowlist()
                 .is_ok_and(|ids| ids.contains(&chat))
             && message["message_id"].as_i64().is_some_and(|message_id| {
-                self.state
-                    .workflow_runtime
-                    .telegram_answer(&self.config.bot_alias, chat, message_id, data)
-                    .unwrap_or(false)
+                match self.state.workflow_runtime.telegram_answer(
+                    &self.config.bot_alias,
+                    chat,
+                    message_id,
+                    data,
+                ) {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        failure = Some(error);
+                        false
+                    }
+                }
             });
         // The durable decision precedes ack. Ack failure must not replay consent.
         let _ = self
@@ -86,7 +99,10 @@ impl Runtime {
                 serde_json::json!({"callback_query_id": id}),
             )
             .await;
-        Some(accepted)
+        Some(match failure {
+            Some(error) => Err(error),
+            None => Ok(accepted),
+        })
     }
 }
 
@@ -183,15 +199,16 @@ mod tests {
             json!({"accepted":true})
         );
         update["callback_query"]["from"]["id"] = json!(2222222);
-        assert_eq!(runtime.workflow_callback(&update).await, Some(false));
+        assert_eq!(runtime.workflow_callback(&update).await, Some(Ok(false)));
         update["callback_query"]["from"]["id"] = json!(1111111);
         update["callback_query"]["message"]["chat"]["type"] = json!("group");
-        assert_eq!(runtime.workflow_callback(&update).await, Some(false));
+        assert_eq!(runtime.workflow_callback(&update).await, Some(Ok(false)));
         update["callback_query"]["data"] = json!("tc1:ordinary-choice");
         assert_eq!(runtime.workflow_callback(&update).await, None);
     }
 
-    // Catches: an undecidable workflow button (no executor, deleted run, receipt
+    // Catches (review #144 too): the ledger error of an undecidable tap being
+    // reported as "rejected: not authorized"; an undecidable workflow button (no executor, deleted run, receipt
     // never retained) failing Runtime::update. Inbound::poll propagates that error
     // before it writes the offset, so the poller refetches the same callback every
     // second forever and no later Telegram message is ever processed.
@@ -229,7 +246,10 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|event| event["direction"] == "in"
-                    && event["outcome"] == "rejected: not authorized")
+                    && event["outcome"]
+                        .as_str()
+                        .is_some_and(|outcome| { outcome.starts_with("failed:") })),
+            "review #144: a ledger failure must surface as failed, not as an authorization rejection"
         );
         assert!(
             runtime.update(update.clone()).await.is_ok(),

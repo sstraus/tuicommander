@@ -2,12 +2,16 @@
 
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import blockedReport from "../__fixtures__/claudeBlockedSuggestions2082.json";
+import blockedCapture from "../__fixtures__/claudeBlockedSuggestions2082.json";
 import { CommandInput } from "../components/CommandInput";
 import { SlashMenuOverlay } from "../components/SlashMenuOverlay";
 import { TerminalKeybar } from "../components/TerminalKeybar";
 import { SessionDetailScreen } from "../screens/SessionDetailScreen";
 import type { SessionInfo } from "../useSessions";
+import { clearDictationPartial } from "../utils/dictationPartial";
+
+// The capture predates the host `activity` field; the host now sends `question` for it (#3281-3a0d).
+const blockedReport = { ...blockedCapture, state: { ...blockedCapture.state, activity: "question" as const } };
 
 const { rpc, voice } = vi.hoisted(() => ({
 	rpc: vi.fn(async (_command: string, _args?: unknown) => undefined),
@@ -200,6 +204,8 @@ describe("mobile terminal controls", () => {
 				navigation: !!screen.queryByRole("button", { name: "Next" }),
 			});
 			cleanup();
+			// Both paths must start from an empty composer, not the draft the first one saved.
+			clearDictationPartial("session-1");
 			rpc.mockClear();
 			voice.available = false;
 			voice.armed = false;

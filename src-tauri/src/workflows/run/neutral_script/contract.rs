@@ -3,24 +3,25 @@
 use super::super::neutral_effects::EffectKey;
 use crate::workflows::catalog::{ActivityDescriptor, ActivityInstance, ReusableTarget};
 use crate::workflows::command::{CommandDefinition, CommandOutput, CommandTarget, Invocation};
+use crate::workflows::neutral_api::refusal::SCRIPT_POLICY_INVALID;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum OutputMode {
     Structured,
     ExitStatus { outcome: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RetryPolicy {
     Never,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Reconciliation {
     /// Inspect the original execution/effect using this host-owned procedure.
@@ -30,7 +31,7 @@ pub(crate) enum Reconciliation {
     ReadOnly,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ScriptPolicy {
     pub version: u16,
@@ -41,12 +42,19 @@ pub(crate) struct ScriptPolicy {
     pub artifact_limit: usize,
     /// Resolved names are claimed by the neutral ledger, not a second queue.
     pub resources: BTreeSet<String>,
+    /// Keep the resources from the first claim until the run ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_resources_for_run: bool,
     pub environment_refs: BTreeMap<String, String>,
     pub secret_refs: BTreeMap<String, String>,
     pub mutation: bool,
     pub retry: RetryPolicy,
     pub reconciliation: Reconciliation,
     pub output: OutputMode,
+}
+
+fn invalid_policy(reason: impl std::fmt::Display) -> String {
+    format!("{SCRIPT_POLICY_INVALID} {reason}")
 }
 
 impl ScriptPolicy {
@@ -60,12 +68,28 @@ impl ScriptPolicy {
         let config = descriptor
             .config
             .resolve(&instance.config, "script config")?;
-        let policy: Self =
-            serde_json::from_value(config.get("script").ok_or("script policy missing")?.clone())
-                .map_err(|e| format!("invalid script policy: {e}"))?;
+        let policy: Self = serde_json::from_value(
+            config
+                .get("script")
+                .ok_or_else(|| invalid_policy("missing script config"))?
+                .clone(),
+        )
+        .map_err(invalid_policy)?;
         let Some(ReusableTarget::Script { invocation }) = &descriptor.target else {
             return Err("script handler requires a pinned script target".into());
         };
+        policy.validate_contract(descriptor, invocation)?;
+        Ok((policy, invocation.clone()))
+    }
+
+    /// Pure validation shared with authoring, where instance config and grants
+    /// do not exist yet. Never resolves environment values or launches a process.
+    pub(crate) fn validate_contract(
+        &self,
+        descriptor: &ActivityDescriptor,
+        invocation: &Invocation,
+    ) -> Result<(), String> {
+        let policy = self;
         if policy.version != 1
             || !(1..=86_400).contains(&policy.timeout_secs)
             || !(1..=1_048_576).contains(&policy.input_bytes)
@@ -78,26 +102,35 @@ impl ScriptPolicy {
             || policy.resources.iter().any(|s| s.trim().is_empty() || s.len() > 4096)
             || policy.environment_refs.len() + policy.secret_refs.len() > 32
         {
-            return Err("invalid script execution limits".into());
+            return Err(invalid_policy("invalid script execution limits"));
         }
         if matches!(&policy.reconciliation, Reconciliation::Manual { procedure } if procedure.trim().is_empty() || procedure.len() > 4096)
         {
-            return Err("script reconciliation procedure is empty or too large".into());
+            return Err(invalid_policy(
+                "script reconciliation procedure is empty or too large",
+            ));
         }
         if policy.mutation
             && (policy.resources.is_empty()
                 || !matches!(&policy.reconciliation, Reconciliation::Manual { .. }))
         {
-            return Err(
-                "mutating script requires resource ownership and reconciliation procedure".into(),
-            );
+            return Err(invalid_policy(
+                "mutating script requires resource ownership and reconciliation procedure",
+            ));
+        }
+        if policy.hold_resources_for_run && !policy.mutation {
+            return Err(invalid_policy(
+                "only a mutating script holds resources for its run",
+            ));
         }
         if policy
             .environment_refs
             .keys()
             .any(|k| policy.secret_refs.contains_key(k))
         {
-            return Err("script environment and secret destinations overlap".into());
+            return Err(invalid_policy(
+                "script environment and secret destinations overlap",
+            ));
         }
         // Reuse command validation for bounded versioned invocation and names.
         let references = policy
@@ -120,16 +153,18 @@ impl ScriptPolicy {
             timeout_secs: policy.timeout_secs,
             output: CommandOutput::ExitStatus,
         }
-        .validate()?;
+        .validate()
+        .map_err(invalid_policy)?;
         if let OutputMode::ExitStatus { outcome } = &policy.output {
             if !descriptor.outcomes.contains(outcome) {
-                return Err("exit-status outcome is undeclared".into());
+                return Err(invalid_policy("exit-status outcome is undeclared"));
             }
             descriptor
                 .outputs
-                .resolve(&BTreeMap::new(), "exit-status outputs")?;
+                .resolve(&BTreeMap::new(), "exit-status outputs")
+                .map_err(invalid_policy)?;
         }
-        Ok((policy, invocation.clone()))
+        Ok(())
     }
 }
 

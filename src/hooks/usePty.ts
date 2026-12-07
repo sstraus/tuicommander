@@ -1,6 +1,7 @@
 import { appLogger } from "../stores/appLogger";
 import { isTauri, owningConnectionFor, rpc } from "../transport";
 import type { OrchestratorStats, PtyConfig } from "../types";
+import { randomUuid } from "../utils/randomId";
 import { clearShellFamilyCache, getShellFamily, sendCommand as sendCommandUtil } from "../utils/sendCommand";
 import { browserCreatedSessions } from "./useAppInit";
 
@@ -16,7 +17,7 @@ import { browserCreatedSessions } from "./useAppInit";
  *  decide whether `write_pty` needs its per-session queue. */
 function preRegisterBrowserSessionId(command: string, args: Record<string, unknown>): string | undefined {
 	if (isTauri() && !owningConnectionFor(command, args)) return undefined;
-	const id = crypto.randomUUID();
+	const id = randomUuid();
 	browserCreatedSessions.add(id);
 	return id;
 }
@@ -66,6 +67,8 @@ export interface QueuedCommand {
 	 * diagnosis; the mobile prompt panel shows only operator user_command entries.
 	 */
 	kind: "user_command" | "notice" | "initial_prompt";
+	/** Intentional hold; waiting for idle will not deliver this entry. */
+	held_reason?: "codex_verified_thread_unavailable";
 	/**
 	 * Steer stops the current request before submitting the selected prompt.
 	 * Absent: this harness does not support forced steering.
@@ -173,7 +176,7 @@ export function usePty() {
 		return await rpc<EnqueuedCommand>("enqueue_agent_command", {
 			sessionId,
 			text,
-			idempotencyKey: crypto.randomUUID(),
+			idempotencyKey: randomUuid(),
 		});
 	}
 
@@ -205,11 +208,6 @@ export function usePty() {
 	/** Resume PTY reader thread (flow control) */
 	async function resume(sessionId: string): Promise<void> {
 		await rpc("resume_pty", { sessionId });
-	}
-
-	/** Query current kitty keyboard protocol flags for a session (0 = not active) */
-	async function getKittyFlags(sessionId: string): Promise<number> {
-		return await rpc<number>("get_kitty_flags", { sessionId });
 	}
 
 	/** Close a PTY session */
@@ -256,7 +254,6 @@ export function usePty() {
 		resize,
 		pause,
 		resume,
-		getKittyFlags,
 		close,
 		getStats,
 		getMetrics,

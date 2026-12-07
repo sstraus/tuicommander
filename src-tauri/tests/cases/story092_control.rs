@@ -1,7 +1,7 @@
 //! Story092 batch 5b: the controls that steer a session rather than drive it.
 //!
-//! `session/set_config_option` is ACP's; `_ego/pause`, `_ego/resume` and
-//! `_ego/compact` are ego's, advertised under `agentCapabilities._meta.ego` and
+//! `session/set_config_option` is ACP's; `_it.straus.ego/pause`, `_it.straus.ego/resume` and
+//! `_it.straus.ego/compact` are ego's, advertised under `agentCapabilities._meta["it.straus.ego/*"]` and
 //! present only because ego is on the other end. All four share one property
 //! that the tests below are built around: the agent is the authority, and this
 //! client's job is to refuse locally exactly what the agent could never honour,
@@ -13,7 +13,7 @@
 //! compaction whose publication is uncertain is not a compaction to retry: a
 //! second attempt risks a second successor for one source.
 
-use agent_client_protocol::schema::v1;
+use tuicommander_lib::acp::schema as acp;
 use tuicommander_lib::acp::{
     AcpAttachmentState, AcpClientErrorCode, AcpClientEvent, AcpEventEnvelope, AcpHoldState,
     AcpTargetPublication, EgoCompactRequest, EgoHoldRequest,
@@ -23,34 +23,44 @@ use crate::acp_support;
 
 use acp_support::{Fixture, authority, text, until};
 
-const SESSION: &str = "01932d5e-0000-7000-8000-0000000000aa";
-const SUCCESSOR: &str = "01932d5e-0000-7000-8000-0000000000cc";
-/// The request ids the scenarios pin, so the wire is asserted against them.
-const HOLD_REQUEST: &str = "01932d5e-0000-7000-8000-0000000000f1";
-const COMPACT_REQUEST: &str = "01932d5e-0000-7000-8000-0000000000f2";
+/// The session ego 0.4.23 compacted in the `compact` recording.
+const COMPACTED: &str = "97ab7d62-5910-5636-979a-4f6c45722f89";
+/// The request ids the recordings carry, so the wire is asserted against them.
+const PAUSE_REQUEST: &str = "8436f042-2764-4d4c-b0a0-4e7f6e8cd374";
+const RESUME_REQUEST: &str = "2c0f16e2-d6b8-4f1a-bb5e-c5328829dec9";
+const COMPACT_REQUEST: &str = "8079f015-520a-488b-8dfd-3cb563b638be";
 
 fn config(
-    session_id: &v1::SessionId,
+    session_id: &acp::SessionId,
     id: &str,
-    value: v1::SessionConfigOptionValue,
-) -> v1::SetSessionConfigOptionRequest {
-    v1::SetSessionConfigOptionRequest::new(session_id.clone(), v1::SessionConfigId::new(id), value)
+    value: acp::SessionConfigOptionValue,
+) -> acp::SetSessionConfigOptionRequest {
+    acp::SetSessionConfigOptionRequest::new(
+        session_id.clone(),
+        acp::SessionConfigId::new(id),
+        value,
+    )
 }
 
-fn value(id: &str) -> v1::SessionConfigOptionValue {
-    v1::SessionConfigOptionValue::value_id(v1::SessionConfigValueId::new(id))
+fn value(id: &str) -> acp::SessionConfigOptionValue {
+    acp::SessionConfigOptionValue::id(acp::SessionConfigValueId::new(id))
 }
 
 /// The ids of a config set, in the order the agent listed them.
-fn ids(options: &[v1::SessionConfigOption]) -> Vec<&str> {
-    options.iter().map(|option| option.id.0.as_ref()).collect()
+fn ids(options: &[acp::SessionConfigOption]) -> Vec<&str> {
+    options
+        .iter()
+        .map(|option| option.config_id.0.as_ref())
+        .collect()
 }
 
 /// The current value of a select, or `None` if that option is not one.
-fn current(options: &[v1::SessionConfigOption], id: &str) -> Option<String> {
-    let option = options.iter().find(|option| option.id.0.as_ref() == id)?;
+fn current(options: &[acp::SessionConfigOption], id: &str) -> Option<String> {
+    let option = options
+        .iter()
+        .find(|option| option.config_id.0.as_ref() == id)?;
     match &option.kind {
-        v1::SessionConfigKind::Select(select) => Some(select.current_value.0.to_string()),
+        acp::SessionConfigKind::Select(select) => Some(select.current_value.0.to_string()),
         _ => None,
     }
 }
@@ -65,7 +75,7 @@ fn states(seen: &[AcpEventEnvelope]) -> Vec<AcpAttachmentState> {
         .collect()
 }
 
-fn hold(session_id: &v1::SessionId, request_id: &str) -> EgoHoldRequest {
+fn hold(session_id: &acp::SessionId, request_id: &str) -> EgoHoldRequest {
     EgoHoldRequest {
         session_id: session_id.clone(),
         request_id: request_id.parse().expect("a request id"),
@@ -88,7 +98,10 @@ async fn one_option_is_set_the_whole_set_comes_back_and_the_refused_ones_never_f
         .await
         .expect("session/new");
     let session_id = session.session_id.clone();
-    assert_eq!(ids(&session.config_options), ["model", "effort", "verbose"]);
+    assert_eq!(
+        ids(&session.config_options),
+        ["model", "effort", "mode", "sandbox"]
+    );
 
     // An option this session never offered.
     let error = fixture
@@ -120,26 +133,6 @@ async fn one_option_is_set_the_whole_set_comes_back_and_the_refused_ones_never_f
         "the refusal names the value it refused: {error:?}"
     );
 
-    // A boolean option: excluded by this client's own contract, because nothing
-    // here renders or answers one.
-    let error = fixture
-        .manager
-        .set_config_option(
-            connection.connection_id,
-            config(
-                &session_id,
-                "verbose",
-                v1::SessionConfigOptionValue::boolean(true),
-            ),
-        )
-        .await
-        .expect_err("this client does not claim a seat for boolean options");
-    assert_eq!(error.code, AcpClientErrorCode::CapabilityUnavailable);
-    assert!(
-        error.message.contains("ClientBooleanConfig"),
-        "the refusal names the contract that excludes it: {error:?}"
-    );
-
     // A select handed the wrong shape of value.
     let error = fixture
         .manager
@@ -148,30 +141,35 @@ async fn one_option_is_set_the_whole_set_comes_back_and_the_refused_ones_never_f
             config(
                 &session_id,
                 "model",
-                v1::SessionConfigOptionValue::boolean(true),
+                acp::SessionConfigOptionValue::boolean(true),
             ),
         )
         .await
         .expect_err("a select takes a value id");
     assert_eq!(error.code, AcpClientErrorCode::InvalidInput);
 
-    // The one that is real, and on the grouped select: a client that only
-    // walked the flat list would refuse a value the agent really did offer.
+    // The one that is real.
+    assert_eq!(
+        current(&session.config_options, "effort").as_deref(),
+        Some("medium")
+    );
     let options = fixture
         .manager
         .set_config_option(
             connection.connection_id,
-            config(&session_id, "effort", value("high")),
+            config(&session_id, "effort", value("low")),
         )
         .await
         .expect("session/set_config_option");
 
-    // The whole set is taken, not the one option that was set: `verbose` is
-    // gone and `model` came back narrowed, and both are the agent's word on
-    // what setting `effort` did.
-    assert_eq!(ids(&options), ["model", "effort"]);
-    assert_eq!(current(&options, "effort").as_deref(), Some("high"));
-    assert_eq!(current(&options, "model").as_deref(), Some("opus"));
+    // The whole set is taken, as ego answered it, not the one option patched
+    // into the offer: `mode` came back as ego holds it, not as offered.
+    assert_eq!(ids(&options), ["model", "effort", "mode", "sandbox"]);
+    assert_eq!(current(&options, "effort").as_deref(), Some("low"));
+    assert_eq!(
+        current(&options, "model").as_deref(),
+        Some("anthropic/claude-opus-5-5")
+    );
 
     let snapshot = fixture.manager.snapshot(connection.connection_id).unwrap();
     assert_eq!(
@@ -186,14 +184,15 @@ async fn one_option_is_set_the_whole_set_comes_back_and_the_refused_ones_never_f
         .unwrap();
 }
 
-/// A pause that has not landed is `pending`, and a resume puts the turn back.
+/// A pause that has not landed is `pending`; it lands at the turn's next
+/// boundary and the turn ends paused; a resume releases the hold.
 ///
-/// Both are reported as ego reported them. `pending` is the interesting one: it
-/// means the hold is recorded and the turn is still running, so a host that
-/// rendered it as "paused" would be telling a person that nothing more will
-/// happen while the model is still producing output.
+/// All three are reported as ego reported them (recording `hold`). `pending`
+/// is the interesting one: it means the hold is recorded and the turn is still
+/// running, so a host that rendered it as "paused" would be telling a person
+/// that nothing more will happen while the model is still producing output.
 #[tokio::test]
-async fn a_pause_that_has_not_landed_is_pending_and_a_resume_puts_the_turn_back() {
+async fn a_pause_is_pending_until_the_turn_ends_paused_and_a_resume_releases_it() {
     let fixture = Fixture::with("ego-hold");
     let connection = fixture.connect().await;
     let session = fixture
@@ -235,34 +234,41 @@ async fn a_pause_that_has_not_landed_is_pending_and_a_resume_puts_the_turn_back(
 
     let paused = fixture
         .manager
-        .pause_turn(connection.connection_id, hold(&session_id, HOLD_REQUEST))
+        .pause_turn(connection.connection_id, hold(&session_id, PAUSE_REQUEST))
         .await
-        .expect("_ego/pause");
+        .expect("_it.straus.ego/pause");
     assert_eq!(paused.state, AcpHoldState::Pending);
     assert_eq!(paused.session_id, session_id);
-    assert_eq!(paused.request_id.to_string(), HOLD_REQUEST);
+    assert_eq!(paused.request_id.to_string(), PAUSE_REQUEST);
 
-    // The same request id, because a resume that names a fresh one is a
-    // different attempt and ego would treat it as such.
-    let resumed = fixture
-        .manager
-        .resume_turn(connection.connection_id, hold(&session_id, HOLD_REQUEST))
-        .await
-        .expect("_ego/resume");
-    assert_eq!(resumed.state, AcpHoldState::Running);
-
+    // The RPC still returns Pending when the actor has already seen the
+    // boundary. Only an earlier reply can publish the intermediate state.
     let seen = until(&mut stream, |event| {
         matches!(event, AcpClientEvent::TurnSettled { .. })
     })
     .await;
+    assert!(
+        matches!(
+            states(&seen).as_slice(),
+            [AcpAttachmentState::Idle]
+                | [AcpAttachmentState::Idle, AcpAttachmentState::PausePending]
+        ),
+        "{seen:?}"
+    );
+    let snapshot = fixture.manager.snapshot(connection.connection_id).unwrap();
+    assert_eq!(snapshot.attachments[0].state, AcpAttachmentState::Paused);
+
+    let resumed = fixture
+        .manager
+        .resume_turn(connection.connection_id, hold(&session_id, RESUME_REQUEST))
+        .await
+        .expect("_it.straus.ego/resume");
+    assert_eq!(resumed.state, AcpHoldState::Running);
+    let snapshot = fixture.manager.snapshot(connection.connection_id).unwrap();
     assert_eq!(
-        states(&seen),
-        [
-            AcpAttachmentState::Idle,
-            AcpAttachmentState::PausePending,
-            AcpAttachmentState::Prompting,
-        ],
-        "a released hold goes back to the turn that was running, not to idle"
+        snapshot.attachments[0].state,
+        AcpAttachmentState::Idle,
+        "a released hold with no running turn is idle, ready for the next prompt"
     );
 
     fixture
@@ -272,13 +278,10 @@ async fn a_pause_that_has_not_landed_is_pending_and_a_resume_puts_the_turn_back(
         .unwrap();
 }
 
-/// A compaction whose publication is uncertain is a receipt, not a retry.
-///
-/// The successor is a different session that this connection is not attached
-/// to, so nothing here changes: attaching to it is a separate decision, and the
-/// receipt is what a host makes it with.
+/// A published compaction is a receipt, not a retry, and the session keeps its
+/// id: on v2 ego continues the same session in the compacted successor.
 #[tokio::test]
-async fn a_compaction_with_an_uncertain_publication_is_never_retry_safe() {
+async fn a_published_compaction_keeps_the_session_and_is_never_retry_safe() {
     let fixture = Fixture::with("ego-compact");
     let connection = fixture.connect().await;
     let session = fixture
@@ -298,24 +301,23 @@ async fn a_compaction_with_an_uncertain_publication_is_never_retry_safe() {
             },
         )
         .await
-        .expect("_ego/compact");
+        .expect("_it.straus.ego/compact");
 
-    assert_eq!(receipt.source_session_id, session_id);
-    assert_eq!(receipt.source_seq, 41);
-    assert_eq!(receipt.target_session_id.0.as_ref(), SUCCESSOR);
+    assert_eq!(receipt.session_id, session_id);
+    assert_eq!(receipt.source_seq, 27);
     assert!(matches!(
         receipt.publication,
-        AcpTargetPublication::PublishedDurabilityUncertain { .. }
+        AcpTargetPublication::PublishedDurably { .. }
     ));
     assert!(
         !receipt.publication.retry_safe(),
-        "a successor that may exist must not be asked for a second time"
+        "a successor that exists must not be asked for a second time"
     );
 
     // Nothing moved: the source is still the only session this connection has.
     let snapshot = fixture.manager.snapshot(connection.connection_id).unwrap();
     assert_eq!(snapshot.attachments.len(), 1);
-    assert_eq!(snapshot.attachments[0].session_id.0.as_ref(), SESSION);
+    assert_eq!(snapshot.attachments[0].session_id.0.as_ref(), COMPACTED);
     assert_eq!(snapshot.attachments[0].state, AcpAttachmentState::Idle);
 
     fixture
@@ -352,12 +354,12 @@ async fn an_agent_without_the_ego_extensions_refuses_every_control_before_the_wi
     for error in [
         fixture
             .manager
-            .pause_turn(connection.connection_id, hold(&session_id, HOLD_REQUEST))
+            .pause_turn(connection.connection_id, hold(&session_id, PAUSE_REQUEST))
             .await
             .expect_err("there is no pause method to call"),
         fixture
             .manager
-            .resume_turn(connection.connection_id, hold(&session_id, HOLD_REQUEST))
+            .resume_turn(connection.connection_id, hold(&session_id, PAUSE_REQUEST))
             .await
             .expect_err("there is no resume method to call"),
         fixture
@@ -398,7 +400,7 @@ async fn async_config_offer_is_published_and_settable_without_a_prompt() {
         .unwrap();
     assert_eq!(
         first.config_options,
-        [] as [agent_client_protocol::schema::v1::SessionConfigOption; 0]
+        [] as [tuicommander_lib::acp::schema::SessionConfigOption; 0]
     );
     let mut stream = fixture
         .manager
@@ -409,7 +411,7 @@ async fn async_config_offer_is_published_and_settable_without_a_prompt() {
         .new_session(connection.connection_id, authority(fixture.root()))
         .await
         .unwrap();
-    until(&mut stream, |event| matches!(event, AcpClientEvent::SessionUpdate { update } if matches!(&**update, v1::SessionUpdate::ConfigOptionUpdate(_)))).await;
+    until(&mut stream, |event| matches!(event, AcpClientEvent::SessionUpdate { update } if matches!(&**update, acp::SessionUpdate::ConfigOptionUpdate(_)))).await;
     let snapshot = fixture.manager.snapshot(connection.connection_id).unwrap();
     assert_eq!(
         snapshot
@@ -418,7 +420,7 @@ async fn async_config_offer_is_published_and_settable_without_a_prompt() {
             .find(|a| a.session_id == other.session_id)
             .unwrap()
             .config_options,
-        [] as [agent_client_protocol::schema::v1::SessionConfigOption; 0]
+        [] as [tuicommander_lib::acp::schema::SessionConfigOption; 0]
     );
     let offered = snapshot
         .attachments
@@ -430,39 +432,103 @@ async fn async_config_offer_is_published_and_settable_without_a_prompt() {
         ["model", "effort", "mode", "sandbox"]
     );
     assert_eq!(
-        current(&offered.config_options, "mode").as_deref(),
-        Some("default")
+        current(&offered.config_options, "effort").as_deref(),
+        Some("medium")
     );
-    fixture
+    let options = fixture
         .manager
         .set_config_option(
             connection.connection_id,
-            config(&first.session_id, "model", value("ollama/gemma4:12b-mlx")),
+            config(&first.session_id, "effort", value("low")),
         )
         .await
-        .expect("the recorded model is forwarded");
-    fixture
-        .manager
-        .list_sessions(connection.connection_id, v1::ListSessionsRequest::default())
-        .await
-        .unwrap();
-    until(&mut stream, |event| matches!(event, AcpClientEvent::SessionUpdate { update } if matches!(&**update, v1::SessionUpdate::ConfigOptionUpdate(options) if options.config_options.is_empty()))).await;
+        .expect("an offered value is forwarded");
+    assert_eq!(ids(&options), ["model", "effort", "mode", "sandbox"]);
     let snapshot = fixture.manager.snapshot(connection.connection_id).unwrap();
     assert!(
         snapshot
             .attachments
             .iter()
-            .all(|a| a.config_options.is_empty())
-    );
-    assert!(
-        snapshot
-            .attachments
-            .iter()
-            .any(|a| a.session_id == other.session_id)
+            .find(|a| a.session_id == other.session_id)
+            .is_some_and(|a| a.config_options.is_empty()),
+        "the offer for one session never reaches another"
     );
     fixture
         .manager
         .disconnect(connection.connection_id)
         .await
         .unwrap();
+}
+
+/// Opens a session whose settings ego is still measuring, reads it while
+/// pending, then releases the one config update behind a `session/list`
+/// barrier and returns the snapshot after it.
+async fn pending_session(
+    scenario: &str,
+) -> (Fixture, tuicommander_lib::acp::AcpAttachmentSnapshot) {
+    let fixture = Fixture::with(scenario);
+    let connection = fixture.connect().await;
+    let session = fixture
+        .manager
+        .new_session(connection.connection_id, authority(fixture.root()))
+        .await
+        .expect("session/new");
+    assert!(
+        session.config_pending,
+        "the answer said the offer is pending"
+    );
+    assert_eq!(session.config_options, [] as [acp::SessionConfigOption; 0]);
+    let mut stream = fixture
+        .manager
+        .subscribe(connection.connection_id, 0)
+        .expect("subscribe");
+    fixture
+        .manager
+        .list_sessions(
+            connection.connection_id,
+            acp::ListSessionsRequest::default(),
+        )
+        .await
+        .expect("barrier");
+    until(&mut stream, |event| {
+        matches!(event, AcpClientEvent::SessionUpdate { update }
+            if matches!(&**update, acp::SessionUpdate::ConfigOptionUpdate(_)))
+    })
+    .await;
+    let snapshot = fixture.manager.snapshot(connection.connection_id).unwrap();
+    let attachment = snapshot.attachments[0].clone();
+    fixture
+        .manager
+        .disconnect(connection.connection_id)
+        .await
+        .unwrap();
+    (fixture, attachment)
+}
+
+// Catches: a session answered while ego measures its settings shown as having
+// no settings at all, or the pending state outliving the offer that ends it.
+// Recorded from ego 0.4.27 (recording `config`).
+#[tokio::test]
+async fn a_pending_config_offer_is_filled_by_the_one_update_that_follows() {
+    let (_fixture, attachment) = pending_session("session-new-config-pending").await;
+    assert!(!attachment.config_pending);
+    assert_eq!(
+        ids(&attachment.config_options),
+        ["model", "effort", "mode", "sandbox"]
+    );
+    assert_eq!(attachment.config_failure, None);
+}
+
+// Catches: a failed measurement leaving the session pending forever, or its
+// reason dropped so the person never learns why there are no settings.
+#[tokio::test]
+async fn a_pending_config_offer_that_fails_reports_why() {
+    let (_fixture, attachment) = pending_session("session-new-config-failed").await;
+    assert!(!attachment.config_pending);
+    assert_eq!(
+        attachment.config_options,
+        [] as [acp::SessionConfigOption; 0]
+    );
+    let failure = attachment.config_failure.expect("the failure is kept");
+    assert!(failure.contains("sandbox measurement failed"), "{failure}");
 }

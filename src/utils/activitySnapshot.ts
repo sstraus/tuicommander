@@ -1,51 +1,8 @@
 import { globalWorkspaceStore } from "../stores/globalWorkspace";
-import { rateLimitStore } from "../stores/ratelimit";
 import { repositoriesStore } from "../stores/repositories";
 import { terminalsStore } from "../stores/terminals";
 import { displayTask } from "./displayTask";
-
-export type EffectiveActivityState =
-	| "rate_limited"
-	| "error"
-	| "awaiting_input"
-	| "working"
-	| "completed"
-	| "idle"
-	| "unknown";
-
-/** Resolve the dashboard state from task lifecycle and PTY activity.
- *
- * Task lifecycle is authoritative when it says a turn is active or complete:
- * an input-ready PTY may legitimately be idle while an agent-owned descendant
- * keeps working. Shell activity remains the fallback when lifecycle is idle or
- * unavailable. */
-export function effectiveActivityState(
-	shellState: string | null,
-	awaitingInput: string | null,
-	isRateLimited: boolean,
-	agentState: string | null,
-	backgroundWork: boolean,
-): EffectiveActivityState {
-	if (isRateLimited) return "rate_limited";
-	if (awaitingInput === "error") return "error";
-	if (awaitingInput || agentState === "awaiting_input") return "awaiting_input";
-	// A ready composer is available work from the dashboard's point of view.
-	// Codex may intentionally leave a long-lived background terminal (for
-	// example a dev server) running after the turn has completed; that process
-	// remains tracked by the backend but must not keep this row latched Working.
-	if (shellState === "idle" && backgroundWork) return "idle";
-	if (agentState === "starting" || agentState === "working" || backgroundWork) return "working";
-	if (agentState === "completed") return "completed";
-	if (shellState === "busy") return "working";
-	if (agentState === "idle") return "idle";
-	if (shellState === "idle") return "idle";
-	return "unknown";
-}
-
-/** True only for states that should receive working row styling and ordering. */
-export function isActivityWorking(state: EffectiveActivityState): boolean {
-	return state === "rate_limited" || state === "awaiting_input" || state === "working";
-}
+import { isWorkingActivity, type SessionActivity } from "./terminalVisualState";
 
 /** Extract project name (last path segment) from cwd */
 export function projectName(cwd: string | null): string | null {
@@ -63,25 +20,18 @@ export function terminalProjectName(id: string, cwd: string | null): string | nu
 	return workspace?.kind === "worktree" ? `${repoName} · ${workspace.branchName}` : repoName;
 }
 
-/** Derive display status from terminal state fields.
- *  `classNames` maps status keys to CSS module class names.
- *  `awaitingInput` is "question" | "error" | null — an API error must NOT be
- *  collapsed into "Waiting for input": it gets its own badge. */
+/** Map the backend activity value to the dashboard badge. */
 export function terminalStatusLabel(
-	shellState: string | null,
-	awaitingInput: string | null,
-	isRateLimited: boolean,
-	classNames: { rateLimited: string; error: string; waiting: string; working: string; idle: string },
-	agentState: string | null = null,
-	backgroundWork = false,
+	activity: SessionActivity | null | undefined,
+	classNames: { error: string; waiting: string; working: string; background: string; idle: string },
 ): { label: string; className: string } {
-	const state = effectiveActivityState(shellState, awaitingInput, isRateLimited, agentState, backgroundWork);
-	if (state === "rate_limited") return { label: "Rate limited", className: classNames.rateLimited };
-	if (state === "error") return { label: "Error", className: classNames.error };
-	if (state === "awaiting_input") return { label: "Waiting for input", className: classNames.waiting };
-	if (state === "working") return { label: "Working", className: classNames.working };
-	if (state === "completed") return { label: "Completed", className: classNames.idle };
-	if (state === "idle") return { label: "Idle", className: classNames.idle };
+	if (activity === "error") return { label: "Error", className: classNames.error };
+	if (activity === "question") return { label: "Waiting for input", className: classNames.waiting };
+	if (activity === "stalled") return { label: "Stalled", className: classNames.waiting };
+	if (activity === "background") return { label: "Background", className: classNames.background };
+	if (activity === "busy") return { label: "Working", className: classNames.working };
+	if (activity === "completed") return { label: "Completed", className: classNames.idle };
+	if (activity === "idle") return { label: "Idle", className: classNames.idle };
 	return { label: "—", className: classNames.idle };
 }
 
@@ -109,8 +59,7 @@ export interface ActivityTerminalRow {
 	project: string | null;
 	id: string;
 	name: string;
-	shellState: string | null;
-	awaitingInput: string | null;
+	activity: SessionActivity;
 	sessionId: string | null;
 	agentType: string | null;
 	agentIntent: string | null;
@@ -121,10 +70,6 @@ export interface ActivityTerminalRow {
 	lastDataAt: number | null;
 	idleSince: number | null;
 	isActive: boolean;
-	isRateLimited: boolean;
-	agentState: string | null;
-	backgroundWork: boolean;
-	isBusy: boolean; // Debounced busy (2s hold) — calmer than raw shellState for badge/ordering
 	isPromoted: boolean;
 	subAgentTag: string | null;
 }
@@ -143,13 +88,11 @@ export function buildActivitySnapshot(): ActivitySnapshot {
 	const rowById = new Map<string, ActivityTerminalRow>();
 	for (const id of ids) {
 		const t = terminalsStore.get(id);
-		const isRateLimited = !!(t?.sessionId && rateLimitStore.isRateLimited(t.sessionId));
 		rowById.set(id, {
 			id,
 			name: t?.name ?? "",
 			project: terminalProjectName(id, t?.cwd ?? null),
-			shellState: t?.shellState ?? null,
-			awaitingInput: t?.awaitingInput ?? null,
+			activity: t?.sessionActivity ?? "unknown",
 			sessionId: t?.sessionId ?? null,
 			agentType: t?.agentType ?? null,
 			agentIntent: t?.agentIntent ?? null,
@@ -160,22 +103,13 @@ export function buildActivitySnapshot(): ActivitySnapshot {
 			lastDataAt: terminalsStore.getLastDataAt(id),
 			idleSince: t?.idleSince ?? null,
 			isActive: terminalsStore.state.activeId === id,
-			isRateLimited,
-			agentState: t?.agentState ?? null,
-			backgroundWork: t?.backgroundWork ?? false,
-			isBusy: terminalsStore.isBusy(id),
 			isPromoted: globalWorkspaceStore.isPromoted(id),
 			subAgentTag: terminalsStore.getSubAgentTag(id),
 		});
 	}
 	const isWorking = (id: string): boolean => {
 		const r = rowById.get(id);
-		return (
-			!!r &&
-			isActivityWorking(
-				effectiveActivityState(r.shellState, r.awaitingInput, r.isRateLimited, r.agentState, r.backgroundWork),
-			)
-		);
+		return isWorkingActivity(r?.activity);
 	};
 	const order = reconcileActivityOrder(snapshotSpine, ids, isWorking);
 	return { terminals: order.map((id) => rowById.get(id)).filter((r): r is ActivityTerminalRow => !!r) };

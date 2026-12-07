@@ -22,7 +22,9 @@ env:
 
 jobs:
   build:
-    timeout-minutes: 90
+    # macOS needs more than 90m: nightly run 47104249889 spent 87m14s in Cargo
+    # alone (see docs/guides/ci.md "Nightly build limits").
+    timeout-minutes: ${{ matrix.platform == 'macos-latest' && 135 || 90 }}
     permissions:
       contents: write
     strategy:
@@ -128,10 +130,14 @@ jobs:
         if: matrix.platform == 'windows-latest'
         uses: lukka/get-cmake@latest
 
-      - name: Install LLVM 22 for bindgen (Windows)
+      # MSVC 14.52 (VS 18) rejects any Clang older than 22 with a static_assert
+      # (STL1000) in yvals_core.h, so bindgen's libclang parse of the
+      # webrtc-audio-processing headers fails. bindgen only reads declarations:
+      # use MSVC's documented opt-out for that check.
+      - name: Let bindgen parse the VS 18 STL (Windows)
         if: matrix.platform == 'windows-latest'
-        shell: pwsh
-        run: ./.github/scripts/install-ci-llvm.ps1
+        shell: bash
+        run: echo "BINDGEN_EXTRA_CLANG_ARGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v5
         with:
@@ -470,3 +476,13 @@ jobs:
       prerelease: ${{ needs.finalize-release.outputs.prerelease == 'true' }}
     secrets:
       HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+  notify-discord:
+    # Same reason as notify-tap: a GITHUB_TOKEN publish emits no release.published event.
+    needs: finalize-release
+    uses: ./.github/workflows/notify-discord.yml
+    with:
+      tag: ${{ needs.finalize-release.outputs.tag }}
+      prerelease: ${{ needs.finalize-release.outputs.prerelease == 'true' }}
+    secrets:
+      DISCORD_CHANGELOG_WEBHOOK: ${{ secrets.DISCORD_CHANGELOG_WEBHOOK }}

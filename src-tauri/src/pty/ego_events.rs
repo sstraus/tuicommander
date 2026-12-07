@@ -24,7 +24,6 @@
 
 use base64::Engine;
 use serde::Deserialize;
-use std::collections::VecDeque;
 
 /// The decoded frame is at most 16 KiB (ego `terminal-agent-events.md`).
 const MAX_FRAME_BYTES: usize = 16 * 1024;
@@ -43,12 +42,6 @@ struct Frame {
     data: serde_json::Value,
 }
 
-struct Modal {
-    id: String,
-    turn: Option<String>,
-    card: Option<crate::agent_hook_payload::QuestionCard>,
-}
-
 /// A turn boundary of the current native session: `turn_start` with no turn
 /// open, or `turn_end` of the open turn. A new `session_start` (compaction)
 /// is not one: the turn it interrupts continues in the new epoch.
@@ -61,8 +54,10 @@ pub(super) enum TurnEdge {
 #[derive(Default)]
 pub(super) struct EgoEvents {
     session: Option<String>,
-    modal: Option<Modal>,
-    settled: VecDeque<String>,
+    /// The open native modal and the settled modal ids.
+    wait: super::native_wait::NativeWait,
+    /// The turn of the open modal.
+    modal_turn: Option<String>,
     pub(super) tools: crate::agent_tool_readout::ToolReadout,
     turn: Option<String>,
     /// `(id, label)` of the children in flight, in start order.
@@ -94,11 +89,11 @@ impl EgoEvents {
 
     /// The native id of the open modal, if any.
     pub(super) fn wait_request(&self) -> Option<&str> {
-        self.modal.as_ref().map(|modal| modal.id.as_str())
+        self.wait.request()
     }
 
     pub(super) fn wait_card(&self) -> Option<&crate::agent_hook_payload::QuestionCard> {
-        self.modal.as_ref().and_then(|modal| modal.card.as_ref())
+        self.wait.card()
     }
 
     /// Labels of the children in flight, in start order.
@@ -144,12 +139,8 @@ impl EgoEvents {
     }
 
     fn settle(&mut self) {
-        if let Some(modal) = self.modal.take() {
-            if self.settled.len() == 64 {
-                self.settled.pop_front();
-            }
-            self.settled.push_back(modal.id);
-        }
+        self.wait.settle_open();
+        self.modal_turn = None;
     }
 
     /// Apply one frame payload. Unknown versions and events change nothing.
@@ -202,18 +193,15 @@ impl EgoEvents {
             }
             "modal_open" => {
                 let id = frame.id.filter(|id| !id.is_empty() && id.len() <= 256)?;
-                if self.settled.contains(&id) || self.wait_request() == Some(id.as_str()) {
-                    return None;
+                let card = crate::agent_hook_payload::ego_card(&id, &frame.data);
+                if self.wait.open(id, card) {
+                    self.modal_turn = frame.turn;
                 }
-                self.settle();
-                self.modal = Some(Modal {
-                    card: crate::agent_hook_payload::ego_card(&id, &frame.data),
-                    id,
-                    turn: frame.turn,
-                });
             }
-            "modal_end" if frame.id.is_some() && frame.id.as_deref() == self.wait_request() => {
-                self.settle();
+            "modal_end" => {
+                if frame.id.as_deref().is_some_and(|id| self.wait.settle(id)) {
+                    self.modal_turn = None;
+                }
             }
             "turn_end" => {
                 self.tools.clear();
@@ -235,10 +223,8 @@ impl EgoEvents {
                     self.children.clear();
                     edge = Some(TurnEdge::Ended);
                 }
-                if self
-                    .modal
-                    .as_ref()
-                    .is_some_and(|modal| modal.turn.is_none() || modal.turn == frame.turn)
+                if self.wait.is_open()
+                    && (self.modal_turn.is_none() || self.modal_turn == frame.turn)
                 {
                     self.settle();
                 }

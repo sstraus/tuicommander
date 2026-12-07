@@ -5,7 +5,7 @@ pub async fn markdown_review_changed_lines(
     path: String,
     baseline: Option<String>,
     expected: String,
-) -> Result<Option<String>, String> {
+) -> Result<Option<tuic_git::text_diff::ChangedLines>, String> {
     crate::fs::spawn_blocking_fs(move || {
         let Some(baseline) = baseline else {
             return Ok(None);
@@ -13,9 +13,7 @@ pub async fn markdown_review_changed_lines(
         if crate::read_external_file_impl(&path)? != expected {
             return Ok(None);
         }
-        Ok(tuic_git::text_diff::changed_line_ranges(
-            &baseline, &expected,
-        ))
+        Ok(tuic_git::text_diff::changed_lines(&baseline, &expected))
     })
     .await
 }
@@ -40,7 +38,8 @@ mod tests {
         assert_eq!(
             markdown_review_changed_lines(path, Some(before.into()), after.into())
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|changes| changes.ranges),
             Some("2, 4-5".into())
         );
     }
@@ -86,9 +85,59 @@ mod tests {
             assert_eq!(
                 markdown_review_changed_lines(path.clone(), Some(before.into()), after.into())
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .map(|changes| changes.ranges),
                 Some(ranges.into())
             );
         }
+    }
+
+    // Catches: inlining text that cannot show a deletion, inlining a large edit,
+    // or quoting old-file text and CR bytes instead of the current lines.
+    #[tokio::test]
+    async fn markdown_review_inlines_only_short_non_deleting_changes() {
+        use tuic_git::text_diff::ChangedLine;
+        let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let path = dir.path().join("review.md").to_string_lossy().into_owned();
+        let changes = |before: &str, after: &str| {
+            std::fs::write(&path, after).unwrap();
+            let path = path.clone();
+            let (before, after) = (before.to_owned(), after.to_owned());
+            async move {
+                markdown_review_changed_lines(path, Some(before), after)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let small = changes(
+            "# T\r\n- [ ] a\r\nKeep\r\n",
+            "# T\r\n- [x] a\r\nKeep\r\nNew\r\n",
+        )
+        .await;
+        assert_eq!(
+            small.lines,
+            Some(vec![
+                ChangedLine {
+                    line: 2,
+                    text: "- [x] a".into()
+                },
+                ChangedLine {
+                    line: 4,
+                    text: "New".into()
+                },
+            ])
+        );
+        assert_eq!(changes("keep\ndrop\n", "keep\n").await.lines, None);
+        assert_eq!(
+            changes("a\nb\n", "a\nB\nc\n").await.lines.map(|l| l.len()),
+            Some(2)
+        );
+        let many: String = (0..21)
+            .map(|i| "line ".to_string() + &i.to_string() + "\n")
+            .collect();
+        assert_eq!(changes("", &many).await.lines, None);
+        let wide = format!("{}\n", "x".repeat(1501));
+        assert_eq!(changes("", &wide).await.lines, None);
     }
 }

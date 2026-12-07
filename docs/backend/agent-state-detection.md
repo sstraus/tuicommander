@@ -59,6 +59,43 @@ lowest empty prompt row (`lowest_input_box_row`). Never widen the loose
 | `parse_choice_prompt` | scans bottom-up for a strict dialog shape (title + ≥2 numbered options) |
 | question dedup screen-absence check (`pty.rs`) | asks "is this prompt still visible anywhere", not "is this content" |
 
+## A failed tool call is an error only when the turn ends on it
+
+`Error: Exit code N` (Claude Code's failed tool row) arms a candidate in
+`SilenceState`. Real output after it clears the candidate. The silence timer
+raises `tool-error` (red badge, **Needs you**) only after the tool-error silence
+threshold **and** an idle shell: an agent often thinks longer than the threshold
+after a failed call and then continues by itself, which is not a wait for the
+user. The candidate stays parked while the shell is busy.
+
+## One publisher, one projection (#3159-eee1)
+
+`session_state_with_shell` derives `agent_state`, `stalled`, `background_work`
+and the normalized `shell_state` at read time. Clients see that value only
+through `session-state-changed`, which the accumulator publishes when an event
+crosses its lane, deduplicated against the last published snapshot. A Bell
+for a plain shell can skip the clone only when the live row, queue and shell
+state already agree with the published view and no completion or expiry needs
+rechecking. Agent sessions and ambiguous inputs still use the full projection.
+
+- **Backend.** Every input written outside the lane calls
+  `AppState::touch_session_inputs` inside its setter: the process-snapshot
+  verdict and the background/foreground probes (`pty/screen.rs`), native
+  authority (`transition_explicit_shell_state_impl`), ego owned work
+  (`note_ego_owned_work`), agent identity and the blocked foreground
+  (`apply_foreground_agent_observation`), and the stall tracker
+  (`agent_health::sweep`, `agent_health::restart_silence`). A Compose enqueue
+  wakes the accumulator after the flush attempt, so a silent PTY still reports
+  its parked queue count. Never add a
+  republish at a call site; a new input gets the call in its setter and a row
+  in `every_session_input_setter_publishes_its_snapshot_change`.
+- **Frontend.** `terminalActivity` (`src/utils/terminalVisualState.ts`) is the
+  one projection for the status-bar counts, the repo header, the sidebar pill
+  and the dot. An agent terminal with a snapshot is classified from
+  `agentState` plus `stalled`; `shellState` of an agent terminal comes only from
+  the snapshot. The raw `shell-state` event and the `get_shell_state` remount
+  sync write `shellState` only for terminals that run no agent.
+
 ## Agent state detection — capture before you theorise
 
 Working / idle / awaiting is decided from bytes an agent writes **once**, and
@@ -80,7 +117,7 @@ curl -X POST localhost:9876/diagnostics/capture -H 'content-type: application/js
 curl localhost:9876/diagnostics/capture         # state + bytes written per session
 ```
 
-Captures land in `<config dir>/captures/<session-id>.tcap`, capped at 512 KB each. TUICCAP2 preserves the initial terminal rows/columns plus output/input direction, original chunk boundaries, ordering, and monotonic timestamps. The decoder remains backward-compatible with geometry-less TUICCAP1 and legacy output-only `.raw` fixtures; a faithful replay of either old format must supply the observed geometry explicitly rather than silently assuming 41x128.
+Captures land in `<config dir>/captures/<session-id>.tcap`, capped at 512 KB each. TUICCAP3 preserves the initial terminal rows/columns plus output/input/reply direction (reply = the emulator's own answers to queries), original chunk boundaries, ordering, and monotonic timestamps. The decoder remains backward-compatible with TUICCAP2, geometry-less TUICCAP1 and legacy output-only `.raw` fixtures; a faithful replay of either old format must supply the observed geometry explicitly rather than silently assuming 41x128.
 Off by default (one relaxed atomic load per chunk when off) — code in
 `src-tauri/src/pty_capture.rs`.
 
@@ -101,8 +138,8 @@ symbol must be named by a changed line or by the hunk's enclosing function.
 Touching `pty.rs` is not the trigger; touching `awaiting_input`, or any line
 inside `suppress_heuristic_question`, is. Replayed over the last 120 commits
 that touch a gated file it fired on 24 — every `fix(agent-state):` among them.
-The same hook refuses a staged `.tcap` whose replay-oracle capture or
-`corpus.jsonl` entry is missing; `scripts/replay-oracle.sh regenerate` writes them.
+CI runs the replay walk, which compares capture and trace path sets and verifies
+every trace. `scripts/replay-oracle.sh regenerate` writes the reviewed traces.
 
 The gate ignores formatting-only hunks (rustfmt reflow, trailing commas), pure
 block moves, and plain reads of `.awaiting_input` / `.question_confident` /
@@ -138,18 +175,74 @@ busy/idle; screens, timers, shell OSC 133 and descendants cannot override it.
 Configuration alone does not select this rule. Agents without a delivered native
 busy keep the screen/process/silence fallback; a completion-only notifier does
 not establish a complete turn source. Foreground identity withdrawal
-retires native authority. Ego includes its owned children and background execs in
+retires native authority. The interface shows a ready composer with `background_work` as Background
+without changing busy/idle authority, mail, or input routing.
+Ego includes its owned children and background execs in
 its coarse busy signal, so for ego its `agent-event` turn frames own busy and idle
 once `session_start` is seen: `turn_start` is busy, `turn_end` is idle. A coarse
-busy outside a turn is owned work: `agent_state` working with `background_work`,
-while mail, submit and the queue reach the idle composer (#3064-3141).
+busy outside a turn is owned work: `agent_state` stays idle at the ready composer
+while `background_work` stays true (Background badge, suspend safety); mail, submit
+and the queue reach the composer (#3064-3141, #3185-fa22).
 
 | Rank | What it knows | Recorded by |
 |---|---|---|
 | `Silence` | nothing moved for a while | the silence timer |
 | `Screen` | what the rendered screen currently looks like | ready/working screen adapters, **and OSC 133** — see below |
 | `Process` | the process itself changed | `protocol-stale` only, today (#771-4733) |
-| `Protocol` | this turn began or ended | OSC 7770 `state=`, Codex `notify` turn-complete, a submitted line on a ready-adapter agent |
+| `Protocol` | this turn began or ended | OSC 7770 `state=`, OSC 7501 root report, Codex `notify` turn-complete, a submitted line on a ready-adapter agent |
+
+### Program Status Protocol, OSC 7501 (#3173-a96b)
+
+Specification: Program Status Protocol (OSC 7501), revision 0.4 (2026-10-10),
+Mitchell Hashimoto, <https://www.superlogical.com/rex/docs/build/program-status>;
+summary with the same text at <https://control-codes.page/proposals/osc-7501/>.
+Claude Code, agy and grok send the support query `OSC 7501 ; ?` followed by
+another query that every terminal answers (DA1 `CSI c`; grok sends XTVERSION
+`CSI > 0 q`). Codex sends reports without asking:
+`state=working|idle|blocked|done:app=codex` (`codex-*.tcap`).
+
+- **Support reply.** TUIC answers `OSC 7501 ; ?` with `OSC 7501 ; ?` and the
+  terminator of the query, before the DA1 reply. The reply has no `states` or
+  `kinds` list, which by the specification means exactly the five states and
+  the three kinds. The reply holds nothing taken from a report.
+- **One path.** The report parser (`tuic-terminal/src/program_status.rs`)
+  turns a valid root report into the OSC 7770 `state=` payload and the event
+  collector emits it as that event. From there it takes the same `state` arm in
+  `pty.rs` as a TUIC hook marker, with every guard of that arm: a Claude hook
+  wait ignores busy, active grok hooks own the turn, the Codex child, open
+  dialog and Stop holds apply. There is no second state machine.
+
+| OSC 7501 `state` | OSC 7770 `state` | Effect |
+|---|---|---|
+| `working` | `busy` | busy |
+| `blocked` | `awaiting` | confident wait, empty title; the screen adds the dialog |
+| `idle`, `done` | `idle` | idle; TUIC has no unseen-result state |
+| `clear` without `id` | `idle` | every record is gone, so nothing works; grok quits mid-turn with only `clear` |
+| `error` | `error` | idle with `agent_error` |
+| unknown, missing, any `id` | — | nothing |
+
+- **Rank.** A report is `Protocol` rank: the program states that its turn
+  began or ended, as a TUIC hook does. It holds native busy and the screen,
+  silence and OSC 133 cannot close it. Between a report and a hook marker the
+  later one in wire order wins, subject to the guards above. Both are
+  explicit: neither ranks above the other.
+- **Root record only.** A report with an `id` describes a child record, for
+  example a worker of the program. TUIC keeps one state per session, so it
+  applies only reports without `id`.
+- **Validation.** A report longer than 4096 bytes is dropped. A malformed pair
+  is skipped, and the last of a repeated key wins. Any non-empty `id` marks a
+  child record. TUIC reads only `state` and `id`, so it does not validate
+  `kind`, `progress`, `app`, `title` or `msg`.
+- **Lifetimes.** The specification drops `working` and `blocked` at process
+  exit and at OSC 133 `A`. Process exit clears a wait and foreground identity
+  withdrawal retires native authority. OSC 133 `A` alone is Screen rank and
+  does not end a turn that a report holds.
+- **Recorded after the answer** (`*-osc7501-reports-3173.tcap`): Claude Code
+  2.1.322, agy 1.5.10 and grok 1.0.92 send reports once TUIC answers. agy
+  reports `idle` when Esc interrupts a turn. grok sends only `clear` when it
+  quits during a turn. The shell's OSC 133 `A` cannot end a turn that a
+  `working` report holds (Screen rank), so a root `clear` is idle. agy and
+  grok report their startup trust picker as `blocked` and the answer as `idle`.
 
 **Rank is about what a signal knows, not how it travelled. Arriving in an escape
 sequence does not make something Protocol rank.** OSC 133 is the worked example
@@ -202,6 +295,8 @@ Codex native question parsing targets installed 0.162.1: `⌃]` / `⇧→` foote
 
 Grok native radio forms require a strict framed Ask or enforced-approval shape. Ask ends with z and a waiting header; enforced approvals carry title, command and scope controls. Numeric keys answer immediately. Selecting z retires choice buttons before publishing a text-only wait.
 
+agy pickers (1.5.10: workspace trust, command approval, native question) require their exact navigation footer at column 2 within the last two content rows, a single `> ` cursor row and, for approval and question, sequential numbers. The composer stays visible during a turn; only the `esc to cancel` hint below it separates Working from Ready. Enter settles a picker; number keys are not recorded (`agy-1.5.10-*.tcap`).
+
 **Every signal that sets awaiting needs a path that clears it.** The badge is
 `SessionState.awaiting_input`, not an event, and it is sticky by construction —
 whatever sets it owns nothing until something retracts it. These paths clear it:
@@ -218,6 +313,36 @@ whatever sets it owns nothing until something retracts it. These paths clear it:
 `question-cleared` is the backstop that catches the rest. It never touches a
 confident question: grok repaints while it waits, so "not on screen this tick"
 is not proof of an answer.
+
+**A Codex Stop hook idle is a stop request, not a turn end** (#3160-8006,
+`codex-0.169-stop-hook-continuation-3160.tcap`). Codex starts all matching Stop
+hooks together; one that returns `decision: block` continues the turn with no
+frame of its own. The capture shows the TUIC hook's `state=idle` about 0.3 s
+before the `Working (…) · Running hooks` footer, and a second identical idle
+while another Stop hook still runs. So `handle_tuic_state` holds a Codex idle
+under native busy as `codex_stop_requested_at` (`defer_codex_stop`): native
+busy, the atom and the parent stay on the turn. The silence timer
+(`confirm_codex_stop`) applies the Protocol idle once the screen has shown no
+Working row for `AGENT_READY_CONFIRM` (1.5 s); a Working row restarts the
+window, and a busy frame or a submission drops the request. This is the one
+place a Codex Protocol idle waits on the screen; every other Codex hook frame
+keeps its rank.
+
+**Cancelling or rejecting a dialog ends the turn with no Stop hook** (Claude; Codex
+likewise). The user's written answer (`resolve_choice_prompt_input` →
+`note_dialog_answered`) or Esc (`note_interrupt_requested`) is a claim valid for
+30 s. While it holds, an `Interrupted` screen (Claude `⎿ Interrupted · What should
+Claude do instead?` above the composer, Codex `■ Conversation interrupted`)
+releases native busy through `banner_interrupted` in `try_timer_idle_transition`.
+The claim is **not consumed by the first tick**: that tick may only arm the
+foreground probe, and a consumed claim left native busy stuck forever. A banner
+alone never releases busy; it must follow a written answer or Esc
+(`claude-2627-permission-{deny,escape}.tcap`, #3099-6f4e).
+
+**Process exit clears awaiting.** `publish_session_exit` emits
+`protocol-question-cleared` (`source=process-exit`) when the badge is set: a dead
+process answers no dialog, and no screen repaint or hook arrives to retract it
+(#3100-cafa, `process_exit_clears_a_confident_awaiting_badge`).
 
 **Dialog recovery requires an active agent identity.** After foreground observation returns to the shell, a retained Ink footer or question title above its prompt is history, not a live dialog. Both full-screen recovery and silence-timer chat heuristics require that identity. Never re-arm awaiting from shell output just because that footer remains visible (`claude-question-exit-2091.tcap`).
 

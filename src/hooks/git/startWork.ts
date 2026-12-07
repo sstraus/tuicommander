@@ -226,7 +226,12 @@ export function createStartWork(deps: StartWorkDeps) {
 	};
 }
 
-async function deliverWhenReady(termId: string, brief: string, submit: boolean, deps: StartWorkDeps): Promise<void> {
+export async function deliverWhenReady(
+	termId: string,
+	brief: string,
+	submit: boolean,
+	deps: Pick<StartWorkDeps, "setStatusInfo">,
+): Promise<void> {
 	try {
 		const ready = await waitForAgentComposer(termId);
 		// A timeout means a startup dialog may still be open: Enter would answer it, so degrade to a draft.

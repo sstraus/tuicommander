@@ -22,10 +22,12 @@ export const HistoryTab: Component<HistoryTabProps> = (props) => {
 	const [loading, setLoading] = createSignal(false);
 	const [loadingMore, setLoadingMore] = createSignal(false);
 	const [hasMore, setHasMore] = createSignal(true);
+	const [loadError, setLoadError] = createSignal<string | null>(null);
 
 	/** Fetch the initial commit page for the file */
 	async function fetchHistory(repoPath: string, filePath: string, isCancelled?: () => boolean) {
 		if (commits().length === 0) setLoading(true);
+		setLoadError(null);
 		setHasMore(true);
 		try {
 			const result = await invoke<CommitLogEntry[]>("get_file_history", {
@@ -38,7 +40,8 @@ export const HistoryTab: Component<HistoryTabProps> = (props) => {
 			setHasMore(result.length >= PAGE_SIZE);
 		} catch (err) {
 			if (isCancelled?.()) return;
-			appLogger.debug("git", "Failed to load file history", err);
+			appLogger.warn("git", "Failed to load file history", err);
+			setLoadError(String(err));
 			setCommits([]);
 			setHasMore(false);
 		} finally {
@@ -62,6 +65,7 @@ export const HistoryTab: Component<HistoryTabProps> = (props) => {
 				count: PAGE_SIZE,
 				after: lastHash,
 			});
+			if (props.repoPath !== repoPath || props.filePath !== filePath) return;
 			// The `after` param includes the starting commit, so skip the first (duplicate)
 			const newCommits = result.length > 0 && result[0].hash === lastHash ? result.slice(1) : result;
 			if (newCommits.length === 0) {
@@ -71,8 +75,8 @@ export const HistoryTab: Component<HistoryTabProps> = (props) => {
 				setHasMore(newCommits.length >= PAGE_SIZE - 1);
 			}
 		} catch (err) {
-			appLogger.debug("git", "Failed to load more file history", err);
-			setHasMore(false);
+			// Keep hasMore: a transient failure must not end pagination for good.
+			appLogger.warn("git", "Failed to load more file history", err);
 		} finally {
 			setLoadingMore(false);
 		}
@@ -135,7 +139,14 @@ export const HistoryTab: Component<HistoryTabProps> = (props) => {
 
 			<Show when={props.filePath}>
 				<Show when={!loading()} fallback={<div class={s.empty}>Loading history...</div>}>
-					<Show when={commits().length > 0} fallback={<div class={s.empty}>No history found for this file</div>}>
+					<Show
+						when={commits().length > 0}
+						fallback={
+							<div class={s.empty} role={loadError() ? "alert" : undefined}>
+								{loadError() ? `Failed to load history: ${loadError()}` : "No history found for this file"}
+							</div>
+						}
+					>
 						<div class={s.scrollContainer}>
 							<For each={commits()}>
 								{(commit) => (

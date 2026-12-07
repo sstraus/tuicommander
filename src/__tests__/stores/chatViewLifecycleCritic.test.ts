@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const transport = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock("../../invoke", () => transport);
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn() } }));
 
 import { acpTranscript } from "../../stores/acpTranscript";
 import { chatViewKey, chatViewStore } from "../../stores/chatView";

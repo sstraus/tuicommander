@@ -22,6 +22,8 @@ export interface PostMergeCleanupDialogProps {
 	isOnBaseBranch: boolean;
 	isDefaultBranch: boolean;
 	hasTerminals: boolean;
+	/** Fork pull request: the head branch name belongs to the fork, so no remote deletion is offered */
+	isCrossRepository?: boolean;
 	/** Base repo working directory has uncommitted changes — the "switch" step stashes them */
 	hasDirtyFiles?: boolean;
 	/** The branch's own worktree has uncommitted changes — archiving or deleting it destroys them */
@@ -58,6 +60,7 @@ function buildInitialSteps(
 	isOnBaseBranch: boolean,
 	isDefaultBranch: boolean,
 	worktreeAction?: "archive" | "delete",
+	isCrossRepository?: boolean,
 ): CleanupStep[] {
 	const steps: CleanupStep[] = [];
 
@@ -86,19 +89,21 @@ function buildInitialSteps(
 			checked: !isDefaultBranch,
 			disabled: isDefaultBranch,
 		},
-		{
-			id: "delete-remote",
-			label: "Delete remote branch",
-			checked: true,
-		},
 	);
+	if (!isCrossRepository) steps.push({ id: "delete-remote", label: "Delete remote branch", checked: true });
 
 	return steps;
 }
 
 export const PostMergeCleanupDialog: Component<PostMergeCleanupDialogProps> = (props) => {
 	const [steps, setSteps] = createSignal<CleanupStep[]>(
-		buildInitialSteps(props.baseBranch, props.isOnBaseBranch, props.isDefaultBranch, props.worktreeAction),
+		buildInitialSteps(
+			props.baseBranch,
+			props.isOnBaseBranch,
+			props.isDefaultBranch,
+			props.worktreeAction,
+			props.isCrossRepository,
+		),
 	);
 	const [unstash, setUnstash] = createSignal(false);
 
@@ -113,12 +118,18 @@ export const PostMergeCleanupDialog: Component<PostMergeCleanupDialogProps> = (p
 		props.onExecute(steps(), { unstash: unstash() });
 	};
 
+	// Dismissal is ignored while steps run: the Skip button is disabled then, and Escape
+	// or an overlay click must not unmount the dialog under the running steps.
+	const dismiss = () => {
+		if (!props.executing) props.onSkip();
+	};
+
 	// Escape-to-close is handled centrally (stores/modalStack): registering routes
-	// Escape to props.onSkip AND stops it reaching the terminal underneath.
-	registerModal(props.onSkip);
+	// Escape to dismiss AND stops it reaching the terminal underneath.
+	registerModal(dismiss);
 
 	return (
-		<div class={d.overlay} onClick={props.onSkip}>
+		<div class={d.overlay} onClick={dismiss}>
 			<div class={d.popover} onClick={(e) => e.stopPropagation()}>
 				<div class={d.header}>
 					<h4>Post-merge cleanup</h4>
