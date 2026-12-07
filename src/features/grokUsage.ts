@@ -1,5 +1,3 @@
-import { AGENT_USAGE_BLINK_THRESHOLD } from "./usageThresholds";
-
 export interface GrokMoney {
 	val: number;
 }
@@ -29,17 +27,4 @@ export function grokPeriodLabel(periodType: string | null | undefined): string {
 	if (!periodType) return "usage";
 	const match = periodType.match(/USAGE_PERIOD_TYPE_(.+)$/);
 	return (match?.[1] ?? periodType).toLowerCase();
-}
-
-export function buildGrokTickerText(api: GrokUsageApiResponse): string {
-	const used = api.config.credit_usage_percent;
-	if (used === null || !Number.isFinite(used)) return "no data";
-	return `${grokPeriodLabel(api.config.current_period?.period_type)}: ${Math.round(used)}%`;
-}
-
-export function getGrokTickerPriority(api: GrokUsageApiResponse): number {
-	const used = api.config.credit_usage_percent;
-	if (used !== null && used >= AGENT_USAGE_BLINK_THRESHOLD) return AGENT_USAGE_BLINK_THRESHOLD;
-	if (used !== null && used >= 70) return 50;
-	return 10;
 }

@@ -567,6 +567,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
 	{ tab: "github", section: "Additional GitHub Accounts" },
 	{ tab: "github", section: "CircleCI" },
 	{ tab: "github", section: "Repository Bindings" },
+	{ tab: "github", section: "GitHub Authentication", label: "Use gh CLI login" },
 	{ tab: "github", section: "Pull Requests", label: "Auto-show PR popover" },
 	{ tab: "github", section: "Pull Requests", label: "Hide Draft PRs" },
 	{ tab: "github", section: "Pull Requests", label: "Hide Conflicting PRs" },

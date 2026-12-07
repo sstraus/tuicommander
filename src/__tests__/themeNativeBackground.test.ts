@@ -9,7 +9,6 @@ vi.mock("../stores/settings", () => ({
 	FONT_FAMILIES: {},
 	settingsStore: { state: { theme: "commander" } },
 }));
-vi.mock("../stores/appLogger", () => ({ appLogger: { warn: vi.fn() } }));
 const environment = vi.hoisted(() => ({ desktop: true }));
 vi.mock("../transport", () => ({ isTauri: () => environment.desktop }));
 

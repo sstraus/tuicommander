@@ -30,7 +30,8 @@ vi.mock("../../components/UpdateProgressDialog", () => ({ UpdateProgressDialog: 
 vi.mock("../../components/WhatsNewDialog/WhatsNewDialog", () => ({ WhatsNewDialog: () => null }));
 vi.mock("../../invoke", () => ({ invoke: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../../stores/repositories", () => ({ repositoriesStore: { get: vi.fn() } }));
-vi.mock("../../stores/terminals", () => ({
+vi.mock("../../stores/terminals", async (original) => ({
+	...(await original<typeof import("../../stores/terminals")>()),
 	terminalsStore: { getIds: vi.fn(() => []), get: vi.fn(), update: vi.fn() },
 }));
 

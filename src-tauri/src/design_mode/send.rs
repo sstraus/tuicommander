@@ -98,6 +98,29 @@ mod critic_tests {
     }
 }
 
+/// The recipient must be a live agent of the extension's repository, the
+/// same rule as `list_agents`.
+pub(crate) async fn ensure_in_scope(
+    state: &Arc<AppState>,
+    repo: &str,
+    session: &str,
+) -> Result<(), String> {
+    let (state, repo, session) = (state.clone(), repo.to_owned(), session.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let agents = crate::mcp_http::design_review_agents(&state, std::path::Path::new(&repo))?;
+        if agents.iter().any(|agent| agent["sessionId"] == session) {
+            Ok(())
+        } else {
+            Err(
+                "Selected agent exited or belongs to another repository. Choose another agent."
+                    .into(),
+            )
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 pub(crate) async fn send(state: Arc<AppState>, body: Value) -> Result<Value, String> {
     let repo = body["repoPath"]
         .as_str()
@@ -112,14 +135,8 @@ pub(crate) async fn send(state: Arc<AppState>, body: Value) -> Result<Value, Str
     if key.len() > 128 || key.is_empty() {
         return Err("Invalid feedback idempotency key".into());
     }
+    ensure_in_scope(&state, &repo, &session).await?;
     tokio::task::spawn_blocking(move || {
-        let agents = crate::mcp_http::design_review_agents(&state, std::path::Path::new(&repo))?;
-        if !agents.iter().any(|agent| agent["sessionId"] == session) {
-            return Err(
-                "Selected agent exited or belongs to another repository. Choose another agent."
-                    .into(),
-            );
-        }
         let text = feedback(
             &body["picks"],
             &body["errors"],

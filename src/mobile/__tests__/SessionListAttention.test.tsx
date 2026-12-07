@@ -16,7 +16,7 @@ const waiting = {
 	cwd: "/work/tuicommander",
 	worktree_path: null,
 	worktree_branch: null,
-	state: { awaiting_input: true, agent_type: "claude", question_text: "Approve?" },
+	state: { activity: "question", awaiting_input: true, agent_type: "claude", question_text: "Approve?" },
 } as SessionInfo;
 
 describe("mobile session attention", () => {
@@ -43,7 +43,7 @@ describe("mobile session attention", () => {
 		const view = render(() => (
 			<SessionsScreen
 				sessions={[
-					{ ...waiting, session_id: "idle", state: { ...waiting.state!, awaiting_input: false } },
+					{ ...waiting, session_id: "idle", state: { ...waiting.state!, activity: "idle", awaiting_input: false } },
 					...Array.from({ length: count }, (_, index) => ({
 						...waiting,
 						session_id: index === 0 ? "review" : `review-${index}`,

@@ -57,11 +57,12 @@ pub struct WatcherLine {
     pub matched_ids: Vec<String>,
 }
 
-/// The batch of lines pushed to one session's frontend.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct WatcherLines {
-    pub session_id: String,
-    pub lines: Vec<WatcherLine>,
+/// The batch of lines pushed to one session's frontend, borrowed from the
+/// batch that the app bus shares.
+#[derive(Debug, Clone, Serialize)]
+pub struct WatcherLines<'a> {
+    pub session_id: &'a str,
+    pub lines: &'a [WatcherLine],
 }
 
 /// Reply to a watcher sync. `applied` is false when the sync was stale — the

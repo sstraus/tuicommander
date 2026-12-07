@@ -132,7 +132,7 @@ useAppInit.initApp()
     │
     ├──> repositoriesStore.hydrate()    → load_repositories
     ├──> uiStore.hydrate()              → load_ui_prefs
-    ├──> settingsStore.hydrate()        → load_app_config
+    ├──> settingsStore.hydrate()        → load_config
     ├──> notificationsStore.hydrate()   → load_notification_config
     ├──> repoSettingsStore.hydrate()    → load_repo_settings
     ├──> repoDefaultsStore.hydrate()    → load_repo_defaults

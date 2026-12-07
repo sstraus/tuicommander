@@ -299,7 +299,7 @@ pub(crate) fn session_push_payload(
 /// push-service requests, not notifications displayed by a phone.
 pub(crate) async fn send_push_batch(
     subs: Vec<PushSubscription>,
-    config: &crate::config::AppConfig,
+    push: &crate::config::PushConfig,
     http_client: &reqwest::Client,
     title: &str,
     body: &str,
@@ -307,17 +307,14 @@ pub(crate) async fn send_push_batch(
 ) -> PushBatchResult {
     let mut result = PushBatchResult::default();
 
-    if !config.services.push.enabled
-        || config.services.push.vapid_private_key.is_empty()
-        || subs.is_empty()
-    {
+    if !push.enabled || push.vapid_private_key.is_empty() || subs.is_empty() {
         return result;
     }
 
     let payload = serde_json::json!({ "title": title, "body": body, "url": url });
     let payload_bytes = payload.to_string().into_bytes();
 
-    let kp_bytes = match Base64UrlUnpadded::decode_vec(&config.services.push.vapid_private_key) {
+    let kp_bytes = match Base64UrlUnpadded::decode_vec(&push.vapid_private_key) {
         Ok(b) => b,
         Err(e) => {
             tracing::error!(source = "push", "Invalid VAPID private key encoding: {e}");
@@ -337,15 +334,8 @@ pub(crate) async fn send_push_batch(
     // Send to all subscriptions concurrently
     let futures: Vec<_> = subs
         .iter()
-        .filter(|sub| subscription_enrolled(sub, &config.services.push))
-        .filter_map(|sub| {
-            build_push_request(
-                sub,
-                &vapid_kp,
-                &config.services.push.vapid_subject,
-                &payload_bytes,
-            )
-        })
+        .filter(|sub| subscription_enrolled(sub, push))
+        .filter_map(|sub| build_push_request(sub, &vapid_kp, &push.vapid_subject, &payload_bytes))
         .map(|(endpoint, request)| {
             let client = http_client.clone();
             async move {
@@ -789,14 +779,16 @@ mod tests {
             created_at: chrono::Utc::now(),
         };
         let (private, public) = generate_vapid_keys().unwrap();
-        let mut config = crate::config::AppConfig::default();
-        config.services.push.enabled = true;
-        config.services.push.vapid_private_key = private;
-        config.services.push.vapid_public_key = public;
-        config.services.push.added_providers = vec!["127.0.0.1".into()];
+        let push = crate::config::PushConfig {
+            enabled: true,
+            vapid_private_key: private,
+            vapid_public_key: public,
+            added_providers: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
         let result = send_push_batch(
             vec![sub],
-            &config,
+            &push,
             &reqwest::Client::new(),
             "Test",
             "Is the phone reachable?",
@@ -845,18 +837,20 @@ mod tests {
             created_at: chrono::Utc::now(),
         };
         let (private, public) = generate_vapid_keys().unwrap();
-        let mut config = crate::config::AppConfig::default();
-        config.services.push.enabled = true;
-        config.services.push.vapid_private_key = private;
-        config.services.push.vapid_public_key = public;
-        config.services.push.added_providers = vec!["127.0.0.1".into()];
+        let mut push = crate::config::PushConfig {
+            enabled: true,
+            vapid_private_key: private,
+            vapid_public_key: public,
+            added_providers: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
         let client = reqwest::Client::new();
         let enrolled =
-            send_push_batch(vec![sub.clone()], &config, &client, "T", "B", "/mobile").await;
+            send_push_batch(vec![sub.clone()], &push, &client, "T", "B", "/mobile").await;
         assert_eq!((enrolled.sent, hits.load(Ordering::SeqCst)), (1, 1));
 
-        config.services.push.added_providers.clear();
-        let removed = send_push_batch(vec![sub], &config, &client, "T", "B", "/mobile").await;
+        push.added_providers.clear();
+        let removed = send_push_batch(vec![sub], &push, &client, "T", "B", "/mobile").await;
         assert_eq!(
             hits.load(Ordering::SeqCst),
             1,

@@ -71,7 +71,10 @@ impl RepoLocalSettingsStore {
             .registrations
             .parent()
             .unwrap_or(std::path::Path::new("."));
-        Ok(ConfigFileStore::new(ID, repo_local_file(config_dir, root)))
+        Ok(ConfigFileStore::new_preserving_invalid(
+            ID,
+            repo_local_file(config_dir, root),
+        ))
     }
 }
 

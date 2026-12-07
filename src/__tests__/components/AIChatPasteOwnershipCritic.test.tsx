@@ -26,7 +26,6 @@ it.each([
 		sessionId,
 		phase: () => (connected && sessionId() ? "live" : "starting"),
 		busy: () => false,
-		queuedPrompts: () => [],
 		sendingPrompts: () => [],
 		retrySending: vi.fn(),
 		configOptions: () => [],

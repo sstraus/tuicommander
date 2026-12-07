@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-lib
 import { beforeAll, beforeEach, expect, it, vi } from "vitest";
 import type { ActivityDescriptor } from "../../components/WorkflowDesigner/catalogTypes";
 import { NeutralDesigner } from "../../components/WorkflowDesigner/NeutralDesigner";
+import type { NeutralDraft } from "../../components/WorkflowDesigner/neutralClient";
 import { invoke } from "../../invoke";
 import { activityStore } from "../../stores/activityStore";
 import { repositoriesStore } from "../../stores/repositories";
@@ -20,10 +21,12 @@ beforeAll(async () => {
 const calls: Record<string, unknown>[] = [];
 let valid = true;
 let activities: ActivityDescriptor[] = [];
+let drafts: NeutralDraft[] = [];
 beforeEach(() => {
 	calls.length = 0;
 	valid = true;
 	activities = [];
+	drafts = [];
 	vi.mocked(subscribeEvents).mockClear();
 	vi.mocked(invoke).mockReset();
 	vi.mocked(invoke).mockImplementation(async (command, args) => {
@@ -31,11 +34,28 @@ beforeEach(() => {
 		const action = args?.action as Record<string, unknown>;
 		calls.push(action);
 		switch (action.action) {
+			case "list_runs":
+				return {
+					type: "runs",
+					value: [
+						{
+							id: "retained-run",
+							name: "Retained workflow",
+							publication: { project: "/repo", id: "flow", revision: 1 },
+							status: { type: "running" },
+							current_node: "start",
+							waiting_on_approval: false,
+							started_ms: 1,
+							updated_ms: 2,
+						},
+					],
+				};
 			case "catalog":
 				return { type: "catalog", value: { activities, metanodes: [] } };
 			case "list_drafts":
-				return { type: "drafts", value: [] };
+				return { type: "drafts", value: drafts };
 			case "create_draft":
+			case "update_draft":
 				return {
 					type: "draft",
 					value: {
@@ -98,13 +118,13 @@ beforeEach(() => {
 	});
 });
 async function ready() {
-	await waitFor(() => expect(screen.getByRole("button", { name: "Save neutral draft" })).not.toBeDisabled());
+	await waitFor(() => expect(screen.getByRole("button", { name: "Save draft" })).not.toBeDisabled());
 }
 
 it("creates a neutral blank draft without injecting a development kind or global review policy", async () => {
 	render(() => <NeutralDesigner project="/repo" />);
 	await ready();
-	fireEvent.click(screen.getByRole("button", { name: "Save neutral draft" }));
+	fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
 	await waitFor(() => expect(calls.some((action) => action.action === "create_draft")).toBe(true));
 	const request = calls.find((action) => action.action === "create_draft");
 	expect(request).not.toHaveProperty("kind");
@@ -116,10 +136,10 @@ it("creates a neutral blank draft without injecting a development kind or global
 it("refuses publication when backend validation reports an incompatible mapping", async () => {
 	render(() => <NeutralDesigner project="/repo" />);
 	await ready();
-	fireEvent.click(screen.getByRole("button", { name: "Save neutral draft" }));
-	await waitFor(() => expect(screen.getByRole("button", { name: "Publish neutral draft" })).not.toBeDisabled());
+	fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+	await waitFor(() => expect(screen.getByRole("button", { name: "Publish" })).not.toBeDisabled());
 	valid = false;
-	fireEvent.click(screen.getByRole("button", { name: "Publish neutral draft" }));
+	fireEvent.click(screen.getByRole("button", { name: "Publish" }));
 	await screen.findByText("/input_bindings/0/result · Incompatible source type");
 	expect(calls.some((action) => action.action === "publish")).toBe(false);
 });
@@ -128,6 +148,8 @@ it("previews unsaved control edits without starting, publishing or executing an 
 	render(() => <NeutralDesigner project="/repo" />);
 	await ready();
 	fireEvent.click(screen.getByRole("button", { name: "Add wait" }));
+	fireEvent.click(screen.getByRole("tab", { name: "Preview & runs" }));
+	fireEvent.click(screen.getByRole("button", { name: "Dry run…" }));
 	fireEvent.click(screen.getByRole("button", { name: "Preview sample IO and effect intents" }));
 	await screen.findByText(/producer output remains unknown/);
 	const preview = calls.find((action) => action.action === "preview");
@@ -173,7 +195,7 @@ it("renders a registered custom script from its schema and saves config without 
 	fireEvent.input(screen.getByRole("textbox", { name: "Activity label" }), { target: { value: "Calculate sample" } });
 	fireEvent.change(screen.getByRole("combobox", { name: "value source" }), { target: { value: "workflow_input" } });
 	fireEvent.input(screen.getByRole("textbox", { name: "value source field" }), { target: { value: "count" } });
-	fireEvent.click(screen.getByRole("button", { name: "Save neutral draft" }));
+	fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
 	await waitFor(() => expect(calls.some((action) => action.action === "create_draft")).toBe(true));
 	const request = calls.find((action) => action.action === "create_draft");
 	expect(request?.definition).toMatchObject({
@@ -187,11 +209,117 @@ it("renders a registered custom script from its schema and saves config without 
 	expect(calls.some((action) => ["start", "publish", "test_node"].includes(String(action.action)))).toBe(false);
 });
 
+it("explains configured data flow and saves mapping and outcome corrections from the selected node", async () => {
+	const descriptor = recordedScript as ActivityDescriptor;
+	activities = [descriptor];
+	const instance = { descriptor: descriptor.id, config: {}, execution_policy: "local" };
+	drafts = [
+		{
+			id: "data-flow",
+			project: "/repo",
+			name: "Data flow",
+			revision: 1,
+			latest_published_revision: 0,
+			editor: {
+				labels: { prepare: "Prepare sample", assess: "Assess sample", decision: "Check readiness" },
+				presets: {},
+			},
+			definition: {
+				control: {
+					nodes: {
+						start: { type: "start" },
+						prepare: { type: "activity", activity: 0 },
+						assess: { type: "activity", activity: 1 },
+						decision: { type: "condition", condition: "ready" },
+						end: { type: "end", outcome: "complete" },
+					},
+					edges: {
+						start: { next: "prepare" },
+						prepare: { ok: "missing" },
+						assess: { ok: "decision" },
+						decision: { true: "end" },
+					},
+				},
+				instances: [instance, instance],
+				inputs: { fields: { ...descriptor.inputs.fields, alternate: descriptor.inputs.fields.value } },
+				outputs: { fields: { result: descriptor.outputs.fields.next, literal: descriptor.outputs.fields.payload } },
+				outcomes: ["complete"],
+				subject: null,
+				subflows: [],
+				collections: {},
+				loops: {},
+				forks: {},
+				input_bindings: {
+					"0": { value: { source: "workflow_input", field: "value" } },
+					"1": {
+						value: {
+							source: "projection",
+							from: { source: "activity_output", activity: 0, field: "payload" },
+							pointer: "/count",
+							value_type: "integer",
+						},
+					},
+				},
+				conditions: {
+					ready: { operator: "exists", value: { source: "activity_output", activity: 0, field: "report" } },
+				},
+				output_bindings: {
+					result: { source: "activity_output", activity: 0, field: "next" },
+					literal: { source: "constant", value: { source: "activity_output", activity: 0, field: "note" } },
+				},
+			},
+		},
+	];
+	render(() => <NeutralDesigner project="/repo" />);
+	await ready();
+	fireEvent.click(screen.getByRole("button", { name: "Drafts" }));
+	fireEvent.click(await screen.findByRole("button", { name: "Data flow · revision 1" }));
+	fireEvent.click(screen.getByRole("button", { name: /^Prepare sample$/ }));
+	const control = within(screen.getByRole("region", { name: "Control node inspector" }));
+	expect(control.getByRole("heading", { name: /Prepare sample/ })).toBeInTheDocument();
+	expect(control.getByText("Catalog purpose:")).toBeInTheDocument();
+	const data = within(screen.getByRole("region", { name: "Activity data flow" }));
+	expect(data.getByText("Workflow input · value")).toBeInTheDocument();
+	expect(data.getByText("Assess sample → input value")).toBeInTheDocument();
+	expect(data.getByText("Workflow return · result")).toBeInTheDocument();
+	expect(data.getByText("Check readiness → condition value")).toBeInTheDocument();
+	expect(data.getByText(/object · optional · fields not declared/i)).toBeInTheDocument();
+	const route = control.getByRole("combobox", { name: "Prepare sample ok target" });
+	expect(route).toHaveDisplayValue("Missing destination");
+	fireEvent.change(route, { target: { value: "assess" } });
+	expect(data.queryByText("Workflow return · literal")).not.toBeInTheDocument();
+	fireEvent.change(data.getByRole("combobox", { name: "value source field" }), { target: { value: "alternate" } });
+	expect(data.getByText("Workflow input · alternate")).toBeInTheDocument();
+	fireEvent.click(screen.getByRole("button", { name: /^Assess sample$/ }));
+	expect(data.getByText("Prepare sample → output payload · nested value /count")).toBeInTheDocument();
+	expect(data.queryByText("Workflow return · result")).not.toBeInTheDocument();
+	fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+	await waitFor(() =>
+		expect(calls.find((action) => action.action === "update_draft")).toMatchObject({
+			id: "data-flow",
+			expected_revision: 1,
+			editor: drafts[0].editor,
+			definition: {
+				control: { edges: { prepare: { ok: "assess" } } },
+				input_bindings: {
+					"0": { value: { source: "workflow_input", field: "alternate" } },
+					"1": drafts[0].definition.input_bindings["1"],
+				},
+			},
+		}),
+	);
+});
+
 it("rereads retained run state on lifecycle invalidation and reconnect without executing the run", async () => {
 	render(() => <NeutralDesigner project="/repo" />);
 	await ready();
-	fireEvent.input(screen.getByRole("textbox", { name: "Run ID" }), { target: { value: "retained-run" } });
-	fireEvent.click(screen.getByRole("button", { name: "Inspect retained run" }));
+	fireEvent.click(screen.getByRole("tab", { name: "Preview & runs" }));
+	fireEvent.click(screen.getByRole("button", { name: "Drafts" }));
+	// A run of another workflow stays out of the default list: list_runs is project-wide.
+	expect(await screen.findByText("No retained runs for this workflow.")).toBeInTheDocument();
+	expect(screen.queryByRole("button", { name: /Retained workflow/ })).not.toBeInTheDocument();
+	fireEvent.click(screen.getByRole("tab", { name: "All in project" }));
+	fireEvent.click(await screen.findByRole("button", { name: /Retained workflow · revision 1/ }));
 	await screen.findByRole("region", { name: "Retained run" });
 	expect(screen.getByText(/"state": "uncertain"/)).toBeInTheDocument();
 	const subscription = vi.mocked(subscribeEvents).mock.calls.at(-1);
@@ -216,7 +344,7 @@ it("refreshes catalog metadata after an invalidation during a request without di
 		return { type: "catalog", value: { activities: [], metanodes: [] } };
 	});
 	render(() => <NeutralDesigner project="/repo" />);
-	await waitFor(() => expect(screen.getByRole("button", { name: "Save neutral draft" })).toBeDisabled());
+	await waitFor(() => expect(screen.getByRole("button", { name: "Save draft" })).toBeDisabled());
 	repositoriesStore.bumpRevision("/repo");
 	release?.();
 	await ready();

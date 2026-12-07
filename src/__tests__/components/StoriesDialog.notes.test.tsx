@@ -10,8 +10,6 @@ import { nativeBackendStatusReply } from "../fixtures/nativeBackendStatus";
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
 vi.mock("../../stores/modalStack", () => ({ registerModal: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), error: vi.fn() } }));
-
 const story = {
 	id: "first",
 	planId: "plan",
@@ -40,6 +38,8 @@ let notes: (typeof historical)[];
 let append: (action: Record<string, unknown>) => Promise<unknown>;
 
 beforeEach(() => {
+	// This subject exercises an explicitly selected plan, not the project-wide landing view.
+	storiesUi.reveal({ project: "/notes", planId: "plan", storyId: null });
 	storiesUi.setVisibility("all");
 	storiesUi.setStoryType("all");
 	storiesUi.setView("list");

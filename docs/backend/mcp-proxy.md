@@ -133,7 +133,7 @@ Implements the legacy MCP Streamable HTTP transport (revision 2025-11-25):
 
 1. **`initialize()`** — Reads Bearer token from OS keyring (if any), sends `initialize` request, caches `mcp-session-id` header, sends `notifications/initialized` (fire-and-forget), fetches `tools/list`.
 2. **`call_tool(name, args)`** — Sends `tools/call` with the cached session ID and auth token.
-3. **`call_tool_with_reconnect(name, args)`** — Calls `call_tool`, and on HTTP 400 (session expired) or connection error, re-initializes once and retries.
+3. **Session repair** — An HTTP 400 or an HTTP 404 on a request with a session ID triggers a new handshake for future calls. The failed tool call is not replayed: a failure does not establish that the tool had no effect. JSON-RPC and transport errors are not session-loss signals. OAuth refresh on an HTTP 401 is separate from session repair.
 4. **`health_check()`** — Pings via `tools/list`. Used by the background health checker.
 5. **`shutdown()`** — Sends `DELETE /mcp` with the session ID to cleanly terminate the upstream session.
 
@@ -163,7 +163,11 @@ Spawns a local process and communicates via newline-delimited JSON-RPC on stdin/
 1. **`spawn_and_initialize()`** — Rate-limited (minimum 5s between spawns), clears any existing process, spawns a new child with a sanitized environment, runs the MCP handshake.
 2. **`call_tool(name, args)`** — Sends `tools/call` JSON-RPC via stdin, reads response from stdout.
 3. **`is_alive()`** — Non-blocking `try_wait()` check on the child process. `health_check()` respawns a dead child through `spawn_and_initialize()`; a live child receives `tools/list`.
-4. **`shutdown()`** — Closes stdin (signals EOF), waits up to 2s for voluntary exit, then kills.
+4. **`shutdown()`** — Closes stdin (signals EOF), waits up to 2s for voluntary exit, then kills. It then kills what is left of the process tree.
+
+The child runs in its own process group (Unix) or job object (Windows). `disconnect_upstream` refuses later spawns through the client's `StdioStop` handle, which needs no client mutex. When a call is in flight (it holds the mutex for its whole deadline, a year with `timeout_secs = 0`), disconnect kills the process tree first, so the call ends and the shutdown can run. Killing the tree also reaches descendants that hold the inherited pipes.
+
+stderr lines are cut at 4 KiB (marked `[truncated]`) before they are logged or kept in the 8-line tail that error messages quote; the rest of the line is drained.
 
 ### Reading stdout
 
@@ -318,7 +322,7 @@ Adding a server submits its secrets with the config save. The backend validates 
 
 `apply_config_diff(old, new)` compares two configs using server `id` as the stable identifier:
 
-- **Removed** servers → `disconnect_upstream(name)` (stdio: graceful shutdown, HTTP: no-op)
+- **Removed** servers → `disconnect_upstream(name)` (stdio: graceful shutdown, or a tree kill when a call is in flight; HTTP: no-op)
 - **Added** servers → `connect_upstream(config)`
 - **Changed** servers (same `id`, any field changed) → disconnect + reconnect
 - **Unchanged** servers → left running, no interruption

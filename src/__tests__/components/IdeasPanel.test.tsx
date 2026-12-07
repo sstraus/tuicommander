@@ -1,4 +1,4 @@
-import { fireEvent, render } from "@solidjs/testing-library";
+import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { mockInvoke } = vi.hoisted(() => {
@@ -142,7 +142,7 @@ describe("IdeasPanel — queue to the agent's Compose queue", () => {
 		expect(queueButton(container)).toBeNull();
 	});
 
-	it("queues the idea instead of typing it, and marks it used", () => {
+	it("queues the idea instead of typing it, and marks it used", async () => {
 		ideasStore.addIdea("run the tests");
 		const queued: string[] = [];
 		const sent: string[] = [];
@@ -164,7 +164,7 @@ describe("IdeasPanel — queue to the agent's Compose queue", () => {
 		// Queueing is a delivery mode, not a different message: it must never
 		// also type the idea into the prompt.
 		expect(sent).toEqual([]);
-		expect(ideasStore.state.ideas[0].usedAt).toBeGreaterThan(0);
+		await waitFor(() => expect(ideasStore.state.ideas[0].usedAt).toBeGreaterThan(0));
 	});
 });
 
@@ -264,7 +264,7 @@ it("rejects empty Ideas narration while retaining the add control", () => {
 	expect(getByTitle("Add idea (Enter)")).not.toBeNull();
 });
 
-it("catches edit image removal or Save losing the draft, and Send/Delete losing their idea", () => {
+it("catches edit image removal or Save losing the draft, and Send/Delete losing their idea", async () => {
 	for (const idea of [...ideasStore.state.ideas]) ideasStore.removeIdea(idea.id);
 	ideasStore.addIdea("Original idea", null, null, ["/img/idea.png"]);
 	const onSendToTerminal = vi.fn();
@@ -277,7 +277,24 @@ it("catches edit image removal or Save losing the draft, and Send/Delete losing 
 	expect(ideasStore.state.ideas[0]).toMatchObject({ text: "Revised idea", images: [] });
 	fireEvent.click(view.getByRole("button", { name: "Send to terminal" }));
 	expect(onSendToTerminal).toHaveBeenCalledWith("Revised idea");
-	expect(ideasStore.state.ideas[0].usedAt).not.toBeNull();
+	await waitFor(() => expect(ideasStore.state.ideas[0].usedAt).not.toBeNull());
 	fireEvent.click(view.getByRole("button", { name: "Delete idea" }));
 	expect(ideasStore.state.ideas).toHaveLength(0);
+});
+
+// Catches: an idea marked used although the send or queue was refused (review #87).
+describe("IdeasPanel used marker", () => {
+	it("keeps the idea unused when the host reports that nothing was sent or queued", async () => {
+		for (const idea of [...ideasStore.state.ideas]) ideasStore.removeIdea(idea.id);
+		ideasStore.addIdea("refused idea");
+		const refuse = vi.fn().mockResolvedValue(false);
+		const view = render(() => (
+			<IdeasPanel visible repoPath={null} onClose={noop} onSendToTerminal={refuse} onQueueToTerminal={refuse} />
+		));
+		fireEvent.click(view.getByRole("button", { name: "Send to terminal" }));
+		fireEvent.click(queueButton(view.container) as HTMLButtonElement);
+		await waitFor(() => expect(refuse).toHaveBeenCalledTimes(2));
+		await Promise.resolve();
+		expect(ideasStore.state.ideas[0].usedAt).toBeNull();
+	});
 });

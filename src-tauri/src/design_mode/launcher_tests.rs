@@ -20,12 +20,13 @@ async fn first_run_page_is_useful_without_a_server_and_escapes_paths() {
             let socket = socket_dir.path().join("s");
             let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
             std::os::unix::fs::symlink(&socket, profile.join("SingletonSocket")).unwrap();
-            let error = launch(
+            let error = launch_with_discovery(
                 &state,
                 &root.join("repo"),
                 "launching-agent",
                 Some("chrome"),
                 Some("http://localhost:5173"),
+                std::future::ready(Err("injected discovery failure".into())),
             )
             .await
             .unwrap_err();
@@ -37,30 +38,18 @@ async fn first_run_page_is_useful_without_a_server_and_escapes_paths() {
             std::fs::remove_file(profile.join("SingletonSocket")).unwrap();
             return;
         }
-        if let Ok(url) = std::env::var("TUIC_DESIGN_DISCOVERED") {
-            let base = crate::config::load_repo_settings();
-            let mut settings = base.clone();
-            settings.repos.insert(
-                root.join("repo")
-                    .canonicalize()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
-                crate::config::RepoSettingsEntry {
-                    dev_server_url: Some(url),
-                    ..Default::default()
-                },
-            );
-            crate::config::save_repo_settings(base, settings).unwrap();
-        }
+        let discovery = std::env::var("TUIC_DESIGN_DISCOVERED")
+            .map(|url| json!({"servers":[{"url":url}]}))
+            .map_err(|_| "injected discovery failure".to_owned());
         let acknowledge = (std::env::var_os("TUIC_DESIGN_SILENT").is_none())
             .then(|| acknowledge_test_launch(state.clone(), root.join("repo")));
-        let response = launch(
+        let response = launch_with_discovery(
             &state,
             &root.join("repo"),
             "launching-agent",
             Some("chrome"),
             std::env::var("TUIC_DESIGN_LAUNCH_URL").ok().as_deref(),
+            std::future::ready(discovery),
         )
         .await;
         if std::env::var_os("TUIC_DESIGN_SILENT").is_some() {

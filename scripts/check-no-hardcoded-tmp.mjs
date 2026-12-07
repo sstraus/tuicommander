@@ -294,7 +294,7 @@ if (selfTest) {
 		for (const required of [
 			"website/public/install.sh",
 			"src-tauri/crates/tuic-test-support/src/lib.rs",
-			"tests/terminal-stress/SKILL.md",
+			"tests/terminal-stress/capture.py",
 			"scripts/with-test-tmp.sh",
 			"Makefile",
 		]) {

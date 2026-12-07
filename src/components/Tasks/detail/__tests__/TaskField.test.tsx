@@ -243,4 +243,39 @@ describe("TaskField", () => {
 		));
 		expect(container.textContent).toContain("Title *");
 	});
+
+	// Catches: every untouched field carrying its own Save button, or Cancel leaving
+	// the draft in place so the shown value is not what the provider holds.
+	it("shows_save_and_cancel_only_on_an_edited_field_and_cancel_restores_the_value", () => {
+		const saved: unknown[] = [];
+		render(() => (
+			<TaskField
+				schema={{
+					id: "title",
+					name: "Title",
+					kind: "text",
+					required: false,
+					editable: true,
+					sortable: false,
+					groupable: false,
+					filterable: false,
+					options: [],
+				}}
+				value={{ kind: "text", value: "Original" }}
+				disabled={false}
+				canEdit
+				onSave={async (value) => {
+					saved.push(value);
+					return true;
+				}}
+			/>
+		));
+		expect(screen.queryByRole("button", { name: "Save Title" })).toBeNull();
+		fireEvent.input(screen.getByLabelText("Title"), { target: { value: "Draft" } });
+		expect(screen.getByRole("button", { name: "Save Title" })).toBeEnabled();
+		fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+		expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe("Original");
+		expect(screen.queryByRole("button", { name: "Save Title" })).toBeNull();
+		expect(saved).toEqual([]);
+	});
 });

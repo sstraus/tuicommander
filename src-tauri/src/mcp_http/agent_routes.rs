@@ -400,7 +400,10 @@ pub(super) async fn spawn_agent_session(
             pixel_height: 0,
         },
         move || {
-            let mut cmd = CommandBuilder::new(&spawn_binary_path);
+            let mut cmd = CommandBuilder::new(crate::windows_launch::resolve_launch_program(
+                &spawn_binary_path,
+                std::env::var_os("PATH").as_deref(),
+            ));
             crate::pty::sanitize_pty_parent_env(&mut cmd);
 
             let mut launch_args = Vec::new();
@@ -525,7 +528,7 @@ pub(super) async fn spawn_agent_session(
     // Buffers, alias, metrics, grid watch and the session-created broadcast,
     // sharing one helper with session::spawn_pty_session so the VT screen can only
     // ever be built at the geometry the PTY was opened with.
-    super::session::register_pty_session(
+    crate::launch_service::session::register_pty_session(
         &state,
         &session_id,
         PtySession {
@@ -557,7 +560,7 @@ pub(super) async fn spawn_agent_session(
 
     #[cfg(feature = "desktop")]
     if let Some(app) = state_ref.app_handle.read().as_ref() {
-        super::session::emit_native_agent_session_created(
+        crate::launch_service::session::emit_native_agent_session_created(
             |event, payload| {
                 let _ = app.emit(event, payload);
             },

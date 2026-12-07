@@ -45,7 +45,7 @@ impl NativeContext {
                     state
                         .agent_capabilities
                         .get(key)
-                        .ok_or("native caller has no backend capability binding")?
+                        .ok_or(crate::workflows::neutral_api::refusal::NATIVE_CALLER_UNBOUND)?
                         .clone(),
                 ),
             ),

@@ -17,7 +17,7 @@ vi.mock("../../hooks/useRepository", () => ({
 vi.mock("../../hooks/useKeyboardShortcuts", () => ({ useKeyboardShortcuts: mockKeyboard.register }));
 vi.mock("../../plugins", () => ({ initPlugins: mockPlugin.init }));
 vi.mock("../../plugins/pluginRegistry", () => ({ pluginRegistry: { notifyStateChange: mockPlugin.notify } }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { error: vi.fn() } }));
+
 vi.mock("../../stores/repositories", () => ({
 	repositoriesStore: { state: { activeRepoPath: "/repo" }, getActive: () => null },
 }));

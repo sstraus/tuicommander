@@ -8,7 +8,6 @@ import { nativeBackendStatusReply } from "../fixtures/nativeBackendStatus";
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
 vi.mock("../../stores/modalStack", () => ({ registerModal: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), error: vi.fn() } }));
 
 const plan = { id: "plan", project: "/qa-test", title: "QA plan", source: "plan.md" };
 const qa = {
@@ -30,6 +29,8 @@ const statuses = ["backlog", "ready", "in_progress", "review", "qa", "blocked", 
 let story = { ...qa };
 
 beforeEach(() => {
+	// This subject exercises an explicitly selected plan, not the project-wide landing view.
+	storiesUi.reveal({ project: "/qa-test", planId: "plan", storyId: null });
 	storiesUi.setVisibility("all");
 	storiesUi.setStoryType("all");
 	storiesUi.setView("list");

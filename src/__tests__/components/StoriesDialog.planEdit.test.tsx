@@ -12,7 +12,6 @@ vi.mock("../../utils/filePreview", () => ({ openFileAction: vi.fn() }));
 vi.mock("../../utils/openUrl", () => ({ handleOpenUrl: vi.fn() }));
 vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
 vi.mock("../../stores/modalStack", () => ({ registerModal: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), error: vi.fn() } }));
 
 let plan: { id: string; project: string; title: string; source: string; revision: number };
 let failure: string;
@@ -21,6 +20,8 @@ const updates = () =>
 		.mocked(invoke)
 		.mock.calls.filter(([, args]) => (args as { action?: { action: string } })?.action?.action === "update_plan");
 beforeEach(() => {
+	// This subject exercises an explicitly selected plan, not the project-wide landing view.
+	storiesUi.reveal({ project: "/plan-edit", planId: "plan", storyId: null });
 	plan = { id: "plan", project: "/plan-edit", title: "Original plan", source: "original.md", revision: 7 };
 	failure = "";
 	storiesUi.setVisibility("all");

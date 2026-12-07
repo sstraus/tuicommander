@@ -191,10 +191,9 @@ fn issue_template_binds_per_repository_and_label_and_starts_one_run_per_generati
         .push(json!({"name":"Triage"}));
     let first = poll(vec![&raw]);
     assert_eq!(first.len(), 1, "one issue generation started {first:?}");
-    assert_eq!(
-        poll(vec![&raw]),
-        first,
-        "a repeated poll started another run"
+    assert!(
+        poll(vec![&raw]).is_empty(),
+        "a repeated poll admitted the generation again"
     );
     let run = first.iter().next().unwrap();
     assert_eq!(
@@ -233,3 +232,5 @@ fn issue_template_binds_per_repository_and_label_and_starts_one_run_per_generati
         "the run's own label write superseded it"
     );
 }
+
+mod issue_to_plan;

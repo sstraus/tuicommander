@@ -90,6 +90,19 @@ describe("RenameBranchDialog", () => {
 		expect(error!.textContent).toBe("Branch name cannot contain spaces");
 	});
 
+	// Catches: the Enter that commits an IME composition renaming the branch (review #98).
+	it("does not rename on Enter during an IME composition", () => {
+		const handleRename = vi.fn().mockResolvedValue(undefined);
+		const { container } = render(() => (
+			<RenameBranchDialog visible={true} currentName="old-branch" onClose={() => {}} onRename={handleRename} />
+		));
+		const input = container.querySelector("input[type='text']") as HTMLInputElement;
+		fireEvent.input(input, { target: { value: "new-branch" } });
+		fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+		fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+		expect(handleRename).not.toHaveBeenCalled();
+	});
+
 	it("calls onRename with old and new name on valid submission", async () => {
 		const handleRename = vi.fn().mockResolvedValue(undefined);
 		const handleClose = vi.fn();

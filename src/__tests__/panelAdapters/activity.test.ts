@@ -18,8 +18,8 @@ function terminal(over: Partial<ActivityTerminalRow> = {}): ActivityTerminalRow 
 	return {
 		id: "t1",
 		name: "shell",
-		shellState: "idle",
-		awaitingInput: null,
+		activity: "idle",
+
 		sessionId: "s1",
 		agentType: "claude",
 		agentIntent: null,
@@ -31,10 +31,7 @@ function terminal(over: Partial<ActivityTerminalRow> = {}): ActivityTerminalRow 
 		lastDataAt: 1000,
 		idleSince: 900,
 		isActive: false,
-		isRateLimited: false,
-		agentState: null,
-		backgroundWork: false,
-		isBusy: false,
+
 		isPromoted: false,
 		subAgentTag: null,
 		...over,
@@ -73,16 +70,16 @@ describe("snapshotToRows row identity", () => {
 	/** `status` is a derived object, so a naive `===` on it would never match and
 	 *  every row would look changed. It has to be compared by value. */
 	it("keeps identity across a re-derived status object", () => {
-		const first = snapshotToRows(snapshot(terminal({ shellState: "busy" })));
-		const second = snapshotToRows(snapshot(terminal({ shellState: "busy" })), first);
+		const first = snapshotToRows(snapshot(terminal({ activity: "busy" })));
+		const second = snapshotToRows(snapshot(terminal({ activity: "busy" })), first);
 
 		expect(first[0].status.label).toBe("Working");
 		expect(second[0]).toBe(first[0]);
 	});
 
 	it("replaces the row when the derived status changes", () => {
-		const first = snapshotToRows(snapshot(terminal({ shellState: "idle" })));
-		const second = snapshotToRows(snapshot(terminal({ shellState: "busy" })), first);
+		const first = snapshotToRows(snapshot(terminal({ activity: "idle" })));
+		const second = snapshotToRows(snapshot(terminal({ activity: "busy" })), first);
 
 		expect(second[0]).not.toBe(first[0]);
 		expect(second[0].status.label).toBe("Working");

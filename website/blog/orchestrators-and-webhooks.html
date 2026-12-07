@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Orchestrators, agents and the outside world — TUICommander Blog</title>
+  <meta name="description" content="An orchestrator can be woken by a worker, a script or any HTTP caller. A silent worker gets a nudge instead of a kill, and the parent decides what happens next." />
+
+  <meta property="og:title" content="Orchestrators, agents and the outside world — TUICommander" />
+  <meta property="og:description" content="An orchestrator can be woken by a worker, a script or any HTTP caller. A silent worker gets a nudge instead of a kill, and the parent decides what happens next." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/orchestrators-and-webhooks.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-09">November 9, 2026</time>
+      <h1>Orchestrators, agents and the outside world</h1>
+      <p class="blog-post-summary">An orchestrator can be woken by a worker, a script or any HTTP caller. A silent worker gets a nudge instead of a kill, and the parent decides what happens next.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>Three gaps in agent-to-agent mail</h2>
+      <p>We covered <a href="/blog/agent-messaging.html">agent messaging</a> and <a href="/blog/cross-agent-orchestration.html">cross-agent orchestration</a> earlier. Once people ran real fan-outs with them, three gaps showed up.</p>
+      <p>First, a coordinator should not be interrupted in the middle of a thought every time a worker reports. Second, a script you start from an agent has no way to tell the agent it finished. Third, a worker that goes quiet leaves you choosing between waiting forever and killing it. This post is about how TUICommander handles each.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Orchestrators keep their inbox</h2>
+      <p>A peer registered as an orchestrator keeps peer results and lifecycle payloads in its inbox instead of having them typed into its terminal. When the orchestrator is idle or completed, it gets one coalesced notice that a message is available and should be read with <code>agent action=inbox</code>.</p>
+      <p>That notice is conservative. Normal mail never injects into or steers an orchestrator that is genuinely busy. The notice only goes out when the shell is idle, the composer is confirmed ready and empty, and no question is active. If the mail would only report child lifecycle events, TUICommander prints them in the notice itself (for example that a child agent is now idle and exited), so no inbox read is needed. An active <code>agent action=wait</code> receives the mail directly and suppresses the notice.</p>
+      <p>When something really cannot wait, <code>urgent</code> mail uses a forced-steer flow: it sends Escape, waits up to ten seconds for a confirmed idle, then submits the full message. A draft, a native question or an idle timeout leaves the message in the inbox and returns <code>delivered=false</code> with the reason.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>A webhook for the outside world</h2>
+      <p>Every managed agent’s launch instructions now tell it that a script it starts can call it back with its data when it ends. The last step of the script posts the result to the agent’s own identity:</p>
+      <pre><code>curl -sS --fail-with-body --unix-socket "$TUIC_SOCKET" --data-binary @result.txt \
+  "http://localhost/agent/webhook/$TUIC_SESSION"</code></pre>
+      <p>The path accepts a peer id, a registered name, a PTY id or a terminal alias, so any process can address any agent the same way. The body arrives as mail from a sender called <code>webhook</code> and wakes the agent like other mail: the terminal only receives a payload-free inbox notice, never the payload itself.</p>
+      <p>Refusals are explicit. An unknown recipient, an empty or non-UTF-8 body, or a disabled <code>agent</code> tool is a 400; a body over 64 KB is a 413; nothing is filed in any of those cases. A reply to <code>webhook</code> is refused, since it is not a peer. With remote access on, a remote caller must be authenticated. On Windows, which has no <code>$TUIC_SOCKET</code>, the instructions use <code>tuic agent send &lt;session&gt; "&lt;result text&gt;"</code> instead.</p>
+      <p>This is what lets a long test run, a CI poller or a deploy script report back without the agent polling it.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>A nudge, not a kill</h2>
+      <p>An agent whose stage is <code>working</code> or <code>queued</code>, with no new output, input, hook event or typed report for 30 awake minutes, is marked stalled. Session and peer inventories report <code>stalled: true</code>, and the tab and sidebar dots switch to the warning color. An idle agent never stalls: it is waiting for its user.</p>
+      <p>A managed worker, one that has a parent, also gets recovery. The worker receives one nudge in its inbox and terminal asking for a progress, <code>BLOCKED</code> or <code>RESULT</code> report. Its parent gets one <code>state_change</code> mail with <code>state: "stalled"</code>, <code>recovery: "nudged_worker"</code> and the command that stops the worker. Recovery never stops the PTY: silence is not proof of a hang, so stopping is the parent’s decision.</p>
+      <p>Several cases are excluded on purpose. Declared waits for you, review or a dependency do not count as silence, nor does a <code>BLOCKED</code> mail to the parent until the parent answers. A worker whose latest mail starts with <code>RESULT</code> gets no nudge; the parent’s notice says <code>recovery: "parent_decides"</code>. Sleep and daemon restarts do not count toward the window.</p>
+      <p>Set <code>TUIC_AGENT_STALL_MINUTES</code> in the daemon environment to change the threshold; <code>0</code> disables alarms and recovery.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Answering from the journal</h2>
+      <p>Reports that land in <a href="/blog/project-progress.html">Project Progress</a> can be answered in place. Reply shares the compact action row with Open Progress, and explicit yes/no questions show Yes and No buttons. You do not need to switch repositories to unblock an agent.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <p>Mail delivery is not proof the model acted on it: <code>interrupt_payload_and_inbox</code> reports a written input, nothing more. Codex has no automatic PTY mail fallback, so <code>register</code> reports <code>mail_wake: "none"</code> for it. The silence alarm covers local managed PTYs; an ACP conversation without a PTY has none yet.</p>
+      <p>The details are in the <a href="https://tuicommander.com/docs/user-guide/agent-teams.html">Agent Teams guide</a>, under inbound webhook and silent managed workers.</p>
+    </div>
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

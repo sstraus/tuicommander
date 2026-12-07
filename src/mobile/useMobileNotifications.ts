@@ -2,7 +2,6 @@ import { type Accessor, createEffect, on, onCleanup } from "solid-js";
 import { notificationManager } from "../notifications";
 import { notificationsStore } from "../stores/notifications";
 import type { SessionInfo } from "./useSessions";
-import { getMobileCompletionAction } from "./utils/mobileCompletionDecision";
 
 const SOUND_KEY = "tuic-mobile-sounds";
 
@@ -10,16 +9,15 @@ interface PrevState {
 	awaiting: boolean;
 	rateLimited: boolean;
 	error: string | undefined;
-	busy: boolean;
-	busySince: number | null;
+	completion: number;
 }
 
 /**
  * Watches session state changes and plays sounds only on the visible Sessions list.
  * Reads the sound-enabled preference from localStorage (shared with SettingsScreen).
  *
- * Completion notifications mirror the desktop logic: require >=5s busy duration,
- * suppress when sub-tasks are active, and defer 10s for agent sessions.
+ * Completion plays once per new backend completion receipt (#3281-3a0d); the
+ * backend owns the threshold, the settle delay and the remote-session mute.
  */
 export function useMobileNotifications(sessions: Accessor<SessionInfo[]>, isSessionsListVisible: Accessor<boolean>) {
 	const canPlaySound = () =>
@@ -37,12 +35,6 @@ export function useMobileNotifications(sessions: Accessor<SessionInfo[]>, isSess
 	const isSilenced = (session: SessionInfo) =>
 		!!session.parent_session && notificationsStore.state.config.silence_remote_completions;
 	const prevStates = new Map<string, PrevState>();
-	const deferredTimers = new Map<string, ReturnType<typeof setTimeout>>();
-
-	onCleanup(() => {
-		for (const timer of deferredTimers.values()) clearTimeout(timer);
-		deferredTimers.clear();
-	});
 
 	createEffect(
 		on(sessions, (current) => {
@@ -54,13 +46,11 @@ export function useMobileNotifications(sessions: Accessor<SessionInfo[]>, isSess
 				if (!state) continue;
 
 				const prev = prevStates.get(s.session_id);
-				const nowBusy = state.shell_state === "busy";
 				const now: PrevState = {
 					awaiting: state.awaiting_input,
 					rateLimited: state.rate_limited,
 					error: state.last_error,
-					busy: nowBusy,
-					busySince: nowBusy ? (prev?.busySince ?? Date.now()) : null,
+					completion: state.completion?.sequence ?? 0,
 				};
 
 				if (prev && audible && !isSilenced(s)) {
@@ -76,54 +66,17 @@ export function useMobileNotifications(sessions: Accessor<SessionInfo[]>, isSess
 					if (!prev.error && now.error) {
 						notificationManager.playError();
 					}
-					// Completion: was busy, now idle — run through decision logic
-					if (prev.busy && !now.busy) {
-						// Cancel any pending deferred completion for this session
-						const existing = deferredTimers.get(s.session_id);
-						if (existing) {
-							clearTimeout(existing);
-							deferredTimers.delete(s.session_id);
-						}
-
-						const busyDurationMs = prev.busySince ? Date.now() - prev.busySince : 0;
-
-						const decision = getMobileCompletionAction({
-							busyDurationMs,
-							activeSubTasks: state.active_sub_tasks ?? 0,
-							awaiting: now.awaiting,
-							error: !!now.error,
-							isAgent: !!state.agent_type,
-						});
-
-						if (decision.action === "fire") {
-							notificationManager.playCompletion();
-						} else if (decision.action === "defer") {
-							deferredTimers.set(
-								s.session_id,
-								setTimeout(() => {
-									deferredTimers.delete(s.session_id);
-									const currentSession = sessions().find((session) => session.session_id === s.session_id);
-									if (canPlaySound() && currentSession && !isSilenced(currentSession))
-										notificationManager.playCompletion();
-								}, decision.delayMs),
-							);
-						}
+					if (now.completion > prev.completion && !state.completion?.muted) {
+						notificationManager.playCompletion();
 					}
 				}
 
 				prevStates.set(s.session_id, now);
 			}
 
-			// Clean up sessions that disappeared — cancel deferred timers too
+			// Forget sessions that disappeared.
 			for (const id of prevStates.keys()) {
-				if (!current.find((s) => s.session_id === id)) {
-					prevStates.delete(id);
-					const timer = deferredTimers.get(id);
-					if (timer) {
-						clearTimeout(timer);
-						deferredTimers.delete(id);
-					}
-				}
+				if (!current.find((s) => s.session_id === id)) prevStates.delete(id);
 			}
 		}),
 	);

@@ -8,7 +8,6 @@ import { nativeBackendStatusReply } from "../fixtures/nativeBackendStatus";
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
 vi.mock("../../stores/modalStack", () => ({ registerModal: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), error: vi.fn() } }));
 
 const plan = {
 	id: "p1",
@@ -40,6 +39,8 @@ let reject = "";
 const transition = vi.fn();
 const states = ["backlog", "ready", "in_progress", "review", "qa", "blocked", "wont_fix", "done"];
 beforeEach(() => {
+	// This subject exercises an explicitly selected plan, not the project-wide landing view.
+	storiesUi.reveal({ project: "/phase-moves", planId: "p1", storyId: null });
 	story = { ...initial };
 	reject = "";
 	transition.mockReset();

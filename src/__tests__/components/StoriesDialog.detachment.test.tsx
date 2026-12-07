@@ -7,7 +7,7 @@ import { registerModal } from "../../stores/modalStack";
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn().mockResolvedValue({ type: "plans", value: [] }) }));
 vi.mock("../../stores/modalStack", () => ({ registerModal: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), error: vi.fn() } }));
+
 vi.mock("../../panelRouter", () => ({ detachPanel: vi.fn(), reattachPanel: vi.fn(), closePanel: vi.fn() }));
 vi.mock("../../transport", () => ({
 	isTauri: () => true,

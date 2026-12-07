@@ -8,6 +8,7 @@ import { visualizer } from "rollup-plugin-visualizer";
 import purgecss from "vite-plugin-purgecss";
 import { Features } from "lightningcss";
 import { backendBuildIdentity } from "./scripts/backend-build-identity.mjs";
+import { acpHmr } from "./scripts/acp-hmr.mjs";
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
@@ -100,6 +101,7 @@ export default defineConfig(async ({ command }) => ({
     // mode just type-checks twice — skip it. Speeds up make dev/preview/build.
     ...(command === "serve"
       ? [
+          acpHmr(),
           devServerIdentity(),
           themeSources(),
           checker({
@@ -154,6 +156,12 @@ export default defineConfig(async ({ command }) => ({
       "@codemirror/view",
       "@codemirror/language",
       "@codemirror/language-data",
+      // The lazy editor must not discover these after the WebView has loaded.
+      "@codemirror/autocomplete",
+      "@codemirror/commands",
+      "@codemirror/search",
+      "@replit/codemirror-css-color-picker",
+      "solid-codemirror",
     ],
   },
   build: {

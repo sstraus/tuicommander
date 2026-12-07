@@ -1,8 +1,4 @@
 //! GitLab service adapter; scheduling and uncertainty remain in the neutral owner.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "012 awaits native host composition")
-)]
 use super::neutral_effects::{EffectObservation, EffectOutcome, EffectPreparation, NeutralEffect};
 use super::neutral_runtime::{NeutralHost, NeutralInvocation, ObservationFuture};
 use crate::workflows::catalog::{ActivityDescriptor, ActivityInstance, HandlerRef};
@@ -143,6 +139,7 @@ impl NeutralHost for GitLabHost {
             resources,
             approval: op.mutation().then(|| self.approval.clone()).flatten(),
             model_tools: None,
+            hold_resources_for_run: false,
         })
     }
     fn invoke_effect(&self, effect: NeutralEffect) -> ObservationFuture {

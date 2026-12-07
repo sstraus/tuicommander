@@ -86,7 +86,7 @@ impl GrokAdapter {
                 .unwrap_or(Value::Null);
             self.known_tools.insert(id.to_owned());
             out.push(json!({
-                "sessionUpdate": "tool_call",
+                "sessionUpdate": "tool_call_update",
                 "toolCallId": id,
                 "title": tool_title(name, &input),
                 "kind": tool_kind(name),
@@ -132,7 +132,7 @@ impl GrokAdapter {
             .unwrap_or_default();
         self.backend_calls += 1;
         Some(json!({
-            "sessionUpdate": "tool_call",
+            "sessionUpdate": "tool_call_update",
             "toolCallId": format!("grok-backend-{}", self.backend_calls),
             "title": titled(tool, query),
             "kind": "fetch",
@@ -159,8 +159,11 @@ fn user_row(row: &Value) -> Vec<Value> {
     if prompt.trim().is_empty() {
         return Vec::new();
     }
+    // The prompt index is the message id: a direct-question capture files one
+    // entry per message and needs a stable key across reads.
     vec![json!({
         "sessionUpdate": "user_message_chunk",
+        "messageId": row.get("prompt_index").map(|i| format!("grok-prompt-{i}")),
         "content": { "type": "text", "text": clean(prompt, MAX_TEXT_CHARS) },
     })]
 }

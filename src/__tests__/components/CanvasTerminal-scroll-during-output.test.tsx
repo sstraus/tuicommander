@@ -1,6 +1,6 @@
 import { render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { VisibleIntersectionObserver } from "../helpers/visibleIntersectionObserver";
+import { installCanvasTerminalFixture } from "../helpers/canvasTerminalFixture";
 
 /**
  * A wheel gesture that is still running when output arrives (#1264-89c8).
@@ -123,28 +123,7 @@ function paintedLines(): string[] {
 }
 
 /** A pane with a real box and a canvas whose every call is a no-op, so cached-row paints run. */
-function layOutPane() {
-	vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
-		new Proxy(
-			{},
-			{
-				get: (_t, prop) =>
-					prop === "measureText" ? () => ({ width: 8, fontBoundingBoxAscent: 10, fontBoundingBoxDescent: 3 }) : vi.fn(),
-			},
-		) as unknown as CanvasRenderingContext2D,
-	);
-	vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-		width: 800,
-		height: 1000,
-		top: 0,
-		left: 0,
-		right: 800,
-		bottom: 1000,
-		x: 0,
-		y: 0,
-		toJSON: () => ({}),
-	});
-}
+function layOutPane() {}
 
 /** Text of the rows a paint call drew, by viewport row; rows it had no cached row for are absent. */
 function rowsOf(rows: Map<number, { codepoints: Uint32Array }>): Map<number, string> {
@@ -189,24 +168,7 @@ describe("CanvasTerminal scroll gesture during output", () => {
 		invoke.mockClear();
 		frameOrigins.length = 0;
 		frameSink.current = null;
-		Object.defineProperty(document, "fonts", {
-			configurable: true,
-			value: { load: () => Promise.resolve([]), ready: Promise.resolve() },
-		});
-		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
-			clearRect: vi.fn(),
-			setTransform: vi.fn(),
-			fillRect: vi.fn(),
-			measureText: () => ({ width: 8 }),
-		} as unknown as CanvasRenderingContext2D);
-		vi.stubGlobal(
-			"ResizeObserver",
-			class {
-				observe() {}
-				disconnect() {}
-			},
-		);
-		vi.stubGlobal("IntersectionObserver", VisibleIntersectionObserver);
+		installCanvasTerminalFixture({ cellWidth: 8, box: { width: 800, height: 1000 } });
 	});
 
 	afterEach(() => {

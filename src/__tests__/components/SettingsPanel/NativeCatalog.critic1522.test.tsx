@@ -1,9 +1,6 @@
 import { fireEvent, render, within } from "@solidjs/testing-library";
 import { afterEach, expect, it, vi } from "vitest";
 
-vi.mock("../../../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() },
-}));
 vi.mock("../../../transport", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../../../transport")>()),
 	rpc: vi.fn(),

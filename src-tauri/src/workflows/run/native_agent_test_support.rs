@@ -44,7 +44,7 @@ pub(super) fn role_run_custom(
     let handlers = f.host.registry().available_handlers();
     let descriptor = super::native_agent::descriptor(runtime).unwrap();
     let template = f.start("workspace.pin", json!({}));
-    let mut definition = template.publication.definition;
+    let mut definition = template.publication.definition.clone();
     definition.inputs = descriptor.inputs.clone();
     definition.subject = descriptor.subject.clone();
     definition.outputs = descriptor.outputs.clone();

@@ -1,9 +1,6 @@
 import { fireEvent, render, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../../../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() },
-}));
 // Only `rpc` is replaced: `invoke` (the config defaults) needs the real
 // `isTauri` and connection resolver to reach the Tauri mock.
 vi.mock("../../../transport", async (importOriginal) => ({

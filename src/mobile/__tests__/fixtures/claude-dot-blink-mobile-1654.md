@@ -43,7 +43,7 @@ was added after RED; the original body-coordinate assertion supplies RED evidenc
 Both runs used Chromium with the mac-safari profile/device emulation, and
 navigator.webdriver was undefined. Safari UA strings do not make this WebKit:
 maxTouchPoints was zero. Actual iPhone/iPad Safari PWA font and touch checks are
-tracked in to-test.md; browser evidence does not claim them.
+tracked in stories/artifacts/3335-c85f/manual-checks.md; browser evidence does not claim them.
 
 ## Critic follow-up
 
@@ -76,4 +76,4 @@ and requires the local browser wrapper. It is not a portable CI browser path.
 No new browser framework or CI dependency was introduced. Native grid replay and
 the existing targeted mobile unit/component tests remain normal-suite coverage;
 they do not establish real browser geometry. Actual Safari PWA checks also remain
-separate in to-test.md.
+separate in stories/artifacts/3335-c85f/manual-checks.md.

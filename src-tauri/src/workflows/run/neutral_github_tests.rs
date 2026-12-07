@@ -164,7 +164,7 @@ async fn github_source_refuses_missing_installed_catalog_before_network() {
         .unwrap()
         .execute(
             "VACUUM INTO ?1",
-            [f._dir.path().join("workflows.sqlite3").to_str().unwrap()],
+            [f._dir.path().join(crate::db::TUIC_DB).to_str().unwrap()],
         )
         .unwrap();
     let _config = crate::config::set_config_dir_override(f._dir.path().to_path_buf());
@@ -175,9 +175,13 @@ async fn github_source_refuses_missing_installed_catalog_before_network() {
     assert_eq!(persisted.len(), 1);
     assert!(persisted[0].enabled);
     let state = crate::state::tests_support::make_test_app_state();
-    let error =
-        crate::workflows::github_poll::observe(&state, "/unregistered", GithubResource::Issue)
-            .await
-            .unwrap_err();
+    let error = crate::workflows::github_poll::observe(
+        &state,
+        "/unregistered",
+        GithubResource::Issue,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(error.contains("catalog not installed"), "{error}");
 }
