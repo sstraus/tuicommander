@@ -22,6 +22,8 @@ export interface ContextMenuProps {
 	x: number;
 	y: number;
 	visible: boolean;
+	/** Dismiss on an outside context-menu request, even without mousedown. */
+	closeOnOutsideContextMenu?: boolean;
 	onClose: () => void;
 }
 
@@ -218,10 +220,13 @@ export const ContextMenu: Component<ContextMenuProps> = (props) => {
 
 		document.addEventListener("keydown", handleKeydown);
 		document.addEventListener("mousedown", handleClickOutside);
+		// Capture so the old menu closes before the target opens its own.
+		if (props.closeOnOutsideContextMenu) document.addEventListener("contextmenu", handleClickOutside, true);
 
 		onCleanup(() => {
 			document.removeEventListener("keydown", handleKeydown);
 			document.removeEventListener("mousedown", handleClickOutside);
+			document.removeEventListener("contextmenu", handleClickOutside, true);
 		});
 	});
 

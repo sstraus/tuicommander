@@ -1,7 +1,7 @@
 //! Owned MCP/SQLite/file boundary tests; no provider continuation claim.
 use super::super::super::neutral_model_mcp::ModelMcpHost;
 use super::*;
-use crate::acp::{AcpMcpOrigin, McpOverAcpHost};
+use crate::acp::{AcpMcpOrigin, McpBridgeHost};
 use std::task::{Context, Poll};
 
 fn channel(host: &ModelMcpHost, call: &ModelToolCall) -> (String, AcpMcpOrigin) {

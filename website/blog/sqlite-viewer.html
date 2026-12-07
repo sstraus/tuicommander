@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Open a SQLite database in a tab — TUICommander Blog</title>
+  <meta name="description" content="Click a .db or .sqlite file in the File Browser and browse its tables, run read-only queries and read query plans in a tab. The engine ships inside the plugin and nothing leaves your machine." />
+
+  <meta property="og:title" content="Open a SQLite database in a tab — TUICommander" />
+  <meta property="og:description" content="Click a .db or .sqlite file in the File Browser and browse its tables, run read-only queries and read query plans in a tab. The engine ships inside the plugin and nothing leaves your machine." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/sqlite-viewer.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-01">November 1, 2026</time>
+      <h1>Open a SQLite database in a tab</h1>
+      <p class="blog-post-summary">Click a .db or .sqlite file in the File Browser and browse its tables, run read-only queries and read query plans in a tab. The engine ships inside the plugin and nothing leaves your machine.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>The file your agent keeps talking about</h2>
+      <p>Agents leave SQLite files everywhere: an app’s local store, a test fixture, a cache. When one says “the row is missing”, you want to look. Usually that means a second tool, or a <code>sqlite3</code> shell and a pile of <code>SELECT *</code> output in the very terminal you were reading.</p>
+      <p>The <strong>SQLite Viewer</strong> plugin opens the file in a tab, next to the terminals and the diffs you are already looking at.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Opening a database</h2>
+      <p>Install <strong>SQLite Viewer</strong> from the plugin registry (Settings &gt; Plugins &gt; Browse). It claims <code>.db</code>, <code>.sqlite</code>, <code>.sqlite3</code>, <code>.db3</code> and <code>.s3db</code> files, so opening one from the File Browser gives you the viewer tab.</p>
+      <p>You get tables, views, columns and indexes. Rows are paged with native SQL <code>COUNT</code>, <code>LIMIT</code> and <code>OFFSET</code>, so only the current page (50, 100 or 250 rows) is rendered. Headers sort. Each column has a contains filter. A button copies the current result as CSV.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Queries and query plans</h2>
+      <p>Custom SQL runs one statement at a time with <code>PRAGMA query_only=ON</code>, and returns at most 500 rows. The query box can never change your data.</p>
+      <p>When a query is slow, the viewer draws the <code>EXPLAIN QUERY PLAN</code> output as a visual plan, so you can see whether an index is used. You can inspect the indexes themselves in the same tab.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Editing, on purpose</h2>
+      <p>Editing is explicit. Turn on edit mode for a table that has a primary key, double-click a non-key scalar cell, change it, then save. The save exports the database and replaces the source file through the host’s bounded atomic write, so a failed write does not leave a half-written file. Custom SQL stays read-only. Unsaved edits are discarded when you close the tab.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Offline, and contained</h2>
+      <p>The plugin ships <code>sql.js</code> 1.14.1 and its WebAssembly binary. It makes no network request and needs no system SQLite. The engine and the database live inside the panel and are released when you close the tab. Its capabilities are file preview, panel, and file read and write; nothing else.</p>
+      <p>Building it also gave the generic plugin API something new: bounded binary reads and writes, <code>ArrayBuffer</code> transfer to a panel, and the standard MIME type for <code>.wasm</code> assets. Other plugins can use them. Binary reads keep the 10 MiB default, and an explicit budget goes up to 512 MiB.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <ul>
+        <li>Maximum database size is 256 MiB.</li>
+        <li>The viewer shows up to 200 columns and 500 characters per cell.</li>
+        <li>WAL and journal sidecar files are not replayed, so a database being written by a running app may look stale.</li>
+        <li>Encrypted SQLCipher files are detected and reported, but the bundled engine cannot open them.</li>
+      </ul>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Browse the registry in Settings &gt; Plugins, install SQLite Viewer, and open any database from the File Browser. How plugins are installed and what their capabilities mean is in the <a href="https://tuicommander.com/docs/user-guide/plugins.html">plugins guide</a>, and the <a href="/blog/plugin-system.html">plugin system post</a> explains the model.</p>
+    </div>
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

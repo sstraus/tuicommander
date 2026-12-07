@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import {
-	BACKEND_FRAME_ABANDON_MS,
-	createHiddenAckThrottle,
-	HIDDEN_ACK_INTERVAL_MS,
-} from "../components/Terminal/canvasTerminalUtils";
+import { createHiddenAckThrottle, HIDDEN_ACK_INTERVAL_MS } from "../components/Terminal/canvasTerminalUtils";
+
+/**
+ * The backend abandons an unacked frame after this long (`MAX_IN_FLIGHT_MS` in
+ * `src-tauri/src/pty.rs`). Mirrored here only so the margin below is arithmetic
+ * a reader can check, not a number two files apart that happen to agree.
+ */
+const BACKEND_FRAME_ABANDON_MS = 500;
 
 describe("hidden ack interval", () => {
 	// The regression this file exists for: a hidden tab acks on a main-thread

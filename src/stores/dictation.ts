@@ -982,8 +982,8 @@ function createDictationStore() {
 
 		/** Set the selected model and persist to config */
 		async setModel(name: string): Promise<void> {
+			// saveConfig updates selectedModel itself, and only after the save succeeded.
 			await actions.saveConfig({ model: name });
-			setState("selectedModel", name);
 		},
 
 		/** Delete a downloaded model and refresh the model list */

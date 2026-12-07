@@ -36,6 +36,9 @@ vi.mock("../../stores/repoSettings", () => ({
 vi.mock("../../stores/repositories", () => ({
 	repositoriesStore: {
 		get: mockGet,
+		setWorkspace: (repoPath: string, id: string, patch: Record<string, unknown>) => {
+			Object.assign(mockGet(repoPath)?.workspaces[id] ?? {}, patch);
+		},
 		bumpRevision: mockBumpRevision,
 		bumpGitRevision: mockBumpGitRevision,
 		// The real seam: scan the mocked repo's workspaces for one on that branch.
@@ -50,21 +53,17 @@ vi.mock("../../stores/repositories", () => ({
 	},
 }));
 
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: {
-		info: vi.fn(),
-		warn: vi.fn(),
-		error: vi.fn(),
-		debug: vi.fn(),
-	},
-}));
-
 import { AUTO_DELETE_RETRY_DELAYS_MS, useAutoDeleteBranch } from "../../hooks/useAutoDeleteBranch";
 import { keptCheckoutsStore } from "../../stores/keptCheckouts";
 
 /** Backend get_workspace_lifecycle payload for a merged, clean, bound checkout. */
 function lifecycle(overrides: Record<string, unknown> = {}) {
 	return {
+		cleanup_decision: {
+			eligible: true,
+			reason: "merged",
+			detail: "Backend cleanup verdict",
+		},
 		dirty_files: 0,
 		untracked_files: 0,
 		live_sessions: [],
@@ -93,9 +92,14 @@ function getCapturedCallback(): (
 describe("useAutoDeleteBranch", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
-		mockInvoke.mockImplementation((cmd: string) =>
-			Promise.resolve(cmd === "get_workspace_lifecycle" ? lifecycle() : undefined),
-		);
+		let backendKept = false;
+		mockInvoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+			if (cmd === "workspace_cleanup_keep") {
+				if (typeof args?.kept === "boolean") backendKept = args.kept;
+				return Promise.resolve(backendKept);
+			}
+			return Promise.resolve(cmd === "get_workspace_lifecycle" ? lifecycle() : undefined);
+		});
 		mockConfirm.mockResolvedValue(true);
 		mockGetEffective.mockReturnValue({ autoDeleteOnPrClose: "off" });
 		mockGet.mockReturnValue({
@@ -109,12 +113,11 @@ describe("useAutoDeleteBranch", () => {
 		vi.restoreAllMocks();
 	});
 
-	let controls: ReturnType<typeof useAutoDeleteBranch> | undefined;
 	function setup(): (() => void) | undefined {
 		let dispose: (() => void) | undefined;
 		createRoot((d) => {
 			dispose = d;
-			controls = useAutoDeleteBranch({ confirm: mockConfirm, setStatusInfo: mockSetStatusInfo });
+			useAutoDeleteBranch({ confirm: mockConfirm, setStatusInfo: mockSetStatusInfo });
 		});
 		return dispose;
 	}
@@ -162,6 +165,7 @@ describe("useAutoDeleteBranch", () => {
 				repoPath: "/repo1",
 				branchName: "feature/x",
 				workspaceId: "feature/x",
+				automatic: true,
 			});
 		});
 
@@ -180,6 +184,7 @@ describe("useAutoDeleteBranch", () => {
 				repoPath: "/repo1",
 				branchName: "feature/x",
 				workspaceId: "workspace-42",
+				automatic: true,
 			});
 		});
 		dispose?.();
@@ -191,8 +196,9 @@ describe("useAutoDeleteBranch", () => {
 			if (cmd === "get_workspace_lifecycle") {
 				return Promise.resolve(
 					lifecycle({
-						live_sessions: [{ session_id: "pty-1", name: "Codex: gate work" }],
-						warnings: ["Live session: Codex: gate work"],
+						live_sessions: [{ session_id: "pty-1", name: "Agent: gate work" }],
+						cleanup_decision: { eligible: false, reason: "safety-blocked", detail: "Live session" },
+						warnings: ["Live session: Agent: gate work"],
 					}),
 				);
 			}
@@ -214,7 +220,13 @@ describe("useAutoDeleteBranch", () => {
 		mockGetEffective.mockReturnValue({ autoDeleteOnPrClose: "auto" });
 		mockInvoke.mockImplementation((cmd: string) => {
 			if (cmd === "get_workspace_lifecycle")
-				return Promise.resolve(lifecycle({ dirty_files: 1, warnings: ["1 uncommitted file"] }));
+				return Promise.resolve(
+					lifecycle({
+						dirty_files: 1,
+						warnings: ["1 uncommitted file"],
+						cleanup_decision: { eligible: false, reason: "safety-blocked", detail: "1 uncommitted file" },
+					}),
+				);
 			return Promise.resolve(undefined);
 		});
 		const dispose = setup();
@@ -256,6 +268,7 @@ describe("useAutoDeleteBranch", () => {
 			repoPath: "/repo1",
 			branchName: "feature/x",
 			workspaceId: "feature/x",
+			automatic: true,
 		});
 		dispose?.();
 	});
@@ -339,7 +352,14 @@ describe("useAutoDeleteBranch", () => {
 	it("keeps the checkout of a closed-unmerged PR in auto mode", async () => {
 		mockGetEffective.mockReturnValue({ autoDeleteOnPrClose: "auto" });
 		mockInvoke.mockImplementation((cmd: string) =>
-			Promise.resolve(cmd === "get_workspace_lifecycle" ? lifecycle({ commit_status: "unmerged" }) : undefined),
+			Promise.resolve(
+				cmd === "get_workspace_lifecycle"
+					? lifecycle({
+							commit_status: "unmerged",
+							cleanup_decision: { eligible: false, reason: "unmerged", detail: "Unmerged work" },
+						})
+					: undefined,
+			),
 		);
 		const dispose = setup();
 		getCapturedCallback()("/repo1", "feature/x", 42, "closed");
@@ -348,11 +368,19 @@ describe("useAutoDeleteBranch", () => {
 		dispose?.();
 	});
 
-	// catches: a deletion issued from a proof that names no tip/base/source.
-	it("keeps work whose proof is incomplete", async () => {
+	// catches: a deletion issued from a proof that names no tip/base/source. The backend
+	// owns that verdict (worktree_policy::cleanup_decision); the client must honour it.
+	it("honors a backend refusal despite apparently safe local metadata", async () => {
 		mockGetEffective.mockReturnValue({ autoDeleteOnPrClose: "auto" });
+		const incomplete = lifecycle({
+			cleanup_decision: {
+				eligible: false,
+				reason: "uncertain",
+				detail: "completion proof cannot bind the checkout state",
+			},
+		});
 		mockInvoke.mockImplementation((cmd: string) =>
-			Promise.resolve(cmd === "get_workspace_lifecycle" ? lifecycle({ tip: undefined }) : undefined),
+			Promise.resolve(cmd === "get_workspace_lifecycle" ? incomplete : undefined),
 		);
 		vi.useFakeTimers();
 		const dispose = setup();
@@ -507,7 +535,7 @@ describe("useAutoDeleteBranch", () => {
 		await Promise.resolve();
 		expect(mockConfirm).toHaveBeenCalledTimes(1);
 
-		controls?.resetKeep("/repo1", 42);
+		await keptCheckoutsStore.reset("/repo1", "feature/x");
 		cb("/repo1", "feature/x", 42, "merged");
 		await vi.waitFor(() => expect(mockConfirm).toHaveBeenCalledTimes(2));
 		dispose?.();
@@ -538,7 +566,7 @@ describe("useAutoDeleteBranch", () => {
 		cb("/repo1", "feature/x", 42, "merged");
 		await vi.waitFor(() => expect(keptCheckoutsStore.isKept("/repo1", "feature/x")).toBe(true));
 
-		keptCheckoutsStore.reset("/repo1", "feature/x");
+		await keptCheckoutsStore.reset("/repo1", "feature/x");
 		expect(keptCheckoutsStore.isKept("/repo1", "feature/x")).toBe(false);
 		cb("/repo1", "feature/x", 42, "merged");
 		await vi.waitFor(() => expect(mockConfirm).toHaveBeenCalledTimes(2));

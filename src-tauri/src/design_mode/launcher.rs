@@ -193,6 +193,25 @@ pub(crate) async fn launch(
     choice: Option<&str>,
     url: Option<&str>,
 ) -> Result<Value, String> {
+    launch_with_discovery(
+        state,
+        repo,
+        session,
+        choice,
+        url,
+        super::discovery::discover(state, repo, Some(session)),
+    )
+    .await
+}
+
+async fn launch_with_discovery(
+    state: &Arc<AppState>,
+    repo: &Path,
+    session: &str,
+    choice: Option<&str>,
+    url: Option<&str>,
+    discovery: impl std::future::Future<Output = Result<Value, String>>,
+) -> Result<Value, String> {
     validate_url(url)?;
     let (kind, executable) = browser(choice)?;
     let profile = super::browser::profile_dir(repo).join(&kind);
@@ -226,7 +245,7 @@ pub(crate) async fn launch(
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    let discovery = super::discovery::discover(state, repo, Some(session)).await;
+    let discovery = discovery.await;
     let selected = discovery
         .as_ref()
         .ok()

@@ -1,6 +1,6 @@
 import { render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { VisibleIntersectionObserver } from "../helpers/visibleIntersectionObserver";
+import { installCanvasTerminalFixture } from "../helpers/canvasTerminalFixture";
 
 /**
  * The wheel forwarded to an app that reports the mouse (Claude Code, vim, lazygit).
@@ -100,40 +100,7 @@ describe("CanvasTerminal wheel forwarded to a mouse-reporting app", () => {
 		invoke.mockReset();
 		invoke.mockResolvedValue(null);
 		frameSink.current = null;
-		Object.defineProperty(document, "fonts", {
-			configurable: true,
-			value: { load: () => Promise.resolve([]), ready: Promise.resolve() },
-		});
-		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
-			new Proxy(
-				{},
-				{
-					get: (_t, prop) =>
-						prop === "measureText"
-							? () => ({ width: 8, fontBoundingBoxAscent: 10, fontBoundingBoxDescent: 3 })
-							: vi.fn(),
-				},
-			) as unknown as CanvasRenderingContext2D,
-		);
-		vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-			width: 800,
-			height: 1000,
-			top: 0,
-			left: 0,
-			right: 800,
-			bottom: 1000,
-			x: 0,
-			y: 0,
-			toJSON: () => ({}),
-		});
-		vi.stubGlobal(
-			"ResizeObserver",
-			class {
-				observe() {}
-				disconnect() {}
-			},
-		);
-		vi.stubGlobal("IntersectionObserver", VisibleIntersectionObserver);
+		installCanvasTerminalFixture({ cellWidth: 8, box: { width: 800, height: 1000 } });
 	});
 
 	afterEach(() => {

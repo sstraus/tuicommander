@@ -42,6 +42,15 @@ describe("CommandPalette keyboard navigation", () => {
 		expect(commandPaletteStore.state.isOpen).toBe(false);
 	});
 
+	// Catches: the Enter that commits an IME composition running the selected action (review #98).
+	it("Enter during an IME composition does not execute an action", async () => {
+		await openWith();
+		fireEvent.keyDown(document, { key: "Enter", isComposing: true });
+		fireEvent.keyDown(document, { key: "Enter", keyCode: 229 });
+		expect(actions[0].execute as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
+		expect(commandPaletteStore.state.isOpen).toBe(true);
+	});
+
 	it("ArrowDown moves the selection before Enter executes", async () => {
 		await openWith();
 		fireEvent.keyDown(document, { key: "ArrowDown" }); // 0 → 1 (Beta)

@@ -18,6 +18,7 @@ export interface QuotaWindow {
 }
 export interface QuotaView {
 	key: SubscriptionKey;
+	retry_warning?: boolean;
 	session_ids?: string[];
 	snapshot: {
 		detail?: { provider: "claude" | "codex" | "grok"; observed_at_ms: number; response: unknown };
@@ -48,6 +49,26 @@ let changedViews = new Set<string>();
 let bindingVersions = new Map<string, number>();
 
 export const providerQuotaStore = {
+	overview(sessionId?: string, agent?: string): { view: QuotaView; active: boolean }[] {
+		const active = sessionId && agent ? this.viewForAgent(sessionId, agent)?.key : null;
+		const activeId = active && keyId(active);
+		const rows = new Map<string, { view: QuotaView; active: boolean }>();
+		for (const view of Object.values(views())) {
+			const id = keyId(view.key);
+			const codex =
+				view.key.provider === "openai-codex" || (view.key.owner === "ego" && view.key.provider === "openai");
+			const account = codex && view.snapshot?.account;
+			const group = account ? `codex:${account}` : id;
+			const previous = rows.get(group);
+			const prefer =
+				!previous ||
+				(view.state === "fresh" && previous.view.state !== "fresh") ||
+				((view.state === "fresh") === (previous.view.state === "fresh") &&
+					(view.snapshot?.observed_at_ms ?? 0) > (previous.view.snapshot?.observed_at_ms ?? 0));
+			rows.set(group, { view: prefer ? view : previous.view, active: id === activeId || previous?.active === true });
+		}
+		return [...rows.values()];
+	},
 	binding(sessionId: string): SubscriptionKey | null {
 		return bindings()[sessionId] ?? null;
 	},

@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Your agents on Telegram — TUICommander Blog</title>
+  <meta name="description" content="Message an agent from Telegram and watch the answer stream back, with reactions that show it was received and is being worked on. It runs in the desktop app or the headless daemon, and a Stop button halts the turn." />
+
+  <meta property="og:title" content="Your agents on Telegram — TUICommander" />
+  <meta property="og:description" content="Message an agent from Telegram and watch the answer stream back, with reactions that show it was received and is being worked on. It runs in the desktop app or the headless daemon, and a Stop button halts the turn." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/telegram-agents.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-21">November 21, 2026</time>
+      <h1>Your agents on Telegram</h1>
+      <p class="blog-post-summary">Message an agent from Telegram and watch the answer stream back, with reactions that show it was received and is being worked on. It runs in the desktop app or the headless daemon, and a Stop button halts the turn.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>When the agent is on the Mac and you are not</h2>
+      <p>You start a task, leave, and want to nudge it or read its answer. We added a Telegram channel: allowlisted phone text reaches an agent, and its replies come back to the chat.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Set it up</h2>
+      <p>In <strong>Settings → Telegram</strong>, paste the BotFather token and select <strong>Save and check bot</strong>. TUICommander stores it as <code>bot.token</code> with owner-only permissions and never reads it back. Enable Telegram, select <strong>Link chat</strong>, and send the displayed six-character code to the bot within ten minutes. The code works once. You can also add a positive private chat ID. Unauthorized text gets no reply.</p>
+      <p>Setup lives in desktop Settings, on the machine running the desktop app or the headless <code>tuic-remote</code> daemon (see <a href="/blog/tuic-remote.html">the daemon post</a>). Both share one polling owner on that machine.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Who answers</h2>
+      <p>An agent opts in by calling the <code>telegram</code> tool with <code>{"action":"register"}</code>. Registration is in memory and ends with the agent or MCP session, so after a restart, ask the coordinator to register again. With no registered agent, a message reaches the latest-connected live AI Chat. With neither, the bot says no agent is registered.</p>
+      <p>Other agents can send to Telegram without taking over inbound messages. Their messages carry the session name and address, and are limited to one send per 30 seconds. Reply selects a unique live sender.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>See that it is working</h2>
+      <p>Reactions show the state: 👀 received, 👨‍💻 working, 🤔 waiting, 👍 answered, 👎 failed. An ephemeral draft streams the answer while work continues, and the final reply replaces it. For AI Chat, thought chunks and tool arguments are not streamed. A permission prompt shows the waiting reaction and asks you to answer in TUICommander; a preview is never approval.</p>
+      <p>Choices arrive as buttons, and a <strong>Stop</strong> action interrupts only the turn it is bound to. If a turn woken by peer mail ends without an explicit final reply, TUICommander sends the settled assistant text once. A failed turn sends one safe stopped notice.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Checking what happened</h2>
+      <p><strong>Recent messages</strong> in Settings lists the last 20 events, newest first, with direction, kind, outcome and a preview of at most 60 characters. Codes, tokens and unauthorized text are redacted. It stays in memory and clears on restart.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>When nothing answers</h2>
+      <p>Queue and no-reply notices are sent at ten minutes and at sixty seconds after the agent reads your message, respectively. Restart keeps no request history. If the agent that registered has exited, replies fall back with the agent’s name and TUIC address preserved, so you can see which session answered and which target is unavailable.</p>
+      <p>Settings also shows who owns polling: this app, <code>tuic-remote</code>, or another desktop owner. The desktop app starts the same adapter at boot, and its lock prevents a second local poller; a standby takes over when the owner exits.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <p>Registration and the message log are not persisted. Status lines in the draft are Italian. If sending the link confirmation fails, the chat stays linked. For the phone workflows that need richer screens, use <a href="/blog/phone-app-grew-up.html">the mobile app</a>.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Start with <strong>Settings → Telegram</strong>. For AI Chat behaviour, read the Telegram section of the <a href="https://tuicommander.com/docs/user-guide/ai-chat.html">AI Chat guide</a>.</p>
+    </div>
+
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

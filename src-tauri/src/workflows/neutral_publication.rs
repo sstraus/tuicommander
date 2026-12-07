@@ -2,12 +2,6 @@
 //! Exact same-project subflow publications are pinned transitively. External
 //! prompt assets, execution, and authority remain outside this contract.
 
-// DEFERRED (2026-11-10) — contract entry points await the 004-2809 runtime consumer.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "002-eeb6 contract; first consumer 004-2809")
-)]
-
 use super::WorkflowStore;
 use super::catalog::{
     ActivityDescriptor, ActivityInstance, CatalogClosure, HandlerRef, ObjectSchema, ReusableTarget,
@@ -20,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type ResolvedValues = (BTreeMap<String, Value>, Option<BTreeMap<String, Value>>);
 
-pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS neutral_workflow_publications (
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS neutral_workflow_publications (
     project TEXT NOT NULL,
     id TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK(revision > 0),
@@ -69,6 +63,9 @@ pub(crate) struct NeutralDefinition {
     pub loops: BTreeMap<String, super::loop_data::LoopContract>,
     pub forks: BTreeMap<String, super::fork_scope::ForkContract>,
     pub output_bindings: super::data_binding::InputBindings,
+    /// Complete return bindings for selected end node IDs; otherwise use the root bindings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub end_output_bindings: BTreeMap<String, super::data_binding::InputBindings>,
     pub subflows: Vec<PublicationRef>,
 }
 
@@ -87,6 +84,7 @@ pub(crate) struct NeutralPublication {
 impl NeutralPublication {
     /// The root identity plus the stored, verified descendant identities.
     /// A content hash is not a signature or dispatch authority.
+    #[cfg(test)]
     pub(crate) fn closure_pins(&self) -> Result<BTreeSet<PublicationPin>, String> {
         let mut pins = self.subflow_pins.clone();
         pins.insert(PublicationPin {
@@ -204,14 +202,37 @@ impl NeutralDefinition {
                 }
             }
         }
-        super::data_binding::validate_bindings(
-            &self.output_bindings,
-            &self.inputs,
-            &outputs,
-            &self.outputs,
-            usize::MAX,
-            &scopes,
-        )?;
+        use super::neutral_control::ControlNode;
+        let validate_return = |bindings| {
+            super::data_binding::validate_bindings(
+                bindings,
+                &self.inputs,
+                &outputs,
+                &self.outputs,
+                usize::MAX,
+                &scopes,
+            )
+        };
+        for id in self.end_output_bindings.keys() {
+            if !matches!(self.control.nodes.get(id), Some(ControlNode::End { .. })) {
+                return Err(format!(
+                    "end output bindings target {id} is not an end node"
+                ));
+            }
+        }
+        // A definition may bind all its returns at ends. Check the root map if
+        // it is explicitly supplied or if any end uses it as the fallback.
+        if !self.output_bindings.is_empty()
+            || self.control.nodes.iter().any(|(id, node)| {
+                matches!(node, ControlNode::End { .. })
+                    && !self.end_output_bindings.contains_key(id)
+            })
+        {
+            validate_return(&self.output_bindings)?;
+        }
+        for (id, bindings) in &self.end_output_bindings {
+            validate_return(bindings).map_err(|e| format!("end output bindings at {id}: {e}"))?;
+        }
         // Unbound, unscoped activities retain the inherited root-field-name
         // identity-input compatibility. Only declared bindings prove explicit mapping.
         let targets: BTreeSet<_> = self
@@ -307,12 +328,15 @@ impl NeutralDefinition {
     /// Provenance remains data; it is not inherited dispatch authority.
     pub(crate) fn resolve_outputs(
         &self,
+        end: &str,
         workflow: &BTreeMap<String, super::data_binding::Datum>,
         outputs: &BTreeMap<usize, BTreeMap<String, super::data_binding::Datum>>,
         scopes: &super::scope_data::ScopeValues,
     ) -> Result<super::data_binding::ResolvedInputs, String> {
         super::data_binding::resolve_bindings(
-            &self.output_bindings,
+            self.end_output_bindings
+                .get(end)
+                .unwrap_or(&self.output_bindings),
             workflow,
             outputs,
             &self.outputs,
@@ -347,6 +371,7 @@ impl WorkflowStore {
     /// Create with expected revision 0; update with the current latest revision.
     /// Each successful call inserts an immutable new revision. The catalog and
     /// handler inventory only establish pin consistency, not permission.
+    #[cfg(test)]
     pub(crate) fn save_neutral_publication(
         &self,
         project: &str,

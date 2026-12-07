@@ -20,6 +20,7 @@ import {
 	maskTweakCommentSyntax,
 	parseInlineTweakComments,
 	parseTweakComments,
+	TASK_ITEM_PATTERN,
 } from "../../utils/tweakComments";
 import { applyTweakDomHighlights } from "../../utils/tweakDomHighlight";
 import { filePathRegex, isWholeFilePath } from "../Terminal/linkProvider";
@@ -226,25 +227,35 @@ function buildCheckboxLineMap(source: string): CheckboxSite[] {
 			continue;
 		}
 		if (inFence) continue;
-		const m = /^(\s*[-*+]\s+)\[([ xX~])\]/.exec(lines[i]);
+		const m = TASK_ITEM_PATTERN.exec(lines[i]);
 		if (m) map.push({ line: i, col: m[1].length, mark: normalizeMark(m[2]) });
 	}
 	return map;
 }
 
 /**
- * Find whole-cell checkboxes in GFM tables.
+ * A checkbox inside a table cell: at the start of the cell (`[x] fix — done`),
+ * or after an option separator (`[ ] fix · [ ] story · [ ] skip`), and followed
+ * by whitespace or the end of the cell. The cell must have code spans masked.
+ * A `[x]` in the middle of a sentence ("change [ ] to [x]") does not match.
+ */
+const TABLE_CHECKBOX_RE = /(^\s*|[·•,;/]\s+)\[([ xX~])\](?=\s|$)/g;
+
+/** Replace each inline code span with spaces of the same length. */
+function maskCodeSpans(text: string): string {
+	return text.replace(/(`+)[^`][\s\S]*?\1/g, (span) => " ".repeat(span.length));
+}
+
+/**
+ * Find checkboxes in GFM table cells (see `TABLE_CHECKBOX_RE`).
  *
  * A task list is a *list item* extension, so marked never emits an `<input>` for
- * a `| [x] |` cell — the text stays literal. We locate those cells in the source
- * and inject the input ourselves (step 6 in `renderMarkdownSegment`).
+ * a `| [x] |` cell — the text stays literal. We locate those marks in the source,
+ * replace each with an indexed sentinel before parsing, and swap the sentinels
+ * for inputs afterwards (step 6 in `renderMarkdownSegment`).
  *
- * Only a cell whose ENTIRE content is a checkbox counts. That is what keeps a
- * sentence like "change `[ ]` to `[x]`" — or any `[x]` inside a prose cell —
- * from sprouting checkboxes nobody asked for.
- *
- * The column matters: one row can hold several checkbox cells, so the line alone
- * cannot address the one that was clicked.
+ * The column matters: one row, and one cell, can hold several checkboxes, so the
+ * line alone cannot address the one that was clicked.
  */
 function buildTableCheckboxMap(source: string): CheckboxSite[] {
 	const lines = source.split("\n");
@@ -265,14 +276,31 @@ function buildTableCheckboxMap(source: string): CheckboxSite[] {
 		for (let c = 0; c < line.length; c++) {
 			if (line[c] !== "|" || line[c - 1] === "\\") continue;
 			if (start >= 0) {
-				const cell = line.slice(start, c);
-				const m = /^\s*\[([ xX~])\]\s*$/.exec(cell);
-				if (m) sites.push({ line: i, col: start + cell.indexOf("["), mark: normalizeMark(m[1]) });
+				const cell = maskCodeSpans(line.slice(start, c));
+				for (const m of cell.matchAll(TABLE_CHECKBOX_RE)) {
+					sites.push({ line: i, col: start + m.index + m[1].length, mark: normalizeMark(m[2]) });
+				}
 			}
 			start = c + 1;
 		}
 	}
 	return sites;
+}
+
+/** Private-use delimiters around a table checkbox's map index; marked passes them through as text. */
+const TABLE_CHECKBOX_SENTINEL_RE = /(\d+)/g;
+
+/** Replace every mapped `[x]` in `source` with its indexed sentinel. */
+function injectTableCheckboxSentinels(source: string, sites: CheckboxSite[]): string {
+	if (sites.length === 0) return source;
+	const lines = source.split("\n");
+	// Right to left, so an earlier column on the same line stays valid.
+	for (let index = sites.length - 1; index >= 0; index--) {
+		const { line, col } = sites[index];
+		const text = lines[line];
+		lines[line] = `${text.slice(0, col)}${index}${text.slice(col + 3)}`;
+	}
+	return lines.join("\n");
 }
 
 let mermaidInitialized = false;
@@ -352,9 +380,11 @@ function renderMarkdownSegment(
 		//    they cannot share the sequential index of the marked-rendered ones.
 		const tableMap = buildTableCheckboxMap(mappingSource);
 
-		// 3. Replace tweak markers with sentinel delimiters (highlight spans are
-		//    applied to the rendered DOM afterwards), then parse markdown.
-		const withSentinels = injectTweakSentinels(cleaned);
+		// 3. Replace each table checkbox with an indexed sentinel, so step 6 finds
+		//    exactly the marks the map holds, however many share one cell. Then
+		//    replace tweak markers with sentinel delimiters (highlight spans are
+		//    applied to the rendered DOM afterwards), and parse markdown.
+		const withSentinels = injectTweakSentinels(injectTableCheckboxSentinels(cleaned, tableMap));
 		let html = marked.parse(withSentinels, { async: false }) as string;
 		if (opts.smartTables) {
 			const originals = tableSources(source);
@@ -389,18 +419,15 @@ function renderMarkdownSegment(
 			return out;
 		});
 
-		// 6. Same treatment for whole-cell checkboxes in tables, which marked left
-		//    as literal text. Both scans run over the source in reading order and
-		//    marked emits blocks in that same order, so the sequential index lines
-		//    up — exactly as it does for the list-item pass above. `data-source-col`
-		//    is what disambiguates a row carrying more than one checkbox.
-		let tblIndex = 0;
-		html = html.replace(/<(td|th)\b([^>]*)>\s*\[[ xX~]\]\s*<\/\1>/gi, (match, tag, attrs) => {
-			const site = tableMap[tblIndex++];
+		// 6. Same treatment for table checkboxes, which marked left as text: each
+		//    sentinel carries its map index. `data-source-col` is what
+		//    disambiguates a row carrying more than one checkbox.
+		html = html.replace(TABLE_CHECKBOX_SENTINEL_RE, (match, index: string) => {
+			const site = tableMap[Number(index)];
 			if (site === undefined) return match;
 			const checked = site.mark === "x" ? " checked" : "";
 			const tilde = site.mark === "~" ? ` ${TILDE_SENTINEL}` : "";
-			return `<${tag}${attrs}><input type="checkbox"${checked}${tilde} data-source-line="${opts.lineOffset + site.line}" data-source-col="${site.col}"></${tag}>`;
+			return `<input type="checkbox"${checked}${tilde} data-source-line="${opts.lineOffset + site.line}" data-source-col="${site.col}">`;
 		});
 
 		// Preserve the source href in an inert attribute. DOMPurify strips unsafe
@@ -524,6 +551,19 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 	// here would lex the whole document again, on every streaming tick too.
 	const inlineTweakComments = createMemo(() => parseInlineTweakComments(props.content ?? ""));
 
+	const scrollToHeading = (href: string) => {
+		const heading = Array.from(containerRef?.querySelectorAll("h1,h2,h3,h4,h5,h6") ?? []).find(
+			(el) =>
+				el.id === href.slice(1) ||
+				el.textContent
+					?.trim()
+					.toLowerCase()
+					.replace(/[^\p{L}\p{N}\s-]/gu, "")
+					.replace(/\s+/g, "-") === href.slice(1).toLowerCase(),
+		);
+		heading?.scrollIntoView({ block: "start" });
+	};
+
 	const handleClick = (e: MouseEvent) => {
 		const target = e.target as HTMLElement;
 		if (target.closest("button[data-copy-code]") && props.onCodeCopy) {
@@ -592,20 +632,13 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 		} else if (props.onLinkClick) {
 			void Promise.resolve(props.onLinkClick(href)).then((opened) => {
 				if (opened !== false) return;
+				// A declined fragment is a heading in this document, not a dead file link.
+				if (href.startsWith("#")) return scrollToHeading(href);
 				deadHrefs.add(href);
 				if (anchor.isConnected) anchor.replaceWith(...anchor.childNodes);
 			});
 		} else if (href.startsWith("#")) {
-			const heading = Array.from(containerRef?.querySelectorAll("h1,h2,h3,h4,h5,h6") ?? []).find(
-				(el) =>
-					el.id === href.slice(1) ||
-					el.textContent
-						?.trim()
-						.toLowerCase()
-						.replace(/[^\p{L}\p{N}\s-]/gu, "")
-						.replace(/\s+/g, "-") === href.slice(1).toLowerCase(),
-			);
-			heading?.scrollIntoView({ block: "start" });
+			scrollToHeading(href);
 		} else {
 			appLogger.debug("app", "Markdown link has no file handler", { href });
 		}

@@ -10,7 +10,6 @@
 //! - **active**: the direct endpoints of the plan (section 2.1) with the pi
 //!   credential of the provider.
 //!
-//! Spike evidence: `docs/backend/quota-source-spikes.md` (S6).
 use super::adapters::{get_json, read_json};
 use super::*;
 use serde_json::Value;

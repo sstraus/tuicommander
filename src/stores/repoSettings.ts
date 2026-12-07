@@ -351,10 +351,12 @@ function createRepoSettingsStore() {
 						const current = (await invoke<{ repos: Record<string, unknown> }>("load_repo_settings")) ?? { repos: {} };
 						repoSettingsWriter.loaded(normalizedWire(current.repos as Record<string, Record<string, unknown>>));
 						await repoSettingsWriter.save({ repos: { ...current.repos, ...repos } });
-					} catch {
-						/* ignore corrupt legacy data */
+						localStorage.removeItem(LEGACY_STORAGE_KEY);
+					} catch (err) {
+						// Corrupt JSON can never migrate; a failed backend call can, next launch.
+						if (err instanceof SyntaxError) localStorage.removeItem(LEGACY_STORAGE_KEY);
+						appLogger.warn("store", "Legacy repo settings migration failed", err);
 					}
-					localStorage.removeItem(LEGACY_STORAGE_KEY);
 				}
 
 				const loaded = await invoke<{ repos?: Record<string, Record<string, unknown>> }>("load_repo_settings");
@@ -383,7 +385,8 @@ function createRepoSettingsStore() {
 			setState("settings", path, newSettings);
 			saveSettings(state.settings);
 
-			return newSettings;
+			// The store entry, not `newSettings`: only the proxy tracks later updates.
+			return state.settings[path];
 		},
 
 		/** Load .tuic.json for a repository and cache the result */

@@ -13,19 +13,20 @@
 //! every subscriber in the app shares cannot carry one connection's chatter
 //! without starving the rest of them.
 
-use agent_client_protocol::schema::v1;
 use tokio::sync::broadcast::Receiver;
+use tuicommander_lib::acp::schema as acp;
 use tuicommander_lib::acp::{AcpClientEvent, AcpNotice, AcpNoticeKind};
 
 use crate::acp_support;
 
 use acp_support::{Fixture, PATIENCE, authority, text, until};
 
-const SESSION: &str = "01932d5e-0000-7000-8000-0000000000aa";
+/// The session the `permission-allow` recording opened.
+const SESSION: &str = "e0feb003-0dcd-563f-922e-7c935d624ebd";
 
-fn selected(option: &str) -> v1::RequestPermissionOutcome {
-    v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new(
-        v1::PermissionOptionId::new(option),
+fn selected(option: &str) -> acp::RequestPermissionOutcome {
+    acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
+        acp::PermissionOptionId::new(option),
     ))
 }
 
@@ -94,6 +95,11 @@ async fn a_connection_wakes_a_host_on_ready_on_a_question_and_on_settling() {
     let attached = next_notice(&mut notices).await;
     assert_eq!(attached.kind, AcpNoticeKind::Settled);
     assert_eq!(named_session(&attached), Some(SESSION));
+    // The recorded turn carries one live ego notice (a cost warning) before
+    // the question: a notice card is its own wake.
+    let card = next_notice(&mut notices).await;
+    assert_eq!(card.kind, AcpNoticeKind::Card);
+    assert_eq!(named_session(&card), Some(SESSION));
     let asking = next_notice(&mut notices).await;
     assert_eq!(asking.kind, AcpNoticeKind::InteractionPending);
     assert_eq!(named_session(&asking), Some(SESSION));
@@ -103,7 +109,7 @@ async fn a_connection_wakes_a_host_on_ready_on_a_question_and_on_settling() {
 
     fixture
         .manager
-        .respond_permission(connection.connection_id, request_id, selected("allow"))
+        .respond_permission(connection.connection_id, request_id, selected("allow-once"))
         .await
         .expect("the answer is accepted");
 

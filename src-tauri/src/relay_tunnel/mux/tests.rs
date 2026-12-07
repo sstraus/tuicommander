@@ -36,19 +36,19 @@ fn joined(
     let (ci, cr) = channels();
     let (i_tx, mut i_wire) = mpsc::channel::<Vec<u8>>(64);
     let (r_tx, mut r_wire) = mpsc::channel::<Vec<u8>>(64);
-    let (to_r, r_rx) = mpsc::channel::<Vec<u8>>(64);
-    let (to_i, i_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (to_r, r_rx) = mpsc::channel::<Bytes>(64);
+    let (to_i, i_rx) = mpsc::channel::<Bytes>(64);
     let mut filter = filter;
     tokio::spawn(async move {
         while let Some(rec) = i_wire.recv().await {
-            if filter(&rec) && to_r.send(rec).await.is_err() {
+            if filter(&rec) && to_r.send(rec.into()).await.is_err() {
                 break;
             }
         }
     });
     tokio::spawn(async move {
         while let Some(rec) = r_wire.recv().await {
-            if to_i.send(rec).await.is_err() {
+            if to_i.send(rec.into()).await.is_err() {
                 break;
             }
         }
@@ -119,6 +119,43 @@ async fn bytes_cross_in_order_in_both_directions() {
     let (written, echoed) = tokio::join!(s.write_all(&payload), read_exactly(&s, payload.len()));
     written.unwrap();
     assert_eq!(echoed, payload, "bytes were reordered, lost or duplicated");
+}
+
+// Catches a retained slice losing or copying its backing storage across later reads.
+#[tokio::test]
+async fn a_read_slice_outlives_its_parent_and_the_next_record() {
+    let (i, mut r) = pair();
+    let (sender, receiver) = tokio::time::timeout(WAIT, open_accepted(&i, &mut r))
+        .await
+        .expect("open and accept the stream");
+
+    tokio::time::timeout(WAIT, sender.write_all(b"first record"))
+        .await
+        .expect("write first record before timeout")
+        .expect("write first record");
+    let first: bytes::Bytes = tokio::time::timeout(WAIT, receiver.read())
+        .await
+        .expect("read first record before timeout")
+        .expect("read first record")
+        .expect("first record, not EOF");
+
+    assert_eq!(&first[..], b"first record");
+    let retained = first.slice(1..5);
+    assert_eq!(retained.as_ptr(), first[1..5].as_ptr());
+    drop(first);
+
+    tokio::time::timeout(WAIT, sender.write_all(b"other record"))
+        .await
+        .expect("write second record before timeout")
+        .expect("write second record");
+    let second = tokio::time::timeout(WAIT, receiver.read())
+        .await
+        .expect("read second record before timeout")
+        .expect("read second record")
+        .expect("second record, not EOF");
+
+    assert_eq!(&second[..], b"other record");
+    assert_eq!(&retained[..], b"irst");
 }
 
 // Catches responses crossing between concurrent sockets (HTTP correlation).
@@ -250,18 +287,68 @@ async fn resetting_a_stream_returns_its_connection_credit() {
     }
 }
 
+// Catches (review #148): `Core::remove` leaving the stream's send credit open,
+// so a writer already blocked on credit never wakes when the peer resets the
+// stream and hangs forever.
+#[tokio::test]
+async fn a_writer_blocked_on_credit_wakes_when_the_peer_resets_the_stream() {
+    let (i, mut r) = pair();
+    let (mine, theirs) = open_accepted(&i, &mut r).await;
+    let mine = std::sync::Arc::new(mine);
+    // Their reader never reads: the second write waits for credit.
+    let writer = {
+        let mine = mine.clone();
+        tokio::spawn(async move { mine.write_all(&vec![7u8; STREAM_CREDIT * 2]).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !writer.is_finished(),
+        "the write must be waiting for credit"
+    );
+    theirs.reset();
+    let result = tokio::time::timeout(WAIT, writer)
+        .await
+        .expect("the writer is still blocked on credit after the reset")
+        .unwrap();
+    assert_eq!(result, Err(StreamError::Reset));
+}
+
+// Catches (review #141): the stream id taken under the lock but `Open` queued
+// after releasing it, so two concurrent opens can reach the peer out of order
+// and the responder ends the whole session with "stream id reused".
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_opens_reach_the_peer_in_id_order() {
+    let (i, mut r) = pair();
+    tokio::spawn(async move {
+        let mut kept = Vec::new();
+        loop {
+            kept.push(accept(&mut r).await.accept());
+        }
+    });
+    for round in 0..20 {
+        let opens = (0..16).map(|_| {
+            let handle = i.handle.clone();
+            tokio::spawn(async move { handle.open().await.map(drop) })
+        });
+        for open in futures_util::future::join_all(opens).await {
+            let outcome = tokio::time::timeout(WAIT, async { open.unwrap() }).await;
+            assert!(matches!(outcome, Ok(Ok(()))), "round {round}: {outcome:?}");
+        }
+    }
+}
+
 /// A peer driven by hand over the raw wire, for what honest code never does.
 struct RawPeer {
     channel: SecureChannel,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<Bytes>,
     rx: mpsc::Receiver<Vec<u8>>,
 }
 
 impl RawPeer {
     fn against_initiator(cfg: MuxConfig) -> (Mux, RawPeer) {
         let (ci, cr) = channels();
-        let (i_tx, raw_rx) = mpsc::channel(64);
-        let (raw_tx, i_rx) = mpsc::channel(64);
+        let (i_tx, raw_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (raw_tx, i_rx) = mpsc::channel::<Bytes>(64);
         (
             start(Role::Initiator, ci, i_tx, i_rx, cfg),
             RawPeer {
@@ -273,14 +360,14 @@ impl RawPeer {
     }
     async fn send(&mut self, f: Frame) {
         let rec = self.channel.seal(&f.encode().unwrap()).unwrap();
-        self.tx.send(rec).await.unwrap();
+        self.tx.send(rec.into()).await.unwrap();
     }
     async fn recv(&mut self) -> Frame {
         let rec = tokio::time::timeout(WAIT, self.rx.recv())
             .await
             .unwrap()
             .unwrap();
-        Frame::decode(&self.channel.open(&rec).unwrap()).unwrap()
+        Frame::decode(self.channel.open(&rec).unwrap().into()).unwrap()
     }
 }
 
@@ -300,7 +387,7 @@ async fn data_beyond_the_granted_credit_ends_the_session() {
     for _ in 0..=STREAM_CREDIT / MAX_DATA_CHUNK {
         raw.send(Frame::Data {
             stream,
-            bytes: vec![0; MAX_DATA_CHUNK],
+            bytes: vec![0; MAX_DATA_CHUNK].into(),
         })
         .await;
     }
@@ -332,7 +419,7 @@ async fn a_silent_peer_times_out() {
 #[tokio::test]
 async fn forged_records_do_not_refresh_liveness_and_end_the_session() {
     let (i, raw) = RawPeer::against_initiator(cfg());
-    raw.tx.send(vec![7u8; 48]).await.unwrap();
+    raw.tx.send(vec![7u8; 48].into()).await.unwrap();
     let mut h = i.handle.clone();
     assert_eq!(
         tokio::time::timeout(WAIT, h.closed()).await.unwrap(),
@@ -371,7 +458,7 @@ async fn the_credential_arrives_only_through_the_channel() {
         .unwrap()
         .unwrap()
     {
-        Inbound::Credential(c) => assert_eq!(c, b"daemon-token"),
+        Inbound::Credential(c) => assert_eq!(&c[..], b"daemon-token"),
         Inbound::Stream(_) => panic!("unexpected stream"),
     }
 }

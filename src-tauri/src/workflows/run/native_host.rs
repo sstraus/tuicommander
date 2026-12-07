@@ -1,9 +1,12 @@
 //! One installed provider composes native services and configured activity families.
 mod admission;
 mod families;
+mod gitlab_poll;
 mod issue;
 mod model;
+mod project_checks;
 mod runtime;
+mod worker;
 use super::RunStore;
 use super::native_operations::NativeContext;
 use super::neutral_effects::{EffectPreparation, EffectQuestion, NeutralEffect};
@@ -34,6 +37,8 @@ pub(crate) struct NativeHost {
         parking_lot::RwLock<Option<Arc<dyn super::native_issue_service::IssueServices>>>,
     state: Weak<AppState>,
     catalog: WorkflowCatalog,
+    /// Test-only definitions that take the place of a project's checks file.
+    #[cfg(test)]
     checks:
         parking_lot::RwLock<BTreeMap<std::path::PathBuf, Vec<crate::workflows::CheckDefinition>>>,
     bindings: parking_lot::Mutex<BTreeMap<String, NativeBinding>>,
@@ -50,6 +55,7 @@ impl NativeHost {
             ))),
             state: Arc::downgrade(state),
             catalog,
+            #[cfg(test)]
             checks: Default::default(),
             bindings: Default::default(),
             installed: Default::default(),
@@ -60,11 +66,9 @@ impl NativeHost {
         Ok(host)
     }
 
-    /// Backend configuration entry; command definitions never come from a run.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "project verification configuration owner entry")
-    )]
+    /// Test entry for a project that has no `.tuic/checks.toml`; production
+    /// definitions come only from that file (`project_checks`).
+    #[cfg(test)]
     pub(crate) fn install_project_checks(
         &self,
         project: &std::path::Path,
@@ -237,13 +241,23 @@ impl NeutralCatalogHost for NativeHost {
         project: &std::path::Path,
         names: &[String],
     ) -> Result<Vec<crate::workflows::CheckDefinition>, String> {
-        let checks = self.checks.read();
-        let definitions = checks.get(project);
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        let installed = self.checks.read().get(project).cloned();
+        #[cfg(not(test))]
+        let installed = None;
+        let definitions = match installed {
+            Some(installed) => installed,
+            None => project_checks::load(project, &crate::config::local_repository_paths())?,
+        };
         names
             .iter()
             .map(|name| {
                 definitions
-                    .and_then(|checks| checks.iter().find(|check| &check.id == name))
+                    .iter()
+                    .find(|check| &check.id == name)
                     .cloned()
                     .ok_or_else(|| format!("unknown host verification check: {name}"))
             })

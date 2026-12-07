@@ -726,6 +726,28 @@ async fn plugin_write_file_inner(path: String, content: String) -> Result<(), St
     .await
 }
 
+/// `create_dir_all` outside `$HOME` would leave directories behind even though the
+/// write is then refused. Check the nearest existing ancestor first.
+fn create_parents_within_home(
+    parent: &std::path::Path,
+    home: &std::path::Path,
+) -> Result<(), String> {
+    if parent.exists() {
+        return Ok(());
+    }
+    let ancestor = parent
+        .ancestors()
+        .find(|a| a.exists())
+        .ok_or("Cannot determine an existing ancestor directory")?;
+    let canonical = ancestor
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve path: {e}"))?;
+    if !canonical.starts_with(home) {
+        return Err("Path must be within the user's home directory".into());
+    }
+    std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create parent directories: {e}"))
+}
+
 fn validate_write_target(path: &str) -> Result<PathBuf, String> {
     let file_path = PathBuf::from(path);
     if !file_path.is_absolute() {
@@ -749,10 +771,7 @@ fn validate_write_target(path: &str) -> Result<PathBuf, String> {
     let parent = file_path
         .parent()
         .ok_or("Cannot determine parent directory")?;
-    if !parent.exists() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create parent directories: {e}"))?;
-    }
+    create_parents_within_home(parent, &home)?;
     let canonical_parent = parent
         .canonicalize()
         .map_err(|e| format!("Failed to resolve parent path: {e}"))?;
@@ -801,10 +820,7 @@ async fn plugin_rename_path_inner(from: String, to: String) -> Result<(), String
         let to_parent = to_path
             .parent()
             .ok_or("Cannot determine destination parent directory")?;
-        if !to_parent.exists() {
-            std::fs::create_dir_all(to_parent)
-                .map_err(|e| format!("Failed to create destination parent directories: {e}"))?;
-        }
+        create_parents_within_home(to_parent, &home)?;
         let canonical_parent = to_parent
             .canonicalize()
             .map_err(|e| format!("Failed to resolve destination parent: {e}"))?;
@@ -2332,6 +2348,32 @@ mod tests {
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("home directory"));
         assert!(!target.exists());
+    }
+
+    // Catches: create_dir_all running before the $HOME check and leaving directories outside it.
+    #[test]
+    fn rejected_write_and_rename_create_no_directories_outside_home() {
+        let (_root, home, outside) = home_and_outside();
+        let _guard = set_home_dir_override(home.clone());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let target = outside.join("made").join("deep").join("f.txt");
+        let result = rt.block_on(plugin_write_file_inner(
+            target.to_string_lossy().to_string(),
+            "x".to_string(),
+        ));
+        assert!(result.is_err());
+        assert!(!outside.join("made").exists());
+
+        let src = home.join("src.txt");
+        std::fs::write(&src, "x").unwrap();
+        let dest = outside.join("moved").join("deep").join("d.txt");
+        let result = rt.block_on(plugin_rename_path_inner(
+            src.to_string_lossy().to_string(),
+            dest.to_string_lossy().to_string(),
+        ));
+        assert!(result.is_err());
+        assert!(!outside.join("moved").exists());
+        assert!(src.exists());
     }
 
     #[test]

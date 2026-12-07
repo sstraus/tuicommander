@@ -3,7 +3,11 @@ import { cleanup, fireEvent, render } from "@solidjs/testing-library";
 import { afterEach, expect, it, vi } from "vitest";
 import { CommandInput } from "../components/CommandInput";
 
-vi.mock("../../transport", () => ({ rpc: vi.fn(async () => undefined), HttpRpcError: class extends Error {} }));
+vi.mock("../../transport", () => ({
+	subscribeEvents: vi.fn(async () => () => {}),
+	rpc: vi.fn(async () => undefined),
+	HttpRpcError: class extends Error {},
+}));
 afterEach(cleanup);
 function paste(input: HTMLTextAreaElement, text: string) {
 	const native = fireEvent.paste(input, { clipboardData: { getData: () => text } });

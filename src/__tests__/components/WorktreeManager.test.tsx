@@ -54,6 +54,7 @@ function mockPr(
 		labels: [],
 		is_draft: false,
 		base_ref_name: "main",
+		is_cross_repository: false,
 		head_ref_oid: "",
 		created_at: "",
 		updated_at: "",

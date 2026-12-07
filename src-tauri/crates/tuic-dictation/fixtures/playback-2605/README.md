@@ -404,7 +404,7 @@ Evidence:
    it paused.”** Its historical worklog records the deliberate change from
    raw voice activity permanently hushing replies at 606/939 ms to reversible
    pause plus activation-gated hush. Physical acoustic acceptance was moved
-   to `to-test.md`; it was not established by that story audit.
+   to `stories/artifacts/3335-c85f/manual-checks.md`; it was not established by that story audit.
 5. Current regression `speech_without_the_wake_word_pauses_the_reply_and_lets_it_carry_on`
    (`continuous.rs:5102`) asserts one pause before recognition, then one
    resume and zero hushes for unrelated speech. Adjacent

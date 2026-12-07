@@ -21,7 +21,11 @@ pub(crate) fn commit_gate(
     catalog: &WorkflowCatalog,
 ) -> Result<bool, String> {
     let reads = |source: &DataSource| source.reads_activity(review);
-    if body.output_bindings.values().any(reads) {
+    if std::iter::once(&body.output_bindings)
+        .chain(body.end_output_bindings.values())
+        .flat_map(|bindings| bindings.values())
+        .any(reads)
+    {
         return Ok(false);
     }
     let marker = serde_json::json!({"source": "activity_output", "activity": review});
@@ -228,6 +232,9 @@ impl CorrectionPolicyRegion {
         // allowed, but cannot expose the selected body's assessed state contract.
         if body.outputs == super::correction_region::correction_state_schema() {
             let i = assessment.ok_or("selected body lacks policy assessment")?;
+            if !body.end_output_bindings.is_empty() {
+                return Err("selected body output bypasses native policy assessment".into());
+            }
             if !bounded {
                 return Err("selected body lacks bounded native review".into());
             }

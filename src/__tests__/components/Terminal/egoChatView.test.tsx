@@ -6,7 +6,6 @@ vi.mock("../../../invoke", () => ({
 	invoke: invokeMock,
 	listen: vi.fn(async () => () => {}),
 }));
-vi.mock("../../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), info: vi.fn() } }));
 
 import { ViewModeToggle } from "../../../components/Terminal/TerminalChatView";
 import { useSessionChatView } from "../../../mobile/components/useSessionChatView";

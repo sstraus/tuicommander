@@ -41,7 +41,7 @@ vi.mock("../../stores/promptLibrary", () => ({
 	},
 }));
 vi.mock("../../stores/agentConfigs", () => ({ agentConfigsStore: {} }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() } }));
+
 vi.mock("../../hooks/usePty", () => ({ usePty: () => ({ sendCommand: state.sendCommand }) }));
 
 import { SMART_PROMPTS_BUILTIN } from "../../data/smartPromptsBuiltIn";

@@ -363,6 +363,7 @@ fn typed_reference_publications_roundtrip_and_validate_defaults() {
         collections: BTreeMap::new(),
         loops: BTreeMap::new(),
         forks: BTreeMap::new(),
+        end_output_bindings: BTreeMap::new(),
         output_bindings: BTreeMap::from([(
             "resource".into(),
             DataSource::WorkflowInput {

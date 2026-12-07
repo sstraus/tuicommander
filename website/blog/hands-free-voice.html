@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Talking with your agents, hands-free — TUICommander Blog</title>
+  <meta name="description" content="Start a continuous voice conversation with the terminal you are looking at: speak a turn, hear the reply, talk over it to interrupt. Recognition runs on your machine." />
+
+  <meta property="og:title" content="Talking with your agents, hands-free — TUICommander" />
+  <meta property="og:description" content="Start a continuous voice conversation with the terminal you are looking at: speak a turn, hear the reply, talk over it to interrupt. Recognition runs on your machine." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/hands-free-voice.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-10-30">October 30, 2026</time>
+      <h1>Talking with your agents, hands-free</h1>
+      <p class="blog-post-summary">Start a continuous voice conversation with the terminal you are looking at: speak a turn, hear the reply, talk over it to interrupt. Recognition runs on your machine.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>Push-to-talk is one sentence at a time</h2>
+      <p>We already shipped <a href="/blog/dictation.html">local dictation</a>: hold a key, speak, the text lands in the terminal. That works for a prompt. It does not work when you are pacing around the room thinking out loud with an agent, or when your hands are busy and you want an answer without reading the screen.</p>
+      <p>So we added a conversation mode. You start it once, and from then on every utterance becomes a turn, and the agent can answer out loud.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Start it on a terminal</h2>
+      <p>Open the Command Palette and run <strong>Start hands-free conversation</strong>. While it runs, the same entry reads <strong>Stop hands-free conversation</strong>. The conversation is bound to the terminal you started it on; switching tabs does not move it. You can also pick a terminal in <strong>Settings → Voice → Hands-free conversation</strong> and select <strong>Start conversation</strong>.</p>
+      <p>There is no default shortcut. If you want one, bind <code>toggle-hands-free</code> in Settings → Keyboard Shortcuts. The dictation hotkey stops the conversation too, and it ends by itself when the bound terminal closes or the audio device goes away.</p>
+      <p>The panel shows the state (<strong>Listening</strong>, <strong>Go ahead</strong>, <strong>Transcribing</strong>), the bound terminal, where the audio comes from, and the text that is about to be sent.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Only talk to the agent when you mean to</h2>
+      <p>A room is full of speech that is not for your agent. Set an <strong>Activation phrase</strong> and only speech that opens with it is sent; the phrase is removed first. Case, punctuation and accents do not matter, and the match runs on your machine. The field suggests <code>computer</code>, because Whisper transcribes it reliably and ordinary speech rarely contains it. Leave it empty to send every utterance.</p>
+      <p><strong>Hold-back before sending</strong> keeps a finished utterance visible for a moment so you can stop one you did not mean. With an activation phrase the effective delay is at least five seconds, so you can pause and continue without repeating the phrase.</p>
+      <p>You do not have to watch the screen. Two short rising notes mean your turn was sent; two softer falling notes mean the phrase was missing and the turn was dropped. Only the device you are talking into plays them. The <strong>Earcons</strong> setting turns them off.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Safe around prompts</h2>
+      <p>Speech is typed straight into the bound terminal, even while the agent is working, the same as typing into a busy agent by hand. It does not touch the Compose queue, so prompts you queued keep their order. But a permission prompt, or text you are typing yourself, <strong>keeps</strong> your turn until it is gone. Your speech is never typed into a dialog. A kept turn stays visible in the panel, and anything you say meanwhile is added to it, so it arrives as one message in the order you said it.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>The agent answers out loud</h2>
+      <p>With <strong>Notify model when hands-free changes</strong> on, TUICommander tells the agent it can answer out loud when the conversation starts, and to go back to text when it ends. You can edit that start notice.</p>
+      <p>The default voice is a Microsoft Edge neural voice: nothing to download, many languages, a <strong>Listen</strong> button for each voice. It needs the internet, and the text of each reply goes to Microsoft’s online speech service. For a fully local voice, Expert mode adds a <strong>Speech engine</strong> setting: <strong>Pocket TTS</strong> runs on your machine, with bundles for English, French, German, Italian, Portuguese and Spanish. <strong>External command</strong> pipes the reply to a program you name.</p>
+      <p>Replies are spoken in the language of the conversation. Talk over a reply and it stops within about a fifth of a second, and what you say becomes the next turn. Echo cancellation runs on the captured audio, so the reply coming out of your own speaker does not interrupt itself and does not become a turn.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>AI Chat, and the phone</h2>
+      <p>Under <strong>Target</strong> you can choose an <strong>AI Chat</strong> entry instead of a terminal. Spoken turns then use the same ACP prompt queue as typed turns, and the chat can answer through the voice tool. On a phone, <strong>Start voice call</strong> sits under <strong>More session actions</strong> (see <a href="/blog/phone-app-grew-up.html">the phone app post</a>).</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <p>Recognition is Whisper, local, so speed depends on your model and machine. Replies in a language with no speech bundle stay silent, and the language list marks them “no spoken replies”. With auto-detect, nothing is spoken until somebody speaks; the first utterance picks the language.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Set a microphone and a Whisper model under <strong>Settings → Voice</strong>, then run <strong>Start hands-free conversation</strong>. Details are in the <a href="https://tuicommander.com/docs/user-guide/dictation.html">dictation guide</a>.</p>
+    </div>
+
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

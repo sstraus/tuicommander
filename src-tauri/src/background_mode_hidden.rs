@@ -9,6 +9,9 @@ use std::sync::atomic::Ordering;
 pub(crate) struct Visibility {
     saved: Option<HashMap<String, bool>>,
     attention: bool,
+    /// Last (text, attention, visible) handed to the tray, so an unchanged
+    /// status costs nothing on the main thread.
+    tray_shown: Option<(String, bool, bool)>,
     desktop: HashMap<String, bool>,
     windows: Vec<String>,
     watchers: HashMap<String, usize>,
@@ -186,7 +189,7 @@ pub(crate) trait Windows {
     fn minimize(&self, _label: &str) -> Result<(), String> {
         Ok(())
     }
-    fn tray_status(&self, _text: &str, _attention: bool) {}
+    fn tray_status(&self, _text: &str, _attention: bool, _visible: bool) {}
 }
 
 #[cfg(any(feature = "desktop", test))]
@@ -289,14 +292,43 @@ pub(crate) fn is_hidden(state: &AppState) -> bool {
 
 #[cfg(any(feature = "desktop", test))]
 pub(crate) fn refresh_tray(state: &AppState, windows: &impl Windows) {
-    let (text, awaiting) = super::tray::status(state);
     let mut visibility = state.background_visibility.lock();
-    if visibility.saved.is_some() && awaiting {
+    // Read the status under the lock, so record order follows status order.
+    let (text, awaiting) = super::tray::status(state);
+    let preference = state.config.read().background.tray_icon;
+    let hidden = visibility.saved.is_some();
+    if hidden && awaiting {
         visibility.attention = true;
     }
     let attention = visibility.attention;
+    let visible = match preference {
+        super::TrayPreference::Always => true,
+        super::TrayPreference::BackgroundOnly => hidden,
+        super::TrayPreference::Never => false,
+    };
+    let shown = (text, attention, visible);
+    if visibility.tray_shown.as_ref() == Some(&shown) {
+        return;
+    }
+    let mut rendered = visibility.tray_shown.insert(shown).clone();
     drop(visibility);
-    windows.tray_status(&text, attention);
+    // Render outside the lock: native tray calls from a worker wait for the
+    // main thread, which may be waiting for this lock. A newer refresh can
+    // record and render while this render is in flight, so after each render
+    // repeat the latest recorded status until it is the one rendered last.
+    loop {
+        windows.tray_status(&rendered.0, rendered.1, rendered.2);
+        match &state.background_visibility.lock().tray_shown {
+            Some(latest) if *latest != rendered => rendered = latest.clone(),
+            _ => return,
+        }
+    }
+}
+
+/// A tray was built or removed: the next refresh must render whatever it shows.
+#[cfg(feature = "desktop")]
+pub(crate) fn forget_tray_status(state: &AppState) {
+    state.background_visibility.lock().tray_shown = None;
 }
 
 #[cfg(test)]

@@ -1,0 +1,30 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/agy-1.5.10-osc7501-reports-3173.tcap","agent":"agy","geometry":[40,120]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":1,"event":{"type":"shell-state","state":"idle","agent_type":"agy"}}
+{"record":1,"state":{"shell":2,"agent":"idle","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":3,"event":{"type":"shell-state","state":"busy","agent_type":"agy"}}
+{"record":3,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":18,"event":{"type":"question","prompt_text":"","confident":true,"_turn_epoch":0}}
+{"record":18,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":36,"event":{"type":"choice-prompt","title":"Do you trust the contents of this project?","options":[{"key":"1","label":"Yes, I trust this folder","highlighted":true,"destructive":false},{"key":"2","label":"No, exit","highlighted":false,"destructive":true}],"selection_mode":"navigate-enter","_turn_epoch":0}}
+{"record":36,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Do you trust the contents of this project?","confident":true,"last_question":"","choice_sig":"Do you trust the contents of this project?|1,2","fullscreen":false}}
+{"record":39,"event":{"type":"choice-cleared","_turn_epoch":0}}
+{"record":39,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":41,"event":{"type":"shell-state","state":"idle","agent_type":"agy"}}
+{"record":41,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":41,"state":{"shell":2,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":48,"event":{"type":"shell-state","state":"busy","agent_type":"agy"}}
+{"record":48,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":48,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":259,"event":{"type":"shell-state","state":"idle","agent_type":"agy"}}
+{"record":259,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":259,"state":{"shell":2,"agent":"idle","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":261,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":265,"event":{"type":"shell-state","state":"busy","agent_type":"agy"}}
+{"record":265,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":265,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":308,"event":{"type":"shell-state","state":"idle","agent_type":"agy"}}
+{"record":308,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":308,"state":{"shell":2,"agent":"idle","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":318,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"ring_len":25146}

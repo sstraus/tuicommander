@@ -10,9 +10,6 @@ import { agentConfigsStore } from "../../../stores/agentConfigs";
 import { uiStore } from "../../../stores/ui";
 import { mockInvoke } from "../../mocks/tauri";
 
-vi.mock("../../../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-}));
 vi.mock("../../../stores/notifications", async (original) => {
 	const module = await original<typeof import("../../../stores/notifications")>();
 	return {

@@ -119,7 +119,7 @@ Include:
 - **Summary:** What changed and why (not how -- the diff shows how).
 - **Test plan:** Checklist of what was tested, both automated and manual.
 
-Add user-visible changes under `[Unreleased]` in `CHANGELOG.md`, and add manual checks to the matching `to-test/<area>*.md` file (indexed by `to-test.md`) when needed. These files use Git's union merge driver so concurrent additions survive a merge. Review their final ordering and remove duplicate entries before landing.
+Add user-visible changes under `[Unreleased]` in `CHANGELOG.md`. Its union merge driver preserves concurrent entries; review their ordering and remove duplicates before landing. Record checks that need real hardware or a restarted build in the ignored local manual ledger, not in product files. See [Local development artifacts](docs/guides/local-artifacts.md) for its location and the public-contributor fallback.
 
 ### What We Look For in Review
 
@@ -150,7 +150,7 @@ Based on past PRs, here's what gets PRs closed or sent back:
 - **Repo-dependent UI:** Use `repositoriesStore.getRevision(repoPath)` in `createEffect`, not file watchers.
 - **Logging:** Use `appLogger` from `src/stores/appLogger.ts`, never `console.log`.
 
-See [AGENTS.md](AGENTS.md) for the full project rules and [docs/](docs/) for detailed documentation.
+See [Development Setup](docs/guides/development-setup.md) for contributors and [docs/](docs/) for detailed documentation.
 
 ## AI-Generated PRs
 

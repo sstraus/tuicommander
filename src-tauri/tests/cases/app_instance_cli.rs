@@ -258,6 +258,8 @@ async fn headless_credential_file_rotation_wins_after_automatic_update() {
     let env = IsolatedEnv::new();
     let seed = env._dir.path().join("mounted-vault.json");
     fs::write(&seed, r#"{"remote/session-token":"before-update"}"#).unwrap();
+    // Loopback is otherwise open, which would make the old-token probe vacuous.
+    env.seed_named_config_require_local_auth(NAMED_ID);
     // The update replaces only this disposable copy, never the build artifact.
     let executable = env._dir.path().join("tuic-remote");
     fs::copy(env!("CARGO_BIN_EXE_tuic-remote"), &executable).unwrap();
@@ -323,6 +325,20 @@ async fn headless_credential_file_rotation_wins_after_automatic_update() {
             .await
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+        // The original daemon keeps serving its in-memory token until it exits;
+        // probing earlier would test it, not the relaunched replacement.
+        let exit_deadline = Instant::now() + READY_SETUP_TIMEOUT;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "original daemon failed during update");
+                break;
+            }
+            assert!(
+                Instant::now() < exit_deadline,
+                "original daemon did not exit after update"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         #[cfg(target_os = "linux")]
         let replaced_executable = fs::read_link(format!("/proc/{group}/exe"));
         let deadline = Instant::now() + READY_SETUP_TIMEOUT;
@@ -635,6 +651,18 @@ impl IsolatedEnv {
     /// Booting the CLI hydrates this into the vault via `credentials::set`
     /// (config.rs `hydrate_one_secret`), forcing a real named-instance vault
     /// write without needing an authenticated HTTP round-trip.
+    /// Loopback requests without credentials pass unless `require_local_auth` is
+    /// set, so a test that expects a wrong token to be rejected must set it.
+    fn seed_named_config_require_local_auth(&self, id: &str) {
+        let path = self.named_config(id);
+        fs::create_dir_all(path.parent().unwrap()).expect("named config directory");
+        fs::write(
+            path,
+            r#"{"shell":null,"font_family":"monospace","font_size":14,"theme":"default","services":{"auth":{"require_local_auth":true}}}"#,
+        )
+        .expect("seeded named config");
+    }
+
     fn seed_named_config_session_token(&self, id: &str, token: &str) {
         let path = self.named_config(id);
         fs::create_dir_all(path.parent().unwrap()).expect("named config directory");

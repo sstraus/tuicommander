@@ -16,6 +16,7 @@ use super::mcp_transport_catalogue::UI_ACTIONS;
 use super::mcp_transport_catalogue::VOICE_ACTIONS;
 use super::mcp_transport_catalogue::validate_mcp_repo_path;
 use super::mcp_transport_peer::PEER_IDENTITY_BIND_LOCK;
+
 use super::mcp_transport_session_agent::require_action;
 use super::mcp_transport_session_agent::require_path;
 
@@ -112,14 +113,17 @@ pub(super) async fn handle_github(
                     continue;
                 }
                 let gh = crate::github::get_github_status_cached(state, path);
-                let cached_prs: Vec<crate::github::BranchPrStatus> = state
-                    .git_cache
-                    .github_status
-                    .get(path)
-                    .map(|a| (*a).clone())
-                    .unwrap_or_default();
-                let open_prs = cached_prs.len();
-                let failing_ci = cached_prs.iter().filter(|p| p.checks.failed > 0).count();
+                let (open_prs, failing_ci) =
+                    state
+                        .git_cache
+                        .github_status
+                        .get(path)
+                        .map_or((0, 0), |prs| {
+                            (
+                                prs.len(),
+                                prs.iter().filter(|p| p.checks.failed > 0).count(),
+                            )
+                        });
                 results.push(serde_json::json!({
                     "path": path,
                     "branch": info.branch,
@@ -188,7 +192,7 @@ async fn remove_detached_checkout(
     let _ = (force, expected_fingerprint);
     let state = state.clone();
     match tokio::task::spawn_blocking(move || {
-        crate::worktree::remove_orphan_checkout(&state, &repo_path, &worktree_path, true, &[], None)
+        crate::worktree::remove_orphan_checkout_explicit(&state, &repo_path, &worktree_path)
     })
     .await
     {
@@ -398,14 +402,17 @@ async fn handle_worktree_with_caller(
                 crate::worktree::generate_worktree_name(&existing)
             });
 
-            match super::worktree_routes::create_worktree_shared(
+            match crate::launch_service::workspace::create_worktree_shared(
                 state,
-                path.clone(),
-                branch_name,
-                base_ref,
-                resolve_mcp_origin_pty(state, mcp_session_id),
-                args["spawn_session"].as_bool().unwrap_or(false),
-                resolve_mcp_origin_session(state, mcp_session_id),
+                crate::launch_service::workspace::CreateWorktreeOptions {
+                    base_repo: path.clone(),
+                    branch_name,
+                    base_ref,
+                    creator_session: resolve_mcp_origin_pty(state, mcp_session_id),
+                    spawn_session: args["spawn_session"].as_bool().unwrap_or(false),
+                    creator_peer: resolve_mcp_origin_session(state, mcp_session_id),
+                    create_branch: true,
+                },
             )
             .await
             {
@@ -459,7 +466,7 @@ async fn handle_worktree_with_caller(
                     }
                     response
                 }
-                Err((_status, body)) => body.0,
+                Err(error) => serde_json::json!({"error":error.message}),
             }
         }
         "worktree_remove" => {
@@ -535,6 +542,41 @@ async fn handle_worktree_with_caller(
                 Err(e) => serde_json::json!({
                     "error": format!("worktree removal task failed to complete: {e}")
                 }),
+            }
+        }
+        "archived_list" | "archived_remove" => {
+            let path = match require_path(args, action) {
+                Ok(path) => path,
+                Err(error) => return error,
+            };
+            if let Err(error) = validate_mcp_repo_path(&path) {
+                return error;
+            }
+            let remove = action == "archived_remove";
+            let only = args["worktree_path"].as_str().map(str::to_owned);
+            let state = state.clone();
+            match tokio::task::spawn_blocking(move || {
+                if !remove {
+                    return crate::archived_worktrees::list_archived_worktrees_impl(&state, &path)
+                        .map(to_json_or_error);
+                }
+                let paths = match only {
+                    Some(one) => vec![one],
+                    None => crate::archived_worktrees::list_archived_worktrees_impl(&state, &path)?
+                        .into_iter()
+                        .map(|checkout| checkout.path)
+                        .collect(),
+                };
+                crate::archived_worktrees::remove_archived_worktrees_impl(&state, &path, &paths)
+                    .map(to_json_or_error)
+            })
+            .await
+            {
+                Ok(Ok(value)) => value,
+                Ok(Err(error)) => serde_json::json!({"error": error}),
+                Err(error) => {
+                    serde_json::json!({"error": format!("archived worktree task failed: {error}")})
+                }
             }
         }
         "orphan_cleanup_answer" => {
@@ -706,7 +748,181 @@ fn handle_debug(state: &Arc<AppState>, args: &serde_json::Value) -> serde_json::
     }
 }
 
-fn handle_repo_listing(state: &Arc<AppState>, args: &serde_json::Value) -> serde_json::Value {
+/// Bound for one read from a connected daemon; a stalled host cannot hold the list.
+const REMOTE_REPO_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// GET one repository route from the daemon that owns `connection_id`.
+async fn remote_repo_get(
+    state: &AppState,
+    connection_id: &str,
+    route: &str,
+    repo_path: &str,
+) -> Result<serde_json::Value, String> {
+    let base = state
+        .remote
+        .base_url(connection_id)
+        .ok_or("remote connection is not connected")?;
+    let mut url = reqwest::Url::parse(&base).map_err(|error| error.to_string())?;
+    url.set_path(route);
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("path", repo_path);
+        if let Some(token) = state.remote.token(connection_id) {
+            query.append_pair("token", &token);
+        }
+    }
+    // The URL carries the owner token as `?token=`: never echo it.
+    let response = state
+        .remote
+        .http_client()
+        .get(url)
+        .timeout(REMOTE_REPO_READ_TIMEOUT)
+        .send()
+        .await
+        .map_err(|error| error.without_url().to_string())?;
+    let status = response.status();
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| error.without_url().to_string())?;
+    if !status.is_success() {
+        return Err(body["error"]
+            .as_str()
+            .map_or_else(|| format!("HTTP {status}"), str::to_owned));
+    }
+    Ok(body)
+}
+
+/// A repository registered under a remote connection lives on that host. Local
+/// git cannot see its path, so the owning daemon answers for its row.
+async fn remote_repo_row(
+    state: &AppState,
+    connection_id: &str,
+    path: &str,
+    mut entry: serde_json::Value,
+) -> serde_json::Value {
+    let (info, worktrees) = tokio::join!(
+        remote_repo_get(state, connection_id, "/repo/info", path),
+        remote_repo_get(state, connection_id, "/worktrees/paths", path),
+    );
+    match info {
+        Ok(info) => {
+            if entry["name"].as_str().is_none_or(str::is_empty) {
+                entry["name"] = info["name"].clone();
+            }
+            entry["branch"] = info["branch"].clone();
+            entry["status"] = info["status"].clone();
+            entry["is_git_repo"] = info["is_git_repo"].clone();
+        }
+        Err(error) => {
+            entry["status"] = serde_json::json!("unavailable");
+            entry["remote_error"] = serde_json::json!(error);
+            return entry;
+        }
+    }
+    match worktrees {
+        Ok(map) if map.as_object().is_some_and(|map| !map.is_empty()) => {
+            entry["worktrees"] = map;
+        }
+        Ok(_) => {}
+        Err(error) => entry["worktree_error"] = serde_json::json!(error),
+    }
+    entry
+}
+
+/// Rows for `repo action=list`, in `repoOrder`. Remote rows are read from their
+/// daemons concurrently; local rows from the local git caches.
+pub(super) async fn repo_list_rows(
+    state: &AppState,
+    repo_data: &serde_json::Value,
+) -> Vec<serde_json::Value> {
+    let repos = repo_data
+        .get("repos")
+        .cloned()
+        .unwrap_or(serde_json::json!({}));
+    let repo_order = repo_data
+        .get("repoOrder")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut repo_group: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if let Some(groups_obj) = repo_data.get("groups").and_then(|g| g.as_object()) {
+        for group in groups_obj.values() {
+            let group_name = group["name"].as_str().unwrap_or("").to_string();
+            for path in group["repoOrder"].as_array().into_iter().flatten() {
+                if let Some(path) = path.as_str() {
+                    repo_group.insert(path.to_string(), group_name.clone());
+                }
+            }
+        }
+    }
+
+    let mut results: Vec<serde_json::Value> = Vec::new();
+    let mut remote_rows = Vec::new();
+    for path in repo_order.iter().filter_map(|p| p.as_str()) {
+        let repo_entry = repos.get(path);
+        let display_name = repo_entry
+            .and_then(|r| r["displayName"].as_str())
+            .unwrap_or("");
+        let mut entry = serde_json::json!({ "path": path });
+        if let Some(group_name) = repo_group.get(path) {
+            entry["group"] = serde_json::json!(group_name);
+        }
+        super::mcp_transport_catalogue::tag_repo_connection(&mut entry, repo_entry);
+        if let Some(connection_id) = entry["connection_id"].as_str().map(str::to_owned) {
+            entry["name"] = serde_json::json!(display_name);
+            remote_rows.push((results.len(), connection_id, path.to_owned()));
+            results.push(entry);
+            continue;
+        }
+
+        let info = crate::git::get_repo_info_cached(state, path);
+        entry["name"] = serde_json::json!(if display_name.is_empty() {
+            &info.name
+        } else {
+            display_name
+        });
+        entry["branch"] = serde_json::json!(info.branch);
+        entry["status"] = serde_json::json!(info.status);
+        entry["is_git_repo"] = serde_json::json!(info.is_git_repo);
+        // Include ahead/behind for git repos with remotes
+        if info.is_git_repo {
+            let gh = crate::github::get_github_status_cached(state, path);
+            if gh.has_remote {
+                entry["ahead"] = serde_json::json!(gh.ahead);
+                entry["behind"] = serde_json::json!(gh.behind);
+            }
+        }
+        match crate::worktree::get_worktree_paths_cached(state, path) {
+            Ok(inventory) if !inventory.worktree_paths.is_empty() => {
+                entry["worktrees"] = to_json_or_error(&inventory.worktree_paths)
+            }
+            Err(error) => entry["worktree_error"] = serde_json::json!(error),
+            _ => {}
+        }
+        results.push(entry);
+    }
+
+    let filled = futures_util::future::join_all(remote_rows.into_iter().map(
+        |(index, connection_id, path)| {
+            let entry = results[index].clone();
+            async move {
+                (
+                    index,
+                    remote_repo_row(state, &connection_id, &path, entry).await,
+                )
+            }
+        },
+    ))
+    .await;
+    for (index, entry) in filled {
+        results[index] = entry;
+    }
+    results
+}
+
+async fn handle_repo_listing(state: &Arc<AppState>, args: &serde_json::Value) -> serde_json::Value {
     let action = match require_action(args, "repo", REPO_ACTIONS) {
         Ok(a) => a,
         Err(e) => return e,
@@ -714,80 +930,7 @@ fn handle_repo_listing(state: &Arc<AppState>, args: &serde_json::Value) -> serde
     match action {
         "list" => {
             let repo_data = crate::config::load_repositories();
-            let repos = repo_data
-                .get("repos")
-                .cloned()
-                .unwrap_or(serde_json::json!({}));
-            let repo_order = repo_data
-                .get("repoOrder")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let groups = repo_data
-                .get("groups")
-                .cloned()
-                .unwrap_or(serde_json::json!({}));
-
-            // Build group membership lookup: repo_path → group name
-            let mut repo_group: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
-            if let Some(groups_obj) = groups.as_object() {
-                for (_gid, group) in groups_obj {
-                    let group_name = group["name"].as_str().unwrap_or("").to_string();
-                    if let Some(order) = group["repoOrder"].as_array() {
-                        for path_val in order {
-                            if let Some(path) = path_val.as_str() {
-                                repo_group.insert(path.to_string(), group_name.clone());
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut results: Vec<serde_json::Value> = Vec::new();
-            for path_val in &repo_order {
-                let path = match path_val.as_str() {
-                    Some(p) => p,
-                    None => continue,
-                };
-                let repo_entry = repos.get(path);
-                let display_name = repo_entry
-                    .and_then(|r| r["displayName"].as_str())
-                    .unwrap_or("")
-                    .to_string();
-
-                let info = crate::git::get_repo_info_cached(state, path);
-                let worktrees = crate::worktree::get_worktree_paths_cached(state, path);
-
-                let mut entry = serde_json::json!({
-                    "path": path,
-                    "name": if display_name.is_empty() { &info.name } else { &display_name },
-                    "branch": info.branch,
-                    "status": info.status,
-                    "is_git_repo": info.is_git_repo,
-                });
-                // Include ahead/behind for git repos with remotes
-                if info.is_git_repo {
-                    let gh = crate::github::get_github_status_cached(state, path);
-                    if gh.has_remote {
-                        entry["ahead"] = serde_json::json!(gh.ahead);
-                        entry["behind"] = serde_json::json!(gh.behind);
-                    }
-                }
-                if let Some(group_name) = repo_group.get(path) {
-                    entry["group"] = serde_json::json!(group_name);
-                }
-                super::mcp_transport_catalogue::tag_repo_connection(&mut entry, repo_entry);
-                match worktrees {
-                    Ok(worktrees) if !worktrees.is_empty() => {
-                        entry["worktrees"] = to_json_or_error(&worktrees)
-                    }
-                    Err(error) => entry["worktree_error"] = serde_json::json!(error),
-                    _ => {}
-                }
-                results.push(entry);
-            }
-            serde_json::json!(results)
+            serde_json::json!(repo_list_rows(state, &repo_data).await)
         }
         "active" => {
             let repo_data = crate::config::load_repositories();
@@ -835,7 +978,7 @@ fn handle_repo_listing(state: &Arc<AppState>, args: &serde_json::Value) -> serde
 /// The TUIC session behind an MCP call, when the caller is bound to a PTY.
 /// `None` for an unbound caller — never guess one, a wrong id would send a
 /// toast click to somebody else's terminal.
-pub(super) fn resolve_mcp_origin_session(
+pub(crate) fn resolve_mcp_origin_session(
     state: &Arc<AppState>,
     mcp_session_id: Option<&str>,
 ) -> Option<String> {
@@ -861,7 +1004,7 @@ pub(super) fn resolve_mcp_parent_session(
 /// Not the peer id: a hand-opened tab registers under its `$TUIC_SESSION`
 /// while its PTY carries the UUID `create_pty` minted, and anything bound to a
 /// terminal (hands-free, a progress entry) holds the PTY key.
-pub(super) fn resolve_mcp_origin_pty(
+pub(crate) fn resolve_mcp_origin_pty(
     state: &Arc<AppState>,
     mcp_session_id: Option<&str>,
 ) -> Option<String> {
@@ -917,7 +1060,12 @@ fn parse_progress_report_input(
 ) -> Result<crate::progress::ProgressReportInput, serde_json::Value> {
     let kind = args["type"]
         .as_str()
-        .ok_or_else(|| serde_json::json!({"error": "progress requires 'type'"}))
+        .ok_or_else(|| {
+            serde_json::json!({"error": format!(
+                "progress requires 'type'; {}",
+                crate::progress::ProgressKind::REPORTABLE_TYPES
+            )})
+        })
         .and_then(|value| {
             crate::progress::ProgressKind::parse_reportable(value)
                 .map_err(|error| serde_json::json!({"error": error}))
@@ -930,6 +1078,17 @@ fn parse_progress_report_input(
         kind,
         text,
         step: args["step"].as_str().map(str::to_string),
+        question: args
+            .get("question")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                serde_json::from_value(value.clone()).map_err(|error| {
+                    serde_json::json!({
+                        "error": crate::progress::invalid_question(&error.to_string())
+                    })
+                })
+            })
+            .transpose()?,
     })
 }
 
@@ -940,7 +1099,7 @@ fn parse_progress_report_input(
 fn resolve_mcp_origin_agent_type(
     state: &Arc<AppState>,
     mcp_session_id: Option<&str>,
-) -> Option<String> {
+) -> Option<Arc<str>> {
     let peer = resolve_mcp_origin_session(state, mcp_session_id)?;
     let pty = state.live_pty_for_peer(&peer)?;
     state
@@ -1089,6 +1248,15 @@ pub(super) fn story_action_schema() -> serde_json::Value {
     schema
 }
 
+fn workflow_pr_review_unbound(error: &str) -> serde_json::Value {
+    serde_json::json!({
+        "error": format!("{error}. Ask the project owner to use Review with workflow in the PR details."),
+        "code": "pr_review_caller_unbound",
+        "effect": "not_started",
+        "retryable": false,
+    })
+}
+
 pub(super) fn handle_workflow(
     state: &Arc<AppState>,
     caller: super::guards::CallerAuthority,
@@ -1106,6 +1274,10 @@ pub(super) fn handle_workflow(
             if !caller.is_owner() {
                 return serde_json::json!({"error":"neutral workflow requires a local or authenticated caller"});
             }
+            let manual_review = matches!(
+                input.as_ref(),
+                crate::workflows::neutral_api::model::NeutralAction::StartPrReview { .. }
+            );
             let bound = resolve_mcp_origin_pty(state, mcp_session_id)
                 .and_then(|pty| {
                     Some((
@@ -1126,7 +1298,12 @@ pub(super) fn handle_workflow(
                     ))
                 });
             let Some((project, identity)) = bound else {
-                return serde_json::json!({"error":"neutral workflow requires a bound live managed session with a project"});
+                let error = "neutral workflow requires a bound live managed session with a project";
+                return if manual_review {
+                    workflow_pr_review_unbound(error)
+                } else {
+                    serde_json::json!({"error":error})
+                };
             };
             match crate::workflows::neutral_api::neutral_action(
                 state,
@@ -1134,7 +1311,16 @@ pub(super) fn handle_workflow(
                 *input,
                 Some(crate::workflows::NativeCaller::Agent(identity)),
             ) {
-                Ok(reply) => to_json_or_error(reply),
+                Ok(reply) => {
+                    crate::workflows::neutral_api::agent_view::compact(to_json_or_error(reply))
+                }
+                Err(error)
+                    if manual_review
+                        && error
+                            == crate::workflows::neutral_api::refusal::NATIVE_CALLER_UNBOUND =>
+                {
+                    workflow_pr_review_unbound(&error)
+                }
                 Err(error) => serde_json::json!({"error":error}),
             }
         }
@@ -1229,6 +1415,7 @@ pub(super) async fn handle_progress(
         Ok(input) => input,
         Err(error) => return error,
     };
+    let author = resolve_mcp_origin_session(state, mcp_session_id);
     let agent_name = resolve_mcp_origin_session(state, mcp_session_id)
         .and_then(|id| state.peer_agents.get(&id).map(|peer| peer.name.clone()));
     let agent_type = resolve_mcp_origin_agent_type(state, mcp_session_id);
@@ -1239,14 +1426,14 @@ pub(super) async fn handle_progress(
         .map(|(_, session)| session.to_string());
     let state = state.clone();
     run_blocking_handler(move || {
-        match report_progress(
+        match report_progress_with_origin(
             &state,
             workspace_path.as_deref(),
             input,
-            agent_name,
-            agent_type.as_deref(),
+            (agent_name, agent_type.as_deref()),
             pty_id.as_deref(),
             acp_session_id.as_deref(),
+            author.as_deref(),
         ) {
             Ok(receipt) => to_json_or_error(receipt),
             Err(error) => serde_json::json!({"error": error}),
@@ -1267,13 +1454,35 @@ pub(crate) fn report_progress(
     pty_id: Option<&str>,
     acp_session_id: Option<&str>,
 ) -> Result<crate::progress::ProgressReceipt, String> {
-    let submitted = crate::progress::submit_progress_report(
+    report_progress_with_origin(
+        state,
+        workspace_path,
+        input,
+        (agent_name, agent_type),
+        pty_id,
+        acp_session_id,
+        None,
+    )
+}
+
+/// `agent` is the reporting agent's display name and type.
+fn report_progress_with_origin(
+    state: &Arc<AppState>,
+    workspace_path: Option<&str>,
+    input: crate::progress::ProgressReportInput,
+    (agent_name, agent_type): (Option<String>, Option<&str>),
+    pty_id: Option<&str>,
+    acp_session_id: Option<&str>,
+    author: Option<&str>,
+) -> Result<crate::progress::ProgressReceipt, String> {
+    let submitted = crate::progress::submit_progress_report_with_origin(
         state.as_ref(),
         workspace_path,
         input,
         agent_name,
         agent_type,
         pty_id,
+        author,
     )?;
     let blocked_question = (submitted.kind == crate::progress::ProgressKind::Blocked)
         .then(|| (submitted.pty_id.clone(), submitted.text.clone()));
@@ -1322,85 +1531,7 @@ pub(crate) fn report_progress(
     Ok(receipt)
 }
 
-/// Announce a committed entry on both transports and hand back its receipt.
-/// Shared by the reporting tool and `intent:` capture: one entry, one push,
-/// whichever half of the journal wrote it.
-pub(crate) fn emit_progress_entry(
-    state: &AppState,
-    entry: crate::progress::ProgressEntry,
-) -> crate::progress::ProgressReceipt {
-    emit_progress_entry_with_acp(state, entry, None)
-}
-
-fn emit_progress_entry_with_acp(
-    state: &AppState,
-    entry: crate::progress::ProgressEntry,
-    acp_session_id: Option<&str>,
-) -> crate::progress::ProgressReceipt {
-    let receipt = crate::progress::ProgressReceipt { id: entry.id };
-    let mut payload = serde_json::json!({ "entry": &entry });
-    if let Some(session_id) = acp_session_id {
-        payload["acpSessionId"] = serde_json::json!(session_id);
-    }
-    let repo_path = entry.project.clone();
-    // There is no bus→window forwarder: producers dual-emit (AGENTS.md).
-    #[cfg(feature = "desktop")]
-    if let Some(app) = state.app_handle.read().as_ref() {
-        let _ = app.emit(
-            "progress-recorded",
-            serde_json::json!({"repo_path": &repo_path, "payload": &payload}),
-        );
-    }
-    let _ = state
-        .event_bus
-        .send(crate::state::AppEvent::ProgressRecorded { repo_path, payload });
-    // A terminal that reports done or hands work off has moved on from any
-    // question it raised with `blocked`. The accumulator clears only that
-    // source; a later `blocked` re-arms by replacing the question text.
-    if matches!(
-        entry.kind,
-        crate::progress::ProgressKind::Done | crate::progress::ProgressKind::Delegated
-    ) && let Some(session_id) = entry.pty_id.as_deref()
-        && state.session_maps.sessions.contains_key(session_id)
-    {
-        state.emit_pty_event(crate::state::AppEvent::PtyParsed {
-            session_id: session_id.to_string(),
-            parsed: serde_json::json!({"type": "progress-superseded"}).into(),
-        });
-    }
-    receipt
-}
-
-/// Journal a spawn or a send as a hand-off between two terminals, for the
-/// Progress Flow view.
-///
-/// Silent on every skip, like `intent:` capture: collection is off, the sender
-/// is in no registered project, or the sender is not a terminal. `from_peer` is
-/// a peer identity and is walked back to the PTY it runs in.
-pub(crate) fn journal_hand_off(
-    state: &AppState,
-    kind: crate::progress::ProgressKind,
-    from_peer: &str,
-    to_pty: &str,
-    to_name: Option<&str>,
-    text: &str,
-) {
-    let Some(from_pty) = state.live_pty_for_peer(from_peer) else {
-        return;
-    };
-    match crate::progress::record_hand_off(state, kind, &from_pty, to_pty, to_name, text) {
-        Ok(entry) => {
-            emit_progress_entry(state, entry);
-        }
-        Err(error) => tracing::debug!(
-            source = "progress",
-            from = %from_pty,
-            to = %to_pty,
-            error = %error,
-            "hand-off not recorded in the Progress journal"
-        ),
-    }
-}
+use crate::progress::emit_progress_entry_with_acp;
 
 /// How many HTML tab ids one TUIC session may keep registered for auto-close.
 ///
@@ -1628,31 +1759,18 @@ fn handle_ui_toast(
             // desktop WebView listens on the Tauri bridge and there is no
             // bus→window forwarder, so a bus-only send made this tool a no-op on
             // the very client the user is usually sitting in front of.
-            #[cfg(feature = "desktop")]
-            if let Some(ref app) = *state.app_handle.read() {
-                use tauri::Emitter;
-                let _ = app.emit(
-                    "mcp-toast",
-                    serde_json::json!({
-                        "title": title,
-                        "message": message,
-                        "level": level,
-                        "sound": sound,
-                        "urgency": urgency,
-                        "origin_repo_path": origin_repo_path,
-                        "origin_session_id": origin_session_id,
-                    }),
-                );
-            }
-            let _ = state.event_bus.send(crate::state::AppEvent::McpToast {
-                title,
-                message,
-                level,
-                sound,
-                urgency,
-                origin_repo_path,
-                origin_session_id,
-            });
+            crate::state::notify_user(
+                state,
+                crate::state::AppEvent::McpToast {
+                    title,
+                    message,
+                    level,
+                    sound,
+                    urgency,
+                    origin_repo_path,
+                    origin_session_id,
+                },
+            );
             serde_json::json!({"ok": true})
         }
         other => serde_json::json!({"error": format!(
@@ -1874,7 +1992,7 @@ pub(super) async fn handle_repo_with_caller(
         "work_item" | "work_item_act" => {
             super::mcp_work_item::handle(state, args, mcp_session_id).await
         }
-        "list" | "active" => handle_repo_listing(state, args),
+        "list" | "active" => handle_repo_listing(state, args).await,
         "add" => {
             let path = match require_path(args, action) {
                 Ok(path) => path,
@@ -1912,6 +2030,8 @@ pub(super) async fn handle_repo_with_caller(
         | "worktree_lifecycle"
         | "worktree_create"
         | "worktree_remove"
+        | "archived_list"
+        | "archived_remove"
         | "orphan_cleanup_answer"
         | "branch_delete" => {
             handle_worktree_with_caller(state, args, is_claude_code, mcp_session_id).await
@@ -2104,12 +2224,17 @@ pub(super) fn handle_debug_unified(
             super::log_routes::eval_debug_script(state, script)
         }
         "agent_detection" | "logs" | "sessions" => handle_debug(state, args),
+        "gateway" => crate::provider_gateway::stats::report(
+            &state.gateway.gateway,
+            args["reset"].as_bool().unwrap_or(false),
+        ),
         "help" => serde_json::json!({
             "actions": {
                 "help": "This guide.",
                 "agent_detection": "Agent detection pipeline diagnostics. Optional session_id (omit for all sessions).",
                 "logs": "App log entries (info/warn/error mirrored from JS). Params: level, source, limit (default 50).",
                 "sessions": "All PTY sessions with pid, cwd, foreground process info.",
+                "gateway": "Provider gateway per-caller counters, recent requests and per-bucket quota state. Optional reset=true starts a new window (buckets stay).",
                 "frame_workload_dump": "Persist enabled frame recorder; async result in eval_js logs. Requires responsive desktop JS.",
                 "invoke_js": "Execute JS in the main WebView (local or authenticated callers). Use `return expr` for output. Result + captured console output logged as source='eval_js'. Read via logs(source='eval_js', limit=1)."
             },
@@ -2140,37 +2265,4 @@ pub(super) fn handle_debug_unified(
             "Unknown action '{}' for tool 'debug'. Available: {}", other, DEBUG_ACTIONS
         )}),
     }
-}
-
-pub(crate) struct DaemonWorkspace {
-    pub path: String,
-    pub id: String,
-}
-
-pub(crate) async fn create_daemon_worktree(
-    state: &Arc<AppState>,
-    project: &str,
-    branch: &str,
-    base_ref: Option<&str>,
-) -> Result<DaemonWorkspace, String> {
-    super::worktree_routes::create_worktree_shared(
-        state,
-        project.into(),
-        branch.into(),
-        base_ref.map(str::to_owned),
-        None,
-        false,
-        None,
-    )
-    .await
-    .map_err(|(_, value)| value.0.to_string())
-    .and_then(|created| {
-        if let Some(error) = created.setup_script_error {
-            return Err(error.to_string());
-        }
-        Ok(DaemonWorkspace {
-            path: created.path,
-            id: created.workspace_id,
-        })
-    })
 }

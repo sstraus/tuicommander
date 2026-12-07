@@ -17,18 +17,15 @@ vi.mock("../../../invoke", () => ({
 	listen: mockListen,
 }));
 
-vi.mock("../../../stores/appLogger", () => ({
-	appLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-}));
-
 import { AppearanceTab } from "../../../components/SettingsPanel/tabs/AppearanceTab";
 import { GeneralTab } from "../../../components/SettingsPanel/tabs/GeneralTab";
 import { TerminalTab } from "../../../components/SettingsPanel/tabs/TerminalTab";
 import { settingsStore } from "../../../stores/settings";
+import { recordedConfig } from "../../fixtures/recordedConfig";
 
 function invokeImpl(config: Record<string, unknown> = {}) {
 	return (cmd: string) => {
-		if (cmd === "load_config") return Promise.resolve({ ...config });
+		if (cmd === "load_config") return Promise.resolve(recordedConfig(config));
 		return Promise.resolve(undefined);
 	};
 }

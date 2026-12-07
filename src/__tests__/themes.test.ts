@@ -7,15 +7,6 @@ vi.mock("../invoke", () => ({
 	invoke: vi.fn().mockResolvedValue([]),
 }));
 
-vi.mock("../stores/appLogger", () => ({
-	appLogger: {
-		warn: vi.fn(),
-		info: vi.fn(),
-		error: vi.fn(),
-		debug: vi.fn(),
-	},
-}));
-
 /** Minimal Rust ThemeEntry fixture matching serde snake_case shape */
 function makeRustEntry(overrides: {
 	key?: string;

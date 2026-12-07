@@ -24,3 +24,5 @@ References:
 The upstream CLI source documents the macOS sandbox warning and implements
 `-` as stdout. Certificate availability in `CertDomains` is not proof that a
 consumer has loaded a certificate or bound a TLS listener.
+
+`bundle-error.txt` was deleted in 3284-513d because no test reads it; recover it from git history.

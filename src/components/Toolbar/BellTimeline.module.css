@@ -1,0 +1,136 @@
+.timeline {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.scopeRow {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.search {
+  flex: 1;
+  min-width: 0;
+}
+
+.dayHeader {
+  padding: 6px 10px 2px;
+  font-size: var(--font-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+}
+
+.rows {
+  overflow-y: auto;
+  min-height: 0;
+}
+
+/* One line per event; the detail line below stays small and muted. */
+.row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+/* A row without a link is not a control. */
+.staticRow {
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+button[data-control-layout="row"].row {
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+button.row[data-control-layout="row"] {
+  width: 100%;
+  background: none;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+}
+
+button.row[data-control-layout="row"]:hover {
+  background: var(--bg-highlight);
+}
+
+.dot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--fg-muted);
+}
+
+.dotOk {
+  background: var(--success);
+}
+
+.dotWarn {
+  background: var(--warning);
+}
+
+.dotError {
+  background: var(--error);
+}
+
+.dotLive {
+  background: var(--accent);
+}
+
+.body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.line {
+  font-size: var(--font-sm);
+  color: var(--fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.detail {
+  font-size: var(--font-xs);
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.time {
+  flex-shrink: 0;
+  font-size: var(--font-xs);
+  color: var(--fg-muted);
+}
+
+.footer {
+  display: flex;
+  justify-content: flex-end;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border);
+}
+
+.empty {
+  padding: 16px 12px;
+  text-align: center;
+  color: var(--fg-muted);
+  font-size: var(--font-sm);
+}

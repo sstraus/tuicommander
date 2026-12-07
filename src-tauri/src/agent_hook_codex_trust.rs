@@ -504,8 +504,11 @@ mod tests {
                 .unwrap()
                 .block_on(async {
                     let guard = INSTALL_LOCK.lock().await;
-                    let mut status = Box::pin(crate::agent_hook_commands::get_agent_hook_state(
+                    // A supported host: on Windows the real check needs `tuic.exe`
+                    // beside the running binary, which a test archive lacks.
+                    let mut status = Box::pin(crate::agent_hook_commands::get_agent_hook_state_on(
                         "codex".into(),
+                        false,
                     ));
                     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
                     assert!(std::future::Future::poll(status.as_mut(), &mut context).is_pending());

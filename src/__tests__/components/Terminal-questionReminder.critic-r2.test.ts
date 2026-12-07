@@ -6,9 +6,6 @@ import { makeTerminal } from "../helpers/store";
 const { remind } = vi.hoisted(() => ({ remind: vi.fn().mockResolvedValue(undefined) }));
 
 vi.mock("../../stores/notifications", () => ({ notificationsStore: { playQuestionReminder: remind } }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() },
-}));
 
 const ask = (id: string) => terminalsStore.update(id, { awaitingInput: "question" });
 

@@ -8,12 +8,13 @@ import { toastsStore } from "../../stores/toasts";
 import { HttpRpcError, rpc } from "../../transport";
 import { spacedUrlPaste } from "../../utils/pastedUrl";
 import { promptKeyAction } from "../../utils/promptKeybinding";
+import { randomUuid } from "../../utils/randomId";
 import { agentInputPayload, sendCommand, waitForAgentEnterGap } from "../../utils/sendCommand";
 import { sendNativeChoice } from "../../utils/sendNativeChoice";
 import { useBrowserDictation } from "../useBrowserDictation";
 import { useKeyboardCorrection } from "../useKeyboardCorrection";
 import type { ChoicePrompt, SlashMenuItem } from "../useSessions";
-import { clearDictationPartial, loadDictationPartial, saveDictationPartial } from "../utils/dictationPartial";
+import { loadDictationPartial, saveDictationPartial } from "../utils/dictationPartial";
 import { retryWrite } from "../utils/retryWrite";
 import { ChoicePromptOverlay } from "./ChoicePromptOverlay";
 import styles from "./CommandInput.module.css";
@@ -61,10 +62,9 @@ interface CommandInputProps {
 export function CommandInput(props: CommandInputProps) {
 	const keyboardCorrection = useKeyboardCorrection();
 	const promptDraft = createMemo(() => terminalPromptDraft(props.sessionId));
-	// Offer a restored dictated draft without writing on mount. The PTY may have
-	// changed while this client was away; reconcile it on the first explicit edit/send.
+	// Offer a restored typed or dictated draft without writing on mount. The PTY may
+	// have changed while this client was away; reconcile it on the first explicit edit/send.
 	const restoredPartial = loadDictationPartial(props.sessionId);
-	let savedPartial = restoredPartial;
 	const [value, setValue] = createSignal(restoredPartial);
 	const [submitting, setSubmitting] = createSignal(false);
 	const [queueMenu, setQueueMenu] = createSignal(false);
@@ -105,7 +105,7 @@ export function CommandInput(props: CommandInputProps) {
 			const result = await rpc<{ accepted: boolean; typed: boolean }>("enqueue_agent_command", {
 				sessionId,
 				text,
-				...(localChatDraft() ? { idempotencyKey: crypto.randomUUID() } : { expectedDraft: draft }),
+				...(localChatDraft() ? { idempotencyKey: randomUuid() } : { expectedDraft: draft }),
 			});
 			if (!result.accepted) throw new Error("Queue was not accepted");
 			props.onQueued?.(sessionId);
@@ -182,18 +182,6 @@ export function CommandInput(props: CommandInputProps) {
 		),
 	);
 
-	createEffect(() => {
-		const pv = props.prefillValue;
-		if (pv?.text) {
-			setValue(pv.text);
-			if (textareaEl) {
-				textareaEl.value = pv.text;
-				textareaEl.focus();
-				autoResize();
-			}
-		}
-	});
-
 	// PTY → textarea sync. The PWA textarea is the source of truth for user
 	// input; we stream deltas to the PTY via syncDelta(). Two gates:
 	//   1. Post-send guard — within POST_SEND_GUARD_MS of Enter, ignore every
@@ -229,10 +217,8 @@ export function CommandInput(props: CommandInputProps) {
 		textareaEl.value = restoredPartial;
 		autoResize();
 	});
-	// Any draft other than the one dictation saved (an edit, a send, Escape, history) retires the partial.
-	createEffect(() => {
-		if (value() !== savedPartial) clearDictationPartial(props.sessionId);
-	});
+	// Keep the current composer text, so leaving the session or a reload does not lose it. A send empties it.
+	createEffect(on(value, (text) => saveDictationPartial(props.sessionId, text), { defer: true }));
 
 	function autoResize() {
 		if (!textareaEl) return;
@@ -295,12 +281,26 @@ export function CommandInput(props: CommandInputProps) {
 		getDraft: () => textareaEl?.value ?? value(),
 		setDraft: (text) => {
 			if (textareaEl) textareaEl.value = text;
-			savedPartial = text;
-			saveDictationPartial(props.sessionId, text);
 			updateInput(text);
 		},
 		onRecording: (active) => props.onBrowserDictating?.(active),
 	});
+
+	createEffect(
+		on(
+			() => props.prefillValue,
+			(prefill) => {
+				if (!prefill?.text || !localChatDraft() || props.sessionExists === false || submitting() || !textareaEl) return;
+				browserDictation.cancel();
+				inputRequest = null;
+				// Prefill is purely local: only the existing Send/Queue Action may touch the PTY.
+				setValue(prefill.text);
+				textareaEl.value = prefill.text;
+				textareaEl.focus();
+				autoResize();
+			},
+		),
+	);
 
 	function handleInput(e: InputEvent & { currentTarget: HTMLTextAreaElement }) {
 		browserDictation.cancel();
@@ -395,13 +395,15 @@ export function CommandInput(props: CommandInputProps) {
 		const data = key === "Tab" ? "\t" : key === "ArrowUp" ? "\x1b[A" : "\x1b[B";
 		// A waiting agent can own a picker without a parsed choice_prompt. Keep
 		// navigation in the PTY, not in the free-text answer or shell history.
-		const request = atomicReply()
-			? null
-			: key === "Tab"
-				? (syncedText ?? restoredPartial).length > 0
-					? { kind: "completion" as const, armed: true }
-					: null
-				: { kind: "history" as const, armed: false };
+		// A parsed choice_prompt owns the keys the same way.
+		const request =
+			atomicReply() || props.choicePrompt
+				? null
+				: key === "Tab"
+					? (syncedText ?? restoredPartial).length > 0
+						? { kind: "completion" as const, armed: true }
+						: null
+					: { kind: "history" as const, armed: false };
 		inputRequest = request;
 		void writePty(data).then(
 			() => {
@@ -442,7 +444,7 @@ export function CommandInput(props: CommandInputProps) {
 			try {
 				await parkChatDraft();
 				if (props.busy) {
-					await rpc("enqueue_agent_command", { sessionId, text, idempotencyKey: crypto.randomUUID() });
+					await rpc("enqueue_agent_command", { sessionId, text, idempotencyKey: randomUuid() });
 					props.onQueued?.(sessionId);
 					void chatViewStore.refreshQueue(sessionId).catch(() => {});
 				} else {

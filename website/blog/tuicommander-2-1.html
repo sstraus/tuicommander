@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TUICommander 2.0 → 2.1: what changed — TUICommander Blog</title>
+  <meta name="description" content="A guided tour of the 2.0.0 and 2.1.0 releases, grouped by what you can do now, with a link to the post for each highlight." />
+
+  <meta property="og:title" content="TUICommander 2.0 → 2.1: what changed — TUICommander" />
+  <meta property="og:description" content="A guided tour of the 2.0.0 and 2.1.0 releases, grouped by what you can do now, with a link to the post for each highlight." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/tuicommander-2-1.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-15">November 15, 2026</time>
+      <h1>TUICommander 2.0 → 2.1: what changed</h1>
+      <p class="blog-post-summary">A guided tour of the 2.0.0 and 2.1.0 releases, grouped by what you can do now, with a link to the post for each highlight.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>Two releases, one list</h2>
+      <p>2.0.0 shipped on November 1 and 2.1.0 on November 14, after five betas that started on October 22. A changelog of that size is hard to read, so here is the short version, grouped by what changed for you. Each highlight links to a post with the details.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Remote and multi-machine</h2>
+      <ul><li><a href="/blog/remote-deploy-on-connect.html"><strong>Remote machines deploy themselves.</strong> “Deploy on connect” downloads the matching <code>tuic-remote</code>, copies it over SSH when its hash changes, starts it on loopback and reconnects through the tunnel.</a></li><li><a href="/blog/many-tuicommanders.html"><strong>Many TUICommanders, one sidebar.</strong> Several instances and remote machines working together.</a></li><li>The terminal WebSocket can compress frames with deflate. On a replay of a real Codex session, 2.2 MB of grid frames became 127 KB.</li></ul>
+    </div>
+
+    <div class="blog-section">
+      <h2>Phone, voice, browser</h2>
+      <ul><li><a href="/blog/phone-app-grew-up.html"><strong>The phone app grew up.</strong> Queued prompts show with Cancel and Send now controls, among other changes.</a></li><li><a href="/blog/hands-free-voice.html"><strong>Hands-free voice.</strong> Continuous conversation with a terminal or an AI Chat, with spoken replies synthesized locally.</a></li></ul>
+      <figure class="blog-figure"><img src="/shots/a-phone.webp" alt="The phone app session list with a session waiting for input" width="560" height="1173" loading="lazy" /><figcaption>The phone's session list: working, idle and awaiting counts, and a session asking for input.</figcaption></figure>
+    </div>
+
+    <div class="blog-section">
+      <h2>Coordinating agents</h2>
+      <ul><li><a href="/blog/project-progress.html"><strong>Project Progress.</strong> Agents record outcomes, decisions and blockers, and a panel answers “what changed since I last looked?”</a></li><li><a href="/blog/automations.html"><strong>Automations.</strong> Scheduled agent runs with timezones, templates and notification only when needed.</a></li><li>The <code>agent</code> tool now has three roles. A plain agent keeps spawn and its task actions. Launch and subscribe belong to a registered orchestrator, and others get <code>role_denied</code>.</li><li>After an app update, the restart waits until no session is busy or awaiting input (<strong>Wait for agents before restarting</strong>, on by default), and every agent tab with a confirmed session resumes on its own (<strong>Resume all agents after an update</strong>, on by default).</li><li>The status bar Agents ticker opens the Activity Dashboard when clicked.</li></ul>
+    </div>
+
+    <div class="blog-section">
+      <h2>Panels and views</h2>
+      <ul><li><a href="/blog/cli-or-chat.html"><strong>CLI or Chat.</strong> A chat view of the same agent session, next to the terminal.</a></li><li><a href="/blog/design-mode.html"><strong>Design Mode.</strong> Point at an element in the browser and the agent receives what it needs to find the code.</a></li><li>The tab-bar <strong>+</strong> opens an agent menu ranked by how you used agents on that branch. Alt/Option-click and Cmd/Ctrl+T open a plain terminal.</li><li>The sidebar layout switch cycles R (rich), C (compact) and H (live harness branches).</li></ul>
+    </div>
+
+    <div class="blog-section">
+      <h2>Platform and plumbing</h2>
+      <ul><li><a href="/blog/mcp-proxy-hub.html"><strong>MCP proxy hub.</strong> Configure upstream servers once for every agent.</a></li><li><a href="/blog/zero-config-agents.html"><strong>Zero-config agents.</strong> The bridge and the launch rules install themselves.</a></li><li><a href="/blog/tuic-cli.html"><strong>The <code>tuic</code> CLI.</strong> Sessions, agents and mail from a script, and tmux compatibility.</a></li><li><a href="/blog/settings.html"><strong>Settings.</strong> Search, Expert mode and confirmation only when an agent adds authority.</a></li><li><a href="/blog/worktree-cleanup.html"><strong>Worktree cleanup.</strong> A safety checklist and merge proof for squash and rebase.</a></li><li>Quota: Claude sessions update their 5-hour and weekly quota from the Claude status line, with no extra request. pi sessions show their subscription quota too.</li></ul>
+    </div>
+
+    <div class="blog-section">
+      <h2>What 2.1.0 adds on top</h2>
+      <p>2.1.0 followed two weeks after 2.0.0. Beyond the items above, it adds shared quota readouts for Claude, Codex and pi, the ranked agent menu behind the tab-bar <strong>+</strong>, and the agent roles. Most of the remote, phone, voice, coordination and panel work in this list came with the 2.0.0 betas and the final 2.0.0 release.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Upgrading</h2>
+      <p>TUICommander updates itself. If agents are working, the restart waits for them, and they resume afterwards. After updating, reinstall the pi extension and the OpenCode plugin in Settings if you want the current-tool readout for those agents. Release notes are in the <a href="https://github.com/sstraus/tuicommander/blob/main/CHANGELOG.md">changelog</a>.</p>
+    </div>
+
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

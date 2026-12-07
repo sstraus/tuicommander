@@ -1,0 +1,179 @@
+name: Candidate 8 predecessor proof
+
+on:
+  workflow_call:
+
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify source, attempt, completed jobs and artifact provenance
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import io
+          import json
+          import os
+          import re
+          import subprocess
+          import zipfile
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          repo = 'sstraus/tuicommander'
+          repo_id = 1160075256
+          run_id = 47849653759
+          attempt = 2
+          sha = '7578af4591a868fe6514ae7fc8740ce49385df04'
+          branch = 'release/2.1.4-candidate-7'
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def api(path):
+              return subprocess.check_output(['gh', 'api', f'repos/{repo}/actions/{path}'])
+
+          def metadata(path):
+              return json.loads(api(path))
+
+          def timestamp(value):
+              return datetime.fromisoformat(value.replace('Z', '+00:00'))
+
+          def source_tree(commit):
+              tree = subprocess.check_output(['git', 'ls-tree', '-rz', '--full-tree', commit])
+              return [entry for entry in tree.split(b'\0') if entry and
+                      not entry.split(b'\t', 1)[1].startswith(b'.github/workflows/')]
+
+          require(os.environ['GITHUB_REPOSITORY'] == repo
+                  and os.environ['REPOSITORY_ID'] == str(repo_id)
+                  and os.environ['GITHUB_EVENT_NAME'] == 'push'
+                  and os.environ['GITHUB_REF'] == 'refs/heads/release/2.1.4-candidate-8',
+                  'Candidate 8 proof called from an unexpected repository or event')
+          head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          require(head == os.environ['GITHUB_SHA'] and source_tree(head) == source_tree(sha),
+                  'Candidate source tree differs from the predecessor outside .github/workflows/')
+
+          endpoint = f'runs/{run_id}/attempts/{attempt}'
+          run = metadata(endpoint)
+          require((run['id'], run['run_attempt'], run['head_sha'], run['head_branch'],
+                   run['event'], run['status'], run['path'], run['workflow_id']) ==
+                  (run_id, attempt, sha, branch, 'push', 'completed', '.github/workflows/ci.yml', 237363871),
+                  'Unexpected predecessor workflow run')
+          for field in ('repository', 'head_repository'):
+              require((run[field]['id'], run[field]['full_name']) == (repo_id, repo),
+                      f'Unexpected predecessor {field}')
+
+          response = metadata(f'{endpoint}/jobs?per_page=100')
+          jobs = response['jobs']
+          require(len(jobs) == response['total_count'], 'Incomplete predecessor job list')
+
+          def unique(entries, name):
+              matches = [entry for entry in entries if entry['name'] == name]
+              require(len(matches) == 1, f'Missing or ambiguous predecessor evidence for {name}')
+              return matches[0]
+
+          def passed(name, *steps):
+              job = unique(jobs, name)
+              require((job['run_id'], job['run_attempt'], job['head_sha'],
+                       job['status'], job['conclusion']) ==
+                      (run_id, attempt, sha, 'completed', 'success'),
+                      f'Predecessor job did not pass: {name}')
+              for step in steps:
+                  result = unique(job['steps'], step)
+                  require((result['status'], result['conclusion']) == ('completed', 'success'),
+                          f'Predecessor step did not pass: {name} / {step}')
+              print(f'Verified {name} (job {job["id"]})')
+              return job
+
+          passed('Frontend checks', 'Typecheck', 'Shell tests', 'Source policy',
+                 'Third-party notices (JavaScript)', 'Release body size workflow contracts',
+                 'Remote daemon release workflow contracts', 'Discord changelog workflow contracts',
+                 'Nightly cleanup rerun workflow contracts', 'Linux desktop release workflow contracts',
+                 'Frontend shard workflow contracts')
+          for shard in range(1, 5):
+              job = passed(f'Frontend tests ({shard}/4)', 'Install dependencies', 'Runner resources')
+              tests = unique(job['steps'], 'Tests')
+              require((tests['status'], tests['conclusion']) == ('completed', 'skipped'),
+                      f'Expected release Vitest skip for shard {shard}')
+          passed('Remote daemon (no-default-features)', 'Check tuic-remote', 'Headless tests')
+          passed('Rust (Windows-x64 Clippy)', 'Desktop frontend embedding', 'Windows library compile check', 'Clippy')
+          passed('Rust (macOS-ARM Clippy)', 'Desktop frontend embedding', 'Clippy')
+
+          upload = 'Run actions/upload-artifact@v4'
+          native_artifacts = [
+              ('Windows-x64', 1, 16090799573, '90f0d36a844c5f95cd45fcd0b99146e78307e2f49d3477199e155672bf3899e5'),
+              ('Windows-x64', 2, 16091949282, 'f2546683327a2cc92461cbb063ebfdfc9c35878924b5aa04a817327c373eb35c'),
+              ('Windows-x64', 3, 16091484675, '8201532f98130b52504bd3dc43dcb1a526a82b1a5b7af4d7b00fff17e65ec050'),
+              ('Windows-x64', 4, 16092407549, 'a590270828f0c0b8f1ec69aa9ce9e8dbfe1b13e714763b16c900ec5e501150c8'),
+              ('macOS-ARM', 1, 16092089778, 'd46fce538859a78636c1301fdb60289405c18113858d7f85b0c8dcd76be66ce8'),
+              ('macOS-ARM', 2, 16093340598, '592d46a12ada79ee38770dd46ee112a9d5c676a9ac4adbea7c3396941c034d18'),
+          ]
+
+          def verify_artifact(artifact_id, name, digest, job):
+              artifact = metadata(f'artifacts/{artifact_id}')
+              origin = artifact['workflow_run']
+              step = unique(job['steps'], upload)
+              require((artifact['id'], artifact['name'], artifact['digest'], artifact['expired']) ==
+                      (artifact_id, name, f'sha256:{digest}', False)
+                      and timestamp(artifact['expires_at']) > datetime.now(timezone.utc)
+                      and timestamp(step['started_at']) <= timestamp(artifact['created_at'])
+                      <= timestamp(step['completed_at'])
+                      and (origin['id'], origin['repository_id'], origin['head_repository_id'],
+                           origin['head_branch'], origin['head_sha']) == (run_id, repo_id, repo_id, branch, sha),
+                      f'Unexpected or expired predecessor artifact {artifact_id}')
+              print(f'Verified metadata for artifact {artifact_id} from {job["name"]}')
+
+          windows_archive = passed('Rust (Windows-x64 archive)', 'Build test archive', upload)
+          verify_artifact(16085803673, f'nextest-windows-latest-{run_id}-{attempt}',
+                          'c92d2a5ea92887c87d22051f5c41322615770d3f71e487155b36e8ab933ac644', windows_archive)
+          mac_archive = passed('Rust (macOS-ARM archive)', 'Build test archive', upload)
+          verify_artifact(16092780916, f'nextest-macos-latest-{run_id}-{attempt}',
+                          'c5562513d7f75cc6e69854b6c06f06d1f151d8815f8822ff9a7d5a7079602749', mac_archive)
+
+          counts = Path(os.environ['RUNNER_TEMP']) / 'predecessor-counts'
+          counts.mkdir()
+          windows_sizes = set()
+          for platform, partition, artifact_id, digest in native_artifacts:
+              job = passed(f'Native tests ({platform} {partition}/4)',
+                           'Run actions/download-artifact@v4', 'Run archived partition', upload)
+              verify_artifact(artifact_id, f'native-counts-{platform}-{partition}', digest, job)
+              data = api(f'artifacts/{artifact_id}/zip')
+              require(hashlib.sha256(data).hexdigest() == digest, f'Count ZIP digest mismatch for {artifact_id}')
+              filename = f'{partition}.txt'
+              with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                  require(archive.namelist() == [filename], f'Unexpected count ZIP entry for {artifact_id}')
+                  content = archive.read(filename)
+              match = re.fullmatch(rb'([0-9]+) ([0-9]+)\n', content)
+              require(match and int(match[1]) > 0, f'Invalid partition counts for {artifact_id}')
+              if platform == 'Windows-x64':
+                  windows_sizes.add(int(match[1]) + int(match[2]))
+              else:
+                  (counts / filename).write_bytes(content)
+          require(len(windows_sizes) == 1, 'Windows partition suite sizes differ')
+
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              summary.write(f'Validated same-source CI run {run_id}, attempt {attempt}.\n\n')
+              summary.write('Vitest was **skipped** in all four predecessor release shards.\n')
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-counts-macOS-ARM-predecessor
+          path: ${{ runner.temp }}/predecessor-counts/*.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7

@@ -2,8 +2,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { appLogger } from "../../stores/appLogger";
 import { browserVoiceMediaSession } from "../../utils/browserVoiceMediaSession";
 
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn() } }));
-
 afterEach(() => {
 	Reflect.deleteProperty(navigator, "mediaSession");
 	vi.unstubAllGlobals();

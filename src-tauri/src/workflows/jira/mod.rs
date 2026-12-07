@@ -1,8 +1,4 @@
 //! Jira Cloud v3 operation contracts. Installed references never confer authority.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "011 awaits host composition in 008")
-)]
 mod catalog;
 mod request;
 pub(crate) use catalog::*;

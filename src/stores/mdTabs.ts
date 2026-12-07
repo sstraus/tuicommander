@@ -6,6 +6,8 @@ import { branchKeyFor, repositoriesStore, resolveRepoPathFor } from "./repositor
 import { type BaseTab, createTabManager } from "./tabManager";
 import { terminalsStore } from "./terminals";
 
+// DEFERRED (2026-11-19) — keep the existing native MCP recovery path until its
+// callers migrate to shared tab recovery; general snapshots already retain these tabs.
 const MCP_RELOAD_KEY = "tui-commander-mcp-markdown-reload";
 
 // Zoom bounds mirror the terminal zoom (useTerminalLifecycle) for consistency.
@@ -132,6 +134,16 @@ export interface TasksTab extends BaseTab {
 	title: string;
 }
 
+/** Native Browser tab: a Chromium page streamed into a canvas (backend: src-tauri/src/browser). */
+export interface BrowserTab extends BaseTab {
+	type: "browser";
+	title: string;
+	/** Last committed URL; "" opens with the address bar focused. */
+	url: string;
+	/** A popup's backend tab, already open: attach instead of opening a new page. */
+	attachId?: string;
+}
+
 /** Discriminated union of all markdown tab types */
 export type MdTabData =
 	| FileTab
@@ -144,7 +156,8 @@ export type MdTabData =
 	| PrDiffTab
 	| HtmlPreviewTab
 	| CommandOverviewTab
-	| TasksTab;
+	| TasksTab
+	| BrowserTab;
 
 /**
  * Resolve a caller-supplied path (repo root or PTY cwd) to a registered repo path.
@@ -717,6 +730,43 @@ function createMdTabsStore() {
 
 			const id = base._nextId("md");
 			return base._addTab({ type: "tasks", id, title: "Tasks", pinned: true } as TasksTab);
+		},
+
+		/** Open a Browser tab. Never a singleton: each tab is its own page. */
+		addBrowser(url = "", repoPath?: string, attachId?: string): string {
+			const id = base._nextId("md");
+			return base._addTab({
+				type: "browser",
+				id,
+				title: "Browser",
+				url,
+				repoPath,
+				attachId,
+				pinned: true,
+			} as BrowserTab);
+		},
+
+		/** An agent opened this page: show it as a Browser tab without taking focus. */
+		addBrowserBackground(url: string, repoPath: string | undefined, attachId: string): string {
+			const id = base._nextId("md");
+			base._addTabBackground({
+				type: "browser",
+				id,
+				title: "Browser",
+				url,
+				repoPath,
+				attachId,
+				pinned: true,
+			} as BrowserTab);
+			return id;
+		},
+
+		/** Record the page's committed URL and title; false when the tab is gone. */
+		updateBrowser(tabId: string, patch: { url?: string; title?: string }): boolean {
+			if (base.get(tabId)?.type !== "browser") return false;
+			if (patch.url !== undefined) base._setState("tabs", tabId, "url" as keyof MdTabData, patch.url as never);
+			if (patch.title) base._setState("tabs", tabId, "title" as keyof MdTabData, patch.title as never);
+			return true;
 		},
 
 		/** Add a PR diff tab (or reuse existing for same repo+prNumber, updating diff content) */

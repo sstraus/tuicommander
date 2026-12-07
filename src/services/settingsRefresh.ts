@@ -18,6 +18,9 @@ interface Reader<T> {
 	apply: (snapshot: T) => void;
 	/** Apply healthy parts now, but retry when an independent part is unavailable. */
 	retryWhen?: (snapshot: T) => boolean;
+	/** Return false to skip the read for a fresh generation the owner accounts for
+	 *  itself (its own write's echo, or one it will re-read after a pending save). */
+	accept?: (generation: number) => boolean;
 }
 
 /** One disposable subscription per window, never a migration/bootstrap hydration. */
@@ -25,6 +28,7 @@ export function createSettingsRefreshCoordinator(subscribe?: typeof subscribeEve
 	const readers = new Set<{
 		owner?: string;
 		section: string;
+		accept?: (generation: number) => boolean;
 		invalidate: () => void;
 		cancel: () => void;
 		dispose: () => void;
@@ -36,6 +40,17 @@ export function createSettingsRefreshCoordinator(subscribe?: typeof subscribeEve
 	let lifetime = 0;
 	let subscriptionRetry: ReturnType<typeof setTimeout> | undefined;
 	let subscriptionDelay = 1000;
+
+	/** One fence for both notices of a write: each generation invalidates a section once. */
+	function notify(owner: string | undefined, section: string, generation: number) {
+		if (![...readers].some((reader) => reader.owner === owner && reader.section === section)) return;
+		const key = `${owner ?? ""}\0${section}`;
+		if (generation <= (generations.get(key) ?? 0)) return;
+		generations.set(key, generation);
+		for (const reader of readers)
+			if (reader.owner === owner && reader.section === section && (reader.accept?.(generation) ?? true))
+				reader.invalidate();
+	}
 
 	function resync(owner?: string) {
 		for (const key of generations.keys()) if (key.startsWith(`${owner ?? ""}\0`)) generations.delete(key);
@@ -58,13 +73,7 @@ export function createSettingsRefreshCoordinator(subscribe?: typeof subscribeEve
 						typeof event.section !== "string"
 					)
 						return;
-					const owner = event.__tuic_origin?.connection;
-					if (![...readers].some((reader) => reader.owner === owner && reader.section === event.section)) return;
-					const key = `${owner ?? ""}\0${event.section}`;
-					if (event.generation <= (generations.get(key) ?? 0)) return;
-					generations.set(key, event.generation);
-					for (const reader of readers)
-						if (reader.owner === owner && reader.section === event.section) reader.invalidate();
+					notify(event.__tuic_origin?.connection, event.section, event.generation);
 				},
 				"remote-connection-status": (raw) => {
 					const status = raw as { id: string; status: string };
@@ -110,8 +119,13 @@ export function createSettingsRefreshCoordinator(subscribe?: typeof subscribeEve
 	}
 
 	return {
-		/** Route legacy notices through the same coalescing and stale-read fence. */
-		invalidate(section: string, connectionId?: string): void {
+		/** Route legacy notices through the same coalescing and stale-read fence. A
+		 *  notice carrying the generation of its write shares the `settings-changed` fence. */
+		invalidate(section: string, connectionId?: string, generation?: number): void {
+			if (generation !== undefined && Number.isSafeInteger(generation) && generation >= 1) {
+				notify(connectionId, section, generation);
+				return;
+			}
 			for (const reader of readers)
 				if (reader.owner === connectionId && reader.section === section) reader.invalidate();
 		},
@@ -130,6 +144,7 @@ export function createSettingsRefreshCoordinator(subscribe?: typeof subscribeEve
 			const entry = {
 				owner: reader.connectionId,
 				section: reader.section,
+				accept: reader.accept,
 				invalidate() {
 					clearRetry();
 					sequence++;

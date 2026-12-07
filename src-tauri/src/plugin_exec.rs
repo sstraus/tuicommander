@@ -1021,31 +1021,42 @@ mod tests {
     // failing-command stderr stalls every other secret operation.
     #[test]
     fn large_mask_does_not_block_other_secret_operations() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
         let store = std::sync::Arc::new(store_with_secret("hunter2-secret-value"));
-        let started = std::sync::Arc::new(AtomicBool::new(false));
-        let big = "error: build failed with a long line of compiler output\n".repeat(20_000);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
         let worker = {
-            let (store, started) = (store.clone(), started.clone());
+            let store = store.clone();
             std::thread::spawn(move || {
-                started.store(true, Ordering::SeqCst);
-                store.mask(&big)
+                crate::secrets::Masker::on_next_mask_for_test(move || {
+                    entered_tx.send(()).expect("mask phase entered");
+                    release_rx
+                        .recv_timeout(Duration::from_secs(30))
+                        .expect("release first mask");
+                });
+                store.mask("first hunter2-secret-value")
             })
         };
-        while !started.load(Ordering::SeqCst) {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            !worker.is_finished(),
-            "fixture too small: the large mask finished before the probe"
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first mask reaches the masking phase");
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let masked = store.mask("token hunter2-secret-value");
+            finished_tx.send(masked).expect("second mask result");
+        });
+        // This is a hang bound, not a workload-speed oracle. The first mask
+        // cannot continue until the second operation has returned or timed out.
+        let result = finished_rx.recv_timeout(Duration::from_secs(10));
+        release_tx.send(()).expect("release first mask");
+        let first = worker.join().expect("first mask thread");
+        second.join().expect("second mask thread");
+        assert_eq!(first, "first [REDACTED]");
+        assert_eq!(
+            result.expect("second operation completes while the first mask is held"),
+            "token [REDACTED]"
         );
-        assert_eq!(store.mask("token hunter2-secret-value"), "token [REDACTED]");
-        assert!(
-            !worker.is_finished(),
-            "second secret operation only completed after the large mask finished"
-        );
-        worker.join().expect("mask thread");
     }
 
     // Catches: owner loses the actionable compiler/login error near the end of stderr.
@@ -1155,10 +1166,9 @@ mod tests {
         }
     }
 
-    // Catches: an owner indexing or build command held to the fixed 30 s deadline,
-    // or a cheap serial batch refused by a calls-per-minute quota.
+    // Catches: an owner indexing or build command held to the fixed 30 s deadline.
     #[tokio::test]
-    async fn plugin_raised_timeout_and_cheap_serial_burst_work() {
+    async fn plugin_raised_timeout_governs_the_child() {
         assert_eq!(exec_timeout(None), Ok(DEFAULT_EXEC_TIMEOUT));
         assert_eq!(DEFAULT_EXEC_TIMEOUT, Duration::from_secs(30));
         assert_eq!(
@@ -1179,8 +1189,13 @@ mod tests {
         .expect("the requested deadline was ignored")
         .expect_err("the sleeper must hit its deadline");
         assert!(error.contains("timed out after 0.2s"), "{error}");
+    }
 
-        for call in 0..150 {
+    // Catches: a cheap serial batch refused by a calls-per-minute quota. The removed
+    // quota was 60 a minute, so 61 calls cross its old boundary; more add no evidence.
+    #[tokio::test]
+    async fn cheap_serial_burst_past_the_old_quota_works() {
+        for call in 0..61 {
             let (status, _, _) = run_budgeted(
                 "budget-burst",
                 "shell",

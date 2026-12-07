@@ -4,5 +4,7 @@
   "connectionId": "01a17d72-21f5-77e3-b1e2-db6c76d4a277",
   "sessionId": null,
   "operation": "list",
-  "retryable": false
+  "retryable": false,
+  "agentCode": -32002,
+  "agentData": "session not found"
 }
