@@ -41,6 +41,9 @@ pub(crate) struct OperatorRequest {
     pub source_generation: Option<String>,
     pub artifact: OperatorArtifact,
     pub decision: OperatorKind,
+    /// Display only; retained and echoed with the exact typed request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +88,16 @@ pub(super) fn request(
         || serde_json::to_vec(&r).map_err(|e| e.to_string())?.len() > 16384
     {
         return Err("operator request must be bounded and exact".into());
+    }
+    if let Some(question) = &r.question
+        && (!matches!(r.decision, OperatorKind::Resume)
+            || question.trim().is_empty()
+            || question.len() > 512
+            || question
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')))
+    {
+        return Err("operator question must be a nonblank single line of at most 512 bytes for a resume decision".into());
     }
     Ok(r)
 }

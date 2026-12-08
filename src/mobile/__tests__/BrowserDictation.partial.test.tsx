@@ -90,12 +90,12 @@ it("forgets the partial once it is sent", async () => {
 });
 
 // Catches: text the user typed over the dictation is replaced by the old transcript after a reload.
-it("forgets the partial once the user edits the draft", () => {
+it("restores the user's edit over the dictation after a reload", () => {
 	mount();
 	dictate("review the changes");
 	fireEvent.input(composer(), { target: { value: "review the changes now" } });
 	reload();
-	expect(composer().value).toBe("");
+	expect(composer().value).toBe("review the changes now");
 });
 
 // Catches: the draft of one session appearing in another session's composer.

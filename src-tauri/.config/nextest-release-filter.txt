@@ -1,0 +1,7 @@
+package(tuic-cli) | package(tuic-bridge) | package(tuic-ipc) | package(tuic-git) |
+package(tuic-core) | package(tuic-test-support) | package(tuic-dictation) |
+binary_id(tuicommander::main) | binary_id(tuicommander::credential_file) |
+binary_id(tuicommander::webkit_nil_url) |
+(package(tuicommander) & kind(lib) & test(/^(pty|plugin_pty|shell_integration|agent_hook|agent_test|background_mode|plugin_exec|plugin_fs|plugin_credentials|exec_probe|tunnels|session_wake|config|fs|dir_watcher|repo_watcher|worktree|remote_|default_app|idle_close|cpu_watchdog|native_|windows_launch|launch_service|prompt_receipt|content_index|critic_1420)/)) |
+package(tuic-ansi) |
+(package(tuicommander) & kind(lib) & test(/^(mcp_http::auth|state)::/))

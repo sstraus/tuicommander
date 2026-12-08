@@ -644,6 +644,9 @@ fn parse_jsonl_file_from_offset(
     // If the byte before the offset is not a newline, we landed in the
     // middle of a line — skip it. If it IS a newline (or offset is 0),
     // we're at a clean boundary and can parse immediately.
+    // `consumed` is the end of the last complete line this pass accounted for; it is
+    // what the caller resumes from, never the size sampled at open.
+    let mut consumed = offset;
     if offset > 0 {
         reader.seek(SeekFrom::Start(offset - 1))?;
         let mut one_byte = [0u8; 1];
@@ -652,7 +655,7 @@ fn parse_jsonl_file_from_offset(
         if one_byte[0] != b'\n' {
             // Mid-line — skip to end of this partial line
             let mut discard = String::new();
-            reader.read_line(&mut discard)?;
+            consumed += reader.read_line(&mut discard)? as u64;
         }
         // else: already at offset, right after the newline
     } else {
@@ -669,6 +672,11 @@ fn parse_jsonl_file_from_offset(
         if bytes_read == 0 {
             break;
         }
+        // A line without its newline is still being written: leave it for the next pass.
+        if !line_buf.ends_with('\n') {
+            break;
+        }
+        consumed += bytes_read as u64;
         let trimmed = line_buf.trim();
         if trimmed.is_empty() {
             continue;
@@ -726,8 +734,8 @@ fn parse_jsonl_file_from_offset(
         }
     }
 
-    stats.file_size = file_size;
-    Ok(file_size)
+    stats.file_size = consumed;
+    Ok(consumed)
 }
 
 // ---------------------------------------------------------------------------
@@ -1271,7 +1279,7 @@ async fn profile_registry_usage(
 ) -> Result<(UsageApiResponse, bool), String> {
     use crate::provider_quota::{QuotaDetail, QuotaState};
     hydrate_profile_once(profile);
-    if registry.get(key).snapshot.is_none() {
+    if registry.accepts_legacy_seed(key) {
         if let Some(cached) = API_CACHE.lock().get(profile) {
             let observed =
                 unix_now_ms().saturating_sub(cached.fetched_at.elapsed().as_millis() as u64);
@@ -1490,16 +1498,59 @@ pub async fn get_claude_session_stats_impl(
     get_claude_session_stats_from_dir(state, scope, &projects_dir).await
 }
 
+/// Counts transcript stats and records the scanning thread. Shared across
+/// threads because the scan runs on the blocking pool; tests that read it hold
+/// the process-wide config-dir override, which serializes them.
 #[cfg(test)]
-thread_local! {
-    static SESSION_FILE_STATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+#[derive(Default)]
+struct ScanProbe {
+    stats: std::sync::atomic::AtomicUsize,
+    scan_thread: parking_lot::Mutex<Option<std::thread::ThreadId>>,
 }
 
+#[cfg(test)]
+impl ScanProbe {
+    fn with<R>(&self, f: impl FnOnce(&Self) -> R) -> R {
+        f(self)
+    }
+    fn get(&self) -> usize {
+        self.stats.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn set(&self, value: usize) {
+        self.stats.store(value, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+static SESSION_FILE_STATS: std::sync::LazyLock<ScanProbe> =
+    std::sync::LazyLock::new(ScanProbe::default);
+
+/// The scan walks and parses transcripts synchronously (seconds on a cold
+/// `~/.claude/projects`) under the single-flight lock, so it runs on the
+/// blocking pool instead of stalling an async worker.
 async fn get_claude_session_stats_from_dir(
     state: &Arc<crate::AppState>,
     scope: String,
     projects_dir: &std::path::Path,
 ) -> Result<SessionStats, String> {
+    let state = Arc::clone(state);
+    let projects_dir = projects_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        session_stats_from_dir_blocking(&state, scope, &projects_dir)
+    })
+    .await
+    .map_err(|e| format!("Session stats scan failed: {e}"))?
+}
+
+fn session_stats_from_dir_blocking(
+    state: &Arc<crate::AppState>,
+    scope: String,
+    projects_dir: &std::path::Path,
+) -> Result<SessionStats, String> {
+    #[cfg(test)]
+    {
+        *SESSION_FILE_STATS.scan_thread.lock() = Some(std::thread::current().id());
+    }
     let projects_root = match projects_dir.canonicalize() {
         Ok(root) => root,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1624,7 +1675,7 @@ async fn get_claude_session_stats_from_dir(
             }
             #[cfg(test)]
             {
-                SESSION_FILE_STATS.with(|stats| stats.set(stats.get() + 1));
+                SESSION_FILE_STATS.set(SESSION_FILE_STATS.get() + 1);
                 let diagnostic = format!(
                     "stat path={path:?}; seen={}; pending={}; symlink_project={}",
                     scan.seen.contains(path),
@@ -2135,6 +2186,30 @@ mod tests {
         assert_eq!(f.total_input_tokens, 1000);
     }
 
+    // Catches: a final line still being written (no newline yet) being parsed as garbage
+    // and skipped for good, because the returned offset moved past it.
+    #[test]
+    fn resume_offset_stops_before_an_unterminated_partial_line() {
+        let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let path = dir.path().join("live.jsonl");
+        let complete = "{\"type\":\"user\",\"message\":\"one\"}\n";
+        let partial = "{\"type\":\"user\",\"mess";
+        std::fs::write(&path, format!("{complete}{partial}")).unwrap();
+
+        let mut stats = CachedFileStats::default();
+        let offset = parse_jsonl_file_from_offset(&path, 0, &mut stats).unwrap();
+        assert_eq!(offset, complete.len() as u64);
+
+        // The writer finishes the line; resuming must count it exactly once.
+        std::fs::write(
+            &path,
+            format!("{complete}{{\"type\":\"user\",\"message\":\"two\"}}\n"),
+        )
+        .unwrap();
+        parse_jsonl_file_from_offset(&path, offset, &mut stats).unwrap();
+        assert_eq!(stats.user_message_count, 2);
+    }
+
     #[test]
     fn parse_jsonl_file_from_offset_works() {
         // Create a temp file with JSONL content
@@ -2276,6 +2351,24 @@ mod tests {
             .unwrap();
         assert!(deleted_project.per_project.is_empty());
         assert!(!state.claude_usage_cache.lock().contains_key("project-a"));
+    }
+
+    /// Catches the transcript scan running inline on the async worker, stalling
+    /// every other task for the length of a cold scan (review #64).
+    #[tokio::test(flavor = "current_thread")]
+    async fn session_stats_scan_runs_off_the_async_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_config_dir_override(dir.path().join("config"));
+        let projects = dir.path().join("projects");
+        std::fs::create_dir_all(projects.join("project-a")).unwrap();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+
+        get_claude_session_stats_from_dir(&state, "all".into(), &projects)
+            .await
+            .unwrap();
+
+        let scan_thread = SESSION_FILE_STATS.scan_thread.lock().expect("scan ran");
+        assert_ne!(scan_thread, std::thread::current().id());
     }
 
     /// Catches a warm Usage refresh still statting every historical JSONL

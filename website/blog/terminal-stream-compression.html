@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>2.2 MB became 127 KB: compressing the terminal over the wire — TUICommander Blog</title>
+  <meta name="description" content="An agent repainting a full screen sends a lot of data. Over a remote link TUICommander now deflates the terminal stream: on a replay of a real Codex session, 2.2 MB of frames became 127 KB." />
+
+  <meta property="og:title" content="2.2 MB became 127 KB: compressing the terminal over the wire — TUICommander" />
+  <meta property="og:description" content="An agent repainting a full screen sends a lot of data. Over a remote link TUICommander now deflates the terminal stream: on a replay of a real Codex session, 2.2 MB of frames became 127 KB." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/terminal-stream-compression.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-02">November 2, 2026</time>
+      <h1>2.2 MB became 127 KB: compressing the terminal over the wire</h1>
+      <p class="blog-post-summary">An agent repainting a full screen sends a lot of data. Over a remote link TUICommander now deflates the terminal stream: on a replay of a real Codex session, 2.2 MB of frames became 127 KB.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>The traffic that matters</h2>
+      <p>HTTP responses from TUICommander were already compressed. The WebSocket that carries the terminal was not, and that is the traffic that hurts. An agent that repaints a full screen sends the grid many times a second. On a fast local link nobody notices. On a slow link, it adds up.</p>
+    </div>
+    <div class="blog-section">
+      <h2>What changed</h2>
+      <p>A remote client now opens the terminal stream with <code>?compress=deflate</code>. Every frame then arrives raw-deflated, with a one-byte tag that names its encoding. If a frame does not shrink, it is sent as it is instead of sent larger.</p>
+      <p>We measured it on a replay of a real Codex session: <strong>2.2 MB of grid frames became 127 KB</strong>. A full-screen repaint costs 0.234 ms to compress, against a 16 ms frame budget. The user guide gives a second figure from a real session: 5.8% of the original size.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Only where it helps</h2>
+      <p>Compression happens over a remote link, and only there:</p>
+      <ul><li>A browser on the same machine asks for nothing and pays nothing.</li><li>A client behind an SSH tunnel is compressed by the tunnel. The daemon refuses to deflate for a loopback peer, because a tunnelled client reaches it through the local <code>ssh</code> process and its frames would be compressed twice.</li><li>A remote client decides from whether the session belongs to a remote connection. There is nothing to configure.</li></ul>
+    </div>
+    <div class="blog-section">
+      <h2>The tunnel compresses too</h2>
+      <p>An SSH tunnel profile has a <strong>Compression</strong> option. It is <code>Compression=yes</code>, on by default, and you can switch it off per profile in the tunnel options.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Old and new clients still talk</h2>
+      <p>A client that does not ask for compression gets exactly the old framing. A new client that talks to a daemon too old to compress reads the uncompressed stream. The daemon has to accept the request on the handshake before the client uses it, so the two sides cannot disagree about what is on the wire.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Reading the numbers</h2>
+      <p>The two figures agree: 127 KB out of 2.2 MB is about 5.8%. The test was a replay of a real Codex session, not a synthetic loop of repeated screens, so it contains the mix of small updates and full repaints that an agent really produces.</p>
+      <p>The per-frame cost matters as much as the ratio. At 0.234 ms for a full-screen repaint, compression stays far inside the 16 ms budget of a 60 Hz frame, so it does not make the terminal feel slower on the daemon side.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Why a tag on every frame</h2>
+      <p>The one-byte tag is what makes the fallback safe. Without it, the receiver could not tell a deflated frame from a raw one, and a frame that grows under compression would have to be sent larger. With it, the sender picks the smaller form every time and the receiver reads the tag first. The exact framing is documented in <code>docs/api/http-api.md</code> in the repository.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <p>We measured compression and CPU cost. We did not measure latency on your link: loopback timings do not establish latency on an SSH or Tailscale connection, and the docs say so. If your link is already fast, you will not see a difference.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>There is nothing to switch on. Connect to a remote machine from <strong>Settings → Remote Machines</strong> and the terminal stream is smaller. See the <a href="https://tuicommander.com/docs/user-guide/remote-access.html">remote access guide</a>, and the earlier posts on <a href="/blog/remote-mobile.html">remote and mobile</a> and <a href="/blog/ipad-couch.html">the iPad on the couch</a>.</p>
+    </div>
+
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

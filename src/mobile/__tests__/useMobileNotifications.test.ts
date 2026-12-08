@@ -55,9 +55,7 @@ describe("useMobileNotifications", () => {
 		});
 		set([child({ shell_state: "busy", awaiting_input: true, rate_limited: true, last_error: "failed" })]);
 		for (const sound of [playQuestion, playWarning, playError]) expect(sound).toHaveBeenCalledTimes(silence ? 0 : 1);
-		vi.advanceTimersByTime(6_000);
-		set([child({ agent_type: "codex" })]);
-		vi.advanceTimersByTime(10_000);
+		set([child({ agent_type: "codex", completion: { sequence: 1, duration_ms: 6_000 } })]);
 		expect(playCompletion).toHaveBeenCalledTimes(silence ? 0 : 1);
 		dispose();
 	});
@@ -81,26 +79,6 @@ describe("useMobileNotifications", () => {
 		set([child(false)]);
 		set([child(true)]);
 		expect(playQuestion).toHaveBeenCalledOnce();
-		dispose();
-	});
-
-	it("rechecks subagent policy before deferred audio instead of using the old setting", () => {
-		policy.state.config.silence_remote_completions = false;
-		vi.setSystemTime(10_000);
-		let set!: (next: SessionInfo[]) => void;
-		const dispose = createRoot((d) => {
-			const [sessions, update] = createSignal<SessionInfo[]>([
-				{ ...session({ shell_state: "busy", agent_type: "codex" }), parent_session: "parent" },
-			]);
-			set = update;
-			useMobileNotifications(sessions, () => true);
-			return d;
-		});
-		vi.advanceTimersByTime(6_000);
-		set([{ ...session({ agent_type: "codex" }), parent_session: "parent" }]);
-		policy.state.config.silence_remote_completions = true;
-		vi.advanceTimersByTime(10_000);
-		expect(playCompletion).not.toHaveBeenCalled();
 		dispose();
 	});
 
@@ -162,29 +140,6 @@ describe("useMobileNotifications", () => {
 		dispose();
 	});
 
-	it.each(["screen", "document", "preference"])("mutes deferred completion when %s changes before firing", (gate) => {
-		vi.setSystemTime(10_000);
-		let set!: (next: SessionInfo[]) => void;
-		let showList!: (next: boolean) => void;
-		const dispose = createRoot((d) => {
-			const [sessions, setSessions] = createSignal([session({ shell_state: "busy", agent_type: "codex" })]);
-			const [visible, setVisible] = createSignal(true);
-			set = setSessions;
-			showList = setVisible;
-			useMobileNotifications(sessions, visible);
-			return d;
-		});
-		vi.setSystemTime(20_000);
-		set([session({ agent_type: "codex" })]);
-		if (gate === "screen") showList(false);
-		if (gate === "document") vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
-		if (gate === "preference") localStorage.setItem("tuic-mobile-sounds", "false");
-		vi.advanceTimersByTime(10_000);
-		expect(playCompletion).not.toHaveBeenCalled();
-		dispose();
-		vi.restoreAllMocks();
-	});
-
 	it("does not replay transitions observed while the document is hidden or sounds disabled", () => {
 		let set!: (next: SessionInfo[]) => void;
 		const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
@@ -208,83 +163,47 @@ describe("useMobileNotifications", () => {
 		vi.restoreAllMocks();
 	});
 
-	it.each([undefined, "codex"])("does not queue muted %s completion for return to the list", (agent_type) => {
-		vi.setSystemTime(10_000);
+	// Catches: a phone that decides completion itself, replays a held receipt, or ignores the backend mute.
+	it("plays once per new backend completion receipt", () => {
+		let set!: (next: SessionInfo[]) => void;
+		const receipt = (sequence: number, muted = false) =>
+			session({ agent_type: "codex", completion: { sequence, duration_ms: 6_000, muted } });
+		const dispose = createRoot((d) => {
+			const [sessions, setSessions] = createSignal([receipt(4)]);
+			set = setSessions;
+			useMobileNotifications(sessions, () => true);
+			return d;
+		});
+		expect(playCompletion).not.toHaveBeenCalled();
+		set([session({ shell_state: "busy", agent_type: "codex", completion: { sequence: 4, duration_ms: 6_000 } })]);
+		set([receipt(4)]);
+		expect(playCompletion).not.toHaveBeenCalled();
+		set([receipt(5)]);
+		set([receipt(5)]);
+		expect(playCompletion).toHaveBeenCalledOnce();
+		set([receipt(6, true)]);
+		expect(playCompletion).toHaveBeenCalledOnce();
+		dispose();
+	});
+
+	// Catches: a receipt that arrived while the list was hidden replayed when it returns.
+	it("does not queue a receipt observed off the list", () => {
 		let set!: (next: SessionInfo[]) => void;
 		let showList!: (next: boolean) => void;
+		const receipt = (sequence: number) => session({ completion: { sequence, duration_ms: 6_000 } });
 		const dispose = createRoot((d) => {
-			const [sessions, setSessions] = createSignal([session({ shell_state: "busy", agent_type })]);
+			const [sessions, setSessions] = createSignal([session()]);
 			const [visible, setVisible] = createSignal(false);
 			set = setSessions;
 			showList = setVisible;
 			useMobileNotifications(sessions, visible);
 			return d;
 		});
-		vi.setSystemTime(20_000);
-		set([session({ agent_type })]);
-		expect(playCompletion).not.toHaveBeenCalled();
+		set([receipt(1)]);
 		showList(true);
-		vi.advanceTimersByTime(10_000);
+		set([receipt(1)]);
 		expect(playCompletion).not.toHaveBeenCalled();
-		set([session({ shell_state: "busy", agent_type })]);
-		vi.advanceTimersByTime(6_000);
-		set([session({ agent_type })]);
-		vi.advanceTimersByTime(10_000);
-		expect(playCompletion).toHaveBeenCalledOnce();
-		dispose();
-	});
-
-	it("defers an agent completion and cancels it when the session disappears", () => {
-		vi.setSystemTime(10_000);
-		let set!: (next: SessionInfo[]) => void;
-		const dispose = createRoot((d) => {
-			const [sessions, setSessions] = createSignal([session({ shell_state: "busy", agent_type: "codex" })]);
-			set = setSessions;
-			useMobileNotifications(sessions, () => true);
-			return d;
-		});
-		vi.setSystemTime(20_000);
-		set([session({ shell_state: "idle", agent_type: "codex" })]);
-		set([]);
-		vi.advanceTimersByTime(10_000);
-		expect(playCompletion).not.toHaveBeenCalled();
-		dispose();
-	});
-
-	it("cleans a deferred completion timer when the hook is disposed", () => {
-		vi.setSystemTime(10_000);
-		let set!: (next: SessionInfo[]) => void;
-		const dispose = createRoot((d) => {
-			const [sessions, setSessions] = createSignal([session({ shell_state: "busy", agent_type: "codex" })]);
-			set = setSessions;
-			useMobileNotifications(sessions, () => true);
-			return d;
-		});
-		vi.setSystemTime(20_000);
-		set([session({ shell_state: "idle", agent_type: "codex" })]);
-		dispose();
-		vi.advanceTimersByTime(10_000);
-		expect(playCompletion).not.toHaveBeenCalled();
-	});
-
-	it("replaces an earlier deferred completion when the same agent becomes busy again", () => {
-		vi.setSystemTime(10_000);
-		let set!: (next: SessionInfo[]) => void;
-		const dispose = createRoot((d) => {
-			const [sessions, setSessions] = createSignal([session({ shell_state: "busy", agent_type: "codex" })]);
-			set = setSessions;
-			useMobileNotifications(sessions, () => true);
-			return d;
-		});
-		vi.setSystemTime(20_000);
-		set([session({ shell_state: "idle", agent_type: "codex" })]);
-		vi.advanceTimersByTime(5_000);
-		set([session({ shell_state: "busy", agent_type: "codex" })]);
-		vi.setSystemTime(30_000);
-		set([session({ shell_state: "idle", agent_type: "codex" })]);
-		vi.advanceTimersByTime(5_000);
-		expect(playCompletion).not.toHaveBeenCalled();
-		vi.advanceTimersByTime(5_000);
+		set([receipt(2)]);
 		expect(playCompletion).toHaveBeenCalledOnce();
 		dispose();
 	});

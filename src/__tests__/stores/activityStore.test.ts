@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.unmock("../../stores/appLogger");
+
 import type { ActivityItem, ActivitySection } from "../../plugins/types";
 import { activityStore } from "../../stores/activityStore";
 

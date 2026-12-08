@@ -73,7 +73,7 @@ capture and replay test live at
 
 ### Agent working — spinner above, no prompt box
 ```
-  ⎿  $ ls -la /Users/stefano.straus/Documents/.mdkb/index.sqlite
+  ⎿  $ ls -la ~/Documents/example/index.sqlite
 
 ✶ Undulating…
 

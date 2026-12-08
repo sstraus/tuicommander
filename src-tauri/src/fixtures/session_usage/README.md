@@ -18,3 +18,5 @@ On 2026-10-23 critic-2150r1 ran the installed CLI without provider requests:
 
 The process-boundary regression uses this root-option grammar in a temporary
 fake CLI. Its quota response is synthetic; it does not represent a live account.
+
+`codex-profile-after.err` and `codex-profile-before-help.txt` were deleted in 3284-513d because no test reads them; recover them from git history.

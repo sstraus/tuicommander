@@ -662,9 +662,8 @@ mod tests {
     #[test]
     fn test_kitty_keyboard_query_responses_do_not_leak_into_content() {
         // Broader private-marker coverage beyond SGR mouse's '<': kitty keyboard
-        // protocol push/query/pop responses use '>' and '?' the same way (see
-        // strip_kitty_sequences's use of this exact string elsewhere in the
-        // codebase). These must not corrupt the reconstructed line either.
+        // protocol push/query/pop sequences use '>' and '?' the same way.
+        // These must not corrupt the reconstructed line either.
         let mut buf = InputLineBuffer::new();
         buf.feed("hi");
         buf.feed("\x1b[>1u\x1b[?u\x1b[<u");

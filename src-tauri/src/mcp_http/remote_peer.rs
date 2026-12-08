@@ -185,6 +185,23 @@ fn error(connection: &str, detail: impl std::fmt::Display) -> Value {
     json!({"error": format!("Remote connection '{connection}': {detail}"), "connection_id": connection})
 }
 
+fn unavailable_detail(runtime_error: Option<&str>) -> &'static str {
+    // Peers can read this on another daemon. Runtime diagnostics may include
+    // URLs or SSH stderr, so use fixed messages for recognized failures.
+    match runtime_error {
+        Some("SSH tunnel stopped: AuthFailed") => {
+            "SSH tunnel authentication failed; check the connection's SSH credentials"
+        }
+        Some(detail)
+            if detail.starts_with("Unreachable: Connection to ")
+                && detail.ends_with(" timed out") =>
+        {
+            "connection timed out; check host reachability"
+        }
+        _ => "connection is unavailable",
+    }
+}
+
 fn valid_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 128
@@ -536,10 +553,17 @@ async fn connection(state: &Arc<AppState>, id: &str) -> Result<Arc<Link>, Value>
     {
         return Ok(link.clone());
     }
-    let base = state
-        .remote
-        .base_url(id)
-        .ok_or_else(|| error(id, "connection is unavailable"))?;
+    let base = state.remote.base_url(id).ok_or_else(|| {
+        let status = state
+            .remote
+            .snapshot()
+            .into_iter()
+            .find(|status| status.id == id);
+        error(
+            id,
+            unavailable_detail(status.as_ref().and_then(|status| status.error.as_deref())),
+        )
+    })?;
     let token = state
         .remote
         .token(id)
@@ -665,12 +689,6 @@ async fn directory(state: &Arc<AppState>, mut args: Value, sid: Option<&str>) ->
         })
         .map(|(host, recipient)| (host.to_string(), recipient.to_string()))
     {
-        if args["connection_id"]
-            .as_str()
-            .is_some_and(|requested| requested != host)
-        {
-            return json!({"error":"Recipient and connection_id disagree"});
-        }
         args["connection_id"] = json!(host);
         args["to"] = json!(recipient);
     }
@@ -924,7 +942,7 @@ pub(super) async fn dispatch(
         && let Some(id) = result["message_id"].as_str()
         && let Some((peer, prepared)) = prepared
     {
-        state.agent_reports.commit(&peer, id, prepared);
+        state.agent_reports.commit(state, &peer, id, prepared);
         crate::boss_attention::changed(state);
     }
     Some(result)
@@ -1127,6 +1145,108 @@ mod tests {
             .await
             .unwrap();
         })
+    }
+
+    // Catches: SSH credential rejection is flattened or raw SSH stderr is
+    // exposed to directory callers on another daemon.
+    #[test]
+    fn unavailable_detail_distinguishes_ssh_auth_without_echoing_runtime_text() {
+        assert_eq!(
+            unavailable_detail(Some("SSH tunnel stopped: AuthFailed")),
+            "SSH tunnel authentication failed; check the connection's SSH credentials"
+        );
+        assert_eq!(
+            unavailable_detail(Some("SSH tunnel stopped: Unknown(\"secret diagnostic\")")),
+            "connection is unavailable"
+        );
+    }
+
+    // Catches: a failed runtime route turns every timeout into a generic
+    // unavailable error or discards reachable peers from the directory.
+    #[tokio::test]
+    async fn directory_reports_connection_timeout_and_keeps_reachable_peers() {
+        use crate::remote_connection::{RemoteConnection, RemoteConnectionStore};
+
+        let hub = test_state();
+        let (sid, local) = peer(&hub, "local peer").await;
+        let spoke = test_state();
+        let (_, remote) = peer(&spoke, "remote peer").await;
+        let daemon = daemon(&hub, "healthy", spoke).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled = RemoteConnection::new_direct(
+            "stalled",
+            format!("http://{}", listener.local_addr().unwrap()),
+            "owner",
+        );
+        let id = stalled.id.clone();
+        RemoteConnectionStore::save(&hub.data_dir, &[stalled]).unwrap();
+        let mut events = hub.event_bus.subscribe();
+        crate::remote_runtime::autoconnect_all(&hub);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let crate::state::AppEvent::RemoteConnectionStatusChanged { payload } =
+                    events.recv().await.unwrap()
+                    && payload["id"] == id
+                    && payload["retry_after_secs"].is_number()
+                {
+                    assert!(
+                        payload["error"].as_str().unwrap().ends_with(" timed out"),
+                        "{payload}"
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("stalled listener should time out and schedule a retry");
+
+        let scoped = dispatch(
+            &hub,
+            &json!({"action":"list_peers","connection_id":id}),
+            Some(&sid),
+        )
+        .await
+        .unwrap();
+        let listed = dispatch(&hub, &json!({"action":"list_peers"}), Some(&sid))
+            .await
+            .unwrap();
+        let unknown = dispatch(
+            &hub,
+            &json!({"action":"list_peers","connection_id":"offline"}),
+            Some(&sid),
+        )
+        .await
+        .unwrap();
+        crate::remote_runtime::teardown(&hub, &id);
+        daemon.abort();
+        drop(listener);
+
+        let peers = listed["peers"].as_array().unwrap();
+        assert!(
+            peers
+                .iter()
+                .any(|row| row["address"] == format!("local/{local}"))
+        );
+        assert!(
+            peers
+                .iter()
+                .any(|row| row["address"] == format!("healthy/{remote}"))
+        );
+        assert_eq!(
+            listed["connection_errors"],
+            json!([{
+                "connection_id": id,
+                "error": format!("Remote connection '{id}': connection timed out; check host reachability"),
+            }])
+        );
+        assert_eq!(scoped, listed["connection_errors"][0]);
+        assert_eq!(
+            unknown,
+            json!({
+                "connection_id": "offline",
+                "error": "Remote connection 'offline': connection is unavailable",
+            })
+        );
     }
 
     // Catches: /mcp/peer bypasses authentication on loopback or grants arbitrary

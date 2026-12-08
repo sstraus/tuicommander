@@ -146,6 +146,7 @@ pub(super) fn prepare(
                         return Err(Error::new(store, "invalid_type"));
                     }
                     check_record(cat, store, &parts, id, value, &collection.key)?;
+                    super::agents::prepare_first_run_config(store, &parts, &mut next)?;
                 }
                 let rows = pointer::at_mut(&mut next, &parts, cat, store, &mut Vec::new())?
                     .as_array_mut()

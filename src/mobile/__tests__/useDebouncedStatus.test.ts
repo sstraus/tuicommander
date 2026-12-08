@@ -12,7 +12,7 @@ function makeSession(overrides: Partial<SessionState> = {}): SessionInfo {
 		state: {
 			awaiting_input: false,
 			rate_limited: false,
-			shell_state: "idle",
+			activity: "idle",
 			last_activity_ms: Date.now(),
 			...overrides,
 		},
@@ -40,7 +40,7 @@ describe("useDebouncedStatus", () => {
 	it("returns busy immediately when initialized busy", () => {
 		let status!: () => string;
 		const dispose = createRoot((d) => {
-			status = useDebouncedStatus(() => makeSession({ shell_state: "busy" }));
+			status = useDebouncedStatus(() => makeSession({ activity: "busy" }));
 			return d;
 		});
 		expect(status()).toBe("busy");
@@ -57,7 +57,7 @@ describe("useDebouncedStatus", () => {
 			return d;
 		});
 		expect(status()).toBe("idle");
-		set(makeSession({ shell_state: "busy" }));
+		set(makeSession({ activity: "busy" }));
 		expect(status()).toBe("busy");
 		dispose();
 	});
@@ -66,14 +66,14 @@ describe("useDebouncedStatus", () => {
 		let status!: () => string;
 		let set!: (s: SessionInfo) => void;
 		const dispose = createRoot((d) => {
-			const [session, setSession] = createSignal(makeSession({ shell_state: "busy" }));
+			const [session, setSession] = createSignal(makeSession({ activity: "busy" }));
 			set = setSession;
 			status = useDebouncedStatus(session);
 			return d;
 		});
 		expect(status()).toBe("busy");
 
-		set(makeSession({ shell_state: "idle" }));
+		set(makeSession({ activity: "idle" }));
 		expect(status()).toBe("busy"); // Still in hold
 
 		vi.advanceTimersByTime(1500);
@@ -89,17 +89,17 @@ describe("useDebouncedStatus", () => {
 		let status!: () => string;
 		let set!: (s: SessionInfo) => void;
 		const dispose = createRoot((d) => {
-			const [session, setSession] = createSignal(makeSession({ shell_state: "busy" }));
+			const [session, setSession] = createSignal(makeSession({ activity: "busy" }));
 			set = setSession;
 			status = useDebouncedStatus(session);
 			return d;
 		});
 
-		set(makeSession({ shell_state: "idle" }));
+		set(makeSession({ activity: "idle" }));
 		expect(status()).toBe("busy");
 
 		vi.advanceTimersByTime(500);
-		set(makeSession({ shell_state: "busy" }));
+		set(makeSession({ activity: "busy" }));
 		expect(status()).toBe("busy");
 
 		vi.advanceTimersByTime(2000);
@@ -112,13 +112,13 @@ describe("useDebouncedStatus", () => {
 		let status!: () => string;
 		let set!: (s: SessionInfo) => void;
 		const dispose = createRoot((d) => {
-			const [session, setSession] = createSignal(makeSession({ shell_state: "busy" }));
+			const [session, setSession] = createSignal(makeSession({ activity: "busy" }));
 			set = setSession;
 			status = useDebouncedStatus(session);
 			return d;
 		});
 
-		set(makeSession({ awaiting_input: true }));
+		set(makeSession({ activity: "question" }));
 		expect(status()).toBe("question");
 
 		dispose();
@@ -128,41 +128,31 @@ describe("useDebouncedStatus", () => {
 		let status!: () => string;
 		let set!: (s: SessionInfo) => void;
 		const dispose = createRoot((d) => {
-			const [session, setSession] = createSignal(makeSession({ shell_state: "busy" }));
+			const [session, setSession] = createSignal(makeSession({ activity: "busy" }));
 			set = setSession;
 			status = useDebouncedStatus(session);
 			return d;
 		});
 
-		set(makeSession({ last_error: "oops" }));
+		set(makeSession({ activity: "error" }));
 		expect(status()).toBe("error");
 
 		dispose();
 	});
 
-	it("rate-limited overrides busy hold immediately", () => {
+	it("stalled agent overrides busy hold immediately", () => {
 		let status!: () => string;
 		let set!: (s: SessionInfo) => void;
 		const dispose = createRoot((d) => {
-			const [session, setSession] = createSignal(makeSession({ shell_state: "busy" }));
+			const [session, setSession] = createSignal(makeSession({ activity: "busy" }));
 			set = setSession;
 			status = useDebouncedStatus(session);
 			return d;
 		});
 
-		set(makeSession({ rate_limited: true }));
-		expect(status()).toBe("rate-limited");
+		set(makeSession({ activity: "stalled", agent_type: "claude" }));
+		expect(status()).toBe("stalled");
 
-		dispose();
-	});
-
-	it("sub-tasks passes through when not in busy hold", () => {
-		let status!: () => string;
-		const dispose = createRoot((d) => {
-			status = useDebouncedStatus(() => makeSession({ active_sub_tasks: 2 }));
-			return d;
-		});
-		expect(status()).toBe("sub-tasks");
 		dispose();
 	});
 });

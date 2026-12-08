@@ -3,7 +3,9 @@ use crate::chrome::find_scrollback_chrome_cutoff;
 use crate::output_parser;
 use alacritty_terminal::grid::ReflowMode;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // VtLogBuffer — VT100-aware log extractor for mobile/REST consumers
@@ -15,8 +17,7 @@ pub const VT_LOG_BUFFER_CAPACITY: usize = 10_000;
 /// Mark the agent prompt and footer rows in a batch without dropping history.
 pub fn mark_agent_chrome(lines: &mut [LogLine]) {
     let texts: Vec<String> = lines.iter().map(|line| line.text()).collect();
-    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-    if let Some(cutoff) = find_scrollback_chrome_cutoff(&refs) {
+    if let Some(cutoff) = find_scrollback_chrome_cutoff(&texts) {
         for line in &mut lines[cutoff..] {
             line.chrome = true;
         }
@@ -132,6 +133,29 @@ impl LogLine {
         s
     }
 
+    fn plain_text(&self) -> Cow<'_, str> {
+        match self.spans.as_slice() {
+            [] => Cow::Borrowed(""),
+            [span] => Cow::Borrowed(&span.text),
+            _ => Cow::Owned(self.text()),
+        }
+    }
+
+    fn text_without_structural_tokens(&self) -> Cow<'_, str> {
+        if !self.spans.iter().any(|span| span.text.contains("suggest:")) {
+            return self.plain_text();
+        }
+        match self.spans.as_slice() {
+            [span] => output_parser::strip_plain_prefix_tokens(&span.text),
+            spans => Cow::Owned(
+                spans
+                    .iter()
+                    .map(|span| output_parser::strip_plain_prefix_tokens(&span.text))
+                    .collect(),
+            ),
+        }
+    }
+
     /// Strip suggestion tokens from span text. Intent rows stay visible so
     /// PWA/REST consumers can tint the complete logical line, like the desktop.
     pub fn strip_structural_tokens(&mut self) {
@@ -197,6 +221,8 @@ pub struct VtLogBuffer {
     grid: terminal_grid::TerminalGrid,
     /// Finalized log lines (oldest first).
     log: VecDeque<LogLine>,
+    #[cfg(feature = "test-vt-log-snapshots")]
+    max_owned_log_rows: std::cell::Cell<Option<usize>>,
     /// Maximum number of log lines retained in our own buffer.
     capacity: usize,
     /// Whether the previous `process()` call saw the alternate screen active.
@@ -216,13 +242,17 @@ pub struct VtLogBuffer {
     next_head_lost: bool,
     /// Caller-computed secrets of the retained log, valid while `total_pushed`
     /// and the wrap flags are unchanged.
-    secret_cache: Option<(usize, Vec<String>)>,
+    secret_cache: Option<(usize, Arc<Vec<String>>)>,
     /// History rows that a resize moved off the viewport wait to be read
     /// until the grid has decided whether a reprint replaces them.
     resize_rows_pending: bool,
     /// Logged history rows that a height grow pulled back to the top of the
     /// screen. When they return to history they are not logged again.
     logged_rows_on_screen: usize,
+    /// Widening can merge several old physical rows into each regrown row.
+    /// Keep exact text only for the coordinate-owned prefix, never search the
+    /// stream for repeating text. The last match may own only a logged head.
+    widened_log_prefix: VecDeque<(String, Option<usize>)>,
     /// Last reader-originated visible ego composer-row change.
     last_composer_paint_at: Option<std::time::Instant>,
 }
@@ -238,6 +268,8 @@ impl VtLogBuffer {
         Self {
             grid,
             log: VecDeque::new(),
+            #[cfg(feature = "test-vt-log-snapshots")]
+            max_owned_log_rows: std::cell::Cell::new(None),
             capacity,
             was_alternate: false,
             scrollback_origin: 0,
@@ -247,6 +279,7 @@ impl VtLogBuffer {
             secret_cache: None,
             resize_rows_pending: false,
             logged_rows_on_screen: 0,
+            widened_log_prefix: VecDeque::new(),
             last_composer_paint_at: None,
         }
     }
@@ -346,6 +379,7 @@ impl VtLogBuffer {
                     let mut new_lines = self.grid.read_scrollback_log_lines(delta);
                     let relogged = self.take_relogged_rows(&new_lines);
                     new_lines.drain(..relogged);
+                    self.skip_widened_log_prefix(&mut new_lines);
                     mark_agent_chrome(&mut new_lines);
                     let pty_cols = self.pty_cols;
                     for mut ll in new_lines {
@@ -354,6 +388,7 @@ impl VtLogBuffer {
                     }
                 } else {
                     self.logged_rows_on_screen = 0;
+                    self.widened_log_prefix.clear();
                     self.note_capture_gap(0);
                 }
             }
@@ -371,7 +406,8 @@ impl VtLogBuffer {
     pub fn resize(&mut self, rows: u16, cols: u16) {
         self.last_composer_paint_at = None;
         self.pty_cols = cols;
-        let same_columns = usize::from(cols) == self.grid.columns();
+        let old_columns = self.grid.columns();
+        let same_columns = usize::from(cols) == old_columns;
         let history = self.grid.primary_scrollback_count();
         let rows_before = self.grid.screen_lines();
         // Rows not yet read from primary history, normally none.
@@ -384,7 +420,7 @@ impl VtLogBuffer {
         } else {
             ReflowMode::All
         };
-        self.grid.resize_with_mode(rows, cols, mode);
+        let regrown = self.grid.resize_with_mode(rows, cols, mode);
         // A resize can change the inactive primary grid's history length while an
         // alternate-screen app is active. Keep the durable-log cursor in the
         // primary coordinate space; syncing it to alt history suppresses normal
@@ -397,14 +433,25 @@ impl VtLogBuffer {
         // without pulling any, so only a height grow counts.
         if !height_only {
             self.logged_rows_on_screen = 0;
+            self.widened_log_prefix.clear();
         }
         let grew = usize::from(rows) > rows_before && !self.grid.is_alternate_screen();
-        let pulled = if grew {
+        let widened = usize::from(cols) > old_columns && mode == ReflowMode::All;
+        let pulled = if grew && !widened {
             history.saturating_sub(self.grid.primary_scrollback_count())
         } else {
             0
         };
-        self.logged_rows_on_screen += pulled.saturating_sub(unlogged);
+        let kept_wrapped_head = if widened && unlogged == 0 {
+            self.track_widened_log_prefix(regrown, 0)
+        } else {
+            false
+        };
+        if height_only && pulled > 0 && !self.widened_log_prefix.is_empty() {
+            self.track_widened_log_prefix(pulled, self.widened_log_prefix.len());
+        } else {
+            self.logged_rows_on_screen += pulled.saturating_sub(unlogged);
+        }
         let unlogged = unlogged.saturating_sub(pulled);
         // The origin counts the rows a resize moves off the viewport, and they
         // are program output, so the next process() must read them
@@ -419,9 +466,95 @@ impl VtLogBuffer {
         self.resize_rows_pending = unlogged > 0;
         // A width change rewrites history; an alternate-screen resize skips
         // the primary rows it displaces. A primary height change loses nothing.
-        if !height_only {
+        if !height_only && !kept_wrapped_head {
             self.note_capture_gap(unlogged);
         }
+    }
+
+    /// Rejoin only for comparison: retained offsets and span styling remain
+    /// unchanged. Compare the regrown prefix to the durable suffix, since a
+    /// screen rewrite must not be mistaken for content we have already kept.
+    fn track_widened_log_prefix(&mut self, regrown: usize, already_owned: usize) -> bool {
+        if regrown == 0 {
+            return false;
+        }
+        let screen = self.grid.screen_log_lines();
+        let mut tail = self.log.iter().rev().peekable();
+        for _ in 0..already_owned {
+            tail.next();
+            while tail.peek().is_some_and(|line| line.wrapped) {
+                tail.next();
+            }
+        }
+        let mut prefix = VecDeque::new();
+        let mut kept_wrapped_head = false;
+        for (i, row) in screen[..regrown].iter().enumerate().rev() {
+            if row.wrapped {
+                return false;
+            }
+            let Some(last) = tail.next() else {
+                return false;
+            };
+            let mut pieces = vec![last.text()];
+            while tail.peek().is_some_and(|line| line.wrapped) {
+                pieces.push(tail.next().unwrap().text());
+            }
+            let logged: String = pieces.into_iter().rev().collect();
+            let text = row.text();
+            let consumed = if already_owned == 0
+                && last.wrapped
+                && i + 1 == regrown
+                && text.starts_with(&logged)
+                && !logged.is_empty()
+            {
+                kept_wrapped_head = true;
+                Some(logged.len())
+            } else if last.wrapped || text != logged {
+                return false;
+            } else {
+                None
+            };
+            prefix.push_front((text, consumed));
+        }
+        prefix.append(&mut self.widened_log_prefix);
+        self.widened_log_prefix = prefix;
+        kept_wrapped_head
+    }
+
+    fn skip_widened_log_prefix(&mut self, rows: &mut Vec<LogLine>) {
+        rows.retain_mut(|row| {
+            let Some((text, consumed)) = self.widened_log_prefix.pop_front() else {
+                return true;
+            };
+            if row.wrapped || row.text() != text {
+                // A rewritten row is new output, but does not invalidate the
+                // ownership of untouched sibling coordinates. Do not join it
+                // to the old wrapped head, or reuse that head on a later row.
+                if self.log.back().is_some_and(|line| line.wrapped) {
+                    self.note_capture_gap(0);
+                    for (_, consumed) in &mut self.widened_log_prefix {
+                        if consumed.is_some() {
+                            *consumed = Some(0);
+                        }
+                    }
+                }
+                return true;
+            }
+            let Some(mut left) = consumed else {
+                return false;
+            };
+            row.spans.retain_mut(|span| {
+                if left >= span.text.len() {
+                    left -= span.text.len();
+                    false
+                } else {
+                    span.text.drain(..left);
+                    left = 0;
+                    true
+                }
+            });
+            true
+        });
     }
 
     /// How many leading `rows`, just returned to history, are logged rows that
@@ -452,6 +585,18 @@ impl VtLogBuffer {
         &self.log
     }
 
+    /// Start observing owned retained-log snapshots on this buffer.
+    #[cfg(feature = "test-vt-log-snapshots")]
+    pub fn observe_owned_log_snapshots(&mut self) {
+        self.max_owned_log_rows.set(Some(0));
+    }
+
+    /// Largest number of retained rows cloned by one owned snapshot.
+    #[cfg(feature = "test-vt-log-snapshots")]
+    pub fn max_owned_log_rows(&self) -> Option<usize> {
+        self.max_owned_log_rows.get()
+    }
+
     /// Returns log lines starting at absolute `offset`, up to `limit` lines.
     /// Offset is in the same coordinate space as `total_lines()` — monotonically
     /// increasing, not relative to the current buffer contents.
@@ -478,8 +623,35 @@ impl VtLogBuffer {
             .filter(|line| !line.chrome)
             .cloned()
             .collect();
+        #[cfg(feature = "test-vt-log-snapshots")]
+        if let Some(previous) = self.max_owned_log_rows.get() {
+            self.max_owned_log_rows.set(Some(previous.max(slice.len())));
+        }
         strip_structural_blocks(&mut slice);
         (slice, total)
+    }
+
+    /// Retained plain-text rows for secret discovery, with the same chrome and
+    /// suggestion filtering as `lines_since_owned`, without cloning styled rows.
+    pub fn retained_text_rows(&self) -> impl Iterator<Item = (Cow<'_, str>, bool)> + '_ {
+        let mut rows = self.log.iter().filter(|line| !line.chrome);
+        std::iter::from_fn(move || {
+            let line = rows.next()?;
+            let head = line.plain_text();
+            if head.contains("suggest:") {
+                let following: Vec<_> = rows
+                    .clone()
+                    .take(output_parser::MAX_WRAP_ROWS)
+                    .map(LogLine::plain_text)
+                    .collect();
+                let tail =
+                    output_parser::suggest_tail_rows(&head, following.iter().map(Cow::as_ref));
+                for _ in 0..tail {
+                    rows.next();
+                }
+            }
+            Some((line.text_without_structural_tokens(), line.wrapped))
+        })
     }
 
     /// Current visible screen rows.
@@ -500,14 +672,14 @@ impl VtLogBuffer {
     pub fn cached_log_secrets(
         &mut self,
         compute: impl FnOnce(&Self) -> Vec<String>,
-    ) -> Vec<String> {
+    ) -> Arc<Vec<String>> {
         if let Some((generation, secrets)) = &self.secret_cache
             && *generation == self.total_pushed
         {
-            return secrets.clone();
+            return Arc::clone(secrets);
         }
-        let secrets = compute(self);
-        self.secret_cache = Some((self.total_pushed, secrets.clone()));
+        let secrets = Arc::new(compute(self));
+        self.secret_cache = Some((self.total_pushed, Arc::clone(&secrets)));
         secrets
     }
 
@@ -565,6 +737,15 @@ impl VtLogBuffer {
     /// Borrowed view of cached screen rows — avoids cloning when caller holds the lock.
     pub fn screen_rows_ref(&self) -> Option<&[String]> {
         self.grid.screen_text_rows_ref()
+    }
+
+    /// Pass the current visible rows to a callback, borrowing the cache when available.
+    pub fn with_screen_rows<R>(&self, f: impl FnOnce(&[String]) -> R) -> R {
+        if let Some(rows) = self.screen_rows_ref() {
+            f(rows)
+        } else {
+            f(&self.screen_rows())
+        }
     }
 
     pub fn cursor_point(&self) -> (usize, usize) {
@@ -725,7 +906,7 @@ impl VtLogBuffer {
 
     // --- Search delegate ---
 
-    pub fn grid_search(&self, query: &str) -> Vec<terminal_grid::SearchMatch> {
+    pub fn grid_search(&self, query: &str) -> terminal_grid::SearchOutcome {
         self.grid.search(query)
     }
 

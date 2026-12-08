@@ -42,6 +42,7 @@ import { CountBadge } from "../ui/CountBadge";
 import { CiBadge, PrBadge } from "../ui/StatusBadge";
 import { ZoomIndicator } from "../ui/ZoomIndicator";
 import { ProviderRecoveryStatus } from "./ProviderRecoveryStatus";
+import { QuotaOverview } from "./QuotaOverview";
 import s from "./StatusBar.module.css";
 import { TickerArea } from "./TickerArea";
 
@@ -104,13 +105,6 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 		}, 1000);
 	};
 
-	createEffect(() => {
-		if (needsTicking()) startTimer();
-	});
-	onCleanup(() => {
-		if (sharedTimerRef) clearInterval(sharedTimerRef);
-	});
-
 	const rateLimitWarning = createMemo(() => {
 		rlTick(); // Subscribe to ticks for reactivity
 		const sessions = rateLimitStore.getRateLimitedSessions();
@@ -154,6 +148,27 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 	let infoTextRef: HTMLSpanElement | undefined;
 	let infoBalloonRef: HTMLDivElement | undefined;
 	const [tickerActive, setTickerActive] = createSignal(false);
+	const [quotaOpen, setQuotaOpen] = createSignal(false);
+	let quotaTrigger: HTMLButtonElement | undefined;
+	let quotaPanel: HTMLElement | undefined;
+	const quotaTerminal = () => terminalsStore.getActive();
+	const quotaDashboard = () =>
+		statusBarTicker.getAll().find((message) => usagePlacement(message, quotaTerminal()) === "badge")?.onClick;
+	useOutsideDismiss({
+		enabled: quotaOpen,
+		inside: () => [quotaTrigger, quotaPanel],
+		onClose: () => setQuotaOpen(false),
+	});
+	createEffect(() => {
+		if (!quotaOpen()) return;
+		const dismissQuotaOnEscape = (event: KeyboardEvent) => {
+			if (event.key !== "Escape") return;
+			setQuotaOpen(false);
+			quotaTrigger?.focus();
+		};
+		document.addEventListener("keydown", dismissQuotaOnEscape);
+		onCleanup(() => document.removeEventListener("keydown", dismissQuotaOnEscape));
+	});
 	const [infoBalloonOpen, setInfoBalloonOpen] = createSignal(false);
 	const [infoPulse, setInfoPulse] = createSignal(false);
 
@@ -248,6 +263,14 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 		return activePrStatus(repoPath, branch);
 	});
 
+	// During hot replacement, the effect can run as soon as it is registered.
+	createEffect(() => {
+		if (needsTicking()) startTimer();
+	});
+	onCleanup(() => {
+		if (sharedTimerRef) clearInterval(sharedTimerRef);
+	});
+
 	const handleCiBadgeClick = () => {
 		setShowPrDetailPopover(true);
 	};
@@ -333,9 +356,14 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 							return statusBarTicker.getAll().find((message) => usagePlacement(message, active) === "badge");
 						};
 						return (
-							<span
-								class={cx(s.agentBadge, usageTicker()?.onClick && s.tickerClickable)}
-								onClick={() => usageTicker()?.onClick?.()}
+							<Button
+								variant="ghost"
+								size="compact"
+								ref={quotaTrigger}
+								class={cx(s.agentBadge, s.tickerClickable)}
+								aria-expanded={quotaOpen()}
+								aria-controls="quota-overview"
+								onClick={() => setQuotaOpen((open) => !open)}
 								title={
 									rl()
 										? `${agentType()} — ${rl()!.count} session(s) rate limited (${rl()!.remaining})`
@@ -382,7 +410,7 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 										)}
 									</Match>
 								</Switch>
-							</span>
+							</Button>
 						);
 					}}
 				</Show>
@@ -554,6 +582,23 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 			</div>
 
 			{/* Rich PR detail popover */}
+			<Show when={quotaOpen() && quotaTerminal()?.agentType && !quotaTerminal()?.providerRecovery}>
+				<QuotaOverview
+					sessionId={quotaTerminal()?.sessionId ?? undefined}
+					agent={quotaTerminal()?.agentType ?? undefined}
+					panelRef={(element) => {
+						quotaPanel = element;
+						element.style.setProperty("--quota-anchor", `${quotaTrigger?.getBoundingClientRect().left ?? 12}px`);
+					}}
+					dashboard={
+						quotaDashboard() &&
+						(() => {
+							setQuotaOpen(false);
+							quotaDashboard()?.();
+						})
+					}
+				/>
+			</Show>
 			<Show when={showPrDetailPopover()}>
 				<PrDetailPopover
 					repoPath={props.currentRepoPath || ""}

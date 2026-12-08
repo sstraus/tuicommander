@@ -51,11 +51,12 @@ export function isMergeHeadChanged(error: unknown): boolean {
 	return String(error).includes("PR head changed");
 }
 
-/** Whether the PR was already merged (GitHub returns 409 or "not mergeable"). */
+/** Whether GitHub says the PR was already merged. A 405 "not mergeable" or a 409
+ *  (conflict, head modified) is a refusal of an open PR, never a merged one. */
 export function isAlreadyMerged(error: unknown): boolean {
 	const msg = String(error);
 	if (isMergeHeadChanged(error)) return false;
-	return msg.includes("not mergeable") || msg.includes("already been merged") || msg.includes("409");
+	return msg.includes("already been merged");
 }
 
 /** Try to merge a PR, automatically falling back through all merge methods on 405.

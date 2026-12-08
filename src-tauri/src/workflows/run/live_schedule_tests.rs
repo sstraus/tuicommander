@@ -1,5 +1,5 @@
 //! Live acceptance A: a scheduled text reaches a REAL model through ego ACP.
-//! Opt-in (`--ignored`); see docs/workflows/testing/live.md. One real model run.
+//! Opt-in (`--ignored`). One real model run.
 use super::super as run;
 use super::super::live_support::{Live, spend_model_run};
 use super::parity_support::{field, graph, schema};

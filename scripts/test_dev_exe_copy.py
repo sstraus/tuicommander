@@ -55,7 +55,8 @@ class DevExecutableTests(unittest.TestCase):
         args = shlex.split(launch)
         self.assertIn("TUIC_APP_INSTANCE=", args)
         self.assertIn("--no-watch", args)
-        config_index = args.index("--config")
+        # The first --config is the tauri JSON override; the cargo runner one follows "--".
+        config_index = args.index("--config", args.index("--"))
         self.assertEqual(args[config_index - 1], "--")
         key, value = args[config_index + 1].rsplit(".runner = ", 1)
         self.assertEqual(key, 'target."cfg(target_os = \\"macos\\")"')

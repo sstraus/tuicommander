@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 import { cleanup, render } from "@solidjs/testing-library";
 import { afterEach, expect, it } from "vitest";
-import { projectChatProtocolText } from "../../components/AIChatPanel/protocolText";
 import { Transcript } from "../../components/AIChatPanel/Transcript";
 import { buildAnswersTurn } from "../../components/Terminal/answersTurn";
 import { type DecodedRow, rowText } from "../../components/Terminal/canvasTerminalUtils";
 import { paintOverlayBlocks, planSuggestOverlay, type RowSnapshot } from "../../components/Terminal/suggestOverlay";
 import { ViewportProjection } from "../../components/Terminal/viewportProjection";
+import { projectChatProtocolText } from "../../utils/replyMarkers";
 import captured from "./fixtures/ego-joined-intent-answer-2612.json";
 
 const reported = "intent: Ti indico i passaggi ... (Configurazione Claude)💬 Per configurare la tua installazione ...";
@@ -65,7 +65,7 @@ it.each([
 	));
 	await Promise.resolve();
 	expect(container.querySelector("[data-tuic-answer]") !== null).toBe(answer);
-	if (text.includes("One")) expect(container.querySelector("[data-tuic-answer]")?.textContent).toBe("One 💬 two");
+	if (text.includes("One")) expect(container.querySelector("[data-tuic-answer]")?.textContent).toBe("One two");
 });
 
 // Catches: recovery working on a short synthetic line but dropping the original long answer.

@@ -275,10 +275,10 @@ export const LocalMcpPanel: Component = () => {
 							onChange={async (e) => {
 								const enabled = e.currentTarget.checked;
 								// The view fetches on mount: persist first, or it reads "disabled".
-								await saveConfigField((c) => {
+								const saved = await saveConfigField((c) => {
 									c.mcp_call_audit_enabled = enabled;
 								});
-								setCallAuditEnabled(enabled);
+								if (saved) setCallAuditEnabled(enabled);
 							}}
 						/>
 					)}
@@ -304,10 +304,10 @@ export const LocalMcpPanel: Component = () => {
 							checked={usageRollupEnabled()}
 							onChange={async (e) => {
 								const enabled = e.currentTarget.checked;
-								await saveConfigField((c) => {
+								const saved = await saveConfigField((c) => {
 									c.mcp_usage_rollup_enabled = enabled;
 								});
-								setUsageRollupEnabled(enabled);
+								if (saved) setUsageRollupEnabled(enabled);
 							}}
 						/>
 					)}

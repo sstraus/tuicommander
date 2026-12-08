@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1;
+use crate::acp::schema as acp;
 use axum::Json;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -35,7 +35,7 @@ use crate::AppState;
 use crate::acp::{
     AcpAttachKind, AcpClientError, AcpClientErrorCode, AcpConnectRequest, AcpConnectionId,
     AcpDetachKind, AcpEventStream, AcpHostRequestId, AcpSessionAuthority, AcpStreamFrame,
-    AcpTurnId, EgoHoldRequest,
+    EgoHoldRequest,
 };
 use crate::acp_commands;
 
@@ -102,12 +102,8 @@ pub(super) fn acp_routes() -> Router<Arc<AppState>> {
             post(session_cancel),
         )
         .route(
-            "/connections/{connection_id}/sessions/{session_id}/queue/{turn_id}",
-            delete(queued_prompt_cancel),
-        )
-        .route(
-            "/connections/{connection_id}/sessions/{session_id}/queue/{turn_id}/recall",
-            post(queued_prompt_recall),
+            "/connections/{connection_id}/sessions/{session_id}/tool-calls/{tool_call_id}/cancel",
+            post(tool_call_cancel),
         )
         .route(
             "/connections/{connection_id}/sessions/{session_id}/config",
@@ -120,6 +116,10 @@ pub(super) fn acp_routes() -> Router<Arc<AppState>> {
         .route(
             "/connections/{connection_id}/sessions/{session_id}/resume-turn",
             post(turn_resume),
+        )
+        .route(
+            "/connections/{connection_id}/sessions/{session_id}/retry-provider",
+            post(turn_retry_provider),
         )
         .route(
             "/connections/{connection_id}/sessions/{session_id}/compact",
@@ -209,10 +209,13 @@ struct AuthorityBody {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PromptBody {
-    prompt: Vec<v1::ContentBlock>,
+    prompt: Vec<acp::ContentBlock>,
     /// The repository on screen, a hint for this turn only.
     #[serde(default)]
     viewed_repo: Option<String>,
+    /// One submission's key, reused on a retry of that submission.
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -224,8 +227,8 @@ struct ViewedRepoBody {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigBody {
-    config_id: v1::SessionConfigId,
-    value: v1::SessionConfigOptionValue,
+    config_id: acp::SessionConfigId,
+    value: acp::SessionConfigOptionValue,
 }
 
 #[derive(Deserialize)]
@@ -237,13 +240,13 @@ struct RequestIdBody {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OutcomeBody {
-    outcome: v1::RequestPermissionOutcome,
+    outcome: acp::RequestPermissionOutcome,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ActionBody {
-    action: v1::ElicitationAction,
+    action: acp::ElicitationAction,
 }
 
 #[derive(Deserialize)]
@@ -427,9 +430,9 @@ async fn session_list(
     Query(query): Query<ListQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let mut request = v1::ListSessionsRequest::new();
-    request.cwd = query.cwd;
-    request.cursor = query.cursor;
+    let mut request = acp::ListSessionsRequest::new();
+    request.cwd = query.cwd.map(Into::into);
+    request.cursor = query.cursor.map(Into::into);
     answer(
         state
             .acp
@@ -443,7 +446,7 @@ async fn attach(
     state: &AppState,
     kind: AcpAttachKind,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
     authority: AcpSessionAuthority,
 ) -> Response {
     answer(
@@ -455,7 +458,7 @@ async fn attach(
 }
 
 async fn session_load(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<AuthorityBody>,
 ) -> Response {
@@ -470,7 +473,7 @@ async fn session_load(
 }
 
 async fn session_resume(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<AuthorityBody>,
 ) -> Response {
@@ -492,7 +495,7 @@ struct ForkBody {
 }
 
 async fn session_fork(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<ForkBody>,
 ) -> Response {
@@ -509,7 +512,7 @@ async fn session_fork(
 }
 
 async fn session_delete(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
     answer(
@@ -521,7 +524,7 @@ async fn session_delete(
 }
 
 async fn session_close(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
     answer(
@@ -537,20 +540,26 @@ async fn session_close(
 // ---------------------------------------------------------------------------
 
 async fn session_prompt(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<PromptBody>,
 ) -> Response {
     answer(
         state
             .acp
-            .prompt_with_context(connection_id, session_id, body.prompt, body.viewed_repo)
+            .prompt_submission(
+                connection_id,
+                session_id,
+                body.prompt,
+                body.viewed_repo,
+                body.idempotency_key,
+            )
             .await,
     )
 }
 
 async fn session_set_viewed_repo(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<ViewedRepoBody>,
 ) -> Response {
@@ -562,38 +571,30 @@ async fn session_set_viewed_repo(
 }
 
 async fn session_cancel(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
     answer(state.acp.cancel(connection_id, session_id).await)
 }
 
-async fn queued_prompt_cancel(
-    Path((connection_id, session_id, turn_id)): Path<(AcpConnectionId, v1::SessionId, AcpTurnId)>,
+async fn tool_call_cancel(
+    Path((connection_id, session_id, tool_call_id)): Path<(
+        AcpConnectionId,
+        acp::SessionId,
+        String,
+    )>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
     answer(
         state
             .acp
-            .cancel_queued(connection_id, session_id, turn_id)
-            .await,
-    )
-}
-
-async fn queued_prompt_recall(
-    Path((connection_id, session_id, turn_id)): Path<(AcpConnectionId, v1::SessionId, AcpTurnId)>,
-    State(state): State<Arc<AppState>>,
-) -> Response {
-    answer(
-        state
-            .acp
-            .recall_queued(connection_id, session_id, turn_id)
+            .cancel_tool_call(connection_id, session_id, tool_call_id)
             .await,
     )
 }
 
 async fn session_set_config_option(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<ConfigBody>,
 ) -> Response {
@@ -602,14 +603,14 @@ async fn session_set_config_option(
             .acp
             .set_config_option(
                 connection_id,
-                v1::SetSessionConfigOptionRequest::new(session_id, body.config_id, body.value),
+                acp::SetSessionConfigOptionRequest::new(session_id, body.config_id, body.value),
             )
             .await,
     )
 }
 
 async fn turn_pause(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<RequestIdBody>,
 ) -> Response {
@@ -628,7 +629,7 @@ async fn turn_pause(
 }
 
 async fn turn_resume(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<RequestIdBody>,
 ) -> Response {
@@ -646,8 +647,15 @@ async fn turn_resume(
     )
 }
 
+async fn turn_retry_provider(
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    answer(state.acp.retry_provider(connection_id, session_id).await)
+}
+
 async fn session_compact(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<RequestIdBody>,
 ) -> Response {
@@ -789,7 +797,7 @@ async fn message_reactions(
 }
 
 async fn message_action(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(request): Json<crate::acp_message_actions::MessageActionRequest>,
 ) -> Response {
@@ -951,8 +959,16 @@ mod tests {
             ),
             (
                 "POST",
+                format!("{session}/tool-calls/call-1/cancel"),
+                None,
+                AcpClientErrorCode::NotFound,
+            ),
+            (
+                "POST",
                 format!("{session}/config"),
-                Some(serde_json::json!({"configId": "model", "value": {"value": "opus"}})),
+                Some(
+                    serde_json::json!({"configId": "model", "value": {"type": "id", "value": "opus"}}),
+                ),
                 AcpClientErrorCode::NotFound,
             ),
             (

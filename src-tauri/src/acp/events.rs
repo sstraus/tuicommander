@@ -29,7 +29,7 @@ use super::{
     AcpClientError, AcpClientEvent, AcpConnectionId, AcpEventEnvelope, AcpEventPage, AcpNotice,
     AcpStreamFrame, AcpTurnId,
 };
-use agent_client_protocol::schema::v1;
+use crate::acp::schema as acp;
 
 /// How many events one connection keeps for subscribers that join late.
 ///
@@ -127,7 +127,7 @@ impl AcpEventJournal {
     /// works from the same stamped copy every subscriber saw.
     pub fn append(
         &self,
-        session_id: Option<v1::SessionId>,
+        session_id: Option<acp::SessionId>,
         turn_id: Option<AcpTurnId>,
         event: AcpClientEvent,
     ) -> AcpEventEnvelope {

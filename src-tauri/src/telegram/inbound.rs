@@ -18,6 +18,7 @@ pub(crate) struct Inbound<P: MailPort> {
     backoff: Backoff,
     stopped: Option<Error>,
     conflicted: bool,
+    last_failure: Option<Error>,
 }
 impl<P: MailPort> Inbound<P> {
     pub(crate) fn with_port(paths: Paths, port: P) -> Result<Option<Self>, Error> {
@@ -35,6 +36,7 @@ impl<P: MailPort> Inbound<P> {
             backoff: Backoff::default(),
             stopped: None,
             conflicted: false,
+            last_failure: None,
         }))
     }
     #[cfg(test)]
@@ -46,6 +48,11 @@ impl<P: MailPort> Inbound<P> {
         let mut inbound = Self::with_port(paths.clone(), port)?.ok_or(Error::Config)?;
         inbound.api = BotApi::loopback(paths, address);
         Ok(inbound)
+    }
+
+    /// The failure behind the last backoff, until a poll succeeds again.
+    pub(crate) fn last_failure(&self) -> Option<Error> {
+        self.last_failure
     }
 
     /// True while another process polls the same bot token (HTTP 409).
@@ -65,6 +72,7 @@ impl<P: MailPort> Inbound<P> {
             Ok(poll) => {
                 self.backoff.reset();
                 self.conflicted = false;
+                self.last_failure = None;
                 Ok(poll)
             }
             Err(error) => {
@@ -76,10 +84,13 @@ impl<P: MailPort> Inbound<P> {
                 }
                 let delay = self.backoff.failed(error);
                 self.conflicted = error == Error::Conflict;
+                self.last_failure = Some(error);
                 match error {
-                    Error::RateLimited(_) | Error::Transport | Error::Conflict => {
-                        Ok(Poll::Backoff(delay))
-                    }
+                    Error::RateLimited(_)
+                    | Error::RequestFailed
+                    | Error::ResponseInterrupted
+                    | Error::UpstreamFailure(_)
+                    | Error::Conflict => Ok(Poll::Backoff(delay)),
                     _ => Err(error),
                 }
             }
@@ -134,14 +145,12 @@ impl<P: MailPort> Inbound<P> {
             if let Some((chat, reply)) =
                 super::settings::pair_update(&self.paths, value, super::settings::now_ms())?
             {
-                if matches!(reply, super::settings::SetupReply::Linked) {
-                    // Pairing has consumed the credential. Commit it and every earlier
-                    // handoff before feedback can fail and replay it as authorized mail.
-                    offset::write(&self.paths, candidate)?;
-                    let _ = self.port.setup_reply(chat, reply).await;
-                } else {
-                    self.port.setup_reply(chat, reply).await?;
-                }
+                // Commit the cursor before any feedback, for every reply kind: a refused
+                // reply (the stranger blocked the bot) must not stop polling or replay the
+                // update, and a Linked pairing has already consumed its credential
+                // (review #73).
+                offset::write(&self.paths, candidate)?;
+                let _ = self.port.setup_reply(chat, reply).await;
                 next = candidate;
                 continue;
             }

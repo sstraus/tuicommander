@@ -1,6 +1,7 @@
-//! A paused ACP turn remains resumable when ego settles its prompt with -32011.
+//! A paused ACP turn remains resumable: on v2 ego ends the turn at its next
+//! boundary with the `_it.straus.ego/paused` stop reason.
 
-use agent_client_protocol::schema::v1;
+use tuicommander_lib::acp::schema as acp;
 use tuicommander_lib::acp::{
     AcpAttachmentState, AcpClientEvent, AcpHoldState, AcpNoticeKind, EgoHoldRequest,
 };
@@ -9,17 +10,19 @@ use crate::acp_support;
 
 use acp_support::{Fixture, authority, text, until};
 
-const HOLD_REQUEST: &str = "01932d5e-0000-7000-8000-0000000000f1";
+/// The request ids of the `hold` recording.
+const PAUSE_REQUEST: &str = "8436f042-2764-4d4c-b0a0-4e7f6e8cd374";
+const RESUME_REQUEST: &str = "2c0f16e2-d6b8-4f1a-bb5e-c5328829dec9";
 
-fn hold(session_id: &v1::SessionId) -> EgoHoldRequest {
+fn hold(session_id: &acp::SessionId, request_id: &str) -> EgoHoldRequest {
     EgoHoldRequest {
         session_id: session_id.clone(),
-        request_id: HOLD_REQUEST.parse().expect("fixed request id"),
+        request_id: request_id.parse().expect("fixed request id"),
     }
 }
 
 #[tokio::test]
-async fn pause_error_keeps_resume_available_and_resume_allows_another_turn() {
+async fn pause_boundary_keeps_resume_available_and_resume_allows_another_turn() {
     let fixture = Fixture::with("ego-pause-settlement");
     let connection = fixture.connect().await;
     let session = fixture
@@ -44,49 +47,65 @@ async fn pause_error_keeps_resume_available_and_resume_allows_another_turn() {
         .expect("first prompt");
     let paused = fixture
         .manager
-        .pause_turn(connection.connection_id, hold(&session_id))
+        .pause_turn(connection.connection_id, hold(&session_id, PAUSE_REQUEST))
         .await
         .expect("pause request");
     assert_eq!(paused.state, AcpHoldState::Pending);
-    let pending = until(&mut stream, |event| {
+    // The actor can see the boundary before settling the Pending receipt. In
+    // that order the attachment goes straight to Paused.
+    let settled = until(&mut stream, |event| {
+        matches!(event, AcpClientEvent::TurnSettled { .. })
+    })
+    .await;
+    assert_eq!(
+        settled.last().unwrap().session_id.as_ref(),
+        Some(&session_id)
+    );
+    // v2: the hold lands at the turn's boundary and the turn ends on ego's
+    // paused stop reason, recorded from ego 0.4.23 (`hold`).
+    assert!(
+        matches!(
+            &settled.last().unwrap().event,
+            AcpClientEvent::TurnSettled { stop_reason: acp::StopReason::Other(other), .. }
+                if other.stop_reason == "_it.straus.ego/paused"
+        ),
+        "the pause boundary ends the turn paused: {settled:?}"
+    );
+    // Stream consumers apply TurnSettled before the final attachment state.
+    let paused_state = until(&mut stream, |event| {
         matches!(
             event,
             AcpClientEvent::AttachmentState {
-                state: AcpAttachmentState::PausePending
+                state: AcpAttachmentState::Paused
             }
         )
     })
     .await;
-    let settled = until(&mut stream, |event| {
-        matches!(event, AcpClientEvent::TurnFailed { .. })
-    })
-    .await;
     assert_eq!(
-        pending.last().unwrap().session_id.as_ref(),
+        paused_state.last().unwrap().session_id.as_ref(),
         Some(&session_id)
-    );
-    assert_eq!(
-        settled.last().unwrap().event,
-        AcpClientEvent::TurnFailed {
-            message: "session held at a boundary".to_string(),
-            state: AcpAttachmentState::Paused
-        },
-        "the pause boundary leaves Resume available"
     );
     let attachment = &fixture
         .manager
         .snapshot(connection.connection_id)
         .unwrap()
         .attachments[0];
-    assert_eq!(attachment.state, AcpAttachmentState::Paused);
+    assert_eq!(
+        attachment.state,
+        AcpAttachmentState::Paused,
+        "the pause boundary leaves Resume available"
+    );
     assert!(
-        attachment.active_turn.is_none(),
-        "the failed turn is finished"
+        attachment
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.state == tuicommander_lib::acp::AcpTurnState::Settled),
+        "the paused turn is finished"
     );
 
     let resumed = fixture
         .manager
-        .resume_turn(connection.connection_id, hold(&session_id))
+        .resume_turn(connection.connection_id, hold(&session_id, RESUME_REQUEST))
         .await
         .expect("resume held session");
     assert_eq!(resumed.state, AcpHoldState::Running);
@@ -121,7 +140,7 @@ async fn pause_error_keeps_resume_available_and_resume_allows_another_turn() {
 }
 
 #[tokio::test]
-async fn ordinary_prompt_error_without_hold_returns_to_idle_even_with_pause_wording() {
+async fn ordinary_prompt_error_without_hold_returns_to_idle() {
     let fixture = Fixture::with("ego-unheld-error");
     let connection = fixture.connect().await;
     let session = fixture
@@ -152,10 +171,18 @@ async fn ordinary_prompt_error_without_hold_returns_to_idle_even_with_pause_word
         matches!(event, AcpClientEvent::TurnFailed { .. })
     })
     .await;
-    assert!(seen.iter().any(|event| matches!(
-        &event.event,
-        AcpClientEvent::TurnFailed { message, .. } if message == "session held at a boundary"
-    )));
+    // ego's refusal of an unadvertised block (recording `refused-block`):
+    // an ordinary error, not the hold code, so the session stays usable.
+    assert!(
+        seen.iter().any(|event| matches!(
+            &event.event,
+            AcpClientEvent::TurnFailed {
+                code: Some(-32602),
+                ..
+            }
+        )),
+        "{seen:?}"
+    );
     assert_eq!(
         fixture
             .manager
@@ -200,11 +227,11 @@ async fn release_to_idle_wakes_hosts_once() {
         .expect("first prompt");
     fixture
         .manager
-        .pause_turn(connection.connection_id, hold(&session_id))
+        .pause_turn(connection.connection_id, hold(&session_id, PAUSE_REQUEST))
         .await
         .expect("pause request");
     until(&mut stream, |event| {
-        matches!(event, AcpClientEvent::TurnFailed { .. })
+        matches!(event, AcpClientEvent::TurnSettled { .. })
     })
     .await;
     let held_at = fixture
@@ -216,7 +243,7 @@ async fn release_to_idle_wakes_hosts_once() {
 
     fixture
         .manager
-        .resume_turn(connection.connection_id, hold(&session_id))
+        .resume_turn(connection.connection_id, hold(&session_id, RESUME_REQUEST))
         .await
         .expect("resume held session");
 

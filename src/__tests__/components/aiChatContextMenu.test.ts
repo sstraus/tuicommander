@@ -17,9 +17,6 @@ const ui = vi.hoisted(() => ({ setAiChatPanelVisible: vi.fn() }));
 
 vi.mock("../../stores/terminals", () => ({ terminalsStore: terminals }));
 vi.mock("../../stores/ui", () => ({ uiStore: ui }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-}));
 
 import { registerAiChatContextActions, truncateText } from "../../components/AIChatPanel/contextMenuActions";
 import { aiChatDraft } from "../../components/AIChatPanel/draft";

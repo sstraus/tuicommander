@@ -18,9 +18,7 @@ import { PluginLogger } from "../plugins/pluginLogger";
 export interface PluginState {
 	id: string;
 	manifest: PluginManifest | null;
-	/** Whether the plugin is built-in (always enabled, no toggle) */
-	builtIn: boolean;
-	/** Whether the plugin is enabled in config (only meaningful for non-builtIn) */
+	/** Whether the plugin is enabled in config */
 	enabled: boolean;
 	/** Whether the plugin is currently loaded (onload succeeded) */
 	loaded: boolean;
@@ -62,7 +60,6 @@ function createPluginStore() {
 		id: string,
 		opts: {
 			manifest?: PluginManifest | null;
-			builtIn?: boolean;
 			enabled?: boolean;
 			loaded?: boolean;
 			error?: string | null;
@@ -76,7 +73,6 @@ function createPluginStore() {
 				const entry: PluginState = {
 					id,
 					manifest: opts.manifest ?? null,
-					builtIn: opts.builtIn ?? false,
 					enabled: opts.enabled ?? true,
 					loaded: opts.loaded ?? false,
 					paused: false,

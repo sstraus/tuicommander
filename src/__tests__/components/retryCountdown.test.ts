@@ -65,7 +65,7 @@ describe("retry countdown lifecycle", () => {
 				kind: "sessionUpdate",
 				update: {
 					sessionUpdate: "session_info_update",
-					_meta: { ego: { providerRetry: null } },
+					_meta: { "it.straus.ego/providerRetry": null },
 				} as AcpSessionUpdate,
 			});
 		else if (ending === "failure") feed({ kind: "turnFailed", message: "Final provider error", state: "idle" });
@@ -84,10 +84,12 @@ describe("retry countdown lifecycle", () => {
 				kind: "sessionUpdate",
 				update: {
 					...recordedRetry,
-					_meta: { ego: { providerRetry: { ...recordedRetry._meta.ego.providerRetry, delayMs } } },
+					_meta: {
+						"it.straus.ego/providerRetry": { ...recordedRetry._meta["it.straus.ego/providerRetry"], delayMs },
+					},
 				} as AcpSessionUpdate,
 			});
-			expect(text()).toBe(recordedRetry._meta.ego.providerRetry.text);
+			expect(text()).toBe(recordedRetry._meta["it.straus.ego/providerRetry"].text);
 			expect(vi.getTimerCount()).toBe(0);
 		},
 	);

@@ -67,7 +67,7 @@ async fn saved_http_write_after_approval(republish_mid_run: bool) {
         .build_project_catalog(&project, &installed, &registry)
         .unwrap();
     let request = descriptor.config.fields["request"].default.clone().unwrap();
-    let mut definition = template.publication.definition;
+    let mut definition = template.publication.definition.clone();
     definition.inputs = ObjectSchema::default();
     definition.subject = None;
     definition.instances = vec![ActivityInstance {

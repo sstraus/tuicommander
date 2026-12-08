@@ -28,7 +28,6 @@ vi.mock("../../components/AIChatPanel/useAcpChat", () => ({
 		sessionId: () => "chat-1",
 		entries: () => [{ id: "answer", kind: "agent", text: chatText.value }],
 		busy: () => false,
-		queuedPrompts: () => [],
 		sendingPrompts: () => [],
 		retrySending: vi.fn(),
 		held: () => false,
@@ -47,8 +46,7 @@ vi.mock("../../components/AIChatPanel/useAcpChat", () => ({
 		ensureStarted: vi.fn(async () => {}),
 		send: vi.fn(),
 		cancel: vi.fn(),
-		cancelQueued: vi.fn(),
-		recallQueued: vi.fn().mockResolvedValue(null),
+
 		recover: vi.fn(),
 	}),
 }));

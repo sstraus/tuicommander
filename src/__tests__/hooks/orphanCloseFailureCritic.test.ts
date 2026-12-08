@@ -25,7 +25,6 @@ function setup(closeTerminal: (id: string, skip?: boolean) => Promise<void>) {
 			merged_branches: [],
 		})),
 		getRepoDiffStats: vi.fn().mockResolvedValue({ diff_stats: {}, last_commit_ts: {}, workspace_statuses: {} }),
-		detectOrphanWorktrees: vi.fn().mockResolvedValue([]),
 		assessOrphanCleanup: vi.fn().mockResolvedValue([{ path: "/wt/gone", safe: true }]),
 		beginOrphanCleanup: vi.fn(),
 		pendingOrphanCleanupAnswer: vi.fn().mockResolvedValue(null),

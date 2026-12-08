@@ -27,11 +27,9 @@ pub(super) struct ClaudeHooks {
     session: Option<String>,
     prompt: Option<String>,
     pending: VecDeque<Tool>,
-    waiting: Option<String>,
-    retired: VecDeque<String>,
+    /// The open question or permission wait, and the finished tool ids.
+    wait: super::native_wait::NativeWait,
     elicitation: bool,
-    /// The normalized payload of the open question wait (`waiting`).
-    card: Option<crate::agent_hook_payload::QuestionCard>,
     /// Base64 pieces of receipts still being written, by hook pid.
     pieces: HashMap<String, String>,
     /// Live tool calls of the current prompt, for the tool readout.
@@ -40,50 +38,36 @@ pub(super) struct ClaudeHooks {
 
 impl ClaudeHooks {
     pub(super) fn awaiting(&self) -> bool {
-        self.waiting.is_some() || self.elicitation
+        self.wait.is_open() || self.elicitation
     }
 
     /// The native tool call id of the open wait, if any.
     pub(super) fn wait_request(&self) -> Option<&str> {
-        self.waiting.as_deref()
+        self.wait.request()
     }
 
-    /// The payload card of the open wait. A card of a settled request is
-    /// never returned, even before `card` itself is replaced.
+    /// The payload card of the open wait; never one of a settled request.
     pub(super) fn wait_card(&self) -> Option<&crate::agent_hook_payload::QuestionCard> {
-        self.card
-            .as_ref()
-            .filter(|card| Some(&card.request_id) == self.waiting.as_ref())
-    }
-
-    fn retire(&mut self, id: String) {
-        if self.retired.len() == 64 {
-            self.retired.pop_front();
-        }
-        self.retired.push_back(id);
+        self.wait.card()
     }
 
     pub(super) fn clear(&mut self) {
         self.pending.clear();
-        self.waiting = None;
-        self.card = None;
+        self.wait.reset();
         self.prompt = None;
-        self.retired.clear();
         self.elicitation = false;
         self.tools.clear();
     }
 
     pub(super) fn resolve_permission_input(&mut self) -> bool {
         let Some(index) = self.pending.iter().position(|tool| {
-            Some(&tool.id) == self.waiting.as_ref()
+            Some(tool.id.as_str()) == self.wait.request()
                 && !matches!(tool.name.as_str(), "AskUserQuestion" | "ExitPlanMode")
         }) else {
             return false;
         };
         let tool = self.pending.remove(index).unwrap();
-        self.waiting = None;
-        self.retire(tool.id);
-        true
+        self.wait.settle(&tool.id)
     }
 
     /// Collect one `<tab>:<hook pid>:<piece>` frame; an empty piece ends a receipt.
@@ -136,7 +120,7 @@ impl ClaudeHooks {
                 let id = receipt.tool_use_id?;
                 if id.is_empty()
                     || id.len() > 256
-                    || self.retired.contains(&id)
+                    || self.wait.is_retired(&id)
                     || self.pending.iter().any(|tool| tool.id == id)
                 {
                     return None;
@@ -152,7 +136,7 @@ impl ClaudeHooks {
                     let index = self
                         .pending
                         .iter()
-                        .position(|tool| Some(&tool.id) != self.waiting.as_ref())?;
+                        .position(|tool| Some(tool.id.as_str()) != self.wait.request())?;
                     self.pending.remove(index);
                 }
                 let name = receipt.tool_name?;
@@ -165,9 +149,7 @@ impl ClaudeHooks {
                     name,
                     input,
                 });
-                if question && !self.awaiting() {
-                    self.waiting = Some(id);
-                    self.card = card;
+                if question && !self.awaiting() && self.wait.open(id, card) {
                     Some("awaiting")
                 } else {
                     None
@@ -188,26 +170,25 @@ impl ClaudeHooks {
                     Some(&tool.name) == receipt.tool_name.as_ref()
                         && Some(&tool.input) == receipt.tool_input.as_ref()
                 })?;
-                self.waiting = Some(tool.id.clone());
-                Some("awaiting")
+                let id = tool.id.clone();
+                self.wait.open(id, None).then_some("awaiting")
             }
             "Notification"
                 if receipt.notification_type.as_deref() == Some("permission_prompt")
                     && !self.awaiting() =>
             {
-                self.waiting = Some(self.pending.back()?.id.clone());
-                Some("awaiting")
+                let id = self.pending.back()?.id.clone();
+                self.wait.open(id, None).then_some("awaiting")
             }
             "PostToolUse" | "PostToolUseFailure" => {
                 let id = receipt.tool_use_id?;
                 self.tools.end(&id);
                 let index = self.pending.iter().position(|tool| tool.id == id)?;
                 self.pending.remove(index);
-                self.retire(id.clone());
-                if self.waiting.as_ref() == Some(&id) {
-                    self.waiting = None;
+                if self.wait.settle(&id) {
                     (!self.awaiting()).then_some("busy")
                 } else {
+                    self.wait.retire(id);
                     None
                 }
             }

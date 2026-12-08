@@ -73,7 +73,7 @@ export function TaskField(props: {
 		setDirty(true);
 	};
 	return (
-		<form class={styles.field} onSubmit={save}>
+		<form class={styles.field} data-kind={props.schema.kind} onSubmit={save}>
 			<label class={styles.fieldLabel}>
 				<span>
 					{props.schema.name}
@@ -125,6 +125,7 @@ export function TaskField(props: {
 						<Match when={props.schema.kind === "markdown"}>
 							<Textarea
 								aria-label={props.schema.name}
+								rows={3}
 								value={text()}
 								disabled={props.disabled}
 								required={props.schema.required}
@@ -150,10 +151,14 @@ export function TaskField(props: {
 								</For>
 							</Select>
 						</Match>
+						<Match when={(props.schema.kind === "user" || props.schema.kind === "labels") && options().length === 0}>
+							<span class={styles.fieldEmpty}>No choices</span>
+						</Match>
 						<Match when={props.schema.kind === "user" || props.schema.kind === "labels"}>
 							<Select
 								aria-label={props.schema.name}
 								multiple
+								size={Math.min(options().length, 4)}
 								disabled={props.disabled}
 								required={props.schema.required}
 								onChange={(event) => {
@@ -173,14 +178,22 @@ export function TaskField(props: {
 					</Switch>
 				</Show>
 			</label>
-			<Show when={editable()}>
-				<Button
-					type="submit"
-					disabled={props.disabled || !dirty() || !valid()}
-					aria-label={`Save ${props.schema.name}`}
-				>
-					Save
-				</Button>
+			{/* Save and Cancel belong to an edited field only; an untouched form shows values, not buttons. */}
+			<Show when={editable() && dirty()}>
+				<span class={styles.fieldActions}>
+					<Button
+						type="submit"
+						size="compact"
+						variant="primary"
+						disabled={props.disabled || !valid()}
+						aria-label={`Save ${props.schema.name}`}
+					>
+						Save
+					</Button>
+					<Button type="button" size="compact" disabled={props.disabled} onClick={syncFromProps}>
+						Cancel
+					</Button>
+				</span>
 			</Show>
 		</form>
 	);

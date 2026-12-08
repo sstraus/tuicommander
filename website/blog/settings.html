@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Settings you can find, and that agents can&#x27;t quietly change — TUICommander Blog</title>
+  <meta name="description" content="Search finds a setting without knowing its page, Expert mode hides the ones with sensible defaults, and a confirmation appears only when an agent asks for more authority." />
+
+  <meta property="og:title" content="Settings you can find, and that agents can&#x27;t quietly change — TUICommander" />
+  <meta property="og:description" content="Search finds a setting without knowing its page, Expert mode hides the ones with sensible defaults, and a confirmation appears only when an agent asks for more authority." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/settings.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-26">November 26, 2026</time>
+      <h1>Settings you can find, and that agents can&#x27;t quietly change</h1>
+      <p class="blog-post-summary">Search finds a setting without knowing its page, Expert mode hides the ones with sensible defaults, and a confirmation appears only when an agent asks for more authority.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>Where was that switch?</h2>
+      <p>TUICommander has a lot of settings: terminal, Git, agents, voice, remote access, MCP. Most people touch a few of them once. The trouble is the one you need next month. We made two changes so that you can find it, and a third so that nobody changes it behind your back.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Search across every page</h2>
+      <p>A search box sits above the page list. Typing filters settings across all pages at once. Each result shows the setting name and its <code>Page › Section</code> trail. Select one, and Settings opens that page and scrolls to the field. Search reads the settings catalogue, so it does not open every page or run their service checks.</p>
+      <figure class="blog-figure"><img src="/shots/w-settings-search.webp" alt="Settings with the query 'voice' listing matching settings and their page trails" width="2000" height="1181" loading="lazy" /><figcaption>Searching “voice”: each result names the page and section it lives in. One result carries an Expert badge.</figcaption></figure>
+      <p>Some things are deliberately not searched. Repository pages are not, because a global box cannot know which repository you mean. Controls inside expandable per-agent cards are not either: search cannot scroll to a control inside a card. For managed workspace trust, open <strong>Settings &gt; Agents</strong>, expand the agent, and look for it in Expert mode.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Expert mode</h2>
+      <p>Some settings have a default that is right for almost everyone. We marked those as expert. The <strong>Expert</strong> switch in the Settings header controls them:</p>
+      <ul><li><strong>Expert off:</strong> an expert setting is hidden while it has its default value.</li><li><strong>Expert on:</strong> all expert settings are shown.</li></ul>
+      <p>An override is never hidden from you. If an expert setting has a non-default value, it shows even in basic mode. A setting you just changed stays on screen until you reopen Settings, so it does not vanish under your cursor. A search result for an expert setting carries an <strong>Expert</strong> badge, and selecting it shows the setting even in basic mode. The switch itself stays where it was.</p>
+      <p>Examples of expert settings: Auto-Standby Timeout, Shell, Font Weight, Storage Strategy for worktrees, the remote access Port, and per-agent items such as Prevent alternate screen and Native status signals. A page is never entirely expert, so basic mode never shows an empty page.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>When an agent changes your settings</h2>
+      <p>Agents can read and edit settings through the <code>settings</code> MCP tool. It is disabled by default. You enable it under MCP in Settings. Secrets are write-only: an agent can set a credential and cannot read one back.</p>
+      <p>The next question is when to interrupt you. Our answer: only when an agent <em>adds authority</em>. Enabling or widening a listener, loosening authentication, adding executables or tunnel forwards all need a human answer. Narrowing a setting, disabling something, lowering a timeout, a no-op edit, or an edit you make in your own Settings window applies directly. The confirmation dialog shows a diff built by the backend. Approval expires after five minutes and cannot be reused. A remote client, such as your phone, can propose a change and ask for the confirmation, but each proposal stays bound to its connection, the exact edit and its expiry.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Settings that stay current</h2>
+      <p>An open Settings page refreshes after an agent writes a value. Unsaved fields stay in place. If someone else changes the same field you are editing, a warning asks you to review before you save again. The <strong>Application &gt; All settings (Expert)</strong> page edits any catalogued scalar or string-list setting, and saves one field at a time using the revision it read, so a stale save cannot silently overwrite a newer value.</p>
+      <p>If a settings file has an invalid type or value, TUICommander resets only that field. A <strong>Settings recovered</strong> warning lists the fields and the path of the backup of the original file.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>What's next</h2>
+      <p>The unfinished edge is per-agent cards: search cannot reach inside them yet. See the <a href="https://tuicommander.com/docs/user-guide/settings.html">Settings guide</a> for every page, and <a href="/blog/zero-config-agents.html">Zero-config agents</a> for the launch settings that live under Agents.</p>
+    </div>
+
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

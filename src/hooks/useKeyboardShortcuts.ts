@@ -67,6 +67,7 @@ export interface ShortcutHandlers {
 	toggleFileBrowserPanel: () => void;
 	requestFileBrowserContentSearch: () => void;
 	toggleOutlinePanel: () => void;
+	askSideQuestion: () => void;
 	findInTerminal: () => void;
 	toggleCommandPalette: () => void;
 	toggleActivityDashboard: () => void;
@@ -95,6 +96,7 @@ export interface ShortcutHandlers {
 	openSecondaryWindow: () => void;
 	toggleCommandOverview: () => void;
 	openTasks: () => void;
+	openBrowser: () => void;
 	toggleComposePanel: () => void;
 	detachActivityDashboard: () => void;
 	toggleProcessManager: () => void;
@@ -259,6 +261,9 @@ function dispatchAction(action: ActionName, handlers: ShortcutHandlers): boolean
 		case "toggle-outline":
 			handlers.toggleOutlinePanel();
 			return true;
+		case "ask-side-question":
+			handlers.askSideQuestion();
+			return true;
 		case "toggle-settings":
 			handlers.toggleSettings();
 			return true;
@@ -354,6 +359,9 @@ function dispatchAction(action: ActionName, handlers: ShortcutHandlers): boolean
 			return true;
 		case "open-tasks":
 			handlers.openTasks();
+			return true;
+		case "open-browser":
+			handlers.openBrowser();
 			return true;
 		case "toggle-compose-panel":
 			handlers.toggleComposePanel();

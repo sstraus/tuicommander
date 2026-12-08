@@ -10,7 +10,6 @@ const { mockTerminals } = vi.hoisted(() => ({
 }));
 
 vi.mock("../../actions/actionRegistry", () => ({ getActionEntries: () => [] }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { error: vi.fn(), warn: vi.fn() } }));
 vi.mock("../../stores/commandPalette", () => ({ commandPaletteStore: { openWithQuery: vi.fn() } }));
 vi.mock("../../stores/contextMenuActionsStore", () => ({ contextMenuActionsStore: { getActions: () => [] } }));
 vi.mock("../../stores/pluginStore", () => ({

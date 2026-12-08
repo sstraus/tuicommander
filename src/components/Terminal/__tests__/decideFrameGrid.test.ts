@@ -40,6 +40,8 @@ function makeFrame(opts: {
 		historyBase: opts.historyBase ?? 0,
 		hasSelection: false,
 		keyboardFlags: 0,
+		modifyOtherKeys: 0,
+		appCursorKeys: false,
 		altScreen: opts.altScreen ?? false,
 		bell: false,
 		mouseMode: 0,

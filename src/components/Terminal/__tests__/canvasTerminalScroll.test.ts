@@ -261,6 +261,22 @@ describe("canvas terminal scroll controller", () => {
 			expect(scroll.requestedChunks.has(1)).toBe(true);
 			expect(scroll.liveEpoch).toBe(0);
 		});
+
+		// Catches: every streaming frame releasing the bottom lookback chunk while its fetch
+		// is still in flight, so the next paint asks for the same 64 rows again — one
+		// duplicate `terminal_styled_rows` per frame. The raced fetch releases it on landing.
+		it("catches: a commit releasing a chunk whose fetch is in flight", () => {
+			const scroll = createCanvasScrollController();
+			scroll.requestedChunks.add(1);
+			scroll.requestedChunks.add(2);
+			scroll.beginChunkFetch(1);
+			scroll.commitLiveRows(ROW_CACHE_CHUNK + 10, 2 * ROW_CACHE_CHUNK + 1);
+			expect([1, 2].map((c) => scroll.requestedChunks.has(c))).toEqual([true, false]);
+			// Once the fetch settled, a later commit releases the chunk again.
+			scroll.endChunkFetch(1);
+			scroll.commitLiveRows(ROW_CACHE_CHUNK + 20, ROW_CACHE_CHUNK + 21);
+			expect(scroll.requestedChunks.has(1)).toBe(false);
+		});
 	});
 
 	describe("cacheFetchedRows", () => {

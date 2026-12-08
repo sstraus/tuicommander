@@ -123,8 +123,28 @@ struct Inner {
 /// Owned snapshot of the mask needles of every stored secret.
 pub(crate) struct Masker(Vec<Zeroizing<String>>);
 
+#[cfg(test)]
+thread_local! {
+    // Per-thread and one-shot: parallel secret tests cannot consume this hook.
+    static BEFORE_MASK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
 impl Masker {
+    #[cfg(test)]
+    pub(crate) fn on_next_mask_for_test(hook: impl FnOnce() + 'static) {
+        BEFORE_MASK.with(|slot| {
+            assert!(slot.borrow_mut().replace(Box::new(hook)).is_none());
+        });
+    }
+
     pub(crate) fn mask(&self, text: &str) -> String {
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_MASK.with(|slot| slot.borrow_mut().take()) {
+            // SecretStore::mask has already taken its snapshot and released its lock.
+            hook();
+        }
         mask::mask(text, &self.0)
     }
 }
@@ -285,6 +305,21 @@ impl SecretStore {
             let _ = tx.send(result.clone());
         }
         Ok(result)
+    }
+    /// A stored secret, for the Rust side that types it into a page. It must never
+    /// reach an MCP argument, result or log.
+    pub(crate) fn value(&self, name: &str) -> Option<Zeroizing<String>> {
+        self.inner.lock().values.get(name).map(|v| v.value.clone())
+    }
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&self, name: &str, value: &str) {
+        self.inner.lock().values.insert(
+            name.into(),
+            FormValue {
+                value: Zeroizing::new(value.into()),
+                kind: FieldKind::Password,
+            },
+        );
     }
     pub(crate) fn mask(&self, text: &str) -> String {
         self.masker().mask(text)

@@ -10,9 +10,6 @@ const { mockListen, mockInvoke, mockOpenFileAction } = vi.hoisted(() => ({
 vi.mock("../../invoke", () => ({ invoke: mockInvoke, listen: mockListen }));
 vi.mock("../../transport", () => ({ isTauri: () => true, rpc: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../../utils/filePreview", () => ({ openFileAction: mockOpenFileAction }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() },
-}));
 
 import { useFileOpenBridge } from "../../hooks/useFileOpenBridge";
 import { useTerminalReattachBridge } from "../../hooks/useTerminalReattachBridge";

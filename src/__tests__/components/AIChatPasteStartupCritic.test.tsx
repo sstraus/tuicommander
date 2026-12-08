@@ -23,7 +23,6 @@ it.each(["switch", "clear", "park", "start"])("keeps startup-delayed paste owner
 		sessionId,
 		phase: () => (connected && sessionId() ? "live" : "starting"),
 		busy: () => false,
-		queuedPrompts: () => [],
 		sendingPrompts: () => [],
 		retrySending: vi.fn(),
 		configOptions: () => [],
