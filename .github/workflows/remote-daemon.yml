@@ -33,25 +33,13 @@ env:
 
 jobs:
   remote-daemon:
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: write
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            label: linux-x64
-            ext: ''
-          - platform: ubuntu-22.04
-            target: aarch64-unknown-linux-gnu
-            label: linux-arm64
-            ext: ''
-          - platform: windows-latest
-            target: x86_64-pc-windows-msvc
-            label: windows-x64
-            ext: '.exe'
           - platform: macos-latest
             target: aarch64-apple-darwin
             label: macos-arm64

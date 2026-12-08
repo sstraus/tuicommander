@@ -17,14 +17,15 @@ jobs:
           sha=725d440d09014981b0e9f788e731492681bdba0e
           repo="repos/$GITHUB_REPOSITORY"
           test "$(gh api "$repo/git/ref/heads/release/2.1.4-candidate-10" --jq .object.sha)" = "$sha"
+          test "$(gh api "$repo/git/ref/tags/v2.1.4" --jq .object.sha)" = "$sha"
           gh api "$repo/releases/472942963" | jq -e --arg sha "$sha" '
-            .draft and .prerelease and .tag_name == "v2.1.4" and .target_commitish == $sha and
+            (.draft | not) and (.prerelease | not) and .tag_name == "v2.1.4" and .target_commitish == $sha and
             (.body | contains("<!-- tuic-candidate-sha: " + $sha + " -->"))' >/dev/null
 
   remote-daemon:
     needs: verify-draft
     permissions:
       contents: write
-    uses: sstraus/tuicommander/.github/workflows/remote-daemon.yml@725d440d09014981b0e9f788e731492681bdba0e
+    uses: ./.github/workflows/remote-daemon.yml
     with:
       ref: 725d440d09014981b0e9f788e731492681bdba0e
