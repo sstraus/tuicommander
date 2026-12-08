@@ -1,6 +1,15 @@
 {
   "posts": [
     {
+      "slug": "tuicommander-2-1-4",
+      "title": "TUICommander 2.1.4: What needs you now",
+      "date": "2026-12-08",
+      "status": "published",
+      "feature": "TUICommander 2.1.4",
+      "summary": "The sidebar shows what needs your attention. The bell tells you what happened.",
+      "screenshots": []
+    },
+    {
       "slug": "ai-chat-update",
       "title": "AI Chat, three months later",
       "date": "2026-12-04",

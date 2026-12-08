@@ -6,7 +6,7 @@ TUICommander is a desktop terminal orchestrator for running multiple AI coding a
 
 **Key capabilities:**
 - Up to 50 concurrent terminal sessions with split panes and detachable tabs
-- 10 AI agents supported (Claude Code, Codex, Antigravity, Amp, and more)
+- 11 supported terminal agents ([full list](ai-agents.md#supported-agents))
 - Git worktree isolation per branch
 - GitHub PR monitoring with CI status and notifications
 - Obsidian-style plugin system with community registry
@@ -16,6 +16,10 @@ TUICommander is a desktop terminal orchestrator for running multiple AI coding a
 - MCP HTTP server for external AI tool integration
 - Remote access from a browser on another device
 - Auto-update, 13 bundled fonts, cross-platform (macOS, Windows, Linux)
+
+## Upgrading from 2.1.2 or earlier
+
+Before first launching 2.1.4, back up your application data directory if you need to keep native stories, workflow drafts, or history. The first launch removes the legacy databases without migrating them. See the [release changelog](https://github.com/sstraus/tuicommander/blob/725d440d09014981b0e9f788e731492681bdba0e/CHANGELOG.md#L97-L105) for other changes bundled in 2.1.4.
 
 ## First Launch
 

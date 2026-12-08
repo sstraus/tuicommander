@@ -84,10 +84,10 @@ recipient must still be registered; acceptance means queued, not read. The
 durable owner-channel claim prevents duplicate or restart replay. Definitions
 created by HTTP/IPC without a creator still use the bell and configured alerts.
 
-A live transition to `needs_you` or `failed` adds a Messages bell item, including
-the failure reason even when the creator session is closed. Select
-it to open the canonical saved run, including its status, output and owning
-session. Editing uses the current saved definition, not the historical run snapshot.
+Open a live workflow question from **Agents → Needs you** in the sidebar. For
+history, open the toolbar bell and select **Workflows** to find run events,
+including outcomes after the creator session closes. Select the event to open
+the saved run, including its status, output and owning session. Editing uses the current saved definition, not the historical run snapshot.
 The run stays available after its definition is deleted, with no definition editor. **Open owning
 session** is disabled when the session no longer has a terminal tab.
 
@@ -105,12 +105,9 @@ at most once per run per channel, even if that run resumes and blocks again.
 Precheck skips, success, unknown, interrupted and timeout outcomes stay in history
 without these alerts. A failed or ambiguous send never changes execution status
 or saved output. Delivery acceptance does not prove a notification appeared on
-a device. The bell is live-only: disconnected clients can miss the event and
-must inspect run history; boot never replays historical notices. On non-macOS
+a device. Reconnecting does not replay alerts, but you can still inspect the
+bell's retained timeline or open **Runs** for the saved output. On non-macOS
 desktop platforms native alerts do not support click navigation; use the bell.
-The dialog's backend integration is pending Step 8 (story 1617). Until that API
-is installed, requests show a backend error. The injectable adapter is verified
-independently; this guide does not claim an installed scheduler is available.
 
 ## Run history and saved output
 

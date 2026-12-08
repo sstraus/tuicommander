@@ -24,7 +24,9 @@ Each block heading (**Needs you**, **Active**, **Delivered**) folds its block wh
 
 An agent row shows the name, repository · branch, state pill, the last intent, the time since its last activity and a purple dot for an unread report. The repository name uses the same repository or inherited group colour as the repository list, shaded for readability in light themes; the branch and uncoloured repositories stay muted. A pull request on an agent's branch shows under that agent, not in Needs you.
 
-Click an agent to select its repository and branch and focus its terminal. A manual check opens its story, a workflow question opens Run history on its run, a pull request opens the PR detail. Click the header to collapse the section to one summary row with coloured counts. Drag the divider under the section to change the height of the scrolling part (default: up to about one third of the window); double-click it to reset. Collapsed state, height and collapsed coordinator groups are remembered per window. The activity bell's waiting entries open this section.
+Click an agent to select its repository and branch and focus its terminal. A manual check opens its story, a workflow question opens Run history on its run, a pull request opens the PR detail. Click the header to collapse the section to one summary row with coloured counts. Drag the divider under the section to change the height of the scrolling part (default: up to about one third of the window); double-click it to reset. Collapsed state, height and collapsed coordinator groups are remembered per window.
+
+The activity bell shows history and system alerts. Use the sidebar Agents section to see items waiting for you.
 
 ## Repository Management
 
