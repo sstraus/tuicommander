@@ -8,7 +8,7 @@ jobs:
     if: github.repository == 'sstraus/tuicommander' && github.ref == 'refs/heads/chore/2.1.4-remote-assets'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
     steps:
       - name: Verify the exact candidate and draft
         env:
