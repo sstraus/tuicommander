@@ -414,9 +414,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p .tmp/tuic-tests/updater
-          gh release download "nightly" --pattern latest.json --dir .tmp/tuic-tests/updater
-          python3 scripts/check-linux-updater.py .tmp/tuic-tests/updater/latest.json
+          UPDATER_DIR="${RUNNER_TEMP:?}/tuic-tests/updater"
+          mkdir -p "${UPDATER_DIR}"
+          gh release download "nightly" --pattern latest.json --dir "${UPDATER_DIR}"
+          python3 scripts/check-linux-updater.py "${UPDATER_DIR}/latest.json"
 
       - name: Generate changelog and update release notes
         env:
@@ -425,8 +426,8 @@ jobs:
           LAST_STABLE=$(git tag --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
           echo "Last stable tag: $LAST_STABLE"
 
-          mkdir -p .tmp/tuic-tests
-          NOTES=$(mktemp .tmp/tuic-tests/nightly-notes.XXXXXX)
+          mkdir -p "${RUNNER_TEMP:?}/tuic-tests"
+          NOTES=$(mktemp "${RUNNER_TEMP:?}/tuic-tests/nightly-notes.XXXXXX")
           trap 'rm -f "$NOTES"' EXIT
           {
             echo '**Rolling build from `nightly` — always the latest code.**'

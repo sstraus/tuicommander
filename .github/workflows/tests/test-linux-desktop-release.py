@@ -98,9 +98,7 @@ class LinuxUpdaterSelection(unittest.TestCase):
             self.data["platforms"][f"linux-aarch64{suffix}"] = entry
 
     def verify(self, data):
-        root = ROOT / ".tmp/tuic-tests"
-        root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=root) as directory:
+        with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "latest.json"
             path.write_text(json.dumps(data))
             with redirect_stdout(io.StringIO()):
