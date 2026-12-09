@@ -36,7 +36,7 @@ def build_body(workflow, changelog):
     # inside the OS temp dir so nothing lands in the checkout.
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
-        runner_temp = work / "runner-temp"
+        runner_temp = work / "runner temp"  # a space: every path use must be quoted
         runner_temp.mkdir()
         (work / "src-tauri").mkdir()
         (work / "src-tauri/tauri.conf.json").write_text('{"version":"' + VERSION + '"}')

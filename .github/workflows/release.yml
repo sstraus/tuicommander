@@ -585,9 +585,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p .tmp/tuic-tests/updater
-          gh release download "v$(jq -r .version src-tauri/tauri.conf.json)" --pattern latest.json --dir .tmp/tuic-tests/updater
-          python3 scripts/check-linux-updater.py .tmp/tuic-tests/updater/latest.json
+          UPDATER_DIR="${RUNNER_TEMP:?}/tuic-tests/updater"
+          mkdir -p "${UPDATER_DIR}"
+          gh release download "v$(jq -r .version src-tauri/tauri.conf.json)" --pattern latest.json --dir "${UPDATER_DIR}"
+          python3 scripts/check-linux-updater.py "${UPDATER_DIR}/latest.json"
 
       - name: Build release notes
         id: publish
