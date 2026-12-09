@@ -18,13 +18,22 @@ fn non_temporary_fixture_root_is_outside_every_repository() {
         // The test process fences git at the scratch root's parent, which would stop
         // discovery before it reached an enclosing checkout and make this pass vacuously.
         .env_remove("GIT_CEILING_DIRECTORIES")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_DISCOVERY_ACROSS_FILESYSTEM")
+        .env("LC_ALL", "C")
         .output()
         .unwrap();
+    // Assert git *found no repository*, not merely that it failed: a dubious-ownership
+    // refusal or a bad environment also exits non-zero and would pass vacuously.
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !output.status.success(),
-        "git found a repository above {}: {}",
+        !output.status.success() && stderr.contains("not a git repository"),
+        "expected \"not a git repository\" above {}; status {:?}, stdout {:?}, stderr {:?}",
         probe.path().display(),
-        String::from_utf8_lossy(&output.stdout)
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        stderr
     );
 }
 

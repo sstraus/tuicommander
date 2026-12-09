@@ -411,10 +411,15 @@ pub fn test_base() -> std::path::PathBuf {
 /// default `scripts/test-tmp-lib.sh` gives the shell entry points, and outside
 /// the checkout, so `find_repo_root` from a fixture never walks up into it.
 pub fn test_temp_root() -> std::path::PathBuf {
-    let root = non_empty_env("TUIC_TEST_TMP_ROOT")
-        .unwrap_or_else(|| test_base().join(format!("tuic-co-{}", checkout_hash())));
+    let root = test_temp_root_path();
     std::fs::create_dir_all(&root).expect("create test temp root");
     root
+}
+
+/// [`test_temp_root`]'s path alone: nothing is created, so it cannot fail or touch the disk.
+fn test_temp_root_path() -> std::path::PathBuf {
+    non_empty_env("TUIC_TEST_TMP_ROOT")
+        .unwrap_or_else(|| test_base().join(format!("tuic-co-{}", checkout_hash())))
 }
 
 /// Fixture location for tests whose subject distinguishes persistent paths from
@@ -427,11 +432,17 @@ pub fn test_temp_root() -> std::path::PathBuf {
 /// (feature `test-support`) exempts exactly this directory from the classifier, so the
 /// code under test sees a persistent path while the fixture stays hermetic (story 2160).
 pub fn non_temporary_fixture_root() -> std::path::PathBuf {
-    let root = test_temp_root().join("persistent-fixtures");
+    let root = non_temporary_fixture_root_path();
     std::fs::create_dir_all(&root).expect("create non-temporary fixture root");
     // Git reports worktree paths physically; a fixture spelled through `/tmp` or `/var`
     // (symlinks on macOS) would never compare equal to what the code under test returns.
     root.canonicalize().unwrap_or(root)
+}
+
+/// [`non_temporary_fixture_root`]'s location, computed without creating or resolving
+/// anything. This is what a classifier injects as its fixture root.
+pub fn non_temporary_fixture_root_path() -> std::path::PathBuf {
+    test_temp_root_path().join("persistent-fixtures")
 }
 
 /// The longest socket path Rust's std binds or connects: one byte for the NUL
