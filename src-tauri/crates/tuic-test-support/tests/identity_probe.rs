@@ -207,6 +207,25 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap()
 }
 
+/// What production identity detection reads (`proc_pidpath` on macOS,
+/// `/proc/<pid>/exe` on Linux) is the installed path itself — the property a
+/// symlink, a script or `exec -a` does not have.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn the_os_reports_the_installed_path_as_the_process_executable() {
+    let dir = scratch();
+    let exe = tuic_test_support::install_identity_probe(dir.path(), "pi/tool");
+    let child = spawn_blocked(&exe);
+    let reported = tuic_core::process_info::exe(child.id());
+    let pid = child.id();
+    reap(child);
+    assert_eq!(
+        reported.as_deref().map(canonical),
+        Some(canonical(&exe)),
+        "pid {pid}"
+    );
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn ps_output(ps: &Path, args: &[&str]) -> std::process::Output {
     Command::new(ps).args(args).output().unwrap()
