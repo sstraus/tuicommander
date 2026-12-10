@@ -194,6 +194,7 @@ export function AutomationsDialog(props: { onClose: () => void; adapter?: Automa
 										selected={store.draft()?.id === item.definition.id}
 										disabled={store.busy()}
 										onSelect={() => choose(item.definition)}
+										onOpenRun={(id) => void store.openRun(id)}
 									/>
 								)}
 							</For>

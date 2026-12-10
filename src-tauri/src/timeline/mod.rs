@@ -10,7 +10,7 @@
 //!   (see [`sources`]), so a blocked or delegated entry and a run outcome are
 //!   never copied into a second store.
 //!
-//! Rows are history: there is no dismiss and no read state.
+//! Acknowledgment only clears the system badge; it never removes history.
 
 pub(crate) mod api;
 mod sources;
@@ -22,7 +22,7 @@ use std::path::Path;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
-pub(crate) use api::{endpoint_list, endpoint_record};
+pub(crate) use api::{endpoint_acknowledge, endpoint_list, endpoint_record};
 pub(crate) use sources::{record_agent_finished, record_pr_transition};
 
 /// `timeline_events` in `tuic.sqlite3`.
@@ -45,6 +45,25 @@ CREATE INDEX IF NOT EXISTS timeline_events_ts ON timeline_events (ts_ms);";
 pub(crate) const DEDUP_SCHEMA: &str = "ALTER TABLE timeline_events ADD COLUMN dedup_key TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS timeline_events_dedup
    ON timeline_events (dedup_key) WHERE dedup_key IS NOT NULL;";
+
+pub(crate) const ACKNOWLEDGE_SCHEMA: &str =
+    "ALTER TABLE timeline_events ADD COLUMN acknowledged INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX timeline_pending_errors ON timeline_events (id)
+    WHERE category = 'system' AND kind = 'system-error' AND acknowledged = 0;";
+
+pub(crate) fn pending_errors(path: &Path) -> Result<u32, String> {
+    open(path)?.query_row(
+        "SELECT COUNT(*) FROM timeline_events WHERE category = 'system' AND kind = 'system-error' AND acknowledged = 0",
+        [], |row| row.get(0),
+    ).map_err(|error| error.to_string())
+}
+
+pub(crate) fn acknowledge(path: &Path, id: i64) -> Result<(), String> {
+    open(path)?.execute(
+        "UPDATE timeline_events SET acknowledged = 1 WHERE id = ?1 AND category = 'system' AND kind = 'system-error'",
+        [id],
+    ).map(|_| ()).map_err(|error| error.to_string())
+}
 
 /// `system` rows (toasts, notices) show under All only: the bell has no filter for them.
 pub(crate) const CATEGORIES: [&str; 5] = ["agents", "workflows", "git", "plugins", "system"];
@@ -106,6 +125,9 @@ pub(crate) struct TimelineQuery {
     pub query: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// A cheap badge-only read, with no timeline rows.
+    #[serde(default)]
+    pub badge_only: bool,
 }
 
 impl TimelineQuery {
@@ -122,6 +144,7 @@ impl TimelineQuery {
         }
         if let Some(repo) = &self.repo_path
             && event.repo_path.as_deref() != Some(repo.as_str())
+            && !(event.category == "system" && event.kind == "system-error")
         {
             return false;
         }
@@ -227,7 +250,7 @@ fn like_pattern(needle: &str) -> String {
 
 /// Stored rows narrowed by `filter` in SQL before `limit`, so a category, repo
 /// or search whose rows are older than the newest `limit` rows still finds them.
-/// The Workflows filter keeps agent rows too: [`list`] ties them to a run.
+/// The Workflows filter keeps agent rows with a recorded worker binding.
 fn stored(path: &Path, filter: &TimelineQuery, limit: usize) -> Result<Vec<TimelineEvent>, String> {
     let conn = open(path)?;
     let needle = filter
@@ -238,13 +261,16 @@ fn stored(path: &Path, filter: &TimelineQuery, limit: usize) -> Result<Vec<Timel
         .map(like_pattern);
     let mut query = conn
         .prepare(
-            "SELECT id, ts_ms, category, kind, title, text, detail, repo_path, link_kind, link_ref
-               FROM timeline_events
-              WHERE (?1 IS NULL OR category = ?1 OR (?1 = 'workflows' AND category = 'agents'))
-                AND (?2 IS NULL OR repo_path = ?2)
-                AND (?3 IS NULL OR title LIKE ?3 ESCAPE '\\' OR text LIKE ?3 ESCAPE '\\'
+            "SELECT e.id, e.ts_ms, e.category, e.kind, e.title, e.text, e.detail,
+                    COALESCE(w.project, e.repo_path), e.link_kind, e.link_ref, w.run_id
+               FROM timeline_events e LEFT JOIN workflow_worker_runs w
+                 ON e.category = 'agents' AND e.link_kind = 'terminal' AND e.link_ref = w.session_id
+              WHERE (?1 IS NULL OR e.category = ?1 OR (?1 = 'workflows' AND w.run_id IS NOT NULL))
+                AND (?2 IS NULL OR COALESCE(w.project, e.repo_path) = ?2
+                     OR (e.category = 'system' AND e.kind = 'system-error'))
+                AND (?3 IS NULL OR e.title LIKE ?3 ESCAPE '\\' OR text LIKE ?3 ESCAPE '\\'
                      OR detail LIKE ?3 ESCAPE '\\')
-              ORDER BY ts_ms DESC, id DESC LIMIT ?4",
+              ORDER BY e.ts_ms DESC, e.id DESC LIMIT ?4",
         )
         .map_err(|e| format!("read timeline: {e}"))?;
     let rows = query
@@ -266,7 +292,7 @@ fn stored(path: &Path, filter: &TimelineQuery, limit: usize) -> Result<Vec<Timel
                         .zip(link_ref)
                         .map(|(kind, target)| TimelineLink { kind, target }),
                     run: None,
-                    run_id: None,
+                    run_id: row.get(10)?,
                 })
             },
         )
@@ -278,10 +304,9 @@ fn stored(path: &Path, filter: &TimelineQuery, limit: usize) -> Result<Vec<Timel
 /// Merge the stored rows with the journal and run rows, filter, newest first.
 pub(crate) fn list(path: &Path, query: &TimelineQuery) -> Result<Vec<TimelineEvent>, String> {
     let mut events = stored(path, query, MAX_LIMIT)?;
-    events.extend(sources::progress_rows()?);
-    let runs = sources::run_rows(query.repo_path.as_deref())?;
-    sources::tag_run_rows(&mut events, &runs.windows);
-    events.extend(runs.rows);
+    let workers = crate::launch_service::transaction::workflow_worker_runs(&open(path)?)?;
+    events.extend(sources::progress_rows(&workers)?);
+    events.extend(sources::run_rows(query.repo_path.as_deref())?);
     events.retain(|event| query.matches(event));
     events.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms).then_with(|| b.id.cmp(&a.id)));
     events.truncate(query.limit());

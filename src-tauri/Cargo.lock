@@ -9495,14 +9495,14 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tuic-ansi"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "vte",
 ]
 
 [[package]]
 name = "tuic-bridge"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "dirs",
  "serde_json",
@@ -9514,7 +9514,7 @@ dependencies = [
 
 [[package]]
 name = "tuic-cli"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -9528,7 +9528,7 @@ dependencies = [
 
 [[package]]
 name = "tuic-core"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "bm25",
  "dirs",
@@ -9551,7 +9551,7 @@ dependencies = [
 
 [[package]]
 name = "tuic-dictation"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "block2",
  "cpal",
@@ -9583,7 +9583,7 @@ dependencies = [
 
 [[package]]
 name = "tuic-gateway"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "bytes",
  "futures",
@@ -9598,7 +9598,7 @@ dependencies = [
 
 [[package]]
 name = "tuic-git"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "dashmap",
  "gix",
@@ -9622,7 +9622,7 @@ dependencies = [
 
 [[package]]
 name = "tuic-ipc"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "libc",
  "serde_json",
@@ -9633,7 +9633,7 @@ dependencies = [
 
 [[package]]
 name = "tuic-terminal"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "alacritty_terminal",
  "bytes",
@@ -9652,7 +9652,7 @@ dependencies = [
 
 [[package]]
 name = "tuic-test-support"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "ctor 0.8.0",
  "portable-pty",
@@ -9662,7 +9662,7 @@ dependencies = [
 
 [[package]]
 name = "tuicommander"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "agent-client-protocol",
  "alacritty_terminal",

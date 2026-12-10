@@ -1,4 +1,5 @@
 import { createSignal, createUniqueId, onMount, Show } from "solid-js";
+import { hasErrorCode } from "../../utils/errorCode";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
 import { Select } from "../ui/Select";
@@ -102,7 +103,7 @@ export function ScriptRegistrationForm(props: {
 				);
 			} catch (cause) {
 				const message = plainMessage(cause);
-				const stale = message.includes("stale reusable operation version");
+				const stale = hasErrorCode(cause, "conflict");
 				setMustReload(stale);
 				setError(stale ? `${message}. Reload the catalog, review the new version, then save again.` : message);
 				return;

@@ -10,6 +10,62 @@ vi.mock("../../invoke", () => ({
 	},
 }));
 
+// Catches: the overview order ignoring the in-use account or the tightest window, a passed reset counted
+// as the tightest window, status-only accounts mixed in, or "Account N" swapping when the sort changes.
+it("overview_sorts_in_use_then_tightest_window_then_status_only_with_stable_account_numbers", async () => {
+	const { providerQuotaStore } = await import("../../stores/providerQuota");
+	const now = Date.parse("2026-12-09T16:31:00Z");
+	const at = (hours: number) => new Date(now + hours * 3_600_000).toISOString();
+	const view = (name: string, windows: [number, string | null][], connection: string | null = null) => ({
+		key: { owner: "ego", provider: "anthropic", credential: `/${name}`, connection },
+		session_ids: [name],
+		state: "fresh",
+		snapshot: {
+			windows: windows.map(([used, resets_at]) => ({
+				kind: "weekly",
+				label: "7d",
+				used_percent: used,
+				resets_at,
+				window_seconds: null,
+				model: null,
+			})),
+			plan: null,
+			credits: null,
+			account: null,
+			observed_at_ms: now,
+			source: "passive",
+		},
+	});
+	const status = { ...view("status", []), snapshot: null, state: "auth_invalid" };
+	invoke.mockResolvedValueOnce([
+		status,
+		view("roomy", [[10, at(2)]], "conn_a"),
+		view("passed", [
+			[99, at(-11)],
+			[50, at(30)],
+		]),
+		view("tight-late", [[88, at(30)]], "conn_b"),
+		view("tight-soon", [[88, at(1)]]),
+		view("active", [[0, at(5)]]),
+	]);
+	await providerQuotaStore.start();
+	const rows = providerQuotaStore.overview("active", "ego", now);
+	expect(rows.map(({ view }) => view.key.credential)).toEqual([
+		"/active",
+		"/tight-soon",
+		"/tight-late",
+		"/passed",
+		"/roomy",
+		"/status",
+	]);
+	// Numbered in registry order, so the tighter conn_b does not take "Account 1" from conn_a.
+	expect(Object.fromEntries(rows.map((row) => [row.view.key.credential, row.accountNumber]))).toMatchObject({
+		"/roomy": 1,
+		"/tight-late": 2,
+	});
+	providerQuotaStore.stop();
+});
+
 // Catches a binding created after startup remaining invisible until a session is queried.
 it("binding_event_updates_store_without_a_get", async () => {
 	const { providerQuotaStore } = await import("../../stores/providerQuota");

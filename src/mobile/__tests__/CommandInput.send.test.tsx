@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { closeTerminalPromptDraft } from "../../stores/terminalPromptDraft";
 import { CommandInput } from "../components/CommandInput";
 import { useSessionChatView } from "../components/useSessionChatView";
 import { loadDictationPartial, saveDictationPartial } from "../utils/dictationPartial";
@@ -22,8 +23,9 @@ vi.mock("../../transport", () => ({
 
 import { rpc } from "../../transport";
 
-afterEach(() => {
+afterEach(async () => {
 	cleanup();
+	await closeTerminalPromptDraft("park-native-gap");
 	writes.length = 0;
 	vi.unstubAllGlobals();
 });
@@ -76,7 +78,7 @@ describe("composer draft persistence", () => {
 });
 
 // Catches: first edit sends only the appended suffix, and later edits replay a stale PTY snapshot.
-it("keeps the restored prefix on first edit after the PTY clears and tracks subsequent local edits", () => {
+it("keeps the restored prefix on first edit after the PTY clears and tracks subsequent local edits", async () => {
 	saveDictationPartial("restored-dictation", "review the latest changes");
 	const [ptyLine, setPtyLine] = createSignal<string | null>(null);
 	const { container } = render(() => <CommandInput sessionId="restored-dictation" ptyInputLine={ptyLine()} />);
@@ -85,7 +87,7 @@ it("keeps the restored prefix on first edit after the PTY clears and tracks subs
 	const input = container.querySelector("textarea")!;
 	fireEvent.input(input, { target: { value: "review the latest changes now" } });
 	fireEvent.input(input, { target: { value: "review the latest changes now please" } });
-	expect(writes.map((write) => write.data)).toEqual(["review the latest changes now", " please"]);
+	await waitFor(() => expect(writes.map((write) => write.data)).toEqual(["review the latest changes now", " please"]));
 });
 
 // Catches: blindly replaying the saved draft duplicates words still present in the PTY.
@@ -208,6 +210,36 @@ describe("mobile slash submission", () => {
 		}
 	});
 
+	it("serializes native draft edits before Send so deltas cannot arrive out of order", async () => {
+		let finishFirst!: () => void;
+		let finishSecond!: () => void;
+		for (const wait of [
+			new Promise<void>((done) => {
+				finishFirst = done;
+			}),
+			new Promise<void>((done) => {
+				finishSecond = done;
+			}),
+		]) {
+			vi.mocked(rpc).mockImplementationOnce(async (_command, args) => {
+				writes.push({ data: args?.data as string, at: Date.now() });
+				await wait;
+				return undefined as never;
+			});
+		}
+		const { container } = render(() => <CommandInput sessionId="ordered-composer" />);
+		const textarea = container.querySelector("textarea")!;
+		fireEvent.input(textarea, { target: { value: "a" } });
+		fireEvent.input(textarea, { target: { value: "ab" } });
+		fireEvent.click(container.querySelector("button.send")!);
+		expect(writes.map((write) => write.data)).toEqual(["a"]);
+		finishFirst();
+		await waitFor(() => expect(writes.map((write) => write.data)).toEqual(["a", "b"]));
+		finishSecond();
+		await waitFor(() => expect(writes.map((write) => write.data)).toEqual(["a", "b", "\r"]));
+		await waitFor(() => expect(container.querySelector<HTMLButtonElement>("button.send")?.disabled).toBe(false));
+	});
+
 	it("does not press Enter while the final mobile write is still in flight", async () => {
 		let releaseWrite!: () => void;
 		const inFlight = new Promise<void>((resolve) => {
@@ -263,14 +295,18 @@ it("starts Chat working feedback on mobile Send, not while typing", async () => 
 // Catches: the restored parked draft reaching the PTY in the same read as the
 // Enter, so the agent takes Enter plus the draft as one paste and never submits.
 it("restores a parked native draft only after the agent Enter gap", async () => {
-	const { container } = render(() => <CommandInput sessionId="park-native-gap" agentType="claude" />);
+	const { container, getByRole } = render(() => <CommandInput sessionId="park-native-gap" agentType="claude" />);
 	const input = container.querySelector("textarea")!;
 	fireEvent.input(input, { target: { value: "parked draft" } });
 	fireEvent.keyDown(input, { key: "s", ctrlKey: true });
 	fireEvent.input(input, { target: { value: "now" } });
 	writes.length = 0;
-	fireEvent.click(container.querySelector("button.send")!);
-	await waitFor(() => expect(input.value).toBe("parked draft"));
+	const send = getByRole<HTMLButtonElement>("button", { name: "Send" });
+	fireEvent.click(send);
+	await waitFor(() => {
+		expect(send.disabled).toBe(false);
+		expect(input.value).toBe("parked draft");
+	});
 	const enter = writes.findIndex((write) => write.data === "\r");
 	const restore = writes.findIndex((write, index) => index > enter && write.data.includes("parked draft"));
 	expect(enter).toBeGreaterThanOrEqual(0);

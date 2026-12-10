@@ -320,6 +320,8 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 				prompt: args.prompt,
 				viewedRepo: args.viewedRepo ?? null,
 				idempotencyKey: args.idempotencyKey ?? null,
+				...(args.suggestion ? { suggestion: args.suggestion } : {}),
+				...(args.steerTurnId ? { steerTurnId: args.steerTurnId } : {}),
 			},
 		}),
 	},
@@ -383,14 +385,14 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 		map: (args, p) => ({
 			method: "POST",
 			path: `/acp/connections/${p("connectionId")}/permissions/${p("requestId")}/response`,
-			body: { outcome: args.outcome },
+			body: { outcome: args.outcome, ...(args.source ? { source: args.source } : {}) },
 		}),
 	},
 	acp_respond_elicitation: {
 		map: (args, p) => ({
 			method: "POST",
 			path: `/acp/connections/${p("connectionId")}/elicitations/${p("requestId")}/response`,
-			body: { action: args.action },
+			body: { action: args.action, ...(args.source ? { source: args.source } : {}) },
 		}),
 	},
 	// Not session-scoped: this one owns the connection it runs on, from launch
@@ -1310,6 +1312,9 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 			body: args.query ?? {},
 		}),
 	},
+	timeline_acknowledge: {
+		map: (args) => ({ method: "POST", path: "/timeline/acknowledge", body: { id: args.id } }),
+	},
 	timeline_record: {
 		map: (args) => ({
 			method: "POST",
@@ -1323,6 +1328,18 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 			path: "/repo/pr-thread-reply",
 			body: { repoPath: args.repoPath, threadId: args.threadId, body: args.body },
 		}),
+	},
+	apply_review_suggestion: {
+		map: (args) => ({ method: "POST", path: "/repo/review-suggestion", body: { edit: args.edit } }),
+	},
+	pr_thread_agent_prompt: {
+		map: (args) => ({ method: "POST", path: "/repo/pr-thread-agent-prompt", body: { thread: args.thread } }),
+	},
+	pr_conversation_view: {
+		map: (args) => ({ method: "POST", path: "/repo/pr-conversation-view", body: { comments: args.comments } }),
+	},
+	toggle_pr_comment_checkbox: {
+		map: (args) => ({ method: "POST", path: "/repo/pr-comment-checkbox", body: { toggle: args.toggle } }),
 	},
 	submit_pr_draft_review: {
 		map: (args) => ({
@@ -1793,6 +1810,9 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 	workspace_cleanup_keep: {
 		map: (args) => ({ method: "POST", path: "/worktrees/cleanup-keep", body: args }),
 	},
+	safe_worktrees: {
+		map: (args) => ({ method: "POST", path: "/worktrees/batch/safe", body: { repoPath: args.repoPath } }),
+	},
 	post_merge_cleanup: {
 		map: (args) => ({ method: "POST", path: "/worktrees/post-merge-cleanup", body: args.request }),
 	},
@@ -1830,13 +1850,16 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 		}),
 	},
 	pending_orphan_cleanup_answer: {
-		map: (_args, p) => ({ method: "GET", path: `/repo/orphan-cleanup/pending?repoPath=${p("repoPath")}` }),
+		map: (_args, p) => ({
+			method: "GET",
+			path: `/repo/orphan-cleanup/pending?repoPath=${p("repoPath")}&generation=${p("generation")}`,
+		}),
 	},
 	clear_orphan_cleanup: {
 		map: (args) => ({
 			method: "POST",
 			path: "/repo/orphan-cleanup/clear",
-			body: { repoPath: args.repoPath, kept: args.kept },
+			body: { repoPath: args.repoPath, generation: args.generation, kept: args.kept },
 		}),
 	},
 	remove_orphan_worktree: {
@@ -2702,6 +2725,7 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
  * This is NOT a feature gap — these commands have no meaning off the host machine.
  */
 export const INTENTIONALLY_UNMAPPED: ReadonlySet<string> = new Set<string>([
+	"remove_safe_worktrees", // Native confirmation; HTTP only previews.
 	// Native updater resources and Channels belong to the calling desktop webview.
 	"install_app_update",
 	// Native desktop lifecycle; remote clients must not hide or quit the host.

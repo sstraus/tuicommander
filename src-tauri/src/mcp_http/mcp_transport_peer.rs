@@ -6,16 +6,17 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use uuid::Uuid;
 
+use super::mcp_agent_action::{AgentAction, action_names};
 use super::mcp_transport::MCP_SESSION_HEADER;
 use super::mcp_transport::SSE_INLINE_MESSAGE_MAX_BYTES;
 use super::mcp_transport::SSE_POINTER_SUBJECT_MAX_BYTES;
 use super::mcp_transport::external_recipient_supports_claude_channel;
 use super::mcp_transport::insert_optional_value;
 use super::mcp_transport::run_blocking_handler;
-use super::mcp_transport_catalogue::AGENT_ACTIONS;
 use super::mcp_transport_session_agent::clamp_wait_timeout;
 use super::mcp_transport_session_agent::require_action;
 use crate::progress::journal_hand_off;
+use serde::Deserialize;
 
 /// Validate that a string is a well-formed UUID in canonical 8-4-4-4-12 form.
 /// Used to reject non-UUID `tuic_session` values at register time to prevent
@@ -385,32 +386,29 @@ pub(super) fn retire_repaired_phantom_identity(
             }
             state.orchestrator_peers.insert(repaired.to_string());
         }
-        // Drop the addressable identity before draining: a send blocked on the
-        // guard then finds no recipient instead of refilling the inbox we just
-        // emptied.
-        crate::mcp_http::remote_peer::unregister_peer(state, phantom);
-        let carried = match state.agent_inbox.remove(phantom) {
-            Some((_, pending)) => pending
-                .into_iter()
-                .map(|message| {
-                    let message_id = message.id.clone();
-                    let message_timestamp = state.store_agent_inbox(repaired, message);
-                    (message_id, message_timestamp)
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        // The cursor indexes the mail we just moved, so it moves with it. `max`
-        // because the replacing identity may have read mail of its own already;
-        // a migrated message whose logical timestamp had to be bumped past the
-        // cursor is re-delivered once, which is the harmless direction to err in.
+        // A send cannot refill the inbox: it shares our binding lock and
+        // finds the old address gone when we release that lock.
         let phantom_cursor = state
             .agent_read_cursor
             .get(phantom)
             .map(|cursor| *cursor.value())
             .unwrap_or(0);
+        let carried = state
+            .agent_inbox
+            .remove(phantom)
+            .into_iter()
+            .flat_map(|(_, inbox)| inbox)
+            .map(|message| {
+                let message_id = message.id.clone();
+                let timestamp = state.store_agent_inbox(repaired, message);
+                (message_id, timestamp)
+            })
+            .collect();
+        // Preserve the newer read position when the replacement already had mail.
         advance_agent_cursor(state, repaired, phantom_cursor);
-        drop_identity_buffers(state, phantom);
+        super::retire_peer(state, phantom, true);
+        state.pending_injections.remove(phantom);
+        state.mcp.session_to_mcp.remove(phantom);
         carried
     };
     let migrated = carried.len();
@@ -429,11 +427,6 @@ pub(super) fn retire_repaired_phantom_identity(
         repaired = %repaired,
         "Retired a terminal-less identity its owner abandoned"
     );
-    let _ = state
-        .event_bus
-        .send(crate::state::AppEvent::PeerUnregistered {
-            tuic_session: phantom.to_string(),
-        });
     IdentityHandoff::Migrated { messages: migrated }
 }
 
@@ -953,8 +946,8 @@ fn bounded_agent_messages<'a>(
 /// everything" escape hatch and must stay honoured. Omitting it resumes from the
 /// server-side cursor, so a caller that cannot thread the value (or that lost it
 /// to a timeout) no longer falls back to replaying the whole inbox.
-fn resolve_agent_since(state: &AppState, tuic_session: &str, args: &serde_json::Value) -> u64 {
-    match args["since"].as_u64() {
+fn resolve_agent_since(state: &AppState, tuic_session: &str, since: Option<u64>) -> u64 {
+    match since {
         Some(explicit) => explicit,
         None => state
             .agent_read_cursor
@@ -962,21 +955,6 @@ fn resolve_agent_since(state: &AppState, tuic_session: &str, args: &serde_json::
             .map(|entry| *entry.value())
             .unwrap_or(0),
     }
-}
-
-/// Drop every per-identity buffer that must not outlive a retired or torn-down
-/// peer. `agent_inbox` stays out on purpose: retire drains it into the replacing
-/// identity while teardown deletes it, so each caller owns that decision.
-///
-/// One function so the two teardown paths cannot disagree about the set — the
-/// read cursor was added to `AppState` and wired into neither, which left it
-/// growing without bound and let a replacing identity resume from zero.
-pub(super) fn drop_identity_buffers(state: &AppState, tuic_session: &str) {
-    state.agent_inbox_evictions.remove(tuic_session);
-    state.active_agent_waiters.remove(tuic_session);
-    state.pending_injections.remove(tuic_session);
-    state.mcp.session_to_mcp.remove(tuic_session);
-    state.agent_read_cursor.remove(tuic_session);
 }
 
 /// Advance the stored read position. Never moves backwards: a deliberate replay
@@ -1025,6 +1003,13 @@ pub(super) async fn handle_agent_wait(
         // byte paging must reuse the unified subscription/ack boundary from #2004-4760.
         return serde_json::json!({"error":"wait_byte_budget_unsupported", "alternative":"Use agent action=inbox with byte_budget; wait remains unbounded."});
     }
+    let (since, timeout_ms) = match decode_message_action(args) {
+        Ok(AgentAction::Wait {
+            since, timeout_ms, ..
+        }) => (since, clamp_wait_timeout(timeout_ms)),
+        Ok(_) => return serde_json::json!({"error":"Expected agent action 'wait'"}),
+        Err(error) => return error,
+    };
     let caller_tuic = match mcp_session_id
         .and_then(|sid| state.mcp.to_session.get(sid).map(|e| e.value().clone()))
     {
@@ -1034,17 +1019,10 @@ pub(super) async fn handle_agent_wait(
         }
     };
     if args.get("subscription_id").is_some() {
-        return crate::mail_subscriptions::wait(
-            state,
-            &caller_tuic,
-            args,
-            clamp_wait_timeout(args["timeout_ms"].as_u64()),
-        )
-        .await;
+        return crate::mail_subscriptions::wait(state, &caller_tuic, args, timeout_ms).await;
     }
-    let since = resolve_agent_since(state, &caller_tuic, args);
+    let since = resolve_agent_since(state, &caller_tuic, since);
     let (mut active_wait, mut inbox_events) = ActiveAgentWaitGuard::new(state, &caller_tuic, since);
-    let timeout_ms = clamp_wait_timeout(args["timeout_ms"].as_u64());
     if state.waiter_fresh_message_count(&caller_tuic, since) > 0 {
         return agent_wait_success_response(state, &caller_tuic, since, active_wait.finish(true));
     }
@@ -1079,7 +1057,7 @@ pub(super) async fn handle_agent_wait(
 
 fn resolve_registration_identity(
     state: &AppState,
-    args: &serde_json::Value,
+    explicit: Option<&str>,
     mcp_sid: &str,
 ) -> Result<(String, bool), serde_json::Value> {
     let current = state
@@ -1087,10 +1065,7 @@ fn resolve_registration_identity(
         .to_session
         .get(mcp_sid)
         .map(|entry| entry.value().clone());
-    if let Some(explicit) = args["tuic_session"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(explicit) = explicit.filter(|value| !value.is_empty()) {
         if !is_valid_uuid(explicit) {
             return Err(serde_json::json!({
                 "error": "tuic_session must be a UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)"
@@ -1204,6 +1179,7 @@ pub(crate) async fn local_peer_call_with_message_id(
                     sid.as_deref(),
                     message_id.as_deref(),
                     None,
+                    false,
                 )
             })
             .await
@@ -1282,10 +1258,24 @@ pub(super) fn handle_messaging(
     args: &serde_json::Value,
     mcp_session_id: Option<&str>,
 ) -> serde_json::Value {
+    let action = match decode_message_action(args) {
+        Ok(action) => action,
+        Err(error) => return error,
+    };
+    handle_typed_messaging(state, action, args, mcp_session_id, false)
+}
+
+pub(super) fn handle_typed_messaging(
+    state: &Arc<AppState>,
+    action: AgentAction,
+    args: &serde_json::Value,
+    mcp_session_id: Option<&str>,
+    direct_local_owner: bool,
+) -> serde_json::Value {
     if let Some(error) = crate::mail_subscriptions::paging_error(args) {
         return error;
     }
-    if args["action"] == "inbox" {
+    if let AgentAction::Inbox { limit, since, .. } = &action {
         let budget = match super::response_pages::budget(args) {
             Ok(budget) => budget,
             Err(error) => return error,
@@ -1302,7 +1292,7 @@ pub(super) fn handle_messaging(
                 "inbox",
                 args,
                 budget,
-                || capture_inbox_reply(state, args, mcp_session_id, false),
+                || capture_inbox_reply(state, *limit, *since, mcp_session_id, false),
             );
             if let Some(ack) = cursor {
                 state.acknowledge_agent_snapshot(
@@ -1315,7 +1305,15 @@ pub(super) fn handle_messaging(
             return response;
         }
     }
-    handle_messaging_with_message_id(state, args, mcp_session_id, None, None)
+    handle_typed_messaging_with_message_id(
+        state,
+        action,
+        args,
+        mcp_session_id,
+        None,
+        None,
+        direct_local_owner,
+    )
 }
 
 /// Sender identity of mail that arrives through the inbound webhook. It is not a
@@ -1336,7 +1334,7 @@ pub(super) async fn webhook_send(
     let state = state.clone();
     let args = serde_json::json!({"action": "send", "to": to, "message": message});
     run_blocking_handler(move || {
-        handle_messaging_with_message_id(&state, &args, None, None, Some(WEBHOOK_SENDER))
+        handle_messaging_with_message_id(&state, &args, None, None, Some(WEBHOOK_SENDER), false)
     })
     .await
 }
@@ -1377,6 +1375,7 @@ pub(crate) fn progress_reply_mail(
         None,
         Some(message_id),
         Some("user"),
+        false,
     );
     if let Some(error) = result.get("error") {
         return Err(error
@@ -1404,13 +1403,50 @@ fn handle_messaging_with_message_id(
     mcp_session_id: Option<&str>,
     forwarded_message_id: Option<&str>,
     system_sender: Option<&str>,
+    direct_local_owner: bool,
 ) -> serde_json::Value {
-    let action = match require_action(args, "agent", AGENT_ACTIONS) {
-        Ok(a) => a,
-        Err(e) => return e,
+    let decoded = match decode_message_action(args) {
+        Ok(decoded) => decoded,
+        Err(error) => return error,
     };
-    if matches!(action, "subscribe" | "ack" | "unsubscribe")
-        || (action == "inbox" && args.get("subscription_id").is_some())
+    handle_typed_messaging_with_message_id(
+        state,
+        decoded,
+        args,
+        mcp_session_id,
+        forwarded_message_id,
+        system_sender,
+        direct_local_owner,
+    )
+}
+
+fn decode_message_action(args: &serde_json::Value) -> Result<AgentAction, serde_json::Value> {
+    let action = require_action(args, "agent", action_names())?;
+    AgentAction::deserialize(args).map_err(|error| {
+        if action == "send" {
+            for field in ["to", "message"] {
+                if args[field].as_str().is_none() {
+                    return serde_json::json!({"error":format!("Action 'send' requires '{field}'")});
+                }
+            }
+        }
+        serde_json::json!({"error": error.to_string()})
+    })
+}
+
+fn handle_typed_messaging_with_message_id(
+    state: &Arc<AppState>,
+    action: AgentAction,
+    args: &serde_json::Value,
+    mcp_session_id: Option<&str>,
+    forwarded_message_id: Option<&str>,
+    system_sender: Option<&str>,
+    direct_local_owner: bool,
+) -> serde_json::Value {
+    if matches!(
+        &action,
+        AgentAction::Subscribe { .. } | AgentAction::Ack { .. } | AgentAction::Unsubscribe { .. }
+    ) || (matches!(&action, AgentAction::Inbox { .. }) && args.get("subscription_id").is_some())
     {
         let Some(peer) =
             mcp_session_id.and_then(|sid| state.mcp.to_session.get(sid).map(|e| e.value().clone()))
@@ -1420,11 +1456,21 @@ fn handle_messaging_with_message_id(
         return crate::mail_subscriptions::action(state, &peer, args);
     }
 
-    if matches!(action, "register" | "list_peers") && args.get("project").is_some() {
+    if matches!(
+        &action,
+        AgentAction::Register { .. } | AgentAction::ListPeers { .. }
+    ) && args.get("project").is_some()
+    {
         return serde_json::json!({"error": "agent parameter project was renamed to path"});
     }
     match action {
-        "register" => {
+        AgentAction::Register {
+            tuic_session: explicit,
+            replaces,
+            name,
+            path,
+            orchestrator,
+        } => {
             let mcp_sid = match mcp_session_id {
                 Some(sid) => sid.to_string(),
                 None => {
@@ -1442,7 +1488,7 @@ fn handle_messaging_with_message_id(
                 .get(&mcp_sid)
                 .map(|entry| entry.value().clone());
             let (tuic_session, generated_identity) =
-                match resolve_registration_identity(state, args, &mcp_sid) {
+                match resolve_registration_identity(state, explicit.as_deref(), &mcp_sid) {
                     Ok(identity) => identity,
                     Err(error) => return error,
                 };
@@ -1450,23 +1496,18 @@ fn handle_messaging_with_message_id(
                 .peer_agents
                 .get(&tuic_session)
                 .map(|peer| (peer.name.clone(), peer.project.clone()));
-            let orchestrator = args["orchestrator"].as_bool().unwrap_or_else(|| {
+            let orchestrator = orchestrator.unwrap_or_else(|| {
                 state.orchestrator_peers.contains(&tuic_session)
                     || previously_bound
                         .as_ref()
                         .is_some_and(|prior| state.orchestrator_peers.contains(prior))
             });
             // An empty name is unset: it would otherwise be an address nothing can use.
-            let name = args["name"]
-                .as_str()
+            let name = name
                 .filter(|name| !name.is_empty())
-                .map(str::to_string)
                 .or_else(|| existing.as_ref().map(|(name, _)| name.clone()))
                 .unwrap_or_else(|| "agent".to_string());
-            let project = args["path"]
-                .as_str()
-                .map(str::to_string)
-                .or_else(|| existing.and_then(|(_, project)| project));
+            let project = path.or_else(|| existing.and_then(|(_, project)| project));
             let now_ms = now_unix_ms();
 
             // Presence in mcp_sessions is not proof of liveness: protocol sessions
@@ -1525,9 +1566,7 @@ fn handle_messaging_with_message_id(
             let superseded = previously_bound
                 .filter(|prior| prior != &tuic_session)
                 .or_else(|| {
-                    args["replaces"]
-                        .as_str()
-                        .map(str::to_string)
+                    replaces
                         .filter(|prior| prior != &tuic_session)
                         .filter(|prior| state.peer_agents.contains_key(prior))
                 });
@@ -1640,8 +1679,10 @@ fn handle_messaging_with_message_id(
             }
             response
         }
-        "list_peers" => {
-            let recipient = match args["to"].as_str() {
+        AgentAction::ListPeers {
+            to, path, compact, ..
+        } => {
+            let recipient = match to.as_deref() {
                 Some(reference) => match state.resolve_peer_ref_checked(reference) {
                     Ok(Some(id)) => Some(id),
                     Ok(None) => return serde_json::json!({"error":"Recipient not found"}),
@@ -1649,7 +1690,7 @@ fn handle_messaging_with_message_id(
                 },
                 None => None,
             };
-            let project_filter = args["path"].as_str();
+            let project_filter = path.as_deref();
             // The caller's own row carries is_caller=true, as in session list:
             // matching tuic_session against $TUIC_SESSION by hand let an agent
             // read its own row as a peer.
@@ -1715,7 +1756,7 @@ fn handle_messaging_with_message_id(
                         "path",
                         p.project.clone().map(serde_json::Value::String),
                     );
-                    if args["compact"] == true {
+                    if compact == Some(true) {
                         peer["state"] = snapshot
                             .as_ref()
                             .and_then(|s| s.agent_state.as_ref().or(s.shell_state.as_ref()))
@@ -1733,17 +1774,21 @@ fn handle_messaging_with_message_id(
                 .collect();
             serde_json::json!({"peers": peers})
         }
-        "send" => {
-            let requested_to = match args["to"].as_str() {
-                Some(s) if !s.is_empty() => s,
-                _ => {
-                    return serde_json::json!({"error": "Action 'send' requires 'to' — the recipient's tuic_session, registered name, the id of the PTY it runs in, or that terminal's alias (e.g. 'tu-1')"});
-                }
-            };
-            let message = match args["message"].as_str() {
-                Some(s) if !s.is_empty() => s,
-                _ => return serde_json::json!({"error": "Action 'send' requires 'message'"}),
-            };
+        AgentAction::Send {
+            to: requested_to,
+            message,
+            urgency,
+            keep_open,
+            ..
+        } => {
+            let requested_to = requested_to.as_str();
+            if requested_to.is_empty() {
+                return serde_json::json!({"error": "Action 'send' requires 'to' — the recipient's tuic_session, registered name, the id of the PTY it runs in, or that terminal's alias (e.g. 'tu-1')"});
+            }
+            let message = message.as_str();
+            if message.is_empty() {
+                return serde_json::json!({"error": "Action 'send' requires 'message'"});
+            }
             if message.len() > crate::state::AGENT_MESSAGE_MAX_BYTES {
                 return serde_json::json!({"error": format!(
                     "Message exceeds 64 KB limit ({} bytes)", message.len()
@@ -1753,14 +1798,10 @@ fn handle_messaging_with_message_id(
                 Ok(report) => report,
                 Err(error) => return serde_json::json!({"error":error}),
             };
-            let urgent = match args.get("urgency") {
-                None => false,
-                Some(serde_json::Value::String(value)) if value == "normal" => false,
-                Some(serde_json::Value::String(value))
-                    if value == "urgent" || value == "interrupt" =>
-                {
-                    true
-                }
+            let urgent = match urgency.as_deref() {
+                None if args.get("urgency").is_none() => false,
+                Some("normal") => false,
+                Some("urgent" | "interrupt") => true,
                 _ => {
                     return serde_json::json!({"error": "urgency must be 'normal', 'urgent' or 'interrupt'"});
                 }
@@ -1832,13 +1873,9 @@ fn handle_messaging_with_message_id(
                 Err(error) => return serde_json::json!({"error": error}),
             };
             let to = resolved_to.as_deref().unwrap_or(requested_to);
-            let keep_open = match args.get("keep_open") {
-                None => None,
-                Some(value) => match value.as_bool() {
-                    Some(value) => Some(value),
-                    None => return serde_json::json!({"error": "keep_open must be a boolean"}),
-                },
-            };
+            if keep_open.is_none() && args.get("keep_open").is_some() {
+                return serde_json::json!({"error": "keep_open must be a boolean"});
+            }
             if keep_open.is_some() && !state.session_maps.session_parent.contains_key(to) {
                 return serde_json::json!({"error": "keep_open applies only to managed child sessions"});
             }
@@ -1923,8 +1960,15 @@ fn handle_messaging_with_message_id(
                 use crate::state::AgentDeliveryAssignment;
                 // Urgent is a force request, not an inbox pointer queued behind
                 // the running turn. A waiter already owning delivery still wins.
-                let mut response = if state.assign_agent_delivery(to, &msg_id, managed_recipient)
-                    == AgentDeliveryAssignment::Waiter
+                let acp_interrupt = direct_local_owner
+                    && state.acp.peer_root(&sender_tuic).is_none()
+                    && live_pty.is_none()
+                    && state.acp.peer_root(to).is_some();
+                let mut response = if state.assign_agent_delivery(
+                    to,
+                    &msg_id,
+                    managed_recipient || acp_interrupt,
+                ) == AgentDeliveryAssignment::Waiter
                 {
                     serde_json::json!({
                         "message_id": msg_id, "delivered": true,
@@ -1933,16 +1977,23 @@ fn handle_messaging_with_message_id(
                         "interrupt_fallback_reason": "waiter_owns_delivery",
                     })
                 } else {
-                    let outcome = live_pty
-                        .as_deref()
-                        .ok_or("recipient_exited")
-                        .and_then(|pty| crate::pty::deliver_interrupting_mail(state, pty, message));
+                    let outcome = if acp_interrupt {
+                        tokio::runtime::Handle::current()
+                            .block_on(state.acp.interrupt_peer_turn(to, &msg_id, message))
+                    } else {
+                        live_pty
+                            .as_deref()
+                            .ok_or("recipient_exited")
+                            .and_then(|pty| {
+                                crate::pty::deliver_interrupting_mail(state, pty, message)
+                            })
+                    };
                     match outcome {
                         Ok(()) => {
                             state.mark_terminal_delivery_dispatched(to, &msg_id);
                             serde_json::json!({
                                 "message_id": msg_id, "delivered": true,
-                                "delivery_path": "interrupt_payload_and_inbox",
+                                "delivery_path": if acp_interrupt { "acp_interrupt_payload_and_inbox" } else { "interrupt_payload_and_inbox" },
                                 "urgent_delivered": true, "interrupt_delivered": true,
                             })
                         }
@@ -2257,9 +2308,11 @@ fn handle_messaging_with_message_id(
             );
             response
         }
-        "inbox" => capture_inbox_reply(state, args, mcp_session_id, true).0,
-        other => serde_json::json!({"error": format!(
-            "Unknown action '{}' for tool 'agent'. Available: {}", other, AGENT_ACTIONS
+        AgentAction::Inbox { limit, since, .. } => {
+            capture_inbox_reply(state, limit, since, mcp_session_id, true).0
+        }
+        _ => serde_json::json!({"error": format!(
+            "Unknown action '{}' for tool 'agent'. Available: {}", args["action"].as_str().unwrap_or_default(), action_names()
         )}),
     }
 }
@@ -2267,7 +2320,8 @@ fn handle_messaging_with_message_id(
 /// Capture and optionally acknowledge through the same delivery-gate boundary.
 fn capture_inbox_reply(
     state: &Arc<AppState>,
-    args: &serde_json::Value,
+    limit: Option<u64>,
+    since: Option<u64>,
     mcp_session_id: Option<&str>,
     acknowledge: bool,
 ) -> (
@@ -2284,11 +2338,10 @@ fn capture_inbox_reply(
             return (missing_identity_context(mcp_session_id), None);
         }
     };
-    let limit = args["limit"]
-        .as_u64()
+    let limit = limit
         .unwrap_or(crate::state::AGENT_INBOX_CAPACITY as u64)
         .clamp(1, crate::state::AGENT_INBOX_CAPACITY as u64) as usize;
-    let since = resolve_agent_since(state, &tuic_session, args);
+    let since = resolve_agent_since(state, &tuic_session, since);
     let (messages, has_more, missed_count, eviction_watermark) = if acknowledge {
         let (messages, has_more, missed_count) =
             state.observe_agent_inbox(&tuic_session, since, limit);

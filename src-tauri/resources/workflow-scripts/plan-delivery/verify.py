@@ -59,7 +59,12 @@ try:
         # Keep HEAD at the base so diff-based verification still sees the changes.
         checked_git('read-tree','--reset','-u',tree,cwd=checkout)
         before=tracked_stats(checkout)
-        r=subprocess.run(c['command'],cwd=checkout,stdin=subprocess.DEVNULL,capture_output=True,text=True)
+        if c.get('verification_policy')=='opt_out':
+            r=subprocess.CompletedProcess([],0,'Verification explicitly opted out','')
+        elif c.get('verification_policy')=='command':
+            r=subprocess.run(c['command'],cwd=checkout,stdin=subprocess.DEVNULL,capture_output=True,text=True)
+        else:
+            raise RuntimeError('explicit verification policy required')
         passed=r.returncode==0
         report=tail(r.stdout+r.stderr)
         if passed:

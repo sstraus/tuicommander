@@ -684,6 +684,6 @@ it("renders framed attachments in the compose queue", async () => {
 		onLoadQueue: async () => [{ id: 1, kind: "user_command", text: "[image: /repo/queued.png]\nReview the diagram" }],
 	});
 	fireEvent.click(getByText("1 queued"));
-	await waitFor(() => expect(container.querySelectorAll('img[alt="Attached image"]')).toHaveLength(1));
+	await waitFor(() => expect(container.querySelectorAll('img[alt="/repo/queued.png"]')).toHaveLength(1));
 	expect(container.querySelector('[data-prompt-images="single"]')).not.toBeNull();
 });

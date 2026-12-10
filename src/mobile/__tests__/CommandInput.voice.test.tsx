@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { afterEach, expect, it, vi } from "vitest";
 import { CommandInput } from "../components/CommandInput";
@@ -49,7 +49,7 @@ it("does not import a delayed voice echo that extends the user's newer draft", (
 	expect(vi.mocked(rpc).mock.calls).toEqual([["write_pty", { sessionId: "voice-1662", data: "approva" }]]);
 });
 
-it.each(["keyboard", "keybar"])("keeps %s Tab completion anchored to the user's draft", (source) => {
+it.each(["keyboard", "keybar"])("keeps %s Tab completion anchored to the user's draft", async (source) => {
 	const [inputLine, echo] = createSignal<string | null>(null);
 	let requestKey: ((key: ComposerInputKey) => void) | undefined;
 	const { container, getByRole } = render(() => (
@@ -62,13 +62,14 @@ it.each(["keyboard", "keybar"])("keeps %s Tab completion anchored to the user's 
 	fireEvent.input(input, { target: { value: "gi" } });
 	if (source === "keyboard") fireEvent.keyDown(input, { key: "Tab" });
 	else fireEvent.click(getByRole("button", { name: "Tab" }));
+	await waitFor(() => expect(rpc).toHaveBeenCalledWith("write_pty", { sessionId: "voice-1662", data: "\t" }));
 	echo("git ");
 	expect(input.value).toBe("git ");
 	// One completion is not permission to import further unsolicited input.
 	echo("git status");
 	expect(input.value).toBe("git ");
 	fireEvent.input(input, { target: { value: "git log" } });
-	expect(vi.mocked(rpc).mock.calls.map(([, args]) => args?.data)).toEqual(["gi", "\t", "log"]);
+	await waitFor(() => expect(vi.mocked(rpc).mock.calls.map(([, args]) => args?.data)).toEqual(["gi", "\t", "log"]));
 });
 
 it("cancels completion ownership when the user edits before the echo arrives", () => {

@@ -409,6 +409,7 @@ pub(crate) fn acp_session_set_viewed_repo(
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Preserve the flat IPC request fields, including optional steering identity.
 pub(crate) async fn acp_session_prompt(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
@@ -416,7 +417,33 @@ pub(crate) async fn acp_session_prompt(
     prompt: Vec<acp::ContentBlock>,
     viewed_repo: Option<String>,
     idempotency_key: Option<String>,
+    suggestion: Option<crate::acp::AcpSuggestedReply>,
+    steer_turn_id: Option<AcpTurnId>,
 ) -> Result<AcpTurnId, AcpClientError> {
+    if let Some(turn_id) = steer_turn_id {
+        if suggestion.is_some() {
+            return Err(AcpClientError::invalid_input(
+                "A suggested reply cannot steer a turn",
+            ));
+        }
+        return state
+            .acp
+            .steer_submission(
+                connection_id,
+                session_id,
+                turn_id,
+                prompt,
+                viewed_repo,
+                idempotency_key,
+            )
+            .await;
+    }
+    if let Some(suggestion) = suggestion {
+        return state
+            .acp
+            .choose_suggested_reply(connection_id, session_id, prompt, viewed_repo, suggestion)
+            .await;
+    }
     state
         .acp
         .prompt_submission(
@@ -548,10 +575,16 @@ pub(crate) async fn acp_respond_permission(
     connection_id: AcpConnectionId,
     request_id: AcpHostRequestId,
     outcome: acp::RequestPermissionOutcome,
+    source: Option<crate::acp::AcpAnswerSource>,
 ) -> Result<AcpInteractionSettlement, AcpClientError> {
     state
         .acp
-        .respond_permission(connection_id, request_id, outcome)
+        .respond_permission_from(
+            connection_id,
+            request_id,
+            outcome,
+            source.or(Some(crate::acp::AcpAnswerSource::Desktop)),
+        )
         .await
 }
 
@@ -562,10 +595,16 @@ pub(crate) async fn acp_respond_elicitation(
     connection_id: AcpConnectionId,
     request_id: AcpHostRequestId,
     action: acp::ElicitationAction,
+    source: Option<crate::acp::AcpAnswerSource>,
 ) -> Result<AcpInteractionSettlement, AcpClientError> {
     state
         .acp
-        .respond_elicitation(connection_id, request_id, action)
+        .respond_elicitation_from(
+            connection_id,
+            request_id,
+            action,
+            source.or(Some(crate::acp::AcpAnswerSource::Desktop)),
+        )
         .await
 }
 

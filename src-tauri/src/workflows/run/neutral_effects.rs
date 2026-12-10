@@ -29,14 +29,8 @@ pub(crate) struct EffectPreparation {
 
 /// The `effect_id` of a claim the run keeps between its effects.
 const RUN_HOLD: &str = "run-hold";
-/// Stored in the Answer decision of an abandoned activity. Replay compares that
-/// decision, so a new wording must keep the old one in `RETAINED_ABANDONED`.
-pub(super) const ABANDONED: &str =
-    "the activity result was lost and the operator abandoned the activity";
-/// Earlier wordings of `ABANDONED` that retained histories still hold: public
-/// v2.1.2 stored this text before f5221fe0d1 with CONTRACT_VERSION 1.
-pub(super) const RETAINED_ABANDONED: [&str; 1] =
-    ["script output was lost and the operator abandoned the activity"];
+/// Diagnostic retained when the operator abandons an activity.
+const ABANDONED: &str = "the activity result was lost and the operator abandoned the activity";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -281,6 +275,9 @@ pub(crate) enum EffectCommand {
         revision: u64,
         approved: bool,
         receipt: serde_json::Value,
+    },
+    ExpireQuestion {
+        key: EffectKey,
     },
     Cancel {
         key: EffectKey,
@@ -546,11 +543,11 @@ impl NeutralExecution {
                 }))
             }
             EffectCommand::Prepare { effect } => {
-                if effect.tool.is_some() {
+                if let Some(call) = &effect.tool {
                     let expected = NeutralEffect::prepare_tool(
                         effect.invocation.clone(),
                         effect.preparation.clone(),
-                        effect.tool.clone().ok_or("model tool identity missing")?,
+                        call.clone(),
                     )?;
                     if expected != **effect {
                         return Err("model tool intent must precede dispatch".into());
@@ -646,7 +643,7 @@ impl NeutralExecution {
                     return Err("neutral effect dispatch has no current capacity".into());
                 }
                 if let Some(call) = &effect.tool
-                    && !self.model_tool_capacity(call)?
+                    && !self.model_tool_capacity(call, false)?
                 {
                     return Err("model tool dispatch has no current capacity".into());
                 }
@@ -830,6 +827,35 @@ impl NeutralExecution {
                     _ => Err("neutral answer decision unavailable".into()),
                 }
             }
+            EffectCommand::ExpireQuestion { key } => {
+                let effect = self.effect(key)?;
+                let question = effect.question.as_ref().ok_or("effect has no question")?;
+                if !self.effect_attempt_pending(key)
+                    || effect.dispatched
+                    || effect.answer.is_some()
+                    || effect.settled()
+                    || at_ms < question.deadline_ms
+                    || at_ms >= self.deadline_ms
+                    || effect.invocation.descriptor.handler.name != "host.approval"
+                    || !effect.invocation.instance.config.contains_key("timeout_ms")
+                {
+                    return Err(crate::workflows::neutral_api::refusal::APPROVAL_STALE.into());
+                }
+                let result = self.callback_decision(
+                    key,
+                    &NeutralResult::Completed {
+                        outcome: "expired".into(),
+                        outputs: BTreeMap::from([("approved".into(), serde_json::json!(false))]),
+                    },
+                    at_ms,
+                )?;
+                Ok(Some(EffectDecision::Answer {
+                    key: key.clone(),
+                    approved: false,
+                    receipt: None,
+                    result,
+                }))
+            }
             EffectCommand::Answer {
                 key,
                 revision,
@@ -851,6 +877,25 @@ impl NeutralExecution {
                 }
                 let result = if *approved {
                     None
+                } else if !effect.dispatched
+                    && matches!(
+                        effect.invocation.descriptor.handler.name.as_str(),
+                        "host.approval" | "installed.github.pull_request.review"
+                    )
+                {
+                    self.callback_decision(
+                        key,
+                        &NeutralResult::Completed {
+                            outcome: "declined".into(),
+                            outputs: if effect.invocation.descriptor.handler.name == "host.approval"
+                            {
+                                BTreeMap::from([("approved".into(), serde_json::json!(false))])
+                            } else {
+                                BTreeMap::new()
+                            },
+                        },
+                        at_ms,
+                    )?
                 } else {
                     let diagnostic = if effect.dispatched || effect.reruns > 0 {
                         ABANDONED
@@ -901,10 +946,20 @@ impl NeutralExecution {
             }
             EffectDecision::BindModel { key, session }
             | EffectDecision::ResumeModel { key, session, .. } => {
-                self.effects
+                let effect = self
+                    .effects
                     .get_mut(&key.digest)
-                    .ok_or("neutral effect unavailable")?
-                    .model_session = Some(session.clone());
+                    .ok_or("neutral effect unavailable")?;
+                effect.model_session = Some(session.clone());
+                // The fenced new prompt replaces only its parent's lost response,
+                // never a tool result or an uncertain external write.
+                if matches!(decision, EffectDecision::ResumeModel { .. })
+                    && effect.observation.as_ref().is_some_and(|observation| {
+                        matches!(observation.outcome, EffectOutcome::Uncertain { .. })
+                    })
+                {
+                    effect.observation = None;
+                }
             }
             EffectDecision::Refuse {
                 key,

@@ -1,9 +1,6 @@
 use super::*;
 use crate::mcp_http::launch_transaction::http;
-use axum::{
-    Json,
-    extract::{ConnectInfo, State},
-};
+use axum::{Json, extract::State};
 use std::net::SocketAddr;
 
 const PARENT: &str = "550e8400-e29b-41d4-a716-446655440b01";
@@ -427,13 +424,7 @@ async fn launch_transaction_http_and_mcp_read_the_same_durable_refusal() {
     let state = state();
     let mut request = request();
     request["spawn"]["binary_path"] = json!("not-absolute");
-    let Json(first) = http(
-        State(state.clone()),
-        ConnectInfo(addr()),
-        None,
-        Json(request.clone()),
-    )
-    .await;
+    let Json(first) = http(State(state.clone()), addr().into(), Json(request.clone())).await;
     request["action"] = json!("launch");
     let mcp = crate::mcp_http::mcp_transport::handle_mcp_tool_call_with_context(
         &state,
@@ -448,8 +439,7 @@ async fn launch_transaction_http_and_mcp_read_the_same_durable_refusal() {
     assert_eq!(first["status"], "blocked");
     let Json(read) = http(
         State(state.clone()),
-        ConnectInfo(addr()),
-        None,
+        addr().into(),
         Json(json!({"launch_id":first["launch_id"]})),
     )
     .await;
@@ -646,6 +636,10 @@ async fn gated_launch_allows_unrelated_receipts_and_excludes_duplicate_child() {
     launch_worker(
         &state,
         "receipt-b",
+        WorkerRun {
+            id: "run-b".into(),
+            project: repository.clone(),
+        },
         "receipt-worker",
         &repository,
         "worker-b",
@@ -780,7 +774,10 @@ async fn launch_checkpoint_preserves_a_concurrent_worker_receipt() {
                 prompt_handoff: false,
                 reason: None,
                 revision: 0,
-                worker: Some(WorkerEvidence::new()),
+                worker: Some(WorkerEvidence::new(WorkerRun {
+                    id: "run-a".into(),
+                    project: "/repo".into(),
+                })),
             },
         )
         .unwrap();
@@ -816,7 +813,7 @@ async fn execute_inner(
     args: &Value,
     fault: Fault,
 ) -> Result<Value, String> {
-    execute_scoped(state, caller, args, fault, true, false).await
+    execute_scoped(state, caller, args, fault, true).await
 }
 
 /// Database-owned automation/workflow runs have an owner scope, not a fake peer.
@@ -824,7 +821,7 @@ async fn execute_inner(
 #[cfg(test)]
 #[cfg_attr(windows, allow(dead_code))]
 async fn execute_owned(state: &Arc<AppState>, caller: Authority, args: &Value) -> Value {
-    execute_scoped(state, caller, args, Fault::None, false, false)
+    execute_scoped(state, caller, args, Fault::None, false)
         .await
         .unwrap_or_else(|error| json!({"error":error}))
 }
@@ -836,7 +833,6 @@ async fn execute_scoped(
     args: &Value,
     fault: Fault,
     require_peer: bool,
-    worker: bool,
 ) -> Result<Value, String> {
     if !caller.is_owner() {
         return Err(
@@ -861,7 +857,7 @@ async fn execute_scoped(
         map.remove("action");
     }
     let request = crate::mcp_http::launch_transaction::parse(body)?;
-    execute_request(state, caller, request, fault, require_peer, worker)
+    execute_request(state, caller, request, fault, require_peer, None)
         .await
         .map(|receipt| json!(receipt))
 }

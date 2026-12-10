@@ -334,6 +334,36 @@ describe("BrowserTab", () => {
 		expect(await screen.findByText("link refused")).toBeTruthy();
 	});
 
+	it("ignores a failed navigation when a newer navigation already succeeded", async () => {
+		let fail!: (error: Error) => void;
+		const warn = vi.spyOn(appLogger, "warn").mockImplementation(() => {});
+		vi.mocked(client.browserNavigate).mockImplementationOnce(
+			() =>
+				new Promise((_, reject) => {
+					fail = reject;
+				}),
+		);
+		render(() => <BrowserTab tab={tab} />);
+		await opened();
+		const address = screen.getByLabelText("Address");
+		for (const url of ["example.com/old", "example.com/new"]) {
+			fireEvent.input(address, { target: { value: url } });
+			fireEvent.keyDown(address, { key: "Enter" });
+		}
+		const newerReply = vi.mocked(client.browserNavigate).mock.results[1];
+		expect(newerReply?.type).toBe("return");
+		await newerReply.value;
+		const designCalls = vi.mocked(client.browserDesign).mock.calls.length;
+		try {
+			fail(new Error("Old navigation failed"));
+			await waitFor(() => expect(warn).toHaveBeenCalledWith("app", "browser: navigate failed", expect.any(Error)));
+			expect(client.browserDesign).toHaveBeenCalledTimes(designCalls);
+			expect(screen.queryByText(/Old navigation failed/)).toBeNull();
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
 	it("closes the backend page when the tab unmounts", async () => {
 		const { unmount } = render(() => <BrowserTab tab={tab} />);
 		await opened();

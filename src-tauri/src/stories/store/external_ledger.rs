@@ -252,9 +252,8 @@ impl StoryStore {
             expected.receipt_version.clone(),
         );
         if current != expected_row {
-            return Err(
-                "stale story revision: its TUIC execution state changed; reload and retry".into(),
-            );
+            return Err(crate::error_code::ErrorCode::StaleRevision
+                .coded("its TUIC execution state changed; reload and retry"));
         }
         for released in release_claims {
             tx.execute(

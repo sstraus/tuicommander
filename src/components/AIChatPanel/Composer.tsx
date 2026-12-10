@@ -2,8 +2,7 @@
  * Where a turn is written and stopped.
  *
  * Enter sends and Shift+Enter breaks the line, which is what every chat in this
- * app does. While a turn is running the same corner holds Stop instead of Send:
- * the next thing a person wants during a turn they regret is not a second turn.
+ * app does. During a turn Stop leaves the draft alone and Steer submits it.
  */
 
 import { type Component, createEffect, createMemo, createSignal, createUniqueId, For, on, Show } from "solid-js";
@@ -194,6 +193,14 @@ export const Composer: Component<{
 	});
 	const hasContent = () =>
 		!!aiChatDraft.text().trim() || aiChatDraft.images().length > 0 || aiChatDraft.files().length > 0;
+	const correctionUnavailable = () => props.chat.busy() && !props.chat.canSteer?.() && !props.chat.compacting?.();
+	const sendUnavailable = () => {
+		if (!correctionUnavailable()) return false;
+		const name = aiChatDraft.text().match(/^\/(\S+)/)?.[1];
+		return !commands().some(
+			(command) => command.run && (command.name === name || (name === "q" && command.name === "quit")),
+		);
+	};
 	const sendLabel = () => {
 		if (!props.chat.busy()) return "Send";
 		// ACP v2 inserts a prompt sent during work into the running turn.
@@ -282,6 +289,7 @@ export const Composer: Component<{
 				return;
 			}
 		}
+		if (correctionUnavailable()) return;
 		aiChatDraft.restoreAfterSend();
 		queueMicrotask(resize);
 		setPasteError(null);
@@ -308,31 +316,40 @@ export const Composer: Component<{
 	const attachFile = async (file: File) => {
 		setPasteError(null);
 
+		const ownsDraft = aiChatDraft.captureOwnership();
+		let session = props.chat.sessionId() ?? "";
+		const stillOwnsDraft = () => ownsDraft(session) && (props.chat.sessionId() ?? "") === session;
 		setUploading(true);
 		try {
 			if (file.type.startsWith("image/")) {
 				setPasteError(await stageImages([file]));
 				return;
 			}
-			await props.chat.ensureStarted();
+			const startedSession = await props.chat.ensureStarted();
+			session ||= startedSession ?? "";
+			if (!stillOwnsDraft()) return;
 			const connectionId = props.chat.connectionId();
-			const session = props.chat.sessionId();
-			if (!connectionId || !session) throw new Error("AI Chat is not connected");
+			if (!connectionId || !startedSession || startedSession !== session) throw new Error("AI Chat is not connected");
 			const receipt = await uploadAttachment(file, { kind: "acp", id: connectionId, session });
+			if (!stillOwnsDraft()) return;
 			aiChatDraft.stageFile({ name: file.name, path: receipt.path });
 			if (receipt.notice) setPasteError(receipt.notice);
 		} catch (error) {
-			setPasteError(error instanceof Error ? error.message : String(error));
+			if (stillOwnsDraft()) setPasteError(error instanceof Error ? error.message : String(error));
 		} finally {
 			setUploading(false);
 		}
 	};
-	createEffect(() => {
-		const shared = props.sharedFile;
-		if (!shared) return;
-		props.onSharedFileConsumed?.();
-		void attachFile(shared);
-	});
+	createEffect(
+		on(
+			() => props.sharedFile,
+			(shared) => {
+				if (!shared) return;
+				props.onSharedFileConsumed?.();
+				void attachFile(shared);
+			},
+		),
+	);
 
 	const onPaste = (event: ClipboardEvent) => {
 		browserDictation.cancel();
@@ -466,7 +483,7 @@ export const Composer: Component<{
 						parkDisabled={!aiChatDraft.parked() && !hasContent()}
 						onQueue={props.chat.busy() ? send : undefined}
 						onStop={props.chat.busy() ? () => void props.chat.cancel() : undefined}
-						queueDisabled={!hasContent()}
+						queueDisabled={!hasContent() || correctionUnavailable()}
 						queueLabel={sendLabel()}
 					/>
 				</Show>
@@ -496,6 +513,11 @@ export const Composer: Component<{
 								)}
 							</For>
 						</div>
+					</Show>
+					<Show when={correctionUnavailable()}>
+						<span class={s.commandNotice} role="status">
+							{t("aiChat.correction.unavailable", "Mid-turn delivery is unavailable. You can send when the turn ends.")}
+						</span>
 					</Show>
 					<Show when={commandNotice()}>
 						<span class={s.commandNotice} role="status">
@@ -598,12 +620,8 @@ export const Composer: Component<{
 								variant="primary"
 								shape={sendLabel() === "Steer" ? undefined : "icon"}
 								aria-label={sendLabel()}
-								title={
-									sendLabel() === "Steer"
-										? "Steer the current turn: the agent takes it at its next safe point"
-										: sendLabel()
-								}
-								disabled={props.sendBlocked || !hasContent()}
+								title={sendLabel() === "Steer" ? "Stop the current turn and send this correction once" : sendLabel()}
+								disabled={props.sendBlocked || sendUnavailable() || !hasContent()}
 								onClick={send}
 							>
 								<Show when={sendLabel() === "Steer"} fallback={<ComposeSendIcon />}>
@@ -622,12 +640,8 @@ export const Composer: Component<{
 						shape="icon"
 						variant="primary"
 						aria-label={sendLabel()}
-						title={
-							sendLabel() === "Steer"
-								? "Steer the current turn: the agent takes it at its next safe point"
-								: sendLabel()
-						}
-						disabled={props.sendBlocked || uploading() || !hasContent()}
+						title={sendLabel() === "Steer" ? "Stop the current turn and send this correction once" : sendLabel()}
+						disabled={props.sendBlocked || uploading() || sendUnavailable() || !hasContent()}
 						onClick={send}
 					>
 						<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">

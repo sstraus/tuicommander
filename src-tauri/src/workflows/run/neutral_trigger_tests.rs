@@ -29,7 +29,7 @@ fn independent_bindings_validate_overlap_and_keep_source_receipts_across_edits()
     let old = f.owner.store.neutral_run(&original).unwrap();
     let publication = f
         .workflows
-        .save_neutral_publication(
+        .publish_test_workflow(
             "/project",
             &first.draft.publication.id,
             1,

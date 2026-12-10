@@ -81,12 +81,24 @@ async fn suspend_works_with_no_ui_attached() {
     crate::pty::close_pty_core_with_reason(&state, &sid, false, "test_cleanup");
     assert_eq!(result, serde_json::json!({"ok": true}));
     assert!(!still_live, "successful suspend must actually end the PTY");
-    // SAFETY: signal zero only probes the fixture child; it sends no signal.
-    assert_eq!(
-        unsafe { libc::kill(pid as libc::pid_t, 0) },
-        -1,
-        "the shell process must have exited"
-    );
+    // Closing removes the PTY synchronously, but may hand off the child to a
+    // background reaper. Wait for the OS to report that the child is gone.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            // SAFETY: signal zero only probes the fixture child; it sends no signal.
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } == -1 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH),
+                    "expected the shell PID to no longer exist"
+                );
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the shell process must have exited and been reaped");
 }
 
 // Catches: reporting a successful suspend without durable data for the next frontend.
@@ -238,10 +250,7 @@ async fn suspended_shell_resumes_from_disk_with_the_same_identity() {
 // Catches: Resume reuses a tombstoned PTY key and the next Suspend rejects the live shell as exited.
 #[tokio::test]
 async fn resumed_idle_shell_can_suspend_again_without_inheriting_the_old_exit() {
-    async fn wait_for_idle(
-        events: &mut crate::app_event_bus::AppEventReceiver,
-        id: &str,
-    ) {
+    async fn wait_for_idle(events: &mut crate::app_event_bus::AppEventReceiver, id: &str) {
         // Setup readiness, not the behavior's timing: Resume starts the reader
         // before the shell finishes startup. Await its real client-visible signal.
         tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -413,7 +422,7 @@ async fn hibernated_session_is_visible_in_mcp_list_and_status() {
     );
 }
 
-// Catches: resumed startup dropping or duplicating the queued submission.
+// Catches: a foreground probe during resumed shell startup dropping or duplicating queued input.
 #[tokio::test]
 async fn submit_to_hibernated_session_resumes_then_delivers_once() {
     let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
@@ -421,8 +430,17 @@ async fn submit_to_hibernated_session_resumes_then_delivers_once() {
     let state = test_state();
     AppState::spawn_session_state_accumulator(state.clone());
     let identity = uuid::Uuid::new_v4().to_string();
+    let startup = root.path().join("startup.sh");
+    let shell_started = root.path().join("shell-started");
+    let release_shell = root.path().join("release-shell");
     let script = root.path().join("owned-composer.sh");
     let receipt = root.path().join("receipt");
+    // Keep the real PTY root in the shell until the foreground probe has run.
+    std::fs::write(
+        &startup,
+        ": > shell-started\nwhile [ ! -f release-shell ]; do sleep 0.01; done\nexec /bin/sh \"$@\"\n",
+    )
+    .unwrap();
     // Owned protocol fixture, not a claim about any vendor CLI: the reader publishes
     // readiness, accepts one complete input line, and records the observable effect.
     // Hold the redirection open until the observer has read the empty file. This
@@ -434,7 +452,7 @@ async fn submit_to_hibernated_session_resumes_then_delivers_once() {
         tuic_session: identity.clone(),
         session_id: "old-pty".into(),
         cwd: root.path().to_string_lossy().into_owned(),
-        shell: "/bin/sh".into(),
+        shell: "/bin/sh ./startup.sh".into(),
         agent_type: Some("amp".into()),
         launch_command: Some(crate::prompt::shell_quote(script.to_str().unwrap())),
         ..Default::default()
@@ -450,18 +468,36 @@ async fn submit_to_hibernated_session_resumes_then_delivers_once() {
     .unwrap();
     let response = crate::mcp_http::mcp_transport_session_agent::handle_session_submit(
         &state,
-        &serde_json::json!({"session_id":identity, "input":"deliver-once"}),
+        &serde_json::json!({"action": "submit", "session_id":identity, "input":"deliver-once"}),
         false,
     )
     .await;
-    let live = state.live_pty_for_peer(&identity).unwrap();
-    let observed = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+    let live = state
+        .live_pty_for_peer(&identity)
+        .expect("resume must spawn a PTY");
+    let startup_observed = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !shell_started.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let detected = crate::pty::refresh_session_agent(&state, &live);
+        detected.is_none()
+            && state
+                .session_maps
+                .session_states
+                .get(&live)
+                .is_some_and(|session| {
+                    session.foreground_probe_generation != 0 && !session.foreground_input_blocked
+                })
+    })
+    .await;
+    std::fs::write(release_shell, "").unwrap();
+    let observed = tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
             if let Ok(bytes) = std::fs::read_to_string(&receipt) {
                 std::fs::write(root.path().join("release-receipt"), "").unwrap();
                 // A readable file only proves that the shell opened its
                 // redirection, not that printf has finished writing the line.
-                if bytes == "deliver-once\n" {
+                if bytes.ends_with('\n') {
                     break bytes;
                 }
             }
@@ -471,7 +507,15 @@ async fn submit_to_hibernated_session_resumes_then_delivers_once() {
     .await;
     crate::pty::close_pty_core_with_reason(&state, &live, false, "test_cleanup");
     assert_eq!(response["status"], "resuming", "{response}");
-    assert_eq!(observed.unwrap(), "deliver-once\n");
+    assert_eq!(
+        startup_observed,
+        Ok(true),
+        "the probe must see the startup shell"
+    );
+    assert_eq!(
+        observed.expect("the composer must receive the queued line"),
+        "deliver-once\n"
+    );
     assert_eq!(std::fs::read_to_string(receipt).unwrap(), "deliver-once\n");
 }
 

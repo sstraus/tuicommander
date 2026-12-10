@@ -93,7 +93,7 @@ pub(super) fn fixture(
                     vec!["complete", "blocked"],
                 )
             }
-            "loop" => {
+            "loop" | "loop-unavailable-body" => {
                 definition.loops.insert(
                     "scope".into(),
                     crate::workflows::loop_data::LoopContract {
@@ -189,6 +189,76 @@ pub(super) fn fixture(
                 ),
             ]),
         };
+        if kind == "loop-unavailable-body" {
+            definition
+                .instances
+                .insert(0, definition.instances[0].clone());
+            definition.input_bindings.insert(
+                0,
+                BTreeMap::from([("value".into(), DataSource::Constant { value: json!(3) })]),
+            );
+            definition.input_bindings.insert(
+                1,
+                BTreeMap::from([(
+                    "extra".into(),
+                    DataSource::ActivityOutput {
+                        activity: 0,
+                        field: "next".into(),
+                    },
+                )]),
+            );
+            let mut body = catalog
+                .get(&definition.instances[1].descriptor)
+                .unwrap()
+                .clone();
+            body.id.name = "loop-with-extra-input".into();
+            body.inputs
+                .fields
+                .insert("extra".into(), field(ValueType::Integer, true));
+            definition.instances[1].descriptor = body.id.clone();
+            catalog.register(body).unwrap();
+            let contract = definition.loops.get_mut("scope").unwrap();
+            contract.body = 1;
+            for source in contract.result.values_mut() {
+                if let DataSource::ActivityOutput { activity, .. } = source {
+                    *activity = 1;
+                }
+            }
+            definition.conditions.insert(
+                "take-producer".into(),
+                Condition::Exists {
+                    value: DataSource::Constant { value: json!(true) },
+                },
+            );
+            definition.control.nodes.insert(
+                "branch".into(),
+                ControlNode::Condition {
+                    condition: "take-producer".into(),
+                },
+            );
+            definition
+                .control
+                .nodes
+                .insert("producer".into(), ControlNode::Activity { activity: 0 });
+            definition
+                .control
+                .edges
+                .get_mut("start")
+                .unwrap()
+                .insert("next".into(), "branch".into());
+            definition.control.edges.insert(
+                "branch".into(),
+                BTreeMap::from([
+                    ("true".into(), "scope".into()),
+                    ("false".into(), "producer".into()),
+                    ("unknown".into(), "producer".into()),
+                ]),
+            );
+            definition.control.edges.insert(
+                "producer".into(),
+                BTreeMap::from([("ok".into(), "scope".into())]),
+            );
+        }
     })
 }
 
@@ -369,6 +439,24 @@ fn loop_owner_tests_current_carried_snapshot_and_rejects_previous_iteration() {
         run.outputs.unwrap().values,
         BTreeMap::from([("value".into(), json!(2))])
     );
+}
+
+// Catches a skipped loop body being mistaken for an attempt that must still finish.
+#[test]
+fn loop_with_unavailable_body_settles_failed_with_initial_carried_values() {
+    let (_dir, owner, run, at) = fixture("loop-unavailable-body", 1);
+    let run = step(&owner, &run, "route-start", at);
+    let run = step(&owner, &run, "take-branch-without-producer", at);
+    let run = step(&owner, &run, "open", at);
+    let run = step(&owner, &run, "skip-missing-input", at);
+    let run = step(&owner, &run, "settle", at);
+    assert_eq!(
+        run.active_scope.as_ref().unwrap().settled.as_deref(),
+        Some("failed")
+    );
+    let run = step(&owner, &run, "route-failed", at);
+    let run = step(&owner, &run, "finish", at);
+    assert_eq!(run.outputs.unwrap().values["value"], json!(0));
 }
 
 // Catches: declaring a fork joined while a required branch is pending/failed,

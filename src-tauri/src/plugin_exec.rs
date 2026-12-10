@@ -94,26 +94,18 @@ async fn run_budgeted(
         .map_err(|error| format!("exec:cli slots closed: {error}"))?;
     // The command owns a process group (Unix) or job object (Windows), so
     // timeout and cancel stop its subprocesses too, not only the direct child.
-    let tree = crate::agent::ScreenProbeTree::prepare(&mut std_cmd)
+    let mut tree = crate::process_tree::ProcessTree::prepare(&mut std_cmd)
         .map_err(|e| format!("Failed to prepare \"{binary}\" process tree: {e}"))?;
     let mut cmd: tokio::process::Command = std_cmd.into();
     cmd.kill_on_drop(true);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to execute \"{binary}\": {e}"))?;
-    let mut tree_guard = ProcessTreeGuard {
-        tree: Some(tree),
-        pid: child.id().unwrap_or_default(),
-    };
-    tree_guard
-        .tree
-        .as_ref()
-        .expect("tree set above")
-        .assign_tokio(&child)
+    tree.assign_tokio(&child)
         .map_err(|e| format!("Failed to contain \"{binary}\": {e}"))?;
     let output = capture_cli_output(&mut child, binary, timeout).await?;
     // Finished normally: leave anything it deliberately detached alone.
-    tree_guard.disarm();
+    tree.detach();
     Ok(output)
 }
 
@@ -299,29 +291,6 @@ async fn plugin_exec_cli_inner(
         secrets,
     )
     .await
-}
-
-/// Stops the command's whole process tree when dropped, which covers timeout,
-/// output overflow and cancellation (the future being dropped).
-struct ProcessTreeGuard {
-    tree: Option<crate::agent::ScreenProbeTree>,
-    pid: u32,
-}
-
-impl ProcessTreeGuard {
-    fn disarm(&mut self) {
-        // Windows closes the job handle here, which also ends any descendant
-        // the finished command left behind; Unix leaves them running.
-        self.tree.take();
-    }
-}
-
-impl Drop for ProcessTreeGuard {
-    fn drop(&mut self) {
-        if let Some(tree) = self.tree.take() {
-            tree.terminate(self.pid);
-        }
-    }
 }
 
 /// Spawn a resolved binary in a validated working directory, bounded by the

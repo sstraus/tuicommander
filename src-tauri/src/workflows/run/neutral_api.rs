@@ -30,20 +30,27 @@ impl RuntimeOwner {
         if let Some(state) = self.state.lock().upgrade() {
             super::api::emit_run_cursor(&state, project, run_id, sequence);
         }
+        self.wake_neutral_result_waiters(run_id);
+        #[cfg(test)]
         self.neutral_effect_updates.notify_waiters();
     }
 }
 
 fn inspect(
+    state: &Arc<AppState>,
     store: &super::RunStore,
     project: &str,
     id: &str,
     after: i64,
     limit: usize,
 ) -> Result<Value, String> {
-    let view = store.neutral_inspection_view(id, after, limit)?;
+    let mut view = store.neutral_inspection_view(id, after, limit)?;
     if view["snapshot"]["run"]["request"]["publication"]["project"] != project {
         return Err(crate::workflows::neutral_api::refusal::RUN_FOREIGN_PROJECT.into());
+    }
+    if let Ok(host) = state.workflow_runtime.neutral_catalog_host() {
+        view["progress"]["binding"] =
+            json!({"state": if host.bound(id) { "bound" } else { "unbound" }});
     }
     Ok(view)
 }
@@ -58,11 +65,21 @@ pub(crate) fn run_action(
         NeutralAction::ListRuns {} => super::RunStore::open()?
             .neutral_run_views(project)
             .map(NeutralReply::Runs),
+        NeutralAction::ReleaseWorkspace { run_id } => {
+            let run = super::RunStore::open()?.neutral_execution(&run_id)?;
+            if run.run.request.publication.project != project {
+                return Err(crate::workflows::neutral_api::refusal::RUN_FOREIGN_PROJECT.into());
+            }
+            tokio::runtime::Handle::current()
+                .block_on(super::native_worker::release_workspace(state, &run))
+                .map(NeutralReply::WorkspaceRelease)
+        }
         NeutralAction::Inspect {
             run_id,
             after_sequence,
             limit,
         } => inspect(
+            state,
             &super::RunStore::open()?,
             project,
             &run_id,
@@ -76,10 +93,21 @@ pub(crate) fn run_action(
             limit,
         } => {
             let store = super::RunStore::open()?;
-            let view = inspect(&store, project, &run_id, after_sequence, limit)?;
+            let view = inspect(state, &store, project, &run_id, after_sequence, limit)?;
             Ok(NeutralReply::Events(view["events"].clone()))
         }
         NeutralAction::Start { request } => start_request(state, project, request, caller, false),
+        NeutralAction::StartFactory {
+            request,
+            credential_reference,
+        } => start_request_with_credentials(
+            state,
+            project,
+            request,
+            caller,
+            false,
+            Some(&credential_reference),
+        ),
         NeutralAction::StartDelivery { story, key } => {
             start_delivery(state, project, &story, &key, caller)
         }
@@ -146,9 +174,8 @@ pub(crate) fn run_action(
             let host = state.workflow_runtime.neutral_catalog_host()?;
             host.authorize_effect_answer(&owner.store, &run_id, &key, caller.as_ref())
                 .map_err(|error| {
-                    // A restart drops the in-memory binding; only start/trigger recreates it.
                     if error == crate::workflows::neutral_api::refusal::ANSWER_BINDING_NOT_FOUND {
-                        format!("{error}: after a restart, send the run's original start request again to rebind run {run_id}, then retry resolve_mutation")
+                        format!("{error}: automatic trusted rebind restores retained caller context after restart; retry resolve_mutation after binding recovery. If run {run_id} remains unbound, send its original start request again with the original caller and project, then retry resolve_mutation")
                     } else {
                         error
                     }
@@ -243,9 +270,24 @@ fn start_request(
     caller: Option<super::NativeCaller>,
     from_start_delivery: bool,
 ) -> Result<NeutralReply, String> {
+    start_request_with_credentials(state, project, request, caller, from_start_delivery, None)
+}
+
+fn start_request_with_credentials(
+    state: &Arc<AppState>,
+    project: &str,
+    request: super::neutral::NeutralStartRequest,
+    caller: Option<super::NativeCaller>,
+    from_start_delivery: bool,
+    credential_reference: Option<&str>,
+) -> Result<NeutralReply, String> {
     if request.publication.project != project {
         return Err(crate::workflows::neutral_api::refusal::PUBLICATION_FOREIGN_PROJECT.into());
     }
+    state
+        .workflow_runtime
+        .factory_credentials
+        .admit(credential_reference, &request)?;
     let owner = state.workflow_runtime.neutral_owner()?;
     let _start = owner.neutral_start_lock.lock();
     let host = state.workflow_runtime.neutral_catalog_host()?;
@@ -266,8 +308,13 @@ fn start_request(
                 host.bind_run(&owner.store, &run.id, context)?;
             }
         }
+        state
+            .workflow_runtime
+            .factory_credentials
+            .bind(credential_reference, &request, &run.id)?;
         state.workflow_runtime.wake(&run.id);
-        return inspect(&owner.store, project, &run.id, 0, 500).map(NeutralReply::Inspection);
+        return inspect(state, &owner.store, project, &run.id, 0, 500)
+            .map(NeutralReply::Inspection);
     }
     let is_delivery_key = request
         .request_id
@@ -300,8 +347,12 @@ fn start_request(
     if let Some(context) = context {
         host.bind_run(&owner.store, &run.id, context)?;
     }
+    state
+        .workflow_runtime
+        .factory_credentials
+        .bind(credential_reference, &request, &run.id)?;
     state.workflow_runtime.wake(&run.id);
-    inspect(&owner.store, project, &run.id, 0, 500).map(NeutralReply::Inspection)
+    inspect(state, &owner.store, project, &run.id, 0, 500).map(NeutralReply::Inspection)
 }
 
 fn delivery_prefix(story: &str) -> Result<String, String> {
@@ -398,11 +449,7 @@ fn start_delivery(
             )]
             .into(),
         ),
-        limits: super::neutral::NeutralLimits {
-            max_activations: 200,
-            max_concurrency: 1,
-            max_duration_ms: 86_400_000,
-        },
+        limits: super::plan_delivery::limits(),
     };
     start_request(state, project, request, caller, true)
 }
@@ -431,7 +478,7 @@ fn start_pr_review(
     let registry = host.registry();
     let catalog = workflows.build_project_catalog(project, &installed, &registry)?;
     let handlers = registry.available_handlers();
-    let request = tokio::runtime::Handle::current().block_on(async {
+    let (request, event) = tokio::runtime::Handle::current().block_on(async {
         let api = crate::github_pr_api::RepoApi::resolve(
             state,
             project,
@@ -449,12 +496,35 @@ fn start_pr_review(
                 api.account.host.as_str()
             ));
         }
-        pr::start_request(
+        pr::start_intent(
             &api, &workflows, &catalog, &handlers, project, &binding, &pull,
         )
         .await
     })?;
-    start_request(state, project, request, caller, false)
+    let owner = state.workflow_runtime.neutral_owner()?;
+    let _admission = owner.neutral_trigger_lock.lock();
+    let intent = owner
+        .store
+        .reserve_trigger(project, &binding.draft.id, event, request, "")?;
+    let reply = match start_request(state, project, intent.request.clone(), caller, false) {
+        Ok(reply) => reply,
+        Err(error) => {
+            // A same-head poll intent returned by reservation keeps its own admission.
+            if intent.event.event == "manual" {
+                owner.store.supersede_trigger(&intent.receipt)?;
+            }
+            return Err(error);
+        }
+    };
+    let run = owner
+        .store
+        .neutral_start_receipt(
+            &intent.request,
+            &crate::workflows::catalog::content_digest(&intent.request)?,
+        )?
+        .ok_or("manual PR review start receipt missing")?;
+    owner.store.trigger_started(&intent, &run.id)?;
+    Ok(reply)
 }
 
 /// The delivery runs of one story, newest first. `bound` is false for a

@@ -179,6 +179,7 @@ async fn native_github_live_sandbox_publication() {
         commit: commit.clone(),
         tree,
         action: GitHubAction::PushBranch {
+            pr: None,
             branch: branch.clone(),
         },
     };

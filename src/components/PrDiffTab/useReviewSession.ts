@@ -19,6 +19,8 @@ export interface ReviewSession {
 	headMoved: Accessor<boolean>;
 	loading: Accessor<boolean>;
 	error: Accessor<string | null>;
+	/** Time of the last successful thread read; null before the first. */
+	readAt: Accessor<number | null>;
 	/** Threads with a mutation in flight. Each thread has its own slot. */
 	busyThreads: Accessor<ReadonlySet<string>>;
 	submitting: Accessor<boolean>;
@@ -51,6 +53,7 @@ export function createReviewSession(
 	const [headMoved, setHeadMoved] = createSignal(false);
 	const [loading, setLoading] = createSignal(false);
 	const [error, setError] = createSignal<string | null>(null);
+	const [readAt, setReadAt] = createSignal<number | null>(null);
 	const [busyThreads, setBusyThreads] = createSignal<ReadonlySet<string>>(new Set());
 	const [submitting, setSubmitting] = createSignal(false);
 	let nextDraft = 0;
@@ -79,6 +82,7 @@ export function createReviewSession(
 			} while (after);
 			if (started !== generation) return; // reset() superseded this read
 			setThreads(all);
+			setReadAt(Date.now());
 			if (headSha() === null) {
 				setHeadSha(head);
 				onPin?.(head);
@@ -132,6 +136,7 @@ export function createReviewSession(
 		headMoved,
 		loading,
 		error,
+		readAt,
 		busyThreads,
 		submitting,
 		refresh,

@@ -1,20 +1,20 @@
 //! Account IPC/HTTP parity: one write-only request and one presence-only reply.
-use super::guards::{Authenticated, require_local_or_auth};
+use super::guards::CallerAuthority;
 use crate::accounts::AccountAction;
 use crate::state::AppState;
-use axum::extract::{ConnectInfo, State};
+use axum::Json;
+use axum::extract::State;
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json};
+#[cfg(test)]
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 pub(super) async fn action(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(request): Json<AccountAction>,
 ) -> Response {
-    if let Err(response) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(response) = caller.require_owner() {
         return response.into_response();
     }
     super::json_result(crate::accounts::execute(&state, request).await)
@@ -23,11 +23,10 @@ pub(super) async fn action(
 /// Metadata-only launch is HTTP-safe; bootstrap and entry remain native-only.
 pub(super) async fn secret_form(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(request): Json<crate::secrets::account_sink::Request>,
 ) -> Response {
-    if let Err(response) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(response) = caller.require_owner() {
         return response.into_response();
     }
     crate::secrets::forms::private_response(super::json_result(

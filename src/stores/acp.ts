@@ -11,11 +11,16 @@ import type {
 	AcpSessionConfigOption,
 	AcpSessionId,
 	AcpStreamFrame,
+	AcpSuggestedReplyReceipt,
 } from "../types/acp";
 
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
+
+export type AcpAnsweredRequest = Extract<AcpClientEvent, { kind: "permissionSettled" | "elicitationSettled" }> & {
+	sessionId: AcpSessionId | null;
+};
 
 export interface AcpTurnOutcome {
 	turnId: string;
@@ -42,6 +47,7 @@ interface AcpConnectionEntry {
 	 * holds, this is what was read.
 	 */
 	cursor: number;
+	suggestions: Record<string, AcpSuggestedReplyReceipt[]>;
 	interactions: AcpPendingInteraction[];
 	/**
 	 * Requests this window saw settled, newest last.
@@ -51,7 +57,7 @@ interface AcpConnectionEntry {
 	 * nothing would ever take the answered question away again: a settled id is
 	 * never admitted back.
 	 */
-	settled: AcpHostRequestId[];
+	settled: AcpAnsweredRequest[];
 	/**
 	 * The journal no longer holds the sequence asked for.
 	 *
@@ -85,12 +91,24 @@ const [state, setState] = createStore<AcpState>({ connections: {} });
 const SETTLED_RETAINED = 256;
 
 function admissible(entry: AcpConnectionEntry, requestId: AcpHostRequestId): boolean {
-	return !entry.settled.includes(requestId) && !entry.interactions.some((i) => i.requestId === requestId);
+	return (
+		!entry.settled.some((event) => event.requestId === requestId) &&
+		!entry.interactions.some((i) => i.requestId === requestId)
+	);
 }
 
 function reduceEvent(entry: AcpConnectionEntry, frame: Extract<AcpStreamFrame, { kind: "event" }>): void {
 	const event = frame.event;
 	switch (event.kind) {
+		case "promptAccepted": {
+			if (!frame.sessionId || !event.suggestedReply) break;
+			const held = (entry.suggestions[frame.sessionId] ??= []);
+			if (!held.some((choice) => choice.offerId === event.suggestedReply?.offerId)) {
+				held.push(event.suggestedReply);
+				if (held.length > SETTLED_RETAINED) held.shift();
+			}
+			break;
+		}
 		case "connectionState":
 			entry.snapshot.state = event.state;
 			break;
@@ -172,8 +190,8 @@ function reduceEvent(entry: AcpConnectionEntry, frame: Extract<AcpStreamFrame, {
 			// Whoever answered it, the question is gone. This window is not
 			// necessarily the one that answered.
 			entry.interactions = entry.interactions.filter((i) => i.requestId !== event.requestId);
-			if (!entry.settled.includes(event.requestId)) {
-				entry.settled.push(event.requestId);
+			if (!entry.settled.some((receipt) => receipt.requestId === event.requestId)) {
+				entry.settled.push({ ...event, sessionId: frame.sessionId });
 				if (entry.settled.length > SETTLED_RETAINED) entry.settled.shift();
 			}
 			break;
@@ -240,6 +258,7 @@ export const acpStore = {
 					snapshot,
 					outcomes: {},
 					cursor: 0,
+					suggestions: {},
 					interactions: [],
 					settled: [],
 					gap: null,
@@ -265,7 +284,10 @@ export const acpStore = {
 		setState(
 			produce((s: AcpState) => {
 				const entry = s.connections[connectionId];
-				if (entry) entry.interactions = interactions.filter((i) => !entry.settled.includes(i.requestId));
+				if (entry)
+					entry.interactions = interactions.filter(
+						(i) => !entry.settled.some((event) => event.requestId === i.requestId),
+					);
 			}),
 		);
 	},
@@ -429,6 +451,26 @@ export const acpStore = {
 
 	interactions(connectionId: AcpConnectionId): AcpPendingInteraction[] {
 		return state.connections[connectionId]?.interactions ?? [];
+	},
+
+	suggestedReply(
+		connectionId: AcpConnectionId,
+		sessionId: AcpSessionId,
+		id: string,
+	): AcpSuggestedReplyReceipt | undefined {
+		return state.connections[connectionId]?.suggestions[sessionId]?.find((choice) => choice.offerId === id);
+	},
+
+	interventionReceipts(connectionId: AcpConnectionId, sessionId: AcpSessionId): AcpAnsweredRequest[] {
+		return (
+			state.connections[connectionId]?.settled.filter(
+				(event) => event.sessionId === sessionId && event.receipt?.intervention,
+			) ?? []
+		);
+	},
+
+	answeredRequest(connectionId: AcpConnectionId, requestId: AcpHostRequestId): AcpAnsweredRequest | undefined {
+		return state.connections[connectionId]?.settled.find((event) => event.requestId === requestId);
 	},
 
 	interaction(connectionId: AcpConnectionId, requestId: string): AcpPendingInteraction | null {

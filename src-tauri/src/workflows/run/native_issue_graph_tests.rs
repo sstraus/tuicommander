@@ -307,6 +307,7 @@ async fn native_issue_graph_joins_exact_preparation_created_story_and_returned_p
             max_activations: 40,
             max_concurrency: 1,
             max_duration_ms: 600000,
+            effect_quotas: Default::default(),
         },
     };
     let run = f
@@ -387,7 +388,7 @@ async fn native_issue_graph_joins_exact_preparation_created_story_and_returned_p
             &f,
             &cohort_effect,
             "ok",
-            super::native_cohort::created_receipt(&cohort),
+            super::native_cohort::created_receipt(&cohort, 1),
         ),
     );
     let (activity, attempt) = run.pending_invocations().into_iter().next().unwrap();

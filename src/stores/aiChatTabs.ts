@@ -116,14 +116,15 @@ export const aiChatTabs = {
 	replace(root: string, session: string): void {
 		save(root, { ids: [session], active: session });
 	},
-	close(root: string, session: string): string | null {
+	close(root: string, session: string): { active: string | null; closed: boolean } {
 		const current = byRoot()[root];
-		if (!current || current.ids.length < 2 || !current.ids.includes(session)) return current?.active ?? null;
+		if (!current || current.ids.length < 2 || !current.ids.includes(session))
+			return { active: current?.active ?? null, closed: false };
 		const index = current.ids.indexOf(session);
 		const ids = current.ids.filter((id) => id !== session);
 		const active = current.active === session ? ids[Math.max(0, index - 1)] : current.active;
 		save(root, { ids, active });
-		return active;
+		return { active, closed: true };
 	},
 	/** A deleted conversation cannot remain as the last open tab. */
 	remove(root: string, session: string): string | null {

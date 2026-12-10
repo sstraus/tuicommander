@@ -6,13 +6,14 @@ vi.mock("../../../transport", () => ({ rpc: vi.fn() }));
 
 import { UpstreamMcpPanel } from "../../../components/SettingsPanel/tabs/services/UpstreamMcpPanel";
 import { rpc } from "../../../transport";
+import { recordedIpcReply } from "../../mocks/tauri";
 
 describe("UpstreamMcpPanel lifecycle", () => {
 	beforeEach(() => {
 		vi.useFakeTimers();
 		vi.mocked(rpc).mockImplementation((command: string) => {
-			if (command === "load_mcp_upstreams") return Promise.resolve({ servers: [] });
-			if (command === "get_mcp_upstream_status") return Promise.resolve({ upstreams: [] });
+			if (command === "load_mcp_upstreams") return Promise.resolve(recordedIpcReply(command));
+			if (command === "get_mcp_upstream_status") return Promise.resolve(recordedIpcReply(command));
 			return Promise.resolve(undefined);
 		});
 	});
@@ -106,7 +107,7 @@ describe("UpstreamMcpPanel lifecycle", () => {
 						},
 					],
 				});
-			if (command === "get_mcp_upstream_status") return Promise.resolve({ upstreams: [] });
+			if (command === "get_mcp_upstream_status") return Promise.resolve(recordedIpcReply(command));
 			return Promise.resolve(undefined);
 		});
 		const view = render(() => <UpstreamMcpPanel />);
@@ -234,7 +235,7 @@ describe("UpstreamMcpPanel lifecycle", () => {
 		};
 		vi.mocked(rpc).mockImplementation(async (command, args) => {
 			if (command === "load_mcp_upstreams") return { servers: [server] };
-			if (command === "get_mcp_upstream_status") return { upstreams: [] };
+			if (command === "get_mcp_upstream_status") return recordedIpcReply(command);
 			if (command === "save_mcp_upstreams") {
 				const config = structuredClone((args as { config: { servers: Array<typeof server> } }).config);
 				if (peerChanged) config.servers[0].timeout_secs = 99;

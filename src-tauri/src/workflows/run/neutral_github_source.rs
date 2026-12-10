@@ -33,7 +33,6 @@ impl RunStore {
         kind: GithubResource,
     ) -> Result<Vec<i64>, String> {
         let conn = self.trigger_connection()?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS neutral_github_sources(resource TEXT PRIMARY KEY,document TEXT NOT NULL);").map_err(|e|e.to_string())?;
         let mut query = conn
             .prepare("SELECT document FROM neutral_github_sources")
             .map_err(|e| e.to_string())?;
@@ -109,7 +108,6 @@ impl RunStore {
         include_unavailable: bool,
     ) -> Result<Vec<TriggerEvent>, String> {
         let conn = self.trigger_connection()?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS neutral_github_sources(resource TEXT PRIMARY KEY,document TEXT NOT NULL);").map_err(|e|e.to_string())?;
         let mut query = conn
             .prepare("SELECT document FROM neutral_github_sources ORDER BY resource")
             .map_err(|e| e.to_string())?;
@@ -190,7 +188,6 @@ impl RunStore {
         kind: GithubResource,
     ) -> Result<Vec<SourceState>, String> {
         let conn = self.trigger_connection()?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS neutral_github_sources(resource TEXT PRIMARY KEY,document TEXT NOT NULL);").map_err(|e|e.to_string())?;
         let mut query = conn
             .prepare("SELECT document FROM neutral_github_sources ORDER BY resource")
             .map_err(|e| e.to_string())?;
@@ -247,6 +244,8 @@ impl RunStore {
                 )
                 .map_err(|e| e.to_string())?;
         }
+        conn.execute("DELETE FROM neutral_trigger_self_heads WHERE resource NOT IN (SELECT resource FROM neutral_github_sources)", [])
+            .map_err(|e| e.to_string())?;
         Ok(deleted)
     }
 
@@ -296,7 +295,6 @@ impl RunStore {
             .collect();
         let resource = snapshot.resource()?;
         let mut conn = self.trigger_connection()?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS neutral_github_sources(resource TEXT PRIMARY KEY,document TEXT NOT NULL);").map_err(|e|e.to_string())?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
@@ -308,7 +306,7 @@ impl RunStore {
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let old: Option<SourceState> = old
+        let mut old: Option<SourceState> = old
             .map(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
             .transpose()?;
         let clock = |s: &GithubSnapshot| {
@@ -319,6 +317,21 @@ impl RunStore {
         {
             return Ok(Vec::new());
         }
+        // Enrich only the same provider observation. A newer observation may
+        // contain a retarget whose old ref is unknown, so invalidate it normally.
+        let enriched = if let Some(old) = &mut old
+            && snapshot.kind == GithubResource::PullRequest
+            && old.snapshot.base_ref.is_none()
+            && old.snapshot.updated_at == snapshot.updated_at
+            && old.snapshot.open == snapshot.open
+            && old.snapshot.head == snapshot.head
+            && old.snapshot.base == snapshot.base
+        {
+            old.snapshot.base_ref = snapshot.base_ref.clone();
+            true
+        } else {
+            false
+        };
         let changed = old
             .as_ref()
             .is_none_or(|old| relevant(&old.snapshot) != relevant(&snapshot));
@@ -326,6 +339,7 @@ impl RunStore {
         let self_write = old
             .as_ref()
             .map(|old| (old.epoch, labels_only_added(&old.snapshot, &snapshot)));
+        let previous = old.as_ref().map(|old| (old.epoch, old.snapshot.clone()));
         let state = if changed {
             let epoch = old.as_ref().map_or(Ok(1), |s| {
                 s.epoch.checked_add(1).ok_or("GitHub generation exhausted")
@@ -337,7 +351,9 @@ impl RunStore {
                 } else if old.as_ref().is_some_and(|s| match snapshot.kind {
                     GithubResource::Issue => s.snapshot.material_digest != snapshot.material_digest,
                     GithubResource::PullRequest => {
-                        s.snapshot.head != snapshot.head || s.snapshot.base != snapshot.base
+                        s.snapshot.head != snapshot.head
+                            || s.snapshot.base != snapshot.base
+                            || s.snapshot.base_ref != snapshot.base_ref
                     }
                 }) {
                     actions.push(("updated", None));
@@ -384,7 +400,7 @@ impl RunStore {
                 })
                 .collect();
             SourceState {
-                snapshot,
+                snapshot: snapshot.clone(),
                 epoch,
                 events,
                 unavailable: false,
@@ -394,14 +410,23 @@ impl RunStore {
         } else {
             let mut old = old.ok_or("GitHub source state missing")?;
             // Re-observing the same state writes nothing.
-            if !old.unavailable && old.snapshot.updated_at == snapshot.updated_at {
+            if !enriched && !old.unavailable && old.snapshot.updated_at == snapshot.updated_at {
                 return Ok(Vec::new());
             }
-            old.snapshot.updated_at = snapshot.updated_at;
+            old.snapshot.updated_at = snapshot.updated_at.clone();
             old.unavailable = false;
             old.unavailable_since = None;
             old
         };
+        if changed && let Some((epoch, previous)) = &previous {
+            super::neutral_pr_self_events::record(
+                &tx,
+                previous,
+                &snapshot,
+                &epoch.to_string(),
+                &state.epoch.to_string(),
+            )?;
+        }
         if changed && let Some((base, added)) = &self_write {
             super::neutral_trigger_store::record_self_events(
                 &tx,
@@ -436,7 +461,7 @@ fn labels_only_added(
 fn relevant(s: &GithubSnapshot) -> serde_json::Value {
     match s.kind {
         GithubResource::Issue => serde_json::json!([s.open, s.material_digest, s.labels]),
-        GithubResource::PullRequest => serde_json::json!([s.open, s.head, s.base]),
+        GithubResource::PullRequest => serde_json::json!([s.open, s.head, s.base, s.base_ref]),
     }
 }
 impl WorkflowRuntime {

@@ -21,7 +21,14 @@ const errorMessage = (cause: unknown) =>
 	cause instanceof HttpRpcError ? cause.detail : cause instanceof Error ? cause.message : String(cause);
 
 /** Mounted with a story key so drafts and pending replies never cross subjects. */
-export function StoryNotes(props: { project: string; storyId: string; revision: number; busy: boolean }) {
+export function StoryNotes(props: {
+	project: string;
+	connectionId?: string | null;
+	storyId: string;
+	revision: number;
+	busy: boolean;
+}) {
+	const ownerArgs = props.connectionId === undefined ? ([] as const) : ([props.connectionId] as const);
 	const [draft, setDraft] = createSignal("");
 	const [saving, setSaving] = createSignal(false);
 	const [saveError, setSaveError] = createSignal("");
@@ -31,10 +38,14 @@ export function StoryNotes(props: { project: string; storyId: string; revision: 
 		disposed = true;
 	});
 	const call = (action: Record<string, unknown>) =>
-		invoke<{ type: "notes"; value: StoryNote[] } | { type: "note"; value: StoryNote }>("story_action_command", {
-			project: props.project,
-			action,
-		});
+		invoke<{ type: "notes"; value: StoryNote[] } | { type: "note"; value: StoryNote }>(
+			"story_action_command",
+			{
+				project: props.project,
+				action,
+			},
+			...ownerArgs,
+		);
 	const [result, { refetch }] = createResource(async () => {
 		try {
 			const reply = await call({ action: "list_notes", story_id: props.storyId });

@@ -10,7 +10,7 @@ use super::neutral_admission::HostRegistry;
 use super::neutral_publication::{
     NeutralPublication, PublicationPin, PublicationRef, check_subflow_interface,
 };
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS reusable_operations (
@@ -155,28 +155,6 @@ impl WorkflowStore {
     }
 
     /// Load an exact version for registration in a host-built project catalog.
-    /// The caller does not get native registration or dispatch authority.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "exact single-version read; tests only")
-    )]
-    pub(crate) fn get_reusable_operation(
-        &self,
-        project: &str,
-        id: &DescriptorId,
-        catalog: &WorkflowCatalog,
-        registry: &HostRegistry<'_>,
-    ) -> Result<ActivityDescriptor, String> {
-        let row: Option<(String, String)> = self.connect()?.query_row(
-            "SELECT document,sha256 FROM reusable_operations WHERE project=?1 AND namespace=?2 AND name=?3 AND version=?4",
-            params![project, id.namespace, id.name, id.version], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(|e| format!("read reusable operation: {e}"))?;
-        let (document, digest) = row.ok_or("reusable operation not found")?;
-        let descriptor = decode_operation(project, id, &document, &digest)?;
-        self.check_reusable_operation(project, &descriptor, catalog, registry)?;
-        Ok(descriptor)
-    }
-
     /// Build one backend-owned project catalog. Register all verified rows before
     /// resolving subflow targets, so dependency order is not lexicographic order.
     /// Host entries are never replaced, even by byte-identical stored entries.

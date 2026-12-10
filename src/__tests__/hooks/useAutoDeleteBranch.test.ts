@@ -384,11 +384,17 @@ describe("useAutoDeleteBranch", () => {
 		);
 		vi.useFakeTimers();
 		const dispose = setup();
-		getCapturedCallback()("/repo1", "feature/x", 42, "merged");
-		await vi.advanceTimersByTimeAsync(0);
-		expect(deleteCalls()).toHaveLength(0);
-		dispose?.();
-		vi.useRealTimers();
+		try {
+			getCapturedCallback()("/repo1", "feature/x", 42, "merged");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(deleteCalls()).toHaveLength(0);
+			expect(mockSetStatusInfo).toHaveBeenCalledWith(
+				"Kept 'feature/x': completion proof cannot bind the checkout state",
+			);
+		} finally {
+			dispose?.();
+			vi.useRealTimers();
+		}
 	});
 
 	// catches: marking processed before the async cleanup, so one failed delete is never retried.

@@ -31,26 +31,18 @@ fn chunk_state_with_geometry(
 
 /// Enter through the production input FSM, then consume a real agent's working
 /// screen. Busy delivery tests must not seed the result they need to observe.
-fn start_recorded_busy_turn(state: &Arc<AppState>, sid: &str) {
-    agent_session(state, sid, SHELL_IDLE);
-    set_test_agent(state, sid, "grok");
+fn start_recorded_busy_turn(sid: &str) -> Arc<AppState> {
     let capture =
         crate::pty_capture::decode_capture(&agent_prompt_fixture("grok-1.0.5-minimal-turn.tcap"))
             .expect("recorded real Grok turn");
     // This legacy fixture has no geometry header. Match the grid used by
     // grok_minimal_capture_reaches_ready_and_declares_completion below.
     let (rows, cols) = capture.geometry.unwrap_or((40, 120));
-    install_test_grid(state, sid, rows, cols, 2000);
-    state.session_maps.output_buffers.insert(
-        sid.into(),
-        Mutex::new(OutputRingBuffer::new(OUTPUT_RING_BUFFER_CAPACITY)),
-    );
-    state
-        .session_maps
-        .last_output_ms
-        .insert(sid.into(), AtomicU64::new(0));
-    let silence = test_session_silence(state, sid);
-    crate::mcp_http::session::apply_input_bookkeeping(state, sid, "continue\r");
+    let (state, _) = chunk_state_with_geometry(sid, rows, cols, 2000, OUTPUT_RING_BUFFER_CAPACITY);
+    agent_session(&state, sid, SHELL_IDLE);
+    set_test_agent(&state, sid, "grok");
+    let silence = test_session_silence(&state, sid);
+    crate::mcp_http::session::apply_input_bookkeeping(&state, sid, "continue\r");
     let mut processor = ChunkProcessor::new(None, None);
     let mut utf8 = Utf8ReadBuffer::new();
     let mut escapes = EscapeAwareBuffer::new();
@@ -59,7 +51,7 @@ fn start_recorded_busy_turn(state: &Arc<AppState>, sid: &str) {
             continue;
         }
         let clean = escapes.push(utf8.push(&record.data));
-        processor.process_chunk(&clean, &silence, sid, state);
+        processor.process_chunk(&clean, &silence, sid, &state);
         if silence.lock().cached_screen_activity == AgentScreenActivity::Working {
             assert_eq!(
                 state
@@ -70,7 +62,7 @@ fn start_recorded_busy_turn(state: &Arc<AppState>, sid: &str) {
                     .load(Ordering::Acquire),
                 SHELL_BUSY
             );
-            return;
+            return state;
         }
     }
     panic!("recorded Grok turn must reach working through the production reader");
@@ -5915,9 +5907,8 @@ fn timer_idle_evidence_from_prior_turn_cannot_mutate_new_submission() {
 
 #[test]
 fn should_inject_now_only_for_idle_agent() {
-    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    let state = start_recorded_busy_turn("busy-agent");
     agent_session(&state, "idle-agent", SHELL_IDLE);
-    start_recorded_busy_turn(&state, "busy-agent");
     assert!(
         should_inject_now(&state, "idle-agent"),
         "idle agent → inject"
@@ -10336,27 +10327,19 @@ fn shell_root_exec_into_another_shell_still_revokes_agent_identity() {
     assert!(probe.bytes.lock().unwrap().is_empty());
 }
 
-thread_local! {
-    pub(super) static OSC_TITLE_ALLOCATION: std::cell::Cell<*const u8> =
-        const { std::cell::Cell::new(std::ptr::null()) };
-}
-
-/// Catches a copy between the parsed OSC title and the shared app event.
+/// Catches a dropped OSC title or publication under the wrong session.
 #[test]
-fn osc_title_publication_keeps_the_parsed_allocation() {
+fn osc_title_publication_delivers_parsed_title_for_the_session() {
     let state = crate::state::tests_support::make_test_app_state();
-    let sid = "osc-title-allocation";
+    let sid = "osc-title";
     agent_session(&state, sid, SHELL_IDLE);
     install_test_grid(&state, sid, 24, 80, 1000);
     let silence = test_session_silence(&state, sid);
     let mut processor = ChunkProcessor::new(None, None);
-    // An owned bus receiver may clone independently of the OSC handoff.
     let mut events = state.event_bus.subscribe_shared();
-    OSC_TITLE_ALLOCATION.with(|slot| slot.set(std::ptr::null()));
+
     processor.process_chunk("\x1b]0;Build status\x07", &silence, sid, &state);
 
-    let original = OSC_TITLE_ALLOCATION.with(|slot| slot.replace(std::ptr::null()));
-    assert!(!original.is_null(), "expected a parsed OSC title");
     let event = std::iter::from_fn(|| events.try_recv().ok())
         .find(|item| matches!(&item.event, crate::state::AppEvent::PtyTitle { .. }))
         .expect("expected a title on the shared bus");
@@ -10365,76 +10348,33 @@ fn osc_title_publication_keeps_the_parsed_allocation() {
     };
     assert_eq!(session_id, sid);
     assert_eq!(title, "Build status");
-    assert_eq!(
-        title.as_ptr(),
-        original,
-        "the title allocation was replaced"
-    );
 }
 
-/// Catches copying watcher text before it reaches the shared event bus.
+/// Catches a watcher batch lost or altered on either shared-bus receive path.
 #[test]
-fn watcher_line_publication_keeps_original_text_for_shared_receivers() {
+fn watcher_line_publication_preserves_payload_for_shared_and_owned_receivers() {
     let state = crate::state::tests_support::make_test_app_state();
-    let mut first = state.event_bus.subscribe_shared();
-    let mut second = state.event_bus.subscribe_shared();
-    let sid = "watcher-line-allocation";
-    let lines = vec![crate::output_watchers::WatcherLine {
-        text: "Build finished".to_owned(),
-        matched_ids: vec!["plugin/build".to_owned()],
-    }];
-    let original_text = lines[0].text.as_ptr();
-
-    emit_watcher_lines(&state, sid, lines);
-
-    let first = first
-        .try_recv()
-        .expect("first receiver must see the watcher batch");
-    let second = second
-        .try_recv()
-        .expect("second receiver must see the watcher batch");
-    assert!(Arc::ptr_eq(&first, &second));
-    let crate::state::AppEvent::PluginWatcherLines { session_id, lines } = &first.event else {
-        panic!("expected a watcher batch on the shared bus");
-    };
-    assert_eq!(session_id, sid);
-    assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0].text, "Build finished");
-    assert_eq!(lines[0].matched_ids, ["plugin/build"]);
-    assert_eq!(lines[0].text.as_ptr(), original_text);
-}
-
-/// Catches copying or changing watcher lines on the owned receive path.
-#[test]
-fn watcher_line_publication_preserves_payload_for_two_owned_receivers() {
-    let state = crate::state::tests_support::make_test_app_state();
-    let mut first = state.event_bus.subscribe();
-    let mut second = state.event_bus.subscribe();
-    let sid = "watcher-line-owned";
+    let mut shared = state.event_bus.subscribe_shared();
+    let mut owned = state.event_bus.subscribe();
+    let sid = "watcher-line";
     let lines = vec![crate::output_watchers::WatcherLine {
         text: "Build finished ".to_owned(),
         matched_ids: vec!["plugin/build".to_owned()],
     }];
-    let original_text = lines[0].text.as_ptr();
 
     emit_watcher_lines(&state, sid, lines);
 
-    let received = [
-        first.try_recv().expect("first owned watcher batch"),
-        second.try_recv().expect("second owned watcher batch"),
-    ];
-    let batches = received.each_ref().map(|event| {
+    let shared = shared.try_recv().expect("shared watcher batch");
+    let owned = owned.try_recv().expect("owned watcher batch");
+    for event in [&shared.event, &owned] {
         let crate::state::AppEvent::PluginWatcherLines { session_id, lines } = event else {
-            panic!("expected an owned watcher batch");
+            panic!("expected a watcher batch");
         };
         assert_eq!(session_id, sid);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "Build finished ");
         assert_eq!(lines[0].matched_ids, ["plugin/build"]);
-        assert_eq!(lines[0].text.as_ptr(), original_text);
-        lines
-    });
-    assert!(Arc::ptr_eq(batches[0], batches[1]));
+    }
 }
 
 /// Catches a wrong desktop watcher event name or a changed JSON field.

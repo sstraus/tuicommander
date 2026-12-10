@@ -43,10 +43,10 @@ function loadEditorWrapPrefs(): { text: boolean; code: boolean } {
 	return { text: true, code: false };
 }
 
-export const SIDEBAR_MAX_WIDTH = 500;
 export const SIDEBAR_DEFAULT_WIDTH = settingsCatalogue.fields["preferences.sidebar_width"].default;
-/** The default is also the floor: the sidebar never gets narrower than it opens. */
-export const SIDEBAR_MIN_WIDTH = SIDEBAR_DEFAULT_WIDTH;
+/** The schema range owns both bounds; the minimum equals the default, so the sidebar never gets narrower than it opens. */
+export const SIDEBAR_MIN_WIDTH = settingsCatalogue.fields["preferences.sidebar_width"].schema.minimum;
+export const SIDEBAR_MAX_WIDTH = settingsCatalogue.fields["preferences.sidebar_width"].schema.maximum;
 
 const SETTINGS_NAV_DEFAULT_WIDTH = settingsCatalogue.fields["preferences.settings_nav_width"].default;
 
@@ -54,7 +54,7 @@ const SETTINGS_NAV_DEFAULT_WIDTH = settingsCatalogue.fields["preferences.setting
 const SAVE_DEBOUNCE_MS = 500;
 
 /** Git panel tab names */
-export type GitPanelTab = "changes" | "log" | "stashes" | "branches";
+export type GitPanelTab = "changes" | "log" | "stashes" | "branches" | "pr";
 
 /** Diff viewer display mode */
 export type DiffViewMode = "split" | "unified" | "scroll";
@@ -527,6 +527,11 @@ function createUIStore() {
 
 		isDetached(panelId: string): boolean {
 			return panelId in state.detachedPanels;
+		},
+
+		/** True while a right-side panel other than the git panel is open. */
+		isOtherPanelOpen(): boolean {
+			return exclusivePanels.some((key) => key !== "gitPanelVisible" && state[key]);
 		},
 
 		/** Collapsed flag for a GitHub panel section, or undefined when the user

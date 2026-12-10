@@ -30,6 +30,7 @@ use dashmap::DashMap;
 use futures_util::StreamExt;
 
 use crate::AppState;
+use crate::boss_attention::{AttentionItem, AttentionKind, BossAttention};
 use crate::mcp_http::types::SessionInfo;
 use crate::sse::{Decoder, Frame};
 use crate::state::AppEvent;
@@ -64,6 +65,121 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 #[derive(Default)]
 pub(crate) struct RemoteSessions {
     by_connection: DashMap<String, HashMap<String, SessionInfo>>,
+    manual_checks: DashMap<String, ManualChecks>,
+}
+
+#[derive(Default, PartialEq)]
+struct ManualChecks {
+    items: Vec<AttentionItem>,
+    warning: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct OwnerAttention {
+    items: Vec<AttentionItem>,
+    warnings: Vec<String>,
+}
+
+pub(crate) fn add_manual_checks(state: &AppState, result: &mut BossAttention) {
+    for owner in &state.remote_sessions.manual_checks {
+        result.items.extend(owner.items.iter().cloned());
+        let offline = state.remote.base_url(owner.key()).is_none();
+        if let Some(reason) = if offline {
+            Some("connection unavailable")
+        } else {
+            owner.warning.as_deref()
+        } {
+            result
+                .warnings
+                .push(format!("Remote manual checks ({}): {reason}", owner.key()));
+        }
+    }
+    result.warnings.sort();
+}
+
+pub(crate) fn forget_manual_checks(state: &AppState, connection_id: &str) {
+    if state
+        .remote_sessions
+        .manual_checks
+        .remove(connection_id)
+        .is_some()
+    {
+        republish(
+            state,
+            connection_id,
+            "boss-attention-changed",
+            serde_json::json!({}),
+        );
+    }
+}
+
+async fn refresh_manual_checks(
+    state: &AppState,
+    client: &reqwest::Client,
+    connection_id: &str,
+    base_url: &str,
+    token: Option<&str>,
+) {
+    // Query only the owning daemon, never its mirror, even in a hub cycle.
+    let read = async {
+        let response = daemon_read(client, base_url, "/agents/attention?local_only=true", token)
+            .timeout(SEED_TIMEOUT)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.without_url().to_string())?;
+        response
+            .json::<OwnerAttention>()
+            .await
+            .map_err(|e| e.without_url().to_string())
+    }
+    .await;
+    if state.remote.base_url(connection_id).as_deref() != Some(base_url) {
+        return;
+    }
+    let mut entry = state
+        .remote_sessions
+        .manual_checks
+        .entry(connection_id.to_owned())
+        .or_default();
+    let next = match read {
+        Ok(reply) if reply.warnings.is_empty() => {
+            let mut items: Vec<_> = reply
+                .items
+                .into_iter()
+                .filter(|item| {
+                    item.kind == AttentionKind::ManualCheck && item.connection_id.is_none()
+                })
+                .collect();
+            // Length prefix keeps the key unambiguous even if connection ids contain colons.
+            for item in &mut items {
+                item.id = format!("remote:{}:{connection_id}:{}", connection_id.len(), item.id);
+                item.connection_id = Some(connection_id.to_owned());
+            }
+            ManualChecks {
+                items,
+                warning: None,
+            }
+        }
+        Ok(_) => ManualChecks {
+            items: entry.items.clone(),
+            warning: Some("owner returned an incomplete snapshot".into()),
+        },
+        Err(error) => ManualChecks {
+            items: entry.items.clone(),
+            warning: Some(error),
+        },
+    };
+    if next != *entry {
+        *entry = next;
+        drop(entry);
+        republish(
+            state,
+            connection_id,
+            "boss-attention-changed",
+            serde_json::json!({}),
+        );
+    }
 }
 
 /// Every mirrored session, as session-list rows.
@@ -136,21 +252,30 @@ pub(crate) fn store_seed_for_test(state: &AppState, connection_id: &str, rows: V
     store_seed(state, connection_id, rows);
 }
 
-/// Read the daemon's session list.
-async fn seed(
+fn daemon_read(
     client: &reqwest::Client,
     base_url: &str,
+    path: &str,
     token: Option<&str>,
-) -> Result<Vec<SessionInfo>, String> {
-    let url = format!("{}/sessions", base_url.trim_end_matches('/'));
-    let mut request = client.get(&url).timeout(SEED_TIMEOUT);
+) -> reqwest::RequestBuilder {
+    let mut request = client.get(format!("{}{path}", base_url.trim_end_matches('/')));
     if let Some(token) = token {
         request = request.header(
             reqwest::header::COOKIE,
             format!("{}={token}", crate::mcp_http::auth::SESSION_COOKIE),
         );
     }
-    let response = request
+    request
+}
+
+/// Read the daemon's session list.
+async fn seed(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+) -> Result<Vec<SessionInfo>, String> {
+    let response = daemon_read(client, base_url, "/sessions", token)
+        .timeout(SEED_TIMEOUT)
         .send()
         .await
         .map_err(|e| e.without_url().to_string())?;
@@ -316,7 +441,7 @@ fn apply_frame(state: &Arc<AppState>, connection_id: &str, frame: &Frame) -> boo
             // Stages include host-owned report/epoch facts absent from this push.
             true
         }
-        "boss-attention-changed" => true,
+        "boss-attention-changed" | "repositories-changed" => true,
         "session-created" | "session-closed" | "pty-exit" => true,
         _ => false,
     };
@@ -357,7 +482,7 @@ fn patch_state(state: &Arc<AppState>, connection_id: &str, payload: &serde_json:
 ///
 /// The payload leaves here stamped with `ORIGIN_MARKER`, which is what stops a
 /// third machine from mirroring it onward.
-fn republish(state: &Arc<AppState>, connection_id: &str, event: &str, payload: serde_json::Value) {
+fn republish(state: &AppState, connection_id: &str, event: &str, payload: serde_json::Value) {
     let mut payload = payload;
     if let Some(body) = payload.as_object_mut() {
         let mut origin = serde_json::json!({ "connection": connection_id });
@@ -435,15 +560,7 @@ async fn consume_stream(
     token: Option<&str>,
     idle: Duration,
 ) -> Result<(), String> {
-    let url = format!("{}/events", base_url.trim_end_matches('/'));
-    let mut request = client.get(&url);
-    if let Some(token) = token {
-        request = request.header(
-            reqwest::header::COOKIE,
-            format!("{}={token}", crate::mcp_http::auth::SESSION_COOKIE),
-        );
-    }
-    let response = request
+    let response = daemon_read(client, base_url, "/events", token)
         .send()
         .await
         .map_err(|e| e.without_url().to_string())?;
@@ -454,6 +571,8 @@ async fn consume_stream(
     // daemon restart. Each successful subscription starts a fresh hint epoch.
     if state.remote.base_url(connection_id).as_deref() == Some(base_url) {
         crate::remote_runtime::resync_connected(state, connection_id);
+        // Subscribe first so a transition racing the seed remains queued in SSE.
+        refresh_manual_checks(state, client, connection_id, base_url, token).await;
     }
     let mut decoder = Decoder::new(MAX_PENDING_FRAME_BYTES);
     let mut stream = response.bytes_stream();
@@ -468,6 +587,13 @@ async fn consume_stream(
         let chunk = chunk.map_err(|e| e.without_url().to_string())?;
         for frame in decoder.push(&chunk)? {
             if apply_frame(state, connection_id, &frame) {
+                if matches!(
+                    frame.event.as_str(),
+                    "boss-attention-changed" | "repositories-changed" | "lagged"
+                ) && state.remote.base_url(connection_id).as_deref() == Some(base_url)
+                {
+                    refresh_manual_checks(state, client, connection_id, base_url, token).await;
+                }
                 match seed(client, base_url, token).await {
                     Ok(rows) => {
                         store_and_announce_seed(state, connection_id, rows);
@@ -770,6 +896,62 @@ mod tests {
         let session_state = rows[0].state.as_ref().expect("the row carries state");
         assert!(session_state.awaiting_input);
         assert_eq!(session_state.question_text.as_deref(), Some("pick one"));
+    }
+
+    // Catches collapsing identical story IDs across owners or treating an
+    // unavailable owner (or a partial read) as an authoritative empty list.
+    #[tokio::test]
+    async fn manual_checks_follow_each_owners_authoritative_http_snapshot() {
+        let mut server = mockito::Server::new_async().await;
+        let state = make_test_app_state();
+        let client = state.remote.http_client();
+        let url = server.url();
+        for owner in ["first", "second"] {
+            state.remote.force_connected_for_test(owner, &url, None);
+        }
+        let qa = server
+            .mock("GET", "/agents/attention?local_only=true")
+            .with_body(r#"{"items":[{"id":"story:qa","kind":"manual_check","title":"Check it","detail":"Manual checks are waiting.","options":[],"project":"/same/repo","planId":"release","story":{"id":"qa","title":"Check it","status":"qa"}}],"warnings":[]}"#)
+            .expect(2)
+            .create_async()
+            .await;
+        for owner in ["first", "second"] {
+            refresh_manual_checks(&state, &client, owner, &url, None).await;
+        }
+        qa.assert_async().await;
+        qa.remove_async().await;
+        let project = || {
+            let mut view = crate::boss_attention::BossAttention::default();
+            add_manual_checks(&state, &mut view);
+            view.items.sort_by(|a, b| a.id.cmp(&b.id));
+            view
+        };
+        let view = project();
+        assert_eq!(view.items.len(), 2);
+        assert_ne!(view.items[0].id, view.items[1].id);
+        assert_eq!(view.items[0].connection_id.as_deref(), Some("first"));
+        assert_eq!(view.items[1].connection_id.as_deref(), Some("second"));
+        let failed = server
+            .mock("GET", "/agents/attention?local_only=true")
+            .with_body(r#"{"items":[],"warnings":["Story state unavailable"]}"#)
+            .create_async()
+            .await;
+        refresh_manual_checks(&state, &client, "first", &url, None).await;
+        failed.assert_async().await;
+        failed.remove_async().await;
+        assert_eq!(project().items.len(), 2);
+        assert_eq!(project().warnings.len(), 1);
+        let resolved = server
+            .mock("GET", "/agents/attention?local_only=true")
+            .with_body(r#"{"items":[],"warnings":[]}"#)
+            .create_async()
+            .await;
+        refresh_manual_checks(&state, &client, "first", &url, None).await;
+        resolved.assert_async().await;
+        let view = project();
+        assert_eq!(view.items.len(), 1);
+        assert_eq!(view.items[0].connection_id.as_deref(), Some("second"));
+        assert_eq!(view.warnings, [] as [String; 0]);
     }
 
     // Catches: a failed authoritative refresh keeps an old remote stage current,
@@ -1269,6 +1451,14 @@ mod tests {
             .expect(2)
             .create_async()
             .await;
+        // Each subscription also seeds this owner's manual checks. An unmatched
+        // request would publish an attention warning unrelated to the resync.
+        let attention = server
+            .mock("GET", "/agents/attention?local_only=true")
+            .with_body(r#"{"items":[],"warnings":[]}"#)
+            .expect(2)
+            .create_async()
+            .await;
         let state = Arc::new(make_test_app_state());
         state
             .remote
@@ -1301,6 +1491,7 @@ mod tests {
             assert!(rx.try_recv().is_err(), "other owners must not resync");
         }
         route.assert_async().await;
+        attention.assert_async().await;
     }
 
     // Catches: daemon lag propagating as a global SSE resync or failing to

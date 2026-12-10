@@ -176,7 +176,7 @@ pub fn classify(provider: Provider, account: &AccountKey, method: &Method, url: 
     let segs: Vec<&str> = decoded.iter().map(String::as_str).collect();
     let (acct, verb) = (account.account_id.as_str(), Verb::of(method));
     let route = match provider {
-        Provider::GitHub => github(acct, verb, &segs),
+        Provider::GitHub => github(acct, method, &segs),
         Provider::GitLab => gitlab(acct, verb, &segs),
         Provider::Jira => jira(acct, verb, &segs),
         Provider::Generic => None,
@@ -192,14 +192,22 @@ fn number(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
-fn github(acct: &str, verb: Verb, segs: &[&str]) -> Option<Route> {
+fn github(acct: &str, method: &Method, segs: &[&str]) -> Option<Route> {
     use TtlClass::{Identity, Search, Volatile};
     use Verb::{Get, Post};
     let segs = match segs {
         ["api", "v3", rest @ ..] => rest,
         _ => segs,
     };
+    if *method == Method::DELETE && matches!(segs, ["event-subscriptions", _]) {
+        return Some(write("/event-subscriptions/{id}", "core", vec![]).uncached());
+    }
+    let verb = Verb::of(method);
     Some(match (verb, segs) {
+        (Post, ["event-subscriptions"]) => write("/event-subscriptions", "core", vec![]).uncached(),
+        (Get, ["event-subscriptions", _, "events"]) => {
+            read("/event-subscriptions/{id}/events", "core", Volatile, vec![]).uncached()
+        }
         (Get, ["user"]) => read("/user", "core", Identity, vec![]),
         (Post, ["graphql"]) => write("/graphql", "graphql", vec![]).with_ttl(Volatile),
         (Get, ["search", "code"]) => read("/search/code", "code_search", Search, vec![]),

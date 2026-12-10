@@ -180,10 +180,10 @@ impl ExternalStories {
         let mut views = self.overlay_all(vec![raw.clone()], &ledger)?;
         let story = views.pop().expect("one story in, one out");
         if story.revision != expected_revision {
-            return Err(format!(
-                "stale story revision: expected {expected_revision}, current {}",
+            return Err(crate::error_code::ErrorCode::StaleRevision.coded(format!(
+                "story revision: expected {expected_revision}, current {}",
                 story.revision
-            ));
+            )));
         }
         Ok(Current { raw, story, ledger })
     }

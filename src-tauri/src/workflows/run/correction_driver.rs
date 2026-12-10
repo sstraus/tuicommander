@@ -87,7 +87,9 @@ pub(super) fn assessment_outputs(run: &NeutralExecution, failed: bool) -> BTreeM
     // The internal activity creates the next artifact; scope/count are owned by
     // its parent and cannot be reset by this worker's carried data.
     if failed {
-        state.advance_artifact(artifact(generation + 1)).unwrap();
+        state.artifact = artifact(generation + 1);
+        state.evidence.clear();
+        state.approval = None;
     }
     let mut outputs = BTreeMap::from([("state".into(), json!(state))]);
     if let Some(repeat) = repeat {

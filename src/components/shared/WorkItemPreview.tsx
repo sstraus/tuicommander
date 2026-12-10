@@ -104,7 +104,7 @@ export function PreviewDescription(props: { preview: WorkItemPreview }) {
 					when={detail.body.trim()}
 					fallback={<div class={s.muted}>{t("preview.noDescription", "No description.")}</div>}
 				>
-					<div class={s.markdown}>
+					<div class={s.markdown} data-markdown-density="compact">
 						<TaskMarkdown content={detail.body} />
 					</div>
 				</Show>
@@ -138,7 +138,7 @@ export function PreviewComments(props: {
 			{(detail) => {
 				const entries = () => detail.comments.entries.filter(props.filter);
 				return (
-					<div class={s.comments} data-compact>
+					<div class={s.comments} data-compact data-markdown-density="compact">
 						<Show when={entries().length > 0} fallback={<div class={s.muted}>{props.empty}</div>}>
 							<For each={entries()}>
 								{(entry) => (

@@ -5,7 +5,8 @@ use std::path::PathBuf;
 mod storage;
 use std::sync::Arc;
 pub(crate) use storage::{
-    cleanup_orphans, prepare as prepare_session_directory, remove as cleanup_session,
+    cleanup_orphans, prepare as prepare_session_directory, process_is_gone,
+    remove as cleanup_session,
 };
 
 use axum::Json;

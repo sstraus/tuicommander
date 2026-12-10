@@ -77,9 +77,9 @@ impl StoryStore {
             )
             .map_err(|e| format!("read plan archive state: {e}"))?;
         if revision != expected_revision {
-            return Err(format!(
-                "stale plan revision: expected {expected_revision}, current {revision}"
-            ));
+            return Err(crate::error_code::ErrorCode::StaleRevision.coded(format!(
+                "plan revision: expected {expected_revision}, current {revision}"
+            )));
         }
         if current == archived {
             return Err("plan already has the requested archive state".into());

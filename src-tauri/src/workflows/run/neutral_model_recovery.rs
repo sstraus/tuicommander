@@ -45,7 +45,16 @@ impl NeutralExecution {
             results.push(json!({"call":effect.tool,"effect":effect.key,
                 "arguments":effect.invocation.inputs,"result":result}));
         }
-        if results.is_empty() {
+        // A tool-less role has no external effects to reconcile. Its fresh
+        // continuation retains the original artifact, report and review ticket.
+        let tool_less_role = parent.invocation.descriptor.handler.name
+            == super::native_agent::HANDLER
+            && parent
+                .preparation
+                .model_tools
+                .as_ref()
+                .is_some_and(|policy| policy.tools.is_empty());
+        if results.is_empty() && !tool_less_role {
             return Err("model continuation requires a recorded original tool result".into());
         }
         serde_json::to_string(&json!({

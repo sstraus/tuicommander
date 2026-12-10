@@ -27,8 +27,6 @@ struct State {
     generation: u64,
     branch: Option<String>,
     snapshot: Option<Snapshot>,
-    #[cfg(test)]
-    computations: usize,
 }
 
 pub(crate) struct StatusCache {
@@ -257,10 +255,6 @@ impl StatusCache {
                 return snapshot.value.clone();
             }
         }
-        #[cfg(test)]
-        {
-            entry.state.lock().computations += 1;
-        }
         if tracing::enabled!(target: "monitoring_status", tracing::Level::TRACE) {
             let state = entry.state.lock();
             tracing::trace!(target: "monitoring_status",
@@ -310,7 +304,9 @@ mod tests {
     use notify::Watcher;
     use tuic_git::test_fixtures::setup_test_repo_with_commit;
 
-    static TRACE: std::sync::OnceLock<Arc<Mutex<Vec<String>>>> = std::sync::OnceLock::new();
+    thread_local! {
+        static TRACE: Arc<Mutex<Vec<String>>> = Arc::default();
+    }
 
     struct TraceLayer(Arc<Mutex<Vec<String>>>);
 
@@ -336,33 +332,27 @@ mod tests {
         }
     }
 
-    /// Start capturing the cache's trace decisions for panic messages. The
-    /// subscriber is process-wide so the notify watcher threads reach it; it
-    /// is installed once and a later call only clears the buffer. Returns
-    /// silently when another global subscriber already exists: the trace then
-    /// only goes missing from failure messages.
-    fn capture_trace() {
+    // Scope the subscriber to the test, not the whole process. Tests with
+    // worker threads explicitly pass the same dispatcher to their workers.
+    fn trace_dispatch() -> tracing::Dispatch {
         use tracing_subscriber::Layer;
         use tracing_subscriber::layer::SubscriberExt;
-        let lines = TRACE.get_or_init(|| {
-            let lines = Arc::new(Mutex::new(Vec::new()));
-            let subscriber = tracing_subscriber::registry().with(
-                TraceLayer(Arc::clone(&lines)).with_filter(
+        tracing::Dispatch::new(
+            tracing_subscriber::registry().with(
+                TraceLayer(TRACE.with(|lines| {
+                    lines.lock().clear();
+                    Arc::clone(lines)
+                }))
+                .with_filter(
                     tracing_subscriber::filter::Targets::new()
                         .with_target("monitoring_status", tracing::Level::TRACE),
                 ),
-            );
-            let _ = tracing::subscriber::set_global_default(subscriber);
-            lines
-        });
-        lines.lock().clear();
+            ),
+        )
     }
 
     fn captured_trace() -> String {
-        TRACE
-            .get()
-            .map(|lines| lines.lock().join("\n"))
-            .unwrap_or_default()
+        TRACE.with(|lines| lines.lock().join("\n"))
     }
 
     fn run_git(repo: &Path, args: &[&str]) {
@@ -400,12 +390,15 @@ mod tests {
         let cache = Arc::new(StatusCache::default());
         // DEFERRED (2026-10-29) — native directory metadata is recorded, but its
         // writer is not attributed; retain diagnostics for any different cause.
-        capture_trace();
+        let dispatch = trace_dispatch();
+        let _trace = tracing::dispatcher::set_default(&dispatch);
         let (tx, rx) = std::sync::mpsc::channel();
         let callback_cache = Arc::clone(&cache);
         let callback_repo = repo.clone();
+        let watcher_dispatch = dispatch.clone();
         let mut watcher =
             notify::recommended_watcher(move |event: Result<notify::Event, notify::Error>| {
+                let _trace = tracing::dispatcher::set_default(&watcher_dispatch);
                 let event = event.unwrap();
                 callback_cache.event(&callback_repo, &event);
                 let _ = tx.send(event);
@@ -462,22 +455,10 @@ mod tests {
                 break;
             }
         }
-        let before = cache
-            .entries
-            .get(&sibling)
-            .unwrap()
-            .state
-            .lock()
-            .computations;
+        let before = computations(&sibling);
         let second = cache.read(&sibling);
         assert_eq!(second.1.unwrap(), 0);
-        let after = cache
-            .entries
-            .get(&sibling)
-            .unwrap()
-            .state
-            .lock()
-            .computations;
+        let after = computations(&sibling);
         let refresh_diagnostics = captured_trace();
         let tracked = sibling.join("target/tracked.txt");
         std::fs::write(&tracked, "one\ntwo\n").unwrap();
@@ -496,7 +477,7 @@ mod tests {
         }
         assert_cli_status(&cache, &sibling);
         assert_eq!(
-            computations(&cache, &sibling),
+            computations(&sibling),
             after + 1,
             "tracked write scan count\n{}",
             captured_trace()
@@ -546,8 +527,15 @@ mod tests {
         );
     }
 
-    fn computations(cache: &StatusCache, repo: &Path) -> usize {
-        cache.entries.get(repo).unwrap().state.lock().computations
+    fn computations(repo: &Path) -> usize {
+        let decision = format!("read checkout={repo:?} decision=compute ");
+        TRACE.with(|lines| {
+            lines
+                .lock()
+                .iter()
+                .filter(|line| line.contains(&decision))
+                .count()
+        })
     }
 
     fn assert_cli_status(cache: &StatusCache, repo: &Path) {
@@ -579,6 +567,8 @@ mod tests {
     /// Catches Git directory metadata retiring every sibling's watch authority.
     #[test]
     fn monitoring_status_git_directory_metadata_preserves_sibling_but_not_index_writes() {
+        let dispatch = trace_dispatch();
+        let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
         let repo = repo.canonicalize().unwrap();
         let holder = tempfile::tempdir().unwrap();
@@ -601,7 +591,7 @@ mod tests {
         cache.set_watching(&repo, &repo, true);
         cache.set_watching(&repo, &sibling, true);
         assert_cli_status(&cache, &sibling);
-        assert_eq!(computations(&cache, &sibling), 1);
+        assert_eq!(computations(&sibling), 1);
 
         // Exercise the raw-event boundary with real Git directories, not a
         // claim that these events were captured from this host's OS backend.
@@ -612,7 +602,7 @@ mod tests {
         ] {
             changed(&cache, &repo, &directory);
             assert_cli_status(&cache, &sibling);
-            assert_eq!(computations(&cache, &sibling), 1, "{}", directory.display());
+            assert_eq!(computations(&sibling), 1, "{}", directory.display());
         }
 
         std::fs::write(sibling.join("staged.txt"), "staged\n").unwrap();
@@ -620,7 +610,7 @@ mod tests {
         changed(&cache, &repo, &admin.join("index"));
         assert_cli_status(&cache, &sibling);
         assert_eq!(cache.read(&sibling).1.unwrap(), 1);
-        assert_eq!(computations(&cache, &sibling), 2);
+        assert_eq!(computations(&sibling), 2);
 
         // Topology events must still revoke trust even if the path exists.
         let event =
@@ -629,7 +619,7 @@ mod tests {
         assert!(!cache.event(&repo, &event));
         assert_cli_status(&cache, &sibling);
         assert_cli_status(&cache, &sibling);
-        assert_eq!(computations(&cache, &sibling), 4);
+        assert_eq!(computations(&sibling), 4);
     }
 
     /// Catches an agent's status-line `git status` (it creates `index.lock` in the
@@ -637,6 +627,8 @@ mod tests {
     /// snapshot, so each sidebar refresh recomputed its status.
     #[test]
     fn monitoring_status_lock_file_events_keep_the_snapshot() {
+        let dispatch = trace_dispatch();
+        let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
         let repo = repo.canonicalize().unwrap();
         let holder = tempfile::tempdir().unwrap();
@@ -659,24 +651,26 @@ mod tests {
         cache.set_watching(&repo, &repo, true);
         cache.set_watching(&repo, &linked, true);
         let _ = cache.read(&linked);
-        assert_eq!(computations(&cache, &linked), 1);
+        assert_eq!(computations(&linked), 1);
 
         for lock in [admin.join("index.lock"), repo.join(".git/index.lock")] {
             changed(&cache, &repo, &lock);
             let _ = cache.read(&linked);
-            assert_eq!(computations(&cache, &linked), 1, "{}", lock.display());
+            assert_eq!(computations(&linked), 1, "{}", lock.display());
         }
         // The rename target is a real write and still retires the snapshot.
         std::fs::write(linked.join("staged.txt"), "staged\n").unwrap();
         run_git(&linked, &["add", "staged.txt"]);
         changed(&cache, &repo, &admin.join("index"));
         let _ = cache.read(&linked);
-        assert_eq!(computations(&cache, &linked), 2);
+        assert_eq!(computations(&linked), 2);
     }
 
     /// Catches recorded Windows directory metadata rejecting an unchanged status load.
     #[test]
     fn monitoring_status_directory_metadata_during_load_preserves_snapshot() {
+        let dispatch = trace_dispatch();
+        let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
         let repo = repo.canonicalize().unwrap();
         let holder = tempfile::tempdir().unwrap();
@@ -692,6 +686,7 @@ mod tests {
             ],
         );
         for name in ["target", "source"] {
+            let before = computations(&sibling);
             let directory = sibling.join(name);
             std::fs::create_dir(&directory).unwrap();
             let cache = StatusCache::default();
@@ -711,15 +706,15 @@ mod tests {
             );
             assert_cli_status(&cache, &sibling);
             assert_eq!(
-                computations(&cache, &sibling),
-                1,
+                computations(&sibling),
+                before + 1,
                 "{name}: publication rejected"
             );
             changed(&cache, &repo, &directory);
             assert_cli_status(&cache, &sibling);
             assert_eq!(
-                computations(&cache, &sibling),
-                1,
+                computations(&sibling),
+                before + 1,
                 "{name}: warm snapshot lost"
             );
         }
@@ -728,6 +723,8 @@ mod tests {
     /// Catches filtering topology events or trusting missing/file paths as directory metadata.
     #[test]
     fn monitoring_status_directory_metadata_filter_keeps_mutating_events() {
+        let dispatch = trace_dispatch();
+        let _trace = tracing::dispatcher::set_default(&dispatch);
         use notify::EventKind;
         use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
         let (_guard, repo) = setup_test_repo_with_commit();
@@ -747,16 +744,18 @@ mod tests {
             (&missing, EventKind::Modify(ModifyKind::Any)),
             (&file, EventKind::Modify(ModifyKind::Any)),
         ] {
+            let before = computations(&repo);
             let cache = StatusCache::default();
             cache.set_watching(&repo, &repo, true);
             assert_cli_status(&cache, &repo);
             let event = notify::Event::new(kind).add_path(path.clone());
             assert!(cache.event(&repo, &event));
             assert_cli_status(&cache, &repo);
-            assert_eq!(computations(&cache, &repo), 2, "{event:?}");
+            assert_eq!(computations(&repo), before + 2, "{event:?}");
         }
         // An existing but unmapped directory is not authorized by this watcher.
         let outside = tempfile::tempdir().unwrap();
+        let before = computations(&repo);
         let cache = StatusCache::default();
         cache.set_watching(&repo, &repo, true);
         assert_cli_status(&cache, &repo);
@@ -765,12 +764,14 @@ mod tests {
         assert!(!cache.event(&repo, &event));
         assert_cli_status(&cache, &repo);
         assert_cli_status(&cache, &repo);
-        assert_eq!(computations(&cache, &repo), 3);
+        assert_eq!(computations(&repo), before + 3);
     }
 
     /// Catches stale snapshots after tracked/ignored, rename, delete, untracked and index writes.
     #[test]
     fn monitoring_status_raw_events_cover_status_inputs_before_ignore_filtering() {
+        let dispatch = trace_dispatch();
+        let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
         let repo = repo.canonicalize().unwrap();
         std::fs::create_dir(repo.join("target")).unwrap();
@@ -783,12 +784,12 @@ mod tests {
         cache.set_watching(&repo, &repo, true);
         assert_cli_status(&cache, &repo);
         assert_cli_status(&cache, &repo);
-        assert_eq!(computations(&cache, &repo), 1);
+        assert_eq!(computations(&repo), 1);
         let tracked = repo.join("target/tracked.txt");
         std::fs::write(&tracked, "one\ntwo\n").unwrap();
         changed(&cache, &repo, &tracked);
         assert_cli_status(&cache, &repo);
-        assert_eq!(computations(&cache, &repo), 2);
+        assert_eq!(computations(&repo), 2);
         run_git(&repo, &["add", "-f", "target/tracked.txt"]);
         changed(&cache, &repo, &repo.join(".git/index"));
         assert_cli_status(&cache, &repo);
@@ -805,7 +806,7 @@ mod tests {
         std::fs::write(repo.join("untracked.txt"), "new\n").unwrap();
         changed(&cache, &repo, &repo.join("untracked.txt"));
         assert_cli_status(&cache, &repo);
-        assert_eq!(computations(&cache, &repo), 5);
+        assert_eq!(computations(&repo), 5);
         std::fs::remove_file(repo.join("untracked.txt")).unwrap();
         cache.event(
             &repo,
@@ -813,12 +814,14 @@ mod tests {
                 .add_path(repo.join("untracked.txt")),
         );
         assert_cli_status(&cache, &repo);
-        assert_eq!(computations(&cache, &repo), 6);
+        assert_eq!(computations(&repo), 6);
     }
 
     /// Catches cache reuse after lost watching, replacement, explicit writes or TTL expiry.
     #[test]
     fn monitoring_status_watch_loss_and_expiry_force_actual_fresh_scans() {
+        let dispatch = trace_dispatch();
+        let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
         let repo = repo.canonicalize().unwrap();
         let cache = StatusCache::default();
@@ -832,12 +835,12 @@ mod tests {
             )
             .1
             .unwrap();
-        assert_eq!(computations(&cache, &repo), 1);
+        assert_eq!(computations(&repo), 1);
         cache.read_at(&repo, now + SNAPSHOT_TTL).1.unwrap();
-        assert_eq!(computations(&cache, &repo), 2);
+        assert_eq!(computations(&repo), 2);
         cache.invalidate_checkout(&repo);
         cache.read(&repo).1.unwrap();
-        assert_eq!(computations(&cache, &repo), 3);
+        assert_eq!(computations(&repo), 3);
         // Recorded notify inotify overflow shape: Other + Rescan, no paths.
         let event =
             notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
@@ -845,9 +848,10 @@ mod tests {
         std::fs::write(repo.join("lost.txt"), "lost").unwrap();
         assert_cli_status(&cache, &repo);
         cache.read(&repo).1.unwrap();
-        assert_eq!(computations(&cache, &repo), 5);
+        assert_eq!(computations(&repo), 5);
         cache.set_watching(&repo, &repo, true);
         cache.read(&repo).1.unwrap();
+        let before_replacement = computations(&repo);
         // Replace the checkout with a clean clone at the same pathname.
         let old = tempfile::tempdir().unwrap();
         let original = old.path().join("original");
@@ -860,18 +864,21 @@ mod tests {
         changed(&cache, &repo, &repo);
         assert_eq!(cache.read(&repo).1.unwrap(), 0);
         cache.read(&repo).1.unwrap();
-        assert_eq!(computations(&cache, &repo), 3);
+        assert_eq!(computations(&repo), before_replacement + 2);
         cache.set_watching(&repo, &repo, true);
         cache.read(&repo).1.unwrap();
+        let before_stop = computations(&repo);
         cache.stop(&repo);
         cache.read(&repo).1.unwrap();
         cache.read(&repo).1.unwrap();
-        assert_eq!(computations(&cache, &repo), 3);
+        assert_eq!(computations(&repo), before_stop + 2);
     }
 
     /// Catches publishing a status generation that an event superseded during computation.
     #[test]
     fn monitoring_status_does_not_publish_superseded_generation() {
+        let dispatch = trace_dispatch();
+        let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
         let repo = repo.canonicalize().unwrap();
         let cache = StatusCache::default();
@@ -886,12 +893,14 @@ mod tests {
             .unwrap();
         assert_eq!(cache.read(&repo).1.unwrap(), 1);
         cache.read(&repo).1.unwrap();
-        assert_eq!(computations(&cache, &repo), 2);
+        assert_eq!(computations(&repo), 2);
     }
 
     /// Catches out-of-tree ignore changes bypassing watcher-only invalidation.
     #[test]
     fn monitoring_status_revalidates_global_status_sources() {
+        let dispatch = trace_dispatch();
+        let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
         let repo = repo.canonicalize().unwrap();
         let sources = tempfile::tempdir().unwrap();
@@ -908,19 +917,17 @@ mod tests {
         std::fs::write(&ignore, "different-long-name.txt\n").unwrap();
         assert_eq!(cache.read(&repo).1.unwrap(), 1);
         assert_cli_status(&cache, &repo);
-        assert_eq!(computations(&cache, &repo), 2);
+        assert_eq!(computations(&repo), 2);
         run_git(&repo, &["config", "core.sparseCheckout", "true"]);
         cache.read(&repo).1.unwrap();
         cache.read(&repo).1.unwrap();
-        assert_eq!(
-            computations(&cache, &repo),
-            4,
-            "unsupported status was cached"
-        );
+        assert_eq!(computations(&repo), 4, "unsupported status was cached");
     }
     /// Catches parallel refreshes repeating the same checkout scan.
     #[test]
     fn monitoring_status_single_flight_shares_one_actual_scan() {
+        let dispatch = trace_dispatch();
+        let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
         let repo = repo.canonicalize().unwrap();
         let cache = StatusCache::default();
@@ -929,12 +936,13 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {
+                    let _trace = tracing::dispatcher::set_default(&dispatch);
                     barrier.wait();
                     assert_eq!(cache.read(&repo).1.unwrap(), 0);
                 });
             }
         });
-        assert_eq!(computations(&cache, &repo), 1);
+        assert_eq!(computations(&repo), 1);
     }
     /// Catches accepting an admin directory whose backlink names another checkout.
     #[test]
@@ -999,14 +1007,17 @@ mod tests {
             ],
         );
         let cache = Arc::new(StatusCache::default());
-        capture_trace();
+        let dispatch = trace_dispatch();
+        let _trace = tracing::dispatcher::set_default(&dispatch);
         let complete = Arc::new(AtomicBool::new(true));
         let (tx, rx) = std::sync::mpsc::channel();
         let callback_cache = Arc::clone(&cache);
         let callback_complete = Arc::clone(&complete);
         let callback_repo = repo.clone();
+        let watcher_dispatch = dispatch.clone();
         let mut watcher =
             notify::recommended_watcher(move |event: Result<notify::Event, notify::Error>| {
+                let _trace = tracing::dispatcher::set_default(&watcher_dispatch);
                 let event = event.unwrap();
                 // Same authority revocation as the production callback.
                 if !callback_cache.event(&callback_repo, &event) {
@@ -1024,7 +1035,7 @@ mod tests {
         cache.set_watching(&repo, &repo, true);
         cache.set_watching(&repo, &sibling, true);
         assert_eq!(cache.read(&sibling).1.unwrap(), 0);
-        let before = computations(&cache, &sibling);
+        let before = computations(&sibling);
         if evict_main {
             // Exercise the same absence that max_capacity eviction permits.
             // Retiring a snapshot entry does not retire its OS watch.
@@ -1079,7 +1090,7 @@ mod tests {
         );
         wait_for(&repo.join(".git/refs/heads/main"));
         assert_eq!(cache.read(&sibling).1.unwrap(), 0);
-        let after = computations(&cache, &sibling);
+        let after = computations(&sibling);
         let refresh_diagnostics = captured_trace();
         run_git(&repo, &["worktree", "remove", added.to_str().unwrap()]);
         run_git(&repo, &["worktree", "remove", sibling.to_str().unwrap()]);

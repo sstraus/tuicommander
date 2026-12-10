@@ -45,11 +45,6 @@ describe("promptLibrary pure functions", () => {
 		vi.resetModules();
 		localStorage.clear();
 
-		// Re-mock after resetModules
-		vi.doMock("@tauri-apps/api/core", () => ({
-			invoke: (...args: unknown[]) => mockInvoke(...args),
-		}));
-
 		mockInvoke.mockImplementation((cmd: string, args: Record<string, unknown>) => {
 			switch (cmd) {
 				case "extract_prompt_variables":

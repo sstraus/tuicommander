@@ -48,6 +48,7 @@ interface RepositoryRefreshCoordinatorDeps {
 			worktree_diagnostics?: import("../useRepository").WorktreeDiagnostic[];
 			merged_branches: string[];
 			cleanup_keeps?: Record<string, boolean>;
+			archive_refusals?: Record<string, string>;
 		}>;
 		getRepoDiffStats: (repoPath: string) => Promise<{
 			diff_stats: Record<string, { additions: number; deletions: number }>;
@@ -55,9 +56,9 @@ interface RepositoryRefreshCoordinatorDeps {
 			workspace_statuses: Record<string, WorkspaceLifecycleResponse>;
 		}>;
 		assessOrphanCleanup: (repoPath: string) => Promise<OrphanAssessment[]>;
-		beginOrphanCleanup: (repoPath: string, paths: string[]) => Promise<void>;
-		pendingOrphanCleanupAnswer: (repoPath: string) => Promise<boolean | null>;
-		clearOrphanCleanup: (repoPath: string, kept: boolean) => Promise<void>;
+		beginOrphanCleanup: (repoPath: string, paths: string[]) => Promise<string>;
+		pendingOrphanCleanupAnswer: (repoPath: string, generation: string) => Promise<boolean | null>;
+		clearOrphanCleanup: (repoPath: string, generation: string, kept: boolean) => Promise<void>;
 		removeOrphanWorktree: (
 			repoPath: string,
 			worktreePath: string,
@@ -515,6 +516,7 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 						}
 						const ts = stats.last_commit_ts?.[workspace.branchName];
 						const lifecycle = stats.workspace_statuses?.[workspaceId];
+						const archiveRefusal = structure.archive_refusals?.[workspaceId];
 						if (lifecycle) {
 							repositoriesStore.setWorkspace(repoPath, workspaceId, {
 								isMerged: lifecycle.commit_status === "merged",
@@ -522,6 +524,9 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 									dirtyFiles: lifecycle.dirty_files,
 									commitStatus: lifecycle.commit_status,
 									removalSafety: lifecycle.removal_safety,
+									cleanupDecision: archiveRefusal
+										? { eligible: false, reason: "archive-refused", detail: archiveRefusal }
+										: undefined,
 									error: lifecycle.error,
 								},
 							});
@@ -729,7 +734,12 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 		orphanDialogOpen = true;
 		// The review adds to the same tally, so the last status line sums both phases.
 		void reviewOrphans(repoPath, pending, tally)
-			.catch((err) => appLogger.warn("git", `Orphan cleanup review failed for ${repoPath}`, err))
+			.catch((err) => {
+				appLogger.warn("git", `Orphan cleanup review failed for ${repoPath}`, err);
+				tally.failures.push(
+					`Orphan cleanup was not confirmed: ${err instanceof Error ? err.message : String(err)}. Refresh the repository to retry.`,
+				);
+			})
 			.finally(() => {
 				if (tally.removed + tally.failures.length !== reportedOutcomes) reportOrphanTally(tally);
 			});
@@ -768,11 +778,11 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 	};
 	/** Ask the user about `pending` orphans and remove the confirmed ones. Owns `orphanDialogOpen`. */
 	const reviewOrphans = async (repoPath: string, pending: OrphanAssessment[], tally: OrphanRemovalTally) => {
-		let confirmed: boolean | undefined;
+		let confirmed = false;
 		let poll: ReturnType<typeof setInterval> | undefined;
 		let dialogActive = true;
 		try {
-			await deps.repo.beginOrphanCleanup(
+			const generation = await deps.repo.beginOrphanCleanup(
 				repoPath,
 				pending.map((entry) => entry.path),
 			);
@@ -781,7 +791,7 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 				if (polling) return;
 				polling = true;
 				try {
-					const answer = await deps.repo.pendingOrphanCleanupAnswer(repoPath);
+					const answer = await deps.repo.pendingOrphanCleanupAnswer(repoPath, generation);
 					if (dialogActive && answer !== null) {
 						clearInterval(poll);
 						deps.dialogs.answerOrphanCleanup?.(repoPath, answer);
@@ -798,20 +808,19 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 					pending,
 					Math.max(1, repoDefaultsStore.state.orphanCleanupCountdownSeconds),
 				)) ?? false;
-			// An agent's Keep answer wins if it arrived at the end of the countdown,
-			// before the next poll could settle the dialog.
-			const finalAnswer = await deps.repo.pendingOrphanCleanupAnswer(repoPath);
-			if (finalAnswer !== null) confirmed = finalAnswer;
+			dialogActive = false;
+			clearInterval(poll);
+			// Check for a late agent answer and require settlement of this exact
+			// review before any removal. A failed Keep can be retried on refresh.
+			if (confirmed) {
+				const finalAnswer = await deps.repo.pendingOrphanCleanupAnswer(repoPath, generation);
+				confirmed = finalAnswer !== false;
+			}
+			await deps.repo.clearOrphanCleanup(repoPath, generation, !confirmed);
 		} finally {
 			dialogActive = false;
 			if (poll) clearInterval(poll);
-			try {
-				// A Keep stays on the backend so other clients showing this dialog
-				// see it instead of counting down to a removal.
-				await deps.repo.clearOrphanCleanup(repoPath, confirmed === false);
-			} finally {
-				orphanDialogOpen = false;
-			}
+			orphanDialogOpen = false;
 		}
 		if (!confirmed) return;
 

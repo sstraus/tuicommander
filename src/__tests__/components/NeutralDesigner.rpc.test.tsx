@@ -303,7 +303,7 @@ it("keeps project file edits after a refusal and reloads before saving a concurr
 	expect(await screen.findByRole("alert")).toHaveTextContent(scriptRefusal.detail);
 	expect(screen.getByLabelText("Project-relative path")).toHaveValue("scripts/missing.py");
 	enter("Project-relative path", "scripts/transform.py");
-	scriptRefusal = { detail: "stale reusable operation version", status: 409 };
+	scriptRefusal = { detail: "conflict: stale reusable operation version", status: 409 };
 	fireEvent.click(save);
 	await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("stale reusable operation version"));
 	expect(save).toBeDisabled();

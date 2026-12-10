@@ -34,6 +34,7 @@ mod native_wait;
 #[cfg(test)]
 mod native_wait_tests;
 mod screen;
+pub(crate) mod startup_dialog;
 
 pub(crate) use hook_inbox::{HookDelivery, HookInbox, HookStamp, deliver_hook_frames};
 pub(crate) use injection::*;
@@ -1400,8 +1401,8 @@ fn rearm_awaiting_for_open_dialog(
     if awaiting_input || has_choice_prompt || question_this_tick {
         return None;
     }
-    crate::output_parser::ink_dialog_footer(screen)
-        .or(first_run_dialog)
+    first_run_dialog
+        .or_else(|| crate::output_parser::ink_dialog_footer(screen))
         .map(|prompt| ParsedEvent::Question {
             prompt_text: prompt.to_string(),
             confident: true,
@@ -1411,28 +1412,41 @@ fn rearm_awaiting_for_open_dialog(
 /// Upper bound of the dialog text reported to a parent.
 const FIRST_RUN_DIALOG_TEXT_MAX: usize = 2000;
 
-/// A first-run confirmation dialog: Claude's `Enter to confirm · Esc to cancel`
-/// footer, at most three columns in, is the last nonblank row (recorded in
-/// `claude-first-run-3017.tcap`). Returns the dialog rows below its top rule
-/// and above that footer, trimmed and joined.
-fn first_run_dialog_text(screen: &[String]) -> Option<String> {
-    let footer = screen.iter().rposition(|row| !row.trim().is_empty())?;
-    let row = screen[footer].trim_end();
-    let body = row.trim_start();
-    if row.len() - body.len() > 3 || !body.starts_with("Enter to confirm · Esc to cancel") {
-        return None;
-    }
-    let top = screen[..footer]
-        .iter()
-        .rposition(|row| row.trim_start().starts_with('─'))
-        .map_or(0, |rule| rule + 1);
+/// Shared first-run readout. The managed-footer bit limits the managed answer
+/// to the footers of the dialogs it has always answered.
+fn first_run_dialog_text(screen: &[String]) -> Option<startup_dialog::Readout> {
+    let (footer, agent, managed_footer) = claude_hooks::confirmation_footer(screen)?;
+    let top = if agent == "codex" {
+        screen[..footer]
+            .iter()
+            .rposition(|row| matches!(row.trim(), "Folder access" | "Hooks need review"))?
+    } else {
+        screen[..footer]
+            .iter()
+            .rposition(|row| row.trim_start().starts_with('─'))
+            .map_or(0, |rule| rule + 1)
+    };
     let text = screen[top..footer]
         .iter()
         .map(|row| row.trim())
         .filter(|row| !row.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    (!text.is_empty()).then(|| text.chars().take(FIRST_RUN_DIALOG_TEXT_MAX).collect())
+    if text.is_empty() {
+        return None;
+    }
+    let text: String = text.chars().take(FIRST_RUN_DIALOG_TEXT_MAX).collect();
+    let (kind, managed_answer) = startup_dialog::classify(&text);
+    Some(startup_dialog::Readout {
+        text,
+        agent,
+        kind,
+        managed_answer,
+        managed_footer,
+        selected: screen[top..footer]
+            .iter()
+            .any(|row| selected_choice(row).is_some()),
+    })
 }
 
 /// The choice text of a row that carries the selection marker.
@@ -1448,7 +1462,7 @@ fn selected_choice(row: &str) -> Option<&str> {
 fn managed_claude_imports_dialog(screen: &[String]) -> bool {
     screen
         .iter()
-        .any(|row| row.contains("Allow external CLAUDE.md file imports?"))
+        .any(|row| startup_dialog::classify(row).1 == Some(startup_dialog::ManagedAnswer::Imports))
         && screen.iter().any(|row| {
             selected_choice(row).is_some_and(|c| c.starts_with("No, disable external imports"))
         })
@@ -1465,16 +1479,14 @@ fn managed_first_run_dialog(
     session_id: &str,
     agent_type: Option<&str>,
     screen: &[String],
+    dialog: Option<&startup_dialog::Readout>,
 ) -> Option<String> {
     let mut managed = state.managed_first_run.get_mut(session_id)?;
-    let text = first_run_dialog_text(screen)?;
-    let flat = text.replace('\n', " ");
-    let claude = agent_type == Some("claude");
-    let trust = claude
-        && managed.answer_trust
-        && flat.contains("Quick safety check:")
-        && flat.contains("Is this a project you created or one you trust?");
-    let imports = claude && flat.contains("Allow external CLAUDE.md file imports?");
+    let dialog = dialog.filter(|dialog| dialog.managed_footer)?;
+    let text = dialog.text.clone();
+    let policy = dialog.managed_policy(agent_type, managed.answer_trust);
+    let trust = policy == Some(startup_dialog::ManagedAnswer::Trust);
+    let imports = policy == Some(startup_dialog::ManagedAnswer::Imports);
     let (answered, keys): (&mut bool, &[&[u8]]) = if trust {
         (
             &mut managed.trust_answered,
@@ -1510,9 +1522,7 @@ fn managed_first_run_dialog(
 /// permission prompts, chat text and a manually changed selection stay intact.
 fn managed_claude_trust_dialog(screen: &[String]) -> bool {
     let text = screen.join(" ");
-    if !text.contains("Quick safety check:")
-        || !text.contains("Is this a project you created or one you trust?")
-    {
+    if startup_dialog::classify(&text).1 != Some(startup_dialog::ManagedAnswer::Trust) {
         return false;
     }
     let yes = screen
@@ -1565,7 +1575,7 @@ fn answer_managed_first_run_dialog(
     state.retire_turn_interrupt(session_id);
     for (index, key) in keys.iter().enumerate() {
         if index > 0 {
-            std::thread::sleep(INJECT_ENTER_GAP);
+            std::thread::sleep(injection_clear_gap());
         }
         writer
             .write_all(key)
@@ -1610,6 +1620,8 @@ struct ChunkProcessor {
     last_status_task: Option<(u64, String)>,
     /// Dedup: don't re-emit the same question prompt_text
     last_question_text: Option<String>,
+    claude_draft_wait: bool,
+    claude_deferred_protocol_wait: bool,
     /// Tail of the previous chunk holding an OSC sequence the read split in
     /// half. A PTY read boundary falls wherever the kernel decides, so a chunk
     /// can end mid-escape; the raw-stream parsers match on complete sequences
@@ -1722,14 +1734,13 @@ fn alt_screen_toast_message(label: &str, agent_type: Option<&str>) -> String {
 impl ChunkProcessor {
     /// Publish the open native request and its card of whichever owner holds one.
     fn publish_wait(&self, state: &AppState, session_id: &str) {
-        let wait_request = self
-            .claude_hooks
-            .wait_request()
+        let claude = (!self.claude_draft_wait).then_some(&self.claude_hooks);
+        let wait_request = claude
+            .and_then(claude_hooks::ClaudeHooks::wait_request)
             .or(self.codex_tools.wait_request())
             .or(self.ego_events.wait_request());
-        let wait_card = self
-            .claude_hooks
-            .wait_card()
+        let wait_card = claude
+            .and_then(claude_hooks::ClaudeHooks::wait_card)
             .or(self.codex_tools.wait_card())
             .or(self.ego_events.wait_card());
         publish_wait_request(state, session_id, wait_request, wait_card);
@@ -1756,8 +1767,9 @@ impl ChunkProcessor {
 
     /// Apply one ego `agent-event` frame. Its turn frames own the shell state
     /// (#3064-3141): `turn_start` is busy, `turn_end` is idle even when ego
-    /// still owns work, because ego's composer takes input again. Returns true
-    /// when the frame ended the turn here.
+    /// still owns work, because ego's composer takes input again. A compaction
+    /// scope holds busy across its checkpoint turn. Returns true when the frame
+    /// ended foreground activity here.
     fn receive_ego_background_event(
         &mut self,
         state: &AppState,
@@ -1779,10 +1791,16 @@ impl ChunkProcessor {
             Some(ego_events::TurnEdge::Started) => {
                 self.handle_tuic_state("busy", session_id, state)
             }
+            Some(ego_events::TurnEdge::CompactionEnded) => {
+                self.handle_tuic_state("idle", session_id, state);
+                return true;
+            }
             // The coarse frame ego writes just before `turn_end` already
             // closed a turn that owns nothing; closing it again here would
             // drop an injection claim the idle edge just took.
-            Some(ego_events::TurnEdge::Ended) if ego_owns_work(state, session_id) => {
+            Some(ego_events::TurnEdge::Ended)
+                if !self.ego_events.compacting() && ego_owns_work(state, session_id) =>
+            {
                 self.retire_tools();
                 self.handle_tuic_state("idle", session_id, state);
                 return true;
@@ -1856,6 +1874,8 @@ impl ChunkProcessor {
             intent_break_parser: vte::Parser::new(),
             last_status_task: None,
             last_question_text: None,
+            claude_draft_wait: false,
+            claude_deferred_protocol_wait: false,
             raw_carry: String::new(),
             last_choice_prompt_sig: None,
             slash_menu_visible: false,
@@ -2430,12 +2450,24 @@ impl ChunkProcessor {
             )
         };
 
-        // Reported below by the open-dialog recovery when TUIC does not answer it.
-        let unanswered_first_run_dialog = screen_present
-            .then(|| {
-                managed_first_run_dialog(state, session_id, agent_type.as_deref(), &screen_buf)
-            })
+        // Read once: managed policy and user notification consume the same rows.
+        let first_run = screen_present
+            .then(|| first_run_dialog_text(&screen_buf))
             .flatten();
+        let managed_dialog = managed_first_run_dialog(
+            state,
+            session_id,
+            agent_type.as_deref(),
+            &screen_buf,
+            first_run.as_ref(),
+        );
+        let unanswered_first_run_dialog = first_run.as_ref().filter(|dialog| {
+            if state.managed_first_run.contains_key(session_id) && dialog.managed_footer {
+                managed_dialog.is_some()
+            } else {
+                dialog.startup(agent_type.as_deref()).is_some()
+            }
+        });
 
         if startup_alt_screen {
             let label = state
@@ -2492,6 +2524,7 @@ impl ChunkProcessor {
 
         // Handle terminal events from alacritty (title, clipboard, PTY writes, OSC 133, TUIC)
         let mut tuic_events: Vec<ParsedEvent> = Vec::new();
+        let mut claude_protocol_awaiting = false;
         // Lifecycle markers retract recovery; they do not announce it. Track the
         // pending snapshot too, since these events are published after this loop.
         let mut recovery_active = state
@@ -2529,8 +2562,6 @@ impl ChunkProcessor {
                         write_terminal_reply(state, session_id, response.as_bytes(), "PtyWrite");
                     }
                     TermEvent::Title(title) => {
-                        #[cfg(test)]
-                        tests::OSC_TITLE_ALLOCATION.with(|slot| slot.set(title.as_ptr()));
                         #[cfg(feature = "desktop")]
                         if let Some(a) = state.app_handle.read().as_ref() {
                             let _ = a.emit(&format!("pty-title-{session_id}"), &title);
@@ -2810,6 +2841,10 @@ impl ChunkProcessor {
                                 None => {}
                             }
                         }
+                        "state" if !terminal_output && agent_type.as_deref() == Some("ego") => {
+                            // Ego has no installed hook. A nested agent's legacy
+                            // prompt must not take over ego's native PTY lifecycle.
+                        }
                         "state" => {
                             if agent_type.as_deref() == Some("codex") {
                                 // A Codex child's prompt is not a lead turn (#2635-8052).
@@ -2870,7 +2905,13 @@ impl ChunkProcessor {
                             // A Codex Stop-hook idle only requests the stop (#3160-8006).
                             let held_stop =
                                 payload == "idle" && defer_codex_stop(state, session_id);
-                            if !(held_stop || ego_turns && payload == "busy") {
+                            let compaction_holds_idle = ego_turns
+                                && self.ego_events.compacting()
+                                && matches!(payload.as_str(), "idle" | "error");
+                            if !(held_stop
+                                || ego_turns && payload == "busy"
+                                || compaction_holds_idle)
+                            {
                                 self.handle_tuic_state(&payload, session_id, state);
                             }
                             if matches!(payload.as_str(), "busy" | "idle" | "error")
@@ -2878,6 +2919,16 @@ impl ChunkProcessor {
                             {
                                 recovery_active = false;
                                 tuic_events.push(ParsedEvent::ProviderRecovery { recovery: None });
+                            }
+                            if agent_type.as_deref() == Some("claude") {
+                                match payload.as_str() {
+                                    "awaiting" => claude_protocol_awaiting = true,
+                                    "busy" | "idle" | "prompt" | "error" => {
+                                        claude_protocol_awaiting = false;
+                                        self.claude_deferred_protocol_wait = false;
+                                    }
+                                    _ => {}
+                                }
                             }
                             if let Some(evt) = tuic_state_awaiting_event(&payload, line as i64) {
                                 tuic_events.push(evt);
@@ -2980,6 +3031,22 @@ impl ChunkProcessor {
             self.parser.reset_input_dedup();
         }
         let suppress_notifications = in_resize_grace || in_startup_grace;
+        // Claude's blocked report can precede both the preview and the native
+        // permission receipt. Hold either signal while its draft blocks answers.
+        let claude_wait = agent_type.as_deref() == Some("claude")
+            && (self.claude_hooks.wait_request().is_some()
+                || claude_protocol_awaiting
+                || self.claude_deferred_protocol_wait);
+        let was_deferred = self.claude_draft_wait;
+        self.claude_draft_wait = claude_wait
+            && (was_deferred || claude_hooks::composer_has_draft(&screen_buf))
+            && !claude_hooks::has_answer_footer(&screen_buf);
+        self.claude_deferred_protocol_wait = self.claude_draft_wait
+            && (claude_protocol_awaiting || self.claude_deferred_protocol_wait);
+        if was_deferred && claude_wait && !self.claude_draft_wait {
+            self.last_question_text = None;
+            tuic_events.extend(tuic_state_awaiting_event("awaiting", -1));
+        }
         // After this chunk's hook receipts: name the request a live wait belongs to.
         self.publish_wait(state, session_id);
         let mut events = tuic_events;
@@ -3435,12 +3502,25 @@ impl ChunkProcessor {
                 ParsedEvent::UserInput { .. } | ParsedEvent::ChoiceCleared => Some(false),
                 _ => None,
             });
+            let needs_name = unanswered_first_run_dialog.is_some_and(|dialog| {
+                state
+                    .session_maps
+                    .session_states
+                    .get(session_id)
+                    .is_none_or(|session| {
+                        session.question_text.as_deref() != Some(dialog.text.as_str())
+                    })
+            });
+            if unanswered_first_run_dialog.is_some() {
+                // The live native controls supply the one question for this tick.
+                events.retain(|event| !matches!(event, ParsedEvent::Question { .. }));
+            }
             if let Some(evt) = rearm_awaiting_for_open_dialog(
                 screen,
-                pending_awaiting.unwrap_or(awaiting),
-                has_choice,
-                pending_awaiting == Some(true),
-                unanswered_first_run_dialog.as_deref(),
+                pending_awaiting.unwrap_or(awaiting) && !needs_name,
+                has_choice && unanswered_first_run_dialog.is_none(),
+                pending_awaiting == Some(true) && unanswered_first_run_dialog.is_none(),
+                unanswered_first_run_dialog.map(|dialog| dialog.text.as_str()),
             ) {
                 // Clear the dedup: the badge is off, so this event must reach state.
                 self.last_question_text = None;
@@ -3467,6 +3547,14 @@ impl ChunkProcessor {
 
         // Emit events with dedup, grace filtering, and PlanFile resolution.
         for event in &events {
+            if self.claude_draft_wait
+                && matches!(
+                    event,
+                    ParsedEvent::Question { .. } | ParsedEvent::ChoicePrompt { .. }
+                )
+            {
+                continue;
+            }
             // During startup/resize grace, suppress low-confidence notifications to
             // avoid boot-noise false positives — but let CONFIDENT questions through.
             // An agent can signal an approval prompt via its "Action Required" title
@@ -3689,6 +3777,14 @@ impl ChunkProcessor {
             if let Ok(mut json) = serde_json::to_value(emit_event) {
                 if let Some(object) = json.as_object_mut() {
                     object.insert("_turn_epoch".to_string(), turn_epoch.into());
+                    if let ParsedEvent::Question { prompt_text, .. } = emit_event
+                        && let Some(dialog) = unanswered_first_run_dialog
+                        && dialog.text == *prompt_text
+                        && dialog.startup(agent_type.as_deref()).is_some()
+                        && let Some(kind) = dialog.kind
+                    {
+                        object.insert("dialog_kind".to_string(), kind.into());
+                    }
                 }
                 #[cfg(feature = "desktop")]
                 if let Some(app) = state.app_handle.read().as_ref() {
@@ -3699,6 +3795,39 @@ impl ChunkProcessor {
                     parsed: json.into(),
                 });
             }
+        }
+
+        if screen_present
+            && unanswered_first_run_dialog.is_none()
+            && matches!(
+                screen_activity,
+                AgentScreenActivity::Ready | AgentScreenActivity::Interrupted
+            )
+            && let Some(prompt) =
+                state
+                    .session_maps
+                    .session_states
+                    .get(session_id)
+                    .and_then(|session| {
+                        session
+                            .startup_dialog
+                            .as_ref()
+                            .filter(|dialog| {
+                                session.question_text.as_deref() == Some(dialog.text.as_str())
+                            })
+                            .map(|dialog| dialog.text.clone())
+                    })
+        {
+            // A later tool question is not ours to clear.
+            state.emit_pty_event(crate::state::AppEvent::PtyParsed {
+                session_id: session_id.to_string(),
+                parsed: serde_json::json!({
+                    "type": "protocol-question-cleared",
+                    "expected_question_text": prompt,
+                    "_turn_epoch": turn_epoch,
+                })
+                .into(),
+            });
         }
 
         // Codex can cancel an approval with Esc without emitting a typed line

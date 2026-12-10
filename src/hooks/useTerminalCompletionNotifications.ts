@@ -33,7 +33,7 @@ export function useTerminalCompletionNotifications(): void {
 		if (!terminal) return;
 		const seconds = Math.round(completion.duration_ms / 1000);
 		appLogger.info("terminal", `[Notify] ${id} completion — busy for ${seconds}s then idle`);
-		terminalsStore.update(id, { activity: true, unseen: true });
+		terminalsStore.update(id, { unseen: true });
 		if (completion.muted) {
 			appLogger.debug("terminal", `[Notify] ${id} completion chime muted — orchestrated (remote) session`);
 		} else {

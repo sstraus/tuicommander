@@ -352,13 +352,37 @@ fn legacy_dotdir() -> PathBuf {
 
 /// Copy all files from legacy config dir to new platform dir.
 fn migrate_config_dir(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
-    copy_dir_recursive(from, to)?;
+    // The presence of config.json makes the destination authoritative. Copy it
+    // last, and never expose even a partial copy at that name.
+    let completion = std::path::Path::new(APP_CONFIG_FILE);
+    copy_dir_recursive(from, to, Some(completion))?;
+    let source = from.join(completion);
+    let target = to.join(completion);
+    match source.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() || metadata.is_symlink() => {
+            let staging = tempfile::tempdir_in(to).map_err(|e| e.to_string())?;
+            let staged = staging.path().join(completion);
+            if metadata.is_symlink() {
+                recreate_symlink(&source, &staged)?;
+            } else {
+                std::fs::copy(&source, &staged).map_err(|e| format!("Copy error: {e}"))?;
+            }
+            std::fs::rename(&staged, &target).map_err(|e| format!("Publish error: {e}"))?;
+        }
+        Ok(_) => return Err(format!("Unexpected config file type: {}", source.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Config metadata error: {e}")),
+    }
     tracing::info!(from = %from.display(), to = %to.display(), "Migrated config directory");
     Ok(())
 }
 
 /// Recursively copy a directory, preserving symlinks.
-fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+fn copy_dir_recursive(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    skip: Option<&std::path::Path>,
+) -> Result<(), String> {
     std::fs::create_dir_all(to)
         .map_err(|e| format!("Failed to create dir {}: {e}", to.display()))?;
 
@@ -366,7 +390,11 @@ fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) -> Result<()
         .map_err(|e| format!("Failed to read dir {}: {e}", from.display()))?
     {
         let entry = entry.map_err(|e| format!("Dir entry error: {e}"))?;
-        let dest = to.join(entry.file_name());
+        let name = entry.file_name();
+        if skip == Some(std::path::Path::new(&name)) {
+            continue;
+        }
+        let dest = to.join(name);
         let file_type = entry
             .file_type()
             .map_err(|e| format!("File type error: {e}"))?;
@@ -376,7 +404,7 @@ fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) -> Result<()
         } else if file_type.is_file() {
             std::fs::copy(entry.path(), &dest).map_err(|e| format!("Copy error: {e}"))?;
         } else if file_type.is_dir() {
-            copy_dir_recursive(&entry.path(), &dest)?;
+            copy_dir_recursive(&entry.path(), &dest, None)?;
         }
     }
     Ok(())
@@ -386,6 +414,10 @@ fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) -> Result<()
 fn recreate_symlink(source: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
     let target = std::fs::read_link(source)
         .map_err(|e| format!("Failed to read symlink {}: {e}", source.display()))?;
+    // A previous attempt may already have copied this link.
+    if std::fs::read_link(dest).is_ok_and(|existing| existing == target) {
+        return Ok(());
+    }
     #[cfg(unix)]
     std::os::unix::fs::symlink(&target, dest)
         .map_err(|e| format!("Failed to create symlink {}: {e}", dest.display()))?;
@@ -924,7 +956,7 @@ pub(crate) struct AppConfig {
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"next_session","effect":"Used when the next session or process starts; existing sessions retain their launch configuration.","operations":["get","set"],"confirmationClass":"ordinary"}))]
     pub(crate) font_family: String,
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Updates font size for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
-    #[schemars(range(min = 1))]
+    #[schemars(range(min = 8, max = 32))]
     pub(crate) font_size: u16,
     /// Terminal font weight (100–900, e.g. 200 = ExtraLight, 400 = Regular)
     #[serde(default = "default_font_weight")]
@@ -1012,7 +1044,7 @@ pub(crate) struct AppConfig {
     /// Default font size for new terminals
     #[serde(default = "default_font_size")]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"next_session","effect":"Used when the next session or process starts; existing sessions retain their launch configuration.","operations":["get","set"],"confirmationClass":"ordinary"}))]
-    #[schemars(range(min = 1))]
+    #[schemars(range(min = 8, max = 32))]
     pub(crate) default_font_size: u16,
     /// Maximum binary attachment upload, in bytes (must be positive).
     #[serde(default = "default_attachment_max_bytes")]
@@ -1047,6 +1079,7 @@ pub(crate) struct AppConfig {
     /// Maximum characters for tab names before truncation
     #[serde(default = "default_max_tab_name_length")]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Updates max tab name length for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
+    #[schemars(range(min = 10, max = 60))]
     pub(crate) max_tab_name_length: u32,
     /// Split tab mode: separate (each pane gets a tab) or unified (one shared tab)
     #[serde(default)]
@@ -1244,6 +1277,7 @@ pub(crate) struct AppConfig {
     /// Minutes of idle + unfocused before SIGSTOP on process group. 0 = disabled.
     #[serde(default = "default_standby_timeout")]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Updates standby timeout minutes for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
+    #[schemars(range(min = 0, max = 60))]
     pub(crate) standby_timeout_minutes: u16,
     /// User-defined launchers shown in the "Open in" menu alongside built-ins.
     #[serde(default)]
@@ -1257,6 +1291,10 @@ pub(crate) struct AppConfig {
     #[serde(default = "default_true")]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Uses the gh CLI login as a GitHub token source before OAuth.","operations":["get","set"],"confirmationClass":"ordinary"}))]
     pub(crate) github_use_gh_cli: bool,
+    /// Enable native PR event streams after GitHub grants preview access.
+    #[serde(default)]
+    #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Uses GitHub PR event streams for visible repositories with preview access.","operations":["get","set"],"confirmationClass":"ordinary"}))]
+    pub(crate) github_pr_event_streams: bool,
 }
 
 /// A user-defined launcher for the "Open in" menu. The executable is spawned
@@ -1469,6 +1507,7 @@ impl Default for AppConfig {
             custom_launchers: Vec::new(),
             inline_blame_enabled: true,
             github_use_gh_cli: true,
+            github_pr_event_streams: false,
         }
     }
 }
@@ -1581,6 +1620,7 @@ pub(crate) struct UIPrefsConfig {
     pub(crate) sidebar_visible: bool,
     #[serde(default = "default_sidebar_width")]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Updates sidebar width for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
+    #[schemars(range(min = 300, max = 500))]
     pub(crate) sidebar_width: u32,
     #[serde(default)]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Updates diff panel visible for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
@@ -5174,7 +5214,7 @@ pub(crate) fn save_keybindings(
 // Agents config
 pub(crate) fn read_agent_run_configs() -> Vec<AgentRunConfigSummary> {
     // Discovery reads saved profiles without running launch configuration migrations.
-    let config: AgentsConfig = load_json_config(AGENTS_CONFIG_FILE);
+    let config = read_agents_config();
     config
         .saved_run_configs()
         .into_iter()
@@ -5187,6 +5227,11 @@ pub(crate) async fn list_agent_run_configs() -> Result<Vec<AgentRunConfigSummary
     tokio::task::spawn_blocking(read_agent_run_configs)
         .await
         .map_err(|error| format!("Agent run configuration listing failed: {error}"))
+}
+
+/// Read saved settings without running migrations or taking the config writer lock.
+pub(crate) fn read_agents_config() -> AgentsConfig {
+    load_json_config(AGENTS_CONFIG_FILE)
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
@@ -6574,12 +6619,14 @@ mod tests {
             custom_launchers: Vec::new(),
             inline_blame_enabled: true,
             github_use_gh_cli: true,
+            github_pr_event_streams: true,
         };
         let loaded: AppConfig = round_trip_in_dir(dir.path(), "config.json", &cfg);
         assert_eq!(loaded.shell.as_deref(), Some("/bin/zsh"));
         assert_eq!(loaded.font_size, 16);
         assert_eq!(loaded.ide, "cursor");
         assert_eq!(loaded.ego_executable, "/opt/ego/bin/ego");
+        assert!(loaded.github_pr_event_streams);
         assert_eq!(loaded.ego_profile, "coordinator");
         assert_eq!(loaded.ai_chat_master_prompt, "Delegate investigations");
         assert_eq!(loaded.ai_chat_workspace, "/srv/chat");
@@ -8720,6 +8767,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "- remember this\n");
     }
 
+    // Catches: the next launch using a partially copied directory after a failed migration.
+    #[test]
+    fn interrupted_directory_migration_does_not_publish_app_config() {
+        let scratch = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let source = scratch.path().join("legacy");
+        let target = scratch.path().join("new");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join(APP_CONFIG_FILE), "{}").unwrap();
+        fs::write(source.join("agents.json"), "{\"agents\":{}}").unwrap();
+        fs::create_dir(target.join("agents.json")).unwrap();
+
+        let error = migrate_config_dir(&source, &target).unwrap_err();
+        assert!(error.starts_with("Copy error:"), "{error}");
+        assert!(!target.join(APP_CONFIG_FILE).exists());
+
+        fs::remove_dir(target.join("agents.json")).unwrap();
+        migrate_config_dir(&source, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join(APP_CONFIG_FILE)).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("agents.json")).unwrap(),
+            "{\"agents\":{}}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn copy_dir_recursive_preserves_symlinks() {
@@ -8740,7 +8815,7 @@ mod tests {
         std::os::unix::fs::symlink(&sub, &dir_link).unwrap();
 
         let dest = dst.path().join("out");
-        copy_dir_recursive(src.path(), &dest).unwrap();
+        copy_dir_recursive(src.path(), &dest, None).unwrap();
 
         // Verify the file symlink was recreated (not copied as a regular file)
         let dest_link = dest.join("link.txt");

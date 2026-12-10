@@ -62,6 +62,28 @@ describe("Interactions: ACP v2 permission", () => {
 		expect((window as { __pwned?: unknown }).__pwned).toBeUndefined();
 	});
 
+	it("focuses the requested card rather than the first pending card", () => {
+		const requests: AcpPendingInteraction[] = ["first", "wanted"].map((id) => ({
+			kind: "permission",
+			requestId: id,
+			sessionId: SESSION,
+			request: { sessionId: SESSION, title: id, options: OPTIONS },
+		}));
+		render(() => (
+			<Interactions
+				interactions={() => requests}
+				focusRequestId="wanted"
+				onPermission={vi.fn()}
+				onPermissionDismissed={vi.fn()}
+				onElicitationAccepted={vi.fn()}
+				onElicitationDeclined={vi.fn()}
+				onElicitationCancelled={vi.fn()}
+			/>
+		));
+		expect(document.activeElement?.textContent).toContain("wanted");
+		expect(document.activeElement?.textContent).not.toContain("first");
+	});
+
 	it("shows the command and its working directory for a command subject", () => {
 		const { container } = card({
 			title: "The sandbox refused a command access to /etc/hosts.",

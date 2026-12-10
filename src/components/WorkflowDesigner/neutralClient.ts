@@ -17,6 +17,13 @@ export function plainMessage(cause: unknown): string {
 	return cause instanceof HttpRpcError ? cause.detail : String(cause);
 }
 
+export interface NeutralLimits {
+	max_activations: number;
+	max_concurrency: number;
+	max_duration_ms: number;
+	effect_quotas?: Record<string, number>;
+}
+
 export type ControlNode =
 	| { type: "start" }
 	| { type: "end"; outcome: string }
@@ -214,7 +221,7 @@ export type NeutralAction =
 				request_id: string;
 				inputs: Record<string, JsonValue>;
 				subject: Record<string, JsonValue> | null;
-				limits: { max_activations: number; max_concurrency: number; max_duration_ms: number };
+				limits: NeutralLimits;
 			};
 	  };
 export function neutralClient(project: () => string) {

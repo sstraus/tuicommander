@@ -96,6 +96,7 @@ type ParsedEvent =
 	| { type: "agent-block"; action: "start" | "end"; line: number; exit_code?: number };
 
 export interface TerminalProps {
+	onOpenSettings?: (tab?: string) => void;
 	id: string;
 	cwd?: string | null;
 	onFocus?: (id: string) => void;
@@ -219,7 +220,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 			chatActive() &&
 			terminalsStore.get(props.id)?.shellState === "busy" &&
 			terminalsStore.get(props.id)?.agentType &&
-			!terminalsStore.get(props.id)?.awaitingInput
+			!["question", "error"].includes(terminalsStore.get(props.id)?.sessionActivity ?? "")
 		) {
 			await submitCompose("enqueue", sessionId, async (id) => {
 				const outcome = await pty.enqueueCommand(id, text);
@@ -305,33 +306,26 @@ export const Terminal: Component<TerminalProps> = (props) => {
 	// session without a mounted Terminal retries too. This component only shows the hint.
 	const [retryHint, setRetryHint] = createSignal(false);
 	createEffect(() => {
-		if (terminalsStore.get(props.id)?.awaitingInput !== "error") setRetryHint(false);
+		if (terminalsStore.get(props.id)?.sessionActivity !== "error") setRetryHint(false);
 	});
 	let agentDetectTimer: ReturnType<typeof setTimeout> | undefined;
 	let rafHandle = 0;
 	/** Disposer for the bounded zero-size retry, so it cannot outlive the effect run. */
 	let cancelSizeRetry: (() => void) | null = null;
 
-	let activityFlagged = false;
 	const mountedAt = performance.now();
 	let lastDataAtTimestamp = 0;
 	let planFileNotified = false;
 
-	createEffect(() => {
-		if (terminalsStore.state.activeId === props.id) {
-			activityFlagged = false;
-		}
-	});
-
-	// Edge-detection for notification sounds: play once per awaitingInput transition.
-	// Event handlers set state idempotently; this effect handles the one-shot sound.
+	// Edge-detection for notification sounds: play once per backend activity transition.
 	// Low-confidence questions are debounced to avoid phantom notifications when the
-	// user is already typing (awaitingInput set then cleared within milliseconds).
+	// user is already typing (question activity set then cleared within milliseconds).
 	let prevAwaitingInput: AwaitingInputType = null;
 	let questionDebounceTimer = 0;
 	createEffect(() => {
 		const term = terminalsStore.get(props.id);
-		const current = term?.awaitingInput ?? null;
+		const activity = term?.sessionActivity;
+		const current = activity === "question" || activity === "error" ? activity : null;
 		const confident = term?.awaitingInputConfident ?? false;
 		const sound = getAwaitingInputSound(prevAwaitingInput, current);
 		prevAwaitingInput = current;
@@ -353,7 +347,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 				// Debounce low-confidence questions: if cleared within 500ms, skip notification
 				questionDebounceTimer = setTimeout(() => {
 					questionDebounceTimer = 0;
-					if (terminalsStore.get(props.id)?.awaitingInput === "question") {
+					if (terminalsStore.get(props.id)?.sessionActivity === "question") {
 						appLogger.info("terminal", `[Notify] ${props.id} question — awaitingInput transition (debounced)`);
 						notificationsStore.playQuestion(props.id);
 					}
@@ -402,10 +396,6 @@ export const Terminal: Component<TerminalProps> = (props) => {
 			lastDataAtTimestamp = now;
 			terminalsStore.touchLastDataAt(props.id, now);
 		}
-		if (terminalsStore.state.activeId !== props.id && !activityFlagged) {
-			activityFlagged = true;
-			terminalsStore.update(props.id, { activity: true });
-		}
 	};
 
 	const handlePtyTitle = (title: string) => {
@@ -416,6 +406,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 			!shouldApplyOscTitle({
 				nameIsCustom: term.nameIsCustom,
 				nameFromSpawn: term.nameFromSpawn,
+				launchTitlePending: term.launchTitlePending,
 				agentIntent: term.agentIntent,
 				intentTabTitle: settingsStore.state.intentTabTitle,
 			})
@@ -434,12 +425,22 @@ export const Terminal: Component<TerminalProps> = (props) => {
 		}
 	};
 
+	// The flat view stays mounted while a split pane or floating view owns the tab.
+	// Use hosting, not visibility: an inactive tab still needs its metadata events.
+	const ownsSessionEvents = () => {
+		if (props.alwaysVisible) return true;
+		if (terminalsStore.isDetached(props.id)) return false;
+		const inSplit = paneLayoutStore.isSplit() && !!paneLayoutStore.getGroupForTab(props.id);
+		return !!props.paneHosted === inSplit;
+	};
+
 	/** Set up event listeners for a known session ID */
 	const attachSessionListeners = async (targetSessionId: string) => {
+		const acceptsEvents = () => !disposed && sessionId === targetSessionId && ownsSessionEvents();
 		// Shared handler for structured events from Rust OutputParser.
 		// Used by both Tauri (listen) and browser (WebSocket onParsed) modes.
 		const handleParsedEvent = (parsed: ParsedEvent) => {
-			if (disposed) return;
+			if (!acceptsEvents()) return;
 			switch (parsed.type) {
 				case "progress": {
 					// Ignore indeterminate progress: the tab already shows detected activity.
@@ -532,18 +533,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 					// A submitted prompt starts a new turn. Clear old choices and allow
 					// new ones even when busy was emitted before this input echo.
 					terminalsStore.update(props.id, { suggestDismissed: false, suggestedActions: null, activeSubTasks: 0 });
-					// Input answers a question, but does not prove API recovery. In
-					// particular auto-retry can submit continue without starting work.
-					if (terminalsStore.get(props.id)?.awaitingInput === "question") {
-						terminalsStore.clearAwaitingInput(props.id);
-					}
-					invoke<string | null>("get_last_prompt", { sessionId: targetSessionId })
-						.then((prompt) => {
-							if (prompt !== null) terminalsStore.setLastPrompt(props.id, prompt);
-						})
-						.catch((err) => {
-							appLogger.debug("terminal", "get_last_prompt failed", { sessionId: targetSessionId, error: String(err) });
-						});
+					// The next backend snapshot owns question retraction.
 					break;
 				case "api-error": {
 					const agent = terminalsStore.get(props.id)?.agentType;
@@ -556,9 +546,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 					const kindLabel = kind === "server" ? "server error" : kind === "auth" ? "auth failure" : "API error";
 					appLogger.error("terminal", `${label}: ${kindLabel} (${patternName})`);
 
-					// Keep failure visible until the backend observes real recovery. The
-					// backend owns the retry itself.
-					terminalsStore.setAwaitingInput(props.id, "error");
+					// The backend snapshot owns failure visibility and recovery.
 					setRetryHint(kind === "server");
 					break;
 				}
@@ -680,9 +668,15 @@ export const Terminal: Component<TerminalProps> = (props) => {
 			targetSessionId,
 			() => {},
 			() => {
-				if (disposed) return;
+				if (disposed || sessionId !== targetSessionId) return;
 				// Suspend closes the PTY on purpose and keeps the tab as it is.
 				if (isSuspendingOrSuspended(props.id)) return;
+				// Even a hidden sibling must drop its canvas binding before it can become visible again.
+				if (!ownsSessionEvents()) {
+					sessionId = null;
+					setCurrentSessionId(null);
+					return;
+				}
 				// Guard: terminal may have been removed from the store already
 				// (e.g. pane closed). Updating a removed entry would recreate it as a ghost.
 				const stillExists = terminalsStore.get(props.id);
@@ -739,8 +733,12 @@ export const Terminal: Component<TerminalProps> = (props) => {
 				}
 			},
 			{
-				onActivity: handlePtyActivity,
-				onTitle: handlePtyTitle,
+				onActivity: () => {
+					if (acceptsEvents()) handlePtyActivity();
+				},
+				onTitle: (title) => {
+					if (acceptsEvents()) handlePtyTitle(title);
+				},
 				onReconnecting: (attempt, max) => setReconnecting({ attempt, max }),
 				onReconnected: () => setReconnecting(null),
 				// Browser mode: receive parsed events via WebSocket JSON frames
@@ -750,7 +748,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 					}
 				},
 				onStateChange: (snapshot) => {
-					if (disposed) return;
+					if (!acceptsEvents()) return;
 					applySessionStateEvent({ session_id: targetSessionId, state: snapshot });
 				},
 			},
@@ -789,7 +787,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 			// let the user disable OSC 52 entirely via settings. (Gated here, off the
 			// per-byte parse hot path — this fires once per actual OSC 52 sequence.)
 			unlistenClipboardStore = await listen<string>(`pty-clipboard-store-${targetSessionId}`, (event) => {
-				if (!settingsStore.state.osc52Clipboard) return;
+				if (!acceptsEvents() || !settingsStore.state.osc52Clipboard) return;
 				writeClipboard(event.payload).catch(() => {});
 				const name = terminalsStore.get(props.id)?.name || "terminal";
 				toastsStore.add("Clipboard updated", `by ${name}`, "info");
@@ -806,7 +804,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 			// the normalized snapshot, which the atom must not override (#3159-eee1).
 			invoke<string | null>("get_shell_state", { sessionId: targetSessionId })
 				.then((rustState) => {
-					if (rustState && !terminalsStore.get(props.id)?.agentType) {
+					if (acceptsEvents() && rustState && !terminalsStore.get(props.id)?.agentType) {
 						const current = terminalsStore.get(props.id)?.shellState;
 						if (current !== rustState) {
 							appLogger.debug("terminal", `[ShellState] ${props.id} sync from Rust: "${current}" → "${rustState}"`);
@@ -865,8 +863,8 @@ export const Terminal: Component<TerminalProps> = (props) => {
 		const grid = calcGridSize(containerRef, props.id);
 
 		try {
-			let reconnected = false;
 			if (sessionId) {
+				const reconnectingId = sessionId;
 				try {
 					if (isPerfDebug()) {
 						const box = gridBox(containerRef);
@@ -881,31 +879,38 @@ export const Terminal: Component<TerminalProps> = (props) => {
 						});
 					}
 					await pty.resize(sessionId, grid.rows, grid.cols);
-					// Reuse the eager/resume attachment, but recover an initial handshake failure.
-					if (!(await sessionListenersReady)) {
-						if (disposed) return;
-						detachSessionListeners();
-						await attachSessionListeners(sessionId);
-					}
-					reconnected = true;
-					appLogger.info("terminal", `initSession(${props.id}) — reconnected to ${sessionId}`);
-					detectAgentForTerminal(props.id, "idle").catch(() => {});
-				} catch {
-					// If we unmounted during the resize await, onCleanup already tore
-					// down listeners; setCurrentSessionId below would recompute a
-					// disposed <Show> and crash the SolidJS root (UI freeze). Bail.
+					if (sessionId !== reconnectingId) return;
+				} catch (error) {
 					if (disposed) return;
-					appLogger.warn(
-						"terminal",
-						`initSession(${props.id}) — resize failed for ${sessionId}, creating FRESH session`,
-					);
-					sessionId = null;
-					setCurrentSessionId(null);
-					detachSessionListeners();
+					appLogger.warn("terminal", `Could not resize existing PTY ${reconnectingId}`, error);
+					// A failed resize does not mean the child exited. Only an authoritative
+					// local inventory can justify replacing the binding; mirrored rows can lag.
+					if (!getSessionConnection(reconnectingId)) {
+						const active = await pty.listActiveSessions().catch(() => undefined);
+						if (disposed || terminalsStore.get(props.id)?.sessionId !== reconnectingId) return;
+						if (active && !active.some((row) => row.session_id === reconnectingId)) {
+							sessionId = null;
+							setCurrentSessionId(null);
+							detachSessionListeners();
+						}
+					}
+				}
+				if (disposed) return;
+				if (sessionId) {
+					// A failed listener handshake must not replace the live shell either.
+					if (!(await sessionListenersReady)) {
+						if (disposed || sessionId !== reconnectingId) return;
+						detachSessionListeners();
+						await attachSessionListeners(reconnectingId).catch((error) => {
+							detachSessionListeners();
+							appLogger.error("terminal", "Failed to reattach session listeners", error);
+						});
+					}
+					if (!disposed && sessionId === reconnectingId) detectAgentForTerminal(props.id, "idle").catch(() => {});
+					return;
 				}
 			}
-			if (!reconnected) {
-				appLogger.debug("terminal", `initSession(${props.id}) — creating FRESH PTY session (no prior sessionId)`);
+			if (!sessionId) {
 				const termData = terminalsStore.get(props.id);
 				// The env flags describe the agent binary on the machine that will run
 				// it. Local resolves without a round trip — it is loaded at boot.
@@ -1421,12 +1426,12 @@ export const Terminal: Component<TerminalProps> = (props) => {
 				id="autoRetry"
 				when={
 					retryHint() &&
-					terminalsStore.get(props.id)?.awaitingInput === "error" &&
+					terminalsStore.get(props.id)?.sessionActivity === "error" &&
 					!!terminalsStore.get(props.id)?.agentType &&
 					!agentConfigsForRepo(props.cwd).isAutoRetryEnabled(terminalsStore.get(props.id)!.agentType!)
 				}
 			/>
-			<ViewModeToggle terminalId={props.id} onWheel={handleToggleWheel} />
+			<ViewModeToggle onOpenSettings={props.onOpenSettings} terminalId={props.id} onWheel={handleToggleWheel} />
 			<ChatViewFallbackBanner terminalId={props.id} />
 			<Show
 				when={
@@ -1551,6 +1556,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 						<CanvasTerminal
 							sessionId={sid}
 							terminalId={props.id}
+							ownsSessionEvents={ownsSessionEvents}
 							onOpenFilePath={props.onOpenFilePath}
 							onSearchOpen={() => openSearchBar()}
 							onSearchClose={() => closeSearchBar()}
@@ -1658,7 +1664,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 								return null;
 							}
 						}}
-						canSteerQueued={() => !terminalsStore.get(props.id)?.awaitingInput}
+						canSteerQueued={() => !["question", "error"].includes(terminalsStore.get(props.id)?.sessionActivity ?? "")}
 						onSteerQueued={async (commandId) => {
 							const owner = sessionId;
 							if (!owner) return;

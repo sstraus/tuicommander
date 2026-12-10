@@ -138,11 +138,71 @@ async fn graphql_200_exhaustion_blocks_graphql_bucket() {
 /// candidate tokens while the gateway has the bucket closed. A 401 that also
 /// says the bucket is empty ends the call: the candidate is refused unsent.
 #[tokio::test]
-#[serial_test::serial]
 async fn the_401_token_fallback_respects_the_gateway() {
+    const CHILD: &str = "TUIC_TEST_401_FALLBACK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let module = module_path!().split_once("::").unwrap().1;
+        let home = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("{module}::the_401_token_fallback_respects_the_gateway"),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("GH_TOKEN", "candidate-token")
+            .env_remove("GITHUB_TOKEN")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "child did not exercise the fallback: {stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    // Positive control: the same re-exec can send the child-only candidate,
+    // and the server sees it on the wire when the bucket is still open.
+    let mut control = mockito::Server::new_async().await;
+    let stale = control
+        .mock("POST", "/graphql")
+        .match_header("authorization", "Bearer stale")
+        .with_status(401)
+        .expect(1)
+        .create_async()
+        .await;
+    let candidate = control
+        .mock("POST", "/graphql")
+        .match_header("authorization", "Bearer candidate-token")
+        .with_status(200)
+        .with_body(r#"{"data":{"viewer":{"login":"candidate"}}}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let state = crate::state::tests_support::make_test_app_state();
+    *state.github.token.write() = Some("stale".into());
+    let reply = graphql_at(
+        &state,
+        &github_com_account(&state),
+        Origin::interactive("test"),
+        &format!("{}/graphql", control.url()),
+        "query { viewer { login } }",
+        serde_json::json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["data"]["viewer"]["login"], "candidate");
+    stale.assert_async().await;
+    candidate.assert_async().await;
+
     let mut server = mockito::Server::new_async().await;
     let refused = server
         .mock("POST", "/graphql")
+        .match_header("authorization", "Bearer stale")
         .with_status(401)
         .with_header("x-ratelimit-remaining", "0")
         .with_header("x-ratelimit-reset", "99999999999")
@@ -150,11 +210,15 @@ async fn the_401_token_fallback_respects_the_gateway() {
         .expect(1)
         .create_async()
         .await;
+    let blocked_candidate = server
+        .mock("POST", "/graphql")
+        .match_header("authorization", "Bearer candidate-token")
+        .expect(0)
+        .create_async()
+        .await;
     let state = crate::state::tests_support::make_test_app_state();
     *state.github.token.write() = Some("stale".into());
     let account = github_com_account(&state);
-    // SAFETY: serialised with every other test that touches the environment.
-    unsafe { std::env::set_var("GH_TOKEN", "candidate-token") };
 
     let result = graphql_at(
         &state,
@@ -166,11 +230,11 @@ async fn the_401_token_fallback_respects_the_gateway() {
         None,
     )
     .await;
-    unsafe { std::env::remove_var("GH_TOKEN") };
     let err = result.expect_err("an empty bucket ends the call");
 
     assert!(err.starts_with("rate-limit:"), "{err}");
     refused.assert_async().await;
+    blocked_candidate.assert_async().await;
 }
 
 /// Catches: `min_rate_budget` blind to the core bucket (`github.rs:272`): a

@@ -2,15 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../../../__tests__/mocks/tauri";
 import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
-import { mockInvoke } from "../../../__tests__/mocks/tauri";
+import { mockInvoke, recordedIpcReply } from "../../../__tests__/mocks/tauri";
 
 vi.mock("../../../transport", async (original) => {
 	const transport = await original<typeof import("../../../transport")>();
 	return {
 		...transport,
 		rpc: (command: string, ...args: unknown[]) => {
-			if (command === "load_mcp_upstreams") return Promise.resolve({ servers: [] });
-			if (command === "get_mcp_upstream_status") return Promise.resolve({ upstreams: [] });
+			if (command === "load_mcp_upstreams") return Promise.resolve(recordedIpcReply(command));
+			if (command === "get_mcp_upstream_status") return Promise.resolve(recordedIpcReply(command));
 			return Reflect.apply(transport.rpc, undefined, [command, ...args]);
 		},
 	};
@@ -124,7 +124,7 @@ describe("SettingsPanel search", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		mockInvoke.mockImplementation(async (command: string) => {
-			if (command === "load_mcp_upstreams") return { servers: [] };
+			if (command === "load_mcp_upstreams") return recordedIpcReply(command);
 			if (command === "list_remote_connections" || command === "remote_connection_statuses") return [];
 			if (command === "discover_ssh_hosts") return { hosts: [], hashed_count: 0 };
 			return undefined;
@@ -293,13 +293,7 @@ describe("SettingsPanel search", () => {
 	});
 
 	describe("offers only what the current client can open", () => {
-		it("offers nothing on AI Chat while the experimental feature is off", () => {
-			const { container } = open();
-			fireEvent.input(searchInput(container), { target: { value: "default model" } });
-			expect(resultRows(container)).toHaveLength(0);
-		});
-
-		it("offers AI Chat once the feature is on", () => {
+		it("offers AI Chat without an experimental opt-in", () => {
 			vi.mocked(settingsStore.isAiChatEnabled).mockReturnValue(true);
 			const { container } = open();
 			fireEvent.input(searchInput(container), { target: { value: "default model" } });
@@ -307,7 +301,7 @@ describe("SettingsPanel search", () => {
 		});
 
 		it("offers the ego executable while the experimental feature is off", () => {
-			// It lives on General, like MDKB, not behind the AI Chat flag.
+			// The executable picker stays on General.
 			const { container } = open();
 			fireEvent.input(searchInput(container), { target: { value: "ego executable" } });
 			const rows = resultRows(container);

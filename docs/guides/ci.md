@@ -5,8 +5,9 @@ Five GitHub Actions workflows compile Rust:
 | Workflow | Trigger | What it compiles |
 |---|---|---|
 | [`ci.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/ci.yml) | pull request, push to `main` or `release/**`, weekly, manual | clippy + `cargo nextest` + doctests on Linux, `tuic-remote` without the desktop feature, macOS and Windows archive plus four test partitions each |
-| [`release.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/release.yml) | version tag | the signed artifacts users install |
-| [`remote-daemon.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/remote-daemon.yml) | called by `release.yml` and `nightly.yml` | `tuic-remote` and `tuic-bridge` for Linux x64/ARM64, Windows x64 and macOS ARM64, uploaded to the `v*` release or to the rolling `nightly` release |
+| [`release.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/release.yml) | called by candidate CI on `release/**` | signed packages, updater manifest and notes attached to the candidate draft; publication is external to CI |
+| [`desktop-packages.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/desktop-packages.yml) | called by `release.yml` and `nightly.yml` | the shared four-platform desktop package matrix |
+| [`remote-daemon.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/remote-daemon.yml) | called by `release.yml` and `nightly.yml` | `tuic-remote` and `tuic-bridge` for Linux x64/ARM64, Windows x64 and macOS ARM64, uploaded to the candidate draft or to the rolling `nightly` release |
 | [`nightly.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/nightly.yml) | push to `nightly`, manual dispatch | the rolling `nightly` release |
 | [`audit.yml`](https://github.com/sstraus/tuicommander/blob/main/.github/workflows/audit.yml) | Monday 09:00 UTC | nothing — a prebuilt `cargo-audit` runs the advisory scan; accepted advisories live in `src-tauri/.cargo/audit.toml` |
 
@@ -105,6 +106,42 @@ these numbers do not claim a Linux CI pass. Vitest 5 `list --filesOnly` ignores
 `--shard`, so do not use it as a shard manifest: compare the JSON reports from
 actual runs instead. The workflow contract test also exercises the aggregate
 shell command against all 16 pairs of success, failure, cancellation and skip.
+
+## Shared desktop packaging
+
+`desktop-packages.yml` owns the desktop build matrix for nightly and candidate
+releases. Both callers pass an exact checkout commit. Nightly passes `nightly:
+true`; candidate CI passes the draft ID and tag validated by `release.yml`.
+Version patching and rolling-release uploads are nightly-only. Candidate builds
+stage package artifacts and attach them to the draft; `finalize-draft` assembles
+the updater manifest and release notes after desktop and daemon builds succeed.
+CI does not publish the candidate.
+
+Candidate package reuse is separate from Rust compiler caching. A desktop job
+can reuse an artifact from the previous numbered candidate only when its
+platform input tree matches, the source CI run is green, and the downloaded
+archive matches the artifact digest. A reuse miss runs the normal package build.
+Neither a reuse hit nor a YAML check proves that a cold build still works.
+
+Local validation has distinct limits:
+
+- `actionlint` checks workflow syntax, expressions and embedded shell scripts.
+  It does not execute hosted actions, signing, notarization or artifact uploads.
+- A local shell probe can verify environment-file writes, including paths with
+  spaces. It cannot prove the native package matrix.
+- Snapshot preflight receipts belong to an exact exported commit, tree and
+  validator revision. A prior candidate's receipt or an explicit waiver is not
+  evidence for a later workflow tree. Run the release owner's normal
+  `tools/release/snapshot.py` preflight for the frozen candidate; do not generate
+  a substitute passing receipt from static checks.
+- After an authorized workflow push, rehearse nightly and a throwaway candidate.
+  Compare their asset-name lists with the previous channel outputs, verify each
+  checksum against its downloaded file, and retain both manifests. Compare
+  byte-for-byte checksums only for identical reused artifacts: nightly version
+  stamping, signing and notarization can change freshly built bytes.
+
+These packaging checks do not replace the native partition inventory, warm-cache
+measurements or same-commit release-selection comparison described below.
 
 ## Nightly release ordering
 
@@ -297,8 +334,8 @@ its positive fixture-consumer and negative non-consumer assertions.
 ## macOS CI test compilation
 
 The macOS and Windows jobs use the same native compiler flags for the early
-desktop checks, Clippy and the test archive. (They no longer use sccache; see
-"Caches and sccache".)
+desktop checks, Clippy and the test archive. See
+[Native Rust CI](ci-native-rust.md) for the cache setup.
 
 The macOS cross-platform job has a 90-minute timeout. On `9a49ff1cb`, Clippy
 finished in 9m27s and the test build took 67m17s. Nextest fixture setup then

@@ -101,6 +101,10 @@ pub(super) const REPO_GUIDE: Guide = &[
         "branch_integration: one branch (path/branch required); content proof requires archive at exact tip before deletion; unknown is never proof.\n",
     ),
     (
+        &["safe_worktrees"],
+        "safe_worktrees: path required; preview only. ",
+    ),
+    (
         &["worktree_list"],
         "worktree_list: path required; shared sidebar lifecycle/removal verdict. ",
     ),
@@ -278,6 +282,7 @@ const REPO_ACTION_FIELDS: Fields = &[
     ("add", &["path"]),
     ("branch_integrations", &["path"]),
     ("branch_integration", &["path", "branch"]),
+    ("safe_worktrees", &["path"]),
     ("worktree_list", &["path"]),
     ("worktree_lifecycle", &["path", "branch"]),
     (

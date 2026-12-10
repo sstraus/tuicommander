@@ -94,7 +94,7 @@ describe("useTerminalCompletionNotifications", () => {
 
 		expect(playCompletion).toHaveBeenCalledTimes(1);
 		expect(playCompletion).toHaveBeenCalledWith(id);
-		expect(terminalsStore.get(id)).toMatchObject({ activity: true, unseen: true });
+		expect(terminalsStore.get(id)).toMatchObject({ unseen: true });
 	});
 
 	// Catches: a receipt already held at the first snapshot replayed as a new completion.

@@ -244,7 +244,7 @@ export function FilesScreen(props: FilesScreenProps) {
 				setError("Repository path is unavailable for this session.");
 				return;
 			}
-			const config = await rpc<RepositoryDocument>("load_repositories");
+			const config = (await rpc<RepositoryDocument | null>("load_repositories")) ?? {};
 			setRepositoryDocument(config);
 			const registered = Object.keys(config.repos ?? {});
 			setRepos(registered);
@@ -283,7 +283,7 @@ export function FilesScreen(props: FilesScreenProps) {
 			setError("Markdown file is unavailable.");
 			return;
 		}
-		const config = await rpc<RepositoryDocument>("load_repositories");
+		const config = (await rpc<RepositoryDocument | null>("load_repositories")) ?? {};
 		setRepositoryDocument(config);
 		setRepos(Object.keys(config.repos ?? {}));
 		const roots = [props.initialRepo?.worktreePath, ...Object.keys(config.repos ?? {})].filter(
@@ -402,7 +402,7 @@ export function FilesScreen(props: FilesScreenProps) {
 				setNotice(`File not found: ${target.absolute_path}`);
 				return;
 			}
-			const config = await rpc<{ repos?: Record<string, unknown> }>("load_repositories");
+			const config = (await rpc<RepositoryDocument | null>("load_repositories")) ?? {};
 			setRepos(Object.keys(config.repos ?? {}));
 			const destinationRoot =
 				[root, props.initialRepo?.worktreePath, ...repos()]

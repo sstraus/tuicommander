@@ -1,8 +1,9 @@
 //! One IPC/HTTP entry point for durable tabs and verified resume commands.
+use super::guards::CallerAuthority;
 use crate::{AppState, suspended_sessions};
 use axum::{
-    Extension, Json,
-    extract::{ConnectInfo, State},
+    Json,
+    extract::State,
     response::{IntoResponse, Response},
 };
 use std::sync::Arc;
@@ -73,11 +74,10 @@ fn action(state: &Arc<AppState>, request: &serde_json::Value) -> Result<serde_js
 
 pub(super) async fn action_http(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
-    auth: Option<Extension<super::guards::Authenticated>>,
+    caller: CallerAuthority,
     Json(request): Json<serde_json::Value>,
 ) -> Response {
-    if let Err(response) = super::guards::require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(response) = caller.require_owner() {
         return response.into_response();
     }
     match dispatch(state, request).await {
@@ -106,14 +106,12 @@ pub(crate) async fn resume_session(
 
 pub(super) async fn resume_http(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
-    auth: Option<Extension<super::guards::Authenticated>>,
+    caller: CallerAuthority,
     Json(request): Json<serde_json::Value>,
 ) -> Response {
     action_http(
         State(state),
-        ConnectInfo(addr),
-        auth,
+        caller,
         Json(serde_json::json!({"action": "resume", "tuicSession": request["tuicSession"]})),
     )
     .await

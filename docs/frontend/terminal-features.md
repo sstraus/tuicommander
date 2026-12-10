@@ -111,6 +111,8 @@ reversal and when the gesture ends.
 
 ### Split Panes
 
+The active host of a split terminal handles its PTY metadata once, even when a hidden flat view is also mounted. A failed resize or listener handshake does not replace a live PTY.
+
 | Shortcut | Action | Notes |
 |----------|--------|-------|
 | Cmd+\ | Split vertically | Side-by-side, max 4 panes |

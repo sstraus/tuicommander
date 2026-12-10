@@ -27,13 +27,18 @@ const statusText = (run: DeliveryRun): string => {
 
 /** Runs the plan and story delivery workflow for one story and lists its runs. The
  *  backend installs the workflow on first use, owns the story snapshot and the run link. */
-export const StoryDelivery: Component<{ project: string; storyId: string }> = (props) => {
+export const StoryDelivery: Component<{ project: string; connectionId?: string | null; storyId: string }> = (props) => {
 	const [runs, setRuns] = createSignal<DeliveryRun[]>([]);
 	const [busy, setBusy] = createSignal(false);
 	const [error, setError] = createSignal("");
 	let request = 0;
+	const ownerArgs = props.connectionId === undefined ? ([] as const) : ([props.connectionId] as const);
 	const call = (action: Record<string, unknown>) =>
-		invoke<{ type: string; value: unknown }>("workflow_neutral_action", { project: props.project, action });
+		invoke<{ type: string; value: unknown }>(
+			"workflow_neutral_action",
+			{ project: props.project, action },
+			...ownerArgs,
+		);
 	const fail = (cause: unknown) => {
 		appLogger.warn("store", "Stories: delivery workflow action failed", { error: String(cause) });
 		setError(cause instanceof HttpRpcError ? cause.detail : cause instanceof Error ? cause.message : String(cause));

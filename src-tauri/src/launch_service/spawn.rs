@@ -18,7 +18,8 @@ use uuid::Uuid;
 /// Prepends multi-agent context when the caller is a registered peer so the child
 /// knows its identity and how to communicate back, then the parent repository's
 /// child contract when it has one. Returns the original prompt unchanged when
-/// called outside a multi-agent context (`parent_tuic` is `None`).
+/// called outside a multi-agent context (`parent_tuic` is `None`). An empty
+/// task stays empty: identity registration must not start model work by itself.
 pub(crate) fn build_spawn_prompt(
     prompt: &str,
     parent_tuic: Option<&str>,
@@ -26,6 +27,9 @@ pub(crate) fn build_spawn_prompt(
     peer_name: &str,
     contract: Option<&str>,
 ) -> String {
+    if prompt.is_empty() {
+        return String::new();
+    }
     let Some(parent) = parent_tuic else {
         return prompt.to_string();
     };
@@ -223,7 +227,9 @@ pub(crate) fn substitute_prompt_in_args(args: &[String], prompt: &str) -> Vec<St
         args.iter().map(|a| a.replace("{prompt}", prompt)).collect()
     } else {
         let mut result: Vec<String> = args.to_vec();
-        result.push(prompt.to_string());
+        if !prompt.is_empty() {
+            result.push(prompt.to_string());
+        }
         result
     }
 }
@@ -404,14 +410,24 @@ pub(crate) struct McpSpawnArgs<'a> {
 pub(crate) fn compose_mcp_spawn_args(
     spawn: McpSpawnArgs<'_>,
 ) -> Result<(Vec<String>, Option<String>), String> {
+    // Built-in templates contain task-specific subcommands/flags as well as
+    // the placeholder. An empty launch uses only its ordinary launch options.
+    let args = if spawn.prompt.is_empty() && spawn.default_template {
+        &[]
+    } else {
+        spawn.args
+    };
     let merged = merge_mcp_params_into_args(
         spawn.agent_type,
-        spawn.args,
+        args,
         spawn.model,
         spawn.print_mode,
         spawn.output_format,
         spawn.default_template,
     )?;
+    if spawn.prompt.is_empty() {
+        return Ok((substitute_prompt_in_args(&merged, spawn.prompt), None));
+    }
     if spawn.default_template {
         Ok(finalize_spawn_args(spawn.agent_type, &merged, spawn.prompt))
     } else {
@@ -577,6 +593,8 @@ impl std::error::Error for SpawnError {}
 /// Live process identity and delivery state; presentation belongs to adapters.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SpawnedSession {
+    #[serde(skip)]
+    pub(crate) process_id: Option<u32>,
     pub session_id: String,
     pub task_id: String,
     pub name: String,
@@ -915,7 +933,9 @@ pub(crate) fn spawn_with_identity(
                 launch_args.push("--model".to_string());
                 launch_args.push(model.to_string());
             }
-            launch_args.push(effective_prompt.clone());
+            if !effective_prompt.is_empty() {
+                launch_args.push(effective_prompt.clone());
+            }
         }
     }
     if let Some(agent_type) = effective_agent_type.as_deref() {
@@ -1068,6 +1088,7 @@ pub(crate) fn spawn_with_identity(
             return Err(SpawnError::Message(e));
         }
     };
+    let process_id = child.process_id();
     let writer = match pair.master.take_writer() {
         Ok(w) => w,
         Err(e) => {
@@ -1271,6 +1292,7 @@ pub(crate) fn spawn_with_identity(
     spawn_reader_thread(reader, paused, session_id.clone(), state.clone(), None);
 
     Ok(SpawnedSession {
+        process_id,
         session_id,
         task_id,
         name: peer_name,

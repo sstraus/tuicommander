@@ -1,9 +1,22 @@
 import { emitTo } from "@tauri-apps/api/event";
-import { type Component, createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import {
+	type Component,
+	createEffect,
+	createMemo,
+	createSignal,
+	For,
+	onCleanup,
+	onMount,
+	Show,
+	untrack,
+} from "solid-js";
 import { useAgentDetection } from "../../hooks/useAgentDetection";
 import { invoke } from "../../invoke";
 import { stopChatVoice } from "../../services/chatVoice";
+import { startEgoLogin } from "../../services/egoLogin";
+import { acpStore } from "../../stores/acp";
 import { acpTranscript } from "../../stores/acpTranscript";
+import { aiChatRequestNavigation } from "../../stores/aiChatRequestNavigation";
 import { appLogger } from "../../stores/appLogger";
 import { settingsStore } from "../../stores/settings";
 import { terminalsStore } from "../../stores/terminals";
@@ -12,6 +25,7 @@ import { uiStore } from "../../stores/ui";
 import { isTauri } from "../../transport";
 import { cx } from "../../utils";
 import { isBackendVersionMismatch } from "../../utils/backendMismatch";
+import { navigateToTerminal } from "../../utils/navigateToTerminal";
 import { openFileLinkHere, resolveFileLink } from "../../utils/openFileLink";
 import { SETTINGS_SECTION_EGO } from "../SettingsPanel/sections";
 import { Button } from "../ui/Button";
@@ -21,10 +35,11 @@ import { PanelWindowControls } from "../ui/PanelWindowControls";
 import s from "./AIChatPanel.module.css";
 import { Composer } from "./Composer";
 import { aiChatDraft } from "./draft";
-import { Interactions } from "./Interactions";
+import { Interactions, InterventionReceipts, LinkedRequestStatus } from "./Interactions";
 import { NewConversationDialog } from "./NewConversationDialog";
 import { RemoteInteractions } from "./RemoteInteractions";
 import { conversationLabel, SessionControls, SessionSettingsDialog } from "./SessionControls";
+import { SetupChecklist } from "./SetupChecklist";
 import { Transcript, type TranscriptSearchRef } from "./Transcript";
 import { openChatTableDocument } from "./tableDocument";
 import { trackPanelWidth } from "./trackPanelWidth";
@@ -64,6 +79,25 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 	// looking at, not the repository's main checkout.
 	const viewed = createMemo(() => props.fsRoot || props.repoPath || null);
 	const chat = createAcpChat(viewed, () => props.visible);
+	const [openedRequest, setOpenedRequest] = createSignal<ReturnType<typeof aiChatRequestNavigation.target>>();
+	createEffect(() => {
+		const request = aiChatRequestNavigation.target();
+		if (!request || !props.visible) return;
+		if (untrack(() => chat.sessionId() === request.sessionId && !!chat.connectionId())) {
+			setOpenedRequest(request);
+			return;
+		}
+		void chat.selectSession(request.sessionId, true, false).finally(() => setOpenedRequest(request));
+	});
+	const focusRequest = () => {
+		const request = aiChatRequestNavigation.target();
+		return request?.sessionId === chat.sessionId() ? request?.requestId : undefined;
+	};
+	const requestReceipt = () => {
+		const connection = chat.connectionId();
+		const request = focusRequest();
+		return connection && request ? acpStore.answeredRequest(connection, request) : undefined;
+	};
 	// Detaching transfers the view, not the audio binding. Only the last view
 	// closing revokes hands-free, whether it was docked or in its own window.
 	let hadView = false;
@@ -159,13 +193,13 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 	};
 	const openFile = async (href: string) => {
 		const cwd = chat.root() ?? viewed();
-		if (!cwd) return;
+		if (!cwd) return false;
 		try {
 			const target = await resolveFileLink(cwd, href);
-			if (!target) return;
+			if (!target) return false;
 			if (!(isPanelMode() && isTauri())) {
 				openFileLinkHere(target);
-				return;
+				return true;
 			}
 			await emitTo("main", "panel-action", {
 				panelId: "ai-chat",
@@ -179,8 +213,10 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 						},
 			});
 			await invoke("focus_main_window");
+			return true;
 		} catch (error) {
 			appLogger.error("ai-chat", "Failed to resolve file link", error);
+			return false;
 		}
 	};
 
@@ -447,6 +483,7 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 				observeToolDuration={false}
 				terminal={chat.terminal}
 				onCancelToolCall={(toolCallId) => void chat.cancelToolCall(toolCallId)}
+				conversationId={chat.sessionId()}
 				entries={chat.entries}
 				onRegisterScrollToBottom={(scroll) => {
 					scrollTranscriptToBottom = scroll;
@@ -464,8 +501,43 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 				}}
 				muteIntermediate={settingsStore.state.chatMuteIntermediateText}
 				emptyMessage={emptyMessage()}
+				setup={
+					!acpTranscript.hasSuccessfulReply() &&
+					chat.phase() !== "failed" &&
+					props.visible && (
+						<SetupChecklist
+							active
+							executable={settingsStore.state.egoExecutable.trim()}
+							configureEgo={() => {
+								void configureEgo().catch((error) => appLogger.error("ai-chat", "Failed to open ego settings", error));
+							}}
+							chooseProvider={() =>
+								void configureProvider().catch((error) =>
+									appLogger.error("ai-chat", "Failed to open AI Chat settings", error),
+								)
+							}
+							signIn={(provider, done) => {
+								if (isPanelMode() && isTauri()) {
+									void configureProvider().catch((error) =>
+										appLogger.error("ai-chat", "Failed to open AI Chat settings", error),
+									);
+									return;
+								}
+								try {
+									startEgoLogin(provider, done);
+									props.onClose();
+								} catch (error) {
+									toastsStore.add("ego login", String(error), "error");
+								}
+							}}
+						/>
+					)
+				}
 				onSuggestion={(text) => void send(text)}
-				onOpenFile={(href) => void openFile(href)}
+				suggestionReceipt={chat.suggestedReply}
+				chooseSuggestion={(offer, text) => chat.chooseSuggestedReply(offer, text, isTauri() ? "desktop" : "browser")}
+				onOpenFile={openFile}
+				resultFileWorkspaceRoot={chat.root() ?? undefined}
 				onOpenTable={(source) => {
 					if (isPanelMode() && isTauri()) {
 						void emitTo("main", "panel-action", { panelId: "ai-chat", action: "open-table", data: { source } })
@@ -491,7 +563,33 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 				}}
 			>
 				<RemoteInteractions />
+				<LinkedRequestStatus
+					receipt={requestReceipt()}
+					unavailable={
+						!!focusRequest() &&
+						openedRequest() === aiChatRequestNavigation.target() &&
+						!chat.interactions().some((request) => request.requestId === focusRequest())
+					}
+				/>
+				<InterventionReceipts
+					receipts={(() => {
+						const connection = chat.connectionId();
+						const session = chat.sessionId();
+						return connection && session ? acpStore.interventionReceipts(connection, session) : [];
+					})()}
+					except={focusRequest()}
+				/>
 				<Interactions
+					focusRequestId={focusRequest()}
+					interventionWasOpened={(id) => chat.interventionsOpened?.().has(id) ?? false}
+					onInterventionOpened={chat.markInterventionOpened}
+					onOpenIntervention={async ({ kind, target }) => {
+						if (kind === "preview") return openFile(target);
+						const id = terminalsStore.getTerminalForSession(target);
+						if (!id) return false;
+						navigateToTerminal(id);
+						return true;
+					}}
 					interactions={chat.interactions}
 					onPermission={(requestId, optionId) => void chat.answerPermission(requestId, optionId)}
 					onPermissionDismissed={(requestId) => void chat.cancelPermission(requestId)}
@@ -522,17 +620,19 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 						</div>
 					)}
 				</Show>
-				<div class={s.setupActions}>
-					<Button
-						type="button"
-						variant="primary"
-						onClick={() =>
-							void configureEgo().catch((error) => appLogger.error("ai-chat", "Failed to open ego settings", error))
-						}
-					>
-						Configure ego
-					</Button>
-				</div>
+				<Show when={acpTranscript.hasSuccessfulReply()}>
+					<div class={s.setupActions}>
+						<Button
+							type="button"
+							variant="primary"
+							onClick={() =>
+								void configureEgo().catch((error) => appLogger.error("ai-chat", "Failed to open ego settings", error))
+							}
+						>
+							Configure ego
+						</Button>
+					</div>
+				</Show>
 			</Show>
 
 			<Show when={chat.phase() !== "unconfigured"}>

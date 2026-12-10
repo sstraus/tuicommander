@@ -526,6 +526,9 @@ async fn reap_process_group(pgid: Option<u32>) {
     let _ = pgid;
 }
 
+// DEFERRED (2026-12-06) — keep graceful tunnel shutdown separate from
+// ProcessTree's immediate Drop kill; a future migration must preserve SIGTERM
+// before escalation, including for groups with an SSH ProxyCommand.
 /// Send SIGTERM, wait 5s, escalate to SIGKILL.
 ///
 /// Signals the whole process **group**, not just the direct child, on Unix

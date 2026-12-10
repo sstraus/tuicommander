@@ -12,6 +12,7 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 import { isTauri, owningConnectionFor, rpc } from "./transport";
+import { ipcRpcError } from "./transport/http";
 import { emitSseLocalEvent, subscribeSse } from "./transport/sse";
 import { backendMismatchMessage } from "./utils/backendMismatch";
 
@@ -83,13 +84,12 @@ const DEDUP_COMMANDS = new Set([
 
 function invokeLocal<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 	const result = args !== undefined ? tauriInvoke<T>(cmd, args) : tauriInvoke<T>(cmd);
-	if (!import.meta.env.DEV) return result;
 	return result.catch((failure: unknown) => {
 		const message = failure instanceof Error ? failure.message : failure;
-		if (message === `Command ${cmd} not found`) {
+		if (import.meta.env.DEV && message === `Command ${cmd} not found`) {
 			throw new Error(backendMismatchMessage(cmd), { cause: failure });
 		}
-		throw failure;
+		throw ipcRpcError(failure);
 	});
 }
 

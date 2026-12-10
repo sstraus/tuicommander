@@ -11,6 +11,18 @@
   overflow: hidden;
 }
 
+@media (max-width: 700px) {
+  .panel {
+    position: fixed;
+    inset: var(--toolbar-height) 0 0;
+    z-index: 100;
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    border-left: 0;
+  }
+}
+
 .hidden {
   display: none;
 }
@@ -878,6 +890,11 @@
   background: color-mix(in srgb, var(--warning) 8%, transparent);
 }
 
+[data-linked-request] > .approvalCard {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .approvalText {
   font-size: var(--font-sm);
   color: var(--fg-primary);
@@ -1685,3 +1702,15 @@ button[data-control-layout="row"].slashCommand:hover {
   flex: 1 0 12px;
   border-top: 1px solid var(--border);
 }
+
+.setupChecklist {
+  margin: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  color: var(--fg-primary);
+  overflow-wrap: anywhere;
+}
+.setupChecklist h3, .setupChecklist p { margin: 0; }
+.setupChecklist ol { display: grid; gap: 8px; padding: 0; list-style: none; }
+.setupChecklist li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }

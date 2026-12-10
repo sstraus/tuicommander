@@ -191,3 +191,83 @@ async fn native_empty_review_is_uncertain_without_reviewer_session() {
     assert!(receipt.body.contains("Empty diff"));
     assert!(receipt.reviewer_session_id.is_none());
 }
+
+// Catches: review recovery or expiry replacing retained stopped evidence with an unproven stop.
+#[tokio::test]
+async fn stopped_native_review_recovery_retains_its_uncertain_observation() {
+    let f = Fixture::new();
+    let path = f.context.workspace_path();
+    let request = ReviewRequest {
+        head: None,
+        base: git_output(path, &["rev-parse", "HEAD"]).unwrap(),
+        tree: git_output(path, &["write-tree"]).unwrap(),
+    };
+    let run = f.start("review.change", serde_json::to_value(request).unwrap());
+    let (activity, attempt) = run.pending_invocations().into_iter().next().unwrap();
+    let mut invocation = NeutralInvocation {
+        fence: attempt.fence.clone(),
+        publication: run.publication.clone(),
+        descriptor: run.descriptor(activity).unwrap().clone(),
+        instance: run.publication.definition.instances[activity].clone(),
+        inputs: attempt.inputs.clone(),
+        subject: attempt.subject.clone(),
+    };
+    admitted(f.host.as_ref(), &run, &mut invocation, None).unwrap();
+    let effect =
+        NeutralEffect::prepare(invocation.clone(), f.host.prepare(&invocation).unwrap()).unwrap();
+    let key = effect.key.clone();
+    f.owner
+        .neutral_effect_command(
+            &run.run.id,
+            EffectCommand::Prepare {
+                effect: Box::new(effect),
+            },
+        )
+        .unwrap();
+    f.owner
+        .neutral_effect_command(&run.run.id, EffectCommand::Dispatch { key: key.clone() })
+        .unwrap();
+    let unobserved = f.owner.store.neutral_execution(&run.run.id).unwrap();
+    assert!(
+        f.host
+            .reconcile(unobserved.effect(&key).unwrap().clone())
+            .await
+            .is_err()
+    );
+    // Captured service observation from dogfood 050, before expiry; not a model verdict.
+    for stopped in [false, true] {
+        f.owner
+            .neutral_effect_command(
+                &run.run.id,
+                EffectCommand::Observe {
+                    key: key.clone(),
+                    observation: EffectObservation {
+                        outcome: EffectOutcome::Uncertain {
+                            diagnostic: "Internal error".into(),
+                        },
+                        stopped,
+                    },
+                },
+            )
+            .unwrap();
+        let observed = f.owner.store.neutral_execution(&run.run.id).unwrap();
+        let effect = observed.effect(&key).unwrap().clone();
+        for result in [
+            f.host.reconcile(effect.clone()).await,
+            f.host.cancel(effect).await,
+        ] {
+            if stopped {
+                let result = result.unwrap();
+                assert!(result.stopped);
+                assert_eq!(
+                    result.outcome,
+                    EffectOutcome::Uncertain {
+                        diagnostic: "Internal error".into()
+                    }
+                );
+            } else {
+                assert!(result.is_err(), "absence of stop proof must remain refused");
+            }
+        }
+    }
+}

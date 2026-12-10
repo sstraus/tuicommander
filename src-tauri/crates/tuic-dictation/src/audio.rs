@@ -281,9 +281,10 @@ impl AudioCapture {
 }
 
 /// Process an audio chunk: convert to mono and resample to 16kHz.
-/// Uses `try_lock()` so the real-time audio callback never blocks.
-/// If the lock is contended, samples are silently dropped (acceptable
-/// for dictation — 16kHz mono = ~64KB/s, contention is rare).
+/// Uses `try_lock()` to avoid waiting for the capture buffer lock.
+/// On contention, the chunk is discarded and counted in `dropped_samples`.
+/// This avoids waiting for the buffer lock but loses audio; the 16kHz mono
+/// data rate does not establish a bound on contention or transcription loss.
 ///
 /// `mono_buf` and `resample_buf` are pre-allocated scratch buffers owned by
 /// the closure to avoid per-callback heap allocations.
@@ -352,7 +353,7 @@ fn process_audio_chunk(
         &resample_buf[..]
     };
 
-    // try_lock: never block the audio callback
+    // Do not wait for the capture buffer lock.
     if let Some(mut buf) = buffer.try_lock() {
         if !active.load(Ordering::Acquire) {
             return;

@@ -804,8 +804,8 @@ export const GitHubTab: Component = () => {
 						row
 						checked={settingsStore.state.autoShowPrPopover}
 						onChange={(v) => settingsStore.setAutoShowPrPopover(v)}
-						label="Auto-show PR popover"
-						hint="Automatically open the PR panel when a branch has an associated pull request"
+						label="Auto-show PR tab"
+						hint="Open the git panel PR tab when switching to a branch with an open pull request"
 					/>
 
 					<SettingToggle

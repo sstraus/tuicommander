@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { fireEvent, render, screen } from "@solidjs/testing-library";
-import { createSignal } from "solid-js";
+import { createSignal, For } from "solid-js";
 import { describe, expect, it, vi } from "vitest";
 import { Button } from "../../components/ui/Button";
 import { ButtonGroup } from "../../components/ui/ButtonGroup";
@@ -88,6 +88,23 @@ describe("shared form controls", () => {
 		expect(select).not.toHaveClass("invalid");
 		setDisabled(true);
 		expect(select).toBeDisabled();
+	});
+
+	// Catches: a reloaded option list (new objects, so <For> recreates every <option>) silently
+	// showing the first option while the bound value is unchanged — the dictation input device
+	// displayed "System Default" although a microphone was configured.
+	it("keeps the bound value selected when the options are recreated", () => {
+		const [devices, setDevices] = createSignal([{ name: "Built-in" }, { name: "USB" }]);
+		render(() => (
+			<Select aria-label="Device" value="USB">
+				<option value="">Default</option>
+				<For each={devices()}>{(device) => <option value={device.name}>{device.name}</option>}</For>
+			</Select>
+		));
+		const select = screen.getByRole("combobox", { name: "Device" });
+		expect(select).toHaveValue("USB");
+		setDevices([{ name: "Built-in" }, { name: "USB" }]);
+		expect(select).toHaveValue("USB");
 	});
 
 	// Catches: flattening selected children into a single value, breaking multi-select task fields.

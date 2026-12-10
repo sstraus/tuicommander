@@ -1,9 +1,19 @@
 import { readFileSync } from "node:fs";
-import { expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+beforeEach(() => {
+	vi.useFakeTimers();
+	// Pointer capture does not depend on the browser's asynchronous hint bridge.
+	vi.spyOn(window, "postMessage").mockImplementation(() => {});
+});
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	vi.useRealTimers();
+});
 
 // Catches: the overlay intercepting normal browsing before arm or after Escape/Stop/timeout.
 it("leaves browsing alone unless explicitly armed and removes the overlay on every cancellation", () => {
-	vi.useFakeTimers();
 	let receive: (message: { kind: string; multi?: boolean }) => void = () => {};
 	const chrome = {
 		runtime: {
@@ -63,13 +73,12 @@ it("leaves browsing alone unless explicitly armed and removes the overlay on eve
 		}
 		assertBrowsing();
 	}
+	vi.advanceTimersByTime(30);
 	button.remove();
-	vi.useRealTimers();
 });
 
 // Catches: picking on click, which Chromium never dispatches to a disabled control (only pointerdown/pointerup).
 it("picks_on_press_and_page_never_sees_it", () => {
-	vi.useFakeTimers();
 	let receive: (message: { kind: string; multi?: boolean }) => void = () => {};
 	const chrome = {
 		runtime: {
@@ -117,12 +126,10 @@ it("picks_on_press_and_page_never_sees_it", () => {
 	expect(page).toHaveBeenCalledTimes(2);
 	expect(extract).toHaveBeenCalledOnce();
 	button.remove();
-	vi.useRealTimers();
 });
 
 // Catches: picking the icon inside a disabled control: Chromium targets the child, not the disabled button.
 it("picks_the_disabled_control_when_the_press_lands_on_its_icon", () => {
-	vi.useFakeTimers();
 	let receive: (message: { kind: string; multi?: boolean }) => void = () => {};
 	const chrome = {
 		runtime: {
@@ -169,6 +176,6 @@ it("picks_the_disabled_control_when_the_press_lands_on_its_icon", () => {
 	receive({ kind: "arm" });
 	press(ariaFalse.icon);
 	expect(extract.mock.contexts[0]).toBe(ariaFalse.icon);
+	vi.advanceTimersByTime(30);
 	for (const { control } of [...cases, enabled, ariaFalse]) control.remove();
-	vi.useRealTimers();
 });

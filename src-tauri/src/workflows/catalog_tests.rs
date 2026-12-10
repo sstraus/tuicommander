@@ -79,97 +79,6 @@ fn duplicate_version_cannot_overwrite_existing_descriptor() {
     changed.handler.name = "other.handler".into();
     assert!(catalog.register(changed).unwrap_err().contains("duplicate"));
     assert_eq!(catalog.get(&original.id), Some(&original));
-    let mut missing = instance();
-    missing.descriptor.version = 2;
-    assert!(
-        catalog
-            .validate_instance(&missing, &inputs(), &set(&[]), &handlers())
-            .unwrap_err()
-            .contains("missing descriptor")
-    );
-}
-
-// Catches: required fields ignored, wrong types accepted, or valid defaults omitted.
-#[test]
-fn validation_resolves_defaults_and_rejects_missing_or_wrong_values() {
-    let mut catalog = WorkflowCatalog::new();
-    catalog.register(descriptor()).unwrap();
-    let handlers = handlers();
-    let valid = catalog
-        .validate_instance(&instance(), &inputs(), &set(&["done"]), &handlers)
-        .unwrap();
-    assert_eq!(valid.config.get("verbose"), Some(&json!(false)));
-    assert_eq!(valid.inputs.get("item"), Some(&json!("example")));
-    assert!(
-        catalog
-            .validate_instance(&instance(), &BTreeMap::new(), &set(&[]), &handlers)
-            .unwrap_err()
-            .contains("required field missing")
-    );
-    assert!(
-        catalog
-            .validate_instance(
-                &instance(),
-                &BTreeMap::from([("item".into(), json!(7))]),
-                &set(&[]),
-                &handlers
-            )
-            .unwrap_err()
-            .contains("wrong type")
-    );
-    let mut invalid = descriptor();
-    invalid.id.version = 2;
-    invalid.config.fields.get_mut("verbose").unwrap().default = Some(json!("yes"));
-    assert!(
-        catalog
-            .register(invalid)
-            .unwrap_err()
-            .contains("default has wrong type")
-    );
-}
-
-// Catches: stale handler references and invented outcomes/policies being silently accepted.
-#[test]
-fn validation_refuses_unknown_outcomes_policies_and_missing_handler() {
-    let mut catalog = WorkflowCatalog::new();
-    catalog.register(descriptor()).unwrap();
-    let handlers = handlers();
-    assert!(
-        catalog
-            .validate_instance(&instance(), &inputs(), &set(&["invented"]), &handlers)
-            .unwrap_err()
-            .contains("unknown outcome")
-    );
-    assert!(
-        catalog
-            .validate_instance(&instance(), &inputs(), &set(&[]), &BTreeSet::new())
-            .unwrap_err()
-            .contains("handler unavailable")
-    );
-    let mut bad = instance();
-    bad.execution_policy = "remote".into();
-    assert!(
-        catalog
-            .validate_instance(&bad, &inputs(), &set(&[]), &handlers)
-            .unwrap_err()
-            .contains("unsupported execution policy")
-    );
-}
-
-// Catches: a client injecting a grant into the instance or losing declared requirements.
-#[test]
-fn client_labels_cannot_supply_authority() {
-    let forged = json!({"descriptor":{"namespace":"example","name":"inspect","version":1},"config":{},"execution_policy":"local","grants":["repository.read"]});
-    assert!(serde_json::from_value::<ActivityInstance>(forged).is_err());
-    let mut catalog = WorkflowCatalog::new();
-    catalog.register(descriptor()).unwrap();
-    let validated = catalog
-        .validate_instance(&instance(), &inputs(), &set(&[]), &handlers())
-        .unwrap();
-    assert_eq!(
-        validated.descriptor.required_capabilities,
-        set(&["repository.read"])
-    );
 }
 
 // Catches: same identity resolving to changed semantic content after a restart.
@@ -407,14 +316,19 @@ fn explicit_null_fields_do_not_allow_ambiguous_null_defaults() {
     supplied.insert("null_value".into(), Value::Null);
     assert_eq!(
         catalog
-            .validate_instance(&instance(), &supplied, &set(&[]), &handlers())
+            .get(&instance().descriptor)
             .unwrap()
-            .inputs["null_value"],
+            .inputs
+            .resolve(&supplied, "inputs")
+            .unwrap()["null_value"],
         Value::Null
     );
     assert!(
         catalog
-            .validate_instance(&instance(), &inputs(), &set(&[]), &handlers())
+            .get(&instance().descriptor)
+            .unwrap()
+            .inputs
+            .resolve(&inputs(), "inputs")
             .unwrap_err()
             .contains("required field missing")
     );

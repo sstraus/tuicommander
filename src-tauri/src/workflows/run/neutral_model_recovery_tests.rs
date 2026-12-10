@@ -106,7 +106,9 @@ async fn restart_reconciles_original_write_and_delivers_new_model_prompt() {
     let db = owner.store.database_path().to_path_buf();
     drop(writer);
     drop(owner);
-    let reopened = RuntimeOwner::acquire(&db).unwrap();
+    // The observation clears its in-flight tag before dropping its owner reference.
+    // Restart only once the old executor has actually released the database lock.
+    let reopened = RuntimeOwner::acquire_after_shutdown(&db).await.unwrap();
     let writer = FileHost::new(&reopened, file.clone(), Reply::Lost, false);
     // Construct the expected prompt from the persisted, independently checked
     // original result. The fixture must observe it over the real ACP pipe.

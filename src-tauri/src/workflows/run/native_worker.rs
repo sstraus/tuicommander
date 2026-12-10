@@ -10,7 +10,28 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 pub(super) const HANDLER: &str = "native.agent.worker";
+pub(super) const STOP_HANDLER: &str = "native.agent.worker.stop";
 pub(super) const TICK_MS: i64 = 500;
+
+pub(super) fn observes_worker(effect: &NeutralEffect) -> bool {
+    matches!(
+        effect.invocation.descriptor.handler.name.as_str(),
+        HANDLER | STOP_HANDLER
+    )
+}
+
+pub(super) fn target_attempt(inputs: &BTreeMap<String, Value>) -> Result<&str, String> {
+    inputs
+        .get("attempt")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .ok_or_else(|| "worker stop requires the exact attempt digest".into())
+}
 
 pub(super) fn owns(effect: &NeutralEffect) -> bool {
     effect.invocation.descriptor.handler.name == HANDLER
@@ -94,7 +115,11 @@ impl Request {
 }
 
 pub(super) fn prepare(invocation: &NeutralInvocation) -> Result<EffectPreparation, String> {
-    Request::parse(&invocation.inputs)?;
+    if invocation.descriptor.handler.name == STOP_HANDLER {
+        target_attempt(&invocation.inputs)?;
+    } else {
+        Request::parse(&invocation.inputs)?;
+    }
     // The effect owns this launch and never writes the workspace itself. The
     // managed launcher applies the same profile and capability policy as automation.
     Ok(EffectPreparation {
@@ -136,6 +161,55 @@ fn failed(diagnostic: impl Into<String>, stopped: bool) -> EffectObservation {
     }
 }
 
+pub(super) async fn stop_attempt(
+    state: &Arc<AppState>,
+    invocation: &NeutralInvocation,
+) -> Result<EffectObservation, String> {
+    let attempt = target_attempt(&invocation.inputs)?;
+    match launch::stop_worker(state, &invocation.fence.run, attempt).await? {
+        Some(receipt) => Ok(completed("stopped", receipt, true)),
+        None => Ok(failed("unknown workflow worker attempt in this run", true)),
+    }
+}
+
+/// Terminal lifecycle fences new dispatch. Use the launch journal's exact stop
+/// proof, not inventory or a completed effect, before releasing the checkout.
+pub(super) async fn release_workspace(
+    state: &Arc<AppState>,
+    run: &super::neutral_execution::NeutralExecution,
+) -> Result<Value, String> {
+    if matches!(run.status, super::neutral_execution::NeutralStatus::Running) {
+        return Err("workspace release requires a terminal workflow run".into());
+    }
+    let mut workers = Vec::new();
+    for effect in run.effects.values() {
+        if !effect.dispatched && effect.reruns == 0 {
+            continue;
+        }
+        match effect.invocation.descriptor.handler.name.as_str() {
+            STOP_HANDLER => {} // The operation only stops a worker already in this ledger.
+            HANDLER => workers.push(&effect.key.digest),
+            _ if effect.settled() => {}
+            _ => {
+                return Err(
+                    "workflow effect is not settled and stopped for workspace release".into(),
+                );
+            }
+        }
+    }
+    let mut receipts = Vec::with_capacity(workers.len());
+    for attempt in workers {
+        let receipt = launch::stop_worker(state, &run.run.id, attempt)
+            .await?
+            .ok_or("workflow worker has no matching process-exit receipt")?;
+        receipts.push(receipt);
+    }
+    Ok(
+        json!({"run_id": run.run.id, "workspace": run.run.request.publication.project,
+        "released": true, "workers": receipts}),
+    )
+}
+
 /// A worker absent from live inventory holds nothing to stop: inside one process a
 /// session leaves it only through kill or close, and a TUIC restart ends its PTY.
 async fn stop(state: &Arc<AppState>, receipt: &launch::WorkerReceipt) -> Result<(), String> {
@@ -159,12 +233,13 @@ pub(super) async fn observe(
     let attempt = &effect.key.digest;
     let cancel = matches!(action, Action::Cancel);
     let Some(receipt) = launch::worker_receipt(state, attempt, now, cancel).await? else {
-        return Ok(failed(
-            if cancel {
+        return Ok(completed(
+            "lost",
+            json!({"attempt": attempt, "diagnostic": if cancel {
                 "workflow worker abandoned before a launch receipt was recorded"
             } else {
                 "workflow worker lost: no matching session receipt; no replacement launched"
-            },
+            }}),
             true,
         ));
     };
@@ -180,7 +255,12 @@ pub(super) async fn observe(
             ReportState::Failed => "failed",
             _ => unreachable!("only terminal reports are admitted"),
         };
-        completed(outcome, output(Some(report)), stopped)
+        let mut receipt = output(Some(report));
+        if report.report.state == ReportState::Ready {
+            let (commit, tree) = super::check::staged_artifact(Path::new(&request.workspace_id))?;
+            receipt["artifact"] = json!({"commit":commit, "tree":tree});
+        }
+        Ok::<_, String>(completed(outcome, receipt, stopped))
     };
     if cancel {
         stop(state, &receipt).await?;
@@ -214,7 +294,7 @@ pub(super) async fn observe(
     }
     if let Some(report) = &receipt.report {
         launch::worker_receipt(state, attempt, now, true).await?;
-        return Ok(report_outcome(report, !receipt.live));
+        return report_outcome(report, !receipt.live);
     }
     if receipt.not_started {
         launch::worker_receipt(state, attempt, now, true).await?;
@@ -230,7 +310,11 @@ pub(super) async fn observe(
         .idle_since_ms
         .is_some_and(|ms| expired(ms, request.idle_ms))
     {
-        Some("idle_without_report")
+        Some(match receipt.attention.as_deref() {
+            Some("awaiting_input") => "needs_input",
+            Some("error") => "agent_error",
+            _ => "idle_without_report",
+        })
     } else if expired(receipt.started_ms, request.overall_ms) {
         Some("overall_timeout")
     } else {
@@ -241,16 +325,13 @@ pub(super) async fn observe(
             .await?
             .ok_or("worker launch receipt unavailable")?;
         if let Some(report) = &sealed.report {
-            return Ok(report_outcome(report, !sealed.live));
+            return report_outcome(report, !sealed.live);
         }
         stop(state, &sealed).await?;
         return Ok(completed(outcome, output(None), true));
     }
     if !receipt.live {
-        return Ok(failed(
-            "workflow worker lost: session is not in live inventory; no replacement launched",
-            true,
-        ));
+        return Ok(completed("lost", output(None), true));
     }
     Ok(EffectObservation {
         stopped: false,

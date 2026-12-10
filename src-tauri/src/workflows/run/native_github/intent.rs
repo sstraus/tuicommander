@@ -30,6 +30,7 @@ mod tests {
                 PublicationAction::Push,
                 GitHubAction::PushBranch {
                     branch: "candidate".into(),
+                    pr: None,
                 },
             ),
             (

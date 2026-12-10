@@ -626,9 +626,10 @@ pub(super) async fn delete_local_branch_http(
         automatic,
     } = body;
     let res = tokio::task::spawn_blocking(move || {
-        let _policy_guard = automatic
+        let policy = automatic
             .unwrap_or(false)
-            .then(crate::worktree_policy::lock);
+            .then(|| crate::worktree_policy::policy_lock(&repo_path));
+        let _policy_guard = policy.as_ref().map(|lock| lock.lock());
         if automatic.unwrap_or(false) {
             crate::worktree_policy::guard_automatic_delete(&repo_path, &workspace_id)?;
         }

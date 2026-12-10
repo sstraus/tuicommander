@@ -189,7 +189,7 @@ describe("AutomationsDialog", () => {
 	it("shows overlap skips and a named-zone next run rather than promising an extra launch", async () => {
 		render(() => <AutomationsDialog adapter={fakeAdapter()} onClose={() => {}} />);
 		await screen.findByText("Sentry");
-		expect(screen.getByText("skipped_overlap")).toBeTruthy();
+		expect(screen.getByText(/Skipped: another run was active/)).toBeTruthy();
 		fireEvent.click(screen.getByRole("button", { name: /Sentry/ }));
 		expect(screen.getByRole("button", { name: "Timezone" })).toHaveTextContent("Europe/Madrid");
 		expect(screen.getByText(/Skip while a run is still open/)).toBeTruthy();

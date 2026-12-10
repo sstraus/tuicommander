@@ -9,11 +9,14 @@ export function makeTerminal(
 		fontSize: number;
 		name: string;
 		cwd: string | null;
-		awaitingInput: "question" | "error" | null;
+		awaitingInput: "question" | null;
+		sessionActivity: import("../../utils/terminalVisualState").SessionActivity | null;
 		agentType: AgentType | null;
 		agentSessionId: string | null;
 		tuicSession: string | null;
 		parentSession: string | null;
+		isRemote: boolean;
+		connectionId: string;
 	}> = {},
 ) {
 	return {
@@ -21,7 +24,7 @@ export function makeTerminal(
 		fontSize: 14,
 		name: "Test",
 		cwd: null as string | null,
-		awaitingInput: null as "question" | "error" | null,
+		awaitingInput: null as "question" | null,
 		...overrides,
 	};
 }

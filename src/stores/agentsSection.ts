@@ -13,7 +13,6 @@ import { onSessionCompletion } from "../hooks/useAgentPolling";
 import { prReadinessOf } from "../utils/prReadiness";
 import { reconcileById, sameData } from "../utils/reconcileById";
 import { githubStore } from "./github";
-import { placement } from "./needsYou";
 import { repositoriesStore } from "./repositories";
 import { terminalsStore } from "./terminals";
 import { uiStore } from "./ui";
@@ -56,13 +55,17 @@ function noteDelivered(termId: string, at: number): void {
 	setDeliveredAt((prev) => new Map(prev).set(termId, at));
 }
 
-let tracking = false;
+let stopTracking: (() => void) | undefined;
 /** Record completion receipts and tick the clock that ages Delivered rows. Idempotent. */
 function track(): void {
-	if (tracking) return;
-	tracking = true;
-	onSessionCompletion((termId) => noteDelivered(termId, Date.now()));
-	setInterval(() => setNow(Date.now()), 30_000);
+	if (stopTracking) return;
+	const unsubscribe = onSessionCompletion((termId) => noteDelivered(termId, Date.now()));
+	const timer = setInterval(() => setNow(Date.now()), 30_000);
+	stopTracking = () => {
+		unsubscribe();
+		clearInterval(timer);
+		stopTracking = undefined;
+	};
 }
 
 const PR_REASONS: Partial<Record<ReturnType<typeof prReadinessOf>, PrReason>> = {
@@ -100,6 +103,14 @@ function prInputs(): PrInput[] {
 	return out;
 }
 
+/** Repository and branch that show an agent in the sidebar tree. */
+function placement(id: string) {
+	const repoPath = repositoriesStore.getRepoPathForTerminal(id);
+	const repo = repoPath ? repositoriesStore.state.repositories[repoPath] : undefined;
+	const workspace = repo && Object.values(repo.workspaces).find((ws) => ws.terminals.includes(id));
+	return { repoPath, repoName: repo?.displayName ?? null, branchName: workspace?.branchName ?? null };
+}
+
 function agentInputs(): AgentInput[] {
 	const delivered = deliveredAt();
 	const out: AgentInput[] = [];
@@ -113,8 +124,6 @@ function agentInputs(): AgentInput[] {
 			repoPath: where.repoPath,
 			repoName: where.repoName,
 			branch: where.branchName,
-			identities: [id, term.sessionId, term.tuicSession].filter((value): value is string => !!value),
-			parentSession: term.parentSession,
 			activity: term.sessionActivity ?? null,
 			intent: term.agentIntent,
 			lastActivityAt: term.lastActivityAt,
@@ -167,6 +176,10 @@ function needsYouKey(item: NeedsYouItem): string {
 }
 
 export const agentsSection = {
+	/** Release page-lifetime tracking when an isolated test page ends. */
+	_testStopTracking(): void {
+		stopTracking?.();
+	},
 	/** The section's three blocks. */
 	overview(): AgentsOverview {
 		track();
@@ -179,7 +192,13 @@ export const agentsSection = {
 					queueMicrotask(() =>
 						setDeliveredAt((prev) => new Map([...prev].filter(([, t]) => Date.now() - t < DELIVERED_TTL_MS))),
 					);
-				const next = buildAgentsOverview(agentInputs(), prInputs(), waitingInputs(), at);
+				const next = buildAgentsOverview(
+					agentInputs(),
+					prInputs(),
+					waitingInputs(),
+					at,
+					terminalsStore.family().parentOf,
+				);
 				// Unchanged rows keep their object, so a keyed <For> does not remount them on every tick.
 				return {
 					needsYou: reconcileById(next.needsYou, prev?.needsYou, needsYouKey),
@@ -190,6 +209,15 @@ export const agentsSection = {
 			}, undefined),
 		) as () => AgentsOverview;
 		return memo();
+	},
+	/** Repository totals use the same items as the pinned section. */
+	needsYouCountForRepo(repoPath: string): number {
+		return agentsSection.overview().needsYou.reduce((count, item) => {
+			if (item.type === "agent" || item.type === "report") return count + Number(item.row.agent.repoPath === repoPath);
+			if (item.type === "pr") return count + Number(item.pr.repoPath === repoPath);
+			if (item.type === "pr-repo" && item.top.repoPath === repoPath) return count + 1 + item.others;
+			return count;
+		}, 0);
 	},
 	now,
 	noteDelivered,

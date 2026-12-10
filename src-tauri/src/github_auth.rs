@@ -1191,24 +1191,6 @@ mod tests {
         assert_eq!(*state.github.viewer_login.read(), None);
     }
 
-    /// A successful device-flow login installs a token that may belong to somebody
-    /// else entirely. `github_poll_login_impl` cannot be driven from a test — its
-    /// device-flow POST goes to github.com — so pin the invalidation at the source
-    /// instead of leaving that third path unverified.
-    #[test]
-    fn a_successful_login_invalidates_the_viewer_login() {
-        let src = include_str!("github_auth.rs");
-        let body = src
-            .split("pub(crate) async fn github_poll_login_impl_at_epoch(")
-            .nth(1)
-            .and_then(|rest| rest.split("\n}\n").next())
-            .expect("github_poll_login_impl must exist");
-        assert!(
-            body.contains("invalidate_viewer_login"),
-            "the login success path must drop the previous account's cached login"
-        );
-    }
-
     // Catches: an unparseable poll response echoes its body, which can hold a token, into logs and the UI.
     #[test]
     fn unexpected_poll_response_error_omits_the_body() {

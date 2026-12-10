@@ -149,3 +149,18 @@ pub(super) async fn submit(
     .await;
     json_result(result)
 }
+
+#[derive(Deserialize)]
+pub(super) struct CheckboxBody {
+    toggle: crate::pr_conversation::CheckboxToggle,
+}
+/// HTTP twin of `toggle_pr_comment_checkbox`.
+pub(super) async fn toggle_checkbox(
+    State(state): State<Arc<AppState>>,
+    Json(q): Json<CheckboxBody>,
+) -> Response {
+    if let Err(e) = validate_repo_path(&q.toggle.repo_path) {
+        return e.into_response();
+    }
+    json_result(crate::pr_conversation::toggle_impl(q.toggle, &state).await)
+}

@@ -124,7 +124,7 @@ async fn native_issue_triage_retains_all_dispositions_and_refuses_foreign_report
         let f = Fixture::new();
         let (request, key, bound) = triage_run(&f).await;
         let services = service(outcome, false);
-        f.host.install_issue_services(services.clone());
+        super::native_host::issue_fixture::install(&f.host, services.clone());
         let receipt = triage_with(&bound, &key, &request, services.as_ref(), &api())
             .await
             .unwrap();
@@ -247,9 +247,7 @@ async fn native_issue_production_owner_triages_through_mediated_profile_and_refu
         instructions: "Evaluate issue requirements".into(),
     };
     let (request, key, bound) = triage_run_with(&f, profile.clone()).await;
-    let services = f
-        .host
-        .issue_services()
+    let services = super::native_host::issue_fixture::services(&f.host)
         .expect("production NativeHost installs an IssueServices owner");
     let receipt = triage_with(&bound, &key, &request, services.as_ref(), &api())
         .await
@@ -328,7 +326,7 @@ async fn native_issue_triage_refuses_a_foreign_profile_definitely_before_any_mod
         },
     )
     .await;
-    let services = f.host.issue_services().unwrap();
+    let services = super::native_host::issue_fixture::services(&f.host).unwrap();
 
     let result = triage_with(&bound, &key, &request, services.as_ref(), &api()).await;
 

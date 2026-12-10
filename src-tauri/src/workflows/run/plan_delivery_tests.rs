@@ -390,8 +390,7 @@ fn start_unbound(f: &Fixture, project: &str, story: &str, key: &str) -> String {
     run.id
 }
 
-// Catches: double delivery after restart, and a restarted owner failing the
-// next step of an unbound run instead of resuming it at its recorded node.
+// Catches: recovery failing to restore the caller or repeating a committed effect.
 #[tokio::test]
 async fn restarted_owner_resumes_the_run_without_repeating_a_committed_effect() {
     let config = scratch_config();
@@ -422,22 +421,16 @@ async fn restarted_owner_resumes_the_run_without_repeating_a_committed_effect() 
     owner.neutral_host(host.clone());
     state.workflow_runtime.attach_owner(owner.clone());
     assert!(!host.bound(&run.id));
-    // Recovery wakes every run. Unbound, it must wait rather than fail a step.
+    // Recovery restores the persisted caller binding and finishes without a new start.
     let wake = Arc::new(Notify::new());
-    let waiting = super::neutral_runtime::actor(Arc::downgrade(&owner), &run.id, &wake);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), waiting)
-            .await
-            .is_err(),
-        "the unbound run ended: {:?}",
-        owner.store.neutral_execution(&run.id).unwrap().status
-    );
-    assert_eq!(
-        owner.store.neutral_execution(&run.id).unwrap().status,
-        NeutralStatus::Running
-    );
+    let recovery = super::neutral_runtime::actor(Arc::downgrade(&owner), &run.id, &wake);
+    tokio::time::timeout(Duration::from_secs(30), recovery)
+        .await
+        .expect("the restored run did not finish");
+    assert!(host.bound(&run.id), "the trusted binding was not restored");
+    assert!(delivered(&owner.store.neutral_execution(&run.id).unwrap()));
 
-    // Resume: the same story and key rebinds the caller and continues.
+    // A repeat start with the same story and key still returns the original run.
     assert_eq!(start(&state, &project, &story, "resume"), run.id);
     let finished = settled(&owner, &run.id).await;
     assert!(delivered(&finished), "{:?}", finished.status);
@@ -460,19 +453,20 @@ mod delivery_regression_tests;
 #[path = "delivery_workspace_tests.rs"]
 mod delivery_workspace_tests;
 
-// Catches first-use reusable-operation conflicts refusing valid story deliveries.
+// Catches concurrent configured starts republishing the workflow or losing
+// the shared workspace hold. Implicit verification refusal is covered by
+// delivery_gates_review_complete_candidate_and_skip_failed_verification.
 #[test]
-fn concurrent_first_deliveries_share_publication_and_workspace_hold() {
+fn concurrent_configured_deliveries_share_publication_and_workspace_hold() {
     let config = scratch_config();
     let _guard = crate::config::set_config_dir_override(config.path().into());
     let (f, project) = setup();
     f.state.workflow_runtime.attach_owner(f.owner.clone());
     let story_ids = [story(&project), story(&project), story(&project)];
     let workflows = WorkflowStore::open().unwrap();
-    assert_eq!(
-        workflows.list_neutral_drafts(&project).unwrap(),
-        [] as [crate::workflows::neutral_api::model::NeutralDraft; 0]
-    );
+    let log = f.dir.path().join("configured-concurrent-calls");
+    install_with(&f, &project, &commands(&log, true));
+    assert_eq!(workflows.list_neutral_drafts(&project).unwrap().len(), 1);
 
     // Enter this runtime without driving it: admission can queue actors, but no
     // implementer, verifier or reviewer runs during the test.
@@ -742,7 +736,8 @@ fn generic_start_cannot_create_a_delivery_key_but_can_replay_a_receipt() {
     let _guard = crate::config::set_config_dir_override(config.path().into());
     let (f, project) = setup();
     f.state.workflow_runtime.attach_owner(f.owner.clone());
-    install_with(&f, &project, &Commands::default());
+    let log = f.dir.path().join("configured-generic-calls");
+    install_with(&f, &project, &commands(&log, true));
     let story = story(&project);
     let run_id = start_unbound(&f, &project, &story, "retained");
     let retained = f.owner.store.neutral_run(&run_id).unwrap();

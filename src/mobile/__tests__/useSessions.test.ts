@@ -1,5 +1,6 @@
 import { createRoot } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { recordedConfig } from "../../__tests__/fixtures/recordedConfig";
 
 // ---------------------------------------------------------------------------
 // Mock external dependencies — we test the REAL signal logic in useSessions,
@@ -13,7 +14,7 @@ const sseHandlers = new Map<string, (payload: unknown) => void>();
 
 vi.mock("../../transport", () => ({
 	rpc: (command: string, ...args: unknown[]) =>
-		command === "load_config" ? Promise.resolve({ ego_executable: "" }) : sessionRpc(command, ...args),
+		command === "load_config" ? Promise.resolve(recordedConfig()) : sessionRpc(command, ...args),
 	isTauri: vi.fn(() => false),
 	subscribeEvents: vi.fn((handlers: Record<string, (payload: unknown) => void>) => {
 		for (const [event, handler] of Object.entries(handlers)) sseHandlers.set(event, handler);
@@ -48,6 +49,35 @@ function makeSession(id: string, overrides: Partial<SessionInfo> = {}): SessionI
 }
 
 describe("mobile completion visibility", () => {
+	it("keeps a pushed and acknowledged mobile receipt when a stale poll finishes", async () => {
+		const state = (sequence: number, awaiting_input: boolean) => ({
+			awaiting_input,
+			rate_limited: false,
+			last_activity_ms: sequence,
+			completion: { sequence, duration_ms: 500 },
+		});
+		mockRpc.mockReset().mockResolvedValue([makeSession("agent", { state: state(1, true) })]);
+		let hook!: ReturnType<typeof useSessions>;
+		const dispose = createRoot((dispose) => {
+			hook = useSessions();
+			return dispose;
+		});
+		try {
+			await vi.waitFor(() => expect(hook.sessions()).toHaveLength(1));
+			const stalePoll = deferred<SessionInfo[]>();
+			mockRpc.mockReturnValueOnce(stalePoll.promise);
+			hook.refresh();
+			sseHandlers.get("session-state-changed")?.({ session_id: "agent", state: state(2, false) });
+			expect(hook.sessions()[0].unseen).toBe(true);
+			hook.markSeen("agent");
+			stalePoll.resolve([makeSession("agent", { state: state(1, true) })]);
+			await vi.waitFor(() => expect(hook.refreshing()).toBe(false));
+			expect(hook.sessions()[0]).toMatchObject({ state: state(2, false), unseen: false });
+		} finally {
+			dispose();
+		}
+	});
+
 	it("tracks backend completion receipts across poll and SSE", async () => {
 		// Catches: agent_state invents completions, or acknowledging one sequence hides later work.
 		const state = (agent_state: string, sequence?: number) => ({
@@ -496,22 +526,23 @@ describe("useSessions — SSE subscription", () => {
 			return d;
 		});
 
-		await vi.advanceTimersByTimeAsync(0);
+		try {
+			await vi.advanceTimersByTimeAsync(0);
 
-		// `subscribeEvents` derives the `?types=` query from the handler keys, so
-		// one call with exactly these keys is what keeps the client from
-		// receiving and parsing every event kind the backend publishes.
-		expect(mockSubscribeEvents).toHaveBeenCalledTimes(1);
-		const handlers = mockSubscribeEvents.mock.calls[0][0];
-		expect(Object.keys(handlers).sort()).toEqual([
-			"chat-view-changed",
-			"session-closed",
-			"session-created",
-			"session-state-changed",
-			"settings-changed",
-		]);
-
-		dispose();
+			// `subscribeEvents` derives the `?types=` query from the handler keys, so
+			// one call with exactly these keys is what keeps the client from
+			// receiving and parsing every event kind the backend publishes.
+			expect(mockSubscribeEvents).toHaveBeenCalledTimes(1);
+			const handlers = mockSubscribeEvents.mock.calls[0][0];
+			expect(Object.keys(handlers).sort()).toEqual([
+				"chat-view-changed",
+				"session-closed",
+				"session-created",
+				"session-state-changed",
+			]);
+		} finally {
+			dispose();
+		}
 	});
 
 	it("session-created and session-closed each trigger a refetch", async () => {
@@ -666,22 +697,24 @@ describe("useSessions — visibility gating", () => {
 			return d;
 		});
 
-		await vi.advanceTimersByTimeAsync(0);
-		setVisibility("hidden");
-		await vi.advanceTimersByTimeAsync(30_000);
-		expect(mockRpc).toHaveBeenCalledTimes(1);
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			setVisibility("hidden");
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(mockRpc).toHaveBeenCalledTimes(1);
 
-		setVisibility("visible");
-		await vi.advanceTimersByTimeAsync(0);
+			setVisibility("visible");
+			await vi.advanceTimersByTimeAsync(0);
 
-		// Visible again: catch up at once rather than showing stale state for 3s.
-		expect(mockRpc).toHaveBeenCalledTimes(2);
+			// Visible again: catch up at once rather than showing stale state for 3s.
+			expect(mockRpc).toHaveBeenCalledTimes(2);
 
-		// And resume the regular cadence.
-		await vi.advanceTimersByTimeAsync(3000);
-		expect(mockRpc).toHaveBeenCalledTimes(3);
-
-		dispose();
+			// And resume the regular cadence.
+			await vi.advanceTimersByTimeAsync(3000);
+			expect(mockRpc).toHaveBeenCalledTimes(3);
+		} finally {
+			dispose();
+		}
 	});
 
 	it("does not poll at all when mounted on a hidden page", async () => {

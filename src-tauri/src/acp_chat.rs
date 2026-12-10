@@ -37,7 +37,7 @@ pub(crate) struct ChatOpenRequest {
     pub workspace: Option<PathBuf>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChatOpened {
     pub connection: AcpConnectionSnapshot,
@@ -127,6 +127,25 @@ pub(crate) async fn open(
     request: ChatOpenRequest,
 ) -> Result<ChatOpened, AcpClientError> {
     let launch = resolve(state, &request).await?;
+    if let Some(session) = &request.session_id {
+        let peer = launch.peer_id.clone();
+        let session = session.clone();
+        let owned_state = Arc::clone(state);
+        return state
+            .acp
+            .open_chat_once(peer, session, async move {
+                open_resolved(&owned_state, request, launch).await
+            })
+            .await;
+    }
+    open_resolved(state, request, launch).await
+}
+
+async fn open_resolved(
+    state: &Arc<AppState>,
+    request: ChatOpenRequest,
+    launch: ChatLaunch,
+) -> Result<ChatOpened, AcpClientError> {
     let connection = state
         .acp
         .connect_with_peer(
@@ -398,6 +417,76 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    /// Catches: concurrent views resume the same attachment twice and one failure
+    /// disconnects the other view, or a completed open stays cached after disconnect.
+    #[tokio::test]
+    async fn concurrent_persisted_opens_share_one_resume_and_snapshot() {
+        let (dir, state) = profile_fixture("ego-0.4.21-v2-resume-replay");
+        let session = "9e0e4e06-dc50-5751-993a-b34e402c8919";
+        let launch = resolve(
+            &state,
+            &ChatOpenRequest {
+                profile: Some("conversation-profile".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        state
+            .config
+            .write()
+            .ai_chat_launches
+            .insert(session.into(), launch.clone());
+        // Initialize first so both opens reach the attachment concurrently,
+        // rather than relying on process startup scheduling to expose the race.
+        let connected = state
+            .acp
+            .connect_with_peer(
+                &launch.ego_config(),
+                AcpConnectRequest {
+                    root: dir.path().to_owned(),
+                    env: None,
+                },
+                launch.peer_id.clone(),
+            )
+            .await
+            .unwrap();
+        let request = || ChatOpenRequest {
+            session_id: Some(session.into()),
+            ..Default::default()
+        };
+        let (first, second) = tokio::join!(open(&state, request()), open(&state, request()));
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert!(first.replayed);
+        assert!(
+            second.replayed,
+            "both callers receive the in-flight resume result"
+        );
+        assert_eq!(
+            serde_json::to_value(&first).unwrap(),
+            serde_json::to_value(&second).unwrap()
+        );
+        assert_eq!(first.session_id, session);
+        assert_eq!(first.connection.connection_id, connected.connection_id);
+        assert_eq!(first.connection.attachments.len(), 1);
+        assert_eq!(
+            first.connection.attachments[0].session_id.to_string(),
+            session
+        );
+        // The recorded fixture answers exactly one resume. Another wire resume
+        // cannot complete, and a duplicate actor attachment makes an open fail.
+        state.acp.disconnect(connected.connection_id).await.unwrap();
+        let reopened = open(&state, request()).await.unwrap();
+        assert_ne!(reopened.connection.connection_id, connected.connection_id);
+        assert!(reopened.replayed);
+        state
+            .acp
+            .disconnect(reopened.connection.connection_id)
+            .await
+            .unwrap();
     }
 
     /// Catches: the persisted setting never reaches ego, or editing defaults restarts a live chat.

@@ -6,16 +6,198 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.1.5] - 2026-12-10
+
+### CI
+
+- Keep compiler-cache archives writable on hosted platforms with a path that has no parent-directory segments.
+
+- Restore workflow regression checks with consistent legacy PR intent fixtures and await model-tool observer shutdown before reopening the run database (#3451-b2aa, #3453-6d66).
+
+- Learning PR destination refs after upgrade does not replay unchanged sources; a newer first observation invalidates the unknown historical destination instead of swallowing a retarget. Manual review identities include the ref and cannot reuse older ref-less receipts (#3451-b2aa, #3453-6d66).
+
+- Workflow PR provenance pins the destination branch as well as its SHA; same-SHA retargets supersede runs and cannot pass merge or own-head suppression (#3451-b2aa, #3453-6d66).
+
+- Workflow PR merge is opt-in per binding and requires current green checks, complete reviews of the exact head, and an atomic head guard; missing opt-in stops at mark-ready (#3453-6d66).
+
+- Workflow PR branch pushes support exact-head leases and suppress only their own head transition, preventing self-triggered runs (#3451-b2aa).
+- Keep compact preview task-checkbox sizing in the shared Markdown control styles, without a feature-control exception (#3461-e95b).
+- Restore warning-free CI Clippy checks for workflow runtime feature gates and PR conversation tests (#3437-ec6a, #3439-9323, #3440-d5c7, #3446-6aef, #3449-a201, #3454-0ffa, #3456-ce5b, #3466-8b22, #3467-a6aa).
+- Fix shell lint in the shared desktop, nightly and daemon workflows, and document the local versus hosted release verification boundary (#3336-80f9).
+### Fixed
+
+- Open AI Chat from the status bar while its setup provider check is pending. The checklist shows a loading message instead of hiding the entire panel (#3416-ebc5).
+
+- Native review recovery and cancellation keep an already-stopped observation and its original diagnostic instead of replacing it with an unproven stop (#3478-8457).
+
+- Unattended ACP turns retain upstream refusal code and data, and native workflow review shows the actual diagnostic instead of only `Internal error` (#3477-ef67).
+
+- Retain missing saved worker-profile refusals before any process starts, so terminal workflows can release their workspace and retries cannot launch a replacement (#3476-a708).
+- Retain bounded, redacted stdout and stderr with native workflow check receipts so failed checks can be diagnosed without rerunning them (#3473-53fc).
+- Workflow publications and verification checks keep the selected registered task worktree as their project when linked-worktree inventory refreshes, instead of reading policy from the common checkout (#3474-3814).
+- Cancelled workflow model activities stop their bound ACP transport before releasing the workspace; scoped roles use the same cancellation path (#3471-079b).
+- Mobile Needs you rows now open their story or Fabbrica console, show the project instead of a duplicate title, and share desktop outside-request actions (#3469-354a).
+- Workflow issue triage and PR review mark GitHub text as untrusted model input (#3458-f2cd).
+- Workflow runs complete when an optional output refers to an activity skipped by the selected path (#3460-b101).
+- PR and issue previews render the description and thread comments at the panel text size: headings are one step larger, lists and paragraphs are compact and task checkboxes match the text. The full-size Markdown viewer and Tasks detail keep their sizes (#3461-e95b).
+- Workflow runs complete when an optional output refers to an activity skipped by the selected path (#3460-b101).
+- Publishing an unchanged workflow draft again returns its existing revision; a publish race answers 409 instead of 500. Startup, including upgrades from older databases, skips ended workflow runs whose dispatched effects have released resources; missing or stale summaries and malformed ledger JSON retain a legacy recovery wake (#3455-1b7f).
+- Without a `pr.review` standing grant, PR reviews now ask one publication question even when verification passes (#3446-6aef).
+- The terminal canvas no longer shows rows from two viewport positions at once when the viewport moves and only some rows are redrawn: every row is checked against the new position (#3459-80e1).
+- Factory GitHub GraphQL, reads and recovery use the run-bound node lease without ambient account fallback. The node alone enforces lease expiry/revocation; terminal runs release their registration once effects settle (#3454-0ffa).
+- GitHub PR-review workflows use one publication approval gate, include verification evidence, and complete as declined without a write when refused. Matching binding grants permit unattended review. Republish workflows for the review descriptor’s new `declined` route and optional `details` input (#3446-6aef, #3447-5e91).
+- Workflow bindings can opt into repository/action-scoped issue and PR grants; approval decline and declared timeout use graph routes. Native runs restore trusted caller scope after restart, unresolved binding refusals explain recovery, and recovered roles retain source-bound reports (#3446-6aef, #3447-5e91, #3448-c08d, #3450-38dc).
+- Expired workflow effects remain reconcilable; upgraded worker contracts do not block in-flight observation. Manual PR review uses the current head in its durable receipt, and refused starts cannot run later unattended. Attention projections separate the reason from the effect digest (#3437-ec6a, #3439-9323, #3440-d5c7, #3443-354e).
+- Workflow runs retain deadline wakeups after restart or actor errors, accept stale-sequence cancellation, and bound hung adapter observers and cancellation (#3437-ec6a).
+- Workflow executor startup retries transient failures and exposes owned, standby or failed state in health checks (#3438-38b3).
+- Workflow replay applies retained decisions across routing-rule changes while preserving event integrity checks (#3441-aa84).
+- HTTP, Jira and GitLab workflow reads retry transient failures and rate limits with bounded delays; uncertain writes are never repeated (#3442-b5ff).
+- Workflow questions, uncertain effects, failures and expiry retain cursor-visible attention records; trigger runs notify through the installed Telegram host, and worker input/error states stop waiting after their idle budget instead of the full run budget (#3439-9323, #3443-354e).
+- GitHub trigger mapping failures retry per binding without losing events, invalid list items no longer block valid siblings, and manual PR review shares the poll run for the same head (#3440-d5c7).
+- Recover exact native GitHub comment, draft PR and push results after a lost reply without repeating the write; unsupported publication actions retain the no-repeat fallback. Allow workspace release after non-worker effects are completed and stopped (#3444-0c60, #3445-8112).
+- Story delivery reviews the complete verified candidate, including new files, skips review after failed verification, requires an explicit verification policy, and binds native worker readiness to a host-observed artifact (#3449-a201).
+- Workflow CI gates distinguish pending from failed checks; the GitHub CI wait template uses bounded durable waits and an explicitly bound fix operation (#3452-18c2).
+- Factory workers can disable local workflow triggers and use privately registered lease credentials that are resolved again for each native GitHub/Git write without changing desktop accounts (#3454-0ffa).
+- Claude launches no longer stop at the "Adding a new directory" trust dialog for the session's attachments folder: TUIC grants that one folder through `permissions.additionalDirectories` in its generated `--settings` instead of `--add-dir`, so Claude reads attachments without loading CLAUDE.md or commands from the folder (#3432-19c9).
+- AI Chat setup uses the configured ego executable state shown in Settings; an auto-detected path is only a suggestion until selected (#3436-f84a).
+- Managed Claude children answer the external CLAUDE.md imports dialog again on Claude 2.1.339 (`Esc to disable` footer), and a managed workspace trust dialog painted before the agent was detected is answered once it is detected. The answered dialogs and their answers are unchanged; user sessions get no automatic answer (#3433-e58a).
+- Empty managed agent spawns no longer submit the generated launch brief as a task or queue an empty initial prompt (#3435-8c2a).
+- Keep native ego compaction working through its checkpoint turn and successor activation until its lifecycle settles, without sending a premature idle notification to the parent; duplicate compaction ends cannot close a new turn (#3434-eee8).
+- Closing an AI Chat tab also cancels a prompt whose turn-start event has not arrived, and reports a failed stop with a persistent error notification instead of only logging it (#3238-0438).
+### Changed
+
+- The status-bar quota overview is compact: one line per window with the time until reset, the account in use first, then the tightest window first, and one line per account without data. A passed reset shows "—" instead of an old percentage, credits show two decimals, stale accounts show their age, and "Balance not reported" is gone (#3468-c8f8).
+- Workflow scheduling reads native approval and worker policy through the host port; delivery run limits stay with the delivery preset. Run behavior and budgets are unchanged. (#3456-ce5b).
+- The PR detail is now the **PR** tab of the git panel, at full column height. The sidebar PR badge, the agents list, the status-bar PR pill and CI badge, and auto-show open it; for a branch that is not focused it names that branch. Review threads use the PR diff tab renderer with Unresolved / Mine / All filters and resolved threads collapsed. The floating PR popover is removed, and auto-show never replaces another open right-side panel (#3462-b86f).
+- PR tab threads show the last 4 lines of the code they are about, from the diff hunk of their first comment, expandable to the whole hunk, plus Open in editor at the thread line and Diff (#3463-de17).
+- The PR tab label counts new review comments (human and bot, never your own) since you last looked. Threads are re-read only for the shown PR and only when its polled status changed; a freshness line and Refresh show the age of the copy (#3464-5b3d).
+- The PR tab shows the Conversation (top-level comments and review summaries, oldest first, with a divider at the first comment that is new since your last visit) and a comment box pinned to the bottom of the tab, with a Markdown preview and a draft kept per PR across worktree switches (#3465-9ab3).
+- PR tab review threads offer Apply suggestion, which writes the suggested change to the focused worktree only while the target lines still match the review hunk and otherwise refuses with the reason, with Undo under the same check; and Agent, which pastes the thread as fenced untrusted text into the focused agent without pressing Enter. Bot top-level comments show as collapsed cards (#3466-8b22).
+- The PR tab works with bots that take commands in PR comments: `@`/`/` completion from the bots' own help text (it only fills the comment box), a pending row that re-reads every 15 s for up to 10 min while a command waits, bot replies grouped under their command, and bot task checkboxes that tick on GitHub only when the comment is unchanged and editable (#3467-a6aa).
+- File tab menus (diff, editor, markdown, HTML preview and `file://` panels) offer Reveal in File Manager after Copy Path, so a document opened from outside every repository can be found on disk.
+- Name the tab-bar Start agent action, mark agent installation after discovery succeeds even when none are installed, add Split Right and Split Down to tab menus, and group terminal diagnostics. Readable launch titles stay protected until the agent is ready or returns to the shell; explicit spawn names stay protected. Named Claude shell launches leave hook injection to the shell shim so internal settings paths are not echoed (#3430-01c8).
+- Start Add Repository at the host home folder, explain Delivered results and empty Ideas, and offer Codex Chat setup from an unavailable switch (#3431-441d).
+- AI Chat is no longer experimental. Open it from the desktop status bar or the mobile Chat tab, even before ego is configured; the setup checklist guides the first conversation (#3429-0886).
+
+### Tests
+- Cover implementer role recovery with a settled native story-tool result, without repeating the write or spending a review ticket (#3450-38dc).
+- Cover active poll plus manual PR admission with one HTTP review POST, and local-trigger escalation delivery through a loopback Telegram endpoint with durable deduplication (#3440-d5c7, #3439-9323).
+- Document the Windows hook fallback verification scope and link the existing interrupt and process-exit regression coverage (#3415-4632).
+- Shared IPC test defaults use recorded clean-instance replies for agent settings, MCP upstreams, story capabilities and other background reads (#3307-3a21).
+- The shared SQLite writer test still forces real lock contention, but prevents a tight test loop from starving the competing writer on a loaded runner (#3355-131b).
+- Remove duplicate error-classification and retry-delay assertions covered by the retained unit tests (#3346-8c9f).
+- Shared IPC mocks return native empty or unconfigured replies for prompt, UI preferences, notifications, theme, CLI, indexer and microphone reads rather than succeeding with no data (#3307-3a21).
+- Store, hook and prompt library tests retain the same native invoke spies across module resets without re-registering them (#3307-3a21).
+- Pane tab liveness tests use the shared IPC fixture, and panel lifecycle tests no longer replace the native invoke layer twice (#3307-3a21).
+- Monitoring status tests count cache recomputations from the production trace instead of a test-only counter in cache state (#3339-6bf9).
+- MCP worktree listing tests run the same listing path as production, retaining the CLI response and subprocess bounds without test-only timing collection (#3339-6bf9).
+- Repeated the native Windows 11 ConPTY hook probe with BEL and ST and inherited and piped stdout; OSC arrived unchanged in all four cases (#2631-1f9f).
+- Pane tab liveness tests use the shared IPC fixture instead of replacing both invoke layers (#3307-3a21).
+
+### Added
+- Configure an ego executable for an isolated desktop verification instance without changing the daily profile (#3420-9376).
+- Show a single attributed receipt when an AI Chat suggested reply is accepted; a second device cannot submit the same offer again while the connection owns it (#3421-8982).
+- Open an existing terminal or file preview from an AI Chat intervention request, then return to the request to mark it Done or Skip (#3422-1dd8).
+- AI Chat shows what to set up before the first successful reply (#3416-ebc5).
+- Automation rows show two upcoming local times, the latest saved outcome and any confirmed notification channels (#3417-7dcf).
+- Background activity shows where work came from and opens the exact saved run or session (#3418-d1f9).
+- Review and remove selected merged worktrees from the desktop Tools menu, command palette, or repository menu. The review explains why checkouts must stay, and a native confirmation lists the selected paths before archiving (#3406-d8e7).
+
+### Fixed
+- Show Needs you for Claude and Codex startup confirmations and name the dialog kind in managed-parent notifications; keep the existing managed-child answer policy unchanged (#3428-ff2a).
+- Closing a running AI Chat tab closes it immediately and stops that conversation's turn without disconnecting other chats; saved history remains available to reopen (#3238-0438).
+- AI Chat shows Pause pending while a running tool reaches the pause boundary instead of leaving the status as Working (#3238-0438).
+- Show Needs you for Claude and Codex startup confirmations, including hook review, and name the dialog kind in managed-parent notifications; keep the existing managed-child answer policy unchanged (#3428-ff2a).
+- Settings dropdowns keep showing the saved choice when their option list reloads; the dictation input device no longer shows System Default while a microphone is configured.
+- Keep AI Chat attached when a same-conversation refresh arrives during opening, so mobile controls and suggested-reply receipts remain live (#3421-8982).
+- Configure ego in the setup checklist opens the existing settings flow instead of attempting to save a detected path from a browser (#3416-ebc5).
+- Show account-selection guidance in AI Chat setup when ego cannot list models without a selected account (#3416-ebc5).
+- Claude terminal questions and permission requests no longer raise Input while an unsent draft prevents answering (#3427-d556).
+
+- Wire AI Chat Steer to local-owner-only cancel-then-replacement, and let Resend retry a refused replacement without cancelling the settled turn again (#3238-0438).
+- Keep quoted answer markers visible in CLI tool results without labeling them as assistant replies (#3425-54b0).
+- Keep a mobile request link focused on its conversation while shared chat selection loads, including matching owner refreshes during attachment (#3420-9376).
+- Share an in-flight conversation reopen across desktop and phone so concurrent resume requests cannot disconnect each other (#3420-9376).
+- Open the exact AI Chat request from Needs you or a phone notification, and show a receipt when that request has already been answered (#3420-9376).
+- AI Chat shows whether a mid-turn correction is queued, delivered in the running turn, or not delivered with a Resend action. Stop leaves the draft in place (#3419-ac4b).
+- Open or save selected result files from cards beneath chat replies (#3423-bfc7).
+- Open or save selected result files from cards beneath chat replies, including PDF previews on supported phone browsers (#3423-bfc7).
+- Show selected screenshots and diagrams inline in AI Chat and Terminal Chat, with captions, an enlarged preview, and a local screenshot review action (#3410-3e97, #3411-b6e2, #3412-ee89, #3413-b929, #3414-82a9).
+- Review and remove selected merged worktrees from the desktop Tools menu, command palette, or repository menu. The review explains why checkouts must stay, and a native confirmation lists the selected paths before archiving (#3406-d8e7).
+
+### Fixed
+- Windows agent hooks send state to their configured app instance instead of always attempting the default pipe (#3415-4632).
+- Terminal Chat explains when an image marker in a retained reply has no image to open (#3413-b929).
+- Indent Needs you, Active, and Delivered under the sidebar section heading and indent their rows one level farther (#3352-3232).
+- Session Chat reads from the remote daemon even when the terminal is outside registered repositories (#3167-9554).
+- Stop the Linux Files panel from repeatedly refreshing and flickering when an unchanged folder is read (#171, #172).
+- The download page no longer shows a stale beta label when GitHub is unavailable, and lists Linux ARM64 alongside x86_64. The sidebar guide explains where to find live agent work and where to find its history (#3361-6e48).
+- The release notifier trims surrounding whitespace from the Discord webhook setting and reports malformed URLs without printing the secret.
+- Automatic archive leaves a worktree in place while another TUICommander host has a live terminal or agent in it (#3363-9b79).
+- Neutral workflow runs can cap story creation, worker launches, and loop iterations independently across child publications and fan-out (#3408-1a4b).
+- Neutral workflow inspection reports ledger-owned ACP connection, session and generation bindings for external conversation consumers.
+- External workflow consumers can request terminal workspace release backed by exact managed-worker exit receipts.
+- Workflows can stop one exact worker attempt before cleanup and receive replayable proof of process exit with its retained report (#3407-3c94).
+- The phone has a compact **Needs you** list that opens waiting sessions and workflow approvals and shows read-only manual checks and Fabbrica requests from the shared attention feed (#3352-3232).
+- MCP discovery keeps flat schemas for session, agent, repository, UI, and browser tools while the server validates action-specific arguments before dispatch (#3334-ee03).
+
+### Fixed
+- Urgent local owner mail interrupts a busy AI Chat peer and sends the replacement after ACP cancellation (#3238-0438).
+- Exercise task polling and late caller binding through the public MCP `task_get` action in regression tests (#3334-ee03).
+- Restore Linux Clippy for the Ego settings replay fixture without changing macOS Python discovery (#3409-2799).
+- Pace GitHub PR event subscription creation and cleanup through the shared GitHub REST budget (#3280-af72).
+- Identify the agent that holds each account in the status-bar quota overview.
+- Show why automatic archive kept a merged worktree without recording a durable Keep for a transient refusal (#3363-9b79).
+- Show remote manual QA checks in Agents Needs you and open the story on its owning connection (#3405-6246).
+
+- The bell counts unopened system errors as well as an unopened app update; opening an error clears its badge without removing its history. The Workflows filter attributes progress to the run that launched the worker, even when runs share a repository or use linked worktrees (#3361-6e48).
+- Keep coordinator groups in Active without fading the coordinator after its own turn when workers are still active or need attention (#3403-e7ea).
+- Keep idle ego terminals ready for queued input when another agent posts a legacy hook state (#3404-5c9e).
+- Forward cancellation for in-flight MacControl batches and report errors without replaying the batch (#3271-6251).
+- Avoid copying the retained workflow ledger for each native step admission in long-running workflows (#3401-2332).
+- GitLab issue triggers can continue past a full tick of tied timestamps on servers with keyset pagination. Offset-only polls report when a full tick at one timestamp may hide rows (#3402-78ca).
+- Workflow loops take the failed edge when their body cannot resolve an input, and a model tool call refused for concurrency does not leave a pending intent that blocks its parent (#3365-c550).
+- GitLab workflow polling skips rows with invalid timestamps, retains the first page's baseline generations without starting runs, and rejects bindings with a resource prefix for the wrong event kind (#3362-685e).
+- Keep existing terminal sessions on transient resize or listener errors and handle command blocks and clipboard notices once in split panes (#3366-4cc7).
+- Preserve terminal drafts closed before loading, prevent file uploads from crossing conversations, and keep sent reply choices locked after a row remount (#3367-4711).
+- Automatic archive honors a Keep committed while it waits for the Git lock. Keep rejects a moved or replaced checkout and reports a busy repository without blocking Keep in other repositories (#3363-9b79).
+- Disconnect prevents retired remote handshakes from changing connection state. Cancelled remote mail releases its pending acknowledgement, and a timed-out HTTP config save still applies runtime effects if it commits (#3370-8c6a).
+- Keep mobile session state and desktop completion receipts from moving backwards, and send mobile draft edits in order before submitting (#3364-116e).
+- Keep desktop question actions available when the backend lifecycle is waiting for input (#3368-86e1).
+- Prevent duplicate outside-request answers, release detached canvas observers, ignore stale Browser tab navigation errors, and stop sidebar resizing when the Agents section closes (#3369-a3c3).
+- Retry incomplete legacy configuration copies, preserve concurrent TOML bridge saves detected during an edit, and keep foreground agent detection independent of config writer locks (#3371-ca3a).
+- Match Codex paste framing for emoji across submit paths, and tell event subscribers when a closed terminal's peer is removed (#3372-ee44).
+- AI Chat and terminal answer text no longer leave the hollow reply bullet attached to an answer (#3304-51cf).
+### Changed
+- MCP session actions use typed input for session lookup, inventory, output paging, suspension, wait, and submission without changing their wire format (#3334-ee03).
+- MCP agent spawn uses the already-decoded action to build the launch request (#3334-ee03).
+- MCP peer registration, listing, sending, and inbox reads use the decoded action fields (#3334-ee03).
+- MCP discovery projects the action contract separately from workflow display notes, and repository settings dispatch uses typed input (#3334-ee03).
+- Session suspension, work-start readiness and question/error badges consistently follow backend activity; mobile shares the same shell busy hold and status labels (#3380-b87e).
+### Changed
+- Keep GitHub pull request event streams off by default. Enable them in All settings (Expert) after GitHub grants preview access (#3280-af72).
+- Workflow preview reports missing required activity inputs instead of offering an effect intent, and uses the execution defaults (#3378-6daf).
+- Workflow history stays readable when failure diagnostics are reworded (#3379-242d).
+- Remote peer search keeps reachable peers without waiting separately for each slow host. ACP event pages no longer copy unused payloads under the journal lock (#3388-8b97).
+
+- Workflow authors can choose `native.story.cohort.created` v2 to avoid duplicating the full story roster in every fan-out item. Existing v1 workflows keep their receipt shape (#3389-2ebc).
+
+- Merge & Archive leaves the local branch and worktree untouched when GitHub cannot merge the reviewed pull request head.
+- Mobile session cards, detail screens, and list counters consistently label sessions waiting for input as Awaiting (#3394-3bae).
+- The pinned Agents section and Rich repository tree use the same session relationships to group workers, without hiding agents when their parent links form a cycle (#3352-3232).
+
 ## [2.1.4] - 2026-12-06
 
 2.1.4 is the first release after 2.1.2: it also ships every change listed under 2.1.3, which was not published.
 
+- Fixed Needs you to include error agents alongside questions in the pinned sidebar, repository counts and jump shortcut; removed the duplicate banner without restoring the retired toolbar pill (#3393-b53a).
 
 - `make dev` serves a frontend bundle built from the same commit as its backend and prints that commit, so a landing on master no longer changes the UI of a running app whose backend is older. Live-reload UI work uses `make test` or `pnpm dev` (#3350-428b).
 - Workflow verification steps run the checks a repository declares in `.tuic/checks.toml`, for repositories opened in TUICommander; an undeclared check name is refused and named (#3331-da82).
 - Bound Parquet gzip, Zstd and Snappy page decompression to the header size and a 128 MiB page limit (#3357-ac93).
 - The MDKB dashboard refreshes in place when switching repositories during maintenance instead of leaving its actions stuck on Running (#3358-65ea).
 ### Fixed
+- Codex terminal input counts emoji as one character when deciding whether to wrap text as a paste, consistently across direct input and queued commands (#3376-7188).
 - Mobile AI Chat labels direct sends as Send, including while cancelling, rather than Queue (#3387-b3f9).
 
 ### Changed
@@ -25,6 +207,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Only the profile workflow owner starts automatic worktree cleanup, archive retention and GitLab workflow polling; standby processes start them after taking ownership (#3395-1cb2).
 
 ### Fixed
+- Managed ego children can stay at an idle composer while background work runs without being reported or reprompted as stopped (#3360-2a77).
 - Make discovery secrets independent of session names, and fail E2E runs on cleanup errors while still disposing every acquired resource in reverse order. (#3325-f618)
 - GitHub event hints, remote event mirrors and MCP HTTP replies share bounded SSE decoding, preserving multiline data and chunk-split UTF-8 consistently (#3377-3b78).
 - Simplify repository maintenance by checking recorded replay traces directly, exposing new product scripts to Git, and removing the paused test audit snapshot (#3385-ed36, #3386-1cb1, #3391-cf53).
@@ -32,7 +215,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Routine child idle events stay in the parent agent's inbox without starting another model turn (#3359-7e4d).
 - Repository names in Agents rows use the same repository or group colour as the repository list, including theme-aware shading for light themes; branch names and uncoloured repositories keep their muted style (#3398-42ee).
 
-- The toolbar bell is now a history and system timeline: one line per event grouped by day, with All/Agents/Workflows/Git/Plugins filters, search and a repository chip. The badge counts only the app update; the WAITING ON YOU section, the Needs-you toolbar pill, the Progress row and dismiss buttons are gone, and the sidebar Agents section stays the only live surface. Finished runs show the agent's latest `done` text; blocked and delegated progress entries, workflow run outcomes and live workflow step progress are rows; closed terminals keep their rows for `retention.timeline_days` (30) (#3361-6e48).
+- The toolbar bell is now a history and system timeline: one line per event grouped by day, with All/Agents/Workflows/Git/Plugins filters, search and a repository chip. The badge counts unopened app updates and unacknowledged system errors, not history; opening an error clears its badge without removing its row. The WAITING ON YOU section, the Needs-you toolbar pill, the Progress row and dismiss buttons are gone, and the sidebar Agents section stays the only live surface. Finished runs show the agent's latest `done` text; blocked and delegated progress entries, workflow run outcomes and live workflow step progress are rows; closed terminals keep their rows for `retention.timeline_days` (30) (#3361-6e48).
 
 - The coordinator group arrow in the Agents section points down when open instead of left.
 - The Needs you, Active and Delivered headings in the Agents section fold their block. A folded heading keeps a summary: Needs you counts per kind (waiting agents, reports, checks, pull requests), Active counts blocked (bold red), working and idle agents. The fold lasts for the session; headings stay pinned while the list scrolls.
@@ -51,6 +234,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The list/detail splits in Tasks, Plans and Stories and the Workflow designer inspector have a draggable divider (arrow keys too) and reopen at the last width. The Tasks detail shows its loading and empty states in the middle of the pane.
 - The PR review workflow status line uses the panel's small text and the Open run button the panel's compact size. In the Tasks detail, Review with workflow and the action row (Close, Start work, Copy branch name) use the same compact size as the header buttons.
 - Plans and Stories no longer fails as a whole when a story depends on one the backend archived or deleted; that dependency counts as met.
+- Story, workflow, and GitHub merge RPCs expose machine-readable error codes separately from display text over desktop and HTTP (#3306-8311).
+
+- The `voice` MCP tool now derives its advertised actions and private validation from the same input type used by its handler (#3334-ee03).
+
 - Test harnesses reject empty E2E selections and missing comparison scenarios. Shared frontend fixtures fail on unknown IPC commands, and retired opt-in browser fixtures and their runners are removed.
 - Design Mode switches live chat updates to the selected agent without waiting for the previous agent's long poll; hidden Chat views cancel their server wait.
 - The Design Mode first-launch regression now injects discovery results instead of scanning the host process table.

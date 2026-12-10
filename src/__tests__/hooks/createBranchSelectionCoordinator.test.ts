@@ -12,7 +12,6 @@ describe("createBranchSelectionCoordinator", () => {
 	beforeEach(async () => {
 		vi.resetModules();
 		mockInvoke.mockReset().mockResolvedValue(undefined);
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		createBranchSelectionCoordinator = (await import("../../hooks/git/createBranchSelectionCoordinator"))
 			.createBranchSelectionCoordinator;
 		repositoriesStore = (await import("../../stores/repositories")).repositoriesStore;

@@ -1,9 +1,9 @@
 import { type Component, createEffect, createMemo, createSignal, For, type JSX, onCleanup, Show } from "solid-js";
 import { shortenHomePath } from "../../platform";
+import { agentsSection } from "../../stores/agentsSection";
 import { appLogger } from "../../stores/appLogger";
 import { githubStore } from "../../stores/github";
 import { globalWorkspaceStore } from "../../stores/globalWorkspace";
-import { waitingCountForRepo } from "../../stores/needsYou";
 import type { RepositoryState, WorkspaceState } from "../../stores/repositories";
 import { repositoriesStore } from "../../stores/repositories";
 import { type TerminalState, terminalsStore } from "../../stores/terminals";
@@ -13,6 +13,7 @@ import { effectiveMergeMethod } from "../../utils/prMerge";
 import { revealRepoInSidebar } from "../../utils/revealRepoInSidebar";
 import { createSessionCopyItems } from "../ContextMenu/sessionCopyItems";
 import { Button } from "../ui/Button";
+import { removeSelectedWorktrees, SafeWorktreesDialog, type SafeWorktreesReport } from "./SafeWorktreesDialog";
 import { WorktreeDiagnosticRow } from "./WorktreeDiagnosticRow";
 
 export { effectiveMergeMethod };
@@ -27,6 +28,7 @@ import { repoSettingsStore } from "../../stores/repoSettings";
 import { settingsStore } from "../../stores/settings";
 import { sidebarPluginStore } from "../../stores/sidebarPluginStore";
 import { uiStore } from "../../stores/ui";
+import { isTauri } from "../../transport";
 import { cx } from "../../utils";
 import { onClickKeyDown } from "../../utils/a11y";
 import { compareBranches } from "../../utils/branchSort";
@@ -467,22 +469,20 @@ const SubagentList: Component<{ rows: SubagentRow[] }> = (props) => {
 };
 
 /** Navigation summaries preserve the workspace placement of children in other repos. */
-const CrossRepoChildren: Component<{ parent: TerminalState; repoPath: string }> = (props) => {
-	const targets = createMemo(() =>
-		Object.values(repositoriesStore.state.repositories)
+const CrossRepoChildren: Component<{ parentId: string; repoPath: string }> = (props) => {
+	const targets = createMemo(() => {
+		const children = new Set(terminalsStore.family().childrenOf(props.parentId));
+		if (children.size === 0) return [];
+		return Object.values(repositoriesStore.state.repositories)
 			.filter((repo) => repo.path !== props.repoPath)
 			.map((repo) => ({
 				repo,
-				ids: [...new Set(Object.values(repo.workspaces).flatMap((workspace) => workspace.terminals))].filter((id) => {
-					const child = terminalsStore.get(id);
-					return (
-						!!child?.parentSession &&
-						(child.parentSession === props.parent.sessionId || child.parentSession === props.parent.tuicSession)
-					);
-				}),
+				ids: [...new Set(Object.values(repo.workspaces).flatMap((workspace) => workspace.terminals))].filter((id) =>
+					children.has(id),
+				),
 			}))
-			.filter((target) => target.ids.length > 0),
-	);
+			.filter((target) => target.ids.length > 0);
+	});
 	const reveal = (repo: RepositoryState, id: string) => {
 		revealRepoInSidebar(repo.path);
 		const workspace = Object.values(repo.workspaces).find((item) => item.terminals.includes(id));
@@ -543,31 +543,19 @@ const BranchTabList: Component<{ terminalIds: string[]; repoPath: string }> = (p
 	// Only rich ticks; compact reads the age once per render, as it always did.
 	const now = createMinuteClock(rich);
 	const clock = () => (rich() ? now() : Date.now());
-	const rawParentOf = (id: string) => {
-		const parent = terminalsStore.get(id)?.parentSession;
-		if (!parent) return null;
-		return (
-			props.terminalIds.find((other) => {
-				const t = terminalsStore.get(other);
-				return other !== id && t && (t.sessionId === parent || t.tuicSession === parent);
-			}) ?? null
-		);
+	const order = createMemo(() => new Map(props.terminalIds.map((id, index) => [id, index])));
+	// The shared tree may cross repo/workspace boundaries, but Rich only nests on this branch.
+	const topLevel = () => {
+		if (!rich()) return props.terminalIds;
+		const family = terminalsStore.family();
+		return props.terminalIds.filter((id) => !order().has(family.parentOf(id) ?? ""));
 	};
-	// A member of a parent cycle (A↔B, A→B→C→A) has no root to hang under: it renders
-	// top level, once, instead of vanishing with the rest of its cycle.
-	const inCycle = (id: string) => {
-		const seen = new Set<string>();
-		for (let cur = rawParentOf(id); cur !== null && !seen.has(cur); cur = rawParentOf(cur)) {
-			if (cur === id) return true;
-			seen.add(cur);
-		}
-		return false;
-	};
-	const parentOf = (id: string) => (inCycle(id) ? null : rawParentOf(id));
-	// Rich nests a TUIC child session under the agent that spawned it, when both
-	// are on this branch. A child whose parent is elsewhere stays a top-level row.
-	const topLevel = () => (rich() ? props.terminalIds.filter((id) => parentOf(id) === null) : props.terminalIds);
-	const childrenOf = (id: string) => (rich() ? props.terminalIds.filter((other) => parentOf(other) === id) : []);
+	const childrenOf = (id: string) =>
+		terminalsStore
+			.family()
+			.childrenOf(id)
+			.filter((child) => order().has(child))
+			.sort((a, b) => (order().get(a) ?? 0) - (order().get(b) ?? 0));
 
 	onCleanup(progressStore.holdSidebarFlow(props.repoPath));
 	// Subagents come from the project flow: ask for it while rich shows an agent,
@@ -709,7 +697,7 @@ const BranchTabList: Component<{ terminalIds: string[]; repoPath: string }> = (p
 						    cross-repo links, subagents and nested sessions are all its kids. */}
 						<Show when={rich()}>
 							<div class={s.branchTabChildren}>
-								<CrossRepoChildren parent={t()} repoPath={props.repoPath} />
+								<CrossRepoChildren parentId={id} repoPath={props.repoPath} />
 								<SubagentList rows={subagents(t())} />
 								<For each={childrenOf(id)}>{(child) => renderTab(child)}</For>
 							</div>
@@ -837,7 +825,7 @@ export const BranchItem: Component<{
 		const status = lifecycle();
 		if (status?.commitStatus !== "merged") return null;
 		const decision = status.cleanupDecision;
-		return decision?.reason === "safety-blocked" ? decision.detail : null;
+		return decision?.reason === "safety-blocked" || decision?.reason === "archive-refused" ? decision.detail : null;
 	};
 	const mergedTip = () =>
 		[mergedHold() && `${t("sidebar.keptReason", "Kept")}: ${mergedHold()}`, tipFor("commit")]
@@ -987,9 +975,9 @@ export const BranchItem: Component<{
 		</Show>
 	);
 
-	const hasError = () => props.branch.terminals.some((id) => terminalsStore.get(id)?.awaitingInput === "error");
+	const hasError = () => props.branch.terminals.some((id) => terminalsStore.get(id)?.sessionActivity === "error");
 
-	const hasQuestion = () => props.branch.terminals.some((id) => terminalsStore.get(id)?.awaitingInput === "question");
+	const hasQuestion = () => props.branch.terminals.some((id) => terminalsStore.get(id)?.sessionActivity === "question");
 
 	// The shared terminal projection, as the rows and the dots read it.
 	const hasBusy = () => props.branch.terminals.some((id) => terminalActivityOf(id) === "busy");
@@ -1413,7 +1401,8 @@ export const BranchItem: Component<{
 							// Only the dirty count points at a diff; commit verdicts have none to show.
 							const opensChanges = () =>
 								!!props.onShowChanges && status().commitStatus !== "unknown" && lostFiles() > 0;
-							const tooltip = () => lifecycleTooltip(status());
+							const tooltip = () =>
+								status().commitStatus === "merged" && lostFiles() === 0 ? mergedTip() : lifecycleTooltip(status());
 							return (
 								<Show when={label()}>
 									<span
@@ -1608,7 +1597,7 @@ export const RepoSection: Component<{
 }> = (props) => {
 	const [idleOpen, setIdleOpen] = createSignal(false);
 	const expanded = () => (props.idleSummary ? idleOpen() : props.repo.expanded);
-	const needsYouCount = () => waitingCountForRepo(props.repo.path);
+	const needsYouCount = () => agentsSection.needsYouCountForRepo(props.repo.path);
 	const toggleExpanded = () => (props.idleSummary ? setIdleOpen((value) => !value) : props.onToggle());
 	const workingCount = createMemo(() => {
 		const ids = new Set(Object.values(props.repo.workspaces).flatMap((workspace) => workspace.terminals));
@@ -1619,6 +1608,21 @@ export const RepoSection: Component<{
 	});
 
 	const repoMenu = createContextMenu();
+	const canRemoveSafe = () => isTauri() && !props.repo.connectionId && props.repo.isGitRepo !== false;
+	const [safePreview, setSafePreview] = createSignal<SafeWorktreesReport>();
+	const [safeConfirmation, setSafeConfirmation] = createSignal<SafeWorktreesReport>();
+	let previewGeneration = 0;
+	const openRepoMenu = (event: MouseEvent) => {
+		repoMenu.open(event);
+		if (!canRemoveSafe()) return;
+		setSafePreview(undefined);
+		const generation = ++previewGeneration;
+		void invoke<SafeWorktreesReport>("safe_worktrees", { repoPath: props.repo.path }, props.repo.connectionId)
+			.then((preview) => {
+				if (generation === previewGeneration) setSafePreview(preview);
+			})
+			.catch((error: unknown) => appLogger.warn("git", "Could not inspect safe worktrees", error));
+	};
 	const [labelDialogBranch, setLabelDialogBranch] = createSignal<{ name: string; current: string | undefined } | null>(
 		null,
 	);
@@ -1853,6 +1857,14 @@ export const RepoSection: Component<{
 		if (props.repo.isGitRepo !== false) {
 			items.push({ label: "Create Worktree", action: () => props.onAddWorktree() });
 		}
+		if (canRemoveSafe()) {
+			const preview = safePreview();
+			items.push({
+				label: `Remove merged worktrees… (${preview?.candidates.length ?? 0})`,
+				disabled: !preview?.candidates.length,
+				action: () => setSafeConfirmation(preview),
+			});
+		}
 
 		// "Move to Group" submenu — always available (includes "New Group...")
 		const layout = repositoriesStore.getGroupedLayout();
@@ -1911,7 +1923,7 @@ export const RepoSection: Component<{
 			// Position below the button
 			const btn = e.currentTarget as HTMLElement;
 			const rect = btn.getBoundingClientRect();
-			repoMenu.open({ preventDefault: () => {}, clientX: rect.right - 160, clientY: rect.bottom + 4 } as MouseEvent);
+			openRepoMenu({ preventDefault: () => {}, clientX: rect.right - 160, clientY: rect.bottom + 4 } as MouseEvent);
 		}
 	};
 
@@ -1933,7 +1945,7 @@ export const RepoSection: Component<{
 				tabIndex={0}
 				onClick={toggleExpanded}
 				onKeyDown={onClickKeyDown(toggleExpanded)}
-				onContextMenu={repoMenu.open}
+				onContextMenu={openRepoMenu}
 			>
 				<Show when={props.repo.collapsed}>
 					<span
@@ -2183,6 +2195,19 @@ export const RepoSection: Component<{
 				visible={repoMenu.visible()}
 				onClose={repoMenu.close}
 			/>
+			<Show when={safeConfirmation()} keyed>
+				{(preview) => (
+					<SafeWorktreesDialog
+						preview={preview}
+						onClose={() => setSafeConfirmation(undefined)}
+						onRemove={(selected) => {
+							setSafeConfirmation(undefined);
+							setSafePreview(undefined);
+							void removeSelectedWorktrees(props.repo.path, selected);
+						}}
+					/>
+				)}
+			</Show>
 			<PromptDialog
 				visible={!!labelDialogBranch()}
 				title="Set Label"

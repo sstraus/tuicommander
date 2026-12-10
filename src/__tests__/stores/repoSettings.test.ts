@@ -54,10 +54,6 @@ describe("repoSettingsStore", () => {
 			archiveRetentionDays: 0,
 		});
 
-		vi.doMock("@tauri-apps/api/core", () => ({
-			invoke: mockInvoke,
-		}));
-
 		vi.doMock("../../stores/repoDefaults", () => ({
 			repoDefaultsStore: { state: mockDefaults },
 		}));

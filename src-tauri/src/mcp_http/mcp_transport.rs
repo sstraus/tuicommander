@@ -1,5 +1,7 @@
+use super::guards::CallerAuthority;
 use crate::AppState;
 use axum::Json;
+#[cfg(test)]
 use axum::extract::ConnectInfo;
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -17,8 +19,6 @@ use super::mcp_transport_ancillary::SESSION_HTML_TAB_LIMIT;
 #[cfg(test)]
 use super::mcp_transport_ancillary::handle_confirm;
 use super::mcp_transport_ancillary::handle_debug_unified;
-#[cfg(test)]
-use super::mcp_transport_ancillary::handle_github;
 use super::mcp_transport_ancillary::handle_progress;
 use super::mcp_transport_ancillary::handle_remote_update;
 #[cfg(test)]
@@ -45,25 +45,13 @@ use super::mcp_transport_ancillary::resolve_toast_sound;
 #[cfg(test)]
 use super::mcp_transport_ancillary::worktree_remove_success_response;
 #[cfg(test)]
-use super::mcp_transport_catalogue::AGENT_ACTIONS;
-#[cfg(test)]
-use super::mcp_transport_catalogue::DEBUG_ACTIONS;
-#[cfg(test)]
 use super::mcp_transport_catalogue::InstructionContext;
 #[cfg(test)]
 pub(crate) use super::mcp_transport_catalogue::META_TOOL_NAMES;
 #[cfg(test)]
 use super::mcp_transport_catalogue::NATIVE_TOOL_SUMMARIES;
 #[cfg(test)]
-use super::mcp_transport_catalogue::REPO_ACTIONS;
-#[cfg(test)]
 use super::mcp_transport_catalogue::RepoSummary;
-#[cfg(test)]
-use super::mcp_transport_catalogue::SESSION_ACTIONS;
-#[cfg(test)]
-use super::mcp_transport_catalogue::UI_ACTIONS;
-#[cfg(test)]
-use super::mcp_transport_catalogue::VOICE_ACTIONS;
 use super::mcp_transport_catalogue::build_mcp_instructions;
 use super::mcp_transport_catalogue::build_mcp_instructions_for_mode;
 use super::mcp_transport_catalogue::build_mcp_instructions_for_session;
@@ -120,8 +108,6 @@ pub(super) use super::mcp_transport_peer::TUIC_SESSION_HEADER;
 use crate::launch_service::identity::TASK_POLL_INTERVAL_MS;
 
 pub(super) use super::mcp_transport_peer::client_pid_header;
-
-use super::mcp_transport_peer::drop_identity_buffers;
 
 use super::mcp_transport_peer::handle_agent_wait;
 
@@ -531,7 +517,7 @@ async fn guard_secret_inspection(
 }
 
 /// Both catalogue adapters share caller ownership and the existing host-grant owner.
-async fn handle_design_mode_with_caller(
+pub(super) async fn handle_design_mode_with_caller(
     state: &Arc<AppState>,
     args: &serde_json::Value,
     mcp_session_id: Option<&str>,
@@ -626,6 +612,14 @@ async fn dispatch_mcp_tool_call_with_context(
     if let Some(error) = super::mcp_input_contract::validate(name, args) {
         return error;
     }
+    let automation = if name == "automations" && args["action"] != "help" {
+        match super::mcp_input_contract::decode_automation(args.clone()) {
+            Ok(action) => Some(action),
+            Err(error) => return error,
+        }
+    } else {
+        None
+    };
     let role = super::caller_role::resolve(state, mcp_session_id);
     if let Some(mut refusal) =
         super::capability_gate::refuse_call(state, name, args, mcp_session_id)
@@ -660,19 +654,6 @@ async fn dispatch_mcp_tool_call_with_context(
         .map(|meta| meta.is_claude_code)
         .unwrap_or(false);
     match name {
-        "ui" if args["action"]
-            .as_str()
-            .is_some_and(|action| action.starts_with("design_")) =>
-        {
-            let mut design_args = args.clone();
-            design_args["action"] = serde_json::json!(
-                args["action"]
-                    .as_str()
-                    .unwrap()
-                    .trim_start_matches("design_")
-            );
-            handle_design_mode_with_caller(state, &design_args, mcp_session_id).await
-        }
         "browser" => {
             #[cfg(feature = "desktop")]
             {
@@ -683,14 +664,17 @@ async fn dispatch_mcp_tool_call_with_context(
                 serde_json::json!({"error":{"code":"browser_no_tab","message":"The Browser tab requires the desktop host"}})
             }
         }
-        "automations" => {
-            crate::automations::mcp::handle(
-                args,
-                resolve_mcp_origin_session(state, mcp_session_id),
-                Arc::clone(state),
-            )
-            .await
-        }
+        "automations" => match automation {
+            Some(action) => {
+                crate::automations::mcp::handle(
+                    action,
+                    resolve_mcp_origin_session(state, mcp_session_id),
+                    Arc::clone(state),
+                )
+                .await
+            }
+            None => serde_json::json!({"error":"Action is handled by the automation catalogue"}),
+        },
         "secret" => crate::secrets::handle_secret(state, args).await,
         "telegram" => crate::telegram::handle_tool(state, args, mcp_session_id).await,
         "session" => {
@@ -1061,11 +1045,39 @@ pub(crate) fn registered_repo_for_path(path: &str, known: &[String]) -> Option<S
         .cloned()
 }
 
+// Keep cancellation scoped to one initialized MCP client and one outstanding ID.
+struct PendingMacControlCall<'a> {
+    state: &'a AppState,
+    key: (String, serde_json::Value),
+    cancel: crate::mcp_proxy::registry::MacControlCancel,
+}
+
+impl Drop for PendingMacControlCall<'_> {
+    fn drop(&mut self) {
+        self.state.mcp.maccontrol_calls.remove(&self.key);
+    }
+}
+
+fn maccontrol_request_key(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &serde_json::Value,
+) -> Option<(String, serde_json::Value)> {
+    if !(id.is_string() || id.is_i64() || id.is_u64()) {
+        return None;
+    }
+    let sid = headers.get(MCP_SESSION_HEADER)?.to_str().ok()?;
+    state
+        .mcp
+        .sessions
+        .contains_key(sid)
+        .then(|| (sid.to_owned(), id.clone()))
+}
+
 /// POST /mcp — Handle all MCP JSON-RPC requests via Streamable HTTP
 pub(super) async fn mcp_post(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    user_auth: Option<axum::Extension<super::guards::UserAuthenticated>>,
+    caller: CallerAuthority,
     headers: HeaderMap,
     Json(mut body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
@@ -1254,8 +1266,12 @@ pub(super) async fn mcp_post(
 
         "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
         "notifications/cancelled" if body["jsonrpc"] == "2.0" && body.get("id").is_none() => {
-            // Acknowledge receipt only; leave the original request and its
-            // upstream outcome untouched.
+            if let Some(key) =
+                maccontrol_request_key(&state, &headers, &body["params"]["requestId"])
+                && let Some(call) = state.mcp.maccontrol_calls.get(&key)
+            {
+                call.store(true, std::sync::atomic::Ordering::Release);
+            }
             StatusCode::ACCEPTED.into_response()
         }
 
@@ -1386,50 +1402,76 @@ pub(super) async fn mcp_post(
                     .and_then(|value| value.to_str().ok()),
             );
 
+            let is_maccontrol_do = tool_name == "maccontrol__do"
+                || (tool_name == "call_tool" && args["tool_name"] == "maccontrol__do");
+            let pending = if is_maccontrol_do
+                && body["jsonrpc"] == "2.0"
+                && let Some(key) = maccontrol_request_key(&state, &headers, &id)
+            {
+                use dashmap::mapref::entry::Entry;
+                match state.mcp.maccontrol_calls.entry(key.clone()) {
+                    // A reused id proceeds without a cancel handle; the first call keeps the entry.
+                    Entry::Occupied(_) => None,
+                    Entry::Vacant(slot) => {
+                        let cancel = Arc::default();
+                        slot.insert(Arc::clone(&cancel));
+                        Some(PendingMacControlCall {
+                            state: &state,
+                            key,
+                            cancel,
+                        })
+                    }
+                }
+            } else {
+                None
+            };
+            let cancel = pending.as_ref().map(|call| Arc::clone(&call.cancel));
             // Route upstream-prefixed tools ({upstream}__{tool}) via the proxy registry.
             // Native tools (no "__") dispatch through handle_mcp_tool_call_with_context,
             // which puts each blocking sync handler on the blocking pool itself
             // (see run_blocking_handler) — this call site does not wrap anything.
-            let (result, is_error) = if tool_name.contains("__") {
-                // Resolving the allowlist reads and parses repo-settings.json from
-                // disk. Only a proxied call consults it, so a native call must not
-                // pay for it.
-                let result = guard_secret_inspection(&state, &tool_name, args, async {
-                    let allowed = resolve_allowed_upstreams(&state, session_id_str.as_deref());
-                    match state
-                        .mcp
-                        .upstream_registry
-                        .proxy_tool_call_for_repo(
-                            &tool_name,
-                            std::borrow::Cow::Borrowed(args),
-                            allowed.as_deref(),
-                        )
-                        .await
-                    {
-                        Ok(v) => mark_upstream_tool_result(v),
-                        Err(e) => serde_json::json!({"error": e.message, "effect": e.effect}),
-                    }
-                })
-                .await;
-                let is_error = tool_result_is_error(&result);
-                (result, is_error)
-            } else {
-                let caller = super::guards::CallerAuthority::from_request(
-                    addr,
-                    user_auth.map(|axum::Extension(marker)| marker),
-                );
-                let result = Box::pin(handle_mcp_tool_call_with_context(
-                    &state,
-                    caller,
-                    &tool_name,
-                    args,
-                    session_id_str.as_deref(),
-                    managed_parent_cwd.as_deref(),
-                ))
-                .await;
-                let is_error = tool_result_is_error(&result);
-                (result, is_error)
+            let dispatch = async {
+                if tool_name.contains("__") {
+                    // Resolving the allowlist reads and parses repo-settings.json from
+                    // disk. Only a proxied call consults it, so a native call must not
+                    // pay for it.
+                    let result = guard_secret_inspection(&state, &tool_name, args, async {
+                        let allowed = resolve_allowed_upstreams(&state, session_id_str.as_deref());
+                        match state
+                            .mcp
+                            .upstream_registry
+                            .proxy_tool_call_for_repo(
+                                &tool_name,
+                                std::borrow::Cow::Borrowed(args),
+                                allowed.as_deref(),
+                            )
+                            .await
+                        {
+                            Ok(v) => mark_upstream_tool_result(v),
+                            Err(e) => serde_json::json!({"error": e.message, "effect": e.effect}),
+                        }
+                    })
+                    .await;
+                    let is_error = tool_result_is_error(&result);
+                    (result, is_error)
+                } else {
+                    let result = Box::pin(handle_mcp_tool_call_with_context(
+                        &state,
+                        caller,
+                        &tool_name,
+                        args,
+                        session_id_str.as_deref(),
+                        managed_parent_cwd.as_deref(),
+                    ))
+                    .await;
+                    let is_error = tool_result_is_error(&result);
+                    (result, is_error)
+                }
             };
+            let (result, is_error) = crate::mcp_proxy::registry::MACCONTROL_CANCEL
+                .scope(cancel, dispatch)
+                .await;
+            drop(pending);
             let invalid_arguments = result["code"] == "invalid_arguments";
             let audit_effect = audit.result_effect(&result);
             let mut tool_result = format_tool_call_result(result, is_error);
@@ -1744,15 +1786,9 @@ pub(super) fn end_mcp_session(state: &AppState, sid: &str) {
         .filter(|tuic| state.peer_identity_is_reapable(tuic))
         .collect();
     for tuic in &removed_tuic {
-        crate::mcp_http::remote_peer::unregister_peer(state, tuic);
-        state.orchestrator_peers.remove(tuic);
-        state.agent_inbox.remove(tuic);
-        drop_identity_buffers(state, tuic);
-        let _ = state
-            .event_bus
-            .send(crate::state::AppEvent::PeerUnregistered {
-                tuic_session: tuic.clone(),
-            });
+        super::retire_peer(state, tuic, true);
+        state.pending_injections.remove(tuic);
+        state.mcp.session_to_mcp.remove(tuic);
     }
 }
 

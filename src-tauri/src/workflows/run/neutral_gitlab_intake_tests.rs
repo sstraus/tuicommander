@@ -32,6 +32,7 @@ fn documented_mr_event_uses_shared_mapping_and_durable_generation_dedup() {
         .trigger()
         .unwrap();
     let draft = TriggerBindingDraft {
+        standing_grant: None,
         id: "gitlab-mr-review".into(),
         publication: run.run.request.publication.clone(),
         source: TriggerSource::Gitlab,
@@ -47,6 +48,21 @@ fn documented_mr_event_uses_shared_mapping_and_durable_generation_dedup() {
         },
         limits: run.run.request.limits,
     };
+    // Catches accepting a prefix for a different object kind, which can never admit this event.
+    let mut invalid = draft.clone();
+    invalid.resource_prefix = format!("{}:issue:", install.connector.id);
+    assert!(
+        workflows
+            .preview_neutral_trigger_mapping("/project", &invalid, &first, &catalog, &handlers)
+            .unwrap_err()
+            .contains("does not match binding kind")
+    );
+    assert!(
+        workflows
+            .save_neutral_trigger_binding("/project", 0, invalid, &catalog, &handlers)
+            .unwrap_err()
+            .contains("does not match binding kind")
+    );
     let saved = workflows
         .save_neutral_trigger_binding("/project", 0, draft, &catalog, &handlers)
         .unwrap();
@@ -110,7 +126,7 @@ fn recorded_poll_snapshot_starts_one_matching_run() {
     let mut draft = f.draft.clone();
     draft.source = TriggerSource::Gitlab;
     draft.resource_prefix = event.resource.clone();
-    draft.events = [event.event.clone()].into();
+    draft.events = [event.event.clone(), "closed".into()].into();
     draft.mapping.inputs = BTreeMap::from([("initial".into(), "issue".into())]);
     let saved = f
         .workflows
@@ -130,6 +146,34 @@ fn recorded_poll_snapshot_starts_one_matching_run() {
             &f.catalog,
             &f.handlers,
         )
+        .unwrap();
+    // Catches the first post-baseline scan starting a run for an unchanged generation.
+    f.owner
+        .retain_trigger_baseline(
+            &f.workflows,
+            &f.catalog,
+            &f.handlers,
+            "/project",
+            event.clone(),
+        )
+        .unwrap();
+    assert_eq!(
+        f.owner
+            .admit_trigger(
+                &f.workflows,
+                &f.catalog,
+                &f.handlers,
+                "/project",
+                event.clone()
+            )
+            .unwrap(),
+        []
+    );
+    let mut changed_row = issue.clone();
+    changed_row["state"] = json!("closed");
+    let event = event::poll_snapshot(&install, "issue", &changed_row)
+        .unwrap()
+        .trigger()
         .unwrap();
     let first = f
         .owner

@@ -319,6 +319,10 @@ pub fn build_initialize_request() -> acp::InitializeRequest {
             ego_ext::meta_key(EGO_SESSION_FORK_EXTENSION),
             serde_json::json!({}),
         ),
+        (
+            "it.straus.tuicommander/intervention".to_owned(),
+            true.into(),
+        ),
     ]));
 
     acp::InitializeRequest::new(
@@ -644,6 +648,11 @@ pub enum AcpClientEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_key: Option<String>,
         message_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggested_reply: Option<AcpSuggestedReplyReceipt>,
+        /// The submission joined a turn that was still active at acknowledgement.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        during_turn: bool,
     },
     /// The agent refused a prompt that joined a running turn. Nothing was
     /// inserted and the turn goes on; a refused prompt that opened a turn is
@@ -686,6 +695,8 @@ pub enum AcpClientEvent {
         request: Box<acp::RequestPermissionRequest>,
     },
     PermissionSettled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<AcpAnswerReceipt>,
         request_id: AcpHostRequestId,
         outcome: acp::RequestPermissionOutcome,
     },
@@ -694,6 +705,8 @@ pub enum AcpClientEvent {
         request: Box<acp::CreateElicitationRequest>,
     },
     ElicitationSettled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<AcpAnswerReceipt>,
         request_id: AcpHostRequestId,
         action: acp::ElicitationAction,
     },
@@ -847,6 +860,40 @@ impl AcpPendingInteraction {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AcpAnswerSource {
+    Desktop,
+    Browser,
+    Phone,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAnswerReceipt {
+    pub source: AcpAnswerSource,
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub choice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intervention: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSuggestedReply {
+    pub offer_id: String,
+    pub source: AcpAnswerSource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSuggestedReplyReceipt {
+    pub offer_id: String,
+    pub text: String,
+    pub source: AcpAnswerSource,
+    pub at: chrono::DateTime<chrono::Utc>,
 }
 
 /// The receipt for an interaction this client answered.

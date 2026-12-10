@@ -8,7 +8,8 @@
 //! broad background-priority demotion; historical attribution remains open.
 //! In the controlled native replay with normal-priority CPU contenders, the
 //! pre-fix callback gap reached 36.753 s. Adding this activity alone reduced
-//! the maximum to 2.561 s during a twelve-minute run.
+//! the maximum to 2.561 s during a twelve-minute run. This controlled replay
+//! does not establish the cause of the original backend silence.
 //!
 //! `UserInitiatedAllowingIdleSystemSleep` disables App Nap but still lets the
 //! machine idle-sleep, so the sleep-prevention setting keeps its meaning.

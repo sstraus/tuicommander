@@ -1,12 +1,20 @@
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { AutomationActivity } from "../../components/ActivityDashboard/AutomationActivity";
+import { AutomationsHost } from "../../components/AutomationsDialog/AutomationsHost";
+import { Button } from "../../components/ui/Button";
+import { t } from "../../i18n";
 import type { ActivityItem as ActivityItemData } from "../../plugins/types";
 import { activityStore } from "../../stores/activityStore";
+import { terminalStatusLabel } from "../../utils/activitySnapshot";
+import { toSessionActivity } from "../../utils/terminalVisualState";
 import { ActivityItem } from "../components/ActivityItem";
+import type { SessionInfo } from "../useSessions";
 import { createVisibilityInterval } from "../utils/visibilityInterval";
 import styles from "./ActivityScreen.module.css";
 
 interface ActivityScreenProps {
 	recoveryRevision?: number;
+	sessions?: SessionInfo[];
 	onNavigateSession: (sessionId: string) => void;
 }
 
@@ -43,6 +51,8 @@ export function ActivityScreen(props: ActivityScreenProps) {
 		props.recoveryRevision;
 		void activityStore.hydrate();
 	});
+	const [automationRows, setAutomationRows] = createSignal(false);
+	const children = () => props.sessions?.filter((session) => session.parent_session) ?? [];
 	const activeItems = createMemo(() => {
 		const items = activityStore.getActive();
 		return items.toSorted((a, b) => b.createdAt - a.createdAt);
@@ -80,19 +90,57 @@ export function ActivityScreen(props: ActivityScreenProps) {
 
 	return (
 		<div class={styles.screen}>
+			<AutomationActivity active revision={props.recoveryRevision} onHasRows={setAutomationRows} />
+			<For each={children()}>
+				{(session) => {
+					const origin = () =>
+						props.sessions?.find(
+							(parent) =>
+								parent.session_id === session.parent_session || parent.tuic_session === session.parent_session,
+						)?.display_name;
+					const status = () =>
+						terminalStatusLabel(toSessionActivity(session.state?.activity), {
+							error: "",
+							waiting: "",
+							working: "",
+							background: "",
+							idle: "",
+						}).label;
+					return (
+						<article class={styles.backgroundRow}>
+							<strong>{session.display_name || session.session_id}</strong>
+							<span>
+								{origin()
+									? t("activity.childOf", "Child of {name}", { name: origin() ?? "" })
+									: t("activity.originUnknown", "Origin unavailable")}{" "}
+								· {status()}
+							</span>
+							<Show when={session.state?.last_error}>
+								<span>{session.state?.last_error}</span>
+							</Show>
+							<Button onClick={() => props.onNavigateSession(session.session_id)}>
+								{t("activity.continueHere", "Continue here")}
+							</Button>
+						</article>
+					);
+				}}
+			</For>
+			<AutomationsHost />
 			<Show
 				when={activeItems().length > 0}
 				fallback={
-					<div class={styles.empty}>
-						<div class={styles.emptyIcon}>
-							<svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-								<path d="M12 8v4l3 3" />
-								<circle cx="12" cy="12" r="10" />
-							</svg>
+					<Show when={!children().length && !automationRows()}>
+						<div class={styles.empty}>
+							<div class={styles.emptyIcon}>
+								<svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+									<path d="M12 8v4l3 3" />
+									<circle cx="12" cy="12" r="10" />
+								</svg>
+							</div>
+							<span class={styles.emptyTitle}>No recent activity</span>
+							<span class={styles.emptyHint}>Events from your agents will appear here</span>
 						</div>
-						<span class={styles.emptyTitle}>No recent activity</span>
-						<span class={styles.emptyHint}>Events from your agents will appear here</span>
-					</div>
+					</Show>
 				}
 			>
 				<For each={groups()}>

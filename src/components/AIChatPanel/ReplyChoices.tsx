@@ -4,12 +4,12 @@ import { Button } from "../ui/Button";
 /** A reply-local view over Markdown checkboxes. Never changes the transcript source. */
 export const ReplyChoices: Component<{
 	source: string;
+	sent: boolean;
 	onSend?: (text: string) => void;
 	children: JSX.Element;
 }> = (props) => {
 	let root!: HTMLDivElement;
 	const [changes, setChanges] = createSignal(new Map<number, boolean>());
-	const [sent, setSent] = createSignal(false);
 	const initial = new Map<number, boolean>();
 	const boxes = () =>
 		[...root.querySelectorAll<HTMLInputElement>('input[type="checkbox"][data-source-line]')].filter(
@@ -18,7 +18,7 @@ export const ReplyChoices: Component<{
 	function sync() {
 		for (const box of boxes()) {
 			if (!initial.has(Number(box.dataset.sourceLine))) initial.set(Number(box.dataset.sourceLine), box.checked);
-			box.disabled = !props.onSend || sent();
+			box.disabled = !props.onSend || props.sent;
 			const checked = changes().get(Number(box.dataset.sourceLine));
 			if (checked !== undefined) box.checked = checked;
 			box.indeterminate = false;
@@ -27,7 +27,7 @@ export const ReplyChoices: Component<{
 	createEffect(() => {
 		props.source;
 		changes();
-		sent();
+		props.sent;
 		props.onSend;
 		queueMicrotask(sync);
 	});
@@ -39,7 +39,7 @@ export const ReplyChoices: Component<{
 			if (!(box instanceof HTMLInputElement) || box.type !== "checkbox" || box.dataset.sourceLine === undefined) return;
 			if (box.dataset.sourceCol !== undefined) return;
 			event.stopPropagation();
-			if (!props.onSend || sent()) return;
+			if (!props.onSend || props.sent) return;
 			setChanges((current) => new Map(current).set(Number(box.dataset.sourceLine), box.checked));
 		};
 		root.addEventListener("click", click, true);
@@ -52,19 +52,18 @@ export const ReplyChoices: Component<{
 		});
 	});
 	function send() {
-		if (!props.onSend || sent() || !changes().size) return;
+		if (!props.onSend || props.sent || !changes().size) return;
 		const lines = props.source.split("\n");
 		const choices = [...initial]
 			.sort(([a], [b]) => a - b)
 			.map(([line, checked]) => lines[line].replace(/\[[ xX~]\]/, (changes().get(line) ?? checked) ? "[x]" : "[ ]"));
-		setSent(true);
 		props.onSend(`Choices:\n${choices.join("\n")}`);
 	}
 	return (
 		<div ref={root}>
 			{props.children}
 			<Show when={props.onSend && changes().size > 0}>
-				<Button type="button" disabled={sent()} onClick={send}>
+				<Button type="button" disabled={props.sent} onClick={send}>
 					Send choices
 				</Button>
 			</Show>

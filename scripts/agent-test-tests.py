@@ -16,6 +16,76 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class AgentTestPlanTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "agent-test only starts on macOS")
+    def test_ego_launcher_is_written_only_to_the_isolated_profile(self):
+        # Catch a daily-profile write, a lost setting, or a child started with an invalid launcher.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            checkout = base / "checkout"
+            (checkout / "scripts").mkdir(parents=True)
+            (checkout / "src-tauri").mkdir()
+            (checkout / ".git").touch()  # The supervisor only admits a linked-checkout marker.
+            for name in ("Makefile", "scripts/agent-test.py", "src-tauri/tauri.conf.json"):
+                shutil.copyfile(ROOT / name, checkout / name)
+            home = base / "home"
+            daily = home / "Library/Application Support/com.tuic.commander"
+            instance = "agent-test-ego"
+            config = daily / "instances" / instance / "config.json"
+            config.parent.mkdir(parents=True)
+            original = b'{"ego_executable":"/daily/ego"}\n'
+            (daily / "config.json").write_bytes(original)
+            config.write_text('{"unrelated":true}\n')
+            launcher = base / "ego with spaces"
+            launcher.touch()
+            tools = base / "tools"
+            tools.mkdir()
+            (tools / "python3").symlink_to(sys.executable)
+            # This fake HOME has no mbx install. Don't discover the host's shim via PATH.
+            env = {**os.environ, "HOME": str(home), "PATH": f"{tools}:/usr/bin:/bin",
+                   "AGENT_TEST_EGO_EXECUTABLE": str(launcher),
+                   "TUIC_AGENT_TEST_ROOT": "../at", "TUIC_AGENT_TEST_BUILD_ROOT": str(base / "build")}
+            # Keep the Unix socket path short even with the per-test TMPDIR wrapper.
+            args = ["make", "--no-print-directory", "agent-test", f"AGENT_TEST_INSTANCE={instance}"]
+            env.pop("CARGO_TARGET_DIR", None)
+            for path in (base / "missing", launcher, base):
+                with self.subTest(path=path):
+                    result = subprocess.run(args + ["AGENT_TEST_DRY_RUN=1"], cwd=checkout,
+                                            env={**env, "AGENT_TEST_EGO_EXECUTABLE": str(path)},
+                                            text=True, capture_output=True, timeout=15)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("--ego-executable must name an executable file", result.stderr)
+            launcher.chmod(0o700)
+            dry = subprocess.run(args + ["AGENT_TEST_DRY_RUN=1"], cwd=checkout, env=env,
+                                 text=True, capture_output=True, timeout=15, check=True)
+            self.assertEqual(config.read_text(), '{"unrelated":true}\n')
+            plan = json.loads(dry.stdout)
+            binary = Path(plan["binary"])
+            binary.parent.mkdir(parents=True)
+            # The production supervisor starts this probe in place of a desktop build.
+            binary.write_text(f"#!{sys.executable}\nimport json, os\nfrom pathlib import Path\n"
+                              "config = Path.home() / 'Library/Application Support/com.tuic.commander'\n"
+                              "config = config / 'instances' / os.environ['TUIC_APP_INSTANCE'] / 'config.json'\n"
+                              "print(json.dumps(json.loads(config.read_text())), flush=True)\n")
+            binary.chmod(0o700)
+            for name in ("tuic", "tuic-bridge"):
+                binary.with_name(name).touch()
+            digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+            started = subprocess.run(args + [f"AGENT_TEST_REUSE_BUILD_SHA256={digest}"], cwd=checkout,
+                                     env=env, text=True, capture_output=True, timeout=30)
+            self.assertEqual(started.returncode, 0, started.stderr)
+            expected = {"unrelated": True, "ego_executable": str(launcher.resolve())}
+            self.assertIn(expected, [json.loads(line) for line in started.stdout.splitlines()
+                                     if line.startswith('{"')])
+            self.assertEqual(json.loads(config.read_text()), expected)
+            self.assertEqual((daily / "config.json").read_bytes(), original)
+            config.unlink()
+            config.symlink_to(daily / "config.json")
+            redirected = subprocess.run(args + [f"AGENT_TEST_REUSE_BUILD_SHA256={digest}"],
+                                        cwd=checkout, env=env, text=True, capture_output=True, timeout=15)
+            self.assertNotEqual(redirected.returncode, 0)
+            self.assertIn("refusing redirected agent-test config path", redirected.stderr)
+            self.assertEqual((daily / "config.json").read_bytes(), original)
+
     def plan(self, *arguments, **environment):
         env = {**os.environ, **environment}
         env.pop("CARGO_TARGET_DIR", None)

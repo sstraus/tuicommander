@@ -38,13 +38,43 @@ export type NewTimelineEvent = Pick<
 
 /** History and system rows only; the sidebar Agents section owns live state. */
 export function recordTimelineEvent(event: NewTimelineEvent): void {
-	invoke("timeline_record", { event }).catch((error) => appLogger.debug("store", "timeline_record failed", error));
+	invoke("timeline_record", { event })
+		.then(() => {
+			if (event.category === "system" && event.kind === "system-error") void timelineStore.refreshBadge();
+		})
+		.catch((error) => appLogger.debug("store", "timeline_record failed", error));
+}
+
+export function isSystemError(event: TimelineEvent): boolean {
+	return event.category === "system" && event.kind === "system-error";
 }
 
 function createTimelineStore() {
 	const [events, setEvents] = createSignal<TimelineEvent[]>([]);
+	const [pendingErrors, setPendingErrors] = createSignal(0);
 	const [error, setError] = createSignal<string | null>(null);
 	let latest = 0;
+	let latestBadge = 0;
+
+	async function refreshBadge(): Promise<void> {
+		const request = ++latestBadge;
+		try {
+			const reply = await invoke<{ pendingErrors: number }>("timeline_list", { query: { badgeOnly: true } });
+			if (request === latestBadge && typeof reply?.pendingErrors === "number") setPendingErrors(reply.pendingErrors);
+		} catch (err) {
+			appLogger.debug("store", "Timeline badge refresh failed", err);
+		}
+	}
+
+	async function acknowledge(event: TimelineEvent): Promise<void> {
+		if (!isSystemError(event)) return;
+		try {
+			await invoke("timeline_acknowledge", { id: Number(event.id.slice("evt:".length)) });
+			await refreshBadge();
+		} catch (err) {
+			appLogger.warn("store", "Timeline acknowledgment failed", err);
+		}
+	}
 
 	async function refresh(filter: TimelineFilter, repoPath: string | null, query: string): Promise<void> {
 		const request = ++latest;
@@ -67,7 +97,7 @@ function createTimelineStore() {
 		}
 	}
 
-	return { events, error, refresh };
+	return { events, error, refresh, pendingErrors, refreshBadge, acknowledge };
 }
 
 export const timelineStore = createTimelineStore();

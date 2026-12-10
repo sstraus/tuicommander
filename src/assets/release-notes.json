@@ -359,5 +359,15 @@
       }
     ],
     "date": "2026-12-06"
+  },
+  "2.1.5": {
+    "highlights": [
+      "Workflow authors can preview typed activity inputs and review pull request provenance before running a workflow.",
+      "Keep AI Chat available while provider checks are pending.",
+      "Keep terminal and mobile agent status consistent while agents wait for input.",
+      "Improve workflow recovery, pull request head validation, and repository refresh behavior.",
+      "Run platform-sensitive release checks with shared native test archives and bounded compiler caches."
+    ],
+    "date": "2026-12-10"
   }
 }

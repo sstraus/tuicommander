@@ -76,11 +76,9 @@ button[data-control-layout="row"].headerInfo {
 
 .stateDot[data-state="busy"],
 .stateDot[data-state="background"] { background: var(--activity); }
-.stateDot[data-state="sub-tasks"] { background: var(--accent); }
 .stateDot[data-state="idle"] { background: #4dbc80; }
 .stateDot[data-state="question"] { background: #eabf53; }
 .stateDot[data-state="error"],
-.stateDot[data-state="rate-limited"] { background: var(--accent-red, #f44747); }
 
 .headerAction { position: relative; color: var(--fg-primary); }
 

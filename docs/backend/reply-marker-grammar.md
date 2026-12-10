@@ -33,8 +33,8 @@ prefix grammar with journal capture. It does not move terminal geometry over IPC
 
 | Consumer | Decision | Current responsibility |
 | --- | --- | --- |
-| Rust terminal `output_parser.rs` | Keep | Unwrap VT rows and gate detection on an active agent. Its intent grammar and conformance corpus are shared. |
-| Rust journal `discussion/markers.rs` | Keep adapter; replace answer-prefix grammar | Remove protocol from journal prose. Read answer/list prefixes and agent bullets from the shared JSON. |
+| Rust terminal `output_parser.rs` | Keep | Unwrap VT rows and gate detection on an active agent. Use `tuic_terminal::reply_grammar::ReplyGrammar` after row reconstruction. |
+| Rust journal `discussion/markers.rs` | Keep prose adapter | Use the same `ReplyGrammar` for intent, suggestions and answer prefixes, outside fenced or indented code. |
 | Chat `protocolText.ts` | Replace | Compatibility export of `utils/replyMarkers.ts`, with no independent parser. |
 | Terminal `suggestOverlay.ts` | Replace logical-line primitives; keep geometry | Import shared bullets, answer prefixes and intent/answer splitting. Keep cell offsets, row extents and paint decisions local. |
 | Clipboard `stripAnswerMarkers.ts` | Keep Markdown adapter; replace grammar | Use the shared answer-prefix matcher while preserving code, quotations and links. |
@@ -59,6 +59,6 @@ claimed or needed to reject that new dependency in the paint path.
 
 The shared corpus is consumed by the VT parser, journal stripper, Chat projection,
 terminal overlay and clipboard adapters. It includes numbered answer lists and
-`◦` bullets together. Existing context-specific suites still own fences, soft
+`◦` bullets together, and preserves a one-item suggestion as literal text. Existing context-specific suites still own fences, soft
 wraps, source offsets and terminal cell geometry. Full-suite evidence is collected
 once by the coordinator on master, not repeated in each implementation branch.

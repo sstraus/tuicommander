@@ -3,7 +3,6 @@ import { createSignal } from "solid-js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn(), listen: vi.fn().mockResolvedValue(vi.fn()) }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("@tauri-apps/api/event", () => ({
 	listen: vi.fn().mockResolvedValue(vi.fn()),
 	emit: vi.fn().mockResolvedValue(undefined),
@@ -15,7 +14,6 @@ vi.mock("@tauri-apps/api/window", () => ({
 	})),
 }));
 vi.mock("../../components/IdeLauncher", () => ({ IdeLauncher: () => <div /> }));
-vi.mock("../../components/PrDetailPopover/PrDetailPopover", () => ({ PrDetailPopover: () => <div /> }));
 
 import { Toolbar } from "../../components/Toolbar/Toolbar";
 import { invoke } from "../../invoke";

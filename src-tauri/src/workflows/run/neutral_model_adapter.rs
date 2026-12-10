@@ -12,6 +12,15 @@ use crate::acp::{
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
+const CANCEL_DISPATCH_TIMEOUT: Duration = Duration::from_secs(1);
+const CANCEL_TURN_GRACE: Duration = Duration::from_secs(1);
+const CANCEL_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The observer must outlive every shutdown stage, including scheduling slack.
+pub(super) const CANCEL_OBSERVATION_TIMEOUT: Duration = CANCEL_DISPATCH_TIMEOUT
+    .saturating_add(CANCEL_TURN_GRACE)
+    .saturating_add(CANCEL_TRANSPORT_TIMEOUT)
+    .saturating_add(Duration::from_secs(1));
+
 impl RuntimeOwner {
     /// The installed backend supplies the runtime, workspace and scoped host.
     /// This entry has no argv, PTY, fallback model, provider retry or broad MCP.
@@ -46,6 +55,60 @@ impl RuntimeOwner {
         })
         .await
     }
+}
+
+/// Stop only the retained transport; a notification alone is not stop proof.
+pub(super) async fn stop_model_transport(
+    manager: &AcpClientManager,
+    session: &ModelSession,
+) -> Result<(), String> {
+    session.validate()?;
+    let id = serde_json::from_value(serde_json::json!(session.connection))
+        .map_err(|e| format!("model connection identity: {e}"))?;
+    let snapshot = manager.snapshot(id).map_err(|e| e.message)?;
+    if snapshot.generation != session.generation
+        || !snapshot
+            .attachments
+            .iter()
+            .any(|a| a.session_id.to_string() == session.session)
+    {
+        return Err("model cancellation transport/session generation differs".into());
+    }
+    if snapshot.settlement.is_none() {
+        let mut events = manager
+            .subscribe(id, snapshot.latest_sequence + 1)
+            .map_err(|e| e.message)?;
+        // A failed or unacknowledged cancel still requires transport shutdown.
+        let _ = tokio::time::timeout(
+            CANCEL_DISPATCH_TIMEOUT,
+            manager.cancel(id, acp::SessionId::new(session.session.clone())),
+        )
+        .await;
+        let _ = tokio::time::timeout(CANCEL_TURN_GRACE, async {
+            loop {
+                let current = manager.snapshot(id).map_err(|e| e.message)?;
+                if current.settlement.is_some()
+                    || current.attachments.iter().all(|a| a.active_turn.is_none())
+                {
+                    return Ok::<(), String>(());
+                }
+                events
+                    .recv()
+                    .await
+                    .ok_or("model event stream closed")?
+                    .map_err(|e| e.message)?;
+            }
+        })
+        .await;
+    }
+    let stopped = tokio::time::timeout(CANCEL_TRANSPORT_TIMEOUT, manager.kill(id))
+        .await
+        .map_err(|_| "original model transport stop deadline expired".to_owned())?
+        .map_err(|e| e.message)?;
+    if stopped.connection_id != id || stopped.generation != session.generation {
+        return Err("model transport stop evidence differs from its bound generation".into());
+    }
+    Ok(())
 }
 
 pub(super) async fn run_request(
@@ -201,7 +264,7 @@ pub(super) async fn run_request(
             }
         }
         if let Some(error) = collector.failure() {
-            return Err(error.to_owned());
+            return Err(error.message.clone());
         }
         let turn = collector.finish().ok_or("model turn did not settle")?;
         if turn.stop_reason != acp::StopReason::EndTurn || turn.declined != 0 {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import cases from "../../src-tauri/crates/tuic-terminal/src/reply_marker_cases.json";
 import { answerMarkerOffset, INTENT_HIGHLIGHT_RE, SUGGEST_ANCHOR_RE } from "../components/Terminal/suggestOverlay";
-import { projectChatProtocolText } from "../utils/replyMarkers";
+import { projectChatProtocolText, REPLY_BULLET_BEFORE_ANSWER_RE, stripReplyBullet } from "../utils/replyMarkers";
 import { stripAnswerMarkers, stripChatAnswerMarkers } from "../utils/stripAnswerMarkers";
 
 describe("reply marker conformance", () => {
@@ -19,5 +19,9 @@ describe("reply marker conformance", () => {
 				expect.soft(answerMarkerOffset(test.input), test.name).toBe(test.answerPrefix!.length);
 			}
 		}
+		// These renderers used to leave the hollow reply bullet attached to answer text.
+		const answer = cases.find((test) => test.input === "◦ 💬 Yes.")!.input;
+		expect(stripReplyBullet(answer)).toBe("💬 Yes.");
+		expect(answer.replace(REPLY_BULLET_BEFORE_ANSWER_RE, "")).toBe("💬 Yes.");
 	});
 });

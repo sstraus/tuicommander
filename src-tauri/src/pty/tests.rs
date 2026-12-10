@@ -13,6 +13,9 @@ use crate::test_support::{RecordingWriter, TtyMode, insert_session_with_writer};
 mod agent_questions;
 mod agent_turns;
 
+// Use start_recorded_busy_turn for input/reader-to-delivery tests. Use
+// busy_agent_session for injection tests that only need the real hook transition.
+// Seed SHELL_BUSY directly only when that manufactured state is the test input.
 include!("core_tests.rs");
 include!("lifecycle_tests.rs");
 include!("screen_tests.rs");

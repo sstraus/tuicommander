@@ -1,3 +1,4 @@
+use super::guards::CallerAuthority;
 use crate::AppState;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
@@ -309,7 +310,7 @@ pub async fn basic_auth_middleware(
     // Login assets and preflight must load without credentials. The outer
     // request boundary still validates their Host and Origin; the CORS layer
     // handles OPTIONS without running a protected handler. Neither public path
-    // gets the `Authenticated` marker below.
+    // gets the caller authority extension.
     if is_public_login_route(req.method(), req.uri().path())
         || (req.method() == Method::OPTIONS
             && req
@@ -318,15 +319,6 @@ pub async fn basic_auth_middleware(
     {
         return next.run(req).await;
     }
-
-    // Mark the request as authenticated for downstream route guards
-    // (require_local_or_auth). Reaching a handler implies the request passed
-    // one of the admission gates below (loopback, session cookie, URL
-    // token, or Basic Auth); every failed path short-circuits with 401/429
-    // here and never runs the handler, so the marker only ever propagates to
-    // authenticated handler invocations. (Boss 2026-06-27: token-auth = full
-    // trust across config + agent-spawn + prompt routes.)
-    req.extensions_mut().insert(super::guards::Authenticated);
 
     let session_token = state.session_token.read().clone();
     let token_duration_secs = state
@@ -348,8 +340,7 @@ pub async fn basic_auth_middleware(
     // by default) after scanning the QR, even while in constant use, and fell back
     // to the Basic Auth prompt because the SPA stores the token nowhere.
     if has_valid_session_cookie(&req, &session_token) {
-        req.extensions_mut()
-            .insert(super::guards::UserAuthenticated);
+        req.extensions_mut().insert(CallerAuthority::verified(addr));
         let mut response = next.run(req).await;
         if let Ok(val) = session_cookie_value(&session_token, token_duration_secs, is_tls).parse() {
             response.headers_mut().insert(header::SET_COOKIE, val);
@@ -361,8 +352,7 @@ pub async fn basic_auth_middleware(
     // The QR code embeds this token, so scanning it authenticates the device.
     // We set a session cookie so the SPA's subsequent fetch() calls are also authenticated.
     if !is_cookie_only_route(req.uri().path()) && has_valid_url_token(&req, &session_token) {
-        req.extensions_mut()
-            .insert(super::guards::UserAuthenticated);
+        req.extensions_mut().insert(CallerAuthority::verified(addr));
         state.auth_rate_limits.remove(&addr.ip());
         let mut response = next.run(req).await;
         if let Ok(val) = session_cookie_value(&session_token, token_duration_secs, is_tls).parse() {
@@ -392,8 +382,9 @@ pub async fn basic_auth_middleware(
         .and_then(|v| v.to_str().ok())
         .map(String::from);
     // The local OS user is the trust boundary. Explicit credentials still take
-    // their normal path so verified callers retain UserAuthenticated provenance.
+    // their normal path so verified callers retain verified provenance.
     if client_ip.is_loopback() && !require_local_auth && auth_header.is_none() {
+        req.extensions_mut().insert(CallerAuthority::from(addr));
         return next.run(req).await;
     }
     // Requests that cannot verify credentials do not need rate state. Keeping
@@ -430,8 +421,7 @@ pub async fn basic_auth_middleware(
 
     match result {
         AuthResult::Ok => {
-            req.extensions_mut()
-                .insert(super::guards::UserAuthenticated);
+            req.extensions_mut().insert(CallerAuthority::verified(addr));
             // A success supersedes every stale failure for this IP.
             state.auth_rate_limits.remove(&client_ip);
             let mut response = next.run(req).await;
@@ -875,22 +865,21 @@ pub(super) fn sweep_expired_rate_limits(
     before - rate_limits.len()
 }
 
-/// Authenticate story and workflow credentials for story transition provenance.
+/// Served routes whose story transition provenance needs the caller's
+/// credentials. The neutral workflow route checks its own owner authority.
+const ACTOR_CREDENTIAL_PATHS: &[&str] = &["/stories/action"];
+
+/// Authenticate story credentials for story transition provenance.
 /// Missing caller metadata (Unix sockets and in-process services) denotes a
 /// local/unknown caller.
 pub(super) async fn workflow_actor_middleware(
     State(state): State<Arc<AppState>>,
-    caller: Option<axum::extract::Extension<ConnectInfo<SocketAddr>>>,
+    caller: Option<CallerAuthority>,
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    if !matches!(
-        req.uri().path(),
-        "/stories/action" | "/workflows/definition/action" | "/workflows/run/action"
-    ) || req
-        .extensions()
-        .get::<super::guards::UserAuthenticated>()
-        .is_some()
+    if !ACTOR_CREDENTIAL_PATHS.contains(&req.uri().path())
+        || caller.is_some_and(CallerAuthority::credentials_verified)
     {
         return next.run(req).await;
     }
@@ -899,10 +888,7 @@ pub(super) async fn workflow_actor_middleware(
         || has_valid_url_token(&req, &token)
         || req.headers().contains_key(header::AUTHORIZATION);
     if credentials {
-        let addr = caller.map_or(
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-            |axum::extract::Extension(ConnectInfo(addr))| addr,
-        );
+        let addr = caller.unwrap_or(CallerAuthority::LOCAL).addr();
         basic_auth_middleware(State(state), ConnectInfo(addr), req, next).await
     } else {
         next.run(req).await
@@ -912,6 +898,27 @@ pub(super) async fn workflow_actor_middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Catches: the credential middleware still naming a route the router no
+    // longer serves, so its list drifts from the routes it claims to guard.
+    #[tokio::test]
+    async fn actor_credential_paths_are_all_served_routes() {
+        use tower::ServiceExt;
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        for path in ACTOR_CREDENTIAL_PATHS {
+            let request = Request::builder()
+                .method("POST")
+                .uri(*path)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            let response = super::super::build_router(state.clone(), false, true)
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_ne!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
 
     // --- ct_eq tests ---
 

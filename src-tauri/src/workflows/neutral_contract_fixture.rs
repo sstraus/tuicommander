@@ -121,7 +121,77 @@ pub(super) fn authored_control(
     ControlGraph { nodes, edges }
 }
 
+// These fixtures model an installed, consenting test host. Publication still
+// runs the real handler/capability checks and the checked SQLite write path.
+struct FixtureHost;
+impl super::neutral_admission::HostContext for FixtureHost {}
+impl super::neutral_admission::HostAdmission for FixtureHost {
+    fn publication(
+        &self,
+        _: &dyn super::neutral_admission::HostContext,
+        _: &NeutralPublication,
+        _: &super::catalog::ActivityDescriptor,
+        _: &super::catalog::ActivityInstance,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn dispatch(
+        &self,
+        _: &dyn super::neutral_admission::HostContext,
+        _: &NeutralPublication,
+        _: &super::catalog::ActivityDescriptor,
+        _: &super::catalog::ActivityInstance,
+        _: &BTreeMap<String, serde_json::Value>,
+        _: Option<&BTreeMap<String, serde_json::Value>>,
+    ) -> Result<(), String> {
+        unreachable!("publication fixture does not dispatch")
+    }
+}
+
 impl WorkflowStore {
+    pub(crate) fn publish_test_workflow(
+        &self,
+        project: &str,
+        id: &str,
+        revision: i64,
+        definition: NeutralDefinition,
+        catalog: &WorkflowCatalog,
+        handlers: &BTreeSet<HandlerRef>,
+    ) -> Result<NeutralPublication, String> {
+        use super::catalog::ReusableTarget;
+        use super::neutral_admission::{
+            HostRegistry, NeutralAdmissionService, ReusableHandlerKind,
+        };
+        let mut registry = HostRegistry::default();
+        for handler in handlers {
+            let kind = catalog
+                .descriptors()
+                .filter(|d| &d.handler == handler)
+                .find_map(|d| match &d.target {
+                    Some(ReusableTarget::Script { .. }) => Some(ReusableHandlerKind::Script),
+                    Some(ReusableTarget::Http { .. }) => Some(ReusableHandlerKind::Http),
+                    Some(ReusableTarget::Subflow { .. }) => Some(ReusableHandlerKind::Subflow),
+                    None => None,
+                });
+            if let Some(kind) = kind {
+                registry.register_reusable_handler(handler.clone(), kind, &FixtureHost)?;
+            } else {
+                registry.handlers.insert(handler.clone(), &FixtureHost);
+            }
+        }
+        for capability in catalog.descriptors().flat_map(|d| &d.required_capabilities) {
+            registry
+                .capabilities
+                .insert(capability.clone(), &FixtureHost);
+        }
+        NeutralAdmissionService {
+            store: self,
+            catalog,
+            registry: &registry,
+        }
+        .publish(Some(&FixtureHost), project, id, revision, definition)
+    }
+
     pub(crate) fn save_neutral_contract_fixture(
         &self,
         project: &str,
@@ -132,6 +202,6 @@ impl WorkflowStore {
         handlers: &BTreeSet<HandlerRef>,
     ) -> Result<NeutralPublication, String> {
         definition.control = authored_control(&mut definition, catalog);
-        self.save_neutral_publication(project, id, revision, definition, catalog, handlers)
+        self.publish_test_workflow(project, id, revision, definition, catalog, handlers)
     }
 }

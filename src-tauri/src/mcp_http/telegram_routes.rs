@@ -1,19 +1,15 @@
-use super::guards::{Authenticated, require_local_or_auth};
+use super::guards::CallerAuthority;
 use crate::{state::AppState, telegram::settings};
 use axum::{
-    Extension, Json,
-    extract::{ConnectInfo, State},
+    Json,
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::sync::Arc;
 
-pub(super) async fn get(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
-    State(state): State<Arc<AppState>>,
-) -> Response {
-    if let Err(response) = require_local_or_auth(&addr, auth.is_some()) {
+pub(super) async fn get(caller: CallerAuthority, State(state): State<Arc<AppState>>) -> Response {
+    if let Err(response) = caller.require_owner() {
         return response.into_response();
     }
     match settings::read(&state) {
@@ -30,12 +26,11 @@ pub(super) struct Request {
     change: settings::Change,
 }
 pub(super) async fn put(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(request): Json<Request>,
 ) -> Response {
-    if let Err(response) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(response) = caller.require_owner() {
         return response.into_response();
     }
     match settings::change(&state, request.change).await {

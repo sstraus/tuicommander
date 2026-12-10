@@ -124,7 +124,13 @@ describe("CLI | Chat switch wheel", () => {
 	// Catches: the forwarding swallowing clicks on the switch.
 	it("still switches view on click", async () => {
 		const { id, rendered } = await mountClaudeTerminal();
-		fireEvent.click(rendered.getByText("Chat"));
-		expect(terminalsStore.get(id)?.viewMode).toBe("chat");
+		try {
+			fireEvent.click(rendered.getByText("Chat"));
+			expect(terminalsStore.get(id)?.viewMode).toBe("chat");
+		} finally {
+			rendered.unmount();
+			// Let any animation-frame callback queued by mounting the composer settle.
+			await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+		}
 	});
 });

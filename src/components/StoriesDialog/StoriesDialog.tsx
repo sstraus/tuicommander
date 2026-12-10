@@ -24,6 +24,7 @@ import { uiStore } from "../../stores/ui";
 import { workflowsUi } from "../../stores/workflowsUi";
 import { HttpRpcError, isTauri } from "../../transport";
 import type { PlanState, StoryStatus, StoryType, StoryVisibility } from "../../types/stories.gen";
+import { hasErrorCode } from "../../utils/errorCode";
 import { openFileAction } from "../../utils/filePreview";
 import { handleOpenUrl } from "../../utils/openUrl";
 import d from "../shared/dialog.module.css";
@@ -218,11 +219,14 @@ const planStateLabel = (state: string): string => {
 
 export interface StoriesDialogProps {
 	project: string;
+	connectionId?: string | null;
 	onClose: () => void;
 	mode?: "inline" | "detached";
+	mobile?: boolean;
 }
 
 export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
+	const ownerArgs = props.connectionId === undefined ? ([] as const) : ([props.connectionId] as const);
 	const mode = () => props.mode ?? "inline";
 	const [plans, setPlans] = createSignal<Plan[]>([]);
 	const [planSources, setPlanSources] = createSignal<PlanSource[]>([]);
@@ -306,13 +310,13 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 		setFillError("");
 		setFillNotice("");
 		try {
-			const handle = await invoke<string>("acp_one_shot_prepare", { project });
+			const handle = await invoke<string>("acp_one_shot_prepare", { project }, ...ownerArgs);
 			if (epoch !== fillEpoch || project !== props.project) {
-				await invoke("acp_one_shot_cancel", { project, requestId: handle });
+				await invoke("acp_one_shot_cancel", { project, requestId: handle }, ...ownerArgs);
 				return;
 			}
 			fillHandle = { id: handle, project };
-			pendingFill = invoke<StoryDraft>("story_generate_draft", { project, request, requestId: handle });
+			pendingFill = invoke<StoryDraft>("story_generate_draft", { project, request, requestId: handle }, ...ownerArgs);
 			const draft = await pendingFill;
 			if (epoch !== fillEpoch || project !== props.project) return;
 			batch(() => {
@@ -343,7 +347,7 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 		const pending = pendingFill;
 		setCancellingFill(true);
 		try {
-			if (handle) await invoke("acp_one_shot_cancel", { project: handle.project, requestId: handle.id });
+			if (handle) await invoke("acp_one_shot_cancel", { project: handle.project, requestId: handle.id }, ...ownerArgs);
 			// The generation call settles only after its owned connection is shut down.
 			await pending?.catch(() => {});
 			setFillNotice(t("stories.ai.cancelled", "Fill cancelled."));
@@ -360,9 +364,11 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 	onCleanup(() => {
 		++fillEpoch;
 		if (fillHandle)
-			void invoke("acp_one_shot_cancel", { project: fillHandle.project, requestId: fillHandle.id }).catch((cause) => {
-				appLogger.warn("store", "Stories: cancel fill failed", { error: String(cause) });
-			});
+			void invoke("acp_one_shot_cancel", { project: fillHandle.project, requestId: fillHandle.id }, ...ownerArgs).catch(
+				(cause) => {
+					appLogger.warn("store", "Stories: cancel fill failed", { error: String(cause) });
+				},
+			);
 	});
 	const [criteriaText, setCriteriaText] = createSignal("");
 	const [scopeText, setScopeText] = createSignal("");
@@ -458,7 +464,7 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 	};
 	const ensureCapabilities = async (current: number, project: string): Promise<void> => {
 		try {
-			const capabilities = await invoke<unknown>("story_capabilities", { project });
+			const capabilities = await invoke<unknown>("story_capabilities", { project }, ...ownerArgs);
 			if (!isStoryCapabilities(capabilities)) throw new MissingStoriesBackendError();
 			if (current !== request || project !== props.project) return;
 			setOperations((capabilities as { operations: Record<string, boolean | StoryEdits> }).operations);
@@ -481,7 +487,7 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 		}
 	};
 	const call = async (action: Record<string, unknown>): Promise<Reply> => {
-		const reply = await invoke<unknown>("story_action_command", { project: props.project, action });
+		const reply = await invoke<unknown>("story_action_command", { project: props.project, action }, ...ownerArgs);
 		if (typeof reply === "string" && /^\s*<!doctype html|^\s*<html/i.test(reply)) {
 			throw new Error(missingBackendMessage());
 		}
@@ -692,7 +698,7 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 				cause instanceof HttpRpcError ? cause.detail : cause instanceof Error ? cause.message : String(cause);
 			if (editingPlan() === snapshot)
 				setPlanEditError(
-					message.includes("stale plan revision")
+					hasErrorCode(cause, "stale_revision")
 						? t(
 								"stories.planEdit.conflict",
 								"This plan changed after editing started. Your draft is kept. Cancel and reopen Edit plan to load the latest revision.",
@@ -731,7 +737,7 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 				cause instanceof HttpRpcError ? cause.detail : cause instanceof Error ? cause.message : String(cause);
 			if (editing() === snapshot)
 				setEditError(
-					message.includes("stale story revision")
+					hasErrorCode(cause, "stale_revision")
 						? t(
 								"stories.edit.conflict",
 								"This story changed after editing started. Your draft is kept. Cancel and reopen Edit to load the latest revision.",
@@ -981,14 +987,14 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 
 	onMount(() => {
 		closeButton?.focus();
-		const target = storiesUi.takeTarget(props.project);
+		const target = storiesUi.takeTarget(props.project, props.connectionId);
 		void (target ? reveal(target) : refresh());
 	});
 	createEffect(
 		on(
 			storiesUi.target,
 			() => {
-				const target = storiesUi.takeTarget(props.project);
+				const target = storiesUi.takeTarget(props.project, props.connectionId);
 				if (target) void reveal(target);
 			},
 			{ defer: true },
@@ -1002,6 +1008,7 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 		>
 			<div
 				class={s.dialog}
+				data-mobile={props.mobile === true}
 				classList={{ [s.detached]: mode() === "detached" }}
 				role="dialog"
 				aria-modal={mode() === "inline" ? "true" : undefined}
@@ -1359,6 +1366,7 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 					</div>
 					<div
 						class={s.content}
+						data-story-selected={!!selectedStory()}
 						style={{ "--story-detail-width": detailWidth() === undefined ? undefined : `${detailWidth()}px` }}
 					>
 						<aside class={s.planColumn} aria-label={t("stories.plans", "Plans")}>
@@ -1700,7 +1708,8 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 										<div class={s.detailHeader}>
 											<div>
 												<span class={s.eyebrow}>
-													{t("stories.story", "Story")} · P{story().priority} · {storyTypeLabel(story().storyType)}
+													{t("stories.story", "Story")} {story().id} · P{story().priority} ·{" "}
+													{storyTypeLabel(story().storyType)}
 												</span>
 												<h3>{story().title}</h3>
 											</div>
@@ -1981,9 +1990,9 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 											</div>
 										</Show>
 										<Show when={!editing()}>
-											<StoryMetadata project={props.project} story={story()} />
+											<StoryMetadata project={props.project} connectionId={props.connectionId} story={story()} />
 											<Show when={!story().archived}>
-												<StoryDelivery project={props.project} storyId={story().id} />
+												<StoryDelivery project={props.project} connectionId={props.connectionId} storyId={story().id} />
 											</Show>
 										</Show>
 										{/* Notes load independently; never suspend the host's whole-dialog lazy boundary. */}
@@ -1998,6 +2007,7 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 												{(_storyKey) => (
 													<StoryNotes
 														project={props.project}
+														connectionId={props.connectionId}
 														storyId={story().id}
 														revision={story().revision}
 														busy={busy() || !can("notes")}

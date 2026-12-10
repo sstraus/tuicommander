@@ -14,16 +14,16 @@ ROOT = Path(__file__).resolve().parents[3]
 class LinuxDesktopRelease(unittest.TestCase):
     def test_arm64_uses_native_runner_and_native_vulkan_tools(self):
         # Catches: Ubuntu 22.04 apt failure or the SDK action's x64 glslc on ARM64.
-        for name in ("release", "nightly"):
+        for name in ("desktop-packages",):
             with self.subTest(workflow=name):
                 source = (ROOT / f".github/workflows/{name}.yml").read_text()
                 self.assertIn("platform: ubuntu-22.04-arm\n            args: '--features vulkan'\n            label: Linux-ARM64", source)
-                self.assertIn("if: startsWith(matrix.platform, 'ubuntu-')", source)
+                self.assertIn("if: ${{ steps.reuse.outputs.restored != 'true' && (startsWith(matrix.platform, 'ubuntu-')) }}", source)
                 dependencies = source.split("- name: Install Linux dependencies", 1)[1].split("\n      - name:", 1)[0]
                 self.assertIn("libvulkan-dev rpm", dependencies)
                 self.assertNotIn(" glslc ", dependencies)
                 native = source.split("- name: Configure native ARM64 Vulkan tools", 1)[1].split("\n      - name:", 1)[0]
-                self.assertIn("if: matrix.label == 'Linux-ARM64'", native)
+                self.assertIn("if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.label == 'Linux-ARM64') }}", native)
                 self.assertIn("bash scripts/build-linux-arm64-glslc.sh", native)
                 self.assertIn("cmake ninja-build python-is-python3", native)
                 self.assertIn('echo "$RUNNER_TEMP/glslc/bin" >> "$GITHUB_PATH"', native)
@@ -33,21 +33,21 @@ class LinuxDesktopRelease(unittest.TestCase):
 
     def test_native_payload_gate_covers_both_linux_architectures(self):
         # Catches: an ARM build reaches publication without ELF/package checks.
-        for name in ("release", "nightly"):
+        for name in ("desktop-packages",):
             with self.subTest(workflow=name):
                 source = (ROOT / f".github/workflows/{name}.yml").read_text()
-                gate = source.split("- name: Verify native Linux desktop packages and publish checksums", 1)[1].split("\n      - ", 1)[0]
-                self.assertIn("if: startsWith(matrix.label, 'Linux-')", gate)
+                gate = source.split("- name: Verify native Linux desktop packages and write checksums", 1)[1].split("\n      - ", 1)[0]
+                self.assertIn("if: ${{ steps.reuse.outputs.restored != 'true' && (startsWith(matrix.label, 'Linux-')) }}", gate)
                 self.assertIn("bash scripts/check-linux-desktop-packages.sh", gate)
-                self.assertIn("SHA256SUMS-${{ matrix.label }}.txt", gate)
-                self.assertIn("if: matrix.label == 'Linux-x64' || matrix.label == 'Windows-x64'", source)
+                self.assertIn("SHA256SUMS-${{ matrix.label }}.txt", source)
+                self.assertIn("if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.label == 'Linux-x64' || matrix.label == 'Windows-x64') }}", source)
                 self.assertIn("label: macOS-ARM", source)
                 self.assertIn("label: Windows-x64", source)
                 self.assertIn("label: Linux-x64", source)
 
     def test_linux_dependencies_supply_rpm_extractor(self):
         # Catches: bsdtar works locally but is missing on a release/nightly runner.
-        for name in ("release", "nightly"):
+        for name in ("desktop-packages",):
             with self.subTest(workflow=name):
                 source = (ROOT / f".github/workflows/{name}.yml").read_text()
                 dependencies = source.split("- name: Install Linux dependencies", 1)[1].split("\n      - name:", 1)[0]

@@ -5,10 +5,6 @@ const { mockInvoke, mockEmitTo } = vi.hoisted(() => ({
 	mockEmitTo: vi.fn().mockResolvedValue(undefined),
 }));
 
-vi.mock("@tauri-apps/api/core", () => ({
-	invoke: mockInvoke,
-}));
-
 vi.mock("@tauri-apps/api/event", () => ({
 	emitTo: mockEmitTo,
 }));

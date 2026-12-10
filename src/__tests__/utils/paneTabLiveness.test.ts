@@ -1,8 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-
-const mockInvoke = vi.hoisted(() => vi.fn(() => Promise.resolve(null)));
-vi.mock("../../invoke", () => ({ invoke: mockInvoke }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
+import { beforeEach, describe, expect, it } from "vitest";
 
 import { diffTabsStore } from "../../stores/diffTabs";
 import { editorTabsStore } from "../../stores/editorTabs";

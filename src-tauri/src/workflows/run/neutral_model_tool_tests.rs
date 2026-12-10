@@ -3,22 +3,33 @@ use super::super::neutral_model_tools::{
 };
 use super::*;
 
-/// Wait until the spawned observation has committed. One scheduler turn is not enough: the
-/// commit runs on the blocking pool, so a single yield only passes while the commit is fast.
+/// Catches reopening while an observer still owns the database lock: removing
+/// its in-flight call precedes dropping both the blocking worker and outer task.
 async fn observed(owner: &RuntimeOwner) {
-    for _ in 0..500 {
-        if owner.neutral_effect_calls.lock().is_empty() {
-            return;
+    let observers = std::mem::take(&mut *owner.neutral_effect_observers.lock());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for observer in observers {
+            observer.await.expect("model tool observer panicked");
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("model tool observation did not commit");
+    })
+    .await
+    .expect("model tool observation did not finish");
+    assert!(owner.neutral_effect_calls.lock().is_empty());
 }
 
 fn parent(
     owner: &RuntimeOwner,
     run: &NeutralExecution,
     at: i64,
+) -> (NeutralExecution, ModelToolCall) {
+    parent_with_max_calls(owner, run, at, 1)
+}
+
+fn parent_with_max_calls(
+    owner: &RuntimeOwner,
+    run: &NeutralExecution,
+    at: i64,
+    max_calls: u32,
 ) -> (NeutralExecution, ModelToolCall) {
     let run = prepared(owner, run, at);
     let invocation = NeutralInvocation {
@@ -30,7 +41,7 @@ fn parent(
         subject: run.subject.clone(),
     };
     let policy = ModelToolPolicy {
-        max_calls: 1,
+        max_calls,
         max_concurrency: 1,
         tools: BTreeMap::from([(
             "increment".into(),
@@ -124,6 +135,33 @@ fn parent_result(
     .unwrap()
 }
 
+// Catches choosing an unrelated ACP session or losing the connection generation in inspection.
+#[test]
+fn neutral_inspect_reports_only_the_workflow_owned_acp_binding() {
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().into());
+    let (_dir, owner, run, at) = fixture(30, false);
+    let initial = owner
+        .store
+        .neutral_inspection_view(&run.run.id, 0, 1)
+        .unwrap();
+    assert_eq!(initial["progress"]["acp_bindings"], serde_json::json!([]));
+    let (run, call) = parent(&owner, &run, at);
+    let bound = owner
+        .store
+        .neutral_inspection_view(&run.run.id, 0, 1)
+        .unwrap();
+    assert_eq!(
+        bound["progress"]["acp_bindings"],
+        serde_json::json!([{
+            "effect": call.parent,
+            "connection_id": "01932d5e-0000-7000-8000-000000000001",
+            "session_id": "original-session",
+            "generation": 1,
+        }])
+    );
+}
+
 // Catches duplicate RPC writes, early parent completion, and result loss at reopen.
 // This is kernel/owned-file evidence, not ACP provider-turn continuation proof.
 #[tokio::test]
@@ -154,6 +192,11 @@ async fn model_tool_intent_precedes_write_and_parent_waits_for_retained_result()
     assert!(run.model_tool_call(&call).unwrap().unwrap().settled());
     let db = owner.store.database_path().to_path_buf();
     drop(host);
+    assert_eq!(
+        Arc::strong_count(&owner),
+        1,
+        "observer retained executor ownership"
+    );
     drop(owner);
     let reopened = RuntimeOwner::acquire(&db).unwrap();
     let retained = reopened.start_model_tool(call, args).unwrap();
@@ -166,6 +209,44 @@ async fn model_tool_intent_precedes_write_and_parent_waits_for_retained_result()
             .count(),
         1
     );
+}
+
+// Catches a capacity-refused second tool intent blocking its parent forever.
+#[tokio::test]
+async fn capacity_refused_model_tool_does_not_block_parent_completion() {
+    let (dir, owner, run, at) = fixture(30, false);
+    let (run, call) = parent_with_max_calls(&owner, &run, at, 2);
+    let host = FileHost::new(
+        &owner,
+        dir.path().join("model-write"),
+        Reply::Complete,
+        false,
+    );
+    owner.neutral_host(host.clone());
+    let args = BTreeMap::from([("value".into(), json!(30))]);
+    assert!(
+        owner
+            .start_model_tool(call.clone(), args.clone())
+            .unwrap()
+            .dispatched
+    );
+    let second = ModelToolCall {
+        id: "second-provider-call".into(),
+        ..call.clone()
+    };
+    assert!(
+        owner
+            .start_model_tool(second, args)
+            .unwrap_err()
+            .contains("capacity")
+    );
+    let run = owner.store.neutral_execution(&run.run.id).unwrap();
+    let run = parent_result(&owner, &run, &call, at);
+    assert!(run.attempt.as_ref().unwrap().result.is_none());
+    observed(&owner).await;
+    let run = owner.store.neutral_execution(&run.run.id).unwrap();
+    assert!(run.attempt.as_ref().unwrap().result.is_some());
+    assert_eq!(host.calls.load(Ordering::Acquire), 1);
 }
 
 // Catches replacing an uncertain original call with a new write after host restart.
@@ -185,6 +266,11 @@ async fn model_tool_lost_write_reconciles_same_call_without_reinvoking() {
     let db = owner.store.database_path().to_path_buf();
     let id = run.run.id.clone();
     drop(host);
+    assert_eq!(
+        Arc::strong_count(&owner),
+        1,
+        "observer retained executor ownership"
+    );
     drop(owner);
     let reopened = RuntimeOwner::acquire(&db).unwrap();
     let host = FileHost::new(&reopened, file.clone(), Reply::Lost, false);

@@ -393,15 +393,18 @@ async fn declared_size_and_entry_count_limits_hold() {
     );
     assert_eq!(names(&root), Vec::<String>::new());
 
+    // The limit counts archive members, not unique paths. Repeating a valid
+    // directory header exercises the real limit without creating and removing
+    // 20,000 directories. Keep a distinct child to check publication and modes.
     let build = |n: usize| {
-        let mut members = dir("x");
-        for i in 1..n {
-            members.extend(dir(&format!("x/d{i}")));
-        }
+        let mut members = dir("x").repeat(n - 1);
+        members.extend(dir("x/child"));
         finish(members)
     };
-    let out = upload(&root, &root, "x", true, build(10_001)).await;
-    assert!(out.is_err(), "10001 entries must be refused");
+    let err = upload(&root, &root, "x", true, build(10_001))
+        .await
+        .unwrap_err();
+    assert!(err.contains("too many upload entries"), "{err}");
     assert_eq!(names(&root), Vec::<String>::new());
     let out = upload(&root, &root, "x", true, build(10_000))
         .await
@@ -416,11 +419,9 @@ async fn declared_size_and_entry_count_limits_hold() {
             std::fs::metadata(&published).unwrap().permissions().mode() & 0o100 != 0;
         // Restore access before inspecting children so even the RED run cleans up.
         std::fs::set_permissions(&published, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for entry in std::fs::read_dir(&published).unwrap() {
-            let entry = entry.unwrap();
-            all_searchable &= entry.metadata().unwrap().permissions().mode() & 0o100 != 0;
-            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let child = published.join("child");
+        all_searchable &= std::fs::metadata(&child).unwrap().permissions().mode() & 0o100 != 0;
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
         let temporary_path = tmp.path().to_path_buf();
         tmp.close().unwrap();
         assert!(

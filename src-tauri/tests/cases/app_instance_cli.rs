@@ -723,7 +723,11 @@ fn run_cli_with_vars(
         .env("USERPROFILE", &env.userprofile)
         .env("TUIC_PORT", port.to_string())
         .envs(vars.iter().copied())
-        .stdin(Stdio::piped())
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -736,7 +740,12 @@ fn run_cli_with_vars(
             .write_all(input.as_bytes())
             .expect("write password input");
     }
-    reap_with_timeout(child, Duration::from_secs(5))
+    // These cases assert exit status, output and config effects, not CLI speed.
+    // Drain both pipes while the CLI runs and let nextest's outer watchdog catch
+    // a real hang without turning process startup under load into a failure.
+    child
+        .wait_with_output()
+        .expect("collect isolated CLI output")
 }
 
 /// `isolated_port` hands out a port that was free at the instant it was
