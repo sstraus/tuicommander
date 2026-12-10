@@ -76,6 +76,7 @@ export function createPromptDraft() {
 	let pendingBytes = 0;
 	let pasteNumber = 0;
 	let activePersistTimer: ReturnType<typeof setTimeout> | undefined;
+	let activeSave: Promise<void> | undefined;
 
 	function persistParked(session: string, draft: DraftContent | null): void {
 		void openPromptDraftDatabase().then((db) => {
@@ -136,7 +137,8 @@ export function createPromptDraft() {
 						store.delete(session);
 					}
 				} catch {
-					// Persistence remains best-effort, as it is for background saves.
+					// Resolve even though the draft was not saved. Awaiting this promise
+					// therefore does not prove that the draft survived in IndexedDB.
 					resolve();
 				}
 			});
@@ -144,10 +146,13 @@ export function createPromptDraft() {
 	}
 
 	function flushActive(): Promise<void> {
+		// An untouched owner may still be hydrating; its empty signals are not a deletion.
+		if (activePersistTimer === undefined) return activeSave ?? Promise.resolve();
 		clearTimeout(activePersistTimer);
 		activePersistTimer = undefined;
 		pendingSaves.delete(flushActive);
-		return writeActive(activeSession, { text: text(), images: images(), files: files() });
+		activeSave = writeActive(activeSession, { text: text(), images: images(), files: files() });
+		return activeSave;
 	}
 
 	function scheduleActivePersist(): void {

@@ -3,21 +3,56 @@ use crate::{AppState, worktree};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    path::Path,
-    sync::{Arc, LazyLock},
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Weak},
     time::Duration,
 };
 
-static POLICY_LOCK: LazyLock<parking_lot::Mutex<()>> =
-    LazyLock::new(|| parking_lot::Mutex::new(()));
+type PolicyLock = parking_lot::Mutex<()>;
+static POLICY_LOCKS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Weak<PolicyLock>>>> =
+    LazyLock::new(Default::default);
 
-// DEFERRED (2026-12-06) — one profile cleanup owner removes duplicate schedulers,
-// but Keep requests handled by a standby still bypass this process-local mutex
-// (SXC-9, story 3363-9b79); cross-process Keep/archive ordering remains separate.
-/// Serialize Keep changes with unattended effects in this host. A choice made
-/// before an archive starts must win, including while its preflight is running.
-pub(crate) fn lock() -> parking_lot::MutexGuard<'static, ()> {
-    POLICY_LOCK.lock()
+/// Serialize Keep changes with same-process cleanup for this repository only.
+/// Automatic archive also orders its final check across processes via the Git lock.
+pub(crate) fn policy_lock(repo: &str) -> Arc<PolicyLock> {
+    let key = crate::git::canonical_repo_root(Path::new(repo));
+    let mut locks = POLICY_LOCKS.lock();
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(PolicyLock::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+/// Keep writers and safe-batch effects use the same profile lease across hosts.
+/// Do not wait: an archive hook may itself call a Keep endpoint.
+pub(crate) fn keep_effect_guard() -> Result<std::fs::File, String> {
+    let path = crate::config::config_dir().join("worktree-keep-effect.lock");
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|error| error.to_string())?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|error| format!("Cannot open Keep effect lease {}: {error}", path.display()))?;
+    file.try_lock()
+        .map_err(|error| format!("Worktree Keep or archive already in progress: {error}"))?;
+    Ok(file)
+}
+
+fn keep_keys(repo: &str, path: &str) -> (String, String) {
+    let repo = tuic_git::git::canonical_repo_root(Path::new(repo));
+    let checkout = Path::new(path)
+        .canonicalize()
+        .unwrap_or_else(|_| path.into());
+    (
+        repo.to_string_lossy().into_owned(),
+        checkout.to_string_lossy().into_owned(),
+    )
 }
 
 pub(crate) const SCHEMA: &str = "CREATE TABLE worktree_cleanup_keeps (
@@ -26,6 +61,82 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE worktree_cleanup_keeps (
 );";
 const KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 const REINSPECT_MS: i64 = 10 * 60 * 1000;
+
+/// Retry backoff and its display reason belong to this scheduler, not the Keep table.
+#[derive(Clone)]
+pub(crate) struct ArchiveRefusals(moka::sync::Cache<(PathBuf, String), (String, String)>);
+
+impl ArchiveRefusals {
+    pub(crate) fn new() -> Self {
+        Self(
+            moka::sync::Cache::builder()
+                .time_to_live(Duration::from_millis(REINSPECT_MS as u64))
+                .max_capacity(1024)
+                .build(),
+        )
+    }
+
+    pub(crate) fn for_checkout(&self, repo: &Path, id: &str, checkout: &Path) -> Option<String> {
+        let (expected, detail) = self.0.get(&(repo.to_path_buf(), id.to_owned()))?;
+        let (current, _) = worktree::dirty_fingerprint_at(checkout).ok()?;
+        (current == expected).then_some(detail)
+    }
+
+    fn detail(&self, repo: &Path, id: &str, fingerprint: Option<&str>) -> Option<String> {
+        let (expected, detail) = self.0.get(&(repo.to_path_buf(), id.to_owned()))?;
+        (fingerprint == Some(expected.as_str())).then_some(detail)
+    }
+
+    pub(crate) fn project(
+        &self,
+        repo: &Path,
+        id: &str,
+        preview: &mut worktree::WorktreeRemovalPreview,
+    ) {
+        if preview.cleanup_decision.eligible
+            && let Some(detail) =
+                self.detail(repo, id, preview.lifecycle.dirty_fingerprint.as_deref())
+        {
+            preview.cleanup_decision = CleanupDecision {
+                eligible: false,
+                reason: "archive-refused",
+                detail,
+            };
+        }
+    }
+}
+
+fn remember_archive_refusal(
+    state: &AppState,
+    repo: &str,
+    id: &str,
+    fingerprint: &str,
+    detail: String,
+) {
+    use crate::{repo_watcher::RepoChangeKind, state::AppEvent};
+    let repo_path = repo.to_owned();
+    state.archive_refusals.0.insert(
+        (PathBuf::from(repo), id.to_owned()),
+        (fingerprint.to_owned(), detail),
+    );
+    // Lifecycle readers subscribe to the general (not history-only) repo revision.
+    state.invalidate_repo_caches_from_watch(repo);
+    let _ = state.event_bus.send(AppEvent::RepoChanged {
+        repo_path: repo_path.clone(),
+        kind: RepoChangeKind::WorkingTree,
+    });
+    #[cfg(feature = "desktop")]
+    if let Some(app) = state.app_handle.read().as_ref() {
+        use tauri::Emitter;
+        let _ = app.emit(
+            "repo-changed",
+            crate::repo_watcher::RepoChangedPayload {
+                repo_path,
+                kind: RepoChangeKind::WorkingTree,
+            },
+        );
+    }
+}
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -41,6 +152,7 @@ fn connection() -> Result<rusqlite::Connection, String> {
     .map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
 pub(crate) fn keep(
     repo: &str,
     path: &str,
@@ -48,55 +160,112 @@ pub(crate) fn keep(
     duration_ms: i64,
     human: bool,
 ) -> Result<(), String> {
-    let _guard = lock();
-    let conn = connection()?;
-    conn.execute(
+    let policy = policy_lock(repo);
+    let _guard = policy.lock();
+    let _effect = keep_effect_guard()?;
+    write_keep(repo, path, fingerprint, duration_ms, human)
+}
+
+fn write_keep(
+    repo: &str,
+    path: &str,
+    fingerprint: Option<&str>,
+    duration_ms: i64,
+    human: bool,
+) -> Result<(), String> {
+    write_keeps(repo, [(path, fingerprint)], duration_ms, human)
+}
+
+fn write_keeps<'a>(
+    repo: &str,
+    leases: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    duration_ms: i64,
+    human: bool,
+) -> Result<(), String> {
+    let mut conn = connection()?;
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    let now = now_ms();
+    tx.execute(
         "DELETE FROM worktree_cleanup_keeps WHERE expires_ms <= ?1",
-        [now_ms()],
+        [now],
     )
     .map_err(|error| error.to_string())?;
-    conn.execute("INSERT INTO worktree_cleanup_keeps VALUES (?1, ?2, ?3, ?4, ?5)
-        ON CONFLICT(repo_path, checkout_path) DO UPDATE SET fingerprint = ?3, expires_ms = CASE WHEN fingerprint IS ?3 THEN MAX(expires_ms, ?4) ELSE ?4 END, human_keep = CASE WHEN fingerprint IS ?3 THEN MAX(human_keep, ?5) ELSE ?5 END",
-        params![repo, path, fingerprint, now_ms() + duration_ms, human])
-        .map_err(|error| error.to_string())?;
-    Ok(())
+    for (path, fingerprint) in leases {
+        let (repo, path) = keep_keys(repo, path);
+        tx.execute("INSERT INTO worktree_cleanup_keeps VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(repo_path, checkout_path) DO UPDATE SET fingerprint = ?3, expires_ms = CASE WHEN fingerprint IS ?3 THEN MAX(expires_ms, ?4) ELSE ?4 END, human_keep = CASE WHEN fingerprint IS ?3 THEN MAX(human_keep, ?5) ELSE ?5 END
+            WHERE NOT (worktree_cleanup_keeps.human_keep AND NOT excluded.human_keep AND worktree_cleanup_keeps.fingerprint IS NOT excluded.fingerprint)",
+            params![repo, path, fingerprint, now + duration_ms, human])
+            .map_err(|error| error.to_string())?;
+    }
+    tx.commit().map_err(|error| error.to_string())
+}
+
+type KeepRow = (String, String, Option<String>, i64, bool);
+
+// Read existing rows under their stored keys, including pre-normalization aliases.
+// Such keys disappear on expiry, stale fingerprint, or explicit unkeep.
+fn matching_keeps(
+    conn: &rusqlite::Connection,
+    repo: &str,
+    path: &str,
+) -> Result<Vec<KeepRow>, String> {
+    let canonical = keep_keys(repo, path);
+    let read = || -> rusqlite::Result<_> {
+        let mut stmt = conn.prepare("SELECT repo_path, checkout_path, fingerprint, expires_ms, human_keep FROM worktree_cleanup_keeps WHERE expires_ms > ?1")?;
+        let rows = stmt.query_map([now_ms()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+    };
+    let mut rows = read().map_err(|error| error.to_string())?;
+    rows.retain(|(repo, checkout, ..)| keep_keys(repo, checkout) == canonical);
+    Ok(rows)
+}
+
+fn active_keep(repo: &str, path: &str, human_only: bool) -> Result<bool, String> {
+    let conn = connection()?;
+    let rows = matching_keeps(&conn, repo, path)?;
+    if rows.is_empty() {
+        return Ok(false);
+    }
+    let current = rows
+        .iter()
+        .any(|(_, _, fingerprint, ..)| fingerprint.is_some())
+        .then(|| {
+            worktree::dirty_fingerprint_at(Path::new(path))
+                .ok()
+                .map(|value| value.0)
+        })
+        .flatten();
+    let mut kept = false;
+    for (repo, checkout, fingerprint, expires, human) in rows {
+        if expires > now_ms()
+            && (fingerprint.is_none() || current.is_none() || current == fingerprint)
+        {
+            kept |= !human_only || human;
+        } else {
+            conn.execute(
+                "DELETE FROM worktree_cleanup_keeps WHERE repo_path = ?1 AND checkout_path = ?2 AND fingerprint IS ?3 AND expires_ms = ?4",
+                params![repo, checkout, fingerprint, expires],
+            ).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(kept)
 }
 
 pub(crate) fn is_kept(repo: &str, path: &str) -> Result<bool, String> {
-    let conn = connection()?;
-    let lease = conn
-        .query_row(
-            "SELECT fingerprint, expires_ms FROM worktree_cleanup_keeps
-        WHERE repo_path = ?1 AND checkout_path = ?2",
-            params![repo, path],
-            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?)),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?;
-    let Some((fingerprint, expires)) = lease else {
-        return Ok(false);
-    };
-    // Unknown state does not revoke a human Keep. A known, changed state does.
-    let current = worktree::dirty_fingerprint_at(Path::new(path))
-        .ok()
-        .map(|value| value.0);
-    if expires > now_ms() && (fingerprint.is_none() || current.is_none() || current == fingerprint)
-    {
-        return Ok(true);
-    }
-    conn.execute(
-        "DELETE FROM worktree_cleanup_keeps WHERE repo_path = ?1 AND checkout_path = ?2 AND fingerprint IS ?3 AND expires_ms = ?4",
-        params![repo, path, fingerprint, expires],
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(false)
+    active_keep(repo, path, false)
 }
 
 pub(crate) fn is_human_kept(repo: &str, path: &str) -> Result<bool, String> {
-    if !is_kept(repo, path)? {
-        return Ok(false);
-    }
-    connection()?.query_row("SELECT human_keep FROM worktree_cleanup_keeps WHERE repo_path = ?1 AND checkout_path = ?2", params![repo, path], |row| row.get::<_, bool>(0)).optional().map(|value| value.unwrap_or(false)).map_err(|error| error.to_string())
+    active_keep(repo, path, true)
 }
 
 /// The automatic-delete transport calls this immediately before Git mutation.
@@ -109,12 +278,151 @@ pub(crate) fn guard_automatic_delete(repo: &str, workspace_id: &str) -> Result<(
     Ok(())
 }
 
-pub(crate) fn keep_pending(repo: &str, paths: &[String]) -> Result<(), String> {
-    for path in paths {
-        let fingerprint = worktree::dirty_fingerprint_at(Path::new(path))
-            .ok()
-            .map(|value| value.0);
-        keep(repo, path, fingerprint.as_deref(), KEEP_MS, true)?;
+pub(crate) struct KeepCheckout {
+    path: String,
+    identity: same_file::Handle,
+}
+
+impl KeepCheckout {
+    pub(crate) fn new(path: String) -> Result<Self, String> {
+        let identity = same_file::Handle::from_path(&path)
+            .map_err(|error| format!("Cannot identify checkout for Keep: {error}"))?;
+        Ok(Self { path, identity })
+    }
+
+    pub(crate) fn set(&self, repo: &str, workspace_id: &str, kept: bool) -> Result<(), String> {
+        set_checkouts(repo, std::slice::from_ref(self), Some(workspace_id), kept)
+            .map_err(String::from)
+    }
+
+    /// Caller holds policy and allocation across detach and this refresh.
+    fn refresh_after_detach(&self, repo: &str) -> Result<(), KeepError> {
+        self.validate_identity()?;
+        let (fingerprint, _) = worktree::dirty_fingerprint_at(Path::new(&self.path))?;
+        let (repo_key, path_key) = keep_keys(repo, &self.path);
+        let saved = connection()?
+            .query_row(
+                "SELECT fingerprint FROM worktree_cleanup_keeps WHERE repo_path = ?1 AND checkout_path = ?2 AND human_keep",
+                params![repo_key, path_key],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if saved.as_ref().and_then(|value| value.as_deref()) != Some(fingerprint.as_str()) {
+            write_keep(repo, &self.path, Some(&fingerprint), KEEP_MS, true)?;
+        }
+        Ok(())
+    }
+
+    fn validate_identity(&self) -> Result<(), KeepError> {
+        let current = same_file::Handle::from_path(&self.path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                KeepError::Stale
+            } else {
+                KeepError::Other(format!("Cannot verify checkout for Keep: {error}"))
+            }
+        })?;
+        if current != self.identity {
+            return Err(KeepError::Stale);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) enum KeepError {
+    Stale,
+    Other(String),
+}
+
+impl From<String> for KeepError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<KeepError> for String {
+    fn from(error: KeepError) -> Self {
+        match error {
+            KeepError::Stale => "Checkout changed or moved; refresh before changing Keep".into(),
+            KeepError::Other(message) => message,
+        }
+    }
+}
+
+pub(crate) fn keep_detached_checkouts(
+    repo: &str,
+    checkouts: &[KeepCheckout],
+) -> Result<(), KeepError> {
+    set_checkouts(repo, checkouts, None, true)
+}
+
+fn set_checkouts(
+    repo: &str,
+    checkouts: &[KeepCheckout],
+    workspace_id: Option<&str>,
+    kept: bool,
+) -> Result<(), KeepError> {
+    // Fingerprinting can spawn recursive Git processes. Only validation and
+    // the lease transaction need to be ordered against an archive move.
+    let fingerprints = kept.then(|| {
+        checkouts
+            .iter()
+            .map(|checkout| {
+                worktree::dirty_fingerprint_at(Path::new(&checkout.path))
+                    .ok()
+                    .map(|value| value.0)
+            })
+            .collect::<Vec<_>>()
+    });
+    let policy = policy_lock(repo);
+    let _policy_guard = policy
+        .try_lock()
+        .ok_or_else(|| "Worktree operation in progress; retry Keep after it finishes".to_owned())?;
+    let repo_path = Path::new(repo);
+    let _effect = keep_effect_guard()?;
+    let _allocation_guard = worktree::try_allocation_guard(repo_path)?;
+    for checkout in checkouts {
+        checkout.validate_identity()?;
+    }
+    match workspace_id {
+        Some(id) => {
+            if !worktree::resolve_any_workspace(repo_path, id)
+                .is_ok_and(|workspace| workspace.path == checkouts[0].path)
+            {
+                return Err(KeepError::Stale);
+            }
+        }
+        None => {
+            let inventory = crate::git_reads::git_reads().worktree_inventory(repo_path, None)?;
+            if checkouts.iter().any(|checkout| {
+                !inventory
+                    .detached_worktrees
+                    .iter()
+                    .any(|workspace| workspace.path == checkout.path)
+            }) {
+                return Err(KeepError::Stale);
+            }
+        }
+    }
+    if let Some(fingerprints) = fingerprints {
+        write_keeps(
+            repo,
+            checkouts
+                .iter()
+                .zip(&fingerprints)
+                .map(|(checkout, fingerprint)| (checkout.path.as_str(), fingerprint.as_deref())),
+            KEEP_MS,
+            true,
+        )?;
+    } else {
+        let conn = connection()?;
+        for (repo, checkout, ..) in matching_keeps(&conn, repo, &checkouts[0].path)? {
+            conn.execute(
+                "DELETE FROM worktree_cleanup_keeps WHERE repo_path = ?1 AND checkout_path = ?2",
+                params![repo, checkout],
+            )
+            .map_err(|error| error.to_string())?;
+        }
     }
     Ok(())
 }
@@ -189,9 +497,6 @@ pub(crate) fn archive_tick(state: &Arc<AppState>, repo: &str) -> Result<(), Stri
         }
         let mut proven_tip = None;
         for attempt in 0..2 {
-            // DEFERRED (2026-12-06) — inspection sees only this process's live
-            // PTYs. A standby-hosted session is not covered by selecting one
-            // cleanup owner (SXC-7, story 3363-9b79).
             let preview = worktree::inspect_worktree_removal(state, Path::new(repo), &id);
             let status = &preview.lifecycle;
             if !preview.cleanup_decision.eligible
@@ -199,13 +504,16 @@ pub(crate) fn archive_tick(state: &Arc<AppState>, repo: &str) -> Result<(), Stri
                     .as_ref()
                     .is_some_and(|tip| Some(tip) != status.tip.as_ref())
             {
-                keep(
-                    repo,
-                    &workspace.path,
-                    status.dirty_fingerprint.as_deref(),
-                    REINSPECT_MS,
-                    false,
-                )?;
+                break;
+            }
+            let Some(fingerprint) = status.dirty_fingerprint.as_deref() else {
+                break;
+            };
+            if state
+                .archive_refusals
+                .detail(Path::new(repo), &id, Some(fingerprint))
+                .is_some()
+            {
                 break;
             }
             proven_tip = status.tip.clone();
@@ -219,28 +527,23 @@ pub(crate) fn archive_tick(state: &Arc<AppState>, repo: &str) -> Result<(), Stri
                 id.clone(),
                 worktree::ARCHIVE_AND_DROP_BRANCH.to_owned(),
                 false,
-                status.dirty_fingerprint.as_deref(),
+                Some(fingerprint),
             ) {
                 Ok(result) if result.action != "needs_confirmation" => break,
                 Ok(_) => {
-                    keep(
+                    remember_archive_refusal(
+                        state,
                         repo,
-                        &workspace.path,
-                        status.dirty_fingerprint.as_deref(),
-                        REINSPECT_MS,
-                        false,
-                    )?;
+                        &id,
+                        fingerprint,
+                        "Worktree needs confirmation before archiving".into(),
+                    );
                     break;
                 }
+                Err(error) if error == worktree::CHECKOUT_OCCUPIED => break,
                 Err(error) if attempt == 1 => {
                     tracing::warn!(repo, workspace = id, %error, "Automatic archive kept worktree");
-                    keep(
-                        repo,
-                        &workspace.path,
-                        status.dirty_fingerprint.as_deref(),
-                        REINSPECT_MS,
-                        false,
-                    )?;
+                    remember_archive_refusal(state, repo, &id, fingerprint, error);
                 }
                 Err(_) => {}
             }
@@ -332,16 +635,17 @@ pub(crate) fn post_merge_cleanup_impl(
     crate::git::validate_branch_name(&request.branch_name)?;
     crate::git::validate_branch_name(&request.base_branch)?;
     let repo = Path::new(&request.repo_path);
-    let kept_path = if request.keep_worktree {
+    let kept_checkout = if request.keep_worktree {
         worktree::resolve_any_workspace(repo, &request.workspace_id)
             .ok()
             .filter(|workspace| workspace.branch == request.branch_name)
-            .map(|workspace| workspace.path)
+            .map(|workspace| KeepCheckout::new(workspace.path))
+            .transpose()?
     } else {
         None
     };
-    if let Some(path) = &kept_path {
-        keep_pending(&request.repo_path, std::slice::from_ref(path))?;
+    if let Some(checkout) = &kept_checkout {
+        checkout.set(&request.repo_path, &request.workspace_id, true)?;
     }
     let mut reports = Vec::new();
     let mut branch_warning = None;
@@ -438,6 +742,24 @@ pub(crate) fn post_merge_cleanup_impl(
                                     crate::pty::close_pty_core(state, &session.session_id, false);
                             }
                         }
+                        // Keep the checkout protected from cleanup from detach (including
+                        // Git hooks) until its lease reflects the resulting fingerprint.
+                        let policy = kept_checkout
+                            .as_ref()
+                            .map(|_| policy_lock(&request.repo_path));
+                        let _policy_guard = policy.as_ref().map(|policy| policy.lock());
+                        let _effect = kept_checkout
+                            .as_ref()
+                            .map(|_| keep_effect_guard())
+                            .transpose()?;
+                        let _allocation_guard = kept_checkout
+                            .as_ref()
+                            .map(|checkout| -> Result<_, String> {
+                                let guard = worktree::try_allocation_guard(repo)?;
+                                checkout.validate_identity().map_err(String::from)?;
+                                Ok(guard)
+                            })
+                            .transpose()?;
                         worktree::delete_local_branch_impl(
                             &request.repo_path,
                             &request.branch_name,
@@ -445,10 +767,18 @@ pub(crate) fn post_merge_cleanup_impl(
                             request.keep_worktree,
                         )?;
                         if request.keep_worktree {
-                            if let Some(path) = &kept_path {
-                                keep_pending(&request.repo_path, std::slice::from_ref(path))?;
-                            }
-                            note = Some("Worktree kept — HEAD is now detached".into());
+                            note = Some(match &kept_checkout {
+                                Some(checkout) => {
+                                    match checkout.refresh_after_detach(&request.repo_path) {
+                                        Ok(()) => "Worktree kept — HEAD is now detached".into(),
+                                        Err(error) => format!(
+                                            "Worktree left detached; could not refresh Keep: {}",
+                                            String::from(error)
+                                        ),
+                                    }
+                                }
+                                None => "Worktree kept — HEAD is now detached".into(),
+                            });
                         } else {
                             state.notify_worktree_removed(crate::state::WorktreeRemovedPayload {
                                 repo_path: request.repo_path.clone(),
@@ -519,12 +849,7 @@ pub(crate) fn workspace_cleanup_keep_impl(
 ) -> Result<bool, String> {
     let workspace = worktree::resolve_any_workspace(Path::new(repo_path), workspace_id)?;
     if let Some(kept) = kept {
-        if kept {
-            keep_pending(repo_path, std::slice::from_ref(&workspace.path))?;
-        } else {
-            let _guard = lock();
-            connection()?.execute("DELETE FROM worktree_cleanup_keeps WHERE repo_path = ?1 AND checkout_path = ?2", params![repo_path, workspace.path]).map_err(|error| error.to_string())?;
-        }
+        KeepCheckout::new(workspace.path)?.set(repo_path, workspace_id, kept)?;
         state.invalidate_repo_caches(repo_path);
         let _ = state.event_bus.send(crate::state::AppEvent::RepoChanged {
             repo_path: repo_path.to_owned(),
@@ -538,6 +863,7 @@ pub(crate) fn workspace_cleanup_keep_impl(
                 serde_json::json!({"repo_path": repo_path, "kind": "git-state"}),
             );
         }
+        return Ok(kept);
     }
     is_kept(repo_path, &workspace.path)
 }

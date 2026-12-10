@@ -79,19 +79,28 @@ pub(crate) fn descriptor(op: Operation) -> ActivityDescriptor {
             (
                 "Read exact-head GitHub Actions and CircleCI-reported GitHub checks; do not trigger jobs",
                 BTreeMap::from([("evidence".into(), field(ValueType::Object, true))]),
-                &["passed", "blocked", "stale", "unavailable", "timeout"][..],
+                &[
+                    "passed",
+                    "pending",
+                    "failed",
+                    "blocked",
+                    "stale",
+                    "unavailable",
+                    "timeout",
+                ][..],
             )
         }
         Operation::Review => {
             inputs.insert("body".into(), field(String, true));
             inputs.insert("event".into(), field(String, true));
+            inputs.insert("details".into(), field(String, false));
             (
                 "Publish one GitHub pull request review pinned to the exact head commit",
                 BTreeMap::from([
                     ("review_id".into(), field(Integer, false)),
                     ("url".into(), field(String, false)),
                 ]),
-                &["published", "stale"][..],
+                &["published", "stale", "declined"][..],
             )
         }
     };
@@ -253,7 +262,7 @@ fn review_text(pr: &Value, r: &Request<'_>, compare: &Value) -> String {
         text.truncate(end);
         text.push_str("\n[patch truncated]");
     }
-    text
+    super::neutral_model_request::untrusted_remote_text(&text)
 }
 
 /// Execute one owned effect against an account-bound API for `repository`.
@@ -440,6 +449,7 @@ pub(crate) type GitHubAuthority = dyn Fn() -> Result<(), String> + Send + Sync;
 pub(crate) struct GitHubHost {
     pub state: Arc<crate::AppState>,
     pub authority: Arc<GitHubAuthority>,
+    pub approval: Option<super::neutral_effects::EffectQuestion>,
 }
 
 impl GitHubHost {
@@ -501,10 +511,10 @@ impl NeutralHost for GitHubHost {
         registry
     }
     fn prepare(&self, invocation: &NeutralInvocation) -> Result<EffectPreparation, String> {
-        prepare(invocation)
+        prepare_with_approval(invocation, self.approval.clone())
     }
     fn invoke_effect(&self, effect: NeutralEffect) -> ObservationFuture {
-        let ready = prepare(&effect.invocation).and_then(|prepared| {
+        let ready = self.prepare(&effect.invocation).and_then(|prepared| {
             if !effect.dispatched || !effect.approved() || prepared != effect.preparation {
                 return Err("GitHub effect lacks current dispatch ownership".into());
             }
@@ -513,10 +523,11 @@ impl NeutralHost for GitHubHost {
         let state = self.state.clone();
         Box::pin(async move {
             ready?;
-            let api = match RepoApi::resolve(
+            let api = match RepoApi::workflow(
                 &state,
                 &effect.invocation.publication.project,
                 Origin::background("workflow.neutral_github_review.invoke_effect"),
+                &effect.key.fence.run,
             )
             .await
             {
@@ -537,10 +548,11 @@ impl NeutralHost for GitHubHost {
     fn reconcile(&self, effect: NeutralEffect) -> ObservationFuture {
         let state = self.state.clone();
         Box::pin(async move {
-            let api = RepoApi::resolve(
+            let api = RepoApi::workflow(
                 &state,
                 &effect.invocation.publication.project,
                 Origin::background("workflow.neutral_github_review.reconcile"),
+                &effect.key.fence.run,
             )
             .await?;
             let repository = format!("{}/{}", api.owner, api.repo);
@@ -569,9 +581,26 @@ pub(super) fn prepare(invocation: &NeutralInvocation) -> Result<EffectPreparatio
         } else {
             BTreeSet::new()
         },
-        // The graph decides when an operator answers; a review needs no second gate.
         approval: None,
         model_tools: None,
         hold_resources_for_run: false,
     })
+}
+
+/// Include the verifier's evidence in the single publication question.
+pub(super) fn prepare_with_approval(
+    invocation: &NeutralInvocation,
+    approval: Option<super::neutral_effects::EffectQuestion>,
+) -> Result<EffectPreparation, String> {
+    let mut prepared = prepare(invocation)?;
+    if prepared.mutation {
+        prepared.approval = approval.map(|mut question| {
+            if let Some(details) = invocation.inputs.get("details").and_then(Value::as_str) {
+                question.title.push_str("\n\nVerification: ");
+                question.title.push_str(details);
+            }
+            question
+        });
+    }
+    Ok(prepared)
 }

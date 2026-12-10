@@ -1,0 +1,7 @@
+{
+  "kind": "turnFailed",
+  "message": "Internal error",
+  "state": "idle",
+  "code": -32603,
+  "data": "process backend failed: perimeter-probe-temp-overlap: TMPDIR /evidence/atdog/instance is inside granted root /evidence; the negative filesystem probe cannot be proven"
+}

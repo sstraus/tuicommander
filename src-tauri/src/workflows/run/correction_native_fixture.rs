@@ -1,12 +1,12 @@
 //! Real native ledger/check pipeline; substitute only the external ACP answer.
-use super::native_test_support::Fixture;
+use super::native_test_support::{Fixture, publish_native_fixture};
 use super::neutral_effects::{EffectCommand, EffectObservation, EffectOutcome, NeutralEffect};
 use super::neutral_execution::NeutralExecution;
 use super::neutral_execution::NeutralResult;
 use super::neutral_execution_tests::step;
 use super::neutral_runtime::{NeutralHost, NeutralInvocation, admitted};
 use crate::workflows::catalog::{ActivityInstance, content_digest};
-use crate::workflows::correction::{CorrectionArtifact, CorrectionPolicy, CorrectionState};
+use crate::workflows::correction::{CorrectionArtifact, CorrectionPolicy};
 use crate::workflows::data_binding::DataSource;
 use crate::workflows::neutral_control::ControlNode;
 use crate::workflows::review_verdict::CodeVerdict;
@@ -56,7 +56,7 @@ pub(super) fn start_custom(
             .chain(["independent_review".into()])
             .collect(),
     };
-    let state = CorrectionState::initial(CorrectionArtifact {
+    let state = crate::workflows::correction_tests::initial_state(CorrectionArtifact {
         generation: 1,
         head: pin.commit.clone(),
         base: base.clone(),
@@ -107,16 +107,16 @@ pub(super) fn start_custom(
     customize(&mut definition);
     let workflows = WorkflowStore::open_at(&f.dir.path().join("correction.sqlite3")).unwrap();
     let handlers = f.host.registry().available_handlers();
-    let publication = workflows
-        .save_neutral_publication(
-            &template.publication.project,
-            "correction-native",
-            0,
-            definition,
-            &catalog,
-            &handlers,
-        )
-        .unwrap();
+    let publication = publish_native_fixture(
+        &workflows,
+        f.host.as_ref(),
+        &catalog,
+        &template.publication.project,
+        "correction-native",
+        0,
+        definition,
+    )
+    .unwrap();
     let mut request = template.run.request;
     request.publication.id = publication.id;
     request.request_id = "native-correction".into();

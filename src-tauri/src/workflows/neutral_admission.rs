@@ -9,11 +9,6 @@ use super::neutral_publication::{NeutralDefinition, NeutralPublication};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-type DispatchValues<'a> = (
-    &'a BTreeMap<String, Value>,
-    Option<&'a BTreeMap<String, Value>>,
-);
-
 /// Backend-owned context. Implementations decide which concrete state they need;
 /// no deserialized graph value implements host authority.
 pub(crate) trait HostContext: std::any::Any {
@@ -141,9 +136,17 @@ impl<'a> HostRegistry<'a> {
         }
         let mut instance = instance.clone();
         instance.config = descriptor.config.resolve(&instance.config, "config")?;
-        let inputs = descriptor
-            .inputs
-            .resolve(inputs, "resolved invocation inputs")?;
+        let inputs = super::data_binding::resolve_activity_inputs(
+            &descriptor.inputs,
+            None,
+            inputs,
+            &BTreeMap::new(),
+            false,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )?
+        .expect("identity input resolution never waits")
+        .values;
         let subject = match &descriptor.subject {
             Some(schema) => schema.resolve(subject)?,
             None => subject.cloned(),
@@ -180,16 +183,15 @@ impl<'a> HostRegistry<'a> {
         self.handlers.keys().cloned().collect()
     }
 
-    fn check(
+    fn check_publication(
         &self,
         context: &dyn HostContext,
         catalog: &WorkflowCatalog,
         root: &NeutralPublication,
         children: &[NeutralPublication],
-        values: Option<DispatchValues<'_>>,
     ) -> Result<(), String> {
         for publication in std::iter::once(root).chain(children) {
-            for (activity, instance) in publication.definition.instances.iter().enumerate() {
+            for instance in &publication.definition.instances {
                 let descriptor = catalog
                     .get(&instance.descriptor)
                     .ok_or("missing descriptor after pin verification")?;
@@ -198,60 +200,14 @@ impl<'a> HostRegistry<'a> {
                 }
                 let mut resolved_instance = instance.clone();
                 resolved_instance.config = descriptor.config.resolve(&instance.config, "config")?;
-                let activity_inputs = values
-                    .map(|(inputs, _)| {
-                        if let Some(bindings) = publication.definition.input_bindings.get(&activity)
-                        {
-                            let workflow = inputs
-                                .iter()
-                                .map(|(name, value)| {
-                                    (
-                                        name.clone(),
-                                        super::data_binding::Datum {
-                                            state: super::data_binding::DataState::Present(
-                                                value.clone(),
-                                            ),
-                                            provenance: BTreeSet::new(),
-                                        },
-                                    )
-                                })
-                                .collect();
-                            super::data_binding::resolve_bindings(
-                                bindings,
-                                &workflow,
-                                &BTreeMap::new(),
-                                &descriptor.inputs,
-                                &BTreeMap::new(),
-                            )
-                            .map(|resolved| resolved.values)
-                        } else {
-                            descriptor.inputs.resolve(inputs, "inputs")
-                        }
-                    })
-                    .transpose()?;
-                let activity_subject = match (values, &descriptor.subject) {
-                    (Some((_, subject)), Some(schema)) => schema.resolve(subject)?,
-                    (Some((_, subject)), None) => subject.cloned(),
-                    (None, _) => None,
-                };
                 let handler = self.handlers.get(&descriptor.handler).ok_or_else(|| {
                     format!(
                         "handler unavailable: {}@{}",
                         descriptor.handler.name, descriptor.handler.version
                     )
                 })?;
-                let invoke = |adapter: &dyn HostAdmission| match values {
-                    None => {
-                        adapter.publication(context, publication, descriptor, &resolved_instance)
-                    }
-                    Some(_) => adapter.dispatch(
-                        context,
-                        publication,
-                        descriptor,
-                        &resolved_instance,
-                        activity_inputs.as_ref().expect("dispatch inputs resolved"),
-                        activity_subject.as_ref(),
-                    ),
+                let invoke = |adapter: &dyn HostAdmission| {
+                    adapter.publication(context, publication, descriptor, &resolved_instance)
                 };
                 invoke(*handler).map_err(|e| {
                     format!(
@@ -301,7 +257,7 @@ impl NeutralAdmissionService<'_> {
             &handlers,
             |root, children| {
                 self.registry
-                    .check(context, self.catalog, root, children, None)
+                    .check_publication(context, self.catalog, root, children)
             },
         )
     }
@@ -323,49 +279,9 @@ impl NeutralAdmissionService<'_> {
             &handlers,
             |root, children| {
                 self.registry
-                    .check(context, self.catalog, root, children, None)
+                    .check_publication(context, self.catalog, root, children)
             },
             Some(draft),
-        )
-    }
-
-    /// Root/workflow-input-only preflight, not resolved activation admission.
-    /// Activity-output bindings and required item/index/carried inputs refuse
-    /// because no activation output or scoped-input snapshot is supplied here.
-    /// Unbound activity fields retain the inherited root-field-name identity
-    /// compatibility; that behavior is not explicit data-mapping evidence.
-    /// The host checks current subject freshness and authority, not an effect permit.
-    // DEFERRED (2026-11-10) — 004 must admit each activity's fully resolved inputs
-    // at every actual dispatch; never use this whole-publication preflight as a permit.
-    #[cfg(test)]
-    pub(crate) fn check_dispatch(
-        &self,
-        context: Option<&dyn HostContext>,
-        project: &str,
-        id: &str,
-        revision: i64,
-        inputs: &BTreeMap<String, Value>,
-        subject: Option<&BTreeMap<String, Value>>,
-    ) -> Result<(), String> {
-        let context = context.ok_or("host context unavailable")?;
-        let handlers = self.registry.available_handlers();
-        let (root, children) = self.store.resolve_neutral_publication(
-            project,
-            id,
-            revision,
-            self.catalog,
-            &handlers,
-        )?;
-        if !children.is_empty() {
-            return Err("child arguments unresolved: subflow mappings are unavailable".into());
-        }
-        let (inputs, subject) = root.definition.validate_values(inputs, subject)?;
-        self.registry.check(
-            context,
-            self.catalog,
-            &root,
-            &children,
-            Some((&inputs, subject.as_ref())),
         )
     }
 }

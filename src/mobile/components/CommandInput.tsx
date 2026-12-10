@@ -165,7 +165,7 @@ export function CommandInput(props: CommandInputProps) {
 	// the just-sent command from flashing back into the cleared textarea
 	// before the shell advances the prompt.
 	let lastSendAt = 0;
-	let lastInputWrite: Promise<unknown> = Promise.resolve();
+	let lastInputWrite: Promise<unknown> | undefined;
 	let draftChatMode = !!props.chatMode;
 	// The same textarea survives view switches. Transfer its known native draft,
 	// but never type a submitted prompt while its enqueue receipt is outstanding.
@@ -229,11 +229,22 @@ export function CommandInput(props: CommandInputProps) {
 	}
 
 	function writePty(data: string) {
-		const write = rpc("write_pty", { sessionId: props.sessionId, data });
+		const sessionId = props.sessionId;
+		const send = () => rpc("write_pty", { sessionId, data });
+		const write = lastInputWrite ? lastInputWrite.then(send) : send();
 		lastInputWrite = write;
-		void write.catch((err: unknown) => {
-			appLogger.warn("network", "Failed to write to PTY", { error: err });
-		});
+		void write.then(
+			() => {
+				if (lastInputWrite === write) lastInputWrite = undefined;
+			},
+			(err: unknown) => {
+				if (lastInputWrite === write) {
+					lastInputWrite = undefined;
+					syncedText = null;
+				}
+				appLogger.warn("network", "Failed to write to PTY", { error: err });
+			},
+		);
 		return write;
 	}
 
@@ -251,10 +262,10 @@ export function CommandInput(props: CommandInputProps) {
 		void syncNativeDraft(newText).catch(() => {});
 	}
 
-	function syncNativeDraft(newText: string): Promise<unknown> {
+	function syncNativeDraft(newText: string) {
 		const delta = computeInputDelta(syncedText ?? props.ptyInputLine ?? restoredPartial, newText);
 		syncedText = newText;
-		if (!delta) return lastInputWrite;
+		if (!delta) return lastInputWrite ?? Promise.resolve();
 		// A long unframed write loses all but the tail of its first read (#2915).
 		// Frame the inserted text only; the backspaces stay plain key events.
 		// DEFERRED (2026-11-08) — an agent may collapse a framed paste into one
@@ -266,7 +277,7 @@ export function CommandInput(props: CommandInputProps) {
 	function parkChatDraft(): Promise<unknown> {
 		inputRequest = null;
 		// A null baseline is an unowned desktop draft, not permission to erase it.
-		return syncedText === null ? lastInputWrite : syncNativeDraft("");
+		return syncedText === null ? (lastInputWrite ?? Promise.resolve()) : syncNativeDraft("");
 	}
 
 	function updateInput(text: string) {
@@ -547,6 +558,7 @@ export function CommandInput(props: CommandInputProps) {
 		}
 
 		if (syncedText === null) syncDelta(textareaEl?.value ?? value());
+		setSubmitting(true);
 		lastSendAt = Date.now();
 		inputRequest = null;
 		syncedText = "";
@@ -555,10 +567,12 @@ export function CommandInput(props: CommandInputProps) {
 			textareaEl.value = "";
 			textareaEl.style.height = "auto";
 		}
+		let draftWritten = false;
 		try {
 			// Let the final live delta reach the PTY, then leave the agent's
 			// paste-burst window before pressing Enter.
 			await lastInputWrite;
+			draftWritten = true;
 			await waitForAgentEnterGap(agentType);
 			await retryWrite(() => rpc("write_pty", { sessionId, data: "\r" }));
 			setCodexNotesMode(false);
@@ -570,7 +584,7 @@ export function CommandInput(props: CommandInputProps) {
 			// The PTY still holds the typed line. Keep the composer and the sync
 			// baseline on it, or the next edit is typed onto the stale command.
 			if (!(textareaEl?.value ?? value())) {
-				syncedText = text;
+				syncedText = draftWritten ? text : null;
 				setValue(text);
 				if (textareaEl) {
 					textareaEl.value = text;
@@ -580,6 +594,8 @@ export function CommandInput(props: CommandInputProps) {
 			const msg = err instanceof Error ? err.message : String(err);
 			appLogger.error("network", `Failed to send command after retries: ${msg}`);
 			toastsStore.add("Send failed", `Could not send command: ${msg}`, "error", true);
+		} finally {
+			setSubmitting(false);
 		}
 	}
 

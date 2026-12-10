@@ -205,7 +205,7 @@ mod console {
     // Windows, so `CONOUT$` opens and its hooks post to the parent tab. Unix
     // keeps such hooks inert through the controlling-tty check (#2749-bee7);
     // the Windows equivalent needs a lab capture of the console and handle
-    // inheritance first (stories/artifacts/3335-c85f/manual-checks.md, #2632-97ef).
+    // inheritance first (#2632-97ef).
     #[cfg(windows)]
     pub(super) fn open() -> Option<std::fs::File> {
         std::fs::OpenOptions::new()

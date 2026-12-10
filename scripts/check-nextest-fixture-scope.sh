@@ -27,7 +27,7 @@ run() {
 
 # Catches: a unit test that spawns a bin fixture but is missing from the setup filter.
 consumers="$(cd "$tauri" && grep -rlE 'tuic-(acp|mcp)-fixture' src crates/*/src | LC_ALL=C sort | tr '\n' ' ')"
-[ "$consumers" = "src/acp/oneshot.rs src/acp_chat.rs src/acp_message_actions.rs src/mcp_http/acp_mcp.rs src/mcp_http/mcp_transport_transport_tests.rs src/mcp_proxy/registry.rs src/mcp_proxy/stdio_client.rs src/state.rs src/workflows/run/neutral_model_adapter_tests.rs " ] || {
+[ "$consumers" = "src/acp/oneshot.rs src/acp_chat.rs src/acp_message_actions.rs src/mcp_http/acp_mcp.rs src/mcp_http/acp_routes.rs src/mcp_http/mcp_transport_transport_tests.rs src/mcp_proxy/registry.rs src/mcp_proxy/stdio_client.rs src/state.rs src/workflows/run/neutral_model_adapter_tests.rs " ] || {
   echo "lib unit tests consuming bin fixtures changed: $consumers" >&2
   echo "update the fixture-bins filters in src-tauri/.config/nextest.toml and this list" >&2
   exit 1

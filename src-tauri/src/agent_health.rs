@@ -295,13 +295,15 @@ pub(crate) fn sweep(state: &Arc<AppState>, now: u64, delay: u64) {
     }
 }
 
-/// The real-stop state of one managed child, or `None` while it works, waits on
-/// background work (`agent_state` is then `working`) or has queued input.
+/// The stop state of a managed child. An idle composer with background work
+/// is not a stop, but an explicit dialog or error can still be reported.
+/// Queued input defers all reports.
 fn stop_key(state: &AppState, pty: &str) -> Option<StopKey> {
     let snapshot = state.session_state_with_shell(pty)?;
     let stop = match snapshot.agent_state.as_deref()? {
         "awaiting_input" => "blocked_dialog",
         "error" => "error",
+        "idle" | "completed" if snapshot.background_work => return None,
         "idle" | "completed" => "ended_without_result",
         _ => return None,
     };

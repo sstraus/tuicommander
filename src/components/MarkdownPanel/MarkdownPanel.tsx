@@ -151,11 +151,10 @@ export const MarkdownPanel: Component<MarkdownPanelProps> = (props) => {
 			try {
 				// DEFERRED (2026-06-03) — search_content uses a single global cancel
 				// token, so a simultaneous FileBrowser content search cancels this one
-				// (and vice versa). Harmless in practice (one panel active at a time);
-				// revisit only if both panels are commonly searched at once. The
-				// correlation id below keeps the *results* apart either way, and a
-				// cancelled search still emits its own final batch, so the spinner
-				// below stops even when the other panel wins the token.
+				// (and vice versa). Its results can therefore be incomplete. The
+				// correlation id separates batches; it does not isolate cancellation.
+				// A cancelled search still emits its own final batch, so the spinner
+				// stops even when the other panel wins the token.
 				const unlisten = await fb.searchContent(fsRoot, q, {
 					onBatch: (batch) => {
 						if (cancelled) return;

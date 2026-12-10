@@ -24,6 +24,7 @@ import { LocalMcpPanel } from "../../../components/SettingsPanel/tabs/services/L
 import { settingsExpertStore } from "../../../stores/settingsExpert";
 import { uiStore } from "../../../stores/ui";
 import { rpc } from "../../../transport";
+import { recordedConfig } from "../../fixtures/recordedConfig";
 import { mockInvoke } from "../../mocks/tauri";
 
 const nativeTools = [
@@ -65,6 +66,7 @@ describe("LocalMcpPanel", () => {
 			}
 			if (command === "load_config") {
 				return Promise.resolve({
+					...recordedConfig(),
 					mcp_capabilities: { denied: [], migration_unknown_tools: [] },
 					collapse_tools: false,
 				});

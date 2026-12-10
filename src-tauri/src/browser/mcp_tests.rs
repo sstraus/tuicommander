@@ -49,17 +49,20 @@ async fn an_extension_bound_repository_refuses_what_only_the_embedded_tab_can_do
         .await
         .arm_extension("/repo".into(), "agent".into())
         .await;
-    for action in ["snapshot", "click", "fill", "type", "press", "wait", "back"] {
-        let result = handle(
-            &state,
-            &json!({"action":action,"ref":"e1","url":"http://localhost/"}),
-            &caller("/repo"),
-        )
-        .await;
+    for args in [
+        json!({"action":"snapshot"}),
+        json!({"action":"click","ref":"e1"}),
+        json!({"action":"fill","ref":"e1","value":"example"}),
+        json!({"action":"type","ref":"e1","text":"example"}),
+        json!({"action":"press","ref":"e1","key":"Enter"}),
+        json!({"action":"wait","url":"http://localhost/"}),
+        json!({"action":"back"}),
+    ] {
+        let result = handle(&state, &args, &caller("/repo")).await;
         assert_eq!(
             code(&result),
             "unsupported_on_external_browser",
-            "{action}: {result}"
+            "{args}: {result}"
         );
     }
     // The supported ones reach the extension driver (here: not connected, so a typed error from it).
@@ -90,22 +93,11 @@ async fn results_never_carry_a_stored_secret() {
     assert!(state.secrets.value("other").is_none());
 }
 
-// Catches: the schema advertising an action the dispatcher does not know (or the reverse).
-#[test]
-fn the_schema_lists_exactly_the_dispatched_actions() {
-    let definition = tool_definition();
-    let listed: Vec<&str> = definition["inputSchema"]["properties"]["action"]["enum"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    assert_eq!(listed, ACTIONS.split(", ").collect::<Vec<_>>());
-}
-
 // Catches: a Step 8 action missing from the tool (the whole action set, annotations included).
 #[test]
 fn the_action_set_covers_plan_step_8() {
+    let schema = input_schema();
+    let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
     for action in [
         "tabs",
         "open",
@@ -141,6 +133,6 @@ fn the_action_set_covers_plan_step_8() {
         "annotations",
         "eval",
     ] {
-        assert!(ACTIONS.split(", ").any(|a| a == action), "{action}");
+        assert!(actions.iter().any(|a| a == action), "{action}");
     }
 }

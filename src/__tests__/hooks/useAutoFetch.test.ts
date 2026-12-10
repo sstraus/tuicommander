@@ -38,7 +38,6 @@ describe("useAutoFetch", () => {
 		mockBumpRevision.mockReset();
 		mockBumpGitRevision.mockReset();
 
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		vi.doMock("../../stores/repoSettings", () => ({
 			repoSettingsStore: { getEffective: mockGetEffective },
 		}));

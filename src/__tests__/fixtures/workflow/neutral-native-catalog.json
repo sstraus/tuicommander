@@ -88,7 +88,8 @@
             }
           },
           "outcomes": [
-            "complete"
+            "complete",
+            "exhausted"
           ],
           "required_capabilities": [],
           "execution_policies": [
@@ -272,7 +273,9 @@
           },
           "outcomes": [
             "blocked",
+            "failed",
             "passed",
+            "pending",
             "stale",
             "timeout",
             "unavailable"
@@ -307,6 +310,11 @@
               "body": {
                 "value_type": "string",
                 "required": true,
+                "default": null
+              },
+              "details": {
+                "value_type": "string",
+                "required": false,
                 "default": null
               },
               "event": {
@@ -347,6 +355,7 @@
             }
           },
           "outcomes": [
+            "declined",
             "published",
             "stale"
           ],
@@ -1031,7 +1040,13 @@
           },
           "target": null,
           "config": {
-            "fields": {}
+            "fields": {
+              "timeout_ms": {
+                "value_type": "integer",
+                "required": false,
+                "default": null
+              }
+            }
           },
           "inputs": {
             "fields": {
@@ -1058,7 +1073,9 @@
             }
           },
           "outcomes": [
-            "complete"
+            "complete",
+            "declined",
+            "expired"
           ],
           "required_capabilities": [],
           "execution_policies": [
@@ -1835,12 +1852,57 @@
             }
           },
           "outcomes": [
+            "agent_error",
             "blocked",
             "exit_without_report",
             "failed",
             "idle_without_report",
+            "lost",
+            "needs_input",
             "overall_timeout",
             "ready"
+          ],
+          "required_capabilities": [],
+          "execution_policies": [
+            "native"
+          ]
+        },
+        {
+          "id": {
+            "namespace": "native",
+            "name": "agent.worker.stop",
+            "version": 1
+          },
+          "purpose": "Stop one exact worker attempt from this run and return proof with its retained report",
+          "handler": {
+            "name": "native.agent.worker.stop",
+            "version": 1
+          },
+          "target": null,
+          "config": {
+            "fields": {}
+          },
+          "inputs": {
+            "fields": {
+              "attempt": {
+                "value_type": "string",
+                "required": true,
+                "default": null
+              }
+            }
+          },
+          "subject": null,
+          "outputs": {
+            "fields": {
+              "receipt": {
+                "value_type": "object",
+                "required": true,
+                "default": null
+              }
+            }
+          },
+          "outcomes": [
+            "stopped"
           ],
           "required_capabilities": [],
           "execution_policies": [
@@ -3097,6 +3159,59 @@
           "handler": {
             "name": "native.story.cohort.created",
             "version": 1
+          },
+          "target": null,
+          "config": {
+            "fields": {}
+          },
+          "inputs": {
+            "fields": {
+              "request": {
+                "value_type": "object",
+                "required": true,
+                "default": null
+              }
+            }
+          },
+          "subject": {
+            "required": true,
+            "fields": {
+              "fields": {
+                "workspace": {
+                  "value_type": "workspace_reference",
+                  "required": true,
+                  "default": null
+                }
+              }
+            }
+          },
+          "outputs": {
+            "fields": {
+              "receipt": {
+                "value_type": "object",
+                "required": true,
+                "default": null
+              }
+            }
+          },
+          "outcomes": [
+            "ok"
+          ],
+          "required_capabilities": [],
+          "execution_policies": [
+            "native"
+          ]
+        },
+        {
+          "id": {
+            "namespace": "native",
+            "name": "story.cohort.created",
+            "version": 2
+          },
+          "purpose": "Return the created story cohort in order, with compact member items",
+          "handler": {
+            "name": "native.story.cohort.created",
+            "version": 2
           },
           "target": null,
           "config": {

@@ -1,0 +1,28 @@
+{
+	"backend_status": {
+		"type": "backend_status",
+		"value": {
+			"backend": "native",
+			"label": "TUIC native",
+			"provenance": "automatic",
+			"reason": "Plans and stories are stored in TUICommander.",
+			"availability": "available",
+			"installation": null,
+			"version": null,
+			"error": null,
+			"generation": null
+		}
+	},
+	"list_plans": { "type": "plans", "value": [] },
+	"create_plan": {
+		"type": "plan",
+		"value": {
+			"revision": 1,
+			"archived": false,
+			"id": "01a00000-0000-7000-8000-000000000001",
+			"project": "/repo",
+			"title": "Recorded plan",
+			"source": "plan.md"
+		}
+	}
+}

@@ -60,8 +60,9 @@ beforeAll(async () => {
 	]);
 }, 60_000);
 
-afterEach(() => {
+afterEach(async () => {
 	cleanup();
+	await vi.dynamicImportSettled();
 	vi.unstubAllGlobals();
 	vi.restoreAllMocks();
 	setHostError(null);

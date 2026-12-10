@@ -383,7 +383,7 @@ describe("usePty", () => {
 	});
 
 	describe("listActiveSessions()", () => {
-		it("returns active sessions from invoke", async () => {
+		it("passes through both populated and empty active-session lists from the backend", async () => {
 			const sessions = [
 				{
 					session_id: "uuid-1",
@@ -402,12 +402,9 @@ describe("usePty", () => {
 			const result = await pty.listActiveSessions();
 			expect(result).toEqual(sessions);
 			expect(mockInvoke).toHaveBeenCalledWith("list_active_sessions");
-		});
 
-		it("returns empty array when no sessions exist", async () => {
 			mockInvoke.mockResolvedValueOnce([]);
-			const result = await pty.listActiveSessions();
-			expect(result).toEqual([]);
+			await expect(pty.listActiveSessions()).resolves.toEqual([]);
 		});
 	});
 });

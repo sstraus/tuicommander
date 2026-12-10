@@ -461,10 +461,10 @@ describe("useKeyboardShortcuts", () => {
 			expect(terminalsStore.get(id)?.answersOnly).toBe(false);
 		});
 
-		it("Cmd+Alt+A does nothing when AI chat is disabled", () => {
+		it("Cmd+Alt+A opens AI chat even when experimental features are disabled", () => {
 			settingsStore.setExperimentalFeaturesEnabled(false);
 			fireKeydown("å", { metaKey: true, altKey: true, code: "KeyA" });
-			expect(handlers.toggleAiChatPanel).not.toHaveBeenCalled();
+			expect(handlers.toggleAiChatPanel).toHaveBeenCalledTimes(1);
 		});
 
 		it("Cmd+E toggles file browser panel", () => {

@@ -1114,6 +1114,27 @@ describe("AIChatPanel: transcript actions", () => {
 		expect(mockOpenFile).toHaveBeenCalledWith("/repo/tuicommander/src/main.ts");
 	});
 
+	// Catches: an unregistered chat workspace hides result-file actions on desktop.
+	it("offers result file actions for the attached chat workspace", async () => {
+		const path = `${CHAT_ROOT}/proof.pdf`;
+		const original = vi.mocked(invoke).getMockImplementation()!;
+		vi.mocked(invoke).mockImplementation(async (command, args, connection) => {
+			if (command === "stat_path" && (args as { path?: string }).path === path)
+				return { exists: true, is_dir: false, size: 12234 };
+			return original(command, args, connection);
+		});
+		const view = await renderPanel();
+		feed({
+			kind: "sessionUpdate",
+			update: {
+				sessionUpdate: "agent_message_chunk",
+				content: { type: "text", text: `W215 PDF proof\n\n\`\`\`chat-file\n${path}\n\`\`\`` },
+			},
+		});
+		expect(await view.findByRole("button", { name: /^Open$/ })).toBeVisible();
+		expect(view.getByRole("button", { name: /Save as/ })).toBeVisible();
+	});
+
 	// Catches: a card rendered as plain assistant text, with no button.
 	it("renders a notice update as a card with its action, and opens the result file from it", async () => {
 		vi.mocked(invoke).mockImplementation(async (command) => {
@@ -1924,7 +1945,9 @@ describe("AIChatPanel: parallel tabs", () => {
 		expect(goal?.textContent).toContain("Verify the fixture artifact");
 		expect(goal?.textContent).toContain("goal check returned an invalid verdict");
 		expect(goal?.textContent).not.toContain("Check the artifact");
-		expect(container.querySelector("li")?.textContent).toContain("Check the artifact");
+		expect([...container.querySelectorAll("li")].some((item) => item.textContent?.includes("Check the artifact"))).toBe(
+			true,
+		);
 		const goalButton = [...container.querySelectorAll("button")].find(
 			(button) => button.textContent?.trim() === "Hide goal",
 		)!;
@@ -2567,6 +2590,28 @@ describe("AIChatPanel: parallel tabs", () => {
 		expect(container.querySelector('[role="tablist"]')).toBeNull();
 	});
 
+	// Catches: an acknowledged pending pause still looking like ordinary generation.
+	it("labels a pending pause until the running tool reaches the paused boundary", async () => {
+		const { container } = await renderPanel();
+		acpStore.applySnapshot(
+			snapshot({
+				attachments: [
+					attachment({
+						state: "pause_pending",
+						activeTurn: { turnId: "turn-1", state: "running", stopReason: null, usage: null },
+						activity: { state: "busy", humanWaits: [], tools: [], children: [], interrupted: false, revision: 1 },
+					}),
+				],
+			}),
+		);
+		await settle();
+		expect(container.textContent).toContain("Pause pending…");
+		acpStore.applySnapshot(snapshot({ attachments: [attachment({ state: "paused" })] }));
+		await settle();
+		expect(container.textContent).not.toContain("Pause pending…");
+		expect(container.querySelector('button[aria-label="Resume the turn"]')).not.toBeNull();
+	});
+
 	it("Escape stops from composer and transcript without clearing drafts — catches missing Escape stop", async () => {
 		const { container } = await renderPanel();
 		await typeAndSend(container, "Start work");
@@ -2835,6 +2880,93 @@ describe("AIChatPanel: parallel tabs", () => {
 		expect(client.disconnect).not.toHaveBeenCalled();
 	});
 
+	// Catches: closing a running tab leaving its tool alive, blocking tab removal, or stopping another tab.
+	it("closes a running tab immediately and cancels only its owning conversation", async () => {
+		restoreTabs();
+		const { container } = await renderPanel();
+		await settle();
+		const otherConnection = "background-connection";
+		acpStore.applySnapshot(
+			snapshot({
+				connectionId: otherConnection,
+				attachments: [
+					attachment({
+						sessionId: SECOND_SESSION,
+						state: "prompting",
+						activeTurn: { turnId: "background-turn", state: "running", stopReason: null, usage: null },
+					}),
+				],
+			}),
+		);
+		let release!: () => void;
+		client.cancel.mockImplementationOnce(() => new Promise<void>((resolve) => (release = resolve)));
+		container.querySelector<HTMLButtonElement>(`button[aria-label="Close chat tab ${SECOND_SESSION}"]`)!.click();
+		await settle();
+		expect(container.querySelector(`button[data-chat-session="${SECOND_SESSION}"]`)).toBeNull();
+		expect(client.cancel).toHaveBeenCalledExactlyOnceWith(otherConnection, SECOND_SESSION);
+		expect(client.disconnect).not.toHaveBeenCalled();
+		expect(client.closeSession).not.toHaveBeenCalled();
+		expect(aiChatTabs.active("global")).toBe(SESSION);
+		release();
+		await settle();
+		expect(container.querySelector("[role=alert]")).toBeNull();
+	});
+
+	// Catches: a cancellation failure disappearing after close selects the remaining tab.
+	it("reports a failed cancellation after closing a running tab", async () => {
+		restoreTabs();
+		client.loadSession.mockImplementation(async (_id, session) => {
+			await openSession(session);
+		});
+		const { container } = await renderPanel();
+		await settle();
+		feed({ kind: "turnStarted" }, SESSION, "closing-turn");
+		let rejectCancel!: (failure: Error) => void;
+		client.cancel.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => (rejectCancel = reject)));
+		container.querySelector<HTMLButtonElement>(`button[aria-label="Close chat tab ${SESSION}"]`)!.click();
+		await settle();
+		expect(container.querySelector(`button[data-chat-session="${SESSION}"]`)).toBeNull();
+		expect(aiChatTabs.active("global")).toBe(SECOND_SESSION);
+		rejectCancel(new Error("Cancellation transport unavailable"));
+		await settle();
+		expect(toastsStore.toasts.at(-1)).toMatchObject({
+			title: "Could not stop the closed conversation",
+			message: expect.stringContaining("Cancellation transport unavailable"),
+			level: "error",
+		});
+		expect(toastsStore.toasts.at(-1)?.message).toContain(SESSION);
+		expect(toastsStore.toasts.at(-1)?.message).toContain("may still be running");
+		expect(client.cancel).toHaveBeenCalledExactlyOnceWith(CONNECTION, SESSION);
+		expect(client.disconnect).not.toHaveBeenCalled();
+	});
+
+	// Catches: close losing a dispatched prompt before its turnStarted journal event arrives.
+	it("cancels a closing tab after its pending send dispatches before turnStarted", async () => {
+		restoreTabs();
+		client.loadSession.mockImplementation(async (_id, session) => {
+			await openSession(session);
+		});
+		const { container } = await renderPanel();
+		await settle();
+		let admit!: (turn: string) => void;
+		client.prompt.mockImplementationOnce(() => new Promise<string>((resolve) => (admit = resolve)));
+		await typeAndSend(container, "Start the closing turn");
+		expect(client.prompt).toHaveBeenCalledTimes(1);
+		expect(acpStore.attachment(CONNECTION, SESSION)?.activeTurn).toBeNull();
+		container.querySelector<HTMLButtonElement>(`button[aria-label="Close chat tab ${SESSION}"]`)!.click();
+		await settle();
+		expect(container.querySelector(`button[data-chat-session="${SESSION}"]`)).toBeNull();
+		expect(aiChatTabs.active("global")).toBe(SECOND_SESSION);
+		// Cancellation must follow dispatch admission, not race ahead of the prompt IPC.
+		expect(client.cancel).not.toHaveBeenCalled();
+		admit("closing-turn");
+		await settle();
+		expect(acpStore.attachment(CONNECTION, SESSION)?.activeTurn).toBeNull();
+		expect(client.cancel).toHaveBeenCalledExactlyOnceWith(CONNECTION, SESSION);
+		expect(client.disconnect).not.toHaveBeenCalled();
+		expect(client.closeSession).not.toHaveBeenCalled();
+	});
+
 	it("restores both tabs and their transcripts after the panel mounts in a new document", async () => {
 		client.newSession
 			.mockImplementationOnce(() => openSession(SESSION))
@@ -2959,8 +3091,8 @@ describe("AIChatPanel: transcript keyboard", () => {
 });
 
 describe("AIChatPanel: without a configured binary", () => {
-	// Catches: detection is available but a fresh AI Chat still requires a manual path choice.
-	it("offers a detected ego path and configures it only after confirmation", async () => {
+	// Catches: a detected path makes Configure ego attempt an owner-only save instead of opening setup.
+	it("opens ego setup without saving a detected executable", async () => {
 		settings.egoExecutable = "";
 		const original = vi.mocked(invoke).getMockImplementation()!;
 		vi.mocked(invoke).mockImplementation(async (command, args) =>
@@ -2968,21 +3100,42 @@ describe("AIChatPanel: without a configured binary", () => {
 				? { ego: { path: "/detected/bin/ego", version: null } }
 				: original(command, args),
 		);
-		const view = renderIdlePanel();
+		const opened = vi.fn();
+		const view = render(() => (
+			<AIChatPanel visible={true} repoPath={ROOT} onClose={() => {}} onOpenSettings={opened} />
+		));
 		await vi.waitFor(() => expect(view.container.textContent).toContain("/detected/bin/ego"));
 		expect(settings.egoExecutable).toBe("");
 		expect(client.connect).not.toHaveBeenCalled();
-		view.getByRole("button", { name: "Use this" }).click();
+		view.getByRole("button", { name: "Configure ego" }).click();
+		expect(settings.egoExecutable).toBe("");
+		expect(opened).toHaveBeenCalledWith("general", "settings-ego");
+		await settle();
+	});
+
+	// Catches: a newcomer with ego installed is never offered the detected path before a first reply,
+	// so the only route to a working chat is a file picker into a hidden directory.
+	it("lets a newcomer select the detected executable in one step", async () => {
+		settings.egoExecutable = "";
+		const original = vi.mocked(invoke).getMockImplementation()!;
+		vi.mocked(invoke).mockImplementation(async (command, args) =>
+			command === "detect_all_agent_binaries"
+				? { ego: { path: "/detected/bin/ego", version: null } }
+				: original(command, args),
+		);
+		const view = render(() => <AIChatPanel visible={true} repoPath={ROOT} onClose={() => {}} />);
+		const use = await vi.waitFor(() => view.getByRole("button", { name: "Use this" }));
+		expect(settings.egoExecutable).toBe("");
+		use.click();
 		expect(settings.egoExecutable).toBe("/detected/bin/ego");
 		await settle();
-		expect(view.queryByRole("button", { name: "Use this" })).toBeNull();
 	});
 
 	// Catches: an existing user choice is overwritten by a later detection result.
 	it("does not offer detection over an explicitly configured path", async () => {
 		const view = renderIdlePanel();
 		await settle();
-		expect(view.queryByRole("button", { name: "Use this" })).toBeNull();
+		expect(view.queryByText("/detected/bin/ego")).toBeNull();
 		expect(settings.egoExecutable).toBe("/usr/local/bin/ego");
 		expect(invoke).not.toHaveBeenCalledWith("detect_all_agent_binaries", expect.anything());
 	});
@@ -2995,7 +3148,7 @@ describe("AIChatPanel: without a configured binary", () => {
 		const { container, getByRole } = renderIdlePanel();
 		await settle();
 
-		expect(container.textContent).toContain("AI Chat is inactive because the ego executable is not configured");
+		expect(getByRole("region", { name: "Set up AI Chat" }).textContent).toContain("Configure ego on the host");
 		expect(container.textContent).not.toContain("Select it in Settings");
 		expect(getByRole("button", { name: "Configure ego" })).not.toBeNull();
 		expect(client.connect).not.toHaveBeenCalled();
@@ -3041,6 +3194,10 @@ describe("AIChatPanel: without a configured binary", () => {
 
 	// Catches: setup completion leaves the inactive panel stuck until TUIC restarts.
 	it("activates the composer immediately after configuring ego", async () => {
+		const original = vi.mocked(invoke).getMockImplementation()!;
+		vi.mocked(invoke).mockImplementation(async (command, args) =>
+			command === "ego_providers" ? { providers: [], defaultModel: null } : original(command, args),
+		);
 		settings.egoExecutable = "";
 		const view = renderIdlePanel();
 		await settle();
@@ -3269,36 +3426,48 @@ describe("AIChatPanel: a turn", () => {
 			"Una decisione aperta",
 			"Nuova richiesta",
 		]);
-		(choices[1] as HTMLButtonElement).click();
+		expect(choices.every((button) => (button as HTMLButtonElement).disabled)).toBe(true);
+		feed({
+			kind: "sessionUpdate",
+			update: {
+				sessionUpdate: "agent_message",
+				messageId: "offer-message",
+				content: [
+					{
+						type: "text",
+						text: "Scegli il prossimo passo.\nsuggest: [ Stato lavori | Una decisione aperta | Nuova richiesta ]",
+					},
+				],
+			},
+		});
 		await settle();
-		expect(client.prompt).toHaveBeenCalledWith(
+		const choice = container.querySelectorAll<HTMLButtonElement>('[aria-label="Suggested replies"] button')[1];
+		expect(choice.disabled).toBe(false);
+		choice.click();
+		await settle();
+		expect(client.prompt).toHaveBeenCalledExactlyOnceWith(
 			CONNECTION,
 			SESSION,
 			"Una decisione aperta",
 			[],
 			ROOT,
 			[],
-			expect.any(String),
+			null,
+			{ offerId: "offer-message", source: "desktop" },
 		);
-		const bubbles = () => [...container.querySelectorAll(".userMsg")];
-		expect(bubbles()).toHaveLength(1);
-		expect(bubbles()[0]).toHaveAttribute("data-delivery", "sending");
-		feed({ kind: "promptSent", text: "Una decisione aperta" });
 		feed({
-			kind: "sessionUpdate",
-			update: {
-				sessionUpdate: "user_message",
-				messageId: "suggested-reply",
-				content: [{ type: "text", text: "Una decisione aperta" }],
+			kind: "promptAccepted",
+			messageId: "suggested-reply",
+			suggestedReply: {
+				offerId: "offer-message",
+				text: "Una decisione aperta",
+				source: "desktop",
+				at: "2026-12-08T16:03:10Z",
 			},
 		});
-		// The echo must not create another bubble or confirm a suggestion by text.
-		expect(bubbles()).toHaveLength(1);
-		expect(bubbles()[0]).toHaveAttribute("data-delivery", "sending");
-		feed({ kind: "promptAccepted", messageId: "suggested-reply", idempotencyKey: client.prompt.mock.lastCall![6] });
 		await settle();
-		expect(bubbles().map((message) => message.textContent?.replace("Copy", ""))).toEqual(["Una decisione aperta"]);
-		expect(container.textContent).not.toContain("Sending…");
+		expect(container.textContent).toContain("Chosen: Una decisione aperta · from desktop");
+		expect(container.querySelector('[aria-label="Suggested replies"]')).toBeNull();
 	});
 
 	// Catches: an inline token at the end of the answer remaining visible as raw text.
@@ -3509,7 +3678,7 @@ describe("AIChatPanel: a turn", () => {
 		);
 	});
 
-	// Catches: a busy image draft being refused or held back instead of joining the running turn at once.
+	// Catches: a busy image draft losing its target turn and becoming an ordinary queued prompt.
 	it("sends a busy image draft at once through Steer", async () => {
 		supportsImages = true;
 		const { container } = await renderPanel();
@@ -3542,6 +3711,8 @@ describe("AIChatPanel: a turn", () => {
 			ROOT,
 			[],
 			expect.any(String),
+			undefined,
+			"active-turn",
 		);
 	});
 
@@ -6079,7 +6250,7 @@ describe("desktop composer icon controls", () => {
 		await settle();
 		expect(view.queryByRole("button", { name: "Queue" })).toBeNull();
 		const queue = view.getByRole("button", { name: "Steer" }) as HTMLButtonElement;
-		expect(queue.title).toBe("Steer the current turn: the agent takes it at its next safe point");
+		expect(queue.title).toBe("Stop the current turn and send this correction once");
 		expect(queue.disabled).toBe(true);
 		expect(queue.textContent).toContain("Steer");
 		const park = view.getByRole("button", { name: "Park draft" }) as HTMLButtonElement;
@@ -6092,7 +6263,17 @@ describe("desktop composer icon controls", () => {
 		expect(park.disabled).toBe(false);
 		queue.click();
 		await settle();
-		expect(client.prompt).toHaveBeenCalledWith(CONNECTION, SESSION, "Steer this", [], ROOT, [], expect.any(String));
+		expect(client.prompt).toHaveBeenCalledWith(
+			CONNECTION,
+			SESSION,
+			"Steer this",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+			undefined,
+			"running",
+		);
 	});
 });
 
@@ -6314,6 +6495,8 @@ it("mobile plus Chat stages a captured image and steers the running turn through
 		ROOT,
 		[],
 		expect.any(String),
+		undefined,
+		"running",
 	);
 	expect(view.queryByAltText("Pasted image")).toBeNull();
 });
@@ -7149,6 +7332,114 @@ describe("AI Chat automatic connection boundaries", () => {
 	});
 });
 
+// Catches: bootstrap or a later shared-selection refresh revokes the exact request link.
+it("keeps an explicit request link through shared chat selection refreshes", async () => {
+	let resolveSelection!: (value: { workspace: string; sessionId: string }) => void;
+	const ownerRead = new Promise<{ workspace: string; sessionId: string }>((resolve) => {
+		resolveSelection = resolve;
+	});
+	const originalInvoke = vi.mocked(invoke).getMockImplementation()!;
+	vi.mocked(invoke).mockImplementation(async (command, args) => {
+		if (command === "ai_chat_selection") return ownerRead;
+		return originalInvoke(command, args);
+	});
+	client.loadSession.mockImplementation(async (_id, session) => {
+		acpStore.applySnapshot(snapshot({ attachments: [attachment({ sessionId: session })] }));
+	});
+	let cleanup = () => {};
+	const chat = createRoot((dispose) => {
+		cleanup = dispose;
+		return createAcpChat(
+			() => ROOT,
+			() => true,
+			client,
+		);
+	});
+	try {
+		const open = chat.selectLinkedSession(SECOND_SESSION);
+		resolveSelection({ workspace: CHAT_ROOT, sessionId: SESSION });
+		await open;
+		expect(chat.sessionId()).toBe(SECOND_SESSION);
+		expect(chat.phase()).toBe("live");
+		const [, options] = vi
+			.mocked(subscribeEvents)
+			.mock.calls.find(([handlers]) => "ai-chat-selection-changed" in handlers)!;
+		options?.onResync?.("reconnect");
+		await settle();
+		expect(chat.sessionId()).toBe(SECOND_SESSION);
+		expect(chat.phase()).toBe("live");
+		expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "select_ai_chat_conversation")).toBe(false);
+	} finally {
+		cleanup();
+	}
+});
+
+// Catches: a matching owner refresh revokes an in-flight custom attachment and leaves the linked request disconnected.
+it("keeps a linked custom conversation attached through a matching owner refresh", async () => {
+	const launch = {
+		executable: "/opt/observer/ego",
+		profile: "coordinator",
+		workspace: "/srv/observer",
+		peerId: "observer-peer",
+	};
+	let selected = SESSION;
+	aiChatTabs.add("global", SECOND_SESSION);
+	const originalInvoke = vi.mocked(invoke).getMockImplementation()!;
+	vi.mocked(invoke).mockImplementation(async (command, args) => {
+		if (command === "ai_chat_selection") return { workspace: CHAT_ROOT, sessionId: selected };
+		if (command === "load_config") return recordedConfig({ ai_chat_launches: { [SECOND_SESSION]: launch } });
+		return originalInvoke(command, args);
+	});
+	let finish!: () => void;
+	client.openConversation.mockImplementation(
+		() =>
+			new Promise((resolve) => {
+				finish = () => {
+					const connection = snapshot({ attachments: [attachment({ sessionId: SECOND_SESSION })] });
+					acpStore.applySnapshot(connection);
+					acpStore.markStreaming(CONNECTION);
+					resolve({ connection, sessionId: SECOND_SESSION, launch });
+				};
+			}),
+	);
+	let cleanup = () => {};
+	const chat = createRoot((dispose) => {
+		cleanup = dispose;
+		return createAcpChat(
+			() => ROOT,
+			() => false,
+			client,
+		);
+	});
+	try {
+		const opening = chat.selectLinkedSession(SECOND_SESSION);
+		await settle();
+		expect(finish).toBeTypeOf("function");
+		selected = SECOND_SESSION;
+		const [, options] = vi
+			.mocked(subscribeEvents)
+			.mock.calls.find(([handlers]) => "ai-chat-selection-changed" in handlers)!;
+		options?.onResync?.("reconnect");
+		await settle();
+		finish();
+		await opening;
+		expect(chat.phase()).toBe("live");
+		await chat.send("Continue after the matching refresh");
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			CONNECTION,
+			SECOND_SESSION,
+			"Continue after the matching refresh",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
+		expect(client.openConversation).toHaveBeenCalledTimes(1);
+	} finally {
+		cleanup();
+	}
+});
+
 // Catches: a phone selection updates saved metadata but leaves desktop attached to the old transcript.
 it("follows shared selection events and reconnect without republishing the adopted session", async () => {
 	const view = await renderPanel();
@@ -7236,6 +7527,108 @@ it("leaves starting when a shared-selection resync arrives during the conversati
 	expect(client.prompt).toHaveBeenLastCalledWith(CONNECTION, SESSION, "after resume", [], ROOT, [], expect.any(String));
 });
 
+// Catches: a resync reuses a revoked configured-conversation open, leaving cached replies without a live controller.
+it("binds a configured conversation after a same-session resync during open", async () => {
+	const launch = { executable: "/opt/ego", workspace: CHAT_ROOT };
+	vi.mocked(invoke).mockImplementation(async (command) => {
+		if (command === "ai_chat_selection") return { workspace: CHAT_ROOT, sessionId: SESSION };
+		if (command === "load_config") return recordedConfig({ ai_chat_launches: { [SESSION]: launch } });
+		if (command === "acp_workspace_root") return CHAT_ROOT;
+		return undefined;
+	});
+	const opens: (() => void)[] = [];
+	client.openConversation.mockImplementation(
+		() =>
+			new Promise((resolve) => {
+				opens.push(() => {
+					const connection = snapshot({ attachments: [attachment()] });
+					acpStore.applySnapshot(connection);
+					acpStore.markStreaming(CONNECTION);
+					resolve({ connection, sessionId: SESSION, launch });
+				});
+			}),
+	);
+	const view = renderIdlePanel();
+	await settle();
+	expect(opens).toHaveLength(1);
+	const [, options] = vi
+		.mocked(subscribeEvents)
+		.mock.calls.find(([handlers]) => "ai-chat-selection-changed" in handlers)!;
+	options?.onResync?.("reconnect");
+	await settle();
+	for (const finish of opens.splice(0)) finish();
+	await settle();
+	expect(view.container.textContent).not.toContain("Model: pending");
+	expect(view.container.textContent).not.toContain("Conversation disconnected");
+	await typeAndSend(view.container, "after configured resume");
+	expect(client.prompt).toHaveBeenLastCalledWith(
+		CONNECTION,
+		SESSION,
+		"after configured resume",
+		[],
+		ROOT,
+		[],
+		expect.any(String),
+	);
+});
+
+// Catches: New conversation revokes an open, but reselecting it reuses that promise and loses the user's selection.
+it("keeps a reselected configured conversation while a new conversation opens", async () => {
+	const launch = { executable: "/opt/ego", workspace: CHAT_ROOT };
+	vi.mocked(invoke).mockImplementation(async (command) => {
+		if (command === "ai_chat_selection") return { workspace: CHAT_ROOT, sessionId: SESSION };
+		if (command === "load_config") return recordedConfig({ ai_chat_launches: { [SESSION]: launch } });
+		if (command === "acp_workspace_root") return CHAT_ROOT;
+		return undefined;
+	});
+	const opens: (() => void)[] = [];
+	client.openConversation.mockImplementation(
+		(request) =>
+			new Promise((resolve) => {
+				opens.push(() => {
+					const sessionId = request.sessionId ?? SECOND_SESSION;
+					const connection = snapshot({ attachments: [attachment(), attachment({ sessionId: SECOND_SESSION })] });
+					acpStore.applySnapshot(connection);
+					acpStore.markStreaming(CONNECTION);
+					resolve({ connection, sessionId, launch });
+				});
+			}),
+	);
+	let dispose!: () => void;
+	const chat = createRoot((cleanup) => {
+		dispose = cleanup;
+		return createAcpChat(
+			() => ROOT,
+			() => true,
+			client,
+		);
+	});
+	try {
+		await settle();
+		expect(opens).toHaveLength(1);
+		const starting = chat.startSession({ workspace: CHAT_ROOT });
+		await settle();
+		const selecting = chat.selectSession(SESSION);
+		await settle();
+		for (const finish of opens.splice(0)) finish();
+		await Promise.all([starting, selecting]);
+		await settle();
+		expect(chat.sessionId()).toBe(SESSION);
+		await chat.send("keep the selected conversation");
+		expect(client.prompt).toHaveBeenLastCalledWith(
+			CONNECTION,
+			SESSION,
+			"keep the selected conversation",
+			[],
+			ROOT,
+			[],
+			expect.any(String),
+		);
+	} finally {
+		dispose();
+	}
+});
+
 // Catches: a selection that arrives during a cold launch reuses the revoked launch, which never clears "starting".
 it("leaves starting when a shared selection arrives during a cold launch", async () => {
 	let selected: string | null = null;
@@ -7285,6 +7678,97 @@ it("leaves starting when a shared selection arrives during a cold launch", async
 });
 
 describe("AIChatPanel: local sending receipts", () => {
+	it("resends a refused steering replacement once without cancelling the settled turn again", async () => {
+		// Catches Resend retaining steerTurnId after the original turn was cancelled.
+		const view = await renderPanel();
+		const turnId = "cancelled-turn";
+		acpStore.applySnapshot(
+			snapshot({
+				attachments: [
+					attachment({
+						state: "prompting",
+						activeTurn: { turnId, state: "running", stopReason: null, usage: null },
+					}),
+				],
+			}),
+		);
+		const text = "Replace this turn";
+		client.prompt.mockResolvedValue(turnId);
+		await typeAndSend(view.container, text);
+		const first = client.prompt.mock.lastCall!;
+		expect(first[8]).toBe(turnId);
+		const key = first[6];
+		feed({ kind: "turnSettled", stopReason: "cancelled", usage: null }, SESSION, turnId);
+		feed({ kind: "promptRefused", idempotencyKey: key, code: -32800, message: "Replacement refused" }, SESSION, turnId);
+		acpStore.applySnapshot(snapshot({ attachments: [attachment()] }));
+		await settle();
+		view.getByRole("button", { name: `Resend ${text}` }).click();
+		await settle();
+		expect(client.prompt).toHaveBeenCalledTimes(2);
+		expect(client.prompt.mock.lastCall).toEqual(first.slice(0, 7));
+		feed(
+			{ kind: "promptAccepted", idempotencyKey: key, messageId: "replacement-message", duringTurn: false },
+			SESSION,
+			"replacement-turn",
+		);
+		await settle();
+		expect(view.queryByRole("button", { name: `Resend ${text}` })).toBeNull();
+		expect(client.prompt).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps a correction receipt through Stop, keyed resend, and the transcript echo", async () => {
+		const { container } = await renderPanel();
+		const turnId = "active-turn";
+		const correction = "Use the correct branch instead";
+		const running = attachment({
+			state: "prompting",
+			activeTurn: { turnId, state: "running", stopReason: null, usage: null },
+		});
+		acpStore.applySnapshot(snapshot({ attachments: [running] }));
+		client.prompt.mockResolvedValue(turnId);
+		await typeAndSend(container, correction);
+		const transcript = container.querySelector('[aria-label="Chat transcript"]')!;
+		expect(transcript.textContent).toContain("Queued");
+		expect(transcript.textContent).not.toContain("Delivered in this turn");
+		const textarea = container.querySelector("textarea")!;
+		textarea.value = "Unsent follow-up";
+		textarea.dispatchEvent(new Event("input", { bubbles: true }));
+		container.querySelector<HTMLButtonElement>('button[title="Stop"]')!.click();
+		acpStore.applySnapshot(snapshot({ attachments: [{ ...running, state: "cancelling" }] }));
+		await settle();
+		expect(container.textContent).toContain("Mid-turn delivery is unavailable");
+		expect(textarea.value).toBe("Unsent follow-up");
+		const key = client.prompt.mock.lastCall![6];
+		feed({ kind: "promptRefused", idempotencyKey: key, code: -32800, message: "Request cancelled" }, SESSION, turnId);
+		acpStore.applySnapshot(snapshot({ attachments: [attachment()] }));
+		await settle();
+		expect(transcript.textContent).toContain("Not delivered");
+		const resend = transcript.querySelector<HTMLButtonElement>(`button[aria-label="Resend ${correction}"]`)!;
+		resend.click();
+		resend.click();
+		await settle();
+		expect(client.prompt).toHaveBeenCalledTimes(2);
+		expect(client.prompt.mock.lastCall![6]).toBe(key);
+		expect(textarea.value).toBe("Unsent follow-up");
+		feed({ kind: "promptAccepted", messageId: "corrected", idempotencyKey: key, duringTurn: true }, SESSION, turnId);
+		feed(
+			{
+				kind: "sessionUpdate",
+				update: {
+					sessionUpdate: "user_message",
+					messageId: "corrected",
+					content: [{ type: "text", text: correction }],
+				},
+			},
+			SESSION,
+			turnId,
+		);
+		await settle();
+		expect(transcript.textContent).toContain("Delivered in this turn");
+		expect(transcript.textContent!.split(correction)).toHaveLength(2);
+		expect(transcript.querySelector(`button[aria-label="Resend ${correction}"]`)).toBeNull();
+	});
+
 	it("keeps Sending after dispatch until the matching admission arrives — catches the immediate delivery false alarm", async () => {
 		const { container } = await renderPanel();
 		client.prompt.mockResolvedValueOnce("shared-turn");
@@ -7420,7 +7904,7 @@ describe("AIChatPanel: local sending receipts", () => {
 		);
 		await typeAndSend(container, "visible while sending");
 		expect(container.querySelector('[data-delivery]:not([data-delivery="confirmed"])')?.textContent).toContain(
-			"Sending…",
+			"Queued",
 		);
 		expect(transcript.textContent?.split("visible while sending")).toHaveLength(2);
 		expect(transcript.scrollTop).toBe(900);

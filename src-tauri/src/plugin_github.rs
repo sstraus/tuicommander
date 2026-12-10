@@ -86,6 +86,7 @@ pub(crate) async fn execute(
         crate::accounts::github_account(&record).ok_or("Selected account is not GitHub")?;
     // Never resolve a local repository or fall back to its default account.
     let api = RepoApi {
+        workflow_run: None,
         state,
         account,
         token,

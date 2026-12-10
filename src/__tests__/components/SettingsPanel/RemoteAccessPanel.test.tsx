@@ -28,6 +28,7 @@ import { toastsStore } from "../../../stores/toasts";
 import { uiStore } from "../../../stores/ui";
 import { rpc } from "../../../transport";
 import { updateAppConfig } from "../../../utils/updateAppConfig";
+import { recordedConfig } from "../../fixtures/recordedConfig";
 import { mockInvoke } from "../../mocks/tauri";
 
 vi.mock("qrcode", () => ({ default: { toDataURL: vi.fn().mockResolvedValue("data:image/png;base64,AA==") } }));
@@ -51,13 +52,7 @@ describe("RemoteAccessPanel", () => {
 				return Promise.resolve({ enabled: false, connected: false, url: "", session_id: "" });
 			}
 			if (command === "load_config") {
-				return Promise.resolve({
-					services: {
-						server: { enabled: false, port: 9876, ipv6_enabled: false },
-						auth: { username: "", password_hash: "", session_token_duration_secs: 86400, lan_auth_bypass: false },
-						relay: { enabled: false, url: "", session_id: "" },
-					},
-				});
+				return Promise.resolve(recordedConfig());
 			}
 			if (command === "get_local_ips") return Promise.resolve([]);
 			if (command === "get_tailscale_status") return Promise.resolve({ state: "NotInstalled" });

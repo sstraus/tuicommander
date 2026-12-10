@@ -3,6 +3,7 @@ import claudeLongInput from "../../../src-tauri/src/fixtures/agent_prompts/claud
 import { resetPlatformCache } from "../../platform";
 import {
 	AGENT_ENTER_GAP_MS,
+	agentInputPayload,
 	containsShellMetacharacters,
 	sendCommand,
 	shouldAutoSubmitSuggestion,
@@ -37,6 +38,14 @@ function setPlatform(value: string) {
 	});
 	resetPlatformCache();
 }
+
+// Catches: an astral character using two UTF-16 units and triggering a paste early.
+it("uses Unicode code points for the Codex paste threshold", () => {
+	const atLimit = "😀".repeat(500);
+	expect(agentInputPayload(atLimit, "codex")).toBe(atLimit);
+	const aboveLimit = `${atLimit}a`;
+	expect(agentInputPayload(aboveLimit, "codex")).toBe(`\x1b[200~${aboveLimit}\x1b[201~`);
+});
 
 describe("sendCommand", () => {
 	const originalPlatform = navigator.platform;
@@ -186,6 +195,16 @@ describe("sendCommand", () => {
 	 * wake left in the composer at a 200ms gap, live on 0.159.0. A bracketed paste
 	 * arrives as one event, so the same CR is an ordinary Enter.
 	 */
+	it("frames Codex astral input only past 500 Unicode scalars", async () => {
+		const atLimit = "🚀".repeat(500);
+		const aboveLimit = `${atLimit}🚀`;
+		const { calls, writeFn } = makeRecorder();
+		// Appending review-only dictation must not clear the input or wait for Enter.
+		await sendCommand(writeFn, atLimit, "codex", "posix", false, undefined, false);
+		await sendCommand(writeFn, aboveLimit, "codex", "posix", false, undefined, false);
+		expect(calls).toEqual([atLimit, `\x1b[200~${aboveLimit}\x1b[201~`]);
+	});
+
 	it("frames a long single-line Codex payload as a bracketed paste", async () => {
 		setPlatform("MacIntel");
 		const { writeFn, calls } = makeRecorder();

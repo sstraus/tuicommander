@@ -112,6 +112,7 @@ async fn saved_http_write_after_approval(republish_mid_run: bool) {
                     max_activations: 20,
                     max_concurrency: 1,
                     max_duration_ms: 600_000,
+                    effect_quotas: Default::default(),
                 },
             },
             &catalog,

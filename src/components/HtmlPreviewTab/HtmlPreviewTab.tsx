@@ -1,6 +1,7 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { type Component, createEffect, createSignal, Match, onCleanup, Show, Switch } from "solid-js";
 import { useRepository } from "../../hooks/useRepository";
+import { t } from "../../i18n";
 import { invoke } from "../../invoke";
 import { shortenHomePath } from "../../platform";
 import { appLogger } from "../../stores/appLogger";
@@ -8,11 +9,13 @@ import { editorTabsStore } from "../../stores/editorTabs";
 import { type HtmlPreviewTab as HtmlPreviewTabData, mdTabsStore } from "../../stores/mdTabs";
 import { repositoriesStore } from "../../stores/repositories";
 import { isTauri } from "../../transport";
+import { getRepoConnection } from "../../transportRuntime";
+import { readBrowserFileBlob } from "../../utils/browserFileBlob";
 import { IFRAME_EXTERNAL_LINK_SCRIPT } from "../../utils/iframeExternalLinks";
 import { attachIframeKeyForwarder } from "../../utils/iframeKeyForwarder";
 import { IFRAME_SCROLLBAR_STYLE, IFRAME_SEARCH_BRIDGE_SCRIPT } from "../../utils/iframeSearch";
 import { handleOpenUrl, openLocalPath } from "../../utils/openUrl";
-import { isAbsolutePath, joinPath } from "../../utils/pathUtils";
+import { isAbsolutePath, joinPath, pathDirname, pathStripPrefix } from "../../utils/pathUtils";
 import { browserLocalImageUrl, rewriteLocalImages } from "../../utils/repoImageUrl";
 import { buildSearchPattern, type SearchOptions } from "../shared/DomSearchEngine";
 import e from "../shared/editor-header.module.css";
@@ -167,6 +170,43 @@ export const HtmlPreviewTab: Component<HtmlPreviewTabProps> = (props) => {
 	};
 
 	const kind = () => detectKind(props.tab.fileName);
+	const [pdfUrl, setPdfUrl] = createSignal<string>();
+	const [pdfError, setPdfError] = createSignal<string>();
+	createEffect(() => {
+		if (isTauri() || kind() !== "pdf") return;
+		const { fsRoot, repoPath } = props.tab;
+		const path = absolutePath(props.tab);
+		const connection = getRepoConnection(repoPath);
+		const root = fsRoot || repoPath || (!connection && isAbsolutePath(props.tab.filePath) ? pathDirname(path) : "");
+		const file = pathStripPrefix(path, root);
+		void reloadKey();
+		setPdfUrl(undefined);
+		setPdfError(undefined);
+		if (!root || !file) {
+			setPdfError(t("filePreview.pdfUnavailable", "Could not preview this PDF."));
+			return;
+		}
+		const controller = new AbortController();
+		let url: string | undefined;
+		onCleanup(() => {
+			controller.abort();
+			if (url) URL.revokeObjectURL(url);
+		});
+		void readBrowserFileBlob(root, file, connection, {
+			maxBytes: 64 * 1024 * 1024,
+			type: "application/pdf",
+			signal: controller.signal,
+		}).then(
+			(blob) => {
+				if (controller.signal.aborted) return;
+				url = URL.createObjectURL(blob);
+				setPdfUrl(url);
+			},
+			() => {
+				if (!controller.signal.aborted) setPdfError(t("filePreview.pdfUnavailable", "Could not preview this PDF."));
+			},
+		);
+	});
 
 	/** Asset URL for binary files (PDF, images, video, audio), cache-busted via repo revision */
 	const assetUrl = () => {
@@ -298,7 +338,16 @@ export const HtmlPreviewTab: Component<HtmlPreviewTabProps> = (props) => {
 						</Show>
 					</Match>
 					<Match when={kind() === "pdf"}>
-						<iframe class={s.iframe} src={assetUrl()} title={props.tab.fileName} onLoad={handleIframeLoad} />
+						<Show
+							when={isTauri() ? assetUrl() : pdfUrl()}
+							fallback={
+								<p role={pdfError() ? "alert" : "status"}>
+									{pdfError() ?? t("filePreview.pdfLoading", "Loading PDF…")}
+								</p>
+							}
+						>
+							{(src) => <iframe class={s.iframe} src={src()} title={props.tab.fileName} onLoad={handleIframeLoad} />}
+						</Show>
 					</Match>
 					<Match when={kind() === "image"}>
 						<div class={s.mediaContainer}>

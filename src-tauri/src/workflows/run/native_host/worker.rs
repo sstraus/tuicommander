@@ -4,6 +4,17 @@ use super::*;
 use crate::launch_service::transaction as launch_transaction;
 
 impl NativeHost {
+    pub(super) fn worker_stop(&self, effect: NeutralEffect) -> ObservationFuture {
+        let owner = self.state.clone();
+        Box::pin(async move {
+            if !effect.dispatched {
+                return Err("worker stop requires a dispatched effect".into());
+            }
+            let state = owner.upgrade().ok_or("worker daemon unavailable")?;
+            native_worker::stop_attempt(&state, &effect.invocation).await
+        })
+    }
+
     pub(super) fn worker(&self, effect: NeutralEffect, action: Action) -> ObservationFuture {
         let owner = self.state.clone();
         let bound = self.binding(&effect.invocation);
@@ -30,6 +41,10 @@ impl NativeHost {
                 launch_transaction::launch_worker(
                     &state,
                     &effect.key.digest,
+                    launch_transaction::WorkerRun {
+                        id: effect.key.fence.run.clone(),
+                        project: execution.publication.project.clone(),
+                    },
                     &request.profile,
                     &workspace,
                     &request.name,

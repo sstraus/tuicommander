@@ -1015,3 +1015,16 @@ Logical reply marker grammar and the first consolidation step are documented in
 [Reply marker grammar](reply-marker-grammar.md). The canonical JSON and common
 conformance corpus are shared across terminal, journal, Chat and clipboard
 consumers; frontend terminal cell geometry stays synchronous and local.
+
+### Startup confirmation readout
+
+`pty::first_run_dialog_text` reads native startup controls once per changed
+screen, using the shared answer-footer module. `pty/startup_dialog.rs` classifies
+that readout for Claude confirmation controls (`Esc to cancel`, `Esc to disable`,
+and `Esc to exit`), Codex Folder access, and Codex Hooks need review
+(`enter confirm · esc skip`). Hook review produces `hook_trust` and is not
+eligible for an automatic managed answer.
+It requires the selected answer and the live bottom footer, not a quoted trust
+question in the transcript. The readout enriches the existing question event
+with `dialog_kind`; it does not add a tool-request recognizer or change Claude's
+composer-draft deferral. See [Agent state detection](agent-state-detection.md#startup-confirmations).

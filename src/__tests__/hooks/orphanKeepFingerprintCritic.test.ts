@@ -21,7 +21,7 @@ describe("orphan Keep memory by path + fingerprint (critic-1367, story 1367-7d6e
 	const setStatusInfo = vi.fn();
 	const removeOrphanWorktree = vi.fn();
 	const confirmOrphanCleanup = vi.fn();
-	const beginOrphanCleanup = vi.fn();
+	const beginOrphanCleanup = vi.fn().mockResolvedValue("review-1");
 	const clearOrphanCleanup = vi.fn();
 	const pendingOrphanCleanupAnswer = vi.fn();
 	let rows: Row[];
@@ -43,7 +43,7 @@ describe("orphan Keep memory by path + fingerprint (critic-1367, story 1367-7d6e
 		setStatusInfo.mockReset();
 		removeOrphanWorktree.mockReset().mockResolvedValue(undefined);
 		confirmOrphanCleanup.mockReset().mockResolvedValue(false);
-		beginOrphanCleanup.mockReset().mockResolvedValue(undefined);
+		beginOrphanCleanup.mockReset().mockResolvedValue("review-1");
 		clearOrphanCleanup.mockReset().mockResolvedValue(undefined);
 		pendingOrphanCleanupAnswer.mockReset().mockResolvedValue(null);
 		rows = [];
@@ -141,7 +141,24 @@ describe("orphan Keep memory by path + fingerprint (critic-1367, story 1367-7d6e
 		await refresh("/repo");
 
 		expect(removeOrphanWorktree).not.toHaveBeenCalled();
-		expect(clearOrphanCleanup).toHaveBeenCalledWith("/repo", true);
+		expect(clearOrphanCleanup).toHaveBeenCalledWith("/repo", "review-1", true);
+	});
+
+	// Catches treating a failed Keep as a completed dismissal with no way to retry.
+	it("reports failed Keep and offers the review again on refresh", async () => {
+		rows = [dirty("/wt/a", "fp-1")];
+		confirmOrphanCleanup.mockResolvedValue(false);
+		clearOrphanCleanup.mockRejectedValueOnce(new Error("Worktree operation in progress"));
+		await refresh("/repo");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(setStatusInfo).toHaveBeenCalledWith(
+			expect.stringMatching(/Worktree operation in progress.*Refresh the repository/),
+		);
+		expect(removeOrphanWorktree).not.toHaveBeenCalled();
+		vi.setSystemTime(Date.now() + 5_000);
+		await refresh("/repo");
+		expect(confirmOrphanCleanup).toHaveBeenCalledTimes(2);
+		expect(clearOrphanCleanup).toHaveBeenLastCalledWith("/repo", "review-1", true);
 	});
 
 	// Catches: a confirmed removal ending the dialog with kept=true, which would leave a
@@ -151,13 +168,13 @@ describe("orphan Keep memory by path + fingerprint (critic-1367, story 1367-7d6e
 		confirmOrphanCleanup.mockResolvedValue(true);
 		await refresh("/repo");
 		expect(removeOrphanWorktree).toHaveBeenCalledWith("/repo", "/wt/a", false, [], "fp-1");
-		expect(clearOrphanCleanup).toHaveBeenLastCalledWith("/repo", false);
+		expect(clearOrphanCleanup).toHaveBeenLastCalledWith("/repo", "review-1", false);
 
 		rows = [dirty("/wt/b", "fp-b")];
 		confirmOrphanCleanup.mockResolvedValue(false);
 		vi.setSystemTime(Date.now() + 5_000);
 		await refresh("/repo");
-		expect(clearOrphanCleanup).toHaveBeenLastCalledWith("/repo", true);
+		expect(clearOrphanCleanup).toHaveBeenLastCalledWith("/repo", "review-1", true);
 	});
 
 	// Catches: a refused silent removal (a session started after the assessment) falling

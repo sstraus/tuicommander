@@ -55,8 +55,14 @@ const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 // Types
 // ---------------------------------------------------------------------------
 
+pub(crate) type MacControlCancel = Arc<std::sync::atomic::AtomicBool>;
+
+tokio::task_local! {
+    pub(crate) static MACCONTROL_CANCEL: Option<MacControlCancel>;
+}
+
 /// Dispatch failures retain whether a tool could have started; prose is not an effect contract.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ProxyCallError {
     pub(crate) message: String,
     pub(crate) effect: &'static str,
@@ -471,9 +477,9 @@ impl UpstreamRegistry {
     /// is added after boot so its tools aren't missed on the next `tools/list`.
     //
     // DEFERRED (2026-06-13) — concurrent callers during the boot window each spin
-    // their own 50ms poll loop instead of sharing one wake signal. Harmless in
-    // practice (CC sends a single tools/list at handshake) but a tokio::sync::Notify
-    // would collapse them. Revisit if multi-client boot latency shows up.
+    // their own 50ms poll loop instead of sharing one wake signal. The timeout
+    // bounds each caller's wait, not the number of concurrent polling loops.
+    // A shared wake signal would avoid repeating this work across clients.
     pub(crate) async fn await_initial_settle(&self, timeout: std::time::Duration) {
         use std::sync::atomic::Ordering;
         if self.initial_settle_done.load(Ordering::Acquire) {
@@ -633,7 +639,12 @@ impl UpstreamRegistry {
 
         entry.metrics.call_count.fetch_add(1, Ordering::Relaxed);
         let t0 = Instant::now();
-        let result = dispatch_tool_call(&entry.client, tool_name, args).await;
+        let cancel = if upstream_name == "maccontrol" && tool_name == "do" {
+            MACCONTROL_CANCEL.try_with(Clone::clone).ok().flatten()
+        } else {
+            None
+        };
+        let result = dispatch_tool_call(&entry.client, tool_name, args, cancel).await;
         let elapsed_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
         entry
             .metrics
@@ -651,6 +662,7 @@ impl UpstreamRegistry {
                 }
                 Ok(v)
             }
+            Err(UpstreamError::Cancelled(e)) => Err(e),
             Err(UpstreamError::NeedsOAuth) => {
                 // Don't trip the circuit breaker — this is an auth state, not a failure.
                 // Flag as NeedsAuth and wait for the user to click "Authorize"; never
@@ -1022,12 +1034,10 @@ impl UpstreamRegistry {
     /// on every `Ready` upstream. Failures update the circuit breaker.
     // DEFERRED (2026-09-06) — story #672-c1a3 asked this loop to start/stop
     // based on need. `run_health_checks` already no-ops when the registry has
-    // zero upstreams (the common case), so the wasted work per tick is a
-    // no-op iteration over an empty map, not real I/O. Building a start/stop
-    // state machine (mirroring the AI scheduler's `ensure_running`/
-    // `reconcile_after_config_change`) for a 60s no-op was judged not worth
-    // the added complexity. Revisit if `HEALTH_CHECK_INTERVAL` is tightened
-    // or the no-op cost stops being negligible.
+    // zero upstreams. The task still wakes and snapshots shared state on each
+    // tick, but sends no upstream probes for an empty registry. This does not
+    // implement the requested need-based lifecycle or establish that a polling
+    // loop is appropriate for other background tasks.
     pub(crate) fn spawn_health_checker(registry: Arc<UpstreamRegistry>) {
         tokio::spawn(async move {
             loop {
@@ -1122,6 +1132,7 @@ async fn dispatch_tool_call(
     client: &UpstreamClient,
     tool_name: &str,
     args: Cow<'_, Value>,
+    cancel: Option<MacControlCancel>,
 ) -> Result<Value, UpstreamError> {
     match client {
         UpstreamClient::Http(rwlock) => {
@@ -1153,11 +1164,10 @@ async fn dispatch_tool_call(
                 let mut guard = arc
                     .lock()
                     .map_err(|e| format!("Stdio client mutex poisoned: {e}"))?;
-                guard.call_tool(&tool_name, args)
+                guard.call_tool_with_cancel(&tool_name, args, cancel.as_deref())
             })
             .await
             .map_err(|e| UpstreamError::Other(format!("spawn_blocking panicked: {e}")))?
-            .map_err(UpstreamError::Other)
         }
     }
 }

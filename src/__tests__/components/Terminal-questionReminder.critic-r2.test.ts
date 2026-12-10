@@ -47,7 +47,7 @@ describe("question reminder — critic round 2", () => {
 		trackQuestionReminder(id);
 		ask(id);
 		vi.advanceTimersByTime(30_000);
-		terminalsStore.update(id, { awaitingInput: "error" });
+		terminalsStore.update(id, { awaitingInput: null, sessionActivity: "error" });
 		vi.advanceTimersByTime(QUESTION_REMINDER_MS * 2);
 		expect(remind).not.toHaveBeenCalled();
 	});

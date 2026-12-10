@@ -24,6 +24,8 @@ const ignoreNonFrontendFile = (path: string): boolean => {
   // Rust owns this grammar, but frontend imports must invalidate on edits too.
   const intentGrammar = "src-tauri/crates/tuic-terminal/src/intent_marker.json";
   if (file === intentGrammar || intentGrammar.startsWith(`${file}/`)) return false;
+  const submitProfile = "src-tauri/src/pty/agent_submit_profile.json";
+  if (file === submitProfile || submitProfile.startsWith(`${file}/`)) return false;
   if (file === "src" || file.startsWith("src/")) return false;
   if (file === "public" || file.startsWith("public/")) return false;
   if (!file.includes("/") && file.endsWith(".html")) return false;

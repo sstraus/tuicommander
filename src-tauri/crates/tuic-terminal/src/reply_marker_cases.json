@@ -264,5 +264,14 @@
     "markerless": "- intent: Reading files (Read)",
     "stripped": "- intent: Reading files (Read)",
     "chatBody": "- intent: Reading files (Read)"
+  },
+  {
+    "name": "hollow-bullet answer and literal one-item suggest",
+    "input": "◦ 💬 Yes.\n◦ suggest: [ Only ]",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "◦ Yes.\n◦ suggest: [ Only ]",
+    "stripped": "◦ Yes.\n◦ suggest: [ Only ]",
+    "chatBody": "◦ Yes.\n◦ suggest: [ Only ]"
   }
 ]

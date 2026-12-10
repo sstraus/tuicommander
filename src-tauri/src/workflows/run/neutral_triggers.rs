@@ -1,5 +1,5 @@
 //! Source-neutral admission uses RuntimeOwner and its existing effect ledger.
-use super::neutral::{NeutralRun, NeutralStartRequest};
+use super::neutral::NeutralStartRequest;
 use super::neutral_execution::{NeutralExecutionCommand, NeutralStatus};
 use super::neutral_trigger_store::TriggerIntent;
 use super::runtime::{RuntimeOwner, WorkflowRuntime};
@@ -23,6 +23,38 @@ impl RuntimeOwner {
         let _serial = self.neutral_trigger_lock.lock();
         self.admit_trigger_locked(workflows, catalog, handlers, project, event)
     }
+    pub(super) fn retain_trigger_baseline(
+        &self,
+        workflows: &WorkflowStore,
+        catalog: &WorkflowCatalog,
+        handlers: &BTreeSet<HandlerRef>,
+        project: &str,
+        event: TriggerEvent,
+    ) -> Result<(), String> {
+        event.validate()?;
+        let _serial = self.neutral_trigger_lock.lock();
+        for binding in workflows
+            .stored_neutral_trigger_bindings(project)?
+            .into_iter()
+            .filter(|binding| binding.enabled && matches(&binding.draft, &event))
+        {
+            match trigger_request(workflows, catalog, handlers, project, &binding, &event) {
+                Ok(request) => {
+                    self.store.baseline_trigger(
+                        project,
+                        &binding.draft.id,
+                        event.clone(),
+                        request,
+                    )?;
+                }
+                Err(error) => {
+                    tracing::warn!(source = "workflows", project, binding = %binding.draft.id, %error, "Trigger binding cannot retain baseline")
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn admit_trigger_locked(
         &self,
         workflows: &WorkflowStore,
@@ -68,6 +100,11 @@ impl RuntimeOwner {
                         %error,
                         "Trigger binding cannot build its start request; the event is not admitted for it and other bindings continue"
                     );
+                    self.store.retain_trigger_mapping_failure(
+                        project,
+                        &binding.draft.id,
+                        &event,
+                    )?;
                     continue;
                 }
             };
@@ -147,13 +184,34 @@ impl RuntimeOwner {
         handlers: &BTreeSet<HandlerRef>,
         project: &str,
         supersede: bool,
-    ) -> Result<Vec<NeutralRun>, String> {
+    ) -> Result<(), String> {
         // The first pass of an admission rebinds; runs started between the two
         // passes are bound by start_trigger, so a second rebind replays for nothing.
         if !supersede {
+            let bindings = workflows.stored_neutral_trigger_bindings(project)?;
+            for (id, event) in self.store.trigger_mapping_waits(project)? {
+                let binding = bindings
+                    .iter()
+                    .find(|binding| binding.draft.id == id && binding.enabled);
+                if let Some(binding) = binding {
+                    match trigger_request(workflows, catalog, handlers, project, binding, &event) {
+                        Ok(request) => {
+                            self.store
+                                .reserve_trigger(project, &id, event.clone(), request, "")?;
+                        }
+                        Err(error) => {
+                            tracing::warn!(source="workflows", binding=%id, %error, "Trigger mapping still waits");
+                            continue;
+                        }
+                    }
+                }
+                // Mapped events are now durable intents. Removed/disabled bindings
+                // no longer own intake; neither case leaves dead retry records.
+                self.store
+                    .clear_trigger_mapping_wait(project, &id, &event)?;
+            }
             self.rebind_trigger_runs(project)?;
         }
-        let mut started = Vec::new();
         for (active, intent) in self.store.trigger_pending(project)? {
             // A crash after run creation but before linking its receipt retries
             // the exact persisted start, never repins to today's binding.
@@ -192,9 +250,11 @@ impl RuntimeOwner {
                 }
             };
             self.store.trigger_started(&intent, &run.id)?;
-            started.push(run);
+            if let Some(state) = self.state.lock().upgrade() {
+                state.workflow_runtime.wake(&run.id);
+            }
         }
-        Ok(started)
+        Ok(())
     }
     /// Whether the active run of a resource lets its pending intent start now.
     /// Cancels it first when `supersede`. A read or cancel failure is per run.
@@ -216,7 +276,7 @@ impl RuntimeOwner {
                     snapshot.sequence,
                     NeutralExecutionCommand::Cancel,
                 ) {
-                    Err(e) if e.contains("sequence changed") => {
+                    Err(e) if crate::workflows::neutral_api::refusal::is_sequence_changed(&e) => {
                         snapshot = self.store.neutral_execution(active)?
                     }
                     result => {
@@ -245,9 +305,7 @@ impl WorkflowRuntime {
         event: TriggerEvent,
     ) -> Result<Vec<TriggerAdmission>, String> {
         let owner = self.neutral_owner()?;
-        let result = owner.admit_trigger(workflows, catalog, handlers, project, event)?;
-        self.wake_trigger_runs(&owner)?;
-        Ok(result)
+        owner.admit_trigger(workflows, catalog, handlers, project, event)
     }
     #[allow(clippy::too_many_arguments)] // mirrors the owner method it wraps.
     pub(crate) fn replay_neutral_trigger(
@@ -263,19 +321,10 @@ impl WorkflowRuntime {
         authority: &ReplayAuthority,
     ) -> Result<Vec<TriggerAdmission>, String> {
         let owner = self.neutral_owner()?;
-        let result = owner.replay_trigger(
+        owner.replay_trigger(
             workflows, catalog, handlers, project, binding, resource, generation, replay_id,
             authority,
-        )?;
-        self.wake_trigger_runs(&owner)?;
-        Ok(result)
-    }
-    pub(super) fn wake_trigger_runs(&self, owner: &RuntimeOwner) -> Result<(), String> {
-        for run in owner.store.neutral_recovery_run_ids()? {
-            self.wake(&run);
-        }
-        owner.wake_neutral_actors();
-        Ok(())
+        )
     }
 }
 

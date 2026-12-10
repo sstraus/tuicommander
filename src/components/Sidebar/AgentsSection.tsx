@@ -1,18 +1,19 @@
 import { type Component, createEffect, createUniqueId, For, type JSX, on, onCleanup, Show } from "solid-js";
 import { revealWaitingItem } from "../../hooks/useWaitingItems";
 import { t } from "../../i18n";
+import { acpStore } from "../../stores/acp";
 import { agentsSection } from "../../stores/agentsSection";
-import { appLogger } from "../../stores/appLogger";
+import { aiChatRequestNavigation } from "../../stores/aiChatRequestNavigation";
 import { githubPanelOpeners } from "../../stores/githubPanelOpeners";
-import { waitingAge } from "../../stores/needsYou";
 import { terminalsStore } from "../../stores/terminals";
-import { answerOutsideRequest, isFabbricaId, openFabbricaConsole, waitingItemsStore } from "../../stores/waitingItems";
+import { isFabbricaId, openFabbricaConsole, waitingItemsStore } from "../../stores/waitingItems";
 import { workflowApprovals } from "../../stores/workflowApprovals";
 import { workflowsUi } from "../../stores/workflowsUi";
 import { cx } from "../../utils";
 import { navigateToTerminal } from "../../utils/navigateToTerminal";
 import { getRepoTextColor } from "../../utils/repoColor";
-import { Button } from "../ui";
+import { waitingAge } from "../../utils/waitingAge";
+import { OutsideRequestActions } from "../shared/OutsideRequestActions";
 import s from "./AgentsSection.module.css";
 import {
 	type AgentRow,
@@ -31,6 +32,15 @@ const STATE_LABEL: Record<AgentRowState, () => string> = {
 	working: () => t("agentsSection.state.working", "working"),
 	idle: () => t("agentsSection.state.idle", "idle"),
 	delivered: () => t("agentsSection.state.delivered", "delivered"),
+};
+
+const STATE_DESCRIPTION: Record<AgentRowState, string> = {
+	waiting: "The agent has a question or approval that needs your answer.",
+	blocked: "The agent cannot continue until a blocker is resolved.",
+	stalled: "The agent has stopped making progress and may need attention.",
+	working: "The agent is processing a request or running a tool.",
+	idle: "The agent is ready for another prompt.",
+	delivered: "Finished while not viewed. After you read it, this row leaves the list shortly; the terminal stays open.",
 };
 
 const PR_REASON_LABEL: Record<PrReason, () => string> = {
@@ -70,7 +80,9 @@ const Glyph: Component<{ kind: keyof typeof ICON }> = (props) => (
 const age = (since: number | null) => (since ? waitingAge(since, agentsSection.now()) : "");
 
 const Pill: Component<{ state: AgentRowState }> = (props) => (
-	<span class={cx(s.pill, s[props.state])}>{STATE_LABEL[props.state]()}</span>
+	<span class={cx(s.pill, s[props.state])} title={STATE_DESCRIPTION[props.state]}>
+		{STATE_LABEL[props.state]()}
+	</span>
 );
 
 const PrLine: Component<{ pr: PrInput; onOpen: (pr: PrInput) => void; nested?: boolean }> = (props) => (
@@ -217,8 +229,13 @@ const AgentRowView: Component<{ row: AgentRow; onOpenPr: (pr: PrInput) => void; 
 								</Show>
 							</span>
 						</Show>
-						<Show when={props.icon} fallback={<Pill state={props.row.state} />}>
-							<span class={cx(s.pill, props.icon === "report" ? s.report : s.waiting)}>
+						<Show when={props.icon && props.row.state !== "blocked"} fallback={<Pill state={props.row.state} />}>
+							<span
+								class={cx(s.pill, props.icon === "report" ? s.report : s.waiting)}
+								title={
+									props.icon === "report" ? "An unread agent report is ready to review." : STATE_DESCRIPTION.waiting
+								}
+							>
 								{props.icon === "report"
 									? t("agentsSection.reason.report", "unread report")
 									: t("agentsSection.reason.question", "question")}
@@ -262,44 +279,36 @@ function openWaiting(item: WaitingInput): void {
 	if (source) revealWaitingItem(source);
 }
 
-function answer(item: WaitingInput, decision: "accept" | "decline"): void {
-	const source = waitingItemsStore.snapshot()?.items.find((entry) => entry.id === item.id);
-	if (!source) return;
-	answerOutsideRequest(source, decision).catch((error: unknown) =>
-		appLogger.warn("panel", "Could not answer the outside request", error),
+const WaitingRow: Component<{ item: WaitingInput }> = (props) => {
+	return (
+		<div class={s.agent}>
+			<button
+				type="button"
+				data-control-layout="row"
+				class={cx(s.row, s.flat)}
+				data-testid="agents-waiting-row"
+				onClick={() => openWaiting(props.item)}
+			>
+				<span class={s.line1}>
+					<Glyph kind={props.item.kind} />
+					<span class={s.name}>{props.item.title}</span>
+					<span class={cx(s.pill, s.waiting)}>{WAITING_LABEL[props.item.kind]()}</span>
+				</span>
+				<span class={s.line2}>
+					<span class={s.where}>{props.item.detail}</span>
+				</span>
+			</button>
+			<Show
+				when={
+					props.item.kind === "outside-request" &&
+					waitingItemsStore.snapshot()?.items.find((entry) => entry.id === props.item.id)
+				}
+			>
+				{(source) => <OutsideRequestActions item={source()} class={s.answer} />}
+			</Show>
+		</div>
 	);
-}
-
-const WaitingRow: Component<{ item: WaitingInput }> = (props) => (
-	<div class={s.agent}>
-		<button
-			type="button"
-			data-control-layout="row"
-			class={cx(s.row, s.flat)}
-			data-testid="agents-waiting-row"
-			onClick={() => openWaiting(props.item)}
-		>
-			<span class={s.line1}>
-				<Glyph kind={props.item.kind} />
-				<span class={s.name}>{props.item.title}</span>
-				<span class={cx(s.pill, s.waiting)}>{WAITING_LABEL[props.item.kind]()}</span>
-			</span>
-			<span class={s.line2}>
-				<span class={s.where}>{props.item.detail}</span>
-			</span>
-		</button>
-		<Show when={props.item.kind === "outside-request"}>
-			<div class={s.answer} role="group" aria-label={`Answer: ${props.item.title}`}>
-				<Button size="compact" onClick={() => answer(props.item, "accept")}>
-					{t("agentsSection.accept", "Accept")}
-				</Button>
-				<Button size="compact" onClick={() => answer(props.item, "decline")}>
-					{t("agentsSection.decline", "Decline")}
-				</Button>
-			</div>
-		</Show>
-	</div>
-);
+};
 
 /** Sources that could not be read: their items are absent, not resolved. */
 function notices(): string[] {
@@ -325,39 +334,53 @@ const Count: Component<{ cls: string; value: number; label: string }> = (props) 
  * A block heading that folds its block. Folded, it keeps a one-line summary so nothing
  * urgent is hidden silently. The fold lives in sessionStorage with the coordinator groups.
  */
-const BlockLabel: Component<{
+const AgentBlock: Component<{
 	block: "needs-you" | "active" | "delivered";
 	children: JSX.Element;
+	label: string;
 	count: number;
-	controls: string;
 	summary: JSX.Element;
 	class?: string;
 }> = (props) => {
 	const folded = () => agentsSection.isGroupCollapsed(`block:${props.block}`);
+	const contentId = createUniqueId();
 	return (
-		<button
-			type="button"
-			data-control-layout="row"
-			class={cx(s.blockLabel, props.class)}
-			aria-expanded={!folded()}
-			aria-controls={props.controls}
-			data-testid={`agents-block-${props.block}`}
-			onClick={() => agentsSection.toggleGroup(`block:${props.block}`)}
-		>
-			<svg
-				class={cx(s.blockChevron, !folded() && s.chevronOpen)}
-				viewBox="0 0 16 16"
-				fill="currentColor"
-				aria-hidden="true"
+		<>
+			<button
+				type="button"
+				data-control-layout="row"
+				class={cx(s.blockLabel, props.class)}
+				aria-expanded={!folded()}
+				aria-controls={contentId}
+				data-testid={`agents-block-${props.block}`}
+				title={
+					{
+						"needs-you": "An agent needs your answer or attention.",
+						active: "Agents that are working or idle and ready for another prompt.",
+						delivered:
+							"Finished while not viewed. Read results stay here briefly, then leave this list; the terminal stays open.",
+					}[props.block]
+				}
+				onClick={() => agentsSection.toggleGroup(`block:${props.block}`)}
 			>
-				<path d="M6 4l4 4-4 4z" />
-			</svg>
-			{props.children}
-			<span class={s.blockCount}>{props.count}</span>
-			<Show when={folded()}>
-				<span class={s.blockSummary}>{props.summary}</span>
-			</Show>
-		</button>
+				<svg
+					class={cx(s.blockChevron, !folded() && s.chevronOpen)}
+					viewBox="0 0 16 16"
+					fill="currentColor"
+					aria-hidden="true"
+				>
+					<path d="M6 4l4 4-4 4z" />
+				</svg>
+				{props.label}
+				<span class={s.blockCount}>{props.count}</span>
+				<Show when={folded()}>
+					<span class={s.blockSummary}>{props.summary}</span>
+				</Show>
+			</button>
+			<div class={s.blockRows} id={contentId} hidden={folded()}>
+				{props.children}
+			</div>
+		</>
 	);
 };
 
@@ -395,18 +418,21 @@ export const AgentsSection: Component<{ onShowPrDetail: (repoPath: string, branc
 	);
 	const overview = () => agentsSection.overview();
 	const counts = () => overview().counts;
+	const acpRequests = () => Object.values(acpStore.state.connections).flatMap((connection) => connection.interactions);
+	const waitingCount = () => counts().needsYou + acpRequests().length;
 	// The repository's GitHub panel, next to the sidebar; the popover only when the panel cannot list it.
-	const needsYouId = createUniqueId();
-	const activeId = createUniqueId();
-	const deliveredId = createUniqueId();
 	const openPr = (pr: PrInput) => {
 		if (!githubPanelOpeners.open(pr.repoPath, pr.branch)) props.onShowPrDetail(pr.repoPath, pr.branch);
 	};
+
+	let stopResize: (() => void) | undefined;
+	onCleanup(() => stopResize?.());
 
 	const startResize = (event: MouseEvent) => {
 		event.preventDefault();
 		const sidebar = root?.parentElement;
 		if (!scroller || !sidebar) return;
+		stopResize?.();
 		const startY = event.clientY;
 		const startHeight = scroller.getBoundingClientRect().height;
 		const max = sidebar.clientHeight * 0.7;
@@ -415,15 +441,17 @@ export const AgentsSection: Component<{ onShowPrDetail: (repoPath: string, branc
 		const up = () => {
 			document.removeEventListener("mousemove", move);
 			document.removeEventListener("mouseup", up);
+			stopResize = undefined;
 		};
+		stopResize = up;
 		document.addEventListener("mousemove", move);
 		document.addEventListener("mouseup", up);
 	};
 
 	const summary = () => (
 		<span class={s.summary}>
-			<Count cls={s.waiting} value={counts().needsYou} label={t("agentsSection.needsYou", "Needs you")} />
-			<Show when={counts().needsYou}>
+			<Count cls={s.waiting} value={waitingCount()} label={t("agentsSection.needsYou", "Needs you")} />
+			<Show when={waitingCount()}>
 				<span class={s.summaryText}>{t("agentsSection.needYou", "need you")}</span>
 			</Show>
 			<Count cls={s.working} value={counts().working} label={t("agentsSection.state.working", "working")} />
@@ -441,7 +469,7 @@ export const AgentsSection: Component<{ onShowPrDetail: (repoPath: string, branc
 	);
 
 	return (
-		<Show when={counts().total > 0 || overview().needsYou.length > 0 || notices().length > 0}>
+		<Show when={counts().total > 0 || waitingCount() > 0 || notices().length > 0}>
 			<section
 				ref={root}
 				class={s.section}
@@ -469,7 +497,7 @@ export const AgentsSection: Component<{ onShowPrDetail: (repoPath: string, branc
 						<span class={s.title}>{t("agentsSection.heading", "Needs you & agents")}</span>
 						<span class={s.rule} aria-hidden="true" />
 						<span class={s.counts}>
-							<Count cls={s.waiting} value={counts().needsYou} label={t("agentsSection.needsYou", "Needs you")} />
+							<Count cls={s.waiting} value={waitingCount()} label={t("agentsSection.needsYou", "Needs you")} />
 							<Count cls={s.blocked} value={counts().blocked} label={t("agentsSection.state.blocked", "blocked")} />
 							<Count cls={s.working} value={counts().working} label={t("agentsSection.state.working", "working")} />
 							<span class={s.total}>{`· ${counts().total}`}</span>
@@ -481,16 +509,16 @@ export const AgentsSection: Component<{ onShowPrDetail: (repoPath: string, branc
 				</button>
 				<Show when={!agentsSection.collapsed()}>
 					<div class={s.needsYou} data-testid="agents-needs-you">
-						<Show when={overview().needsYou.length > 0}>
-							<BlockLabel
+						<Show when={waitingCount() > 0}>
+							<AgentBlock
 								block="needs-you"
-								count={counts().needsYou}
+								count={waitingCount()}
 								class={s.needsLabel}
-								controls={needsYouId}
+								label={t("agentsSection.needsYou", "Needs you")}
 								summary={
 									<>
 										<SummaryChip
-											value={counts().needsYouKinds.questions}
+											value={counts().needsYouKinds.questions + acpRequests().length}
 											glyph="agent"
 											label={t("agentsSection.summary.questions", "agents waiting on you")}
 										/>
@@ -512,27 +540,43 @@ export const AgentsSection: Component<{ onShowPrDetail: (repoPath: string, branc
 									</>
 								}
 							>
-								{t("agentsSection.needsYou", "Needs you")}
-							</BlockLabel>
+								<For each={acpRequests()}>
+									{(request) => (
+										<button
+											type="button"
+											data-control-layout="row"
+											class={cx(s.row, s.flat)}
+											onClick={() => aiChatRequestNavigation.open(request.sessionId, request.requestId)}
+										>
+											<span class={s.line1}>
+												<span class={s.name}>
+													{request.kind === "permission" ? request.request.title : request.request.message}
+												</span>
+											</span>
+											<span class={s.line2}>
+												<span class={s.where}>AI Chat</span>
+											</span>
+										</button>
+									)}
+								</For>
+								<For each={overview().needsYou}>
+									{(item: NeedsYouItem) => {
+										switch (item.type) {
+											case "agent":
+												return <AgentRowView row={item.row} onOpenPr={openPr} icon="agent" />;
+											case "report":
+												return <AgentRowView row={item.row} onOpenPr={openPr} icon="report" />;
+											case "waiting":
+												return <WaitingRow item={item.item} />;
+											case "pr":
+												return <PrLine pr={item.pr} onOpen={openPr} />;
+											case "pr-repo":
+												return <PrRepoLine item={item} onOpen={openPr} />;
+										}
+									}}
+								</For>
+							</AgentBlock>
 						</Show>
-						<div id={needsYouId} hidden={agentsSection.isGroupCollapsed("block:needs-you")}>
-							<For each={overview().needsYou}>
-								{(item: NeedsYouItem) => {
-									switch (item.type) {
-										case "agent":
-											return <AgentRowView row={item.row} onOpenPr={openPr} icon="agent" />;
-										case "report":
-											return <AgentRowView row={item.row} onOpenPr={openPr} icon="report" />;
-										case "waiting":
-											return <WaitingRow item={item.item} />;
-										case "pr":
-											return <PrLine pr={item.pr} onOpen={openPr} />;
-										case "pr-repo":
-											return <PrRepoLine item={item} onOpen={openPr} />;
-									}
-								}}
-							</For>
-						</div>
 						<For each={notices()}>{(notice) => <p class={s.notice}>{notice}</p>}</For>
 					</div>
 					<div
@@ -542,10 +586,10 @@ export const AgentsSection: Component<{ onShowPrDetail: (repoPath: string, branc
 						style={agentsSection.height() !== null ? { "max-height": `${agentsSection.height()}px` } : undefined}
 					>
 						<Show when={overview().active.length > 0}>
-							<BlockLabel
+							<AgentBlock
 								block="active"
 								count={counts().active}
-								controls={activeId}
+								label={t("agentsSection.active", "Active")}
 								summary={
 									<>
 										<SummaryChip
@@ -567,19 +611,18 @@ export const AgentsSection: Component<{ onShowPrDetail: (repoPath: string, branc
 									</>
 								}
 							>
-								{t("agentsSection.active", "Active")}
-							</BlockLabel>
-							<div id={activeId} hidden={agentsSection.isGroupCollapsed("block:active")}>
 								<For each={overview().active}>{(row) => <AgentRowView row={row} onOpenPr={openPr} />}</For>
-							</div>
+							</AgentBlock>
 						</Show>
 						<Show when={overview().delivered.length > 0}>
-							<BlockLabel block="delivered" count={overview().delivered.length} controls={deliveredId} summary={null}>
-								{t("agentsSection.delivered", "Delivered")}
-							</BlockLabel>
-							<div id={deliveredId} hidden={agentsSection.isGroupCollapsed("block:delivered")}>
+							<AgentBlock
+								block="delivered"
+								count={overview().delivered.length}
+								label={t("agentsSection.delivered", "Delivered")}
+								summary={null}
+							>
 								<For each={overview().delivered}>{(row) => <AgentRowView row={row} onOpenPr={openPr} />}</For>
-							</div>
+							</AgentBlock>
 						</Show>
 					</div>
 				</Show>

@@ -46,7 +46,7 @@ fn update_plan_competing_connections_accept_exactly_one_patch() {
             .iter()
             .find_map(|r| r.as_ref().err())
             .unwrap()
-            .contains("stale plan revision")
+            .starts_with("stale_revision: ")
     );
     let winner = results.into_iter().find_map(Result::ok).unwrap();
     assert_eq!(winner.revision, 2);

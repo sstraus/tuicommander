@@ -1,6 +1,7 @@
 import { globalWorkspaceStore } from "../stores/globalWorkspace";
 import { repositoriesStore } from "../stores/repositories";
 import { terminalsStore } from "../stores/terminals";
+import { getSessionConnection } from "../transportRuntime";
 import { displayTask } from "./displayTask";
 import { isWorkingActivity, type SessionActivity } from "./terminalVisualState";
 
@@ -61,6 +62,7 @@ export interface ActivityTerminalRow {
 	name: string;
 	activity: SessionActivity;
 	sessionId: string | null;
+	connectionId?: string | null;
 	agentType: string | null;
 	agentIntent: string | null;
 	currentTask: string | null;
@@ -72,6 +74,9 @@ export interface ActivityTerminalRow {
 	isActive: boolean;
 	isPromoted: boolean;
 	subAgentTag: string | null;
+	lastError?: string | null;
+	canContinue?: boolean;
+	isBackground?: boolean;
 }
 
 export interface ActivitySnapshot {
@@ -94,6 +99,7 @@ export function buildActivitySnapshot(): ActivitySnapshot {
 			project: terminalProjectName(id, t?.cwd ?? null),
 			activity: t?.sessionActivity ?? "unknown",
 			sessionId: t?.sessionId ?? null,
+			connectionId: t?.sessionId ? (getSessionConnection(t.sessionId) ?? null) : null,
 			agentType: t?.agentType ?? null,
 			agentIntent: t?.agentIntent ?? null,
 			currentTask: displayTask(t?.currentTask, t?.agentType),
@@ -105,6 +111,9 @@ export function buildActivitySnapshot(): ActivitySnapshot {
 			isActive: terminalsStore.state.activeId === id,
 			isPromoted: globalWorkspaceStore.isPromoted(id),
 			subAgentTag: terminalsStore.getSubAgentTag(id),
+			lastError: t?.lastError,
+			canContinue: Boolean(t?.sessionId && !t.suspended && t.shellState !== "exited"),
+			isBackground: t?.sessionActivity === "background",
 		});
 	}
 	const isWorking = (id: string): boolean => {

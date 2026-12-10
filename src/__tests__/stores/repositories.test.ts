@@ -38,10 +38,6 @@ describe("repositoriesStore", () => {
 		mockInvoke.mockReset().mockResolvedValue(undefined);
 		localStorage.clear();
 
-		vi.doMock("@tauri-apps/api/core", () => ({
-			invoke: mockInvoke,
-		}));
-
 		store = (await import("../../stores/repositories")).repositoriesStore;
 		logger = (await import("../../stores/appLogger")).appLogger;
 		store._testSetHydrated(true);

@@ -57,6 +57,8 @@ pub(crate) enum UpstreamError {
     SessionLost(String),
     /// Any other error (transport, protocol, JSON parse).
     Other(String),
+    /// A caller ended a pending local MacControl request.
+    Cancelled(crate::mcp_proxy::registry::ProxyCallError),
 }
 
 impl std::fmt::Display for UpstreamError {
@@ -65,6 +67,7 @@ impl std::fmt::Display for UpstreamError {
             Self::NeedsOAuth => f.write_str("OAuth required (Bearer challenge)"),
             Self::AuthFailed => f.write_str("Upstream authentication failed (401)"),
             Self::SessionLost(s) | Self::Other(s) => f.write_str(s),
+            Self::Cancelled(e) => f.write_str(&e.message),
         }
     }
 }

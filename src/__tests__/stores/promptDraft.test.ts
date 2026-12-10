@@ -5,14 +5,21 @@ vi.mock("../../stores/promptDraftDatabase", () => ({
 	ACTIVE_STORE: "active",
 	PARKED_STORE: "parked",
 	openPromptDraftDatabase: async () => ({
-		transaction: () => ({
-			objectStore: () => ({
-				put: (value: unknown) => puts.push(value),
-				delete: () => {},
-				// Nothing stored: hydration finds no draft.
-				get: () => ({}),
-			}),
-		}),
+		transaction: () => {
+			const transaction = {
+				oncomplete: () => {},
+				objectStore: () => ({
+					put: (value: unknown) => {
+						puts.push(value);
+						queueMicrotask(() => transaction.oncomplete());
+					},
+					delete: () => {},
+					// Nothing stored: hydration finds no draft.
+					get: () => ({}),
+				}),
+			};
+			return transaction;
+		},
 	}),
 }));
 

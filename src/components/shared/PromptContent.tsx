@@ -1,31 +1,15 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { type Component, createMemo, createSignal, For, type JSX, Show } from "solid-js";
+import { type Component, createMemo, For, type JSX, Show } from "solid-js";
+import { t } from "../../i18n";
 import { isTauri } from "../../transport";
 import { browserLocalImageUrl } from "../../utils/repoImageUrl";
+import { ChatImage } from "./ChatImage";
 import s from "./PromptContent.module.css";
 
 /** An ACP image block, inline base64 as the protocol carries it. */
 export type PromptImageBlock = { mimeType: string; data: string };
 
 type PromptImage = { src: string | null; title?: string };
-
-const ImagePreview: Component<{ image: PromptImage }> = (props) => {
-	const [failed, setFailed] = createSignal(false);
-	return (
-		<div class={s.frame} title={props.image.title}>
-			<Show
-				when={props.image.src && !failed()}
-				fallback={
-					<span class={s.unavailable} role="img" aria-label="Image unavailable">
-						Image unavailable
-					</span>
-				}
-			>
-				<img src={props.image.src!} alt="Attached image" onError={() => setFailed(true)} />
-			</Show>
-		</div>
-	);
-};
 
 /** The same attachment presentation for queued prompts and delivered user messages.
  * Terminal prompts reference images as `[image: path]`; ACP prompts carry image blocks. */
@@ -43,7 +27,12 @@ export const PromptContent: Component<{
 			images.push({ src: isTauri() ? convertFileSrc(file) : browserLocalImageUrl(file, true), title: file });
 			return "";
 		});
-		return { images, text: images.length ? text.trim() : text };
+		return {
+			images,
+			text: (images.length ? text.trim() : text).replace(/^\[image\]$/gm, () =>
+				t("chatImage.unavailable", "Image unavailable: the original could not be loaded or was not retained."),
+			),
+		};
 	});
 	return (
 		<div class={s.content}>
@@ -54,7 +43,11 @@ export const PromptContent: Component<{
 						content().images.length === 1 ? "single" : content().images.length === 2 ? "pair" : "grid"
 					}
 				>
-					<For each={content().images}>{(image) => <ImagePreview image={image} />}</For>
+					<For each={content().images}>
+						{(image) => (
+							<ChatImage src={image.src} caption={image.title ?? t("chatImage.attached", "Attached image")} />
+						)}
+					</For>
 				</div>
 			</Show>
 			<Show when={content().text}>

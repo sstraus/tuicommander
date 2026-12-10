@@ -18,11 +18,16 @@ pub struct CheckSummary {
     pub total: u32,
 }
 
-/// Pre-computed merge/review state label for the UI
-#[derive(Clone, Serialize, Debug, PartialEq)]
-pub struct StateLabel {
-    pub label: String,
-    pub css_class: String,
+/// Typed merge readiness of a PR. The UI owns the label and CSS class for each variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeReadiness {
+    Conflicts,
+    Ready,
+    Behind,
+    Blocked,
+    Unstable,
+    Draft,
 }
 
 /// Whether a PR's branch conflicts with its base — as far as GitHub has
@@ -64,71 +69,25 @@ pub fn classify_conflict_state(
     }
 }
 
-/// Classify merge readiness from mergeable + merge_state_status fields
+/// Classify merge readiness from mergeable + merge_state_status fields.
+/// `None` while GitHub recomputes (UNKNOWN) or for states with nothing to report.
 pub fn classify_merge_state(
     mergeable: Option<&str>,
     merge_state_status: Option<&str>,
-) -> Option<StateLabel> {
+) -> Option<MergeReadiness> {
     match classify_conflict_state(mergeable, merge_state_status) {
-        ConflictState::Conflicting => {
-            return Some(StateLabel {
-                label: "Conflicts".to_string(),
-                css_class: "conflicting".to_string(),
-            });
-        }
-        // No chip at all while GitHub recomputes — same as before, and still the
-        // honest answer: the popover has nothing to report yet. The sidebar
-        // badge, which must render *something* in that slot, shows its neutral
-        // checking state instead.
+        ConflictState::Conflicting => return Some(MergeReadiness::Conflicts),
         ConflictState::Checking => return None,
         ConflictState::Clear => {}
     }
 
     match merge_state_status {
-        Some("CLEAN") => Some(StateLabel {
-            label: "Ready to merge".to_string(),
-            css_class: "clean".to_string(),
-        }),
-        Some("BEHIND") => Some(StateLabel {
-            label: "Behind base".to_string(),
-            css_class: "behind".to_string(),
-        }),
-        Some("BLOCKED") => Some(StateLabel {
-            label: "Blocked".to_string(),
-            css_class: "blocked".to_string(),
-        }),
-        Some("UNSTABLE") => Some(StateLabel {
-            label: "Unstable".to_string(),
-            css_class: "blocked".to_string(),
-        }),
-        Some("DRAFT") => Some(StateLabel {
-            label: "Draft".to_string(),
-            css_class: "behind".to_string(),
-        }),
-        Some("DIRTY") => Some(StateLabel {
-            label: "Conflicts".to_string(),
-            css_class: "conflicting".to_string(),
-        }),
+        Some("CLEAN") => Some(MergeReadiness::Ready),
+        Some("BEHIND") => Some(MergeReadiness::Behind),
+        Some("BLOCKED") => Some(MergeReadiness::Blocked),
+        Some("UNSTABLE") => Some(MergeReadiness::Unstable),
+        Some("DRAFT") => Some(MergeReadiness::Draft),
         _ => None, // UNKNOWN, HAS_HOOKS — don't show
-    }
-}
-
-/// Classify review decision into display label
-pub fn classify_review_state(review_decision: Option<&str>) -> Option<StateLabel> {
-    match review_decision {
-        Some("APPROVED") => Some(StateLabel {
-            label: "Approved".to_string(),
-            css_class: "approved".to_string(),
-        }),
-        Some("CHANGES_REQUESTED") => Some(StateLabel {
-            label: "Changes requested".to_string(),
-            css_class: "changes-requested".to_string(),
-        }),
-        Some("REVIEW_REQUIRED") => Some(StateLabel {
-            label: "Review required".to_string(),
-            css_class: "review-required".to_string(),
-        }),
-        _ => None,
     }
 }
 
@@ -196,12 +155,11 @@ pub struct BranchPrStatus {
     pub head_ref_oid: String,
     pub created_at: String,
     pub updated_at: String,
-    pub merge_state_label: Option<StateLabel>,
+    pub merge_readiness: Option<MergeReadiness>,
     /// The conflict verdict both surfaces render. Sent pre-computed so the
     /// sidebar badge cannot re-derive it from `mergeable` alone and disagree
     /// with the popover (#8537).
     pub conflict_state: ConflictState,
-    pub review_state_label: Option<StateLabel>,
     /// Repo-level: merge commits allowed
     pub merge_commit_allowed: bool,
     /// Repo-level: squash merge allowed
@@ -444,15 +402,10 @@ pub fn parse_pr_node(v: &serde_json::Value) -> Option<BranchPrStatus> {
     let created_at = v["createdAt"].as_str().unwrap_or("").to_string();
     let updated_at = v["updatedAt"].as_str().unwrap_or("").to_string();
 
-    let merge_state_label =
+    let merge_readiness =
         classify_merge_state(Some(mergeable.as_str()), Some(merge_state_status.as_str()));
     let conflict_state =
         classify_conflict_state(Some(mergeable.as_str()), Some(merge_state_status.as_str()));
-    let review_state_label = classify_review_state(if review_decision.is_empty() {
-        None
-    } else {
-        Some(review_decision.as_str())
-    });
 
     Some(BranchPrStatus {
         branch,
@@ -481,9 +434,8 @@ pub fn parse_pr_node(v: &serde_json::Value) -> Option<BranchPrStatus> {
         head_ref_oid,
         created_at,
         updated_at,
-        merge_state_label,
+        merge_readiness,
         conflict_state,
-        review_state_label,
         // Defaults — stamped with real values from repo-level response after parsing
         merge_commit_allowed: true,
         squash_merge_allowed: true,
@@ -729,6 +681,7 @@ pub struct IntakePullRequest {
     pub labels: Vec<String>,
     pub head_sha: String,
     pub base_sha: String,
+    pub base_ref: String,
     pub updated_at: String,
 }
 
@@ -736,7 +689,7 @@ pub struct IntakePullRequest {
 pub fn intake_pull_requests_section(after: Option<&str>) -> String {
     let after = serde_json::to_string(&after).expect("a cursor is a JSON string or null");
     format!(
-        "intakePullRequests: pullRequests(first: 100, states: [OPEN], after: {after}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{\n      nodes {{ number title body updatedAt headRefOid baseRefOid labels(first: 10) {{ nodes {{ name }} pageInfo {{ hasNextPage }} }} }}\n      pageInfo {{ hasNextPage endCursor }}\n    }}"
+        "intakePullRequests: pullRequests(first: 100, states: [OPEN], after: {after}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{\n      nodes {{ number title body updatedAt headRefOid baseRefOid baseRefName labels(first: 10) {{ nodes {{ name }} pageInfo {{ hasNextPage }} }} }}\n      pageInfo {{ hasNextPage endCursor }}\n    }}"
     )
 }
 
@@ -758,6 +711,7 @@ pub fn parse_intake_pr_node(v: &serde_json::Value) -> Option<IntakePullRequest> 
             .collect::<Option<_>>()?,
         head_sha: v["headRefOid"].as_str()?.to_string(),
         base_sha: v["baseRefOid"].as_str()?.to_string(),
+        base_ref: v["baseRefName"].as_str()?.to_string(),
         updated_at: v["updatedAt"].as_str()?.to_string(),
     })
 }
@@ -1217,7 +1171,7 @@ mod tests {
         let node = |more: bool| {
             serde_json::json!({
                 "number": 5, "title": "t", "body": "b", "updatedAt": "2026-11-11T10:00:00Z",
-                "headRefOid": "a", "baseRefOid": "b",
+                "headRefOid": "a", "baseRefOid": "b", "baseRefName": "main",
                 "labels": {"nodes": [{"name": "bug"}], "pageInfo": {"hasNextPage": more}}
             })
         };

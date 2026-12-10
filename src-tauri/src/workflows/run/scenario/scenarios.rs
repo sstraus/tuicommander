@@ -65,7 +65,7 @@ fn build_a() -> Rig {
             .config
             .insert("request".into(), request.clone());
         definition.outcomes = ["done".into(), "blocked".into()].into();
-        definition.control = serde_json::from_value(json!({"nodes":{"start":{"type":"start"},"work":{"type":"activity","activity":0},"check":{"type":"condition","condition":"verdict"},"approve":{"type":"activity","activity":1},"end":{"type":"end","outcome":"done"},"blocked":{"type":"end","outcome":"blocked"}},"edges":{"start":{"next":"work"},"work":{"complete":"check"},"check":{"true":"approve","false":"blocked","unknown":"blocked"},"approve":{"complete":"end"}}})).unwrap();
+        definition.control = serde_json::from_value(json!({"nodes":{"start":{"type":"start"},"work":{"type":"activity","activity":0},"check":{"type":"condition","condition":"verdict"},"approve":{"type":"activity","activity":1},"end":{"type":"end","outcome":"done"},"blocked":{"type":"end","outcome":"blocked"}},"edges":{"start":{"next":"work"},"work":{"complete":"check"},"check":{"true":"approve","false":"blocked","unknown":"blocked"},"approve":{"complete":"end","declined":"blocked","expired":"blocked"}}})).unwrap();
         definition.conditions = serde_json::from_value(json!({"verdict":{"operator":"compare","comparison":"equal","left":{"source":"activity_output","activity":0,"field":"result"},"right":{"source":"constant","value":{"next":7}}}})).unwrap();
         definition.input_bindings = serde_json::from_value(json!({"0":{"text":{"source":"workflow_input","field":"text"}},"1":{"text":{"source":"workflow_input","field":"text"}}})).unwrap();
         definition.output_bindings = serde_json::from_value(
@@ -171,6 +171,7 @@ fn model_rig(drift: bool, max_concurrency: u32, define: DefineGraph) -> Rig {
     )
     .unwrap();
     let draft = TriggerBindingDraft {
+        standing_grant: None,
         id: "daily-text".into(),
         publication: PublicationRef {
             project: project.clone(),

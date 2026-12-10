@@ -1,7 +1,8 @@
-import type { Setter } from "solid-js";
+import { createEffect, createSignal, onCleanup, type Setter } from "solid-js";
 import { AGENTS, type AgentRunConfig, type AgentType } from "../agents";
 import type { ContextMenuItem } from "../components/ContextMenu";
 import type { AgentLaunchMenuItem } from "../components/ContextMenu/AgentLaunchMenu";
+import type { PromptReceipt } from "../components/PromptInspector/PromptInspector";
 import { t } from "../i18n";
 import { invoke } from "../invoke";
 import { getModifierSymbol } from "../platform";
@@ -25,6 +26,7 @@ import type { useSplitPanes } from "./useSplitPanes";
 import type { useTerminalLifecycle } from "./useTerminalLifecycle";
 
 interface TerminalContextMenuOptions {
+	contextMenuVisible: () => boolean;
 	agentDetection: ReturnType<typeof useAgentDetection>;
 	gitOps: ReturnType<typeof useGitOperations>;
 	splitPanes: ReturnType<typeof useSplitPanes>;
@@ -122,7 +124,7 @@ export function useTerminalContextMenus(options: TerminalContextMenuOptions): {
 		if (!flat) void ensureAgentConfigsForRepo(repoPath).catch(() => {});
 		const machineConfigs = agentConfigsForRepo(repoPath);
 
-		const buildAgentEntry = (agent: (typeof enabled)[0]) => {
+		const buildAgentEntry = (agent: { type: AgentType }) => {
 			const config = AGENTS[agent.type];
 			const runConfigs = machineConfigs.getRunConfigs(agent.type);
 			const launchAgent = async (key: string, command: string, env?: AgentRunConfig["env"]) => {
@@ -134,6 +136,7 @@ export function useTerminalContextMenus(options: TerminalContextMenuOptions): {
 				terminalsStore.update(termId, {
 					name: config.name,
 					nameIsCustom: false,
+					launchTitlePending: true,
 					pendingInitCommand: scopedLaunchCommand(pendingInitCommand, env, newTerminalShellFamily()),
 					agentType: agent.type,
 					agentLaunchCommand: command,
@@ -166,21 +169,23 @@ export function useTerminalContextMenus(options: TerminalContextMenuOptions): {
 			return uiStore.rankAgentLaunches(
 				repoPath,
 				branchName,
-				enabled.flatMap((agent) => {
-					const { config, children } = buildAgentEntry(agent);
-					const runConfigs = machineConfigs.getRunConfigs(agent.type);
-					return children.map((child, index) => {
-						const configName = children.length > 1 ? runConfigs[index]?.name : undefined;
-						return {
-							...child,
-							label: configName ? `${config.name} ${configName}` : config.name,
-							agentType: agent.type,
-							agentName: config.name,
-							configName,
-							isDefault: runConfigs[index]?.is_default ?? true,
-						};
-					});
-				}),
+				enabled
+					.filter((agent) => agent.available)
+					.flatMap<AgentLaunchMenuItem & { key: string }>((agent) => {
+						const { config, children } = buildAgentEntry(agent);
+						const runConfigs = machineConfigs.getRunConfigs(agent.type);
+						return children.map((child, index) => {
+							const configName = children.length > 1 ? runConfigs[index]?.name : undefined;
+							return {
+								...child,
+								label: configName ? `${config.name} ${configName}` : config.name,
+								agentType: agent.type,
+								agentName: config.name,
+								configName,
+								isDefault: runConfigs[index]?.is_default ?? true,
+							};
+						});
+					}),
 			);
 		}
 
@@ -227,15 +232,30 @@ export function useTerminalContextMenus(options: TerminalContextMenuOptions): {
 		];
 	};
 
+	const [receiptSession, setReceiptSession] = createSignal<string | null>(null);
+	createEffect(() => {
+		const visible = options.contextMenuVisible();
+		const sessionId = terminalsStore.getActive()?.sessionId;
+		setReceiptSession(null);
+		if (!visible || !sessionId) return;
+		let active = true;
+		onCleanup(() => {
+			active = false;
+		});
+		void invoke<PromptReceipt>("get_prompt_receipt", { sessionId })
+			.then((receipt) => {
+				if (
+					active &&
+					terminalsStore.getActive()?.sessionId === sessionId &&
+					receipt.sections.some((section) => section.status !== "not_observable")
+				) {
+					setReceiptSession(sessionId);
+				}
+			})
+			.catch(() => {});
+	});
+
 	const getContextMenuItems = (): ContextMenuItem[] => [
-		{
-			label: "Inspect Launch Instructions…",
-			disabled: !terminalsStore.getActive()?.sessionId,
-			action: () => {
-				const id = terminalsStore.getActive()?.sessionId;
-				if (id) options.openPromptInspector(id);
-			},
-		},
 		...(options.agentDetection.getAvailable().length > 0
 			? [{ label: "Agents", action: () => {}, disabled: activeTerminalBusy(), children: buildAgentMenuItems() }]
 			: []),
@@ -324,6 +344,24 @@ export function useTerminalContextMenus(options: TerminalContextMenuOptions): {
 		...buildRegisteredActionGroup(),
 		...buildSmartPromptGroup(),
 		...splitRemovalItem(),
+		...(receiptSession() && receiptSession() === terminalsStore.getActive()?.sessionId
+			? [
+					{
+						label: "Diagnostics",
+						action: () => {},
+						children: [
+							{
+								label: "Inspect Launch Instructions…",
+								disabled: !terminalsStore.getActive()?.sessionId,
+								action: () => {
+									const id = terminalsStore.getActive()?.sessionId;
+									if (id) options.openPromptInspector(id);
+								},
+							},
+						],
+					},
+				]
+			: []),
 		{
 			label: "Close Terminal",
 			shortcut: keyFor("close-terminal"),
@@ -394,7 +432,12 @@ export function useTerminalContextMenus(options: TerminalContextMenuOptions): {
 	const buildNewTabAgentMenuItems = (repoPath: string, branchName: string) => {
 		const connectionId = getRepoConnection(repoPath);
 		if (!connectionId)
-			return buildRepoAgentMenuItems(repoPath, branchName, true, options.agentDetection.getAvailable());
+			return buildRepoAgentMenuItems(
+				repoPath,
+				branchName,
+				true,
+				Array.from(options.agentDetection.detections().values()),
+			);
 		const baseUrl = getRemoteBaseUrl(connectionId);
 		if (!baseUrl) return [];
 		const configs = agentConfigsForRepo(repoPath);

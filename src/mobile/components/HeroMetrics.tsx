@@ -1,7 +1,7 @@
 import { For } from "solid-js";
 import { Button } from "../../components/ui/Button";
+import { SESSION_STATUS_LABELS, type SessionStatus } from "../utils/deriveStatus";
 import styles from "./HeroMetrics.module.css";
-import type { SessionStatus } from "./StatusBadge";
 
 interface HeroMetricsProps {
 	workingCount: number;
@@ -28,7 +28,7 @@ export function HeroMetrics(props: HeroMetricsProps) {
 								{status === "busy" ? props.workingCount : status === "idle" ? props.idleCount : props.awaitingCount}
 							</span>
 							<span class={styles.label} data-testid="metric-label">
-								{status === "busy" ? "Working" : status === "idle" ? "Idle" : "Awaiting"}
+								{SESSION_STATUS_LABELS[status]}
 							</span>
 						</span>
 					</Button>

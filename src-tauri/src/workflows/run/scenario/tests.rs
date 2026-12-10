@@ -132,6 +132,32 @@ sweep_tests!(b_script_native_subflow,
     sweep_b_lost_reply: Group::LostReply,
     ; full full_sweep_b_script_native_pinned_subflow);
 
+// Catches: recovery repeatedly cancels an already settled effect, so the actor
+// never drains and the replacement owner cannot open the run database.
+#[tokio::test]
+async fn restart_releases_run_database_after_effects_settle() {
+    let scenario = a_scheduled_text();
+    let mut rig = (scenario.build)();
+    let id = (rig.start)(&rig);
+    let run = rig.settle(&id, std::time::Duration::from_secs(2)).await;
+    (scenario.expect)(&run);
+
+    // Drain a recovery pass over the terminal ledger before giving up its owner
+    // reference, even if the restart drops the rig's reference first.
+    let owner = rig.owner.clone();
+    let drain = tokio::spawn(async move {
+        super::runtime::run_actor(
+            std::sync::Arc::downgrade(&owner),
+            id,
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+        )
+        .await;
+        drop(owner);
+    });
+    rig.restart().await;
+    drain.await.unwrap();
+}
+
 // Catches: a scheduled tick after a daemon restart builds its registry before the fresh
 // host loads the project catalog, so the first due occurrence fails with "handler
 // unavailable: host.approval@1" and is not admitted.

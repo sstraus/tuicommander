@@ -37,6 +37,7 @@ export const PaneNodeView: Component<{
 	visible?: () => boolean;
 	onCloseTab: (id: string) => void;
 	onOpenFilePath: (path: string, line?: number, col?: number) => void;
+	onOpenSettings?: (tab?: string) => void;
 	onTerminalFocus: (id: string) => void;
 	onCwdChange?: (id: string, cwd: string) => void;
 	onNewTerminal?: (groupId: string) => void;
@@ -49,6 +50,7 @@ export const PaneNodeView: Component<{
 					visible={props.visible}
 					onCloseTab={props.onCloseTab}
 					onOpenFilePath={props.onOpenFilePath}
+					onOpenSettings={props.onOpenSettings}
 					onTerminalFocus={props.onTerminalFocus}
 					onCwdChange={props.onCwdChange}
 					onNewTerminal={props.onNewTerminal}
@@ -60,6 +62,7 @@ export const PaneNodeView: Component<{
 					visible={props.visible}
 					onCloseTab={props.onCloseTab}
 					onOpenFilePath={props.onOpenFilePath}
+					onOpenSettings={props.onOpenSettings}
 					onTerminalFocus={props.onTerminalFocus}
 					onCwdChange={props.onCwdChange}
 					onNewTerminal={props.onNewTerminal}
@@ -76,6 +79,7 @@ const PaneBranchView: Component<{
 	visible?: () => boolean;
 	onCloseTab: (id: string) => void;
 	onOpenFilePath: (path: string, line?: number, col?: number) => void;
+	onOpenSettings?: (tab?: string) => void;
 	onTerminalFocus: (id: string) => void;
 	onCwdChange?: (id: string, cwd: string) => void;
 	onNewTerminal?: (groupId: string) => void;
@@ -165,6 +169,7 @@ const PaneBranchView: Component<{
 								visible={props.visible}
 								onCloseTab={props.onCloseTab}
 								onOpenFilePath={props.onOpenFilePath}
+								onOpenSettings={props.onOpenSettings}
 								onTerminalFocus={props.onTerminalFocus}
 								onCwdChange={props.onCwdChange}
 								onNewTerminal={props.onNewTerminal}
@@ -194,6 +199,7 @@ const PaneGroupView: Component<{
 	visible?: () => boolean;
 	onCloseTab: (id: string) => void;
 	onOpenFilePath: (path: string, line?: number, col?: number) => void;
+	onOpenSettings?: (tab?: string) => void;
 	onTerminalFocus: (id: string) => void;
 	onCwdChange?: (id: string, cwd: string) => void;
 	onNewTerminal?: (groupId: string) => void;
@@ -370,6 +376,7 @@ const PaneGroupView: Component<{
 									visible={() => (props.visible?.() ?? true) && tab.id === group()?.activeTabId}
 									onCloseTab={props.onCloseTab}
 									onOpenFilePath={props.onOpenFilePath}
+									onOpenSettings={props.onOpenSettings}
 									onTerminalFocus={props.onTerminalFocus}
 									onCwdChange={props.onCwdChange}
 								/>
@@ -406,6 +413,7 @@ const PaneTabContent: Component<{
 	visible: () => boolean;
 	onCloseTab: (id: string) => void;
 	onOpenFilePath: (path: string, line?: number, col?: number) => void;
+	onOpenSettings?: (tab?: string) => void;
 	onTerminalFocus: (id: string) => void;
 	onCwdChange?: (id: string, cwd: string) => void;
 }> = (props) => {
@@ -416,6 +424,7 @@ const PaneTabContent: Component<{
 					tabId={props.tab.id}
 					onFocus={props.onTerminalFocus}
 					onOpenFilePath={props.onOpenFilePath}
+					onOpenSettings={props.onOpenSettings}
 					onCwdChange={props.onCwdChange}
 				/>
 			</Match>
@@ -438,6 +447,7 @@ const TerminalPane: Component<{
 	tabId: string;
 	onFocus: (id: string) => void;
 	onOpenFilePath: (path: string, line?: number, col?: number) => void;
+	onOpenSettings?: (tab?: string) => void;
 	onCwdChange?: (id: string, cwd: string) => void;
 }> = (props) => {
 	const terminal = () => terminalsStore.get(props.tabId);
@@ -455,6 +465,7 @@ const TerminalPane: Component<{
 				cwd={terminal()?.cwd || null}
 				onFocus={props.onFocus}
 				onOpenFilePath={props.onOpenFilePath}
+				onOpenSettings={props.onOpenSettings}
 				metaHotkeys={metaHotkeys()}
 				onCwdChange={props.onCwdChange}
 			/>

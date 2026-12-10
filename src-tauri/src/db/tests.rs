@@ -104,8 +104,6 @@ fn the_first_start_removes_every_old_file_and_later_starts_keep_new_logs() {
 // waiting for each other within the busy timeout.
 #[test]
 fn two_stores_write_tuic_sqlite3_concurrently_without_busy_errors() {
-    // DEFERRED (2026-12-05) — the load-only SQLITE_BUSY needs a failing lock/operation
-    // trace before changing the shared timeout budget or writer scheduling.
     let dir = temp_dir();
     let path = dir.path().join(TUIC_DB);
     let stories = crate::stories::StoryStore::open_at(&path).unwrap();
@@ -114,6 +112,8 @@ fn two_stores_write_tuic_sqlite3_concurrently_without_busy_errors() {
     probe.busy_timeout(Duration::ZERO).unwrap();
     let (locked_tx, locked_rx) = std::sync::mpsc::channel();
     let (writing_tx, writing_rx) = std::sync::mpsc::channel();
+    let (plan_finished, wait_for_plan) = std::sync::mpsc::channel();
+    let (launch_finished, wait_for_launch) = std::sync::mpsc::channel();
     let started = std::time::Instant::now();
     let trace = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let record = {
@@ -151,6 +151,14 @@ fn two_stores_write_tuic_sqlite3_concurrently_without_busy_errors() {
             tx.commit()
                 .map_err(|error| format!("launch {index} commit: {error}"))?;
             launch_record("launch lock released", index);
+            // The first pair exercises the real busy handler. After that,
+            // alternate writes so neither loop can starve the other.
+            if index > 0 && launch_finished.send(()).is_err() {
+                break;
+            }
+            if wait_for_plan.recv().is_err() {
+                break; // The plan writer reports its own failure below.
+            }
         }
         Ok(())
     });
@@ -167,6 +175,9 @@ fn two_stores_write_tuic_sqlite3_concurrently_without_busy_errors() {
     writing_tx.send(()).unwrap();
     let mut plan_result = Ok(());
     for index in 0..200 {
+        if index > 0 && wait_for_launch.recv().is_err() {
+            break; // The launch writer reports its own failure below.
+        }
         record("plan insert begin", index);
         if let Err(error) = stories.create_plan(crate::stories::NewPlan {
             project: "/p".into(),
@@ -178,7 +189,11 @@ fn two_stores_write_tuic_sqlite3_concurrently_without_busy_errors() {
             break;
         }
         record("plan insert end", index);
+        if plan_finished.send(()).is_err() {
+            break; // The launch writer reports its own failure below.
+        }
     }
+    drop(plan_finished);
     let launch_result = launches.join().unwrap();
     let trace = trace.lock().unwrap().join("\n");
     assert!(
@@ -238,4 +253,106 @@ fn migrations_run_in_order_once() {
     migrate(&mut conn, &SECOND).unwrap();
     migrate(&mut conn, &SECOND).unwrap();
     assert_eq!(user_version(&conn).unwrap(), 2);
+}
+
+/// Every table and index of a migrated file, with the SQL that created it.
+fn layout(conn: &Connection) -> Vec<(String, String)> {
+    let mut query = conn
+        .prepare("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
+        .unwrap();
+    query
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+// Catches: a workflow-runs table still created on first use outside the
+// migration list, and the migration that adopts those tables failing on, or
+// changing the layout of, a file where they already exist with data.
+#[test]
+fn workflow_runs_migrations_own_every_table_and_adopt_lazily_created_ones() {
+    let dir = temp_dir();
+    let mut fresh = open(&dir.path().join("fresh.sqlite3")).unwrap();
+    migrate(&mut fresh, &WORKFLOW_RUNS_SCHEMA).unwrap();
+    let tables: BTreeSet<String> = fresh
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let expected: BTreeSet<String> = [
+        "neutral_workflow_runs",
+        "neutral_workflow_events",
+        "neutral_run_summaries",
+        "neutral_native_bindings",
+        "neutral_effect_resources",
+        "neutral_run_mail_intents",
+        "neutral_run_escalations",
+        "neutral_trigger_mapping_waits",
+        "neutral_trigger_intents",
+        "neutral_trigger_resources",
+        "neutral_trigger_self_events",
+        "neutral_trigger_self_writes",
+        "neutral_trigger_self_heads",
+        "neutral_trigger_baselines",
+        "neutral_github_sources",
+        "native_review_policies",
+        "native_review_admissions",
+        "native_policy_checks",
+        "native_batch_receipts",
+        "native_batch_cohorts",
+        "native_batch_members",
+        "native_batch_pins",
+        "native_batch_verdicts",
+        "native_story_proposal_caps",
+        "native_story_proposal_reservations",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(tables, expected);
+
+    // A file from the previous build: its version, plus the tables that build
+    // created on first use, holding rows.
+    let mut old = open(&dir.path().join("old.sqlite3")).unwrap();
+    let previous = Schema {
+        name: WORKFLOW_RUNS_SCHEMA.name,
+        migrations: &WORKFLOW_RUNS_SCHEMA.migrations[..5],
+    };
+    migrate(&mut old, &previous).unwrap();
+    for sql in [
+        workflow_runs::TRIGGERS,
+        workflow_runs::REVIEW_POLICY,
+        workflow_runs::BATCH,
+        workflow_runs::STORY_PROPOSALS,
+    ] {
+        old.execute_batch(sql).unwrap();
+    }
+    old.execute(
+        "INSERT INTO neutral_trigger_baselines VALUES ('p','b',3)",
+        [],
+    )
+    .unwrap();
+    old.execute(
+        "INSERT INTO native_batch_receipts VALUES ('r','e','{}')",
+        [],
+    )
+    .unwrap();
+    migrate(&mut old, &WORKFLOW_RUNS_SCHEMA).unwrap();
+    assert_eq!(
+        user_version(&old).unwrap(),
+        WORKFLOW_RUNS_SCHEMA.migrations.len() as i64
+    );
+    assert_eq!(layout(&old), layout(&fresh));
+    let kept: (i64, String) = old
+        .query_row(
+            "SELECT (SELECT revision FROM neutral_trigger_baselines WHERE project='p'),
+                    (SELECT receipt FROM native_batch_receipts WHERE run='r')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(kept, (3, "{}".to_owned()));
 }

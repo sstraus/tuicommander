@@ -31,7 +31,7 @@
 //! connection is currently attached to, and which reply belongs to which
 //! caller.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -49,10 +49,11 @@ use tokio::sync::oneshot;
 use super::activity::ActivityTracker;
 use super::events::AcpEventJournal;
 use super::{
-    AcpAttachKind, AcpAttachmentSnapshot, AcpAttachmentState, AcpCapabilitySnapshot,
-    AcpChatActivity, AcpClientError, AcpClientEvent, AcpConnectionId, AcpDetachKind, AcpHoldState,
-    AcpHostRequestId, AcpHumanWait, AcpHumanWaitKind, AcpInteractionSettlement, AcpOperation,
-    AcpPendingInteraction, AcpSessionAuthority, AcpTurnId, AcpTurnSnapshot, AcpTurnState,
+    AcpAnswerReceipt, AcpAnswerSource, AcpAttachKind, AcpAttachmentSnapshot, AcpAttachmentState,
+    AcpCapabilitySnapshot, AcpChatActivity, AcpClientError, AcpClientEvent, AcpConnectionId,
+    AcpDetachKind, AcpHoldState, AcpHostRequestId, AcpHumanWait, AcpHumanWaitKind,
+    AcpInteractionSettlement, AcpOperation, AcpPendingInteraction, AcpSessionAuthority,
+    AcpSuggestedReply, AcpSuggestedReplyReceipt, AcpTurnId, AcpTurnSnapshot, AcpTurnState,
     AcpUsageSnapshot, EgoCompactRequest, EgoCompactResponse, EgoHoldRequest, EgoHoldResponse,
     ego_ext,
 };
@@ -99,6 +100,8 @@ pub(super) enum Command {
         /// same key, and the agent answers the same `messageId` without
         /// inserting the prompt twice; `None` mints a fresh one.
         idempotency_key: Option<String>,
+        after_cancel: Option<AcpTurnId>,
+        suggestion: Option<AcpSuggestedReply>,
         reply: Reply<AcpTurnId>,
     },
     /// Admit a mail wake only while the actor's entire connection is idle.
@@ -111,6 +114,7 @@ pub(super) enum Command {
     Cancel {
         session_id: acp::SessionId,
         expected_turn: Option<AcpTurnId>,
+        require_running: bool,
         reply: Reply<()>,
     },
     /// Stop one tool call with the standard ACP v2 `tool_call/cancel`.
@@ -130,6 +134,7 @@ pub(super) enum Command {
     Respond {
         request_id: AcpHostRequestId,
         answer: Answer,
+        source: Option<AcpAnswerSource>,
         reply: Reply<AcpInteractionSettlement>,
     },
     PendingInteractions {
@@ -177,6 +182,7 @@ pub(super) enum Pending {
         claimed: Option<acp::SessionId>,
         outcome: Result<Attached, AcpClientError>,
         authority: AcpSessionAuthority,
+        lease: Option<std::fs::File>,
         reply: Reply<AcpAttachmentSnapshot>,
     },
     Detach {
@@ -194,6 +200,7 @@ pub(super) enum Pending {
         /// Whether this prompt opened the turn rather than joined it.
         starter: bool,
         idempotency_key: Option<String>,
+        suggested_reply: Option<AcpSuggestedReplyReceipt>,
         outcome: Result<acp::PromptResponse, AcpClientError>,
     },
     Config {
@@ -390,12 +397,19 @@ struct Seat {
     _watched: oneshot::Sender<()>,
 }
 
+fn checkout_lease(
+    authority: &AcpSessionAuthority,
+) -> Result<Option<std::fs::File>, AcpClientError> {
+    crate::worktree::claim_checkout_use(&authority.cwd).map_err(AcpClientError::invalid_input)
+}
+
 /// Everything one connection knows that is not on the wire.
 pub(super) struct ConnectionActor {
     connection_id: AcpConnectionId,
     capabilities: Arc<AcpCapabilitySnapshot>,
     journal: Arc<AcpEventJournal>,
     attachments: HashMap<acp::SessionId, AcpAttachmentSnapshot>,
+    checkout_leases: HashMap<acp::SessionId, std::fs::File>,
     /// When each attachment was made, so snapshots list them in attach order
     /// and the last one is the session most recently opened.
     attach_order: HashMap<acp::SessionId, u64>,
@@ -417,6 +431,8 @@ pub(super) struct ConnectionActor {
     /// What each session's current turn has shown so far, which decides
     /// whether an `idle` ends it.
     turn_progress: HashMap<acp::SessionId, TurnProgress>,
+    // The actor orders claims before sending any bytes to the agent.
+    submitted_suggestions: HashSet<(acp::SessionId, String)>,
     /// Open seats in the order the agent asked, which is the order they are
     /// shown in and the order a cancel settles them in. A map keyed by id
     /// would have made that order depend on hashing.
@@ -487,6 +503,7 @@ impl ConnectionActor {
             capabilities,
             journal,
             attachments: HashMap::new(),
+            checkout_leases: HashMap::new(),
             attach_order: HashMap::new(),
             next_attach: 0,
             fork_boundaries: HashMap::new(),
@@ -495,6 +512,7 @@ impl ConnectionActor {
             initial_config: HashMap::new(),
             unidentified_attaches: 0,
             turn_progress: HashMap::new(),
+            submitted_suggestions: HashSet::new(),
             seats: Vec::new(),
             contradicted: Arc::new(AtomicBool::new(false)),
             publish,
@@ -627,14 +645,18 @@ impl ConnectionActor {
                     method = "session/new",
                     "ACP attach"
                 );
-                match self.start_new_session(&authority, profiles, connection) {
-                    Ok(sent) => {
+                match checkout_lease(&authority).and_then(|lease| {
+                    self.start_new_session(&authority, profiles, connection)
+                        .map(|sent| (lease, sent))
+                }) {
+                    Ok((lease, sent)) => {
                         self.unidentified_attaches += 1;
                         in_flight.push(Box::pin(async move {
                             Pending::Attach {
                                 claimed: None,
                                 outcome: sent.await,
                                 authority,
+                                lease,
                                 reply,
                             }
                         }));
@@ -648,8 +670,11 @@ impl ConnectionActor {
                 session_id,
                 authority,
                 reply,
-            } => match self.start_attach(kind, session_id, &authority, at_message_id, connection) {
-                Ok((claimed, sent)) => {
+            } => match checkout_lease(&authority).and_then(|lease| {
+                self.start_attach(kind, session_id, &authority, at_message_id, connection)
+                    .map(|(claimed, sent)| (lease, claimed, sent))
+            }) {
+                Ok((lease, claimed, sent)) => {
                     if claimed.is_none() {
                         self.unidentified_attaches += 1;
                     }
@@ -658,6 +683,7 @@ impl ConnectionActor {
                             claimed,
                             outcome: sent.await,
                             authority,
+                            lease,
                             reply,
                         }
                     }));
@@ -695,28 +721,98 @@ impl ConnectionActor {
                 prompt,
                 meta,
                 idempotency_key,
+                after_cancel,
+                suggestion,
                 reply,
-            } => match self.start_prompt(
-                &session_id,
-                prompt,
-                meta,
-                idempotency_key.clone(),
-                connection,
-            ) {
-                Ok((turn_id, starter, sent)) => {
-                    let _ = reply.send(Ok(turn_id));
-                    in_flight.push(Box::pin(async move {
-                        Pending::Turn {
-                            session_id,
-                            turn_id,
-                            starter,
-                            idempotency_key,
-                            outcome: sent.await,
-                        }
-                    }));
+            } => {
+                if let Some(expected) = after_cancel
+                    && !self.attachments.get(&session_id).is_some_and(|attachment| {
+                        attachment.state == AcpAttachmentState::Idle
+                            && attachment.active_turn.as_ref().is_some_and(|turn| {
+                                turn.turn_id == expected
+                                    && turn.state == AcpTurnState::Settled
+                                    && turn.stop_reason == Some(acp::StopReason::Cancelled)
+                            })
+                    })
+                {
+                    let _ = reply.send(Err(AcpClientError::no_active_turn(
+                        self.connection_id,
+                        session_id,
+                    )));
+                    return;
                 }
-                Err(error) => drop(reply.send(Err(error))),
-            },
+                let mut idempotency_key = idempotency_key;
+                let suggested_reply = match suggestion {
+                    None => None,
+                    Some(suggestion) => {
+                        if suggestion.offer_id.trim().is_empty() || suggestion.offer_id.len() > 1024
+                        {
+                            let _ = reply.send(Err(AcpClientError::invalid_input(
+                                "The suggested reply is unavailable",
+                            )));
+                            return;
+                        }
+                        let [acp::ContentBlock::Text(text)] = prompt.as_slice() else {
+                            let _ = reply.send(Err(AcpClientError::invalid_input(
+                                "A suggested reply must be one text block",
+                            )));
+                            return;
+                        };
+                        let offer_id = suggestion.offer_id;
+                        if text.text.trim().is_empty()
+                            || text.text.len() > 4096
+                            || self.submitted_suggestions.len() >= 4096
+                            || !self
+                                .submitted_suggestions
+                                .insert((session_id.clone(), offer_id.clone()))
+                        {
+                            let _ = reply.send(Err(AcpClientError::invalid_input(
+                                "This suggested reply is no longer available",
+                            )));
+                            return;
+                        }
+                        use sha2::{Digest, Sha256};
+                        idempotency_key = Some(format!(
+                            "tuic-suggested-reply-{}",
+                            hex::encode(Sha256::digest(offer_id.as_bytes()))
+                        ));
+                        Some(AcpSuggestedReplyReceipt {
+                            offer_id,
+                            text: text.text.clone(),
+                            source: suggestion.source,
+                            at: chrono::Utc::now(),
+                        })
+                    }
+                };
+                match self.start_prompt(
+                    &session_id,
+                    prompt,
+                    meta,
+                    idempotency_key.clone(),
+                    connection,
+                ) {
+                    Ok((turn_id, starter, sent)) => {
+                        let _ = reply.send(Ok(turn_id));
+                        in_flight.push(Box::pin(async move {
+                            Pending::Turn {
+                                session_id,
+                                turn_id,
+                                starter,
+                                idempotency_key,
+                                suggested_reply,
+                                outcome: sent.await,
+                            }
+                        }));
+                    }
+                    Err(error) => {
+                        if let Some(choice) = suggested_reply {
+                            self.submitted_suggestions
+                                .remove(&(session_id, choice.offer_id));
+                        }
+                        let _ = reply.send(Err(error));
+                    }
+                }
+            }
             Command::WakeIdle {
                 session_id,
                 prompt,
@@ -741,6 +837,7 @@ impl ConnectionActor {
                                 turn_id,
                                 starter,
                                 idempotency_key: None,
+                                suggested_reply: None,
                                 outcome: sent.await,
                             }
                         }));
@@ -751,9 +848,15 @@ impl ConnectionActor {
             Command::Cancel {
                 session_id,
                 expected_turn,
+                require_running,
                 reply,
             } => {
-                let _ = reply.send(self.cancel(&session_id, expected_turn, connection));
+                let _ = reply.send(self.cancel(
+                    &session_id,
+                    expected_turn,
+                    require_running,
+                    connection,
+                ));
             }
             Command::CancelToolCall {
                 session_id,
@@ -771,9 +874,10 @@ impl ConnectionActor {
             Command::Respond {
                 request_id,
                 answer,
+                source,
                 reply,
             } => {
-                let _ = reply.send(self.respond(request_id, answer));
+                let _ = reply.send(self.respond(request_id, answer, source));
             }
             Command::PendingInteractions { reply } => {
                 let _ = reply.send(Ok(self.pending_interactions()));
@@ -1015,7 +1119,7 @@ impl ConnectionActor {
                 self.journal
                     .append(unseatable.clone(), None, interaction.requested(request_id));
                 let refusal = interaction.refusal();
-                let event = Self::settled(request_id, &refusal);
+                let event = Self::settled(request_id, &refusal, None);
                 interaction.answer(refusal);
                 self.journal.append(unseatable, None, event);
                 return;
@@ -1087,6 +1191,7 @@ impl ConnectionActor {
         &mut self,
         request_id: AcpHostRequestId,
         answer: Answer,
+        source: Option<AcpAnswerSource>,
     ) -> Result<AcpInteractionSettlement, AcpClientError> {
         let index = self
             .seats
@@ -1098,7 +1203,47 @@ impl ConnectionActor {
         self.validate(&self.seats[index], &answer)?;
 
         let seat = self.seats.remove(index);
-        let event = Self::settled(request_id, &answer);
+        let intervention = match &seat.interaction {
+            Interaction::Elicitation { request, .. } => request
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("it.straus.tuicommander/intervention"))
+                .and_then(|target| target.get("kind"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|kind| matches!(*kind, "terminal" | "preview")),
+            _ => None,
+        };
+        let receipt = source.map(|source| AcpAnswerReceipt {
+            source,
+            at: chrono::Utc::now(),
+            intervention: intervention.map(str::to_owned),
+            choice: match (&seat.interaction, &answer) {
+                (
+                    Interaction::Permission { request, .. },
+                    Answer::Permission(acp::RequestPermissionOutcome::Selected(selected)),
+                ) => request
+                    .options
+                    .iter()
+                    .find(|option| option.option_id == selected.option_id)
+                    .map(|option| option.name.clone()),
+                (_, Answer::Elicitation(action)) if intervention.is_some() => match action {
+                    acp::ElicitationAction::Accept(_) => Some("Done".into()),
+                    acp::ElicitationAction::Decline => Some("Skipped".into()),
+                    _ => None,
+                },
+                (
+                    Interaction::Elicitation { request, .. },
+                    Answer::Elicitation(acp::ElicitationAction::Accept(accepted)),
+                ) => Some(
+                    fixed_form_choice(&request.mode, accepted).unwrap_or_else(|| "Accepted".into()),
+                ),
+                (_, Answer::Elicitation(acp::ElicitationAction::Decline)) => {
+                    Some("Declined".into())
+                }
+                _ => None,
+            },
+        });
+        let event = Self::settled(request_id, &answer, receipt);
         let turn_id = self.turn_of(&seat.session_id);
         seat.interaction.answer(answer);
         self.republish(&seat.session_id);
@@ -1120,7 +1265,7 @@ impl ConnectionActor {
         };
         let refusal = seat.interaction.refusal();
         // A refusal is valid at its own seat, so this cannot be turned away.
-        let _ = self.respond(request_id, refusal);
+        let _ = self.respond(request_id, refusal, None);
     }
 
     /// Settle every seat one session is waiting on, in the order they were
@@ -1139,7 +1284,7 @@ impl ConnectionActor {
         self.publish();
         for seat in swept {
             let refusal = seat.interaction.refusal();
-            let event = Self::settled(seat.request_id, &refusal);
+            let event = Self::settled(seat.request_id, &refusal, None);
             let turn_id = self.turn_of(&seat.session_id);
             seat.interaction.answer(refusal);
             self.journal
@@ -1210,14 +1355,20 @@ impl ConnectionActor {
         }
     }
 
-    fn settled(request_id: AcpHostRequestId, answer: &Answer) -> AcpClientEvent {
+    fn settled(
+        request_id: AcpHostRequestId,
+        answer: &Answer,
+        receipt: Option<AcpAnswerReceipt>,
+    ) -> AcpClientEvent {
         match answer {
             Answer::Permission(outcome) => AcpClientEvent::PermissionSettled {
                 request_id,
+                receipt,
                 outcome: outcome.clone(),
             },
             Answer::Elicitation(action) => AcpClientEvent::ElicitationSettled {
                 request_id,
+                receipt,
                 action: action.clone(),
             },
         }
@@ -1280,6 +1431,7 @@ impl ConnectionActor {
                 claimed,
                 outcome,
                 authority,
+                lease,
                 reply,
             } => {
                 if claimed.is_none() {
@@ -1297,13 +1449,17 @@ impl ConnectionActor {
                     Ok(attached) if attached.forked => {
                         self.resume_fork(
                             attached.session_id,
-                            authority,
+                            (authority, lease),
                             reply,
                             connection,
                             in_flight,
                         );
                     }
                     Ok(attached) => {
+                        if let Some(lease) = lease {
+                            self.checkout_leases
+                                .insert(attached.session_id.clone(), lease);
+                        }
                         let snapshot = self.record(attached, authority, attaching);
                         let _ = reply.send(Ok(snapshot));
                     }
@@ -1342,6 +1498,7 @@ impl ConnectionActor {
                 // still has the session, and forgetting it here would leave a
                 // live session nothing in this client can reach.
                 if outcome.is_ok() && self.attachments.remove(&session_id).is_some() {
+                    self.checkout_leases.remove(&session_id);
                     self.attach_order.remove(&session_id);
                     self.turn_progress.remove(&session_id);
                     self.trackers.remove(&session_id);
@@ -1363,8 +1520,16 @@ impl ConnectionActor {
                 turn_id,
                 starter,
                 idempotency_key,
+                suggested_reply,
                 outcome,
-            } => self.settle_prompt(&session_id, turn_id, starter, idempotency_key, outcome),
+            } => self.settle_prompt(
+                &session_id,
+                turn_id,
+                starter,
+                idempotency_key,
+                suggested_reply,
+                outcome,
+            ),
             Pending::Config {
                 session_id,
                 outcome,
@@ -1932,6 +2097,7 @@ impl ConnectionActor {
         turn_id: AcpTurnId,
         starter: bool,
         idempotency_key: Option<String>,
+        suggested_reply: Option<AcpSuggestedReplyReceipt>,
         outcome: Result<acp::PromptResponse, AcpClientError>,
     ) {
         let current = self.turn_running(session_id) && self.turn_of(session_id) == Some(turn_id);
@@ -1943,6 +2109,8 @@ impl ConnectionActor {
                     AcpClientEvent::PromptAccepted {
                         message_id: response.message_id.to_string(),
                         idempotency_key,
+                        suggested_reply,
+                        during_turn: current && !starter,
                     },
                 );
                 if !(current && starter) {
@@ -1996,6 +2164,7 @@ impl ConnectionActor {
         &mut self,
         session_id: &acp::SessionId,
         expected_turn: Option<AcpTurnId>,
+        require_running: bool,
         connection: &ConnectionTo<Agent>,
     ) -> Result<(), AcpClientError> {
         let attachment = self.attachment(session_id)?;
@@ -2005,7 +2174,9 @@ impl ConnectionActor {
                 session_id.clone(),
             ));
         };
-        if expected_turn.is_some_and(|expected| turn.turn_id != expected) {
+        if expected_turn.is_some_and(|expected| turn.turn_id != expected)
+            || (require_running && turn.state != AcpTurnState::Running)
+        {
             return Err(AcpClientError::no_active_turn(
                 self.connection_id,
                 session_id.clone(),
@@ -2322,7 +2493,7 @@ impl ConnectionActor {
     fn resume_fork(
         &mut self,
         child: acp::SessionId,
-        authority: AcpSessionAuthority,
+        (authority, lease): (AcpSessionAuthority, Option<std::fs::File>),
         reply: Reply<AcpAttachmentSnapshot>,
         connection: &ConnectionTo<Agent>,
         in_flight: &InFlight,
@@ -2359,6 +2530,7 @@ impl ConnectionActor {
                     forked: false,
                 }),
                 authority,
+                lease,
                 reply,
             }
         }));
@@ -2469,6 +2641,39 @@ impl ConnectionActor {
 pub(super) enum Accepted {
     Settled(Box<Pending>),
     Inbound(Box<Inbound>),
+}
+
+// Receipt text comes from the offered schema, never directly from form input.
+fn fixed_form_choice(
+    mode: &acp::ElicitationMode,
+    accepted: &acp::ElicitationAcceptAction,
+) -> Option<String> {
+    let acp::ElicitationMode::Form(form) = mode else {
+        return None;
+    };
+    let properties = &form.requested_schema.properties;
+    let content = accepted.content.as_ref()?;
+    if properties.len() != 1 || content.len() != 1 {
+        return None;
+    }
+    let (name, acp::ElicitationPropertySchema::String(field)) = properties.first()? else {
+        return None;
+    };
+    let acp::ElicitationContentValue::String(value) = content.get(name)? else {
+        return None;
+    };
+    if let Some(options) = &field.one_of {
+        return options
+            .iter()
+            .find(|option| &option.value == value)
+            .map(|option| option.title.clone());
+    }
+    field
+        .enum_values
+        .as_ref()?
+        .iter()
+        .find(|option| *option == value)
+        .cloned()
 }
 
 fn prompt_display(prompt: &[acp::ContentBlock], limit: usize) -> String {

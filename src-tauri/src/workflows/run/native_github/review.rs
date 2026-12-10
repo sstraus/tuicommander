@@ -213,13 +213,25 @@ pub(super) fn source_base(
     source: Option<&super::super::neutral_trigger_store::TriggerIntent>,
     observed: &Value,
 ) -> Result<(), NativeFailure> {
-    if let Some(source) = source
-        && source.event.kind == "pull_request"
-        && source.event.values.get("base") != observed.pointer("/base/sha")
-    {
-        return Err(NativeFailure::Refused(
-            "PR base differs from source generation".into(),
-        ));
+    if let Some(source) = source.filter(|source| source.event.kind == "pull_request") {
+        let base_ref = source
+            .event
+            .values
+            .get("base_ref")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                NativeFailure::Refused(
+                    "PR source destination ref is absent; a fresh admission is required".into(),
+                )
+            })?;
+        if source.event.values.get("base") != observed.pointer("/base/sha")
+            || observed.pointer("/base/ref").and_then(Value::as_str) != Some(base_ref)
+        {
+            return Err(NativeFailure::Refused(
+                "PR base ref or commit differs from source generation".into(),
+            ));
+        }
     }
     Ok(())
 }

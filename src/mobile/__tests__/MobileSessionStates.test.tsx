@@ -29,7 +29,7 @@ describe("mobile terminal states", () => {
 	});
 
 	it("shows Input when an agent needs a reply", () => {
-		expect(card({ activity: "question", awaiting_input: true }).textContent).toContain("Input");
+		expect(card({ activity: "question", awaiting_input: true }).textContent).toContain("Awaiting");
 	});
 
 	it("shows Finished for a completed session the phone has not opened", () => {
@@ -45,6 +45,6 @@ describe("mobile terminal states", () => {
 	});
 
 	it("keeps a question visible above working and completed signals", () => {
-		expect(card({ activity: "question", shell_state: "busy", awaiting_input: true }).textContent).toContain("Input");
+		expect(card({ activity: "question", shell_state: "busy", awaiting_input: true }).textContent).toContain("Awaiting");
 	});
 });

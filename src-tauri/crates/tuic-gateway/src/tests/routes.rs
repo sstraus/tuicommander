@@ -67,6 +67,38 @@ const REPO: &[&str] = &["repo:acct/acme/widget"];
 const PROJ: &[&str] = &["gitlab:acct/grp/proj"];
 const ABC12: &[&str] = &["jira:acct/ABC-12", "jira:acct/ABC"];
 
+// Catches: subscription writes fall into the unpaced default bucket, or SSE is cached.
+#[test]
+fn github_subscription_routes_use_core_budget_without_caching() {
+    for (method, path, template, effect) in [
+        (POST, "/event-subscriptions", "/event-subscriptions", Write),
+        (
+            GET,
+            "/event-subscriptions/sub_example/events",
+            "/event-subscriptions/{id}/events",
+            Read,
+        ),
+        (
+            Method::DELETE,
+            "/event-subscriptions/sub_example",
+            "/event-subscriptions/{id}",
+            Write,
+        ),
+    ] {
+        let route = run(Provider::GitHub, GH, &method, path);
+        assert_eq!(
+            (
+                route.template,
+                route.bucket.0.as_str(),
+                route.effect,
+                route.cacheable
+            ),
+            (template, "core", effect, false),
+            "{method} {path}"
+        );
+    }
+}
+
 #[test]
 fn github_endpoints_map_to_their_routes() {
     const I: &str = "/repos/{owner}/{repo}/issues/{number}";

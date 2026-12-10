@@ -10,7 +10,18 @@ use serde_json::{Value, json};
 use crate::AppState;
 
 pub(super) fn resolve(state: &AppState, args: &Value) -> Option<Result<(String, String), Value>> {
-    let address = args["session_id"].as_str()?;
+    resolve_address(
+        state,
+        args["session_id"].as_str()?,
+        args["connection_id"].as_str(),
+    )
+}
+
+pub(super) fn resolve_address(
+    state: &AppState,
+    address: &str,
+    connection: Option<&str>,
+) -> Option<Result<(String, String), Value>> {
     if address.trim().is_empty() {
         return Some(Err(json!({"error":"session_id must not be empty"})));
     }
@@ -21,17 +32,14 @@ pub(super) fn resolve(state: &AppState, args: &Value) -> Option<Result<(String, 
             ));
         }
         if host == "local" {
-            if args["connection_id"]
-                .as_str()
-                .is_some_and(|explicit| explicit != "local")
-            {
+            if connection.is_some_and(|explicit| explicit != "local") {
                 return Some(Err(
                     json!({"error":"connection_id conflicts with qualified session_id"}),
                 ));
             }
             return None;
         }
-        if let Some(explicit) = args["connection_id"].as_str()
+        if let Some(explicit) = connection
             && explicit != host
         {
             return Some(Err(
@@ -45,7 +53,7 @@ pub(super) fn resolve(state: &AppState, args: &Value) -> Option<Result<(String, 
         }
         return Some(Ok((host.to_string(), id.to_string())));
     }
-    if let Some(host) = args["connection_id"].as_str() {
+    if let Some(host) = connection {
         return (host != "local").then(|| Ok((host.to_string(), address.to_string())));
     }
     match state.resolve_session_ref_checked(address) {

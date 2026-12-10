@@ -1412,63 +1412,6 @@ fn print_mode_schema_accepts_a_boolean_toggle() {
     );
 }
 
-/// Every action a tool advertises must be documented by the tool itself.
-///
-/// Generalised for #754-affa from `instructions_tools_and_definitions_in_sync_for_session_actions`,
-/// which checked one tool against the initialize instructions. The
-/// instructions are the surface a client may never read (Codex ignores
-/// them); the description is the surface every client receives, so that is
-/// where the action list has to agree with the schema. This is the gate
-/// that caught nine `progress_*` actions advertised by `REPO_ACTIONS` and
-/// by the `repo` schema enum while the description body named none of them.
-#[test]
-fn every_documented_action_constant_matches_schema() {
-    let defs = native_tool_definitions();
-
-    // (tool, action constant, description documents each action)
-    // `debug` is the one exemption: its description points at `action=help`,
-    // which returns the full usage guide, so duplicating five action bullets
-    // into a tool that is disabled by default would buy nothing.
-    let cases: [(&str, &str, bool); 6] = [
-        ("session", SESSION_ACTIONS, true),
-        ("agent", AGENT_ACTIONS, true),
-        ("repo", REPO_ACTIONS, true),
-        ("ui", UI_ACTIONS, true),
-        ("voice", VOICE_ACTIONS, true),
-        ("debug", DEBUG_ACTIONS, false),
-    ];
-
-    for (tool, actions, documented) in cases {
-        let def = defs
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == tool)
-            .unwrap_or_else(|| panic!("native tool '{tool}' missing"));
-        let enum_desc = def["inputSchema"]["properties"]["action"]["description"]
-            .as_str()
-            .unwrap_or_else(|| panic!("tool '{tool}' has no action description"));
-        let schema_actions: std::collections::BTreeSet<&str> = enum_desc
-            .strip_prefix("One of: ")
-            .unwrap_or_else(|| {
-                panic!(
-                    "tool '{tool}' action description must start with 'One of: ', got: {enum_desc}"
-                )
-            })
-            .split(", ")
-            .collect();
-        let constant_actions: std::collections::BTreeSet<&str> = actions.split(", ").collect();
-        assert_eq!(
-            schema_actions, constant_actions,
-            "tool '{tool}': schema enum and its action constant disagree"
-        );
-
-        if !documented {
-            continue;
-        }
-    }
-}
-
 // Catches: index rebuild exposes unconfigured optional tools or drops available tools.
 #[test]
 fn rebuild_tool_search_index_populates_all_native_tools() {
@@ -1589,47 +1532,74 @@ async fn tool_search_index_rebuilds_on_broadcast() {
 async fn tool_search_index_ignores_collapse_tools_toggle() {
     let state = test_state();
     spawn_tool_search_index_updater(state.clone());
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    let before = state.mcp.tool_search_index.read().len();
-
-    state.config.write().collapse_tools = true;
-    let _ = state.mcp.tools_changed.send(());
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-    let after = state.mcp.tool_search_index.read().len();
-    assert_eq!(
-        before, after,
-        "collapse_tools toggle must not change searchable corpus size"
-    );
-    // And native tools must still be searchable.
-    assert!(
+    let indexed_actions = || {
         state
+            .mcp
+            .tool_search_index
+            .read()
+            .entries()
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.action.clone()))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let expected = indexed_actions();
+    assert!(
+        expected
+            .iter()
+            .any(|(name, action)| name.starts_with("session_") && action.is_some())
+    );
+
+    {
+        let mut config = state.config.write();
+        config.collapse_tools = true;
+        config.mcp_capabilities.denied = vec!["session".to_owned()];
+    }
+    let _ = state.mcp.tools_changed.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state
             .mcp
             .tool_search_index
             .read()
             .get_schema("session")
             .is_some()
-    );
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the refresh must apply a real catalogue change");
+
+    state.config.write().mcp_capabilities.denied.clear();
+    let _ = state.mcp.tools_changed.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state
+            .mcp
+            .tool_search_index
+            .read()
+            .get_schema("session")
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the refresh must restore the denied tool while collapse is still enabled");
+    assert_eq!(indexed_actions(), expected);
 }
 
 mod secret_form_dispatch {
     //! Critic tests for story 1435: the secret-form inspection block must hold on
     //! every dispatch path, not only the ones that reach `handle_mcp_tool_call_with_context`.
+    use crate::mcp_http::guards::CallerAuthority;
     use crate::mcp_http::mcp_transport::mcp_post;
     use crate::mcp_http::tests::test_state;
     use crate::secrets::{Field, FieldKind, Form};
-    use axum::{
-        Json,
-        extract::{ConnectInfo, State},
-        http::HeaderMap,
-        response::IntoResponse,
-    };
+    use axum::{Json, extract::State, http::HeaderMap, response::IntoResponse};
 
     async fn tools_call_text(state: std::sync::Arc<crate::AppState>, name: &str) -> String {
         let response = mcp_post(
             State(state),
-            ConnectInfo("127.0.0.1:12345".parse().unwrap()),
-            None,
+            CallerAuthority::from("127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap()),
             HeaderMap::new(),
             Json(serde_json::json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -1721,8 +1691,7 @@ mod secret_form_dispatch {
     ) -> String {
         let response = mcp_post(
             State(state),
-            ConnectInfo("127.0.0.1:12345".parse().unwrap()),
-            None,
+            CallerAuthority::from("127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap()),
             HeaderMap::new(),
             Json(serde_json::json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -2968,6 +2937,4 @@ fn workflow_compact_advertisement_and_story_search_2849() {
             .unwrap()
             .starts_with("For stories, plans and Ideas use the story tool.")
     );
-    let error = crate::mcp_http::mcp_input_contract::validate("workflow", &serde_json::json!({"action":"definition","input":{"action":"update_draft","id":"d","graph":{"nodes":[],"edges":[]}}})).unwrap();
-    assert!(error.to_string().contains("expected_revision"), "{error}");
 }

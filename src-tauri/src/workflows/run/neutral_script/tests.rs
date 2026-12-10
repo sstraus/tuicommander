@@ -25,17 +25,6 @@ impl crate::workflows::neutral_host::NeutralCatalogHost for Host {
 fn structured_process_preserves_json_artifacts_identity_and_separate_stderr() {
     let (dir, _owner, effect, adapter) = prepared(ECHO, &policy(false));
     let observation = adapter.invoke(&effect, dir.path());
-    let result = observation.result.unwrap();
-    assert_eq!(result.version, 1);
-    assert_eq!(result.identity, effect.key);
-    assert_eq!(
-        result.data["payload"],
-        json!({"empty":[],"nothing":null,"text":"7"})
-    );
-    assert_eq!(
-        result.artifacts["report"],
-        json!({"reference":"artifact","id":"report","revision":"r1"})
-    );
     // Python text-mode stderr ends lines with CRLF on Windows; the adapter
     // keeps the bytes it read.
     assert_eq!(
@@ -48,6 +37,10 @@ fn structured_process_preserves_json_artifacts_identity_and_separate_stderr() {
         } => {
             assert_eq!(outcome, "ok");
             assert_eq!(outputs["next"], json!(7));
+            assert_eq!(
+                outputs["payload"],
+                json!({"empty":[],"nothing":null,"text":"7"})
+            );
             assert_eq!(
                 outputs["report"],
                 json!({"reference":"artifact","id":"report","revision":"r1"})
@@ -75,7 +68,6 @@ fn exit_zero_invalid_missing_foreign_or_wrong_shape_json_is_protocol_failure() {
     ] {
         let (dir, _owner, effect, adapter) = prepared(&format!("{base}{suffix}"), &policy(false));
         let observation = adapter.invoke(&effect, dir.path());
-        assert!(observation.result.is_none(), "{suffix}");
         match observation.effect.outcome {
             EffectOutcome::Completed {
                 result: NeutralResult::Failed { diagnostic },
@@ -143,10 +135,9 @@ fn explicit_exit_status_accepts_plain_stdout_and_no_required_data() {
     assert!(matches!(
         observation.effect.outcome,
         EffectOutcome::Completed {
-            result: NeutralResult::Completed { .. }
-        }
+            result: NeutralResult::Completed { outputs, .. }
+        } if outputs.is_empty()
     ));
-    assert_eq!(observation.result.unwrap().data, BTreeMap::new());
 }
 
 // Catches: custom operations requiring a kernel case, losing descriptor schemas
@@ -409,7 +400,8 @@ fn stream_and_input_limits_refuse_without_fabricating_success() {
 // cancelled owned worker continuing to write after stop was reported.
 #[test]
 fn cancellation_stops_owned_process_and_keeps_mutation_certainty_separate() {
-    let script = "from pathlib import Path; import time; Path('entered').write_text('x'); time.sleep(120); Path('late').write_text('bad')";
+    // Publish readiness only after the receipt is closed, so cancellation cannot interrupt its write.
+    let script = "from pathlib import Path; import time; Path('entering').write_text('x'); Path('entering').rename('entered'); time.sleep(120); Path('late').write_text('bad')";
     let (dir, _owner, effect, adapter) = prepared(script, &policy(true));
     let worker_adapter = adapter.clone();
     let worker_effect = effect.clone();
@@ -496,24 +488,26 @@ fn abandoned_script_history_stored_by_v2_1_2_stays_readable() {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    let retained: serde_json::Value =
-        serde_json::from_str(&document.replace(CURRENT, V2_1_2)).unwrap();
-    conn.execute(
-        "UPDATE neutral_workflow_events SET event_json=?1, sha256=?2 WHERE run_id=?3 AND sequence=?4",
-        rusqlite::params![
-            retained.to_string(),
-            crate::workflows::catalog::content_digest(&retained).unwrap(),
-            id,
-            sequence
-        ],
-    )
-    .unwrap();
+    for wording in [V2_1_2, "Operator declined to retry after losing the result"] {
+        let retained: serde_json::Value =
+            serde_json::from_str(&document.replace(CURRENT, wording)).unwrap();
+        conn.execute(
+            "UPDATE neutral_workflow_events SET event_json=?1, sha256=?2 WHERE run_id=?3 AND sequence=?4",
+            rusqlite::params![
+                retained.to_string(),
+                crate::workflows::catalog::content_digest(&retained).unwrap(),
+                id,
+                sequence
+            ],
+        )
+        .unwrap();
 
-    let (snapshot, events) = owner.store.neutral_inspection(&id, 0, 500).unwrap();
-    assert_eq!(snapshot.effect(&original.key).unwrap().answer, Some(false));
-    let last = serde_json::to_string(events.last().unwrap()).unwrap();
-    assert!(
-        last.contains(V2_1_2),
-        "retained wording was rewritten: {last}"
-    );
+        let (snapshot, events) = owner.store.neutral_inspection(&id, 0, 500).unwrap();
+        assert_eq!(snapshot.effect(&original.key).unwrap().answer, Some(false));
+        let last = serde_json::to_string(events.last().unwrap()).unwrap();
+        assert!(
+            last.contains(wording),
+            "retained wording was rewritten: {last}"
+        );
+    }
 }

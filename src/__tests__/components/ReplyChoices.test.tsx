@@ -11,8 +11,16 @@ it("submits reply-local nested choices verbatim once and locks the reply", async
 	const source = "Choose:\n\n- [ ] **First**\n  - [x] Child `value`\n- [ ] Last";
 	const send = vi.fn();
 	const [raw, setRaw] = createSignal(false);
+	const [sent, setSent] = createSignal(false);
 	const view = render(() => (
-		<ReplyChoices source={source} onSend={send}>
+		<ReplyChoices
+			source={source}
+			sent={sent()}
+			onSend={(text) => {
+				setSent(true);
+				send(text);
+			}}
+		>
 			<Show when={!raw()} fallback={<pre>{source}</pre>}>
 				<ContentRenderer content={source} untrustedContent />
 			</Show>

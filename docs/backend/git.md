@@ -12,9 +12,9 @@ The `tuic-git` crate owns Git subprocesses, reads, branch operations, worktree o
 
 Workflow launch uses `validate_branch_worktree_path`: the canonical path must identify a registered isolated branch checkout outside the archive pool, with no Git operation in progress. Detached-orphan removal uses the separate `validate_worktree_path` guard, which continues to refuse attached branch checkouts. Launch authorization never grants removal permission (#1883-eba0).
 
-Worktree allocation finds registrations under `git rev-parse --git-common-dir`, resolved from the base repository. This supports normal, bare and linked-worktree bases. Each registration must still match the requested checkout path before TUIC writes its allocation marker; foreign and unregistered checkouts remain rejected.
+Worktree allocation finds registrations under `git rev-parse --git-common-dir`, resolved from the base repository. This supports normal, bare and linked-worktree bases. Each registration must still match the requested checkout path before TUIC writes its allocation marker; foreign and unregistered checkouts remain rejected. Keep and Reset Keep try the same common-directory lock used by archive and verify checkout identity before committing the lease change. A busy repository fails the request without delaying Keep in another repository.
 
-Automatic merged-worktree archive and safe orphan cleanup wait five minutes after the last TUIC allocation marker was written. The marker lives in the Git worktree administration directory, so reusing an older checkout starts a new window. Missing or unreadable allocation age prevents unattended cleanup; explicit removal remains available. A fresh branch created from the default tip by SHA is classified as in sync, not as merged work.
+Automatic merged-worktree archive and safe orphan cleanup wait five minutes after the last TUIC allocation marker was written. The marker lives in the Git worktree administration directory, so reusing an older checkout starts a new window. Missing or unreadable allocation age prevents unattended cleanup; explicit removal remains available. Automatic archive and confirmed safe-batch archive take the same exclusive lock on the Git worktree registration and hold it through the archive hook and move. PTY and ACP sessions in that checkout hold shared locks for their lifetime, including on standby hosts. A host crash releases its locks without waiting for a heartbeat or expiry. A fresh branch created from the default tip by SHA is classified as in sync, not as merged work.
 
 Orphan scans and orphan removal share the temporary-path policy in
 `tuic_core::temp_paths`. OS/environment temp roots, `~/Gits/.tmp` and Unix
@@ -297,7 +297,9 @@ The Ask-mode cleanup dialog uses a separate automatic-removal assessment:
 tracked and untracked changes, and commits reachable only from tags, make the
 checkout unsafe for the countdown. Ignored files are allowed. The same check
 runs again for an agent's remove answer and immediately before an automatic
-removal; the dialog lists each unsafe reason.
+removal; the dialog lists each unsafe reason. Clients poll and settle the
+opaque generation they reviewed. Keep reserves that generation, then validates
+the checkouts and writes the leases without holding a pending-map shard.
 
 Non-force removal first requires a clean checkout and submodules, no Git
 operation in progress, and a HEAD matching the captured branch tip. Git needs
@@ -687,8 +689,8 @@ If no default candidate shares an ancestor, branch queries and workspace lifecyc
 
 ## Backend cleanup policy
 
-`worktree_policy` owns cleanup eligibility, Keep leases, automatic archive retries and timing. A 60-second backend clock runs in desktop and headless hosts for watched repositories. Each checkout gets at most two archive attempts with fresh proof; a changed tip stops the retry. Refused checkouts wait ten minutes before another inspection. Archive retention runs on the same clock, not on a UI refresh.
+`worktree_policy` owns cleanup eligibility, Keep leases, automatic archive retries and timing. A 60-second backend clock runs in desktop and headless hosts for watched repositories. Each checkout gets at most two archive attempts with fresh proof; a changed tip stops the retry. A transient archive refusal backs off for up to ten minutes, for the same checkout fingerprint and in the same scheduler process only. The lifecycle response includes its reason without writing a SQLite Keep lease. Other checkouts are inspected normally. Archive retention runs on the same clock, not on a UI refresh.
 
-Human Keep choices from orphan review and PR cleanup share fingerprint-bound, 24-hour rows in `tuic.sqlite3`. Reset Keep deletes the shared row. A changed known fingerprint or expiry releases the lease. Unreadable state does not revoke Keep. Client stores only project `cleanup_keeps` from the repository snapshot and `cleanup_decision` from the lifecycle response. Automatic finalization, orphan removal and automatic PR deletion consult the same owner.
+Human Keep choices from orphan review and PR cleanup share fingerprint-bound, 24-hour rows in `tuic.sqlite3`. Reset Keep deletes the shared row. A changed known fingerprint or expiry releases the lease. Expired and unconditional leases need no Git fingerprint scan. Unreadable state does not revoke Keep, and an automatic retry lease for a different fingerprint cannot overwrite a human Keep. Orphan review validates all listed checkouts and writes their leases in one transaction. If a checkout moved or was replaced, start a new review; none of that dialog's leases were written. Post-merge branch deletion with Keep detaches HEAD without changing its commit, so the existing lease does not need a second write. Keep writes and automatic archive share the Git common-directory lock. Before moving a checkout, the archive checks its lease again under that lock. The sidebar reads `cleanup_keeps` and temporary `archive_refusals` from the repository snapshot. Removal review reads `cleanup_decision` from the lifecycle response. Automatic finalization, orphan removal and automatic PR deletion consult the same owner.
 
 `post_merge_cleanup` accepts typed steps and returns ordered `{ id, error, note }` reports. The backend stops at the first failure, never deletes a fork PR's origin branch, and preserves an unchecked worktree step. The app, PR detail and sidebar use one `usePostMergeCleanup` controller. No client builds Git cleanup commands.

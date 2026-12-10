@@ -158,7 +158,7 @@ it("catches an illegal column bypassing backend-provided moves", async () => {
 	expect(await ui.findByRole("alert")).toHaveTextContent(/No legal transition/);
 });
 it("catches a stale revision rejection stranding a card in the target lane", async () => {
-	reject = "stale story revision: expected 7, actual 8";
+	reject = "stale_revision: expected 7, actual 8";
 	const { ui, card, target, lanes } = await board();
 	drag(card, 250);
 	expect(await ui.findByRole("alert")).toHaveTextContent(reject);

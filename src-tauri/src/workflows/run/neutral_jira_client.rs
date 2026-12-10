@@ -28,19 +28,21 @@ impl JiraClient {
             url.query_pairs_mut()
                 .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
         }
-        let reply = crate::plugin_http::plugin_http_fetch_declared_impl(
-            &self.state,
-            url.into(),
-            Some(method.into()),
-            Some(std::collections::HashMap::from([
-                ("Accept".into(), "application/json".into()),
-                ("Content-Type".into(), "application/json".into()),
-            ])),
-            body.map(|body| body.to_string()),
-            super::neutral_http::credential(&self.binding.contract),
-            self.binding.plugin.clone(),
-            Declared::workflow(is_read(method, path), "neutral_jira.request"),
-        )
+        let reply = super::neutral_adapter_retry::request(is_read(method, path), || {
+            crate::plugin_http::plugin_http_fetch_declared_impl(
+                &self.state,
+                url.to_string(),
+                Some(method.into()),
+                Some(std::collections::HashMap::from([
+                    ("Accept".into(), "application/json".into()),
+                    ("Content-Type".into(), "application/json".into()),
+                ])),
+                body.as_ref().map(|body| body.to_string()),
+                super::neutral_http::credential(&self.binding.contract),
+                self.binding.plugin.clone(),
+                Declared::workflow(is_read(method, path), "neutral_jira.request"),
+            )
+        })
         .await?;
         if reply.status == 429 {
             let retry = reply

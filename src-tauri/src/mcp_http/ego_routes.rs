@@ -15,14 +15,13 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
-use std::net::SocketAddr;
 
-use super::guards::{Authenticated, require_local_or_auth};
+use super::guards::CallerAuthority;
 use crate::AppState;
 use crate::ego_cli::{self, EgoCliError, EgoCliErrorCode};
 
@@ -84,35 +83,29 @@ struct ModelBody {
 }
 
 async fn providers(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<axum::Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Query(query): Query<ProvidersQuery>,
 ) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     answer(ego_cli::providers(&state, query.refresh.unwrap_or(false)).await)
 }
 
 async fn set_default_model(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<axum::Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(body): Json<ModelBody>,
 ) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     answer(ego_cli::set_default_model(&state, body.model).await)
 }
 
-async fn perimeter(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<axum::Extension<Authenticated>>,
-    State(state): State<Arc<AppState>>,
-) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+async fn perimeter(caller: CallerAuthority, State(state): State<Arc<AppState>>) -> Response {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     answer(ego_cli::perimeter::read(&state).await)
@@ -131,24 +124,22 @@ struct NetworkBody {
 }
 
 async fn set_perimeter_roots(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<axum::Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(body): Json<RootsBody>,
 ) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     answer(ego_cli::perimeter::set_roots(&state, body.roots).await)
 }
 
 async fn set_perimeter_network(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<axum::Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(body): Json<NetworkBody>,
 ) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     answer(ego_cli::perimeter::set_network(&state, body.enabled).await)
@@ -327,12 +318,11 @@ struct UsageQuery {
 }
 
 async fn usage(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<axum::Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Query(query): Query<UsageQuery>,
 ) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     match ego_cli::usage::read(&state, &query.session_id).await {

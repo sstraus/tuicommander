@@ -1,29 +1,10 @@
 //! Installed issue-domain service composition uses the ordinary effect ledger.
-use super::super::native_issue_service::{IssueChildRequest, IssueServices};
+use super::super::native_issue_service::IssueChildRequest;
 use super::super::neutral_effects::{EffectObservation, EffectOutcome};
 use super::super::neutral_execution::NeutralResult;
 use super::*;
-use std::sync::Arc;
 
 impl NativeHost {
-    /// Backend owner entry. Absence is a visible prerequisite, never a launcher fallback.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "tests substitute a scripted owner for the installed production owner"
-        )
-    )]
-    pub(in crate::workflows::run) fn install_issue_services(
-        &self,
-        services: Arc<dyn IssueServices>,
-    ) {
-        *self.issue_services.write() = Some(services);
-    }
-    #[cfg(test)]
-    pub(in crate::workflows::run) fn issue_services(&self) -> Option<Arc<dyn IssueServices>> {
-        self.issue_services.read().clone()
-    }
     pub(super) fn issue_invoke(&self, effect: NeutralEffect) -> ObservationFuture {
         let binding = self.binding(&effect.invocation);
         let services = self.issue_services.read().clone();

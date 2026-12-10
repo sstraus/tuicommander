@@ -1,7 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn().mockResolvedValue(undefined) }));
-
 const KEY = "tui-commander-mcp-markdown-reload";
 const stored = () => JSON.parse(sessionStorage.getItem(KEY) ?? "null") as { tabs: { mcpUiId: string }[] } | null;
 

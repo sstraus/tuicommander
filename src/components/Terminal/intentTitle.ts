@@ -27,10 +27,13 @@ export function shouldApplyIntentTitle(opts: {
 export function shouldApplyOscTitle(opts: {
 	nameIsCustom: boolean;
 	nameFromSpawn: boolean;
+	launchTitlePending: boolean;
 	agentIntent: string | null;
 	intentTabTitle: boolean;
 }): boolean {
-	return !opts.nameIsCustom && !opts.nameFromSpawn && !(opts.agentIntent && opts.intentTabTitle);
+	return (
+		!opts.nameIsCustom && !opts.nameFromSpawn && !opts.launchTitlePending && !(opts.agentIntent && opts.intentTabTitle)
+	);
 }
 
 /** Apply one parsed intent event through the same store path used by Terminal. */

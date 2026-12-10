@@ -13,7 +13,7 @@ use std::sync::Mutex;
 
 pub(super) struct Api {
     pub issue: Value,
-    writes: Mutex<Vec<(String, Value)>>,
+    pub(super) writes: Mutex<Vec<(String, Value)>>,
     lost: bool,
 }
 impl PrApi for Api {

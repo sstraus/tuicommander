@@ -185,7 +185,8 @@ fn initialize_is_v2_with_info_and_advertises_exact_client_capabilities() {
             // need no opt-in.
             "_meta": {
                 "it.straus.ego/cardReplay": {"version": 1},
-                "it.straus.ego/sessionFork": {}
+                "it.straus.ego/sessionFork": {},
+                "it.straus.tuicommander/intervention": true
             }
         })
     );

@@ -1,3 +1,4 @@
+import { createSignal } from "solid-js";
 import { createStore, produce, unwrap } from "solid-js/store";
 import type { SendNowMode } from "../hooks/usePty";
 import type {
@@ -13,6 +14,7 @@ import type {
 	AcpToolCallLocation,
 } from "../types/acp";
 import { egoMeta } from "../utils/egoMeta";
+import { type AcpProviderRetry, parseProviderRetry, type RawProviderRetry } from "./acpProviderRetry";
 import { foldTerminal } from "./acpTerminalOutput";
 import { reduceCardUpdate } from "./acpTranscriptUpdates";
 
@@ -58,8 +60,10 @@ export type AcpTranscriptEntry = { messageId?: string; inherited?: boolean; hist
 			pending?: boolean;
 			queuedCommandId?: number;
 			sendNow?: SendNowMode;
+			acceptedDuringTurn?: boolean;
 			delivery?: {
 				state: "sending" | "confirmed" | "uncertain" | "failed";
+				correction: boolean;
 				failure?: string;
 				files: string[];
 				retry: () => void;
@@ -83,12 +87,7 @@ export type AcpTranscriptEntry = { messageId?: string; inherited?: boolean; hist
 	| { id: string; kind: "failed"; message: string }
 );
 
-export interface AcpProviderRetry {
-	text: string;
-	canForce?: boolean;
-	/** Presentation deadline measured when the update arrived, never from panel mount. */
-	retryAt?: number;
-}
+export type { AcpProviderRetry };
 
 export interface AcpGoal {
 	objective: string;
@@ -111,6 +110,7 @@ interface TransientReasoning {
 interface TranscriptState {
 	reasoning: Record<AcpSessionId, TransientReasoning>;
 	sessions: Record<AcpSessionId, AcpTranscriptEntry[]>;
+	pendingCorrectionEchoes: Record<AcpSessionId, string[]>;
 	titles: Record<AcpSessionId, string>;
 	usage: Record<AcpSessionId, { used: number; size: number; cost?: { amount: number; currency: string } }>;
 	turnHasReply: Record<AcpSessionId, boolean>;
@@ -119,6 +119,7 @@ interface TranscriptState {
 	goals: Record<AcpSessionId, AcpGoal>;
 	/** Sessions whose replay reached `replay_complete`. A resume that ends without it was truncated. */
 	replayComplete: Record<AcpSessionId, boolean>;
+	replayHasCommittedReply: Record<AcpSessionId, boolean>;
 	/** ACP v2 agent-owned terminals, by terminal id. A tool call names its terminal in `content`. */
 	terminals: Record<AcpSessionId, Record<string, AcpTerminal>>;
 	/** Next entry id. Monotonic across sessions; only distinctness matters. */
@@ -128,12 +129,14 @@ interface TranscriptState {
 const [state, setState] = createStore<TranscriptState>({
 	reasoning: {},
 	sessions: {},
+	pendingCorrectionEchoes: {},
 	titles: {},
 	usage: {},
 	turnHasReply: {},
 	retries: {},
 	goals: {},
 	replayComplete: {},
+	replayHasCommittedReply: {},
 	terminals: {},
 	nextId: 1,
 });
@@ -342,12 +345,7 @@ function reduceUpdate(
 			// A patch: only a present key changes the status, and null clears it.
 			const ego = egoMeta(record) as
 				| (Partial<Record<keyof AcpGoal, unknown>> & {
-						providerRetry?: {
-							text?: unknown;
-							delayMs?: unknown;
-							state?: unknown;
-							force?: { version?: unknown; method?: unknown };
-						} | null;
+						providerRetry?: RawProviderRetry | null;
 				  })
 				| undefined;
 			// Goal snapshots are independent of worklist plans and other metadata patches.
@@ -368,22 +366,9 @@ function reduceUpdate(
 				}
 			}
 			if (ego && "providerRetry" in ego) {
-				const text = ego.providerRetry?.text;
-				if (typeof text === "string" && text) {
-					const delay = ego.providerRetry?.delayMs;
-					const force = ego.providerRetry?.force;
-					draft.retries[sessionId] = {
-						// Older ego versions appended an RPC hint to the display string.
-						text: text.replace(/, recovery horizon \d+s; retry now: _it\.straus\.ego\/retry(?=\)$)/, ""),
-						...(ego.providerRetry?.state === "waiting" &&
-						force?.version === 1 &&
-						force.method === "_it.straus.ego/retry"
-							? { canForce: true }
-							: {}),
-						...(typeof delay === "number" && Number.isFinite(delay) && delay >= 0
-							? { retryAt: Date.now() + delay }
-							: {}),
-					};
+				const raw = ego.providerRetry;
+				if (raw && typeof raw.text === "string" && raw.text) {
+					draft.retries[sessionId] = parseProviderRetry(raw, raw.text);
 				} else delete draft.retries[sessionId];
 			}
 			break;
@@ -439,6 +424,8 @@ function reduceUpdate(
 		case "agent_message":
 			if (upsertAgentMessage(draft, entries, record)) {
 				draft.turnHasReply[sessionId] = true;
+				// Whole non-empty messages in a replay come from durable completed message items.
+				if (!draft.replayComplete[sessionId]) draft.replayHasCommittedReply[sessionId] = true;
 			}
 			break;
 		case "agent_thought_chunk":
@@ -529,7 +516,19 @@ function reduceReasoning(draft: TranscriptState, frame: Extract<AcpStreamFrame, 
 	else if (update.sessionUpdate === "agent_message_chunk") current.text = null;
 }
 
+const FIRST_REPLY_KEY = "tuic-ai-chat-first-reply";
+const [hasSuccessfulReply, setHasSuccessfulReply] = createSignal(readFirstReply());
+
+function readFirstReply(): boolean {
+	try {
+		return localStorage.getItem(FIRST_REPLY_KEY) === "1";
+	} catch {
+		return false;
+	}
+}
+
 export const acpTranscript = {
+	hasSuccessfulReply,
 	state,
 
 	/** Forget everything. Tests only. */
@@ -543,6 +542,7 @@ export const acpTranscript = {
 			retries: {},
 			goals: {},
 			replayComplete: {},
+			replayHasCommittedReply: {},
 			terminals: {},
 			nextId: 1,
 		});
@@ -566,10 +566,12 @@ export const acpTranscript = {
 			produce((s: TranscriptState) => {
 				delete s.reasoning[sessionId];
 				delete s.sessions[sessionId];
+				delete s.pendingCorrectionEchoes[sessionId];
 				delete s.goals[sessionId];
 				delete s.turnHasReply[sessionId];
 				delete s.retries[sessionId];
 				delete s.replayComplete[sessionId];
+				delete s.replayHasCommittedReply[sessionId];
 				delete s.terminals[sessionId];
 			}),
 		);
@@ -604,6 +606,20 @@ export const acpTranscript = {
 		if (frame.kind !== "event" || !frame.sessionId) return;
 		const sessionId = frame.sessionId;
 		const event = frame.event;
+		if (
+			((event.kind === "turnSettled" && event.stopReason === "end_turn" && state.turnHasReply[sessionId]) ||
+				(event.kind === "sessionUpdate" &&
+					event.update.sessionUpdate === "replay_complete" &&
+					state.replayHasCommittedReply[sessionId])) &&
+			!hasSuccessfulReply()
+		) {
+			setHasSuccessfulReply(true);
+			try {
+				localStorage.setItem(FIRST_REPLY_KEY, "1");
+			} catch {
+				// The in-memory receipt still works when storage is disabled.
+			}
+		}
 		setState(
 			produce((s: TranscriptState) => {
 				reduceReasoning(s, frame);
@@ -612,8 +628,30 @@ export const acpTranscript = {
 					s.turnHasReply[sessionId] = false;
 					return;
 				}
+				if (event.kind === "promptAccepted" && event.duringTurn) {
+					const row = entries.find((entry) => entry.kind === "user" && entry.messageId === event.messageId);
+					if (row?.kind === "user") row.acceptedDuringTurn = true;
+					else {
+						const pending = (s.pendingCorrectionEchoes[sessionId] ??= []);
+						if (!pending.includes(event.messageId)) pending.push(event.messageId);
+						if (pending.length > 100) pending.shift();
+					}
+					return;
+				}
 				if (event.kind === "sessionUpdate") {
 					reduceUpdate(s, sessionId, entries, event.update);
+					const update = event.update;
+					if (update.sessionUpdate === "user_message" || update.sessionUpdate === "user_message_chunk") {
+						const pending = s.pendingCorrectionEchoes[sessionId];
+						const index = typeof update.messageId === "string" ? (pending?.indexOf(update.messageId) ?? -1) : -1;
+						if (pending && index >= 0) {
+							const row = entries.find((entry) => entry.kind === "user" && entry.messageId === update.messageId);
+							if (row?.kind === "user") {
+								row.acceptedDuringTurn = true;
+								pending.splice(index, 1);
+							}
+						}
+					}
 					return;
 				}
 				// A prompt sent into a running turn that the agent did not insert:

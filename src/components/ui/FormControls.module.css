@@ -91,6 +91,7 @@
 }
 .segment:hover:enabled { background: var(--bg-highlight); color: var(--fg-primary); }
 .segment[aria-selected="true"] { background: var(--bg-highlight); color: var(--fg-primary); box-shadow: inset 0 0 0 1px var(--accent); }
+.segmentBadge { margin-left: 4px; padding: 0 5px; border-radius: var(--radius-pill); background: var(--accent); color: var(--bg-primary); font-size: var(--font-2xs); font-weight: 700; line-height: 1.5; }
 @media (max-width: 600px) {
 	.control { font-size: 16px; min-height: 44px; }
 	/* iOS Safari ignores min-height on a native single-line select, which left it

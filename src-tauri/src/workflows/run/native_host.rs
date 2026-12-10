@@ -1,7 +1,7 @@
 //! One installed provider composes native services and configured activity families.
 mod admission;
 mod families;
-mod gitlab_poll;
+pub(super) mod gitlab_poll;
 mod issue;
 mod model;
 mod project_checks;
@@ -81,7 +81,7 @@ impl NativeHost {
     }
 
     /// Only a backend caller holding a real NativeContext can bind a run.
-    /// Volatile provenance is deliberately unavailable after restart until rebound.
+    /// Persist the original ceiling before dispatch; later binds cannot replace it.
     pub(crate) fn bind_run(
         &self,
         store: &RunStore,
@@ -95,6 +95,7 @@ impl NativeHost {
         {
             return Err("native context does not belong to this provider/project".into());
         }
+        context.persist_binding(store, run)?;
         let mut bindings = self.bindings.lock();
         if let Some(bound) = bindings.get(run) {
             if bound.context.caller() != context.caller()
@@ -144,6 +145,7 @@ impl NeutralCatalogHost for NativeHost {
         caller: Option<&super::NativeCaller>,
         project: &str,
     ) -> Result<bool, String> {
+        <Self as NeutralHost>::rebind(self, store, run)?;
         let bindings = self.bindings.lock();
         let Some(bound) = bindings.get(run) else {
             return Ok(false);
@@ -289,3 +291,17 @@ impl NeutralCatalogHost for NativeHost {
 
 #[cfg(test)]
 mod catalog_fixture;
+
+#[cfg(test)]
+pub(super) mod issue_fixture {
+    use super::{Arc, NativeHost};
+    use crate::workflows::run::native_issue_service::IssueServices;
+
+    pub(in crate::workflows::run) fn install(host: &NativeHost, services: Arc<dyn IssueServices>) {
+        *host.issue_services.write() = Some(services);
+    }
+
+    pub(in crate::workflows::run) fn services(host: &NativeHost) -> Option<Arc<dyn IssueServices>> {
+        host.issue_services.read().clone()
+    }
+}

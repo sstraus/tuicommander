@@ -105,6 +105,9 @@ the system `iconutil` command.
 
 ### Isolated agent desktop checks (macOS)
 
+Each named instance and checkout has its own WebView profile identifier. Local storage, including AI Chat tabs and first-reply setup state, does not carry over from another test instance. Use a new `AGENT_TEST_INSTANCE=agent-test-<name>` for a fresh-profile check; do not clear a shared WebView store.
+
+
 Use a linked worktree, not the daily checkout. Inspect the complete plan first:
 
 ```bash
@@ -306,6 +309,13 @@ the daily instance. A failure exits nonzero after cleanup. Commenting out the
 native `orderFront` presentation must make this observer fail; source contracts
 alone are not behavioral RED evidence. This native check is intentionally not
 part of the unattended shell/Rust/JS suites.
+
+For AI Chat checks, pass `AGENT_TEST_EGO_EXECUTABLE="$(command -v ego)"` to
+`make agent-test` (the underlying script option is `--ego-executable <path>`).
+Use a fresh `agent-test-<name>` instance. The launcher must be an executable
+file. Startup saves only the executable path in that instance's `config.json`;
+it does not change or copy the daily profile or provision ego credentials. A dry
+run validates and reports the path without writing it.
 
 #### Shared-resource audit
 
@@ -545,8 +555,8 @@ Nothing may be written, created or bound under a hard-coded `/tmp`, `/var/tmp`,
 `/private/tmp` or `/dev/shm`: derive scratch from the caller's temp dir
 (`std::env::temp_dir()`/`tempfile`, `os.tmpdir()`, `"${TMPDIR:-/tmp}"`, the test
 roots above). `make check` runs `scripts/check-no-hardcoded-tmp.mjs`, which fails
-on a write-shaped use of those literals in code or tooling, including fenced
-code blocks in skill documentation. Other mentions — a fixture string, a
+on a write-shaped use of those literals in code or tooling, including code
+blocks in checked files. Other mentions — a fixture string, a
 classifier input — are allowed only through its `file::fn` allow-list (each entry
 with a reason) or the shrink-only per-file counts in
 `scripts/hardcoded-tmp-baseline.json`: a count may go down (lower the baseline in
@@ -685,7 +695,6 @@ See [Architecture Overview](../architecture/overview.md) for full directory stru
 | `src/hooks/useAppInit.ts` | App initialization |
 | `src/stores/terminals.ts` | Terminal state |
 | `src/stores/repositories.ts` | Repository state |
-| `SPEC.md` | Feature specification |
 
 ## Configuration
 

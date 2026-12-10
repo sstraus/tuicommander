@@ -41,5 +41,9 @@ pub(crate) const TUIC_SCHEMA: Schema = Schema {
         &[crate::worktree_policy::SCHEMA],
         &[crate::timeline::SCHEMA],
         &[crate::timeline::DEDUP_SCHEMA],
+        &[
+            crate::launch_service::transaction::WORKER_RUN_SCHEMA,
+            crate::timeline::ACKNOWLEDGE_SCHEMA,
+        ],
     ],
 };

@@ -33,6 +33,7 @@ pub(super) fn fixture() -> Fixture {
         catalog.register(descriptor.clone()).unwrap();
     }
     let draft = TriggerBindingDraft {
+        standing_grant: None,
         id: "binding-a".into(),
         publication: run.run.request.publication.clone(),
         source: TriggerSource::Github,
@@ -159,6 +160,9 @@ pub(super) fn pr_event(generation: &str, head: char) -> TriggerEvent {
     event
         .values
         .insert("base".into(), serde_json::json!("f".repeat(40)));
+    event
+        .values
+        .insert("base_ref".into(), serde_json::json!("main"));
     event.generation = generation.into();
     event
 }

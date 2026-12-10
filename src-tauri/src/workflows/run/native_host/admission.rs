@@ -116,6 +116,10 @@ impl HostAdmission for NativeHost {
                 .workspace(context.workspace_path())
                 .map(|_| ());
         }
+        if descriptor.handler.name == super::super::native_worker::STOP_HANDLER {
+            context.current(Some(crate::agent_capabilities::Capability::Operator))?;
+            return super::super::native_worker::target_attempt(inputs).map(|_| ());
+        }
         context.git_workspace()?;
         // Publication effects are gated by their approval question, not a capability.
         context.current(None)?;

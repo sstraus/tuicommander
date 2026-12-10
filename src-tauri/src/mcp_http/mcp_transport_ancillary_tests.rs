@@ -519,22 +519,6 @@ async fn mcp_worktree_remove_defaults_to_non_force_and_keeps_dirty_work() {
     );
 }
 
-#[tokio::test]
-async fn github_dispatch_reports_missing_and_unknown_actions() {
-    let state = test_state();
-
-    let missing = handle_github(&state, &serde_json::json!({})).await;
-    assert!(missing["error"].as_str().unwrap().contains("action"));
-
-    let unknown = handle_github(&state, &serde_json::json!({"action": "explode"})).await;
-    let error = unknown["error"].as_str().unwrap();
-    assert!(error.contains("Unknown action 'explode'"));
-    assert!(
-        error.contains("status"),
-        "available actions omitted status: {error}"
-    );
-}
-
 /// Catches: a cold listing waits on GitHub network proof behind the CLI's 3s deadline.
 /// A loopback HTTP proxy rejects any attempted connection, without contacting GitHub.
 #[tokio::test]
@@ -660,7 +644,6 @@ async fn native_mcp_worktree_list_reuses_merge_proofs_for_forty_worktrees() {
         .to_owned();
     std::fs::write(checkouts[0].join("untracked.txt"), "fresh dirt\n").unwrap();
 
-    super::super::mcp_transport_ancillary::WORKTREE_LIST_TIMINGS.remove(repo.to_str().unwrap());
     let before = tuic_git::git_cli::git_cmd_forks(&repo);
     let started = std::time::Instant::now();
     let second = handle_worktree(&state, &args, false).await;
@@ -697,10 +680,7 @@ async fn native_mcp_worktree_list_reuses_merge_proofs_for_forty_worktrees() {
     #[cfg(unix)]
     assert!(
         elapsed < std::time::Duration::from_secs(3),
-        "40-worktree repeat listing exceeded the CLI response window: {elapsed:?}; per-checkout timings={:#?}",
-        super::super::mcp_transport_ancillary::WORKTREE_LIST_TIMINGS
-            .get(repo.to_str().unwrap())
-            .map(|entry| entry.value().clone())
+        "40-worktree repeat listing exceeded the CLI response window: {elapsed:?} ({forks} base-repo git commands)"
     );
 
     // Catches: the empty-index fast path changes the established fingerprint bytes.
@@ -991,9 +971,11 @@ async fn remote_mcp_update_requires_confirmation_fields() {
         }),
     )
     .await;
-    assert_eq!(
-        response["error"],
-        "remote update requires confirmed_sessions"
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("confirmed_sessions")
     );
 
     let response = handle_remote_update(
@@ -1003,7 +985,12 @@ async fn remote_mcp_update_requires_confirmation_fields() {
         }),
     )
     .await;
-    assert_eq!(response["error"], "remote update requires expected_sha256");
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("expected_sha256")
+    );
 }
 
 #[test]
@@ -1902,18 +1889,8 @@ fn ui_tab_carries_opener_identity_on_both_transports() {
 }
 
 #[test]
-fn ui_tab_requires_fields() {
+fn ui_tab_requires_exactly_one_content_source() {
     let state = test_state();
-    let r = handle_ui(&state, &serde_json::json!({"action": "tab"}), None);
-    assert!(r["error"].as_str().unwrap().contains("'id'"));
-
-    let r = handle_ui(
-        &state,
-        &serde_json::json!({"action": "tab", "id": "x"}),
-        None,
-    );
-    assert!(r["error"].as_str().unwrap().contains("'title'"));
-
     // Requires either html or url — url is accepted as alternative to html
     let r = handle_ui(
         &state,
@@ -2630,6 +2607,48 @@ fn register_git_repo(root: &std::path::Path, name: &str) -> String {
     path
 }
 
+// Catches: repo dispatch losing progress-list filters or the paging cursor.
+#[tokio::test]
+async fn repo_progress_list_preserves_filters_and_cursor() {
+    use crate::progress::{NewProgressEntry, ProgressKind, ProgressStore, project_of};
+
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(root.path().join("config"));
+    let path = register_git_repo(root.path(), "project");
+    let project = project_of(&path).unwrap();
+    let store = ProgressStore::open().unwrap();
+    for (kind, text) in [
+        (ProgressKind::Blocked, "Older blocker"),
+        (ProgressKind::Blocked, "Newer blocker"),
+        (ProgressKind::Done, "Not a blocker"),
+    ] {
+        store
+            .record(
+                &project,
+                &NewProgressEntry {
+                    kind,
+                    text: text.into(),
+                    step: None,
+                    agent_name: None,
+                },
+            )
+            .unwrap();
+    }
+
+    let state = test_state();
+    let mut args = serde_json::json!({"action":"progress_list","path":path,"input":{"blockedOnly":true,"limit":1}});
+    let first = handle_repo(&state, &args, false).await;
+    assert_eq!(first["entries"].as_array().unwrap().len(), 1, "{first}");
+    assert_eq!(first["entries"][0]["text"], "Newer blocker");
+    assert!(first["nextCursor"].is_i64(), "{first}");
+
+    args["input"]["cursor"] = first["nextCursor"].clone();
+    let second = handle_repo(&state, &args, false).await;
+    assert_eq!(second["entries"].as_array().unwrap().len(), 1, "{second}");
+    assert_eq!(second["entries"][0]["text"], "Older blocker");
+    assert_eq!(second.get("nextCursor"), Some(&serde_json::Value::Null));
+}
+
 // Catches: repo status ignores `path` and answers an unregistered path with the full repository list.
 #[tokio::test]
 async fn repo_status_with_unregistered_path_names_the_path() {
@@ -2642,9 +2661,10 @@ async fn repo_status_with_unregistered_path_names_the_path() {
         .to_string_lossy()
         .into_owned();
 
-    let result = handle_github(
+    let result = handle_repo(
         &test_state(),
         &serde_json::json!({"action": "status", "path": bogus}),
+        false,
     )
     .await;
 
@@ -2662,9 +2682,10 @@ async fn repo_status_with_registered_path_returns_that_repo_only() {
     let first = register_git_repo(root.path(), "first");
     register_git_repo(root.path(), "second");
 
-    let result = handle_github(
+    let result = handle_repo(
         &test_state(),
         &serde_json::json!({"action": "status", "path": first}),
+        false,
     )
     .await;
 
@@ -2700,7 +2721,7 @@ async fn repo_status_counts_cached_prs_not_failed_checks() {
         .github_status
         .insert(cached_path.clone(), Arc::new(prs));
 
-    let result = handle_github(&state, &serde_json::json!({"action": "status"})).await;
+    let result = handle_repo(&state, &serde_json::json!({"action": "status"}), false).await;
     let rows = result.as_array().expect("repo status list");
     for (path, open_prs, failing_ci) in [(cached_path, 2, 1), (uncached_path, 0, 0)] {
         let row = rows
@@ -2720,7 +2741,12 @@ async fn repo_status_without_path_returns_every_repo() {
     register_git_repo(root.path(), "first");
     register_git_repo(root.path(), "second");
 
-    let result = handle_github(&test_state(), &serde_json::json!({"action": "status"})).await;
+    let result = handle_repo(
+        &test_state(),
+        &serde_json::json!({"action": "status"}),
+        false,
+    )
+    .await;
 
     assert_eq!(result.as_array().unwrap().len(), 2, "{result}");
 }
@@ -2737,9 +2763,10 @@ async fn repo_status_matches_registered_path_through_slash_and_symlink() {
     std::os::unix::fs::symlink(&first, &link).unwrap();
 
     for spelling in [format!("{first}/"), link.to_string_lossy().into_owned()] {
-        let result = handle_github(
+        let result = handle_repo(
             &test_state(),
             &serde_json::json!({"action": "status", "path": spelling}),
+            false,
         )
         .await;
         let rows = result

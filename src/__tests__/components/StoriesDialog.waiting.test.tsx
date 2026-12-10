@@ -105,6 +105,7 @@ beforeEach(() => {
 	});
 });
 afterEach(() => {
+	agentsSection._testStopTracking();
 	cleanup();
 	waitingItemsStore._resetForTest();
 	uiStore.clearDetached("stories");

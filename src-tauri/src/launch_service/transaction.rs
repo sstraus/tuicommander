@@ -213,7 +213,7 @@ pub(crate) async fn launch(
     request: Request,
     require_peer: bool,
 ) -> Result<Receipt, String> {
-    execute_request(state, authority, request, Fault::None, require_peer, false).await
+    execute_request(state, authority, request, Fault::None, require_peer, None).await
 }
 
 async fn execute_request(
@@ -222,7 +222,7 @@ async fn execute_request(
     request: Request,
     fault: Fault,
     require_peer: bool,
-    worker: bool,
+    worker: Option<WorkerRun>,
 ) -> Result<Receipt, String> {
     if !caller.is_owner() {
         return Err(
@@ -258,13 +258,17 @@ async fn execute_request(
             prompt_handoff: false,
             reason: None,
             revision: 0,
-            worker: worker.then(WorkerEvidence::new),
+            worker: worker.map(WorkerEvidence::new),
         },
     )?;
     if record.digest != digest {
         return Err("idempotency_conflict: key already names a different launch request".into());
     }
-    if matches!(record.stage.as_str(), "created" | "blocked") {
+    if record.worker.as_ref().is_some_and(|worker| {
+        worker.stopped
+            || (worker.closed && matches!(record.stage.as_str(), "reserved" | "selected"))
+    }) || matches!(record.stage.as_str(), "created" | "blocked")
+    {
         return Ok(receipt(state, &record));
     }
     if record.stage == "spawn_started" {
@@ -290,6 +294,18 @@ async fn execute_request(
     if require_peer && !state.peer_agents.contains_key(&request.parent_session_id) {
         record.stage = "blocked".into();
         record.reason = Some("parent_session_id must identify a registered peer".into());
+        journal.save(&key, &mut record)?;
+        return Ok(receipt(state, &record));
+    }
+    if let Some(worker) = record.worker.as_mut()
+        && let Some(profile) = request.spawn_request.agent_type.as_deref()
+        && let Err(error) = crate::config::load_agents_config().require_named_run_config(profile)
+    {
+        // Retain a deterministic refusal before any child creation checkpoint.
+        record.stage = "blocked".into();
+        record.reason = Some(error);
+        worker.closed = true;
+        worker.stopped = true;
         journal.save(&key, &mut record)?;
         return Ok(receipt(state, &record));
     }
@@ -385,7 +401,7 @@ async fn execute_request(
         }
         Ok(child) => {
             record.stage = "created".into();
-            record.pty_process_id = pty_process_id(state, &record.session_id);
+            record.pty_process_id = child.process_id;
             record.child = Some(serde_json::to_value(child).map_err(|error| error.to_string())?);
             record.prompt_handoff = has_sent_brief(state, &record.session_id);
         }

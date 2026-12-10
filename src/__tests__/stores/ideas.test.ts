@@ -26,8 +26,6 @@ describe("ideasStore", () => {
 		vi.resetModules();
 		mockInvoke.mockReset().mockResolvedValue(undefined);
 
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
-
 		store = (await import("../../stores/ideas")).ideasStore;
 		// Mirror the real boot order (useAppBootstrap hydrates before any UI can mutate).
 		// Without a successful hydrate the store refuses to persist — see GH #107 below.
@@ -209,7 +207,6 @@ describe("ideasStore", () => {
 		async function freshStore(invokeImpl: () => Promise<unknown>) {
 			vi.resetModules();
 			mockInvoke.mockReset().mockImplementation(invokeImpl);
-			vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 			return (await import("../../stores/ideas")).ideasStore;
 		}
 

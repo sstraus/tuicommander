@@ -168,7 +168,7 @@ fn kanban_can_echo_external_story_revision_through_javascript() {
     assert!(
         transition(&project, &displayed, json!("block"))
             .unwrap_err()
-            .contains("stale story revision")
+            .starts_with("stale_revision: ")
     );
 }
 
@@ -207,7 +207,7 @@ fn review_and_qa_are_tuic_sub_states_over_the_adapter_in_progress() {
     assert!(
         transition(&project, &checked, json!("approve"))
             .unwrap_err()
-            .starts_with("stale story revision"),
+            .starts_with("stale_revision: "),
         "a sub-state change moves the revision"
     );
 

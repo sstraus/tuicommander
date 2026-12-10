@@ -10,6 +10,7 @@ import { promptLibraryStore, type SavedPrompt } from "../stores/promptLibrary";
 import { repositoriesStore } from "../stores/repositories";
 import { terminalsStore } from "../stores/terminals";
 import { updaterStore } from "../stores/updater";
+import { isTauri } from "../transport";
 import { runWithFeedback } from "../utils/promptContext";
 import { revealRepoInSidebar } from "../utils/revealRepoInSidebar";
 import type { useGitOperations } from "./useGitOperations";
@@ -18,6 +19,7 @@ import type { SmartPromptResult } from "./useSmartPrompts";
 import type { useSplitPanes } from "./useSplitPanes";
 
 interface CommandPaletteActionOptions {
+	reviewSafeWorktrees: () => void;
 	shortcutHandlers: ShortcutHandlers;
 	gitOps: ReturnType<typeof useGitOperations>;
 	splitPanes: ReturnType<typeof useSplitPanes>;
@@ -29,6 +31,15 @@ export function useCommandPaletteActions(options: CommandPaletteActionOptions): 
 	onCleanup(designModeStore.subscribe());
 	return createMemo(() => {
 		const entries = getActionEntries(options.shortcutHandlers);
+		if (isTauri()) {
+			entries.push({
+				id: "remove-merged-worktrees",
+				label: "Remove merged worktrees…",
+				category: "Repository",
+				keybinding: "",
+				execute: options.reviewSafeWorktrees,
+			});
+		}
 		const repos = Object.values(repositoriesStore.state.repositories);
 
 		for (const repo of repos) {

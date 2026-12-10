@@ -108,6 +108,12 @@ export function chatViewAvailability(
 	const boundId = term.agentType === "codex" ? term.exactAgentSessionId : term.agentSessionId;
 	// Claude and ego resolve their live binding in chat_view_snapshot. A saved
 	// frontend id is neither required nor authoritative after re-adoption.
+	if (term.agentType === "codex" && !boundId)
+		return {
+			available: false,
+			reason:
+				"Chat needs a verified Codex session. Install hooks in Settings → Agents; if Codex asks for review, use /hooks there. Start or resume the session after setup.",
+		};
 	if (term.agentType !== "claude" && term.agentType !== "ego" && !boundId)
 		return { available: false, reason: "The agent session is not bound to a transcript yet" };
 	return { available: true };

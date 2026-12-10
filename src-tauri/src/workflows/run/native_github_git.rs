@@ -11,6 +11,11 @@ pub(super) enum Transfer<'a> {
         branch: &'a str,
         commit: &'a str,
     },
+    Update {
+        branch: &'a str,
+        commit: &'a str,
+        expected: &'a str,
+    },
     Delete {
         branch: &'a str,
         commit: &'a str,
@@ -48,40 +53,7 @@ pub(super) fn transfer(
             return Err("Competing exact Git URL rewrite refuses native publication".into());
         }
     }
-    let args = match action {
-        #[cfg(test)]
-        Transfer::Fetch(branch) => vec![
-            "fetch".into(),
-            "--no-tags".into(),
-            "--depth=1".into(),
-            "--".into(),
-            remote.into(),
-            format!("refs/heads/{branch}"),
-        ],
-        Transfer::Inspect(branch) => vec![
-            "ls-remote".into(),
-            "--heads".into(),
-            "--".into(),
-            remote.into(),
-            format!("refs/heads/{branch}"),
-        ],
-        Transfer::Create { branch, commit } => vec![
-            "push".into(),
-            "--porcelain".into(),
-            format!("--force-with-lease=refs/heads/{branch}:"),
-            "--".into(),
-            remote.into(),
-            format!("{commit}:refs/heads/{branch}"),
-        ],
-        Transfer::Delete { branch, commit } => vec![
-            "push".into(),
-            "--porcelain".into(),
-            format!("--force-with-lease=refs/heads/{branch}:{commit}"),
-            "--".into(),
-            remote.into(),
-            format!(":refs/heads/{branch}"),
-        ],
-    };
+    let args = transfer_args(remote, action);
     let result = publication_git(path, remote, token)
         .args(&args)
         .run_raw()
@@ -126,4 +98,53 @@ pub(super) fn publication_git(path: &Path, remote: &str, token: &str) -> GitCmd 
         .env("GIT_CONFIG_VALUE_6", remote)
         .env("GIT_CONFIG_COUNT", "7")
         .timeout(std::time::Duration::from_secs(120))
+}
+
+pub(super) fn transfer_args(remote: &str, action: Transfer<'_>) -> Vec<String> {
+    match action {
+        #[cfg(test)]
+        Transfer::Fetch(branch) => vec![
+            "fetch".into(),
+            "--no-tags".into(),
+            "--depth=1".into(),
+            "--".into(),
+            remote.into(),
+            format!("refs/heads/{branch}"),
+        ],
+        Transfer::Inspect(branch) => vec![
+            "ls-remote".into(),
+            "--heads".into(),
+            "--".into(),
+            remote.into(),
+            format!("refs/heads/{branch}"),
+        ],
+        Transfer::Create { branch, commit } => vec![
+            "push".into(),
+            "--porcelain".into(),
+            format!("--force-with-lease=refs/heads/{branch}:"),
+            "--".into(),
+            remote.into(),
+            format!("{commit}:refs/heads/{branch}"),
+        ],
+        Transfer::Update {
+            branch,
+            commit,
+            expected,
+        } => vec![
+            "push".into(),
+            "--porcelain".into(),
+            format!("--force-with-lease=refs/heads/{branch}:{expected}"),
+            "--".into(),
+            remote.into(),
+            format!("{commit}:refs/heads/{branch}"),
+        ],
+        Transfer::Delete { branch, commit } => vec![
+            "push".into(),
+            "--porcelain".into(),
+            format!("--force-with-lease=refs/heads/{branch}:{commit}"),
+            "--".into(),
+            remote.into(),
+            format!(":refs/heads/{branch}"),
+        ],
+    }
 }

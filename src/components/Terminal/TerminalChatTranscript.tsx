@@ -151,6 +151,7 @@ export const TerminalChatTranscript: Component<{
 				</div>
 			)}
 			<Transcript
+				chatImageConnection={props.connectionId ?? undefined}
 				fontSize={props.fontSize}
 				terminalAgent={props.terminalAgent}
 				mobile={props.mobile}

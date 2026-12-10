@@ -36,7 +36,8 @@ export const TerminalChatView: Component<{
 		term()?.sessionId === props.sessionId &&
 		chatViewAvailability(term()).available &&
 		chatViewStore.unavailableReason(props.sessionId) === null;
-	const prompt = () => (bound() && term()?.awaitingInput === "question" ? term()?.choicePrompt : null);
+	const askingQuestion = () => bound() && term()?.sessionActivity === "question";
+	const prompt = () => (askingQuestion() ? term()?.choicePrompt : null);
 	const canUseSuggestion = () =>
 		settingsStore.state.suggestFollowups && bound() && term()?.viewMode === "chat" && !term()?.lastError;
 	/** Click sends the suggested reply; Alt+click fills the draft to edit it first. */
@@ -131,7 +132,7 @@ export const TerminalChatView: Component<{
 				sessionId={props.sessionId}
 				connectionId={term()?.connectionId}
 				busy={bound() && isWorkingActivity(terminalActivityOf(props.terminalId))}
-				awaitingInput={!!term()?.awaitingInput}
+				awaitingInput={askingQuestion() || term()?.sessionActivity === "error"}
 				activityRevision={`${term()?.shellStateRevision}:${term()?.lastDataAt}`}
 				fontSize={term()?.fontSize}
 				terminalAgent={terminalsStore.get(props.terminalId)?.agentType ?? undefined}
@@ -142,7 +143,7 @@ export const TerminalChatView: Component<{
 				onSuggestion={canUseSuggestion() ? useSuggestion : undefined}
 				onUnavailable={() => terminalsStore.setViewMode(props.terminalId, "cli")}
 			/>
-			<Show when={bound() && term()?.awaitingInput === "question"}>
+			<Show when={askingQuestion()}>
 				<section class={s.nativeQuestion} aria-label="Native terminal question">
 					<Show
 						when={prompt()}
@@ -173,7 +174,11 @@ export const TerminalChatView: Component<{
 };
 
 /** The CLI | Chat switch of a terminal that runs an agent. */
-export const ViewModeToggle: Component<{ terminalId: string; onWheel?: (e: WheelEvent) => void }> = (props) => {
+export const ViewModeToggle: Component<{
+	terminalId: string;
+	onWheel?: (e: WheelEvent) => void;
+	onOpenSettings?: (tab?: string) => void;
+}> = (props) => {
 	const term = () => terminalsStore.get(props.terminalId);
 	const availability = () => chatViewAvailability(term());
 	const mode = () => term()?.viewMode ?? "cli";
@@ -199,6 +204,16 @@ export const ViewModeToggle: Component<{ terminalId: string; onWheel?: (e: Wheel
 						terminalsStore.setViewMode(props.terminalId, value);
 					}}
 				/>
+				<Show when={term()?.agentType === "codex" && !availability().available && props.onOpenSettings}>
+					<Button
+						size="compact"
+						variant="ghost"
+						title="Install hooks in Settings → Agents, then review /hooks in Codex if requested. No hook or trust setting is changed here."
+						onClick={() => props.onOpenSettings?.("agents")}
+					>
+						Set up Chat
+					</Button>
+				</Show>
 			</div>
 		</Show>
 	);

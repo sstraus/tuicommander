@@ -90,7 +90,7 @@ fn publish(
     let store = super::WorkflowStore::open_at(&dir.path().join("control.sqlite3")).unwrap();
     let mut definition = definition.clone();
     definition.control = graph.clone();
-    store.save_neutral_publication(
+    store.publish_test_workflow(
         "/project",
         "control",
         0,
@@ -360,7 +360,7 @@ fn neutral_control_is_revalidated_on_verified_publication_read() {
     let path = dir.path().join("publications.sqlite3");
     let store = super::WorkflowStore::open_at(&path).unwrap();
     let published = store
-        .save_neutral_publication("/project", "control", 0, definition, &catalog, &handlers)
+        .publish_test_workflow("/project", "control", 0, definition, &catalog, &handlers)
         .unwrap();
     assert_eq!(
         store

@@ -107,10 +107,11 @@ pub(super) async fn publish(
         .context
         .authorize(&bound.store, key, "native.issue.effect", request, None)?;
     let origin = PUBLISH_ORIGIN;
-    let api = RepoApi::resolve(
+    let api = RepoApi::workflow(
         &state,
         &bound.context.workspace_path().to_string_lossy(),
         origin,
+        &key.fence.run,
     )
     .await?;
     if api.account.id != request.source.account
@@ -145,7 +146,14 @@ pub(super) async fn publish_with(
     bound
         .context
         .authorize(&bound.store, key, "native.issue.effect", request, None)?;
-    let write = super::native_issue_policy::resolve(bound, key, request)?;
+    let write = match super::native_issue_policy::resolve(bound, key, request)? {
+        super::native_issue_policy::IssueWrite::Comment(body) => {
+            super::native_issue_policy::IssueWrite::Comment(
+                super::native_publication_recovery::marked(&body, key),
+            )
+        }
+        other => other,
+    };
     let (endpoint, body) = match &write {
         super::native_issue_policy::IssueWrite::Comment(body) => {
             (format!("issues/{number}/comments"), json!({"body":body}))

@@ -85,6 +85,7 @@ fn query_filters_by_category_repo_and_text() {
         repo_path: repo.map(Into::into),
         query: text.map(Into::into),
         limit: None,
+        ..Default::default()
     };
     assert!(q(Some("agents"), None, None).matches(&a));
     assert!(!q(Some("agents"), None, None).matches(&g));
@@ -106,28 +107,65 @@ fn workflows_filter_keeps_agent_rows_tied_to_a_run() {
     assert!(!q.matches(&free));
 }
 
-// Catches: rows outside the run window, or of another project, being tied to it.
+// Catches: same-repo concurrent runs or unrelated agents taking credit for another worker's reports.
 #[test]
-fn rows_are_tied_to_a_run_by_project_and_window() {
-    let window = sources::RunWindow {
-        project: "/r1".into(),
-        run_id: "run-1".into(),
-        from_ms: 100,
-        to_ms: 200,
+fn workflows_filter_keeps_only_exact_worker_run_membership() {
+    let (dir, path) = store();
+    let _config = crate::config::set_config_dir_override(dir.path().to_path_buf());
+    let conn = open(&path).unwrap();
+    for (session, run) in [("pty-a", "run-a"), ("pty-b", "run-b")] {
+        let launch = serde_json::json!({"session_id": session, "worker": {"run": {"id": run, "project": "/repo"}}});
+        conn.execute(
+            "INSERT INTO launches VALUES (?1, ?2, 0, 100)",
+            params![session, launch.to_string()],
+        )
+        .unwrap();
+    }
+    for (session, repo) in [
+        ("pty-a", "/worktree-a"),
+        ("pty-b", "/worktree-b"),
+        ("unrelated", "/repo"),
+    ] {
+        let mut row = event("agents", session, "finished", Some(repo));
+        row.link = Some(TimelineLink {
+            kind: "terminal".into(),
+            target: session.into(),
+        });
+        record(&path, &row, 100).unwrap();
+        crate::progress::ProgressStore::open()
+            .unwrap()
+            .record_for_pty(
+                repo,
+                &crate::progress::NewProgressEntry {
+                    kind: crate::progress::ProgressKind::Done,
+                    text: format!("report from {session}"),
+                    step: None,
+                    agent_name: None,
+                },
+                Some(session),
+            )
+            .unwrap();
+    }
+    let query = TimelineQuery {
+        category: Some("workflows".into()),
+        repo_path: Some("/repo".into()),
+        ..Default::default()
     };
-    let mut rows = vec![
-        row("in", 150, "agents", "/r1", None),
-        row("late", 300, "agents", "/r1", None),
-        row("other", 150, "agents", "/r2", None),
-        row("git", 150, "git", "/r1", None),
-    ];
-    sources::tag_run_rows(&mut rows, &[window]);
-    let tied: Vec<_> = rows
+    let rows = list(&path, &query).unwrap();
+    let mut bound: Vec<_> = rows
         .iter()
-        .filter(|r| r.run_id.is_some())
-        .map(|r| r.id.as_str())
+        .map(|row| (row.text.as_str(), row.run_id.as_deref()))
         .collect();
-    assert_eq!(tied, ["in"]);
+    bound.sort_unstable();
+    assert_eq!(
+        bound,
+        [
+            ("done · report from pty-a", Some("run-a")),
+            ("done · report from pty-b", Some("run-b")),
+            ("finished", Some("run-a")),
+            ("finished", Some("run-b")),
+        ]
+    );
 }
 
 // Catches: the limit being ignored, so the bell loads the whole history.
@@ -161,6 +199,22 @@ fn filters_reach_rows_older_than_the_row_cap() {
         1,
     )
     .unwrap();
+    let launch = serde_json::json!({"session_id": "worker", "worker": {"run": {"id": "run", "project": "/r2"}}});
+    open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO launches VALUES (?1, ?2, 0, 100)",
+            params!["worker", launch.to_string()],
+        )
+        .unwrap();
+    for n in 2..6 {
+        let mut row = event("agents", "Worker", "done", Some("/r2"));
+        row.link = Some(TimelineLink {
+            kind: "terminal".into(),
+            target: "worker".into(),
+        });
+        record(&path, &row, n).unwrap();
+    }
     for n in 0..MAX_LIMIT as i64 + 5 {
         record(
             &path,
@@ -174,6 +228,7 @@ fn filters_reach_rows_older_than_the_row_cap() {
         repo_path: repo.map(Into::into),
         query: text.map(Into::into),
         limit: None,
+        ..Default::default()
     };
     for filter in [
         by(Some("git"), None, None),
@@ -189,9 +244,14 @@ fn filters_reach_rows_older_than_the_row_cap() {
         stored(&path, &by(None, None, Some("50x")), MAX_LIMIT).unwrap(),
         [] as [crate::timeline::TimelineEvent; 0]
     );
-    // The Workflows filter still loads agent rows, which `list` may tie to a run.
+    // The Workflows filter finds older bound agents without counting newer unbound agents.
     let workflows = stored(&path, &by(Some("workflows"), None, None), 3).unwrap();
     assert_eq!(workflows.len(), 3);
+    assert!(
+        workflows
+            .iter()
+            .all(|row| row.run_id.as_deref() == Some("run"))
+    );
 }
 
 #[test]
@@ -247,5 +307,28 @@ fn a_pr_transition_writes_one_row_from_rust() {
     assert!(
         sources::pr_event(&pushed, None).is_none(),
         "watcher-only transitions are not rows"
+    );
+}
+
+// Catches: acknowledging one error clearing every error or deleting history.
+#[test]
+fn opening_one_system_error_clears_only_its_badge() {
+    let (_dir, path) = store();
+    let mut error = event("system", "Error", "needs attention", None);
+    error.kind = "system-error".into();
+    error.dedup_key = Some("first".into());
+    let first = record(&path, &error, 1_000).unwrap();
+    error.dedup_key = Some("second".into());
+    record(&path, &error, 2_000).unwrap();
+    record(&path, &event("system", "Notice", "FYI", None), 3_000).unwrap();
+    assert_eq!(pending_errors(&path).unwrap(), 2);
+    acknowledge(&path, first).unwrap();
+    assert_eq!(pending_errors(&path).unwrap(), 1);
+    error.dedup_key = Some("first".into());
+    assert_eq!(record(&path, &error, 4_000).unwrap(), first);
+    assert_eq!(pending_errors(&path).unwrap(), 1);
+    assert_eq!(
+        stored(&path, &TimelineQuery::default(), 10).unwrap().len(),
+        3
     );
 }

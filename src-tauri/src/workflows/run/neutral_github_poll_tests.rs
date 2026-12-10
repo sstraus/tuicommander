@@ -334,6 +334,7 @@ fn poller_pr(number: i64) -> tuic_git::github::IntakePullRequest {
         labels: vec!["bug".into()],
         head_sha: rest["head"]["sha"].as_str().unwrap().into(),
         base_sha: rest["base"]["sha"].as_str().unwrap().into(),
+        base_ref: rest["base"]["ref"].as_str().unwrap().into(),
         updated_at: rest["updated_at"].as_str().unwrap().into(),
     }
 }
@@ -412,5 +413,41 @@ fn poller_snapshots_equal_the_rest_snapshots() {
             )
             .unwrap()
         ]
+    );
+}
+
+// Catches one oversized label set aborting valid siblings, and accepting a
+// bounded-but-truncated discovery as a complete activation baseline.
+#[tokio::test]
+async fn invalid_items_do_not_abort_discovery_and_truncated_lists_are_refused() {
+    let mut bad = raw(GithubResource::Issue, 2);
+    bad["labels"] = json!(
+        (0..101)
+            .map(|i| json!({"name":format!("label-{i}")}))
+            .collect::<Vec<_>>()
+    );
+    let api = Api::new(vec![Ok(json!([
+        raw(GithubResource::Issue, 1),
+        bad,
+        raw(GithubResource::Issue, 3)
+    ]))]);
+    let snapshots = open_snapshots(&api, GithubResource::Issue, "octo-org/example")
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshots.iter().map(|s| s.number).collect::<Vec<_>>(),
+        [1, 3]
+    );
+    let page = json!(
+        (1..=100)
+            .map(|i| raw(GithubResource::Issue, i))
+            .collect::<Vec<_>>()
+    );
+    let api = Api::new((0..10).map(|_| Ok(page.clone())).collect());
+    assert!(
+        open_snapshots(&api, GithubResource::Issue, "octo-org/example")
+            .await
+            .unwrap_err()
+            .contains("complete-page bound")
     );
 }

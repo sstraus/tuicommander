@@ -96,19 +96,21 @@ async fn fetch(
     method: &str,
     body: Option<String>,
 ) -> Result<crate::plugin_http::HttpResponse, String> {
-    crate::plugin_http::plugin_http_fetch_declared_impl(
-        state,
-        url.into(),
-        Some(method.into()),
-        Some(HashMap::from([
-            ("Accept".into(), "application/json".into()),
-            ("Content-Type".into(), "application/json".into()),
-        ])),
-        body,
-        super::neutral_http::credential(&install.connector),
-        "gitlab".into(),
-        Declared::workflow(method == "GET", "neutral_gitlab.fetch"),
-    )
+    super::neutral_adapter_retry::request(method == "GET", || {
+        crate::plugin_http::plugin_http_fetch_declared_impl(
+            state,
+            url.into(),
+            Some(method.into()),
+            Some(HashMap::from([
+                ("Accept".into(), "application/json".into()),
+                ("Content-Type".into(), "application/json".into()),
+            ])),
+            body.clone(),
+            super::neutral_http::credential(&install.connector),
+            "gitlab".into(),
+            Declared::workflow(method == "GET", "neutral_gitlab.fetch"),
+        )
+    })
     .await
 }
 fn decode(

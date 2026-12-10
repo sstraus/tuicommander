@@ -253,7 +253,10 @@ it.each([false, true])("renders sent image previews in terminal mode %s", (termi
 			terminalAgent={terminalAgent ? "claude" : undefined}
 		/>
 	));
-	expect(container.querySelectorAll('img[alt="Attached image"]')).toHaveLength(2);
+	expect(Array.from(container.querySelectorAll("img"), (image) => image.alt)).toEqual([
+		"/repo/first image.png",
+		"C:\\repo\\second.png",
+	]);
 	expect(container.textContent).not.toContain("[image:");
 	expect(container.textContent).toContain("Compare");
 	expect(container.querySelector('a[href="https://example.com"]')).not.toBeNull();

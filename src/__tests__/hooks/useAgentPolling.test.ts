@@ -27,6 +27,53 @@ describe("useAgentPolling", () => {
 		vi.useRealTimers();
 	});
 
+	it("does not re-emit a desktop receipt after an earlier poll arrives late", async () => {
+		const session_id = "completion-race";
+		const id = store.add(makeTerminal({ sessionId: session_id }));
+		const snapshot = (sequence: number) => ({ session_id, state: { completion: { sequence, duration_ms: 50 } } });
+		const { applySessionStateEvent, onSessionCompletion, syncAgentLifecycleStates } = polling;
+		const heard = vi.fn();
+		const unsubscribe = onSessionCompletion(heard);
+		try {
+			applySessionStateEvent(snapshot(1));
+			let resolve!: (rows: unknown[]) => void;
+			mockInvoke.mockImplementationOnce(
+				() =>
+					new Promise((done) => {
+						resolve = done;
+					}),
+			);
+			const poll = syncAgentLifecycleStates();
+			applySessionStateEvent(snapshot(2));
+			resolve([snapshot(1)]);
+			await poll;
+			applySessionStateEvent(snapshot(2));
+			expect(heard.mock.calls).toEqual([[id, snapshot(2).state.completion]]);
+		} finally {
+			unsubscribe();
+		}
+	});
+
+	it("preserves question actions when the lifecycle waits but the legacy flag is false", () => {
+		const session_id = "lifecycle-question";
+		const id = store.add(makeTerminal({ sessionId: session_id }));
+		polling.applySessionStateEvent({
+			session_id,
+			state: {
+				activity: "question",
+				agent_state: "awaiting_input",
+				awaiting_input: false,
+				question_text: "Which option?",
+			},
+		});
+		expect(store.get(id)).toMatchObject({ awaitingInput: "question", questionText: "Which option?" });
+		polling.applySessionStateEvent({
+			session_id,
+			state: { activity: "busy", agent_state: "working", awaiting_input: false },
+		});
+		expect(store.get(id)).toMatchObject({ awaitingInput: null, questionText: null });
+	});
+
 	// Catches: the authoritative idle snapshot erases a final API error's red dot.
 	it.each(["claude", "codex", "ego"])("retains %s final failure until the backend observes recovery", async (agent) => {
 		const id = store.add(makeTerminal({ sessionId: "failed-2335" }));
@@ -39,16 +86,17 @@ describe("useAgentPolling", () => {
 					shell_state: shell,
 					agent_state: shell === "busy" ? "working" : "completed",
 					last_error: error,
+					activity: error ? "error" : shell === "busy" ? "busy" : "completed",
 				},
 			});
 		snapshot("busy");
 		snapshot("idle", "provider response failed");
-		expect(store.get(id)?.awaitingInput).toBe("error");
+		expect(store.get(id)?.sessionActivity).toBe("error");
 		// A repaint or an injected continue is not proof of successful recovery.
 		snapshot("busy", "provider response failed");
-		expect(store.get(id)?.awaitingInput).toBe("error");
+		expect(store.get(id)?.sessionActivity).toBe("error");
 		snapshot("idle", "provider response failed");
-		expect(store.get(id)?.awaitingInput).toBe("error");
+		expect(store.get(id)?.sessionActivity).toBe("error");
 		snapshot("busy");
 		snapshot("idle");
 		expect(store.get(id)?.awaitingInput).toBeNull();
@@ -61,13 +109,19 @@ describe("useAgentPolling", () => {
 		const id = store.add(makeTerminal({ sessionId: "refused-3011" }));
 		polling.applySessionStateEvent({
 			session_id: "refused-3011",
-			state: { agent_type: "ego", shell_state: "idle", agent_state: "error" },
+			state: { agent_type: "ego", shell_state: "idle", agent_state: "error", activity: "error" },
 		});
 		expect(store.get(id)?.agentState).toBe("error");
-		expect(store.get(id)?.awaitingInput).toBe("error");
+		expect(store.get(id)?.sessionActivity).toBe("error");
 		polling.applySessionStateEvent({
 			session_id: "refused-3011",
-			state: { agent_type: "ego", shell_state: "idle", agent_state: "error", last_error: "model refuses it" },
+			state: {
+				agent_type: "ego",
+				shell_state: "idle",
+				agent_state: "error",
+				activity: "error",
+				last_error: "model refuses it",
+			},
 		});
 		expect(store.get(id)?.lastError).toBe("model refuses it");
 		polling.applySessionStateEvent({
@@ -282,7 +336,7 @@ describe("useAgentPolling", () => {
 		mockInvoke.mockResolvedValueOnce([
 			{
 				session_id: "sess-1",
-				state: { agent_state: "awaiting_input", awaiting_input: true, question_confident: true },
+				state: { agent_state: "awaiting_input", activity: "question", awaiting_input: true, question_confident: true },
 			},
 		]);
 		const { syncAgentLifecycleStates } = polling;
@@ -1029,6 +1083,7 @@ describe("useAgentPolling", () => {
 						state: {
 							shell_state: "busy",
 							agent_state: "awaiting_input",
+							activity: "question",
 							awaiting_input: true,
 							question_confident: true,
 							queued_commands: 2,
@@ -1142,7 +1197,12 @@ describe("useAgentPolling", () => {
 				push?.({
 					payload: {
 						session_id: "sess-1",
-						state: { awaiting_input: true, question_confident: true, agent_state: "awaiting_input" },
+						state: {
+							awaiting_input: true,
+							question_confident: true,
+							agent_state: "awaiting_input",
+							activity: "question",
+						},
 					},
 				});
 				expect(store.get(id)?.awaitingInput).toBe("question");
@@ -1204,7 +1264,12 @@ describe("useAgentPolling", () => {
 				listeners.get("session-state-changed")?.({
 					payload: {
 						session_id: "vps-sess",
-						state: { awaiting_input: true, question_confident: true, agent_state: "awaiting_input" },
+						state: {
+							awaiting_input: true,
+							question_confident: true,
+							agent_state: "awaiting_input",
+							activity: "question",
+						},
 					},
 				});
 

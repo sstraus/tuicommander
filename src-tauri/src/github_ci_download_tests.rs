@@ -28,6 +28,7 @@ async fn ghe_log_redirect_strips_authorization_and_retains_only_the_utf8_tail() 
     *state.github.token.write() = Some("ambient-must-not-be-used".into());
     let account = GitHubAccount::ghe_pat(GitHubHost::new("ghe.acme.com").unwrap(), None);
     let api = RepoApi {
+        workflow_run: None,
         state: &state,
         account,
         token: "named-ghe-token".into(),

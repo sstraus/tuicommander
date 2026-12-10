@@ -1,9 +1,10 @@
 //! MCP wire parsing and response presentation for typed process creation.
-use super::mcp_transport_catalogue::AGENT_ACTIONS;
-use super::mcp_transport_session_agent::{parse_pty_description, require_action};
+use super::mcp_agent_action::{AgentAction, action_names};
+use super::mcp_transport_session_agent::{description_update, require_action};
 use crate::launch_service::description::resolve_spawn_pty_description;
 use crate::launch_service::identity::TASK_POLL_INTERVAL_MS;
 use crate::launch_service::spawn::{SpawnError, SpawnRequest, SpawnedSession};
+use serde::Deserialize;
 
 /// Build the `agent action=spawn` response.
 ///
@@ -70,73 +71,120 @@ pub(crate) fn spawn_response(
 
 /// Parse MCP's permissive legacy spawn fields once, before entering the service.
 pub(crate) fn parse(args: &serde_json::Value) -> Result<SpawnRequest, serde_json::Value> {
-    let action = require_action(args, "agent", AGENT_ACTIONS)?;
+    let action = require_action(args, "agent", action_names())?;
     if action != "spawn" {
         return Err(serde_json::json!({"error": format!(
-            "Unknown action '{}' for tool 'agent'. Available: {}", action, AGENT_ACTIONS
+            "Unknown action '{}' for tool 'agent'. Available: {}", action, action_names()
         )}));
     }
-    let keep_open = match args.get("keep_open") {
-        None => false,
-        Some(value) => value
-            .as_bool()
-            .ok_or_else(|| serde_json::json!({"error":"keep_open must be a boolean"}))?,
+    let action = AgentAction::deserialize(args).map_err(|error| spawn_decode_error(args, error))?;
+    into_request(action, args)
+}
+
+pub(super) fn spawn_decode_error(
+    args: &serde_json::Value,
+    error: serde_json::Error,
+) -> serde_json::Value {
+    if args
+        .get("keep_open")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return serde_json::json!({"error":"keep_open must be a boolean"});
+    }
+    if args.get("env").is_some_and(|value| !value.is_object()) {
+        return serde_json::json!({"error":"Action 'spawn' requires 'env' to be a map of string values"});
+    }
+    serde_json::json!({"error": error.to_string()})
+}
+
+pub(super) fn into_request(
+    action: AgentAction,
+    wire: &serde_json::Value,
+) -> Result<SpawnRequest, serde_json::Value> {
+    let AgentAction::Spawn {
+        prompt,
+        pty_description,
+        cwd,
+        model,
+        scope,
+        env,
+        print_mode,
+        output_format,
+        agent_type,
+        binary_path,
+        args,
+        rows,
+        cols,
+        name,
+        keep_open,
+        capabilities,
+    } = action
+    else {
+        return Err(serde_json::json!({"error":"Expected agent action 'spawn'"}));
     };
+    if keep_open.is_none() && wire.get("keep_open").is_some() {
+        return Err(serde_json::json!({"error":"keep_open must be a boolean"}));
+    }
     for removed in ["allow_alt_screen", "allowAltScreen"] {
-        if args.get(removed).is_some() {
+        if wire.get(removed).is_some() {
             return Err(
                 serde_json::json!({"error":format!("Removed agent spawn parameter: {removed}; configure prevent_alt_screen for the agent instead")}),
             );
         }
     }
-    let prompt = args["prompt"]
-        .as_str()
-        .ok_or_else(|| serde_json::json!({"error":"Action 'spawn' requires 'prompt'"}))?;
-    let env = match args.get("env") {
-        Some(value) => serde_json::from_value(value.clone()).map_err(|_| serde_json::json!({"error":"Action 'spawn' requires 'env' to be a map of string values"}))?,
+    let prompt =
+        prompt.ok_or_else(|| serde_json::json!({"error":"Action 'spawn' requires 'prompt'"}))?;
+    let env = match env {
+        Some(env) => env.into_iter().map(|(key, value)| {
+            if let serde_json::Value::String(value) = value {
+                Ok((key, value))
+            } else {
+                Err(serde_json::json!({"error":"Action 'spawn' requires 'env' to be a map of string values"}))
+            }
+        }).collect::<Result<_, _>>()?,
+        None if wire.get("env").is_some() => return Err(serde_json::json!({"error":"Action 'spawn' requires 'env' to be a map of string values"})),
         None => Default::default(),
     };
-    let pty_description = resolve_spawn_pty_description(parse_pty_description(args)?, prompt);
-    let name = match args.get("name") {
-        Some(value) => Some(value.as_str().map(str::trim).filter(|name| !name.is_empty())
-            .ok_or_else(|| serde_json::json!({"error":"Action 'spawn' requires 'name' to be a non-empty string when provided"}))?.to_owned()),
+    let description = description_update(
+        pty_description.as_deref(),
+        wire.get("pty_description").is_some(),
+    );
+    let pty_description = resolve_spawn_pty_description(description, &prompt);
+    let name = match name {
+        Some(name) if !name.trim().is_empty() => Some(name.trim().to_owned()),
+        _ if wire.get("name").is_some() => {
+            return Err(
+                serde_json::json!({"error":"Action 'spawn' requires 'name' to be a non-empty string when provided"}),
+            );
+        }
+        _ => None,
+    };
+    if scope.is_none() && wire.get("scope").is_some() {
+        return Err(serde_json::json!({"error":"scope must be a task id"}));
+    }
+    let capabilities = match capabilities {
+        Some(names) => Some(crate::agent_capabilities::CapabilitySet::from_spawn_arg(&serde_json::json!(names))
+            .map_err(|error| serde_json::json!({"error":error,"code":"invalid_arguments","effect":"not_started"}))?),
+        None if wire.get("capabilities").is_some() => return Err(serde_json::json!({"error":"capabilities must be an array of capability names","code":"invalid_arguments","effect":"not_started"})),
         None => None,
     };
-    let scope = args
-        .get("scope")
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| serde_json::json!({"error":"scope must be a task id"}))
-        })
-        .transpose()?;
-    let capabilities = args.get("capabilities").map(crate::agent_capabilities::CapabilitySet::from_spawn_arg)
-        .transpose().map_err(|error| serde_json::json!({"error":error,"code":"invalid_arguments","effect":"not_started"}))?;
     Ok(SpawnRequest {
-        prompt: prompt.to_owned(),
-        keep_open,
+        prompt,
+        keep_open: keep_open.unwrap_or(false),
         env,
         pty_description,
         name,
         scope,
         capabilities,
-        binary_path: args["binary_path"].as_str().map(str::to_owned),
-        agent_type: args["agent_type"].as_str().map(str::to_owned),
-        rows: args["rows"].as_u64().unwrap_or(24) as u16,
-        cols: args["cols"].as_u64().unwrap_or(80) as u16,
-        cwd: args["cwd"].as_str().map(str::to_owned),
-        args: args
-            .get("args")
-            .and_then(|value| value.as_array())
-            .map(|args| {
-                args.iter()
-                    .filter_map(|arg| arg.as_str().map(str::to_owned))
-                    .collect()
-            }),
-        model: args["model"].as_str().map(str::to_owned),
-        print_mode: args["print_mode"].as_bool().unwrap_or(false),
-        output_format: args["output_format"].as_str().map(str::to_owned),
+        binary_path,
+        agent_type,
+        rows: rows.unwrap_or(24) as u16,
+        cols: cols.unwrap_or(80) as u16,
+        cwd,
+        args,
+        model,
+        print_mode: print_mode.unwrap_or(false),
+        output_format,
     })
 }
 

@@ -101,6 +101,7 @@ describe("useCommandPaletteActions", () => {
 				shortcutHandlers: {} as never,
 				gitOps: { getWorktreeTargets: vi.fn(() => []) } as never,
 				splitPanes: { resetLayout: vi.fn() } as never,
+				reviewSafeWorktrees: vi.fn(),
 				executeSmartPrompt: vi.fn().mockResolvedValue(undefined),
 			});
 		});
@@ -161,6 +162,7 @@ describe("useCommandPaletteActions", () => {
 				shortcutHandlers: {} as never,
 				gitOps: { getWorktreeTargets: vi.fn(() => []) } as never,
 				splitPanes: { resetLayout: vi.fn() } as never,
+				reviewSafeWorktrees: vi.fn(),
 				executeSmartPrompt: vi.fn().mockResolvedValue(undefined),
 			});
 		});
@@ -181,6 +183,7 @@ describe("useCommandPaletteActions", () => {
 				shortcutHandlers: {} as never,
 				gitOps: { getWorktreeTargets: vi.fn(() => []) } as never,
 				splitPanes: { resetLayout: vi.fn() } as never,
+				reviewSafeWorktrees: vi.fn(),
 				executeSmartPrompt: vi.fn().mockResolvedValue(undefined),
 			});
 		});
@@ -215,6 +218,7 @@ describe("useCommandPaletteActions", () => {
 				shortcutHandlers: {} as never,
 				gitOps: gitOps as never,
 				splitPanes: { resetLayout: vi.fn() } as never,
+				reviewSafeWorktrees: vi.fn(),
 				executeSmartPrompt: vi.fn().mockResolvedValue(undefined),
 			});
 		});
@@ -251,6 +255,7 @@ describe("useCommandPaletteActions", () => {
 				shortcutHandlers: {} as never,
 				gitOps: gitOps as never,
 				splitPanes: { resetLayout: vi.fn() } as never,
+				reviewSafeWorktrees: vi.fn(),
 				executeSmartPrompt,
 			});
 		});

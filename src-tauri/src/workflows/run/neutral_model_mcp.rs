@@ -22,7 +22,7 @@ fn refused(message: impl Into<String>) -> McpBridgeError {
 }
 impl ModelMcpHost {
     pub fn new(owner: &Arc<RuntimeOwner>, parent: EffectKey) -> Result<Arc<Self>, String> {
-        let run = owner.store.neutral_execution(&parent.fence.run)?;
+        let run = owner.store.current_neutral_execution(&parent.fence.run)?;
         let effect = run.effect(&parent)?;
         if !effect.dispatched || effect.tool.is_some() {
             return Err("model MCP requires its dispatched parent effect".into());
@@ -48,7 +48,7 @@ impl ModelMcpHost {
             .ok_or_else(|| refused("model owner unavailable"))?;
         let run = owner
             .store
-            .neutral_execution(&self.parent.fence.run)
+            .current_neutral_execution(&self.parent.fence.run)
             .map_err(refused)?;
         let parent = run.effect(&self.parent).map_err(refused)?;
         let session = parent
@@ -119,14 +119,17 @@ impl ModelMcpHost {
             .start_model_tool(call.clone(), arguments.clone())
             .map_err(refused)?
             .key;
+        let updates = owner.neutral_result_subscription(&self.parent.fence.run);
         loop {
             // Register before reading SQLite, so a commit between read and await cannot be lost.
-            let changed = owner.neutral_effect_updates.notified();
-            tokio::pin!(changed);
+            let changed = updates.notified();
+            let released = owner.neutral_resource_releases.notified();
+            tokio::pin!(changed, released);
             changed.as_mut().enable();
+            released.as_mut().enable();
             let run = owner
                 .store
-                .neutral_execution(&self.parent.fence.run)
+                .current_neutral_execution(&self.parent.fence.run)
                 .map_err(refused)?;
             let effect = run.effect(&key).map_err(refused)?;
             if !effect.dispatched && effect.resource_wait.is_some() {
@@ -155,7 +158,11 @@ impl ModelMcpHost {
                     _ => {}
                 }
             }
-            changed.await;
+            if !effect.dispatched && effect.resource_wait.is_some() {
+                tokio::select! { _ = changed => {}, _ = released => {} }
+            } else {
+                changed.await;
+            }
             self.session(origin)?;
         }
     }

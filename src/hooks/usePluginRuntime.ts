@@ -58,7 +58,10 @@ export function usePluginRuntime(): void {
 				{
 					sessionId: terminal.sessionId,
 					shellState: terminal.shellState,
-					awaitingInput: terminal.awaitingInput,
+					awaitingInput:
+						terminal.sessionActivity === "question" || terminal.sessionActivity === "error"
+							? terminal.sessionActivity
+							: null,
 				},
 			]),
 		);

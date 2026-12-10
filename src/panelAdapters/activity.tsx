@@ -9,6 +9,7 @@ import { initPanelWindow } from "../hooks/initPanelWindow";
 import { invoke } from "../invoke";
 import type { PanelAdapter } from "../panelRouter";
 import { activityDashboardStore } from "../stores/activityDashboard";
+import { automationsUi } from "../stores/automations";
 import { globalWorkspaceStore } from "../stores/globalWorkspace";
 import { terminalsStore } from "../stores/terminals";
 import { getSessionConnection } from "../transportRuntime";
@@ -40,6 +41,11 @@ export function snapshotToRows(snap: ActivitySnapshot, prev?: readonly TerminalR
 			isActive: t.isActive,
 			isPromoted: t.isPromoted,
 			subAgentTag: t.subAgentTag,
+			lastError: t.lastError,
+			canContinue: t.canContinue,
+			isBackground: t.isBackground,
+			sessionId: t.sessionId,
+			connectionId: t.connectionId,
 		}),
 	);
 	return reconcileTerminalRows(rows, prev);
@@ -63,6 +69,7 @@ const DetachedActivityDashboard: Component<{ params: URLSearchParams }> = () => 
 			embedded
 			terminals={rows}
 			onOpenSession={(sessionId, connectionId) => void emitAction("attention-session", { sessionId, connectionId })}
+			onOpenRun={(id) => void emitAction("open-run", { id })}
 			onSelect={(id) => void emitAction("navigate", { termId: id })}
 			onPromote={(id) => void emitAction("promote", { termId: id })}
 		/>
@@ -86,6 +93,11 @@ export const activityPanelAdapter: PanelAdapter = {
 				void invoke("focus_main_window");
 				navigateToTerminal(id);
 			}
+			return;
+		}
+		if (action === "open-run" && typeof d?.id === "string") {
+			void invoke("focus_main_window");
+			automationsUi.openRun(d.id, { connectionId: undefined });
 			return;
 		}
 		if (typeof d?.termId !== "string") return;

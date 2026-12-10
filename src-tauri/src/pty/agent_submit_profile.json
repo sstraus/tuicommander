@@ -1,0 +1,21 @@
+{
+  "clearGapMs": 50,
+  "fallback": { "enterGapMs": 200, "confirmation": "hookOnly" },
+  "rules": [
+    {
+      "agents": ["codex"],
+      "enterGapMs": 200,
+      "confirmation": "workingScreen",
+      "paste": { "unit": "scalars", "above": 500 }
+    },
+    {
+      "agents": ["claude"],
+      "enterGapMs": 50,
+      "confirmation": "workingScreen",
+      "paste": { "unit": "bytes", "above": 500 }
+    },
+    { "agents": ["ego"], "enterGapMs": 200, "confirmation": "workingScreen" },
+    { "agents": ["agy", "opencode", "goose", "grok", "pi"], "enterGapMs": 50, "confirmation": "workingScreen" },
+    { "agents": ["amp", "cursor", "droid"], "enterGapMs": 50, "confirmation": "legacyWrite" }
+  ]
+}

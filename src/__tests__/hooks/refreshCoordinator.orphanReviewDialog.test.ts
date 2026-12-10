@@ -24,7 +24,7 @@ describe("refresh coordinator: orphan review dialog", () => {
 			assessOrphanCleanup: vi.fn(async () => [
 				{ path: "/wt/dirty", safe: false, live_sessions: [], dirty_fingerprint: "f1" },
 			]),
-			beginOrphanCleanup: vi.fn().mockResolvedValue(undefined),
+			beginOrphanCleanup: vi.fn().mockResolvedValue("review-1"),
 			pendingOrphanCleanupAnswer: vi.fn().mockResolvedValue(null),
 			clearOrphanCleanup: vi.fn().mockResolvedValue(undefined),
 			removeOrphanWorktree,

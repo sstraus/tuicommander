@@ -1,4 +1,6 @@
 import type { MessageActionReaction, MessageActions } from "../../types/messageActions";
+import { ChatResultFile } from "../shared/ChatResultFile";
+import { projectChatResultFiles } from "../shared/chatResultFiles";
 import { PromptContent } from "../shared/PromptContent";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
@@ -26,15 +28,16 @@ import {
 	Switch,
 } from "solid-js";
 import type { SendNowMode } from "../../hooks/usePty";
+import { t } from "../../i18n";
 import type { AcpNoticeAction, AcpTranscriptEntry } from "../../stores/acpTranscript";
 import { appLogger } from "../../stores/appLogger";
 import { settingsStore } from "../../stores/settings";
 import { transcriptPreferences } from "../../stores/transcriptPreferences";
-import type { AcpTerminal, AcpToolCall, AcpToolCallContent } from "../../types/acp";
+import type { AcpSuggestedReplyReceipt, AcpTerminal, AcpToolCall, AcpToolCallContent } from "../../types/acp";
 import { cx } from "../../utils";
 import { writeClipboard } from "../../utils/clipboard";
 import { handleOpenUrl } from "../../utils/openUrl";
-import { projectChatProtocolText } from "../../utils/replyMarkers";
+import { projectChatProtocolText, REPLY_BULLET_BEFORE_ANSWER_RE } from "../../utils/replyMarkers";
 import { hasChatAnswerMarker, stripChatAnswerMarkers } from "../../utils/stripAnswerMarkers";
 import { TerminalUserText, terminalAnswerRows, terminalToolTitle } from "../Terminal/chatPresentation";
 import { filePathRegex, matchWebUrls } from "../Terminal/linkProvider";
@@ -104,7 +107,11 @@ function contentLine(content: AcpToolCallContent): string {
 	if (content.type === "diff") return "changes" in content ? diffChangePaths(content).join(", ") : content.path;
 	// The terminal disclosure shows the command and its output.
 	if (content.type === "terminal") return "";
-	return content.content.type === "text" ? content.content.text : "";
+	return content.content.type === "text"
+		? content.content.text.replace(/^\[image\]$/gm, () =>
+				t("chatImage.unavailable", "Image unavailable: the original could not be loaded or was not retained."),
+			)
+		: "";
 }
 
 function toolName(title: string): string {
@@ -326,6 +333,10 @@ export interface TranscriptSearchRef {
 }
 
 export interface TranscriptProps {
+	/** Namespace sent reply choices when one transcript switches conversations. */
+	conversationId?: string | null;
+	chatImageConnection?: string;
+	resultFileWorkspaceRoot?: string;
 	/** Terminal font zoom input; Chat keeps its own shared default type scale. */
 	fontSize?: number;
 	/** Let a host expose the existing follow state and jump action outside the transcript. */
@@ -360,6 +371,7 @@ export interface TranscriptProps {
 	retry?: () => string | null;
 	retryAction?: { run: () => Promise<void>; available: () => boolean; disabled: () => boolean };
 	emptyMessage: string;
+	setup?: JSX.Element;
 	onOpenFile?: (href: string) => void | Promise<boolean | undefined> | Promise<void>;
 	onOpenTable?: (source: string) => void;
 	onClear?: () => void;
@@ -377,6 +389,8 @@ export interface TranscriptProps {
 	/** Absent for a read-only transcript: suggested replies are then not drawn. */
 	/** `draft` is set on Alt+click: fill the composer instead of sending. */
 	onSuggestion?: (text: string, options?: { draft: boolean }) => void;
+	chooseSuggestion?: (offerId: string, text: string) => Promise<void>;
+	suggestionReceipt?: (offerId: string) => AcpSuggestedReplyReceipt | undefined;
 	/** Only backend-owned PTY queue ids can be expedited or cancelled. */
 	onSendPendingNow?: (commandId: number) => void;
 	onCancelPending?: (commandId: number) => void;
@@ -661,7 +675,7 @@ function stripRenderedAnswerMarkers(head: HTMLElement): boolean {
 		}
 		const text = node.textContent ?? "";
 		if (text.includes("💬")) {
-			const prose = lineStart ? text.replace(/^[\t ●⏺•]*(?=💬)/u, "") : text;
+			const prose = lineStart ? text.replace(REPLY_BULLET_BEFORE_ANSWER_RE, "") : text;
 			node.textContent = prose.replace(/💬[\t ]*/gu, (marker, offset) => {
 				const hasSpace = offset ? /[\t ]$/.test(prose.slice(0, offset)) : lineStart || trailingSpace;
 				return hasSpace ? "" : marker.slice("💬".length);
@@ -675,6 +689,14 @@ function stripRenderedAnswerMarkers(head: HTMLElement): boolean {
 }
 
 export const Transcript: Component<TranscriptProps> = (props) => {
+	const [sentChoices, setSentChoices] = createSignal(new Set<string>());
+	const choicesKey = (id: string) => JSON.stringify([props.conversationId, id]);
+	function sendChoices(id: string, text: string) {
+		const key = choicesKey(id);
+		if (sentChoices().has(key) || !props.onSuggestion) return;
+		setSentChoices((current) => new Set(current).add(key));
+		props.onSuggestion(text);
+	}
 	const reasoning = () => props.reasoning?.() ?? null;
 	const activity = createMemo(() => {
 		const activity = activityRows(props.entries(), !!props.onSuggestion);
@@ -691,6 +713,7 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 		const last = activity().visible.at(-1);
 		return last?.kind === "thought" ? last.id : undefined;
 	});
+	const [choosingSuggestion, setChoosingSuggestion] = createSignal<string>();
 	const latestAnswerId = createMemo(
 		() =>
 			props.entries().findLast((entry) => {
@@ -1019,7 +1042,15 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 							</Button>
 						</div>
 					</Show>
-					<Show when={props.entries().length > 0} fallback={<div class={s.emptyState}>{props.emptyMessage}</div>}>
+					{props.setup}
+					<Show
+						when={props.entries().length > 0}
+						fallback={
+							<Show when={!props.setup}>
+								<div class={s.emptyState}>{props.emptyMessage}</div>
+							</Show>
+						}
+					>
 						<Show when={props.entries()[0]?.inherited}>
 							<div class={s.historyBoundary}>Inherited history</div>
 						</Show>
@@ -1087,6 +1118,11 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 																	)}
 																/>
 															</Show>
+															<Show when={user().acceptedDuringTurn}>
+																<span class={s.pendingLabel} role="status">
+																	{t("aiChat.correction.currentTurn", "Delivered in this turn")}
+																</span>
+															</Show>
 															<Show when={user().delivery}>
 																{(delivery) => (
 																	<>
@@ -1099,13 +1135,20 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 																			<div class={s.deliveryStatus}>
 																				<span class={s.pendingLabel} role="status">
 																					<Switch>
-																						<Match when={delivery().state === "sending"}>Sending…</Match>
+																						<Match when={delivery().state === "sending"}>
+																							{delivery().correction
+																								? t("aiChat.correction.queued", "Queued")
+																								: "Sending…"}
+																						</Match>
 																						<Match when={delivery().state === "uncertain"}>
 																							Delivery not confirmed. Dismissal does not cancel the send.
 																						</Match>
 																						<Match when={delivery().state === "failed"}>
-																							Send failed. {delivery().failure ?? "Submission could not complete."}{" "}
-																							Check the conversation before retrying.
+																							{delivery().correction
+																								? t("aiChat.correction.notDelivered", "Not delivered.")
+																								: "Send failed."}{" "}
+																							{delivery().failure ?? "Submission could not complete."} Check the
+																							conversation before retrying.
 																						</Match>
 																					</Switch>
 																				</span>
@@ -1137,10 +1180,16 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 																						type="button"
 																						variant="ghost"
 																						size="compact"
-																						aria-label={`Retry sending ${user().text}`}
+																						aria-label={
+																							delivery().correction
+																								? t("aiChat.correction.resendLabel", "Resend {message}", {
+																										message: user().text,
+																									})
+																								: `Retry sending ${user().text}`
+																						}
 																						onClick={delivery().retry}
 																					>
-																						Retry
+																						{delivery().correction ? t("aiChat.correction.resend", "Resend") : "Retry"}
 																					</Button>
 																				</Show>
 																			</div>
@@ -1206,6 +1255,7 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 										<Match when={entry.kind === "agent" && entry}>
 											{(agent) => {
 												const projected = createMemo(() => projectChatProtocolText(agent().text));
+												const result = createMemo(() => projectChatResultFiles(projected().body));
 												const intermediate = () =>
 													props.muteIntermediate !== false && activity().intermediate.has(agent().id);
 												// While the turn works, unmarked trailing text is usually a status line that the
@@ -1270,20 +1320,32 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 																)}
 															</Show>
 															<ReplyChoices
-																source={projected().body}
-																onSend={!props.terminalAgent ? props.onSuggestion : undefined}
+																source={result().body}
+																sent={sentChoices().has(choicesKey(agent().id))}
+																onSend={
+																	!props.terminalAgent && props.onSuggestion
+																		? (text) => sendChoices(agent().id, text)
+																		: undefined
+																}
 															>
 																<Show when={projected().body && rawShown()}>
 																	<pre class={s.rawMarkdown} aria-label="Raw Markdown">
 																		{stripChatAnswerMarkers(agent().text)}
 																	</pre>
 																</Show>
-																<Show when={projected().body && !rawShown()}>
+																<Show when={result().body.trim() && !rawShown()}>
 																	<ContentRenderer
 																		contentRef={(element) => {
 																			content = element;
 																		}}
-																		content={projected().body}
+																		content={result().body}
+																		chatImages
+																		chatImageConnection={props.chatImageConnection}
+																		chatImageReviewScope={
+																			!props.terminalAgent && props.conversationId && agent().messageId
+																				? JSON.stringify([props.conversationId, agent().messageId])
+																				: undefined
+																		}
 																		incremental={true}
 																		untrustedContent={true}
 																		tableActions={
@@ -1302,6 +1364,18 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 																	/>
 																</Show>
 															</ReplyChoices>
+															<Show when={!rawShown()}>
+																<For each={result().paths}>
+																	{(path) => (
+																		<ChatResultFile
+																			path={path}
+																			connectionId={props.chatImageConnection}
+																			workspaceRoot={props.resultFileWorkspaceRoot}
+																			onOpen={props.onOpenFile}
+																		/>
+																	)}
+																</For>
+															</Show>
 															<TruncatedTextAction
 																text={agent().text}
 																messageId={agent().messageId}
@@ -1344,24 +1418,58 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 																</Show>
 															</div>
 															<Show
-																when={
-																	props.onSuggestion &&
-																	latestAnswerId() === agent().id &&
-																	projected().suggestions.length > 0
+																when={props.suggestionReceipt?.(agent().messageId ?? "")}
+																fallback={
+																	<Show
+																		when={
+																			props.onSuggestion &&
+																			latestAnswerId() === agent().id &&
+																			projected().suggestions.length > 0
+																		}
+																	>
+																		<div class={s.suggestedReplies} aria-label="Suggested replies">
+																			<For each={projected().suggestions}>
+																				{(item) => (
+																					<Button
+																						type="button"
+																						disabled={
+																							!!props.chooseSuggestion &&
+																							(!agent().messageId || choosingSuggestion() === agent().messageId)
+																						}
+																						onClick={(event) => {
+																							if (!props.chooseSuggestion) {
+																								props.onSuggestion?.(item, { draft: event.altKey });
+																								return;
+																							}
+																							const offer = agent().messageId;
+																							if (!offer || choosingSuggestion() === offer) return;
+																							setChoosingSuggestion(offer);
+																							void props
+																								.chooseSuggestion(offer, item)
+																								.finally(() =>
+																									setChoosingSuggestion((current) =>
+																										current === offer ? undefined : current,
+																									),
+																								);
+																						}}
+																					>
+																						{item}
+																					</Button>
+																				)}
+																			</For>
+																		</div>
+																	</Show>
 																}
 															>
-																<div class={s.suggestedReplies} aria-label="Suggested replies">
-																	<For each={projected().suggestions}>
-																		{(item) => (
-																			<Button
-																				type="button"
-																				onClick={(event) => props.onSuggestion?.(item, { draft: event.altKey })}
-																			>
-																				{item}
-																			</Button>
-																		)}
-																	</For>
-																</div>
+																{(choice) => (
+																	<p role="status">
+																		Chosen: {choice().text} · from {choice().source} ·{" "}
+																		{new Date(choice().at).toLocaleTimeString(undefined, {
+																			hour: "numeric",
+																			minute: "2-digit",
+																		})}
+																	</p>
+																)}
 															</Show>
 														</div>
 													</Show>

@@ -12,26 +12,6 @@ pub struct RunStore {
     >,
 }
 
-const SCHEMA: crate::db::Schema = crate::db::Schema {
-    name: "workflow runs",
-    migrations: &[
-        &[super::neutral::SCHEMA],
-        &["ALTER TABLE neutral_workflow_runs ADD COLUMN initiating_session TEXT"],
-        &["CREATE TABLE neutral_run_mail_intents (
-            run_id TEXT NOT NULL,
-            event_sequence INTEGER NOT NULL,
-            kind TEXT NOT NULL CHECK(kind IN ('clarification', 'terminal')),
-            PRIMARY KEY(run_id, event_sequence),
-            FOREIGN KEY(run_id, event_sequence)
-                REFERENCES neutral_workflow_events(run_id, sequence) ON DELETE CASCADE
-        )"],
-        &[
-            "ALTER TABLE neutral_run_mail_intents ADD COLUMN settled INTEGER NOT NULL DEFAULT 0",
-            "CREATE INDEX neutral_run_mail_pending ON neutral_run_mail_intents(settled)",
-        ],
-    ],
-};
-
 impl RunStore {
     pub(in crate::workflows) fn database_path(&self) -> &Path {
         &self.db_path
@@ -55,7 +35,7 @@ impl RunStore {
     }
 
     pub(super) fn connect(&self) -> Result<Connection, String> {
-        crate::db::open_with(&self.db_path, &SCHEMA)
+        crate::db::open_with(&self.db_path, &crate::db::WORKFLOW_RUNS_SCHEMA)
             .map_err(|e| format!("open workflow run store: {e}"))
     }
 }

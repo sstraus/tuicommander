@@ -2,14 +2,12 @@ import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { IdeLauncher } from "../../components/IdeLauncher/IdeLauncher";
 import { IDE_NAMES, settingsStore } from "../../stores/settings";
-import { mockInvoke } from "../mocks/tauri";
-import "../mocks/tauri";
+import { mockInvoke, registerTauriCommand, registerVoidTauriCommands } from "../mocks/tauri";
 
 beforeEach(() => {
 	vi.clearAllMocks();
-	mockInvoke.mockImplementation(async (command) =>
-		command === "detect_installed_ides" ? ["vscode", "terminal"] : undefined,
-	);
+	registerTauriCommand("detect_installed_ides", () => ["vscode", "terminal"]);
+	registerVoidTauriCommands("open_in_app");
 	vi.spyOn(settingsStore, "setIde").mockImplementation(() => {});
 });
 afterEach(() => {

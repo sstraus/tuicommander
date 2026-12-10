@@ -15,7 +15,7 @@ pub(super) struct IssueReadRequest {}
 pub(super) struct IssueReadReceipt {
     pub source: IssueSource,
     pub issue: Value,
-    /// The issue as model input: the JSON of `context()`. A workflow binds a
+    /// The issue as model input: the marked JSON of `context()`. A workflow binds a
     /// model `text` input to it, so the model sees the title and labels too.
     #[serde(default)]
     pub text: String,
@@ -27,7 +27,8 @@ impl IssueReadReceipt {
             issue,
             text: String::new(),
         };
-        receipt.text = receipt.context().to_string();
+        receipt.text =
+            super::neutral_model_request::untrusted_remote_text(&receipt.context().to_string());
         receipt
     }
     /// Repository, number, title, body and label names of the issue.
@@ -71,10 +72,11 @@ pub(super) async fn read(
         .store
         .trigger_intent(receipt)?
         .ok_or("issue trigger receipt unavailable")?;
-    let api = RepoApi::resolve(
+    let api = RepoApi::workflow(
         &state,
         &bound.context.workspace_path().to_string_lossy(),
         Origin::background("workflow.native_issue_read.read"),
+        &key.fence.run,
     )
     .await?;
     let source = IssueSource {

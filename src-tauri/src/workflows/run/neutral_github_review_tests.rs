@@ -251,7 +251,10 @@ async fn a_refused_review_ends_the_run_promptly() {
 mod check_gate {
     use super::*;
     use futures_util::future::lazy;
-    use std::{collections::VecDeque, sync::Mutex};
+    use std::{
+        collections::{BTreeMap, VecDeque},
+        sync::Mutex,
+    };
 
     const HEAD: &str = "6c5ad57264cc153ae583ed774d3f36b69992812f";
     const MOVED: &str = "0b60f44e817a3239f9fcc021e618b5af2e360108";
@@ -380,6 +383,137 @@ mod check_gate {
         (outcome, outputs["evidence"].clone())
     }
 
+    // Catches pending observations taking the fix branch, failed checks being
+    // ignored, and a pending-only graph running past its ten-poll bound.
+    #[tokio::test]
+    async fn ci_wait_pending_then_passed_or_failed_routes_the_bound_fix() {
+        let effect = gate().await;
+        let (pending, _) = run(
+            &effect,
+            &[HEAD, HEAD],
+            vec![Some(Ok(page(
+                HEAD,
+                vec![actions(ACTIONS), circle("PENDING")],
+            )))],
+        )
+        .await;
+        let (passed, _) = run(
+            &effect,
+            &[HEAD, HEAD],
+            vec![Some(Ok(page(
+                HEAD,
+                vec![actions(ACTIONS), circle("SUCCESS")],
+            )))],
+        )
+        .await;
+        let (failed, _) = run(
+            &effect,
+            &[HEAD, HEAD],
+            vec![Some(Ok(page(
+                HEAD,
+                vec![actions(ACTIONS), circle("FAILURE")],
+            )))],
+        )
+        .await;
+        assert_eq!(
+            (&*pending, &*passed, &*failed),
+            ("pending", "passed", "failed")
+        );
+        for (observations, expected, fix_count) in [
+            (vec![pending.clone(), passed], "passed", 0),
+            (vec![pending.clone(), failed], "fix_started", 1),
+            (vec![pending; 10], "timeout", 0),
+        ] {
+            use super::super::neutral_execution::{
+                NeutralExecutionCommand as Command, NeutralStatus,
+            };
+            use super::super::neutral_execution_tests::{fixture_with_limits, step};
+            use crate::workflows::catalog::{DescriptorId, ObjectSchema};
+            use crate::workflows::data_binding::DataSource;
+            let template = crate::workflows::neutral_api::templates::templates()
+                .unwrap()
+                .into_iter()
+                .find(|t| t.key == "github-ci-wait")
+                .unwrap();
+            let (_dir, owner, mut execution, _) = fixture_with_limits(
+                super::super::neutral::NeutralLimits {
+                    max_activations: 100,
+                    max_concurrency: 1,
+                    max_duration_ms: 600000,
+                    effect_quotas: Default::default(),
+                },
+                false,
+                |definition, catalog, _| {
+                    let original_inputs = definition.inputs.clone();
+                    *definition = template.definition;
+                    definition.inputs = original_inputs;
+                    for bindings in definition.input_bindings.values_mut() {
+                        for (name, source) in bindings {
+                            *source = DataSource::Constant {
+                                value: effect.invocation.inputs[name].clone(),
+                            };
+                        }
+                    }
+                    catalog
+                        .register(effect.invocation.descriptor.clone())
+                        .unwrap();
+                    let mut fix = effect.invocation.descriptor.clone();
+                    fix.id = DescriptorId {
+                        namespace: "project".into(),
+                        name: "ci.fix".into(),
+                        version: 1,
+                    };
+                    fix.inputs.fields.remove("required_checks");
+                    fix.outputs = ObjectSchema::default();
+                    fix.outcomes = ["ok".into()].into();
+                    catalog.register(fix).unwrap();
+                },
+            );
+            let mut at = execution.deadline_ms - 600000;
+            let mut polls = 0;
+            let mut fixes = 0;
+            for ordinal in 0..100 {
+                if execution.status != NeutralStatus::Running {
+                    break;
+                }
+                if let Some(attempt) = execution.attempt.as_ref().filter(|a| a.result.is_none()) {
+                    let (outcome, outputs) = if execution.node == "fix" {
+                        fixes += 1;
+                        ("ok".into(), BTreeMap::new())
+                    } else {
+                        let outcome = observations[polls].clone();
+                        polls += 1;
+                        (outcome, [("evidence".into(), json!({}))].into())
+                    };
+                    execution = owner
+                        .neutral_command_at(
+                            &execution.run.id,
+                            &format!("complete-{ordinal}"),
+                            execution.sequence,
+                            Command::Complete {
+                                fence: attempt.fence.clone(),
+                                outcome,
+                                outputs,
+                            },
+                            at,
+                        )
+                        .unwrap();
+                } else {
+                    at = execution.wait_due_ms.unwrap_or(at);
+                    execution = step(&owner, &execution, &format!("step-{ordinal}"), at);
+                }
+            }
+            assert_eq!(
+                execution.status,
+                NeutralStatus::Completed {
+                    outcome: expected.into()
+                }
+            );
+            assert_eq!(polls, observations.len());
+            assert_eq!(fixes, fix_count);
+        }
+    }
+
     #[tokio::test]
     async fn check_gate_requires_both_exact_provider_names_and_successes() {
         let mut effect = gate().await;
@@ -399,17 +533,17 @@ mod check_gate {
             ),
             (
                 vec![good.clone(), circle("PENDING")],
-                "blocked",
+                "pending",
                 ["success", "queued"],
             ),
             (
                 vec![good.clone(), circle("FAILURE")],
-                "blocked",
+                "failed",
                 ["success", "failed"],
             ),
             (
                 vec![failed, circle("SUCCESS")],
-                "blocked",
+                "failed",
                 ["failed", "success"],
             ),
             (
@@ -424,7 +558,7 @@ mod check_gate {
             ),
             (
                 vec![good, actions("proselint")],
-                "blocked",
+                "pending",
                 ["success", "missing"],
             ),
         ] {

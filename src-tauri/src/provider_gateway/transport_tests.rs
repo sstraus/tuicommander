@@ -163,15 +163,19 @@ async fn no_marker_header_reaches_the_wire() {
 
 #[tokio::test]
 async fn adapter_reports_a_refused_connection_as_connect() {
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let transport = ReqwestTransport::new(reqwest::Client::new());
+    // An established connection holds the port after the listener closes.
+    // New connections are refused; on macOS a bound but never listening
+    // socket can leave the connection pending instead.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (_reserved, _) = listener.accept().await.unwrap();
+    drop(listener);
+    let transport = ReqwestTransport::new(reqwest::Client::builder().no_proxy().build().unwrap());
     let err = transport
         .send(WireRequest {
             method: Method::GET,
-            url: format!("http://127.0.0.1:{port}/").parse().unwrap(),
+            url: format!("http://{addr}/").parse().unwrap(),
             headers: HeaderMap::new(),
             body: None,
         })

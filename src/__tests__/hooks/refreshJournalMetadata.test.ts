@@ -47,7 +47,7 @@ it("feeds a journal-derived synthetic topology through real refresh reconciliati
 			getRepoStructure: vi.fn(async () => structure),
 			getRepoDiffStats: vi.fn(async () => ({ diff_stats: {}, last_commit_ts: {}, workspace_statuses: {} })),
 			assessOrphanCleanup: vi.fn(async () => []),
-			beginOrphanCleanup: vi.fn(async () => {}),
+			beginOrphanCleanup: vi.fn(async () => "review-1"),
 			pendingOrphanCleanupAnswer: vi.fn(async () => null),
 			clearOrphanCleanup: vi.fn(async () => {}),
 			removeOrphanWorktree: vi.fn(async () => {}),

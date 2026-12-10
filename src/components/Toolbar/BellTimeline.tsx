@@ -4,7 +4,13 @@ import { openTaskConversation } from "../../services/taskNavigation";
 import { progressStore } from "../../stores/progress";
 import { repositoriesStore } from "../../stores/repositories";
 import { terminalsStore } from "../../stores/terminals";
-import { TIMELINE_FILTERS, type TimelineEvent, type TimelineFilter, timelineStore } from "../../stores/timeline";
+import {
+	isSystemError,
+	TIMELINE_FILTERS,
+	type TimelineEvent,
+	type TimelineFilter,
+	timelineStore,
+} from "../../stores/timeline";
 import { workflowsUi } from "../../stores/workflowsUi";
 import { cx } from "../../utils";
 import { navigateToTerminal } from "../../utils/navigateToTerminal";
@@ -25,6 +31,7 @@ const FILTER_LABELS: Record<TimelineFilter, () => string> = {
 
 function dotClass(event: TimelineEvent): string {
 	switch (event.kind) {
+		case "system-error":
 		case "workflow-failed":
 			return s.dotError;
 		case "agent-blocked":
@@ -61,6 +68,7 @@ function detailLine(event: TimelineEvent): string | undefined {
 const SEARCH_DEBOUNCE_MS = 250;
 
 function openEvent(event: TimelineEvent, close: () => void): void {
+	if (isSystemError(event)) void timelineStore.acknowledge(event);
 	const link = event.link;
 	if (!link) return;
 	if (link.kind === "terminal") {
@@ -163,7 +171,7 @@ export const BellTimeline: Component<{ close: () => void }> = (props) => {
 												<span class={s.time}>{timeLabel(event.tsMs)}</span>
 											</>
 										);
-										return event.link ? (
+										return event.link || isSystemError(event) ? (
 											<button
 												type="button"
 												class={s.row}

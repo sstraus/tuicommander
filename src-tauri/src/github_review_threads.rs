@@ -7,7 +7,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-const THREAD_FIELDS: &str = "id path line originalLine diffSide isResolved isOutdated comments(first:100) { pageInfo { hasNextPage endCursor } nodes { id databaseId body url author { __typename login } createdAt } }";
+const THREAD_FIELDS: &str = "id path line startLine originalLine diffSide isResolved isOutdated hunk: comments(first:1) { nodes { diffHunk } } comments(first:100) { pageInfo { hasNextPage endCursor } nodes { id databaseId body url author { __typename login } createdAt } }";
 const HEAD_QUERY: &str = "query ReviewedHead($owner:String!,$repo:String!,$number:Int!) { repository(owner:$owner,name:$repo) { pullRequest(number:$number) { headRefOid } } }";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,9 +42,19 @@ fn mark_bot_authors(comments: &mut Value) {
     }
 }
 
-/// Marks the authors and attaches the finding parsed from the first comment:
-/// the comment that opened the thread states the issue; replies discuss it.
+/// Marks the authors, lifts the opening comment's diff hunk to `diffHunk` and
+/// attaches the finding parsed from the first comment: the comment that opened
+/// the thread states the issue; replies discuss it. Only the first comment's
+/// hunk is read, so the payload does not carry one hunk per reply.
 fn enrich_thread(thread: &mut Value) {
+    let hunk = thread["hunk"]["nodes"][0]["diffHunk"].clone();
+    if let Some(fields) = thread.as_object_mut() {
+        fields.remove("hunk");
+        fields.insert(
+            "diffHunk".into(),
+            if hunk.is_string() { hunk } else { Value::Null },
+        );
+    }
     mark_bot_authors(&mut thread["comments"]);
     let finding = tuic_git::review_bots::finding_for(&thread["comments"]["nodes"][0]);
     thread["finding"] = json!(finding);

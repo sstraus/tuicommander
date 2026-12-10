@@ -1,6 +1,17 @@
 import { toSessionActivity } from "../../utils/terminalVisualState";
-import type { SessionStatus } from "../components/StatusBadge";
 import type { SessionInfo } from "../useSessions";
+
+export const SESSION_STATUS_LABELS = {
+	idle: "Idle",
+	busy: "Working",
+	background: "Background",
+	question: "Awaiting",
+	stalled: "Stalled",
+	error: "Error",
+	unseen: "Finished",
+} as const;
+
+export type SessionStatus = keyof typeof SESSION_STATUS_LABELS;
 
 /** Render the backend activity value. Unseen is a local read receipt. */
 export function deriveStatus(session: SessionInfo): SessionStatus {

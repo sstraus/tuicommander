@@ -30,6 +30,7 @@ mod neutral_views;
 mod neutral_views_tests;
 pub(crate) use neutral_effects::EffectKey as NeutralEffectKey;
 pub(crate) use neutral_runtime::NeutralHost;
+pub(crate) mod factory_credentials;
 mod native_agent;
 #[cfg(test)]
 mod native_agent_test_support;
@@ -89,6 +90,7 @@ pub(crate) mod native_operator;
 mod native_operator_actions;
 #[cfg(test)]
 mod native_operator_tests;
+mod native_publication_recovery;
 #[cfg(test)]
 mod native_receipt_tests;
 mod native_review;
@@ -111,6 +113,7 @@ mod native_test_support;
 mod native_tests;
 pub(crate) use native_operations::{NativeCaller, NativeContext};
 
+mod neutral_adapter_retry;
 mod neutral_agent;
 #[cfg(test)]
 mod neutral_agent_adapter;
@@ -119,6 +122,7 @@ mod neutral_agent_tests;
 #[cfg(test)]
 mod neutral_effect_tests;
 pub(crate) mod neutral_effects;
+mod neutral_escalation;
 mod neutral_execution;
 #[cfg(test)]
 mod neutral_execution_tests;
@@ -149,6 +153,7 @@ mod neutral_mail;
 pub(crate) mod neutral_pr_review;
 #[cfg(test)]
 mod neutral_pr_review_tests;
+mod neutral_pr_self_events;
 
 mod neutral_telegram;
 mod neutral_telegram_callbacks;
@@ -189,6 +194,8 @@ mod neutral_jira_reconcile;
 mod neutral_jira_recovery_tests;
 #[cfg(test)]
 mod neutral_jira_tests;
+#[cfg(test)]
+mod neutral_kernel_liveness_tests;
 mod neutral_model_adapter;
 #[cfg(test)]
 mod neutral_model_adapter_tests;
@@ -239,7 +246,7 @@ mod runtime;
 mod store;
 
 pub(crate) use check::shutdown_checks;
-pub(crate) use runtime::WorkflowRuntime;
+pub(crate) use runtime::{ExecutorHealth, WorkflowRuntime};
 pub use store::*;
 mod api;
 
@@ -249,3 +256,13 @@ mod native_review_policy_tests;
 mod native_role_budget;
 
 mod native_policy_checks;
+
+#[cfg(test)]
+mod native_binding_tests;
+
+#[cfg(test)]
+mod native_approval_tests;
+#[cfg(test)]
+mod native_grant_tests;
+#[cfg(test)]
+mod native_role_recovery_tests;

@@ -8,16 +8,16 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
+use super::mcp_agent_action::AgentAction;
+use super::mcp_session_action::SessionAction;
 use super::mcp_transport::insert_optional_value;
 use super::mcp_transport::to_json_or_error;
 use super::mcp_transport_ancillary::resolve_mcp_origin_pty;
 use super::mcp_transport_ancillary::resolve_mcp_origin_session;
-use super::mcp_transport_catalogue::AGENT_ACTIONS;
-use super::mcp_transport_catalogue::SESSION_ACTIONS;
-use super::mcp_transport_catalogue::TASK_ACTIONS;
-use super::mcp_transport_peer::handle_messaging;
+use super::mcp_transport_peer::handle_typed_messaging;
 use crate::launch_service::identity::TASK_POLL_INTERVAL_MS;
 use crate::launch_service::identity::caller_task_identities;
+use serde::Deserialize;
 
 /// Translate special key names to terminal escape sequences
 pub(super) fn translate_special_key(key: &str) -> Option<&'static str> {
@@ -78,50 +78,26 @@ pub(crate) fn require_action<'a>(
 /// its `sessions` entry is gone, so `action=output` on a dead child must still
 /// reach the handler that can answer it — and that handler owns the
 /// "Session not found" wording.
-fn require_session_id(
-    state: &AppState,
-    args: &serde_json::Value,
-    action: &str,
-) -> Result<String, serde_json::Value> {
-    let reference = args["session_id"].as_str().ok_or_else(|| {
-        serde_json::json!({"error": format!(
-            "Action '{action}' requires 'session_id' — a PTY id, a tuic_session, or an alias such as 'tu-1'. Get valid values with session action='list'"
-        )})
-    })?;
+fn resolve_session_id(state: &AppState, reference: &str) -> Result<String, serde_json::Value> {
     state
         .resolve_session_ref_checked(reference)
         .map_err(|error| serde_json::json!({"error": error}))
         .map(|resolved| resolved.unwrap_or_else(|| reference.to_string()))
 }
 
-pub(super) fn require_string<'a>(
-    args: &'a serde_json::Value,
-    field: &str,
-) -> Result<&'a str, serde_json::Value> {
-    args[field].as_str().ok_or_else(
-        || serde_json::json!({"error": format!("Missing required parameter '{field}'")}),
-    )
+fn session_address_required(action: &str) -> serde_json::Value {
+    serde_json::json!({"error": format!(
+        "Action '{action}' requires 'session_id' — a PTY id, a tuic_session, or an alias such as 'tu-1'. Get valid values with session action='list'"
+    )})
 }
 
 /// Parse the optional PTY description field. Omitted means unchanged; null or
 /// an empty/whitespace-only string clears the current description.
-pub(crate) fn parse_pty_description(
-    args: &serde_json::Value,
-) -> Result<PtyDescriptionUpdate, serde_json::Value> {
-    let Some(value) = args.get("pty_description") else {
-        return Ok(PtyDescriptionUpdate::Unchanged);
-    };
-    match value {
-        serde_json::Value::Null => Ok(PtyDescriptionUpdate::Set(None)),
-        serde_json::Value::String(text) => {
-            let text = text.trim();
-            Ok(PtyDescriptionUpdate::Set(
-                (!text.is_empty()).then(|| text.to_string()),
-            ))
-        }
-        _ => Err(serde_json::json!({
-            "error": "'pty_description' must be a string or null"
-        })),
+pub(super) fn description_update(text: Option<&str>, provided: bool) -> PtyDescriptionUpdate {
+    match text.map(str::trim) {
+        Some(text) => PtyDescriptionUpdate::Set((!text.is_empty()).then(|| text.to_owned())),
+        None if provided => PtyDescriptionUpdate::Set(None),
+        None => PtyDescriptionUpdate::Unchanged,
     }
 }
 
@@ -129,17 +105,6 @@ fn apply_pty_description(state: &AppState, session_id: &str, description: PtyDes
     if let PtyDescriptionUpdate::Set(description) = description {
         state.set_pty_description(session_id, description);
     }
-}
-
-/// Extract path from args with guidance error
-pub(super) fn require_path(
-    args: &serde_json::Value,
-    action: &str,
-) -> Result<String, serde_json::Value> {
-    args["path"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| serde_json::json!({"error": format!("Action '{}' requires 'path' (absolute path to git repository)", action)}))
 }
 
 /// Default `wait` timeout when the caller omits `timeout_ms`.
@@ -248,7 +213,12 @@ pub(super) async fn handle_session_suspend(
     args: &serde_json::Value,
     mcp_session_id: Option<&str>,
 ) -> serde_json::Value {
-    let resolved = match require_session_id(state, args, "suspend") {
+    let reference = match parse_session_action(args) {
+        Ok(SessionAction::Suspend { session_id }) => session_id,
+        Ok(_) => return serde_json::json!({"error":"Expected session action 'suspend'"}),
+        Err(error) => return error,
+    };
+    let resolved = match resolve_session_id(state, &reference) {
         Ok(id) => id,
         Err(e) => return e,
     };
@@ -291,15 +261,24 @@ pub(super) async fn handle_session_wait(
     state: &Arc<AppState>,
     args: &serde_json::Value,
 ) -> serde_json::Value {
-    let session_id = match require_session_id(state, args, "wait") {
+    let (reference, until, timeout_ms) = match parse_session_action(args) {
+        Ok(SessionAction::Wait {
+            session_id,
+            until,
+            timeout_ms,
+        }) => (session_id, until, timeout_ms),
+        Ok(_) => return serde_json::json!({"error":"Expected session action 'wait'"}),
+        Err(error) => return error,
+    };
+    let session_id = match resolve_session_id(state, &reference) {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let until = args["until"].as_str().unwrap_or("idle");
+    let until = until.as_deref().unwrap_or("idle");
     if !matches!(until, "idle" | "exited") {
         return serde_json::json!({"error": "wait 'until' must be 'idle' or 'exited'"});
     }
-    let timeout_ms = clamp_wait_timeout(args["timeout_ms"].as_u64());
+    let timeout_ms = clamp_wait_timeout(timeout_ms);
     // Answer an already-satisfied wait first, before the liveness guard below.
     // `mark_session_exited` records the exit code and THEN drops the `sessions`
     // entry, so a just-reaped child satisfies `until=exited` from its tombstone
@@ -367,9 +346,22 @@ pub(super) async fn handle_session_input_and_read(
     args: &serde_json::Value,
     mcp_session_id: Option<&str>,
 ) -> serde_json::Value {
-    let session_id = match require_session_id(state, args, "input") {
+    let action = match parse_session_action(args) {
+        Ok(action @ SessionAction::Input { .. }) => action,
+        Ok(_) => return serde_json::json!({"error":"Expected session action 'input'"}),
+        Err(error) => return error,
+    };
+    let SessionAction::Input {
+        session_id: reference,
+        wait_ms,
+        ..
+    } = &action
+    else {
+        unreachable!()
+    };
+    let session_id = match resolve_session_id(state, reference) {
         Ok(id) => id,
-        Err(e) => return e,
+        Err(error) => return error,
     };
     let is_agent = state
         .session_maps
@@ -382,21 +374,22 @@ pub(super) async fn handle_session_input_and_read(
             "code": "invalid_arguments", "effect": "not_started", "retryable": false
         });
     }
-    let wait_ms = args["wait_ms"]
-        .as_u64()
+    let wait_ms = wait_ms
         .unwrap_or(INPUT_READ_MAX_MS)
         .clamp(1, INPUT_READ_MAX_MS);
     // Everything the terminal prints after this offset answers the command.
     let start = submission_output_offset(state, &session_id).unwrap_or(0);
-    let mut write = args.clone();
-    if let Some(object) = write.as_object_mut() {
-        object.remove("wait_ms");
-    }
+    let wire = args.clone();
     let written = {
         let state = state.clone();
         let sid = mcp_session_id.map(str::to_owned);
         crate::pty::run_bounded_pty_input(move || {
-            Ok(handle_session(&state, &write, sid.as_deref()))
+            Ok(handle_session_unpaged(
+                &state,
+                &action,
+                &wire,
+                sid.as_deref(),
+            ))
         })
         .await
         .unwrap_or_else(|error| serde_json::json!({"error": error}))
@@ -484,21 +477,20 @@ fn submission_output_offset(state: &AppState, session_id: &str) -> Option<u64> {
 
 fn begin_session_submit(
     state: &Arc<AppState>,
-    args: &serde_json::Value,
+    reference: &str,
+    text: &str,
+    timeout_ms: Option<u64>,
     human_reply: bool,
 ) -> BeginSubmission {
-    let session_id = match require_session_id(state, args, "submit") {
+    let session_id = match resolve_session_id(state, reference) {
         Ok(id) => id,
         Err(error) => return BeginSubmission::Response(error),
     };
-    let text = match args["input"].as_str() {
-        Some(text) if !text.is_empty() => text,
-        _ => {
-            return BeginSubmission::Response(serde_json::json!({
-                "error": "Action 'submit' requires non-empty 'input'"
-            }));
-        }
-    };
+    if text.is_empty() {
+        return BeginSubmission::Response(
+            serde_json::json!({"error":"Action 'submit' requires non-empty 'input'"}),
+        );
+    }
     let retained = match crate::session_wake::retained(&session_id) {
         Ok(record) => record,
         Err(error) => return BeginSubmission::Response(serde_json::json!({"error": error})),
@@ -627,8 +619,7 @@ fn begin_session_submit(
             crate::pty_capture::record_input(&session_id, b"\r");
             super::session::apply_input_bookkeeping(state, &session_id, text);
             super::session::apply_input_bookkeeping(state, &session_id, "\r");
-            let timeout_ms = args["timeout_ms"]
-                .as_u64()
+            let timeout_ms = timeout_ms
                 .unwrap_or(SUBMIT_ACK_DEFAULT_MS)
                 .clamp(SUBMIT_ACK_MIN_MS, SUBMIT_ACK_MAX_MS);
             BeginSubmission::Started(StartedSubmission {
@@ -648,14 +639,46 @@ pub(super) async fn handle_session_submit(
     args: &serde_json::Value,
     human_reply: bool,
 ) -> serde_json::Value {
-    let pty_description = match parse_pty_description(args) {
-        Ok(description) => description,
+    let (reference, input, timeout_ms, description) = match parse_session_action(args) {
+        Ok(SessionAction::Submit {
+            session_id,
+            input,
+            timeout_ms,
+            pty_description,
+        }) => (
+            session_id,
+            input,
+            timeout_ms,
+            description_update(
+                pty_description.as_deref(),
+                args.get("pty_description").is_some(),
+            ),
+        ),
+        Ok(_) => return serde_json::json!({"error":"Expected session action 'submit'"}),
         Err(error) => return error,
     };
+    submit_session(
+        state,
+        reference,
+        input,
+        timeout_ms,
+        description,
+        human_reply,
+    )
+    .await
+}
+
+pub(super) async fn submit_session(
+    state: &Arc<AppState>,
+    reference: String,
+    input: String,
+    timeout_ms: Option<u64>,
+    pty_description: PtyDescriptionUpdate,
+    human_reply: bool,
+) -> serde_json::Value {
     let blocking_state = Arc::clone(state);
-    let blocking_args = args.clone();
     let begin = match tokio::task::spawn_blocking(move || {
-        begin_session_submit(&blocking_state, &blocking_args, human_reply)
+        begin_session_submit(&blocking_state, &reference, &input, timeout_ms, human_reply)
     })
     .await
     {
@@ -771,8 +794,8 @@ pub(super) async fn handle_session_submit(
 /// A read is literal only when the caller asks for it AND the owner granted it
 /// for this session through the desktop control (#2643-6b38). The argument
 /// alone never disables pattern redaction.
-fn literal_read(state: &AppState, session_id: &str, args: &serde_json::Value) -> bool {
-    args["literal"] == true && state.secrets.literal_reads_granted(session_id)
+fn literal_read(state: &AppState, session_id: &str, literal: Option<bool>) -> bool {
+    literal == Some(true) && state.secrets.literal_reads_granted(session_id)
 }
 
 /// Literal text keeps only the registered and session-scoped secret masking.
@@ -852,17 +875,27 @@ fn redact_raw_output(
 /// Describe a page of retained output and the existing action that continues it.
 fn add_output_page_metadata(
     response: &mut serde_json::Value,
-    args: &serde_json::Value,
+    action: &SessionAction,
     start: u64,
     next: u64,
     total: u64,
     oldest: u64,
 ) {
-    let raw = args["format"] == "raw";
+    let SessionAction::Output {
+        format,
+        since_cursor,
+        from_byte,
+        from_line,
+        session_id,
+        limit,
+        ..
+    } = action
+    else {
+        unreachable!("page metadata is only produced for session output");
+    };
+    let raw = format.as_deref() == Some("raw");
     let position_key = if raw { "from_byte" } else { "from_line" };
-    let requested = args["since_cursor"]
-        .as_u64()
-        .or_else(|| args[position_key].as_u64());
+    let requested = since_cursor.or(if raw { *from_byte } else { *from_line });
     let missed = requested.map_or(0, |offset| oldest.saturating_sub(offset));
     let has_more = next < total;
     let omitted_tail_history = requested.is_none() && start > oldest;
@@ -880,8 +913,8 @@ fn add_output_page_metadata(
     }
     if has_more || omitted_tail_history {
         let mut request = serde_json::json!({
-            "action": "output", "session_id": args["session_id"],
-            "limit": args["limit"].as_u64().unwrap_or(50).max(1),
+            "action": "output", "session_id": session_id,
+            "limit": limit.unwrap_or(50).max(1),
         });
         if raw {
             request["format"] = "raw".into();
@@ -900,20 +933,72 @@ pub(super) fn session_output(state: &Arc<AppState>, args: &serde_json::Value) ->
     handle_session(state, args, None)
 }
 
+/// Actions whose `SessionAction` variant requires `session_id`, read from the
+/// derived schema so the repair guidance follows the enum.
+static ADDRESSED_SESSION_ACTIONS: std::sync::LazyLock<Vec<String>> =
+    std::sync::LazyLock::new(|| {
+        let schema = super::mcp_input_contract::action_schema::<SessionAction>();
+        schema["oneOf"]
+            .as_array()
+            .expect("tagged session action enum")
+            .iter()
+            .filter(|variant| {
+                variant["required"]
+                    .as_array()
+                    .is_some_and(|required| required.iter().any(|field| field == "session_id"))
+            })
+            .filter_map(|variant| variant["properties"]["action"]["const"].as_str())
+            .map(str::to_owned)
+            .collect()
+    });
+
+/// The parts of a rejected session call that select its repair guidance.
+#[derive(Deserialize)]
+struct RejectedSessionCall {
+    action: String,
+    #[serde(default)]
+    session_id: Option<serde_json::Value>,
+}
+
+pub(super) fn parse_session_action(
+    args: &serde_json::Value,
+) -> Result<SessionAction, serde_json::Value> {
+    SessionAction::deserialize(args).map_err(|error| {
+        // Preserve session address guidance without relaxing the typed action schema.
+        if let Ok(RejectedSessionCall { action, session_id }) =
+            RejectedSessionCall::deserialize(args)
+            && !matches!(session_id, Some(serde_json::Value::String(_)))
+            && ADDRESSED_SESSION_ACTIONS.contains(&action)
+        {
+            return session_address_required(&action);
+        }
+        serde_json::json!({"error": error.to_string()})
+    })
+}
+
 pub(crate) fn handle_session(
     state: &Arc<AppState>,
     args: &serde_json::Value,
     mcp_session_id: Option<&str>,
 ) -> serde_json::Value {
-    if args["action"] == "output" {
+    let action = match parse_session_action(args) {
+        Ok(action) => action,
+        Err(error) => return error,
+    };
+    if let SessionAction::Output {
+        session_id,
+        literal,
+        ..
+    } = &action
+    {
         let budget = match super::response_pages::budget(args) {
             Ok(budget) => budget,
             Err(error) => return error,
         };
         if let Some(budget) = budget {
             // A literal snapshot must not be continued once the owner revokes it.
-            let literal = require_session_id(state, args, "output")
-                .is_ok_and(|id| literal_read(state, &id, args));
+            let literal = resolve_session_id(state, session_id)
+                .is_ok_and(|id| literal_read(state, &id, *literal));
             let operation = format!(
                 "output:{}:{}:{literal}",
                 args["connection_id"], args["session_id"]
@@ -927,26 +1012,25 @@ pub(crate) fn handle_session(
                     &operation,
                     args,
                     budget,
-                    || handle_session_unpaged(state, args, mcp_session_id),
+                    || handle_session_unpaged(state, &action, args, mcp_session_id),
                 )
                 .0;
         }
     }
-    handle_session_unpaged(state, args, mcp_session_id)
+    handle_session_unpaged(state, &action, args, mcp_session_id)
 }
 
 fn handle_session_unpaged(
     state: &Arc<AppState>,
+    action: &SessionAction,
     args: &serde_json::Value,
     mcp_session_id: Option<&str>,
 ) -> serde_json::Value {
-    let action = match require_action(args, "session", SESSION_ACTIONS) {
-        Ok(a) => a,
-        Err(e) => return e,
-    };
     match action {
-        "force_retry" => {
-            let session_id = match require_session_id(state, args, "force_retry") {
+        SessionAction::ForceRetry {
+            session_id: reference,
+        } => {
+            let session_id = match resolve_session_id(state, reference) {
                 Ok(id) => id,
                 Err(error) => return error,
             };
@@ -955,53 +1039,57 @@ fn handle_session_unpaged(
                 Err(error) => serde_json::json!({"error": error}),
             }
         }
-        "declare_worktree" => {
+        SessionAction::DeclareWorktree {
+            session_id,
+            worktree_path,
+        } => {
             let Some(peer) = resolve_mcp_origin_session(state, mcp_session_id) else {
                 return serde_json::json!({"error": "declare_worktree requires an authenticated managed caller"});
             };
             let Some(pty) = resolve_mcp_origin_pty(state, mcp_session_id) else {
                 return serde_json::json!({"error": "declare_worktree requires the caller's live terminal"});
             };
-            if args.get("session_id").is_some() && args["session_id"].as_str() != Some(pty.as_str())
-            {
+            if args.get("session_id").is_some() && session_id.as_deref() != Some(pty.as_str()) {
                 return serde_json::json!({"error": "declare_worktree cannot target another session"});
             }
-            let Some(path) = args["worktree_path"].as_str() else {
-                return serde_json::json!({"error": "declare_worktree requires worktree_path"});
-            };
-            match super::session_placement::declare_worktree(state, &peer, &pty, path) {
+            match super::session_placement::declare_worktree(state, &peer, &pty, worktree_path) {
                 Ok(payload) => to_json_or_error(payload),
                 Err(error) => serde_json::json!({"error": error}),
             }
         }
-        "list" => {
-            // Resolve ownership, but keep inventory on the merged mirror snapshot;
-            // the remote command proxy only implements output and submit.
-            let mut inventory_args = args.clone();
-            let scoped_session = if args.get("session_id").is_some() {
-                match super::remote_mcp_sessions::resolve(state, args) {
+        SessionAction::List {
+            session_id,
+            connection_id,
+            compact,
+            ..
+        } => {
+            // Inventory uses the merged mirror snapshot, not the command proxy.
+            let mut connection_id = connection_id.clone();
+            let scoped_session = if let Some(reference) = session_id.as_deref() {
+                match super::remote_mcp_sessions::resolve_address(
+                    state,
+                    reference,
+                    connection_id.as_deref(),
+                ) {
                     Some(Ok((host, reference))) => {
-                        inventory_args["connection_id"] = serde_json::json!(host);
+                        connection_id = Some(host);
                         Some(reference)
                     }
                     Some(Err(error)) => return error,
-                    None => {
-                        if let Some(reference) = args["session_id"]
-                            .as_str()
-                            .and_then(|id| id.strip_prefix("local/"))
-                        {
-                            inventory_args["session_id"] = serde_json::json!(reference);
-                        }
-                        match require_session_id(state, &inventory_args, "list") {
-                            Ok(id) => Some(id),
-                            Err(error) => return error,
-                        }
-                    }
+                    None => match resolve_session_id(
+                        state,
+                        reference.strip_prefix("local/").unwrap_or(reference),
+                    ) {
+                        Ok(id) => Some(id),
+                        Err(error) => return error,
+                    },
                 }
+            } else if args.get("session_id").is_some() {
+                // Direct adapters historically treat explicit null as a missing address.
+                return session_address_required("list");
             } else {
                 None
             };
-            let args = &inventory_args;
             let caller_tuic = mcp_session_id
                 .and_then(|sid| state.mcp.to_session.get(sid))
                 .map(|entry| entry.value().clone());
@@ -1206,7 +1294,7 @@ fn handle_session_unpaged(
                 }
                 sessions.push(value);
             }
-            if let Some(host) = args["connection_id"].as_str() {
+            if let Some(host) = connection_id.as_deref() {
                 if host != "local" && state.remote.base_url(host).is_none() {
                     return serde_json::json!({"error":format!("Remote connection '{host}' is unavailable"),"connection_id":host});
                 }
@@ -1241,7 +1329,7 @@ fn handle_session_unpaged(
                     return serde_json::json!({"error":"Session not found"});
                 }
             }
-            if args["compact"] == true {
+            if *compact == Some(true) {
                 sessions = sessions
                     .iter()
                     .map(super::response_pages::compact)
@@ -1249,17 +1337,22 @@ fn handle_session_unpaged(
             }
             serde_json::json!(sessions)
         }
-        "create" => {
+        SessionAction::Create {
+            rows,
+            cols,
+            shell,
+            cwd,
+        } => {
             if state.session_maps.sessions.len() >= MAX_CONCURRENT_SESSIONS {
                 return serde_json::json!({"error": "Max concurrent sessions reached"});
             }
-            let rows = args["rows"].as_u64().unwrap_or(24) as u16;
-            let cols = args["cols"].as_u64().unwrap_or(80) as u16;
+            let rows = rows.unwrap_or(24) as u16;
+            let cols = cols.unwrap_or(80) as u16;
             if let Err(msg) = super::validate_terminal_size(rows, cols) {
                 return serde_json::json!({"error": msg});
             }
-            let shell = resolve_shell(args["shell"].as_str().map(|s| s.to_string()));
-            let cwd = args["cwd"].as_str().map(|s| s.to_string());
+            let shell = resolve_shell(shell.clone());
+            let cwd = cwd.clone();
 
             match super::session::spawn_pty_session(
                 state.clone(),
@@ -1276,14 +1369,20 @@ fn handle_session_unpaged(
                 }
             }
         }
-        "input" => {
-            let resolved = match require_session_id(state, args, "input") {
+        SessionAction::Input {
+            session_id: reference,
+            input,
+            special_key,
+            pty_description,
+            ..
+        } => {
+            let resolved = match resolve_session_id(state, reference) {
                 Ok(id) => id,
                 Err(e) => return e,
             };
             let session_id = resolved.as_str();
-            let text = args["input"].as_str().unwrap_or("");
-            let key_seq: Option<&str> = if let Some(key) = args["special_key"].as_str() {
+            let text = input.as_deref().unwrap_or("");
+            let key_seq: Option<&str> = if let Some(key) = special_key.as_deref() {
                 match translate_special_key(key) {
                     Some(seq) => Some(seq),
                     None => {
@@ -1293,10 +1392,10 @@ fn handle_session_unpaged(
             } else {
                 None
             };
-            let pty_description = match parse_pty_description(args) {
-                Ok(description) => description,
-                Err(error) => return error,
-            };
+            let pty_description = description_update(
+                pty_description.as_deref(),
+                args.get("pty_description").is_some(),
+            );
             if text.is_empty()
                 && key_seq.is_none()
                 && matches!(&pty_description, PtyDescriptionUpdate::Unchanged)
@@ -1361,17 +1460,26 @@ fn handle_session_unpaged(
             apply_pty_description(state, session_id, pty_description);
             serde_json::json!({"ok": true})
         }
-        "submit" => serde_json::json!({
+        SessionAction::Submit { .. } => serde_json::json!({
             "error": "Action 'submit' requires the asynchronous MCP dispatch path"
         }),
-        "output" => {
-            let resolved = match require_session_id(state, args, "output") {
+        SessionAction::Output {
+            session_id: reference,
+            format,
+            since_cursor,
+            from_line,
+            from_byte,
+            literal,
+            limit,
+            ..
+        } => {
+            let resolved = match resolve_session_id(state, reference) {
                 Ok(id) => id,
                 Err(e) => return e,
             };
             let session_id = resolved.as_str();
-            let limit = (args["limit"].as_u64().unwrap_or(50) as usize).max(1);
-            let literal = literal_read(state, session_id, args);
+            let limit = (limit.unwrap_or(50) as usize).max(1);
+            let literal = literal_read(state, session_id, *literal);
 
             // Resolve the session's lifecycle state.
             //
@@ -1418,7 +1526,7 @@ fn handle_session_unpaged(
             drop(session_entry);
             // Default: serve clean rows from VtLogBuffer (no strip_ansi needed).
             // Pass format="raw" to get the raw ring buffer content with ANSI.
-            if args["format"].as_str() != Some("raw") {
+            if format.as_deref() != Some("raw") {
                 let vt_log = match state.grid.vt_log_buffers.get(session_id) {
                     Some(b) => b,
                     None => {
@@ -1443,7 +1551,7 @@ fn handle_session_unpaged(
                 let scrollback_lines = total - oldest;
 
                 // Delta read: if since_cursor provided, return only new scrollback lines.
-                if let Some(since) = args["since_cursor"].as_u64().map(|v| v as usize) {
+                if let Some(since) = since_cursor.map(|v| v as usize) {
                     let (log_lines, start, new_cursor) = buf.lines_since_logical(since, limit);
                     // Redaction applies to all three reads below — delta, absolute
                     // and raw ring. `format=raw` keeps ANSI; it is not an opt-out
@@ -1462,7 +1570,7 @@ fn handle_session_unpaged(
                     let mut response = serde_json::json!({"data": data, "data_length": data.len(), "cursor": new_cursor, "scrollback_lines": scrollback_lines, "oldest_offset": oldest, "exited": exited, "literal": literal});
                     add_output_page_metadata(
                         &mut response,
-                        args,
+                        action,
                         start as u64,
                         new_cursor as u64,
                         total as u64,
@@ -1479,7 +1587,7 @@ fn handle_session_unpaged(
                 }
 
                 // Absolute positioning: from_line overrides the default tail window.
-                let offset = if let Some(from) = args["from_line"].as_u64().map(|v| v as usize) {
+                let offset = if let Some(from) = from_line.map(|v| v as usize) {
                     from.max(oldest)
                 } else {
                     total.saturating_sub(limit)
@@ -1487,7 +1595,8 @@ fn handle_session_unpaged(
                 let (log_lines, start, page_end) = buf.lines_since_logical(offset, limit);
                 let mut all_lines: Vec<(String, bool)> =
                     log_lines.iter().map(|ll| (ll.text(), ll.wrapped)).collect();
-                // Only append screen rows when reading the tail (no from_line).
+                // Only append screen rows for an omitted offset. An explicit
+                // integer spelling that the legacy decoder ignores still requests history only.
                 if args["from_line"].is_null() {
                     buf.with_screen_rows(|rows| {
                         let wraps = buf.screen_row_wraps();
@@ -1517,7 +1626,7 @@ fn handle_session_unpaged(
                 let mut response = serde_json::json!({"data": data, "data_length": data.len(), "cursor": total, "total_written": total, "scrollback_lines": scrollback_lines, "oldest_offset": oldest, "exited": exited, "literal": literal});
                 add_output_page_metadata(
                     &mut response,
-                    args,
+                    action,
                     start as u64,
                     page_end as u64,
                     total as u64,
@@ -1553,9 +1662,7 @@ fn handle_session_unpaged(
                 (all_bytes, total_written, secrets)
             };
             let oldest = total_written.saturating_sub(all_bytes.len() as u64);
-            let requested = args["since_cursor"]
-                .as_u64()
-                .or_else(|| args["from_byte"].as_u64());
+            let requested = since_cursor.or(*from_byte);
             let offset = requested
                 .unwrap_or_else(|| total_written.saturating_sub(limit as u64))
                 .clamp(oldest, total_written);
@@ -1590,7 +1697,7 @@ fn handle_session_unpaged(
             let mut response = serde_json::json!({"data": data, "data_length": data.len(), "cursor": oldest + end as u64, "total_written": total_written, "exited": exited, "literal": literal});
             add_output_page_metadata(
                 &mut response,
-                args,
+                action,
                 oldest + start as u64,
                 oldest + end as u64,
                 total_written,
@@ -1605,14 +1712,18 @@ fn handle_session_unpaged(
             );
             response
         }
-        "resize" => {
-            let resolved = match require_session_id(state, args, "resize") {
+        SessionAction::Resize {
+            rows,
+            cols,
+            session_id: reference,
+        } => {
+            let resolved = match resolve_session_id(state, reference) {
                 Ok(id) => id,
                 Err(e) => return e,
             };
             let session_id = resolved.as_str();
-            let rows = args["rows"].as_u64().unwrap_or(24) as u16;
-            let cols = args["cols"].as_u64().unwrap_or(80) as u16;
+            let rows = rows.unwrap_or(24) as u16;
+            let cols = cols.unwrap_or(80) as u16;
             if let Err(msg) = super::validate_terminal_size(rows, cols) {
                 return serde_json::json!({"error": msg});
             }
@@ -1627,13 +1738,17 @@ fn handle_session_unpaged(
             }
             serde_json::json!({"ok": true})
         }
-        "rename" => {
-            let resolved = match require_session_id(state, args, "rename") {
+        SessionAction::Rename {
+            name,
+            is_custom,
+            session_id: reference,
+        } => {
+            let resolved = match resolve_session_id(state, reference) {
                 Ok(id) => id,
                 Err(e) => return e,
             };
             let session_id = resolved.as_str();
-            let name = match args["name"].as_str().map(str::trim) {
+            let name = match Some(name.trim()) {
                 Some(n) if !n.is_empty() => n.to_string(),
                 _ => {
                     return serde_json::json!({"error": "name (non-empty string) is required for action=rename"});
@@ -1642,14 +1757,16 @@ fn handle_session_unpaged(
             if name.chars().count() > 256 || name.chars().any(char::is_control) {
                 return serde_json::json!({"error": "name must be one line of at most 256 characters without control characters"});
             }
-            let is_custom = args["is_custom"].as_bool().unwrap_or(true);
+            let is_custom = is_custom.unwrap_or(true);
             if !state.rename_session_from_backend(session_id, name, is_custom) {
                 return serde_json::json!({"error": "Session not found"});
             }
             serde_json::json!({"ok": true})
         }
-        "close" => {
-            let resolved = match require_session_id(state, args, "close") {
+        SessionAction::Close {
+            session_id: reference,
+        } => {
+            let resolved = match resolve_session_id(state, reference) {
                 Ok(id) => id,
                 Err(e) => return e,
             };
@@ -1669,14 +1786,15 @@ fn handle_session_unpaged(
             crate::launch_service::session::close(state, session_id, reason);
             serde_json::json!({"ok": true})
         }
-        "keep_open" => {
-            let resolved = match require_session_id(state, args, "keep_open") {
+        SessionAction::KeepOpen {
+            enabled,
+            session_id: reference,
+        } => {
+            let resolved = match resolve_session_id(state, reference) {
                 Ok(id) => id,
                 Err(error) => return error,
             };
-            let Some(enabled) = args.get("enabled").and_then(serde_json::Value::as_bool) else {
-                return serde_json::json!({"error": "enabled (boolean) is required for action=keep_open"});
-            };
+            let enabled = *enabled;
             if !state.session_maps.session_parent.contains_key(&resolved) {
                 return serde_json::json!({"error": "keep_open applies only to managed child sessions"});
             }
@@ -1687,8 +1805,10 @@ fn handle_session_unpaged(
             }
             serde_json::json!({"ok": true, "keep_open": enabled})
         }
-        "kill" => {
-            let resolved = match require_session_id(state, args, "kill") {
+        SessionAction::Kill {
+            session_id: reference,
+        } => {
+            let resolved = match resolve_session_id(state, reference) {
                 Ok(id) => id,
                 Err(e) => return e,
             };
@@ -1706,8 +1826,10 @@ fn handle_session_unpaged(
             }
         }
 
-        "pause" => {
-            let resolved = match require_session_id(state, args, "pause") {
+        SessionAction::Pause {
+            session_id: reference,
+        } => {
+            let resolved = match resolve_session_id(state, reference) {
                 Ok(id) => id,
                 Err(e) => return e,
             };
@@ -1719,8 +1841,10 @@ fn handle_session_unpaged(
             entry.lock().paused.store(true, Ordering::Relaxed);
             serde_json::json!({"ok": true})
         }
-        "resume" => {
-            let resolved = match require_session_id(state, args, "resume") {
+        SessionAction::Resume {
+            session_id: reference,
+        } => {
+            let resolved = match resolve_session_id(state, reference) {
                 Ok(id) => id,
                 Err(e) => return e,
             };
@@ -1732,17 +1856,17 @@ fn handle_session_unpaged(
             entry.lock().paused.store(false, Ordering::Relaxed);
             serde_json::json!({"ok": true})
         }
-        "status" => {
-            if let Some(reference) = args["session_id"].as_str() {
-                match crate::session_wake::retained(reference) {
-                    Ok(Some(record)) => {
-                        return serde_json::json!({"state": "hibernated", "tuic_session": record.tuic_session, "agent_type": record.agent_type});
-                    }
-                    Err(error) => return serde_json::json!({"error": error}),
-                    Ok(None) => {}
+        SessionAction::Status {
+            session_id: reference,
+        } => {
+            match crate::session_wake::retained(reference) {
+                Ok(Some(record)) => {
+                    return serde_json::json!({"state": "hibernated", "tuic_session": record.tuic_session, "agent_type": record.agent_type});
                 }
+                Err(error) => return serde_json::json!({"error": error}),
+                Ok(None) => {}
             }
-            let resolved = match require_session_id(state, args, "status") {
+            let resolved = match resolve_session_id(state, reference) {
                 Ok(id) => id,
                 Err(e) => return e,
             };
@@ -1838,9 +1962,7 @@ fn handle_session_unpaged(
                 None => serde_json::json!({"error": format!("Session '{}' not found", session_id)}),
             }
         }
-        other => serde_json::json!({"error": format!(
-            "Unknown action '{}' for tool 'session'. Available: {}", other, SESSION_ACTIONS
-        )}),
+        _ => serde_json::json!({"error":"Action requires the async session handler"}),
     }
 }
 
@@ -1871,6 +1993,7 @@ pub(super) fn handle_agent(
     handle_agent_with_parent_cwd(state, addr.into(), args, mcp_session_id, None)
 }
 
+#[cfg(test)]
 pub(crate) fn handle_agent_with_parent_cwd(
     state: &Arc<AppState>,
     caller: super::guards::CallerAuthority,
@@ -1878,13 +2001,16 @@ pub(crate) fn handle_agent_with_parent_cwd(
     mcp_session_id: Option<&str>,
     managed_parent_cwd: Option<&str>,
 ) -> serde_json::Value {
-    if !caller.is_owner() {
-        return serde_json::json!({"error":"Agent spawning is restricted to localhost or authenticated connections"});
-    }
-    let request = match super::spawn_adapter::parse(args) {
-        Ok(request) => request,
-        Err(error) => return error,
-    };
+    handle_agent_unified_with_parent_cwd(state, caller, args, mcp_session_id, managed_parent_cwd)
+}
+
+fn execute_spawn_request(
+    state: &Arc<AppState>,
+    caller: super::guards::CallerAuthority,
+    request: crate::launch_service::spawn::SpawnRequest,
+    mcp_session_id: Option<&str>,
+    managed_parent_cwd: Option<&str>,
+) -> serde_json::Value {
     super::spawn_adapter::response(spawn_with_identity(
         state,
         caller.into(),
@@ -1897,26 +2023,13 @@ pub(crate) fn handle_agent_with_parent_cwd(
 
 /// Poll or cancel a task handle. Non-blocking by design: this is what lifts the
 /// 300s ceiling on `agent wait`, so it must never wait on anything itself.
-pub(super) fn handle_task(
+fn handle_task(
     state: &Arc<AppState>,
     caller: super::guards::CallerAuthority,
-    args: &serde_json::Value,
+    task_id: &str,
+    cancel: bool,
     mcp_session_id: Option<&str>,
 ) -> serde_json::Value {
-    let action = match require_action(args, "task", TASK_ACTIONS) {
-        Ok(a) => a,
-        Err(e) => return e,
-    };
-    let task_id = match require_string(args, "task_id") {
-        Ok(id) => id,
-        Err(e) => return e,
-    };
-    if !matches!(action, "get" | "cancel") {
-        return serde_json::json!({"error": format!(
-            "Unknown action '{}' for tool 'task'. Available: {}", action, TASK_ACTIONS
-        )});
-    }
-
     let caller_tuic: Option<String> =
         mcp_session_id.and_then(|sid| state.mcp.to_session.get(sid).map(|e| e.value().clone()));
     let identities = caller_task_identities(caller_tuic.as_deref(), mcp_session_id);
@@ -1932,7 +2045,7 @@ pub(super) fn handle_task(
         None => return serde_json::json!({"error": "unknown or expired task_id"}),
     };
 
-    if action == "cancel" {
+    if cancel {
         // Same owner authority as `agent spawn`; ownership was checked above.
         if !caller.is_owner() {
             return serde_json::json!({
@@ -2000,27 +2113,37 @@ pub(super) fn handle_agent_unified_with_parent_cwd(
     mcp_session_id: Option<&str>,
     managed_parent_cwd: Option<&str>,
 ) -> serde_json::Value {
-    let action = match require_action(args, "agent", AGENT_ACTIONS) {
+    let action = match AgentAction::deserialize(args) {
         Ok(a) => a,
-        Err(e) => return e,
+        Err(error) if args["action"] == "spawn" => {
+            return super::spawn_adapter::spawn_decode_error(args, error);
+        }
+        Err(error) => return serde_json::json!({"error": error.to_string()}),
     };
     match action {
-        "task_get" | "task_cancel" => {
-            let mut task_args = args.clone();
-            task_args["action"] = serde_json::json!(if action == "task_get" {
-                "get"
-            } else {
-                "cancel"
-            });
-            handle_task(state, caller, &task_args, mcp_session_id)
+        AgentAction::TaskGet { task_id } => {
+            handle_task(state, caller, &task_id, false, mcp_session_id)
         }
-        "spawn" => {
-            handle_agent_with_parent_cwd(state, caller, args, mcp_session_id, managed_parent_cwd)
+        AgentAction::TaskCancel { task_id } => {
+            handle_task(state, caller, &task_id, true, mcp_session_id)
         }
-        "list_run_configs" => {
+        spawn @ AgentAction::Spawn { .. } => {
+            if !caller.is_owner() {
+                return serde_json::json!({"error":"Agent spawning is restricted to localhost or authenticated connections"});
+            }
+            let request = match super::spawn_adapter::into_request(spawn, args) {
+                Ok(request) => request,
+                Err(error) => return error,
+            };
+            execute_spawn_request(state, caller, request, mcp_session_id, managed_parent_cwd)
+        }
+        AgentAction::ListRunConfigs {} => {
             super::mcp_transport::to_json_or_error(crate::config::read_agent_run_configs())
         }
-        "register" | "list_peers" | "send" | "inbox" => {
+        mail @ (AgentAction::Register { .. }
+        | AgentAction::ListPeers { .. }
+        | AgentAction::Send { .. }
+        | AgentAction::Inbox { .. }) => {
             // Inter-agent messaging needs owner authority: a loopback caller or
             // one with verified credentials (Boss decision L03, 2026-11-01). Peer
             // identity still comes from the caller's own MCP binding.
@@ -2029,10 +2152,10 @@ pub(super) fn handle_agent_unified_with_parent_cwd(
                     "error": "Inter-agent messaging is restricted to localhost or authenticated connections"
                 });
             }
-            handle_messaging(state, args, mcp_session_id)
+            let direct_local_owner =
+                matches!(&mail, AgentAction::Send { .. }) && caller.allows_direct_acp_interrupt();
+            handle_typed_messaging(state, mail, args, mcp_session_id, direct_local_owner)
         }
-        other => serde_json::json!({"error": format!(
-            "Unknown action '{}' for tool 'agent'. Available: {}", other, AGENT_ACTIONS
-        )}),
+        _ => serde_json::json!({"error":"Action requires the agent transport dispatcher"}),
     }
 }

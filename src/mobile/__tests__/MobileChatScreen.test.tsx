@@ -13,7 +13,9 @@ const { invoke, hydrate, createAcpChat, answerPermission, selectSession } = vi.h
 	selectSession: vi.fn(async () => {}),
 }));
 vi.mock("../../invoke", () => ({ invoke }));
-vi.mock("../../stores/settings", () => ({ settingsStore: { hydrate, state: { chatMuteIntermediateText: true } } }));
+vi.mock("../../stores/settings", () => ({
+	settingsStore: { hydrate, state: { chatMuteIntermediateText: true, egoExecutable: "" } },
+}));
 vi.mock("../../components/AIChatPanel/useAcpChat", () => ({ createAcpChat }));
 
 import { aiChatDraft } from "../../components/AIChatPanel/draft";
@@ -59,7 +61,7 @@ function chat() {
 		answerElicitation: vi.fn(),
 		cancelPermission: vi.fn(),
 		startSession: vi.fn(),
-		ensureStarted: vi.fn(async () => {}),
+		ensureStarted: vi.fn(async () => "current"),
 		send: vi.fn(),
 		cancel: vi.fn(),
 
@@ -75,8 +77,9 @@ beforeEach(() => {
 	answerPermission.mockClear();
 	selectSession.mockClear();
 });
-afterEach(() => {
+afterEach(async () => {
 	cleanup();
+	await aiChatDraft.flush();
 	history.replaceState(null, "", "/mobile");
 	vi.unstubAllGlobals();
 });
@@ -139,9 +142,9 @@ describe("mobile ego chat", () => {
 		const [revision, setRevision] = createSignal(0);
 		render(() => <MobileChatScreen recoveryRevision={revision()} />);
 		await waitFor(() => expect(screen.getByText(/Chat settings are unavailable/)).toBeTruthy());
-		expect(screen.queryByText(/Configure ego in desktop Settings/)).toBeNull();
+		expect(screen.queryByText(/Configure ego on the host/)).toBeNull();
 		setRevision(1);
-		await waitFor(() => expect(screen.getByText(/Configure ego in desktop Settings/)).toBeTruthy());
+		await waitFor(() => expect(screen.getByText(/Configure ego on the host/)).toBeTruthy());
 		expect(hydrate).toHaveBeenCalledWith({ notifyOnError: false });
 	});
 	it("keeps mobile composer actions as labelled icons with the session send glyph", () => {
@@ -360,7 +363,7 @@ describe("mobile ego chat", () => {
 		fireEvent.click(button);
 		fireEvent.click(button);
 		expect(answerPermission).toHaveBeenCalledTimes(1);
-		expect(answerPermission).toHaveBeenCalledWith("permission-1", "allow");
+		expect(answerPermission).toHaveBeenCalledWith("permission-1", "allow", "phone");
 	});
 
 	it("lists titled conversations and resumes the selected one", async () => {

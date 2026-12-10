@@ -26,7 +26,7 @@ pub(crate) struct ActivityPreset {
     project: String,
     id: String,
     revision: i64,
-    instance: ActivityInstance,
+    pub(super) instance: ActivityInstance,
     descriptor_pin: DescriptorPin,
 }
 
@@ -128,19 +128,5 @@ impl WorkflowStore {
             return Err("activity preset descriptor pin mismatch".into());
         }
         Ok(preset)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn apply_activity_preset(
-        &self,
-        project: &str,
-        id: &str,
-        revision: i64,
-        catalog: &WorkflowCatalog,
-        handlers: &BTreeSet<HandlerRef>,
-    ) -> Result<ActivityInstance, String> {
-        Ok(self
-            .get_activity_preset(project, id, revision, catalog, handlers)?
-            .instance)
     }
 }

@@ -16,7 +16,16 @@ pub(super) fn descriptor() -> ActivityDescriptor {
             version: 1,
         },
         target: None,
-        config: ObjectSchema::default(),
+        config: ObjectSchema {
+            fields: BTreeMap::from([(
+                "timeout_ms".into(),
+                FieldSchema {
+                    value_type: ValueType::Integer,
+                    required: false,
+                    default: None,
+                },
+            )]),
+        },
         inputs: ObjectSchema {
             fields: BTreeMap::from([
                 (
@@ -50,13 +59,19 @@ pub(super) fn descriptor() -> ActivityDescriptor {
                 },
             )]),
         },
-        outcomes: ["complete".into()].into(),
+        outcomes: ["complete".into(), "declined".into(), "expired".into()].into(),
         required_capabilities: Default::default(),
         execution_policies: ["local".into()].into(),
     }
 }
 
 pub(super) fn validate(invocation: &NeutralInvocation) -> Result<(), String> {
+    if let Some(timeout) = invocation.instance.config.get("timeout_ms") {
+        timeout
+            .as_u64()
+            .filter(|ms| *ms > 0 && *ms <= crate::workflows::duration::MAX_DURATION_MS)
+            .ok_or("approval timeout_ms must be a positive bounded duration")?;
+    }
     let text = invocation
         .inputs
         .get("text")
