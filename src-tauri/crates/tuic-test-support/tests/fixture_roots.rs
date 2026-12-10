@@ -42,5 +42,15 @@ fn non_temporary_fixture_root_is_outside_every_repository() {
 #[test]
 fn non_temporary_fixture_root_is_physical() {
     let root = tuic_test_support::non_temporary_fixture_root();
-    assert_eq!(root, root.canonicalize().unwrap());
+    if cfg!(windows) {
+        // The physical path, minus the verbatim `\\?\` prefix Git for Windows rejects.
+        assert!(
+            !root.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            root.display()
+        );
+        assert!(root.exists());
+    } else {
+        assert_eq!(root, root.canonicalize().unwrap());
+    }
 }
