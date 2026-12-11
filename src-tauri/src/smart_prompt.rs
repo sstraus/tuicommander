@@ -72,7 +72,7 @@ pub(crate) fn clean_shell_command(script: &str) -> std::process::Command {
     let program = crate::fs::system32_exe("cmd.exe");
     #[cfg(not(windows))]
     let program = "sh";
-    let mut command = std::process::Command::new(program);
+    let mut command = crate::cli::background_command(program);
     command.args(shell_flags(cfg!(windows))).arg(script);
     apply_clean_std_env(&mut command, None);
     command
@@ -129,7 +129,7 @@ pub(crate) async fn execute_headless_prompt(
     let command = crate::cli::expand_tilde(&command);
     let args: Vec<String> = args.iter().map(|a| crate::cli::expand_tilde(a)).collect();
     let repo_path = crate::cli::expand_tilde(&repo_path);
-    let mut cmd = Command::new(&command);
+    let mut cmd = Command::from(crate::cli::background_command(&command));
     cmd.args(&args)
         .current_dir(&repo_path)
         .stdin(if needs_stdin {

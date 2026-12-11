@@ -37,7 +37,7 @@ impl MdkbDaemon {
     pub fn new() -> Self {
         let binary_path = resolve_binary("mdkb").map(PathBuf::from);
         let cached_version = binary_path.as_ref().and_then(|bin| {
-            let output = std::process::Command::new(bin)
+            let output = crate::cli::background_command(bin)
                 .arg("--version")
                 .output()
                 .ok()?;
@@ -141,7 +141,7 @@ impl MdkbDaemon {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("mdkb binary not found on PATH"))?;
 
-        Command::new(bin)
+        Command::from(crate::cli::background_command(bin))
             .args(["serve", "--daemon", "--detach"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -156,7 +156,7 @@ impl MdkbDaemon {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("mdkb binary not found on PATH"))?;
 
-        let status = Command::new(bin)
+        let status = Command::from(crate::cli::background_command(bin))
             .args(["daemon", "restart"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

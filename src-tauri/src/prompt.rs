@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -185,7 +184,7 @@ const MAX_VARIABLE_LEN: usize = 50_000;
 /// Run a git command in the given repo and return trimmed stdout, or None on failure.
 fn git_output(repo_path: &str, args: &[&str]) -> Option<String> {
     let git_bin = crate::cli::resolve_cli("git");
-    let output = Command::new(&git_bin)
+    let output = crate::cli::background_command(&git_bin)
         .arg("-C")
         .arg(repo_path)
         .arg("--no-optional-locks")
@@ -512,6 +511,7 @@ pub(crate) async fn resolve_context_variables(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn base_branch_repo() -> tempfile::TempDir {
         let repo = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
@@ -888,5 +888,48 @@ mod tests {
         assert!(!cache.contains_key(&(repo_a.to_string(), "changed_files".to_string())));
         // Other repo's entries untouched.
         assert!(cache.contains_key(&(repo_b.to_string(), "diff".to_string())));
+    }
+
+    #[test]
+    fn background_spawns_use_no_window_builder() {
+        // Regression guard for #181: background git and console spawns in these
+        // modules must use `background_command` (or `apply_no_window`) so
+        // Windows GUI builds never flash empty console windows.
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let guarded_files = [
+            "src/prompt.rs",
+            "src/workflows/run/check.rs",
+            "src/workflows/run/native_role_context.rs",
+            "src/workflows/run/neutral_script/process.rs",
+            "src/tailscale.rs",
+            "src/mdkb_daemon.rs",
+            "src/smart_prompt.rs",
+            "src/browser/install.rs",
+            "src/tunnels/supervisor.rs",
+            "src/ego_cli.rs",
+            "src/settings/agents.rs",
+        ];
+
+        for rel in guarded_files {
+            let source = std::fs::read_to_string(manifest_dir.join(rel))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+            let prod = source.split("\nmod tests").next().unwrap_or(&source);
+            assert!(
+                !prod.contains("Command::new("),
+                "{rel} contains a bare Command::new(...) in production code; use crate::cli::background_command instead"
+            );
+        }
+
+        let review_agents =
+            std::fs::read_to_string(manifest_dir.join("crates/tuic-ipc/src/review_agents.rs"))
+                .expect("read review_agents.rs");
+        let review_prod = review_agents
+            .split("\nmod tests")
+            .next()
+            .unwrap_or(&review_agents);
+        assert!(
+            review_prod.contains("CREATE_NO_WINDOW"),
+            "crates/tuic-ipc/src/review_agents.rs must set CREATE_NO_WINDOW on Windows"
+        );
     }
 }

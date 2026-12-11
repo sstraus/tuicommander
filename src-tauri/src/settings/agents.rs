@@ -111,7 +111,8 @@ impl Store for AgentsSettingsStore {
             .get(agent)
             .and_then(|settings| settings.run_configs.iter().find(|run| run.name == *name))
             .ok_or_else(|| Error::new(ID, "not_found"))?;
-        let mut command = tokio::process::Command::new(&run.command);
+        let mut command =
+            tokio::process::Command::from(crate::cli::background_command(&run.command));
         command.arg("--help").envs(&run.env).kill_on_drop(true);
         let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
             .await

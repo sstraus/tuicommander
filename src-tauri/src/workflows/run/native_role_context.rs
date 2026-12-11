@@ -347,8 +347,8 @@ fn read_git(path: &std::path::Path, args: &[&str]) -> Result<String, String> {
 
 fn read_git_bounded(path: &std::path::Path, args: &[&str]) -> Result<Option<String>, String> {
     use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("git")
+    use std::process::Stdio;
+    let mut child = crate::cli::background_command("git")
         .args(args)
         .current_dir(path)
         .stdout(Stdio::piped())
