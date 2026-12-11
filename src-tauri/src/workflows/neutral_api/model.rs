@@ -122,6 +122,11 @@ pub(crate) enum NeutralAction {
     Start {
         request: super::super::run::neutral::NeutralStartRequest,
     },
+    /// Reference is transport-only; it is not part of the durable start request.
+    StartFactory {
+        request: super::super::run::neutral::NeutralStartRequest,
+        credential_reference: String,
+    },
     /// Run the plan and story delivery workflow for one story; the same key
     /// resumes that run instead of starting another.
     StartDelivery {
@@ -146,6 +151,9 @@ pub(crate) enum NeutralAction {
         binding: Option<String>,
     },
     ListRuns {},
+    ReleaseWorkspace {
+        run_id: String,
+    },
     Inspect {
         run_id: String,
         /// Absent: read from the first event.
@@ -253,6 +261,7 @@ pub(crate) enum NeutralReply {
     Operation(ActivityDescriptor),
     Preset(super::super::activity_preset::ActivityPreset),
     Inspection(Value),
+    WorkspaceRelease(Value),
     Events(Value),
     DeliveryRuns(Vec<Value>),
     PrReviewTargets(Vec<super::super::run::neutral_pr_review::PrReviewTarget>),

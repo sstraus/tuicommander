@@ -511,9 +511,25 @@ async fn an_elicitation_action_outside_the_protocol_is_refused_and_the_seat_stay
     );
     fixture
         .manager
-        .respond_elicitation(connection.connection_id, request_id, accepted("untrusted"))
+        .respond_elicitation_from(
+            connection.connection_id,
+            request_id,
+            accepted("untrusted"),
+            Some(tuicommander_lib::acp::AcpAnswerSource::Phone),
+        )
         .await
         .expect("the seat was still there to answer");
+
+    // A linked receipt must retain the selected option, not just "Accepted".
+    let events = until(&mut stream, |event| {
+        matches!(event, AcpClientEvent::ElicitationSettled { .. })
+    })
+    .await;
+    assert!(events.iter().any(|frame| matches!(
+        &frame.event,
+        AcpClientEvent::ElicitationSettled { request_id: id, receipt: Some(receipt), .. }
+            if *id == request_id && receipt.choice.as_deref() == Some("untrusted")
+    )));
 
     // The scenario asserts the wire answer; a turn that ends proves the agent
     // read the accept and not the invention.
@@ -568,6 +584,7 @@ async fn a_cancel_request_on_a_pending_permission_closes_the_seat_as_cancelled()
             AcpClientEvent::PermissionSettled {
                 request_id,
                 outcome,
+                ..
             } => Some((*request_id, outcome.clone())),
             _ => None,
         })
@@ -755,6 +772,7 @@ async fn cancelling_a_turn_settles_every_question_it_was_waiting_on() {
             AcpClientEvent::PermissionSettled {
                 request_id,
                 outcome,
+                ..
             } => {
                 assert!(matches!(
                     outcome,
@@ -762,7 +780,9 @@ async fn cancelling_a_turn_settles_every_question_it_was_waiting_on() {
                 ));
                 Some(*request_id)
             }
-            AcpClientEvent::ElicitationSettled { request_id, action } => {
+            AcpClientEvent::ElicitationSettled {
+                request_id, action, ..
+            } => {
                 assert!(matches!(action, acp::ElicitationAction::Cancel));
                 Some(*request_id)
             }

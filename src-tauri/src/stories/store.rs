@@ -173,7 +173,7 @@ impl StoryStore {
             )
             .optional()
             .map_err(|e| format!("read plan: {e}"))?
-            .ok_or_else(|| format!("plan not found: {id}"))
+            .ok_or_else(|| crate::error_code::ErrorCode::NotFound.coded(format!("plan {id}")))
     }
 
     pub fn list_plans(&self, project: &str) -> Result<Vec<Plan>, String> {
@@ -238,12 +238,12 @@ impl StoryStore {
             )
             .optional()
             .map_err(|e| format!("read plan for update: {e}"))?
-            .ok_or_else(|| format!("plan not found: {id}"))?;
+            .ok_or_else(|| crate::error_code::ErrorCode::NotFound.coded(format!("plan {id}")))?;
         if plan.revision != expected_revision {
-            return Err(format!(
-                "stale plan revision: expected {expected_revision}, current {}",
+            return Err(crate::error_code::ErrorCode::StaleRevision.coded(format!(
+                "plan revision: expected {expected_revision}, current {}",
                 plan.revision
-            ));
+            )));
         }
         if let Some(title) = patch.title {
             plan.title = title.trim().into();

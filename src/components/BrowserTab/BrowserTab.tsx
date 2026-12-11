@@ -117,11 +117,11 @@ export const BrowserTab: Component<{ tab: BrowserTabData; onClose?: () => void; 
 	};
 	// A failed command on a page that no longer exists must show the closed
 	// state, not leave a live-looking tab that ignores every click.
-	const checkAlive = (id: string) =>
+	const checkAlive = (id: string, isCurrent = () => !disposed && backendId() === id) =>
 		browserDesign(id, { op: "state" }).then(
 			() => true,
 			() => {
-				if (backendId() === id) markClosed();
+				if (isCurrent()) markClosed();
 				return false;
 			},
 		);
@@ -133,13 +133,16 @@ export const BrowserTab: Component<{ tab: BrowserTabData; onClose?: () => void; 
 				void checkAlive(id);
 			});
 	};
+	let navigation = 0;
 	const navigate = (nav: Parameters<typeof browserNavigate>[1]) => {
 		const id = backendId();
 		if (!id) return;
+		const request = ++navigation;
+		const isCurrent = () => !disposed && navigation === request && backendId() === id;
 		setNotice("");
 		browserNavigate(id, nav).catch(async (err) => {
 			appLogger.warn("app", "browser: navigate failed", err);
-			if (await checkAlive(id)) setNotice(String(err));
+			if (isCurrent() && (await checkAlive(id, isCurrent)) && isCurrent()) setNotice(String(err));
 		});
 	};
 

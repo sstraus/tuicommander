@@ -90,7 +90,7 @@ fn a_bound_project_reads_and_writes_its_adapter_store_not_sqlite() {
                "patch": {"title": "Other"}}),
     )
     .unwrap_err();
-    assert!(stale.starts_with("stale story revision"), "{stale}");
+    assert!(stale.starts_with("stale_revision: "), "{stale}");
 
     let updated = act(
         &project,
@@ -760,7 +760,7 @@ fn actual_wiz_process_preserves_individual_edit_capability_mapping() {
         "expected_revision":revision, "patch":{"title":"Stale port write"}}),
     )
     .unwrap_err();
-    assert!(stale.starts_with("stale story revision"), "{stale}");
+    assert!(stale.starts_with("stale_revision: "), "{stale}");
     assert_eq!(bytes(), after_update);
     let refused = act(
         &project,

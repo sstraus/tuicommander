@@ -1,44 +1,26 @@
 use super::correction_native_fixture::{reviewed, start};
 use super::native_test_support::Fixture;
 use super::neutral_execution::{NeutralResult, NeutralStatus};
-use crate::workflows::CheckDefinition;
 use crate::workflows::review_verdict::CodeVerdict;
 
-// Catches: a configured check which was omitted/not run being treated as passed,
-// nonzero checks losing their semantic verdict, or review findings granting pass.
+// Catches: policy check table never reached in production, nonzero checks
+// losing their semantic verdict, or review findings granting pass.
 #[tokio::test]
-async fn correction_native_runs_configured_checks_and_preserves_review_verdict() {
+async fn correction_native_runs_repository_checks_and_preserves_review_verdict() {
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().into());
     for (fails, verdict, repeat) in [
         (false, CodeVerdict::Pass, Some(false)),
         (true, CodeVerdict::Pass, Some(true)),
         (false, CodeVerdict::Findings, Some(true)),
         (false, CodeVerdict::Uncertain, None),
     ] {
-        let mut f = Fixture::new();
-        if fails {
-            f.host
-                .install_project_checks(
-                    f.context.workspace_path(),
-                    vec![CheckDefinition {
-                        id: "exact-tree".into(),
-                        argv: vec![
-                            "git".into(),
-                            "rev-parse".into(),
-                            "--verify".into(),
-                            "missing-ref".into(),
-                        ],
-                        timeout_secs: 30,
-                    }],
-                )
-                .unwrap();
-            f.context = super::NativeContext::capture(
-                &f.state,
-                super::NativeCaller::Agent("trusted".into()),
-                f.context.workspace_path(),
-                vec!["exact-tree".into()],
-            )
-            .unwrap();
-        }
+        let argv: &[&str] = if fails {
+            &["git", "rev-parse", "--verify", "missing-ref"]
+        } else {
+            &["git", "diff", "--exit-code"]
+        };
+        let f = Fixture::with_repository_check(config.path(), argv);
         let run = start(&f);
         let run = reviewed(&f, run, verdict).await;
         let after = f.dispatch(&run).await;

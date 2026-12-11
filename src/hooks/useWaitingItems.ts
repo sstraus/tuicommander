@@ -9,6 +9,7 @@ export function revealWaitingItem(item: WaitingItem): void {
 	}
 	storiesUi.reveal({
 		project: item.project,
+		...(item.connectionId === undefined ? {} : { connectionId: item.connectionId }),
 		planId: item.planId,
 		storyId: item.story?.id ?? null,
 	});

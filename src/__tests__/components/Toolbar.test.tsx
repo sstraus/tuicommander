@@ -15,13 +15,6 @@ vi.mock("../../components/IdeLauncher", () => ({
 	),
 }));
 
-// Mock PrDetailPopover to avoid needing GitHub store setup
-vi.mock("../../components/PrDetailPopover/PrDetailPopover", () => ({
-	PrDetailPopover: (props: Record<string, unknown>) => (
-		<div class="pr-detail-popover" data-repo={props.repoPath as string} data-branch={props.branch as string} />
-	),
-}));
-
 // Mock Tauri core (for any transitive imports)
 vi.mock("@tauri-apps/api/core", () => ({
 	invoke: vi.fn().mockResolvedValue(undefined),
@@ -450,6 +443,32 @@ describe("Toolbar", () => {
 			} as never);
 			const { container } = render(() => <Toolbar />);
 			expect(container.querySelector(".notifCount")).toBeNull();
+		});
+
+		// Catches: opening the popover clearing every badge, or opening an error removing its history.
+		it("clears the error badge only when its row is opened, without hiding history", async () => {
+			const error = {
+				id: "evt:42",
+				tsMs: Date.now(),
+				category: "system",
+				kind: "system-error",
+				title: "Disk error",
+				text: "Check the disk",
+			};
+			let pendingErrors = 1;
+			vi.mocked(invoke).mockImplementation(async (command, args) => {
+				if (command === "timeline_acknowledge" && args && "id" in args && args.id === 42) pendingErrors = 0;
+				if (command === "timeline_list") return { events: [...events, error], pendingErrors };
+				return undefined;
+			});
+			const { container, findByRole } = render(() => <Toolbar />);
+			await waitFor(() => expect(container.querySelector(".notifCount")?.textContent).toBe("1"));
+			fireEvent.click(container.querySelector(".bell")!);
+			const row = await findByRole("button", { name: /Disk error/ });
+			expect(container.querySelector(".notifCount")?.textContent).toBe("1");
+			fireEvent.click(row);
+			await waitFor(() => expect(container.querySelector(".notifCount")).toBeNull());
+			expect(row).toBeVisible();
 		});
 
 		it("clicking the bell toggles the timeline popover", () => {

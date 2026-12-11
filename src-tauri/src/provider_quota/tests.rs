@@ -131,16 +131,20 @@ async fn fresh_passive_value_suppresses_active_read() {
     assert_eq!(view.snapshot.unwrap().source, QuotaSource::Passive);
 }
 
-/// Owner whose `observed()` blocks its thread, like a Codex rollout walk.
-struct SlowObservedOwner;
+/// Witness which thread ran the synchronous observer without sleeping.
+struct ObservedThreadOwner(std::thread::ThreadId);
 
-impl QuotaOwner for SlowObservedOwner {
+impl QuotaOwner for ObservedThreadOwner {
     fn owner(&self) -> &'static str {
         "fake"
     }
 
     fn observed(&self, _key: &SubscriptionKey) -> Option<QuotaSnapshot> {
-        std::thread::sleep(Duration::from_millis(400));
+        assert_ne!(
+            std::thread::current().id(),
+            self.0,
+            "observed() ran on the async worker"
+        );
         Some(snapshot(T0 - 1_000, 13.0, QuotaSource::Passive))
     }
 
@@ -158,18 +162,10 @@ impl QuotaOwner for SlowObservedOwner {
 async fn blocking_observed_does_not_stall_the_runtime() {
     let clock = Arc::new(ManualClock(AtomicU64::new(T0)));
     let registry = QuotaRegistry::new(clock, QuotaConfig::default());
-    registry.register_owner(Arc::new(SlowObservedOwner));
-    let started = std::time::Instant::now();
-    let ticker = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        started.elapsed()
-    });
-    registry.ensure(&key("~/.codex")).await;
-    let ticked_after = ticker.await.unwrap();
-    assert!(
-        ticked_after < Duration::from_millis(200),
-        "another task ran only after {ticked_after:?}: the runtime was blocked"
-    );
+    registry.register_owner(Arc::new(ObservedThreadOwner(std::thread::current().id())));
+    let view = registry.ensure(&key("~/.codex")).await;
+    assert_eq!(view.state, QuotaState::Fresh);
+    assert_eq!(view.snapshot.unwrap().source, QuotaSource::Passive);
 }
 
 /// Catches: no fresh value after the harness has been idle for a long time.

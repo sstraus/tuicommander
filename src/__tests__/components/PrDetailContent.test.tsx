@@ -36,8 +36,7 @@ const basePr = {
 	deletions: 2,
 	labels: [],
 	mergeable: "MERGEABLE",
-	merge_state_label: null,
-	review_state_label: null,
+	merge_readiness: null,
 	created_at: null,
 	updated_at: null,
 };

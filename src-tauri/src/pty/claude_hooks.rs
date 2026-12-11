@@ -197,6 +197,81 @@ impl ClaudeHooks {
     }
 }
 
+/// A draft in the live composer, not a submitted echo or highlighted option.
+pub(super) fn composer_has_draft(screen: &[String]) -> bool {
+    let Some(prompt) = crate::chrome::find_input_box_prompt_row(screen) else {
+        return false;
+    };
+    prompt > 0
+        && crate::chrome::is_separator_line(&screen[prompt - 1])
+        && screen[prompt]
+            .strip_prefix('❯')
+            .is_some_and(|text| !text.trim().is_empty())
+}
+
+/// Last-row confirmation controls shared by startup text and answer readout.
+/// The boolean marks the footers eligible for managed answers: the shipped
+/// `Esc to cancel` and the external imports footer of Claude 2.1.339
+/// (`Esc to disable`). The added-directory footer (`Esc to exit`) is not.
+pub(super) fn confirmation_footer(screen: &[String]) -> Option<(usize, &'static str, bool)> {
+    let footer = screen.iter().rposition(|row| !row.trim().is_empty())?;
+    let row = screen[footer].trim_end();
+    let text = row.trim_start();
+    if row.len() - text.len() <= 3 && text.starts_with("Enter to confirm · Esc to cancel")
+        || text == "Enter to confirm · Esc to disable"
+    {
+        Some((footer, "claude", true))
+    } else if text == "Enter to confirm · Esc to exit" {
+        Some((footer, "claude", false))
+    } else if matches!(
+        text,
+        "enter continue · esc back · ^c quit"
+            | "enter continue · esc back · ⌃c quit"
+            | "enter confirm · esc skip"
+    ) {
+        Some((footer, "codex", false))
+    } else {
+        None
+    }
+}
+
+/// Restrict release to native answer controls, above any live composer or HUD.
+pub(super) fn has_answer_footer(screen: &[String]) -> bool {
+    if let Some((footer, "claude", _)) = confirmation_footer(screen)
+        && screen[..footer]
+            .iter()
+            .any(|row| super::selected_choice(row).is_some())
+    {
+        return true;
+    }
+    let end = crate::chrome::find_input_box_prompt_row(screen)
+        .filter(|&prompt| prompt > 0 && crate::chrome::is_separator_line(&screen[prompt - 1]))
+        .unwrap_or(screen.len());
+    // 2.1.339 paints both variants below the selected option, before any HUD.
+    // Require that option: a quoted footer alone must not release a live draft.
+    let rows = &screen[..end];
+    let Some(footer) = rows.iter().rposition(|row| {
+        matches!(
+            row.trim(),
+            "↑/↓ to navigate · Enter to select · Esc to cancel" | "Tab to amend · Esc to cancel"
+        )
+    }) else {
+        return crate::output_parser::ink_dialog_footer(rows).is_some()
+            || permission_choices(rows).is_some();
+    };
+    rows[footer.saturating_sub(12)..footer].iter().any(|row| {
+        row.trim_start().strip_prefix('❯').is_some_and(|text| {
+            text.trim_start()
+                .split_once('.')
+                .is_some_and(|(key, label)| {
+                    !key.is_empty()
+                        && key.bytes().all(|byte| byte.is_ascii_digit())
+                        && !label.trim().is_empty()
+                })
+        })
+    })
+}
+
 /// Claude's permission row can wrap the always-allow path. Preserve those rows
 /// as one label so production input bookkeeping has the native refusal key.
 pub(super) fn permission_choices(screen: &[String]) -> Option<crate::output_parser::ParsedEvent> {

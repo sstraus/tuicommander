@@ -5,9 +5,12 @@ import AnsiToHtml from "ansi-to-html";
 import DOMPurify from "dompurify";
 import { marked, Renderer, type Tokens } from "marked";
 import { render } from "solid-js/web";
+import { ChatImage } from "../shared/ChatImage";
+import { chatImageUrl, parseChatImage } from "../shared/chatImageSpec";
 import { Button } from "./Button";
 import "./markdown-content.css";
 import { type Component, createEffect, createMemo, Index, onCleanup, Show } from "solid-js";
+import { t } from "../../i18n";
 import { appLogger } from "../../stores/appLogger";
 import { isHandlerLink } from "../../utils/handlerLink";
 import { type MarkdownSegment, type StreamSplit, splitStream } from "../../utils/incrementalMarkdown";
@@ -36,6 +39,10 @@ const ALLOWED_URI_REGEXP =
 
 export interface ContentRendererProps {
 	content: string;
+	/** Explicit figure directives in agent replies only. */
+	chatImages?: boolean;
+	chatImageConnection?: string;
+	chatImageReviewScope?: string;
 	/** Provider-authored content cannot supply CSS that changes the host UI. */
 	untrustedContent?: boolean;
 	/** Opt-in copy action for fenced code blocks. Receives the original source text. */
@@ -149,6 +156,8 @@ marked.use({
 				.replace("<table>", `<table data-raw-table="${encodeURIComponent(token.raw)}">`);
 		},
 		code(token: Tokens.Code) {
+			if (token.lang === "tuic-internal-chat-image")
+				return `<div data-chat-image="${encodeURIComponent(token.text)}"></div>`;
 			const lang = token.lang ?? "";
 			const baseCls = lang ? `language-${lang}` : "";
 			const raw = encodeURIComponent(token.text);
@@ -364,6 +373,7 @@ function renderMarkdownSegment(
 		lineOffset: number;
 		untrustedContent?: boolean;
 		smartTables?: boolean;
+		chatImages?: boolean;
 	},
 ): string {
 	const raw = stripAnsiOutsideCodeBlocks(source);
@@ -385,7 +395,34 @@ function renderMarkdownSegment(
 		//    replace tweak markers with sentinel delimiters (highlight spans are
 		//    applied to the rendered DOM afterwards), and parse markdown.
 		const withSentinels = injectTweakSentinels(injectTableCheckboxSentinels(cleaned, tableMap));
-		let html = marked.parse(withSentinels, { async: false }) as string;
+		let html = marked.parse(withSentinels, {
+			async: false,
+			walkTokens(token) {
+				if (token.type === "html" && opts.chatImages) {
+					const html = token as Tokens.HTML;
+					html.text = html.text.replace(/data-chat-image/gi, "data-user-chat-image");
+				}
+				if (opts.chatImages && token.type === "paragraph" && token.raw.trim() === "[image]") {
+					const paragraph = token as Tokens.Paragraph;
+					const text = t(
+						"chatImage.unavailable",
+						"Image unavailable: the original could not be loaded or was not retained.",
+					);
+					paragraph.tokens = [{ type: "text", raw: text, text }];
+				}
+				if (token.type !== "code") return;
+				const code = token as Tokens.Code;
+				if (code.lang === "tuic-internal-chat-image") code.lang = "text";
+				if (
+					opts.chatImages &&
+					code.lang === "chat-image" &&
+					/\n {0,3}(?:`{3,}|~{3,})\s*$/.test(code.raw) &&
+					parseChatImage(code.text)
+				) {
+					code.lang = "tuic-internal-chat-image";
+				}
+			},
+		}) as string;
 		if (opts.smartTables) {
 			const originals = tableSources(source);
 			let tableIndex = 0;
@@ -478,6 +515,7 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 					lineOffset: 0,
 					untrustedContent: props.untrustedContent,
 					smartTables: !!props.tableActions,
+					chatImages: props.chatImages,
 				}),
 	);
 
@@ -496,6 +534,7 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 	let renderedImageSrc: ContentRendererProps["imageSrc"];
 	let renderedUntrusted: boolean | undefined;
 	let renderedSmartTables: boolean | undefined;
+	let renderedChatImages: boolean | undefined;
 	const incrementalContent = createMemo(() => {
 		if (!props.incremental) return { committed: [] as string[], tail: "" };
 		split = splitStream(props.content ?? "", split);
@@ -508,12 +547,14 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 			props.baseDir !== renderedBaseDir ||
 			props.imageSrc !== renderedImageSrc ||
 			props.untrustedContent !== renderedUntrusted ||
+			props.chatImages !== renderedChatImages ||
 			!!props.tableActions !== renderedSmartTables
 		) {
 			renderedBaseDir = props.baseDir;
 			renderedImageSrc = props.imageSrc;
 			renderedUntrusted = props.untrustedContent;
 			renderedSmartTables = !!props.tableActions;
+			renderedChatImages = props.chatImages;
 			renderedHtml = [];
 			renderedFor = [];
 		} else if (n > committed.length || (n > 0 && committed[n - 1] !== renderedFor[n - 1])) {
@@ -528,6 +569,7 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 					lineOffset: committed[i].lineOffset,
 					untrustedContent: props.untrustedContent,
 					smartTables: !!props.tableActions,
+					chatImages: props.chatImages,
 				}),
 			);
 			renderedFor.push(committed[i]);
@@ -540,6 +582,7 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 				lineOffset: split.tail.lineOffset,
 				untrustedContent: props.untrustedContent,
 				smartTables: !!props.tableActions,
+				chatImages: props.chatImages,
 			}),
 		};
 	});
@@ -660,6 +703,59 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 		onCleanup(() => {
 			active = false;
 			dispose?.();
+		});
+	});
+
+	// Keep figures in committed stream segments mounted as text follows them.
+	const imageMounts = new Map<Element, () => void>();
+	onCleanup(() => {
+		for (const dispose of imageMounts.values()) dispose();
+	});
+	createEffect(() => {
+		processedContent();
+		incrementalContent();
+		if (!props.chatImages) return;
+		let active = true;
+		onCleanup(() => {
+			active = false;
+		});
+		queueMicrotask(() => {
+			if (!active || !containerRef) return;
+			for (const [host, dispose] of imageMounts) {
+				if (containerRef.contains(host)) continue;
+				dispose();
+				imageMounts.delete(host);
+			}
+			for (const host of containerRef.querySelectorAll<HTMLElement>("div[data-chat-image]")) {
+				if (imageMounts.has(host)) continue;
+				let image: ReturnType<typeof parseChatImage>;
+				try {
+					image = parseChatImage(decodeURIComponent(host.dataset.chatImage ?? ""));
+				} catch {
+					continue;
+				}
+				if (!image) continue;
+				const selected = image;
+				imageMounts.set(
+					host,
+					render(
+						() => (
+							<ChatImage
+								src={chatImageUrl(selected.path, props.chatImageConnection)}
+								caption={selected.caption}
+								source={selected.source}
+								sourceUrl={selected.sourceUrl}
+								reviewKey={
+									props.chatImageReviewScope && selected.reviewId
+										? `tuic-chat-image-review:${JSON.stringify([props.chatImageReviewScope, selected.reviewId])}`
+										: undefined
+								}
+							/>
+						),
+						host,
+					),
+				);
+			}
 		});
 	});
 

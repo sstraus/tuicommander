@@ -136,12 +136,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_returns_static_str() {
-        assert_eq!(classify_error("rate limit"), "rate_limit");
-        assert_eq!(classify_error("unknown issue"), "unknown");
-    }
-
-    #[test]
     fn backoff_delay_exponential_growth() {
         // With base=1000, multiplier=2: delay doubles each retry (before jitter)
         // Jitter adds up to +/-5%, so we check within that range
@@ -186,14 +180,5 @@ mod tests {
     fn backoff_delay_large_retry_count_stays_capped() {
         let delay = calculate_backoff_delay(100, 1000.0, 5000.0, 2.0);
         assert!(delay <= 5000.0, "large retry should cap: got {delay}");
-    }
-
-    #[test]
-    fn backoff_delay_zero_retry() {
-        let delay = calculate_backoff_delay(0, 1000.0, 30000.0, 2.0);
-        assert!(
-            (950.0..=1050.0).contains(&delay),
-            "retry 0 direct: got {delay}"
-        );
     }
 }

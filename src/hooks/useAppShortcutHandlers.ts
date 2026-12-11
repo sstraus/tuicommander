@@ -2,6 +2,7 @@ import { type Accessor, batch, type Setter } from "solid-js";
 import { invoke } from "../invoke";
 import { normalizeCombo } from "../keybindingDefaults";
 import { detachPanel, togglePanel } from "../panelRouter";
+import { agentsSection } from "../stores/agentsSection";
 import { appLogger } from "../stores/appLogger";
 import { branchSwitcherStore } from "../stores/branchSwitcher";
 import { commandPaletteStore } from "../stores/commandPalette";
@@ -11,7 +12,6 @@ import { errorLogStore } from "../stores/errorLog";
 import { globalWorkspaceStore } from "../stores/globalWorkspace";
 import { mcpPopupStore } from "../stores/mcpPopup";
 import { mdTabsStore } from "../stores/mdTabs";
-import { waitingEntries } from "../stores/needsYou";
 import { promptLibraryStore, type SavedPrompt } from "../stores/promptLibrary";
 import { repositoriesStore } from "../stores/repositories";
 import { paneLayoutKey } from "../stores/savedPaneLayouts";
@@ -103,10 +103,13 @@ export function useAppShortcutHandlers(options: AppShortcutHandlerOptions): Shor
 			if (id) navigateToTerminal(id);
 		},
 		jumpWaitingTerminal: () => {
-			// Same oldest-first order as the toolbar "Needs you" list.
-			const waiting = waitingEntries().map((entry) => entry.id);
+			// Visit the agent rows from the same list as the pinned section.
+			const waiting = agentsSection
+				.overview()
+				.needsYou.flatMap((item) => (item.type === "agent" || item.type === "report" ? [item.row.agent.id] : []));
 			const next = nextWaitingTerminal(waiting, terminalsStore.state.activeId);
 			if (next) navigateToTerminal(next);
+			else if (agentsSection.overview().needsYou.length) agentsSection.reveal();
 		},
 		clearTerminal: terminalLifecycle.clearTerminal,
 		refreshTerminal: terminalLifecycle.refreshTerminal,

@@ -112,7 +112,8 @@ button[data-control-layout="row"].blockLabel {
   gap: 4px;
   width: 100%;
   box-sizing: border-box;
-  padding: 6px 10px 2px 6px;
+  padding: 6px 10px 2px;
+  padding-inline-start: 22px;
   border: none;
   background: var(--bg-secondary);
   font: inherit;
@@ -127,6 +128,10 @@ button[data-control-layout="row"].blockLabel {
 
 button[data-control-layout="row"].blockLabel:hover {
   color: var(--fg-primary);
+}
+
+.blockRows {
+  padding-inline-start: 12px;
 }
 
 .blockChevron {
@@ -286,7 +291,7 @@ button[data-control-layout="row"].selected {
 button[data-control-layout="row"].flat {
   width: 100%;
   box-sizing: border-box;
-  padding-left: 22px;
+  padding-inline-start: 22px;
 }
 
 /* Summary of a repository's other PRs: one dot and count per reason. */

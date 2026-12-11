@@ -334,12 +334,12 @@ pub(crate) fn validate_bindings(
         // may be absent in a producer snapshot, even when its schema has a default.
         let guaranteed = field.required
             || (matches!(source, DataSource::WorkflowInput { .. }) && field.default.is_some());
-        if dest.required && dest.default.is_none() && !guaranteed {
+        if !guaranteed && dest.resolve(None).is_err() {
             return Err(format!("binding.{name}: required field not guaranteed"));
         }
     }
     for (name, field) in &target.fields {
-        if field.required && field.default.is_none() && !bindings.contains_key(name) {
+        if !bindings.contains_key(name) && field.resolve(None).is_err() {
             return Err(format!("binding.{name}: required target is unbound"));
         }
     }
@@ -356,12 +356,15 @@ pub(crate) fn resolve_bound(
     scopes: &super::scope_data::ScopeValues,
 ) -> Datum {
     let datum = source.resolve(workflow, outputs, scopes);
-    match (&datum.state, &field.default) {
-        (DataState::Absent, Some(value)) => Datum {
+    if matches!(datum.state, DataState::Absent)
+        && let Ok(Some(value)) = field.resolve(None)
+    {
+        Datum {
             state: DataState::Present(value.clone()),
             provenance: BTreeSet::from([DataOrigin::Default]),
-        },
-        _ => datum,
+        }
+    } else {
+        datum
     }
 }
 
@@ -400,4 +403,79 @@ pub(crate) fn resolve_bindings(
         values: resolved,
         provenance,
     })
+}
+
+/// Normalized workflow values as available source data.
+pub(super) fn workflow_input_data(inputs: &BTreeMap<String, Value>) -> BTreeMap<String, Datum> {
+    inputs
+        .iter()
+        .map(|(field, value)| {
+            (
+                field.clone(),
+                Datum {
+                    state: DataState::Present(value.clone()),
+                    provenance: BTreeSet::from([DataOrigin::WorkflowInput {
+                        field: field.clone(),
+                    }]),
+                },
+            )
+        })
+        .collect()
+}
+
+/// Shared activity input contract. A scoped activation may wait for a producer;
+/// for an ordinary activation unknown producer state is an error, never a default.
+#[allow(clippy::too_many_arguments)] // The immutable input sources have distinct meanings.
+pub(super) fn resolve_activity_inputs(
+    target: &ObjectSchema,
+    bindings: Option<&InputBindings>,
+    inputs: &BTreeMap<String, Value>,
+    scoped: &BTreeMap<String, Datum>,
+    in_scope: bool,
+    outputs: &BTreeMap<usize, BTreeMap<String, Datum>>,
+    scopes: &super::scope_data::ScopeValues,
+) -> Result<Option<ResolvedInputs>, String> {
+    if !in_scope && bindings.is_none() {
+        return Ok(Some(ResolvedInputs {
+            values: target.resolve(inputs, "neutral inputs")?,
+            // Legacy identity mapping had no retained provenance.
+            provenance: BTreeMap::new(),
+        }));
+    }
+    let mut schema = target.clone();
+    for name in scoped.keys() {
+        schema.fields.remove(name);
+    }
+    let empty = BTreeMap::new();
+    let bindings = bindings.unwrap_or(&empty);
+    let workflow = workflow_input_data(inputs);
+    if bindings.values().any(|source| {
+        matches!(
+            source.resolve(&workflow, outputs, scopes).state,
+            DataState::Unknown
+        )
+    }) {
+        return if in_scope {
+            Ok(None)
+        } else {
+            Err("neutral activity input source is unknown".into())
+        };
+    }
+    let mut resolved = resolve_bindings(bindings, &workflow, outputs, &schema, scopes)?;
+    for (name, datum) in scoped {
+        match &datum.state {
+            DataState::Present(value) => {
+                resolved.values.insert(name.clone(), value.clone());
+                resolved
+                    .provenance
+                    .insert(name.clone(), datum.provenance.clone());
+            }
+            DataState::Absent => {
+                resolved.values.remove(name);
+            }
+            DataState::Unknown => return Err("neutral scoped input is unknown".into()),
+        }
+    }
+    resolved.values = target.resolve(&resolved.values, "neutral scoped inputs")?;
+    Ok(Some(resolved))
 }

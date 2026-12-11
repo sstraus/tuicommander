@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 
 // Catches: first launch omits --load-extension or replaces a discovered server with setup.
@@ -200,13 +201,26 @@ impl Drop for ProfileOwner {
 // It claims a profile using the browser-only --user-data-dir argument.
 fn profile_owner(profile: &Path, split_flag: bool) -> ProfileOwner {
     let mut command = std::process::Command::new("/bin/sh");
-    command.args(["-c", "read value"]);
+    command.args(["-c", "printf R; read value"]);
     if split_flag {
         command.arg("--user-data-dir").arg(profile);
     } else {
         command.arg(format!("--user-data-dir={}", profile.display()));
     }
-    ProfileOwner(command.stdin(std::process::Stdio::piped()).spawn().unwrap())
+    let mut child = ProfileOwner(
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    // macOS /bin/sh can exec another shell after spawn returns. Wait until
+    // that transition finishes before the test looks up the child's argv.
+    let mut ready = [0];
+    let mut stdout = child.0.stdout.take().unwrap();
+    stdout.read_exact(&mut ready).unwrap();
+    assert_eq!(ready, [b'R']);
+    child
 }
 
 fn write_owner_lock(profile: &Path, pid: u32, foreign: bool) -> PathBuf {

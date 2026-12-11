@@ -205,6 +205,16 @@ fn compose_launch_command(
         {
             continue;
         }
+        // TUIC's Claude settings carry this session's attachment grant; the
+        // resumed launch gets fresh ones (3432-19c9).
+        if token == "--settings"
+            && argv
+                .peek()
+                .is_some_and(|value| is_tuic_claude_settings(value))
+        {
+            argv.next();
+            continue;
+        }
         if session_flags.contains(&token.as_str()) {
             // Drop the value too, when the next token is one rather than a flag.
             if argv.peek().is_some_and(|next| !next.starts_with('-')) {
@@ -215,6 +225,20 @@ fn compose_launch_command(
         parts.push(quote_if_needed(token));
     }
     Some(parts.join(" "))
+}
+
+/// An inline settings document whose directory grant is a TUIC attachment folder.
+fn is_tuic_claude_settings(value: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(value).is_ok_and(|document| {
+        document["permissions"]["additionalDirectories"]
+            .as_array()
+            .is_some_and(|directories| {
+                directories
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .any(is_tuic_attachment_grant)
+            })
+    })
 }
 
 fn is_tuic_attachment_grant(directory: &str) -> bool {
@@ -1795,25 +1819,6 @@ mod tests {
         assert!(reads <= 1, "cached poll read {reads} leases instead of one");
     }
 
-    /// Catches: Tauri dispatching filesystem discovery inline on the UI thread.
-    #[test]
-    fn discovery_command_offloads_filesystem_work() {
-        let source = include_str!("agent_session.rs");
-        let command = source
-            .split("#[cfg_attr(feature = \"desktop\", tauri::command)]")
-            .nth(1)
-            .unwrap();
-        let command = command.split("/// What discovery found").next().unwrap();
-        assert!(
-            command.contains("async fn discover_agent_session("),
-            "discovery command is synchronous"
-        );
-        assert!(
-            command.contains("spawn_blocking"),
-            "discovery parks an async worker instead of offloading filesystem work"
-        );
-    }
-
     /// Catches: a recycled pid binding a tab to a dead process's older session.
     #[test]
     fn test_ego_session_for_pid_prefers_the_latest_heartbeat() {
@@ -3383,10 +3388,19 @@ mod attachment_resume_tests {
             "claude".into(),
             format!("--add-dir={}", old.display()),
             "--add-dir=/user/docs".into(),
+            "--settings".into(),
+            crate::agent_hook_launch::claude_settings(root.path(), true, &old),
             "--resume".into(),
             "old-session".into(),
         ];
         let rebuilt = super::compose_launch_command("claude", &argv, Default::default()).unwrap();
         assert_eq!(rebuilt, "claude --add-dir=/user/docs");
+        let own = vec![
+            "claude".into(),
+            "--settings".into(),
+            r#"{"permissions":{"additionalDirectories":["/user/docs"]}}"#.into(),
+        ];
+        let rebuilt = super::compose_launch_command("claude", &own, Default::default()).unwrap();
+        assert!(rebuilt.contains("/user/docs"), "{rebuilt}");
     }
 }

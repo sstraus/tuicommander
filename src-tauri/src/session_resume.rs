@@ -82,6 +82,11 @@ fn unquote(value: &str) -> String {
 /// Retained terminal commands contain shell words, while the launch builder
 /// consumes argv. Both resume and terminal preparation use this boundary.
 pub(crate) fn prepare_shell_launch_args(agent: &str, binary: &str, args: &[String]) -> Vec<String> {
+    // Named launches pass through the shell shim, which owns hook injection.
+    // Keep its instance-local settings path out of shell input and history.
+    if cfg!(unix) && agent == "claude" && binary == "claude" {
+        return args.to_vec();
+    }
     if agent == "claude" {
         let argv = args.iter().map(|arg| unquote(arg)).collect::<Vec<_>>();
         let prepared = crate::agent_hook_launch::build_agent_launch_args(agent, binary, &argv);

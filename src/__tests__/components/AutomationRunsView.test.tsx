@@ -238,6 +238,7 @@ it("legacy failure offers profile repair", async () => {
 	fireEvent.click(await screen.findByRole("button", { name: "Fix" }));
 	const picker = await screen.findByRole("combobox", { name: "Run config" });
 	expect(picker).toHaveFocus();
+	await screen.findByRole("option", { name: "Claude Max" });
 	fireEvent.change(picker, { target: { value: "Claude Max" } });
 	expect(picker).toHaveValue("Claude Max");
 });

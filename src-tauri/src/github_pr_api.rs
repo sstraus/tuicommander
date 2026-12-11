@@ -87,10 +87,14 @@ pub(crate) struct RepoApi<'a> {
     pub owner: String,
     pub repo: String,
     pub origin: Origin,
+    pub(crate) workflow_run: Option<String>,
 }
 
 impl<'a> RepoApi<'a> {
     pub async fn resolve(state: &'a AppState, path: &str, origin: Origin) -> Result<Self, String> {
+        if state.workflow_runtime.factory_credentials.enabled() {
+            return Err("factory GitHub access requires a run-bound credential lease".into());
+        }
         let (account, token, owner, repo) =
             crate::github::resolve_repo_for_rest(state, path).await?;
         Ok(Self {
@@ -100,8 +104,61 @@ impl<'a> RepoApi<'a> {
             owner,
             repo,
             origin,
+            workflow_run: None,
         })
     }
+    /// Factory effects never resolve repository account tokens; writes resolve the lease again.
+    pub(crate) async fn workflow(
+        state: &'a AppState,
+        path: &str,
+        origin: Origin,
+        run: &str,
+    ) -> Result<Self, String> {
+        let credentials = &state.workflow_runtime.factory_credentials;
+        if !credentials.enabled() {
+            return Self::resolve(state, path, origin).await;
+        }
+        let default = crate::github::github_com_account(state);
+        let path = path.to_owned();
+        let (account, owner, repo) = tokio::task::spawn_blocking(move || {
+            crate::github::resolve_repo_metadata(&path, &default)
+        })
+        .await
+        .map_err(|_| "factory repository resolution failed")??;
+        if account.host.as_str() != "github.com" {
+            return Err("factory credentials require a github.com repository".into());
+        }
+        let token = state
+            .workflow_runtime
+            .factory_token(run, &format!("{owner}/{repo}").to_ascii_lowercase())
+            .await?
+            .ok_or("factory credential resolver is unavailable")?;
+        Ok(Self {
+            state,
+            account,
+            token,
+            owner,
+            repo,
+            origin,
+            workflow_run: Some(run.into()),
+        })
+    }
+
+    pub(crate) async fn write_token(&self) -> Result<String, String> {
+        match &self.workflow_run {
+            Some(run) => self
+                .state
+                .workflow_runtime
+                .factory_token(
+                    run,
+                    &format!("{}/{}", self.owner, self.repo).to_ascii_lowercase(),
+                )
+                .await?
+                .ok_or_else(|| "factory credentials became unavailable".into()),
+            None => Ok(self.token.clone()),
+        }
+    }
+
     fn text_request(&self, endpoint: &str) -> reqwest::RequestBuilder {
         let path = format!("/repos/{}/{}/{}", self.owner, self.repo, endpoint);
         crate::github_debug::log_api("GET", &path, "CI job log download");
@@ -133,13 +190,27 @@ impl PrApi for RepoApi<'_> {
     }
 
     async fn graphql(&self, query: &str, variables: Value) -> Result<Value, String> {
+        let token = self.write_token().await?;
+        if self.workflow_run.is_some() {
+            return crate::github::graphql_request(
+                self.state,
+                &self.account,
+                self.origin,
+                &token,
+                &self.account.host.graphql_url(),
+                query,
+                &variables,
+            )
+            .await
+            .map_err(crate::github::GqlError::into_message);
+        }
         crate::github::graphql_with_retry(
             self.state,
             &self.account,
             self.origin,
             query,
             variables,
-            Some(&self.token),
+            Some(&token),
         )
         .await
     }
@@ -186,12 +257,17 @@ impl RepoApi<'_> {
         } else {
             origin
         };
+        let token = if method == reqwest::Method::GET {
+            self.token.clone()
+        } else {
+            self.write_token().await.map_err(RestSendError::Other)?
+        };
         let request = crate::github::github_rest_request(
             &self.state.http_client,
             method.clone(),
             &self.account.host,
             &path,
-            &self.token,
+            &token,
             crate::github::GITHUB_JSON,
         );
         let request = if method == reqwest::Method::GET {

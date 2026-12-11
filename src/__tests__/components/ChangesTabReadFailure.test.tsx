@@ -1,10 +1,11 @@
 import { render, screen } from "@solidjs/testing-library";
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ChangesTab } from "../../components/GitPanel/ChangesTab";
 import { repositoriesStore } from "../../stores/repositories";
 import { mockInvoke } from "../mocks/tauri";
 
 beforeEach(() => vi.clearAllMocks());
+afterEach(() => repositoriesStore._testCancelPendingSave());
 
 it("catches a failed working-tree read rendered as the 'No changes' empty state", async () => {
 	repositoriesStore.add({ path: "/locked-repo", displayName: "Locked" });

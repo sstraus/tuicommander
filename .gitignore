@@ -116,10 +116,5 @@ ORCHESTRATOR.md
 website/public/video/
 website/.review/
 
-# Keep only the linked workflow rework plan trackable.
-!/plans/
-/plans/*
-!/plans/workflow-engine-rework.md
-plans/
 .codex/
 .mutation-registry/

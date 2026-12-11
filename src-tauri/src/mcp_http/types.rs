@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub(super) struct HealthResponse {
     pub ok: bool,
     pub uptime_secs: u64,
+    pub workflow_executor: crate::workflows::ExecutorHealth,
     pub session_count: usize,
     pub protocol_version: u32,
     pub build: Option<&'static crate::remote_deploy::assets::BuildIdentity>,
@@ -691,9 +692,17 @@ pub(super) struct AnswerOrphanCleanupRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PendingOrphanCleanupQuery {
+    pub repo_path: String,
+    pub generation: String,
+}
+
+#[derive(Deserialize)]
 pub(super) struct ClearOrphanCleanupRequest {
     #[serde(rename = "repoPath")]
     pub repo_path: String,
+    pub generation: String,
     /// The dialog ended in Keep; other clients must see that instead of a cleared entry.
     #[serde(default)]
     pub kept: bool,

@@ -47,6 +47,7 @@ import { isAbsolutePath, joinPath } from "../../utils/pathUtils";
 import { isPerfDebug } from "../../utils/perfDebug";
 import { fileContextSmartMenuItem } from "../../utils/promptContext";
 import { ptyCaptureStore } from "../../utils/ptyCapture";
+import { revealInFileManager } from "../../utils/revealInFileManager";
 import { resumeTerminal, type SuspendOutcome, suspendRefusal, suspendTerminal } from "../../utils/suspendTerminal";
 import { AgentLaunchMenu, type AgentLaunchMenuItem } from "../ContextMenu/AgentLaunchMenu";
 import type { ContextMenuItem } from "../ContextMenu/ContextMenu";
@@ -79,6 +80,7 @@ export interface TabBarProps {
 	onReattachTab?: (id: string) => void;
 	/** Merge every split pane back into one. Offered while a split is on. */
 	onUnsplit?: () => void;
+	onSplit?: (id: string, direction: "vertical" | "horizontal") => void;
 	onFocusDetachedTab?: (id: string) => void;
 	onMoveToWorktree?: (terminalId: string, worktreePath: string) => void;
 	getWorktreeTargets?: (terminalId: string) => Array<{ branchName: string; path: string }>;
@@ -107,6 +109,13 @@ export const TabBar: Component<TabBarProps> = (props) => {
 		if (isAbsolutePath(filePath)) return filePath;
 		return root ? joinPath(root, filePath) : filePath;
 	};
+
+	/** "Reveal in File Manager" for a file-backed tab, placed right after Copy
+	 *  Path. Desktop only: the browser transport has no file manager to drive. */
+	const revealItems = (absPath: string | undefined): ContextMenuItem[] =>
+		absPath && isTauri()
+			? [{ label: t("fileBrowser.revealInOS", "Reveal in File Manager"), action: () => revealInFileManager(absPath) }]
+			: [];
 
 	/** Append a Smart Prompts submenu to a tab context menu if any file-context
 	 *  prompts exist. Mutates `items` in-place. */
@@ -184,6 +193,7 @@ export const TabBar: Component<TabBarProps> = (props) => {
 						if (absPath) copyPathToClipboard(absPath);
 					},
 				},
+				...revealItems(absPath),
 				{
 					label: isPinned ? t("tabBar.unpinTab", "Unpin Tab") : t("tabBar.pinTab", "Pin Tab"),
 					action: () => diffTabsStore.setPinned(id, !isPinned),
@@ -236,6 +246,7 @@ export const TabBar: Component<TabBarProps> = (props) => {
 							},
 						]
 					: []),
+				...revealItems(absPath),
 				// A `file://` panel goes to the OS default app for the file (a browser,
 				// for the HTML these tabs carry). `handleOpenUrl` rejects every scheme
 				// but http/https/mailto, so routing one through it left the menu item
@@ -304,6 +315,7 @@ export const TabBar: Component<TabBarProps> = (props) => {
 						if (absPath) copyPathToClipboard(absPath);
 					},
 				},
+				...revealItems(absPath),
 				{
 					label: isPinned ? t("tabBar.unpinTab", "Unpin Tab") : t("tabBar.pinTab", "Pin Tab"),
 					action: () => editorTabsStore.setPinned(id, !isPinned),
@@ -373,6 +385,20 @@ export const TabBar: Component<TabBarProps> = (props) => {
 						disabled: !term || suspendRefusal(term) !== null,
 					},
 		];
+		if (props.onSplit) {
+			for (const [direction, label, action] of [
+				["vertical", t("tabBar.splitRight", "Split Right"), "split-vertical"],
+				["horizontal", t("tabBar.splitDown", "Split Down"), "split-horizontal"],
+			] as const) {
+				const group = paneLayoutStore.getGroupForTab(id);
+				items.push({
+					label,
+					shortcut: keyFor(action),
+					disabled: detached || exited || (!!group && !paneLayoutStore.canSplit(group)),
+					action: () => props.onSplit?.(id, direction),
+				});
+			}
+		}
 		if (paneLayoutStore.isSplit()) {
 			if (paneLayoutStore.getGroupForTab(id)) {
 				items.push({
@@ -397,7 +423,7 @@ export const TabBar: Component<TabBarProps> = (props) => {
 				},
 			);
 		}
-		items.push({ label: "", separator: true, action: () => {} }, ...sessionCopyItems());
+		const diagnostics: ContextMenuItem[] = [...sessionCopyItems()];
 		// Global workspace promote/unpromote
 		const isPromoted = globalWorkspaceStore.isPromoted(id);
 		items.push(
@@ -409,10 +435,6 @@ export const TabBar: Component<TabBarProps> = (props) => {
 				action: () => globalWorkspaceStore.togglePromote(id),
 			},
 		);
-		// Raw PTY capture — the evidence a state-detection bug needs has to be
-		// recorded BEFORE the reproduction, so it belongs one click from the tab
-		// that misbehaves. Gated on the same debug flag as the rest of the
-		// instrumentation: on in dev, wakeable in a release build.
 		const sessionId = term?.sessionId;
 		if (term?.agentType && sessionId && !exited) {
 			const isArmed = designModeStore.isArmed(sessionId);
@@ -440,27 +462,23 @@ export const TabBar: Component<TabBarProps> = (props) => {
 		// model cannot reach, so the grant is offered only in the native window.
 		if (isTauri() && sessionId && !exited) {
 			const literal = literalReadsStore.isGranted(sessionId);
-			items.push(
-				{ label: "", separator: true, action: () => {} },
-				{
-					label: literal
-						? t("tabBar.revokeLiteralReads", "Mask Terminal Reads Again")
-						: t("tabBar.allowLiteralReads", "Allow Literal Terminal Reads"),
-					action: () => void literalReadsStore.toggle(sessionId),
-				},
-			);
+			if (diagnostics.length) diagnostics.push({ label: "", separator: true, action: () => {} });
+			diagnostics.push({
+				label: literal
+					? t("tabBar.revokeLiteralReads", "Mask Terminal Reads Again")
+					: t("tabBar.allowLiteralReads", "Allow Literal Terminal Reads"),
+				action: () => void literalReadsStore.toggle(sessionId),
+			});
 		}
 		if (isPerfDebug() && sessionId) {
 			const recording = ptyCaptureStore.isRecording(sessionId);
-			items.push(
-				{ label: "", separator: true, action: () => {} },
-				{
-					label: recording
-						? t("tabBar.stopCapture", "Stop Capture Session")
-						: t("tabBar.captureSession", "Capture Session"),
-					action: () => void ptyCaptureStore.toggle(sessionId),
-				},
-			);
+			if (diagnostics.length) diagnostics.push({ label: "", separator: true, action: () => {} });
+			diagnostics.push({
+				label: recording
+					? t("tabBar.stopCapture", "Stop Capture Session")
+					: t("tabBar.captureSession", "Capture Session"),
+				action: () => void ptyCaptureStore.toggle(sessionId),
+			});
 		}
 		// Plugin-registered tab actions
 		const tabActions = contextMenuActionsStore.getContextActions("tab");
@@ -474,6 +492,10 @@ export const TabBar: Component<TabBarProps> = (props) => {
 					separator: tabActions.indexOf(a) === 0,
 				});
 			}
+		}
+		if (diagnostics.length) {
+			if (!items.at(-1)?.separator) items.push({ label: "", separator: true, action: () => {} });
+			items.push({ label: t("tabBar.diagnostics", "Diagnostics"), action: () => {}, children: diagnostics });
 		}
 		return items;
 	};

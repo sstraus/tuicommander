@@ -44,6 +44,22 @@ const ANSWER_LIST_RE = new RegExp(`^([\\t ${AGENT_BULLETS}]*)(?:[-*+]\\s+|\\d+[.
 export const OUTPUT_ROW_RE = /^(?:\s*[●⏺]|•)/;
 /** A continuation row of an answer: indented under the agent's bullet. */
 const ANSWER_CONTINUATION_RE = /^ {2,}\S/;
+const TOOL_RECEIPT_RE = /^( *)⎿(?:\s|$)/;
+
+/** A tool receipt and the rows aligned under its result text quote tool stdout. */
+export function toolReceiptEnd(start: number, totalRows: number, getRow: (i: number) => RowSnapshot | null): number {
+	const row = getRow(start);
+	const receipt = row && !row.isWrapped && TOOL_RECEIPT_RE.exec(row.text);
+	if (!receipt) return start;
+	// The branch glyph occupies one cell; two separator cells align the result.
+	const indent = " ".repeat(receipt[1].length + 3);
+	let next = start + 1;
+	for (; next < totalRows; next++) {
+		const continuation = getRow(next);
+		if (!continuation || (!continuation.isWrapped && !continuation.text.startsWith(indent))) break;
+	}
+	return next;
+}
 /** A user prompt row; an indented one still ends the answer. */
 export const PROMPT_ROW_RE = /^\s*[❯›]/;
 /** A fenced code block delimiter. Inside a fence a bullet, marker or prompt glyph is content. */
@@ -58,6 +74,7 @@ const CODEX_FOOTER_RE =
 function isAnswerBoundary(text: string): boolean {
 	return (
 		OUTPUT_ROW_RE.test(text) ||
+		TOOL_RECEIPT_RE.test(text) ||
 		PROMPT_ROW_RE.test(text) ||
 		CODEX_FOOTER_RE.test(text) ||
 		SUGGEST_ANCHOR_RE.test(text) ||
@@ -317,6 +334,13 @@ export function planSuggestOverlay(
 			continue;
 		}
 
+		const receiptEnd = toolReceiptEnd(row, totalRows, getRow);
+		if (receiptEnd > row) {
+			lastAnswerEnd = undefined;
+			row = receiptEnd - 1;
+			continue;
+		}
+
 		if (SUGGEST_ANCHOR_RE.test(text) && isSuggestBlock(row, totalRows, getRow)) {
 			blocks.push({ row, kind: "suggest" });
 			parts.push(`s${row}`);
@@ -440,7 +464,7 @@ const INLINE_MARKER_RE = /\S[\t ]+💬/u;
 /**
  * The answer protocol puts 💬 first on its row; an agent that writes it after prose
  * ("**Result:** 💬 …") still must not show the glyph. The row gets no highlight, only
- * the glyph omission. Code fences and prompt rows keep it as literal text.
+ * the glyph omission. Code fences, prompts and tool receipts keep it literal.
  */
 function addInlineMarkers(
 	totalRows: number,
@@ -457,9 +481,13 @@ function addInlineMarkers(
 		if (!snapshot.isWrapped && FENCE_RE.test(text)) inFence = !inFence;
 		else if (inFence) continue;
 		else if (!snapshot.isWrapped && PROMPT_ROW_RE.test(text)) row = promptEnd(row, totalRows, getRow) - 1;
-		else if (!answerMarkers.has(row) && INLINE_MARKER_RE.test(text)) {
-			answerMarkers.add(row);
-			parts.push(`m${row}`);
+		else {
+			const receiptEnd = toolReceiptEnd(row, totalRows, getRow);
+			if (receiptEnd > row) row = receiptEnd - 1;
+			else if (!answerMarkers.has(row) && INLINE_MARKER_RE.test(text)) {
+				answerMarkers.add(row);
+				parts.push(`m${row}`);
+			}
 		}
 	}
 }

@@ -14,7 +14,8 @@ import { Switch as CheckboxSwitch } from "../ui/Switch";
  * advertised.
  */
 
-import { type Component, createSignal, For, Match, Show, Switch } from "solid-js";
+import { type Component, createEffect, createSignal, For, type JSX, Match, Show, Switch } from "solid-js";
+import type { AcpAnsweredRequest } from "../../stores/acp";
 import type {
 	AcpCreateElicitationRequest,
 	AcpHostRequestId,
@@ -269,8 +270,72 @@ const ElicitationCard: Component<{
 	);
 };
 
+export interface InterventionTarget {
+	kind: "terminal" | "preview";
+	target: string;
+}
+
+function interventionOf(request: AcpCreateElicitationRequest): InterventionTarget | undefined {
+	const meta = request._meta?.["it.straus.tuicommander/intervention"];
+	if (!meta || typeof meta !== "object") return;
+	const { kind, target } = meta as Partial<InterventionTarget>;
+	if ((kind === "terminal" || kind === "preview") && typeof target === "string" && target.trim())
+		return { kind, target };
+}
+
+const InterventionCard: Component<{
+	message: string;
+	target: InterventionTarget;
+	open?: (target: InterventionTarget) => Promise<boolean>;
+	wasOpened?: boolean;
+	onOpened?: () => void;
+	done: () => void;
+	skip: () => void;
+}> = (props) => {
+	const [state, setState] = createSignal<"waiting" | "opening" | "open" | "unavailable">(
+		props.wasOpened ? "open" : "waiting",
+	);
+	async function open() {
+		setState("opening");
+		try {
+			if (await props.open?.(props.target)) {
+				setState("open");
+				props.onOpened?.();
+			} else setState("unavailable");
+		} catch {
+			setState("unavailable");
+		}
+	}
+	return (
+		<div class={s.approvalCard}>
+			<div class={s.approvalText}>{props.message}</div>
+			<Show when={state() === "open"}>
+				<p role="status">You are in control. Return here when you are done.</p>
+			</Show>
+			<Show when={state() === "unavailable" || !props.open}>
+				<p role="status">The requested view is unavailable.</p>
+			</Show>
+			<div class={s.approvalActions}>
+				<Button type="button" disabled={!props.open || state() === "opening"} onClick={() => void open()}>
+					{props.target.kind === "terminal" ? "Open terminal" : "Open preview"}
+				</Button>
+				<Button type="button" disabled={state() !== "open"} onClick={props.done}>
+					Done
+				</Button>
+				<Button type="button" onClick={props.skip}>
+					Skip
+				</Button>
+			</div>
+		</div>
+	);
+};
+
 export interface InteractionsProps {
 	interactions: () => AcpPendingInteraction[];
+	focusRequestId?: AcpHostRequestId;
+	interventionWasOpened?: (id: AcpHostRequestId) => boolean;
+	onInterventionOpened?: (id: AcpHostRequestId) => void;
+	onOpenIntervention?: (target: InterventionTarget) => Promise<boolean>;
 	onPermission: (requestId: AcpHostRequestId, optionId: string) => void;
 	onPermissionDismissed: (requestId: AcpHostRequestId) => void;
 	onElicitationAccepted: (requestId: AcpHostRequestId, content: Record<string, unknown>) => void;
@@ -278,35 +343,106 @@ export interface InteractionsProps {
 	onElicitationCancelled: (requestId: AcpHostRequestId) => void;
 }
 
+const InteractionTarget: Component<{ selected: boolean; children: JSX.Element }> = (props) => {
+	let target!: HTMLDivElement;
+	createEffect(() => {
+		if (!props.selected) return;
+		target.focus({ preventScroll: true });
+		target.scrollIntoView?.({ block: "nearest" });
+	});
+	return (
+		<div ref={target} tabIndex={props.selected ? -1 : undefined} data-linked-request={props.selected || undefined}>
+			{props.children}
+		</div>
+	);
+};
+
 export const Interactions: Component<InteractionsProps> = (props) => (
 	<For each={props.interactions()}>
 		{(interaction) => (
-			<Switch>
-				<Match when={interaction.kind === "permission" && interaction}>
-					{(permission) => (
-						<PermissionCard
-							requestId={permission().requestId}
-							request={permission().request as AcpRequestPermissionRequest}
-							onAnswer={props.onPermission}
-							onDismiss={props.onPermissionDismissed}
-						/>
-					)}
-				</Match>
-				{/* `form` is the only mode this client advertised, so it is the only
+			<InteractionTarget selected={props.focusRequestId === interaction.requestId}>
+				<Switch>
+					<Match when={interaction.kind === "permission" && interaction}>
+						{(permission) => (
+							<PermissionCard
+								requestId={permission().requestId}
+								request={permission().request as AcpRequestPermissionRequest}
+								onAnswer={props.onPermission}
+								onDismiss={props.onPermissionDismissed}
+							/>
+						)}
+					</Match>
+					{/* `form` is the only mode this client advertised, so it is the only
 				    one drawn. Anything else is answered `cancel` in Rust and must
 				    never reach a person as a form they cannot fill in. */}
-				<Match when={interaction.kind === "elicitation" && interaction.request.mode === "form" && interaction}>
-					{(elicitation) => (
-						<ElicitationCard
-							requestId={elicitation().requestId}
-							request={elicitation().request as AcpCreateElicitationRequest}
-							onAccept={props.onElicitationAccepted}
-							onDecline={props.onElicitationDeclined}
-							onCancel={props.onElicitationCancelled}
-						/>
-					)}
-				</Match>
-			</Switch>
+					<Match when={interaction.kind === "elicitation" && interaction.request.mode === "form" && interaction}>
+						{(elicitation) => (
+							<Show
+								when={interventionOf(elicitation().request)}
+								fallback={
+									<ElicitationCard
+										requestId={elicitation().requestId}
+										request={elicitation().request as AcpCreateElicitationRequest}
+										onAccept={props.onElicitationAccepted}
+										onDecline={props.onElicitationDeclined}
+										onCancel={props.onElicitationCancelled}
+									/>
+								}
+							>
+								{(target) => (
+									<InterventionCard
+										message={elicitation().request.message}
+										target={target()}
+										open={props.onOpenIntervention}
+										wasOpened={props.interventionWasOpened?.(elicitation().requestId)}
+										onOpened={() => props.onInterventionOpened?.(elicitation().requestId)}
+										done={() => props.onElicitationAccepted(elicitation().requestId, {})}
+										skip={() => props.onElicitationDeclined(elicitation().requestId)}
+									/>
+								)}
+							</Show>
+						)}
+					</Match>
+				</Switch>
+			</InteractionTarget>
 		)}
 	</For>
 );
+
+export const LinkedRequestStatus: Component<{ receipt?: AcpAnsweredRequest; unavailable: boolean }> = (props) => (
+	<Show
+		when={props.receipt}
+		fallback={
+			<Show when={props.unavailable}>
+				<p role="status">This request is no longer available.</p>
+			</Show>
+		}
+	>
+		{(receipt) => <p role="status">{requestOutcome(receipt())}</p>}
+	</Show>
+);
+
+export const InterventionReceipts: Component<{ receipts: AcpAnsweredRequest[]; except?: AcpHostRequestId }> = (
+	props,
+) => (
+	<For each={props.receipts}>
+		{(receipt) => (
+			<Show when={receipt.requestId !== props.except}>
+				<p role="status">{requestOutcome(receipt)}</p>
+			</Show>
+		)}
+	</For>
+);
+
+function requestOutcome(receipt: AcpAnsweredRequest): string {
+	if (receipt.receipt) {
+		const { at, source, choice } = receipt.receipt;
+		const time = new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+		if (receipt.receipt.intervention && choice) return `${choice} by you · from ${source} · ${time}`;
+		return choice ? `Answered from ${source} at ${time}: ${choice}` : `Closed from ${source} at ${time}.`;
+	}
+	if (receipt.kind === "permissionSettled") {
+		return receipt.outcome.outcome === "cancelled" ? "This request was closed." : "This request was already answered.";
+	}
+	return receipt.action.action === "cancel" ? "This request was closed." : "This request was already answered.";
+}

@@ -2,7 +2,44 @@
 use super::{registry::Registry, request::*};
 use crate::{AppState, state::tests_support::make_test_app_state};
 use serde_json::{Value, json};
-use std::{os::unix::fs::PermissionsExt, sync::Arc};
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{Arc, OnceLock},
+};
+
+fn replay_python() -> &'static str {
+    static PYTHON: OnceLock<String> = OnceLock::new();
+    PYTHON.get_or_init(|| {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut candidates: Vec<_> = std::env::split_paths(&path)
+            .map(|dir| dir.join("python3"))
+            .collect();
+        // A macOS test runner can inherit system Python before (or without) Homebrew.
+        #[cfg(target_os = "macos")]
+        candidates.extend([
+            PathBuf::from("/opt/homebrew/bin/python3"),
+            PathBuf::from("/usr/local/bin/python3"),
+        ]);
+        candidates
+            .into_iter()
+            .filter_map(|path: PathBuf| path.canonicalize().ok())
+            .find(|path| {
+                Command::new(path)
+                    .args(["-c", "import tomllib"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .output()
+                    .is_ok_and(|output| output.status.success())
+            })
+            .expect("Ego settings replay requires a python3 with tomllib (Python 3.11+)")
+            .into_os_string()
+            .into_string()
+            .expect("Ego settings replay requires a UTF-8 Python path")
+    })
+}
 
 pub(super) struct Fixture {
     pub dir: tempfile::TempDir,
@@ -13,7 +50,17 @@ pub(super) struct Fixture {
 pub(super) fn fixture() -> Fixture {
     let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let script = dir.path().join("ego");
-    std::fs::write(&script, include_str!("fixtures/ego/replay.py")).unwrap();
+    std::fs::write(
+        dir.path().join("ego.py"),
+        include_str!("fixtures/ego/replay.py"),
+    )
+    .unwrap();
+    let python = replay_python().replace('\'', "'\\''");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nexec '{python}' \"$0.py\" \"$@\"\n"),
+    )
+    .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     for (name, bytes) in [
         ("alpha.json", include_str!("fixtures/ego/stored-alpha.json")),

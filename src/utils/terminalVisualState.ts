@@ -40,6 +40,9 @@ export function toSessionActivity(value: unknown): SessionActivity | null {
 /** What a terminal is doing, as every surface shows it (#3159-eee1): status-bar
  * counts, repo header, sidebar pill and dot. `busy` and `background` are the
  * working classes; `stalled`, `question` and `error` are neither working nor idle. */
+/** Plain-shell presentation hold shared by desktop and mobile. */
+export const BUSY_HOLD_MS = 2000;
+
 export type TerminalActivity = "error" | "question" | "stalled" | "busy" | "background" | "idle" | "default";
 
 export interface TerminalActivityInput {

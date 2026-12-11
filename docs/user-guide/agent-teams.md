@@ -57,6 +57,16 @@ TUICommander works with both modes. In-process mode is the default and requires 
 - **Plan approval** — Require teammates to plan before implementing; the lead reviews and approves
 - **Parallel work** — Each teammate has its own context window and works independently
 
+## Empty managed launches
+
+`agent action=spawn` with `prompt=""` launches and registers the child without
+submitting an initial task. The managed brief and repository child contract are
+not submitted on their own. Built-in task arguments and deferred prompt delivery
+are omitted. Non-empty tasks still receive the managed brief and child contract.
+Explicit caller arguments and saved run-config arguments remain authoritative,
+including any `{prompt}` placeholders. `keep_open=true` controls idle closure;
+it does not create an initial task.
+
 ## Good Use Cases
 
 - **Code review** — Split review criteria across security, performance, and test coverage reviewers
@@ -218,6 +228,13 @@ Urgent mail uses the same forced-steer flow as Chat Send now and Compose Steer. 
 Historical native-key probes showed why ordinary busy Enter is not steering: Claude and Codex deferred that input to a tool boundary. Those probes predate the forced-steer contract.
 
 A child lifecycle notice for an ordinary managed parent other than Codex that is busy waits in that parent's queue for its next idle transition. A parked notice of the same child with the same text already owes that wake, and the child's `closed` or `exited` notice replaces its earlier parked notices. Once TUIC records the child's close or exit, or the child's PTY is gone, no other notice of that child is typed into the parent. The inbox keeps every copy.
+
+For a busy AI Chat peer, a direct local MCP owner can send urgent mail. The
+host cancels the identified active ACP turn and waits for its cancelled
+settlement before submitting the message once as a replacement prompt.
+`acp_interrupt_payload_and_inbox` confirms the prompt was sent, not that the
+model followed it. An active waiter takes precedence. Federated, webhook and
+ACP-bridged mail cannot initiate this flow.
 
 Messages are always buffered in the inbox regardless of whether another delivery path succeeds. The inbox holds up to 100 messages per agent: it evicts safe lifecycle notices before peer mail, and rejects a peer send when only protected peer mail remains. Individual messages are capped at 64 KB.
 
@@ -426,7 +443,9 @@ The mail also carries `obligation` (the opening message or submission id, or
 `spawn`), `obligation_open`, `last_text` (the screen above the input box, at
 most 2 KB) and `resume` (`agent`, the discovered `id` when known, and
 `tuic_session`). A consecutive turn, a background wake or a queued input inside
-the delay sends nothing. An exit that TUIC caused (kill, close, idle close,
+the delay sends nothing. An idle ego child that still owns background work
+starts the idle report delay only after that work settles. An exit that TUIC
+caused (kill, close, idle close,
 suspend) sends no report. Subscribe with `filter=report` to read only these.
 The report shares the maintenance sweep with the stall alarm, so
 `TUIC_AGENT_STALL_MINUTES=0` does not disable it.
@@ -459,7 +478,7 @@ when the mail arrived is not checked.
 
 The sidebar **Agents** section lists, under **Needs you**, native stories waiting for manual checks and unanswered workflow questions of every project. Select an entry to open its story, or the Run history of the question's run, where you answer it. Answered, superseded and cancelled workflow questions disappear through the workflow engine's inbox projection.
 
-The activity bell notifies each waiting item once, in **WAITING ON YOU**, for every registered local project. The entry opens the sidebar Agents section. It leaves the bell when the story leaves manual checks or the question is answered; a dismissed entry stays dismissed while the item waits. Terminal questions are not waiting items: the terminal's awaiting badge and the Activity Dashboard row report them.
+Use **Needs you** for live waiting items, including agents waiting for input. The activity bell is a history and system timeline, not a second waiting list.
 
 ## Agent health
 

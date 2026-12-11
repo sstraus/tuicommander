@@ -16,7 +16,13 @@ use tokio::{
     task::JoinHandle,
 };
 
-use futures_util::StreamExt;
+use futures_util::{
+    FutureExt, StreamExt,
+    future::{BoxFuture, Shared},
+};
+
+type ChatOpenFlight =
+    Shared<BoxFuture<'static, Result<crate::acp_chat::ChatOpened, AcpClientError>>>;
 
 use super::connection::{
     Accepted, Answer, Command, ConnectionActor, InFlight, Inbound, Interaction, Publish,
@@ -98,6 +104,7 @@ pub struct AcpClientManager {
     connections: Arc<Mutex<HashMap<AcpConnectionId, ConnectionHandle>>>,
     peer_connect_locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     message_action_locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    chat_open_flights: Mutex<HashMap<(String, String), Weak<ChatOpenFlight>>>,
     next_generation: AtomicU64,
     notices: broadcast::Sender<AcpNotice>,
     /// What serves `tuicommander` to ego over MCP-over-ACP, once the
@@ -161,11 +168,46 @@ impl AcpClientManager {
             connections: Arc::new(Mutex::new(HashMap::new())),
             peer_connect_locks: Mutex::new(HashMap::new()),
             message_action_locks: Mutex::new(HashMap::new()),
+            chat_open_flights: Mutex::new(HashMap::new()),
             next_generation: AtomicU64::new(INITIAL_GENERATION),
             notices,
             mcp_host: Mutex::new(None),
             stdio_bridge: Mutex::new(None),
         }
+    }
+
+    /// Share the whole persisted open, not only process initialization: another
+    /// view must not resume an attachment that is still being replayed.
+    pub(crate) async fn open_chat_once(
+        &self,
+        peer: String,
+        session: String,
+        open: impl std::future::Future<Output = Result<crate::acp_chat::ChatOpened, AcpClientError>>
+        + Send
+        + 'static,
+    ) -> Result<crate::acp_chat::ChatOpened, AcpClientError> {
+        let key = (peer, session);
+        let flight = {
+            let mut flights = self.chat_open_flights.lock();
+            flights.retain(|_, flight| flight.strong_count() > 0);
+            flights
+                .get(&key)
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let flight = Arc::new(open.boxed().shared());
+                    flights.insert(key.clone(), Arc::downgrade(&flight));
+                    flight
+                })
+        };
+        let result = flight.as_ref().clone().await;
+        let mut flights = self.chat_open_flights.lock();
+        if flights
+            .get(&key)
+            .is_some_and(|entry| entry.ptr_eq(&Arc::downgrade(&flight)))
+        {
+            flights.remove(&key);
+        }
+        result
     }
 
     /// Serve the `tuicommander` MCP server on every connection opened from now
@@ -798,11 +840,57 @@ impl AcpClientManager {
             meta.insert(VIEWED_REPO_META_KEY.to_owned(), path.into());
             meta
         });
+        self.dispatch_prompt(
+            connection_id,
+            session_id,
+            prompt,
+            meta,
+            idempotency_key,
+            None,
+        )
+        .await
+    }
+
+    pub async fn choose_suggested_reply(
+        &self,
+        connection_id: AcpConnectionId,
+        session_id: acp::SessionId,
+        prompt: Vec<acp::ContentBlock>,
+        viewed_repo: Option<String>,
+        suggestion: super::AcpSuggestedReply,
+    ) -> Result<AcpTurnId, AcpClientError> {
+        let meta = viewed_repo.map(|path| {
+            let mut meta = acp::Meta::new();
+            meta.insert(VIEWED_REPO_META_KEY.to_owned(), path.into());
+            meta
+        });
+        self.dispatch_prompt(
+            connection_id,
+            session_id,
+            prompt,
+            meta,
+            None,
+            Some(suggestion),
+        )
+        .await
+    }
+
+    async fn dispatch_prompt(
+        &self,
+        connection_id: AcpConnectionId,
+        session_id: acp::SessionId,
+        prompt: Vec<acp::ContentBlock>,
+        meta: Option<acp::Meta>,
+        idempotency_key: Option<String>,
+        suggestion: Option<super::AcpSuggestedReply>,
+    ) -> Result<AcpTurnId, AcpClientError> {
         self.dispatch(connection_id, |reply| Command::Prompt {
             session_id,
             prompt,
             meta,
             idempotency_key,
+            after_cancel: None,
+            suggestion,
             reply,
         })
         .await
@@ -841,6 +929,7 @@ impl AcpClientManager {
         self.dispatch(connection_id, |reply| Command::Cancel {
             session_id,
             expected_turn: None,
+            require_running: false,
             reply,
         })
         .await
@@ -856,6 +945,7 @@ impl AcpClientManager {
         self.dispatch(connection_id, |reply| Command::Cancel {
             session_id,
             expected_turn: Some(turn),
+            require_running: false,
             reply,
         })
         .await
@@ -959,9 +1049,21 @@ impl AcpClientManager {
         request_id: AcpHostRequestId,
         outcome: acp::RequestPermissionOutcome,
     ) -> Result<AcpInteractionSettlement, AcpClientError> {
+        self.respond_permission_from(connection_id, request_id, outcome, None)
+            .await
+    }
+
+    pub async fn respond_permission_from(
+        &self,
+        connection_id: AcpConnectionId,
+        request_id: AcpHostRequestId,
+        outcome: acp::RequestPermissionOutcome,
+        source: Option<super::AcpAnswerSource>,
+    ) -> Result<AcpInteractionSettlement, AcpClientError> {
         self.dispatch(connection_id, |reply| Command::Respond {
             request_id,
             answer: Answer::Permission(outcome),
+            source,
             reply,
         })
         .await
@@ -974,9 +1076,21 @@ impl AcpClientManager {
         request_id: AcpHostRequestId,
         action: acp::ElicitationAction,
     ) -> Result<AcpInteractionSettlement, AcpClientError> {
+        self.respond_elicitation_from(connection_id, request_id, action, None)
+            .await
+    }
+
+    pub async fn respond_elicitation_from(
+        &self,
+        connection_id: AcpConnectionId,
+        request_id: AcpHostRequestId,
+        action: acp::ElicitationAction,
+        source: Option<super::AcpAnswerSource>,
+    ) -> Result<AcpInteractionSettlement, AcpClientError> {
         self.dispatch(connection_id, |reply| Command::Respond {
             request_id,
             answer: Answer::Elicitation(action),
+            source,
             reply,
         })
         .await
@@ -1184,6 +1298,23 @@ impl AcpClientManager {
             .ok_or_else(|| AcpClientError::not_found(connection_id))
     }
 
+    /// Checkout ownership includes idle attached conversations, not just active turns.
+    pub(crate) fn checkout_session_paths(&self) -> Vec<PathBuf> {
+        self.connections
+            .lock()
+            .values()
+            .filter(|connection| connection.snapshot.settlement.is_none())
+            .flat_map(|connection| &connection.snapshot.attachments)
+            .filter(|attachment| {
+                !matches!(
+                    attachment.state,
+                    super::AcpAttachmentState::Closed | super::AcpAttachmentState::Detached
+                )
+            })
+            .map(|attachment| attachment.cwd.clone())
+            .collect()
+    }
+
     /// Live, host-managed chat connections, shared by docked and detached views.
     #[cfg(feature = "dictation")]
     pub(crate) fn chat_snapshots(&self) -> Vec<AcpConnectionSnapshot> {
@@ -1257,6 +1388,121 @@ impl AcpClientManager {
             reply,
         })
         .await
+    }
+
+    /// Interrupt the only running attachment of a live peer. Unlike a normal
+    /// busy prompt, the replacement cannot be queued behind the original turn.
+    pub(crate) async fn interrupt_peer_turn(
+        &self,
+        peer: &str,
+        message_id: &str,
+        text: &str,
+    ) -> Result<(), &'static str> {
+        let connection = self
+            .live_connection_for_peer(peer)
+            .ok_or("recipient_exited")?;
+        let snapshot = self.snapshot(connection).map_err(|_| "recipient_exited")?;
+        let mut active = snapshot.attachments.iter().filter_map(|attachment| {
+            let turn = attachment.active_turn.as_ref()?;
+            (turn.state != AcpTurnState::Settled).then_some((attachment, turn))
+        });
+        let (attachment, turn) = active.next().ok_or("no_active_acp_turn")?;
+        if active.next().is_some() || turn.state != AcpTurnState::Running {
+            return Err("ambiguous_or_unavailable_acp_turn");
+        }
+        self.replace_turn(
+            connection,
+            attachment.session_id.clone(),
+            turn.turn_id,
+            vec![acp::ContentBlock::Text(acp::TextContent::new(text))],
+            None,
+            Some(message_id.to_owned()),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// The composer targets the turn it displayed, never a later turn.
+    pub async fn steer_submission(
+        &self,
+        connection_id: AcpConnectionId,
+        session_id: acp::SessionId,
+        turn_id: AcpTurnId,
+        prompt: Vec<acp::ContentBlock>,
+        viewed_repo: Option<String>,
+        idempotency_key: Option<String>,
+    ) -> Result<AcpTurnId, AcpClientError> {
+        let meta = viewed_repo.map(|path| {
+            let mut meta = acp::Meta::new();
+            meta.insert(VIEWED_REPO_META_KEY.to_owned(), path.into());
+            meta
+        });
+        self.replace_turn(
+            connection_id,
+            session_id,
+            turn_id,
+            prompt,
+            meta,
+            idempotency_key,
+        )
+        .await
+        .map_err(AcpClientError::invalid_input)
+    }
+
+    async fn replace_turn(
+        &self,
+        connection: AcpConnectionId,
+        session_id: acp::SessionId,
+        turn_id: AcpTurnId,
+        prompt: Vec<acp::ContentBlock>,
+        meta: Option<acp::Meta>,
+        idempotency_key: Option<String>,
+    ) -> Result<AcpTurnId, &'static str> {
+        let snapshot = self.snapshot(connection).map_err(|_| "recipient_exited")?;
+        let mut events = self
+            .subscribe(connection, snapshot.latest_sequence.saturating_add(1))
+            .map_err(|_| "acp_event_stream_unavailable")?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            // An urgent send must own the cancellation, not borrow an idle
+            // receipt from another send or an already-issued Stop.
+            self.dispatch(connection, |reply| Command::Cancel {
+                session_id: session_id.clone(),
+                expected_turn: Some(turn_id),
+                require_running: true,
+                reply,
+            })
+            .await
+            .map_err(|_| "acp_cancel_refused")?;
+            while let Some(Ok(row)) = events.recv().await {
+                if row.session_id.as_ref() != Some(&session_id) || row.turn_id != Some(turn_id) {
+                    continue;
+                }
+                match row.event {
+                    AcpClientEvent::TurnSettled {
+                        stop_reason: acp::StopReason::Cancelled,
+                        ..
+                    } => return Ok(()),
+                    AcpClientEvent::TurnSettled { .. } | AcpClientEvent::TurnFailed { .. } => {
+                        return Err("acp_turn_not_cancelled");
+                    }
+                    _ => {}
+                }
+            }
+            Err("acp_event_stream_closed")
+        })
+        .await
+        .map_err(|_| "acp_cancel_timeout")??;
+        self.dispatch(connection, |reply| Command::Prompt {
+            session_id,
+            prompt,
+            meta,
+            idempotency_key,
+            after_cancel: Some(turn_id),
+            suggestion: None,
+            reply,
+        })
+        .await
+        .map_err(|_| "acp_replacement_refused")
     }
 
     fn live_connection_for_peer(&self, peer_id: &str) -> Option<AcpConnectionId> {
@@ -1421,6 +1667,19 @@ impl AcpClientManager {
         if let Some(supervisor) = supervisor {
             supervisor.abort();
             let _ = supervisor.await;
+        } else {
+            // A concurrent disconnect owns the join. Absence of the handle is
+            // not evidence that its transport has stopped.
+            for _ in 0..500 {
+                if let Some(settlement) = self.snapshot(connection_id)?.settlement {
+                    return Ok(settlement);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            return Err(AcpClientError::initialization_failed(
+                connection_id,
+                "ACP shutdown owner has not settled the connection",
+            ));
         }
 
         drop(shutdown);

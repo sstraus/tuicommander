@@ -1,4 +1,5 @@
 import { render, screen } from "@solidjs/testing-library";
+import { createSignal } from "solid-js";
 import { afterEach, describe, expect, it } from "vitest";
 import { ActivityDashboard, type TerminalRow } from "../../components/ActivityDashboard/ActivityDashboard";
 import { snapshotToRows } from "../../panelAdapters/activity";
@@ -37,6 +38,19 @@ describe("Activity Dashboard subagent marker", () => {
 		expect(icon.querySelector("svg")?.getAttribute("width")).toBe("11");
 		expect(icon.querySelector("svg")?.getAttribute("height")).toBe("11");
 		expect(container.textContent).not.toContain("↳");
+	});
+
+	it("replaces Continue here when a retained worker loses its session", () => {
+		const worker = row("worker", "COORDINATOR");
+		const [rows, setRows] = createSignal([{ ...worker, canContinue: true, sessionId: "pty-worker" }]);
+		render(() => <ActivityDashboard embedded terminals={rows} />);
+
+		expect(screen.getByRole("button", { name: "Continue here" })).toBeTruthy();
+		setRows([{ ...worker, canContinue: false, sessionId: "" }]);
+
+		expect(screen.getByText("Child of COORDINATOR")).toBeTruthy();
+		expect(screen.getByText("Session unavailable")).toBeTruthy();
+		expect(screen.queryByRole("button", { name: "Continue here" })).toBeNull();
 	});
 
 	it("preserves the icon through the detached snapshot adapter", () => {

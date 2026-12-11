@@ -63,10 +63,11 @@ pub(super) async fn triage(
     request.validate()?;
     request.source.require(bound, key)?;
     let state = bound.context.current(None)?;
-    let api = RepoApi::resolve(
+    let api = RepoApi::workflow(
         &state,
         &bound.context.workspace_path().to_string_lossy(),
         Origin::background("workflow.native_issue_triage.triage"),
+        &key.fence.run,
     )
     .await?;
     if api.account.id != request.source.account

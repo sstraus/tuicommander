@@ -18,7 +18,6 @@ describe("reconcileTerminalOwnership", () => {
 	beforeEach(async () => {
 		vi.resetModules();
 		mockInvoke.mockReset().mockResolvedValue(undefined);
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		reconcile = (await import("../../stores/terminalOwnership")).reconcileTerminalOwnership;
 		reclaimParked = (await import("../../stores/terminalOwnership")).reclaimParkedTerminal;
 		repositoriesStore = (await import("../../stores/repositories")).repositoriesStore;

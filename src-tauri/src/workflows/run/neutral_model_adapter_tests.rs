@@ -427,3 +427,271 @@ async fn effort_offered_only_by_requested_model_is_set_after_the_model() {
     .await;
     assert_eq!(result, Ok(BTreeMap::from([("next".into(), json!(7))])));
 }
+
+// Catches a cancelled run retaining its workspace forever because host.model (or
+// a scoped role) never stops the original ACP connection, or starts a recovery prompt.
+#[tokio::test]
+async fn cancelled_run_with_in_flight_model_releases_workspace_after_original_transport_stops() {
+    use super::native_agent_test_support::role_run_custom;
+    use super::native_test_support::Fixture;
+    use super::neutral_effects::EffectOutcome;
+    use super::neutral_execution::{NeutralExecutionCommand, NeutralResult, NeutralStatus};
+    use crate::workflows::data_binding::DataSource;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    for (role, cooperative) in [(false, false), (true, false), (false, true)] {
+        let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _guard = crate::config::set_config_dir_override(config.path().into());
+        let f = Fixture::new();
+        f.state.workflow_runtime.attach_owner(f.owner.clone());
+        let (protocol, runtime) = fixture("unused", false);
+        let scenario = std::fs::read_to_string(protocol.path().join("scenario.jsonl")).unwrap();
+        let mut steps: Vec<Value> = scenario
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let accepted = steps
+            .iter()
+            .position(|s| s["step"] == "respond" && s["to"] == "prompt")
+            .unwrap();
+        steps.truncate(accepted + 1);
+        steps.push(json!({"step":"expect","method":"session/cancel", "params":{"sessionId":"01932d5e-0000-7000-8000-0000000000aa"}}));
+        if cooperative {
+            steps.push(json!({"step":"notify","method":"session/update","params":{
+                "sessionId":"01932d5e-0000-7000-8000-0000000000aa",
+                "update":{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled","background":[]}}}));
+            steps.push(json!({"step":"expect_no_frame"}));
+        } else {
+            // Records that session/cancel reached the original process, which
+            // deliberately keeps the turn and transport open until killed.
+            steps.push(json!({"step":"await_file","path":"never-complete-cancel"}));
+        }
+        std::fs::write(
+            protocol.path().join("scenario.jsonl"),
+            steps
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        for entry in std::fs::read_dir(protocol.path()).unwrap() {
+            let path = entry.unwrap().path();
+            std::fs::copy(
+                &path,
+                f.context.workspace_path().join(path.file_name().unwrap()),
+            )
+            .unwrap();
+        }
+        super::check::git_output(f.context.workspace_path(), &["add", "."]).unwrap();
+        tuic_git::git::git_commit_blocking(
+            f.context.workspace_path().to_string_lossy().into_owned(),
+            "cancellation protocol fixture".into(),
+            Some(false),
+        )
+        .unwrap();
+        let run = role_run_custom(
+            &f,
+            "reviewer",
+            &runtime,
+            super::NativeCaller::Owner,
+            None,
+            |definition| {
+                if !role {
+                    let descriptor = super::native_model::descriptor(&runtime).unwrap();
+                    definition.instances[0].descriptor = descriptor.id;
+                    definition.instances[0].config =
+                        BTreeMap::from([("request".into(), json!(request()))]);
+                    definition.input_bindings = BTreeMap::from([(0, BTreeMap::new())]);
+                    definition.outputs = descriptor.outputs;
+                    definition.output_bindings = BTreeMap::from([(
+                        "result".into(),
+                        DataSource::ActivityOutput {
+                            activity: 0,
+                            field: "result".into(),
+                        },
+                    )]);
+                    definition
+                        .control
+                        .edges
+                        .get_mut("work")
+                        .unwrap()
+                        .remove("exhausted");
+                }
+            },
+        );
+        let notify = Arc::new(Notify::new());
+        assert_eq!(run.status, NeutralStatus::Running, "{run:?}");
+        assert!(f.owner.dispatch_neutral(&run, &notify).unwrap(), "{run:?}");
+        // Setup has its own generous bound; cancellation timing starts only
+        // after the actual ACP turn is running and its identity is persisted.
+        let (key, session, id) = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let current = f.owner.store.neutral_execution(&run.run.id).unwrap();
+                if let Some(effect) = current.effects.values().next()
+                    && let Some(session) = &effect.model_session
+                {
+                    let id = serde_json::from_value(json!(session.connection)).unwrap();
+                    if f.state
+                        .acp
+                        .snapshot(id)
+                        .unwrap()
+                        .attachments
+                        .iter()
+                        .any(|a| {
+                            a.active_turn
+                                .as_ref()
+                                .is_some_and(|t| t.state == crate::acp::AcpTurnState::Running)
+                        })
+                    {
+                        break (effect.key.clone(), session.clone(), id);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("ACP fixture must reach a running turn");
+        // A retained connection id without its generation cannot stop anything.
+        let mut wrong = session.clone();
+        wrong.generation += 1;
+        assert!(
+            super::neutral_model_adapter::stop_model_transport(&f.state.acp, &wrong)
+                .await
+                .unwrap_err()
+                .contains("generation differs")
+        );
+        assert!(f.state.acp.snapshot(id).unwrap().settlement.is_none());
+        let cancelled = f
+            .owner
+            .neutral_command(
+                &run.run.id,
+                "cancel-live-model",
+                0,
+                NeutralExecutionCommand::Cancel,
+            )
+            .unwrap();
+        assert!(
+            super::native_worker::release_workspace(&f.state, &cancelled)
+                .await
+                .unwrap_err()
+                .contains("not settled and stopped")
+        );
+        tokio::time::timeout(Duration::from_secs(15), async {
+            super::runtime::run_actor(Arc::downgrade(&f.owner), run.run.id.clone(), notify.clone())
+                .await;
+            while !f.owner.neutral_effect_calls.lock().is_empty() {
+                notify.notified().await;
+            }
+        })
+        .await
+        .expect("cancel must settle independently of the model request deadline");
+        let ended = f.owner.store.neutral_execution(&run.run.id).unwrap();
+        assert_eq!(ended.status, NeutralStatus::Cancelled);
+        let effect = ended.effect(&key).unwrap();
+        assert!(effect.cancel_started && effect.settled(), "{effect:?}");
+        assert_eq!(effect.model_session.as_ref(), Some(&session));
+        assert!(
+            matches!(&effect.observation.as_ref().unwrap().outcome, EffectOutcome::Completed { result: NeutralResult::Failed { diagnostic } } if diagnostic.contains("cancelled"))
+        );
+        let stop = f.state.acp.snapshot(id).unwrap().settlement.unwrap();
+        assert_eq!(stop.generation, session.generation);
+        assert_eq!(
+            f.state.acp.connection_ids(),
+            vec![id],
+            "no recovery transport may be launched"
+        );
+        if !cooperative {
+            assert!(
+                f.context
+                    .workspace_path()
+                    .join("waiting-for-offer")
+                    .is_file(),
+                "session/cancel must reach the original process before kill"
+            );
+        }
+        let released = super::native_worker::release_workspace(&f.state, &ended)
+            .await
+            .unwrap();
+        assert_eq!(released["released"], true);
+        assert_eq!(released["run_id"], run.run.id);
+    }
+}
+
+// Catches the observer dropping model shutdown after five seconds even though
+// cancel dispatch, turn grace and transport join allow seven seconds in total.
+#[tokio::test]
+async fn cancelled_model_keeps_stop_evidence_arriving_after_five_seconds() {
+    use super::native_agent_test_support::{invocation, role_run};
+    use super::native_test_support::Fixture;
+    use super::neutral_effects::{EffectCommand, EffectObservation, EffectOutcome, NeutralEffect};
+    use super::neutral_execution::{NeutralExecutionCommand, NeutralResult};
+    use super::neutral_runtime::NeutralHost;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().into());
+    let f = Fixture::new();
+    let (_protocol, runtime) = fixture("unused", false);
+    let run = role_run(&f, "reviewer", &runtime);
+    let invocation = invocation(&run);
+    let preparation = f.host.prepare(&invocation).unwrap();
+    let effect = NeutralEffect::prepare(invocation, preparation).unwrap();
+    let key = effect.key.clone();
+    f.owner
+        .neutral_effect_command(
+            &run.run.id,
+            EffectCommand::Prepare {
+                effect: Box::new(effect),
+            },
+        )
+        .unwrap();
+    f.owner
+        .neutral_effect_command(&run.run.id, EffectCommand::Dispatch { key: key.clone() })
+        .unwrap();
+    f.owner
+        .neutral_command(
+            &run.run.id,
+            "cancel-before-stop-evidence",
+            0,
+            NeutralExecutionCommand::Cancel,
+        )
+        .unwrap();
+    let cancelled = f
+        .owner
+        .neutral_effect_command(&run.run.id, EffectCommand::Cancel { key: key.clone() })
+        .unwrap();
+    let effect = cancelled.effect(&key).unwrap();
+    let notify = Arc::new(Notify::new());
+    f.owner.observe_neutral_future(
+        run.run.id.clone(),
+        effect,
+        format!("cancel:{}:{}", effect.reruns, key.digest),
+        Box::pin(async {
+            // Supply a stop observation inside the model adapter's declared
+            // budget. The subject here is the observer, not ACP process cleanup.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            Ok(EffectObservation {
+                stopped: true,
+                outcome: EffectOutcome::Completed {
+                    result: NeutralResult::Failed {
+                        diagnostic: "model cancellation transport stopped".into(),
+                    },
+                },
+            })
+        }),
+        notify.clone(),
+    );
+    tokio::time::timeout(Duration::from_secs(15), notify.notified())
+        .await
+        .expect("cancellation observation must complete within its hang bound");
+    let retained = f.owner.store.neutral_execution(&run.run.id).unwrap();
+    let effect = retained.effect(&key).unwrap();
+    assert!(
+        effect.settled(),
+        "valid model stop evidence must not become uncertainty: {:?}",
+        effect.observation
+    );
+}

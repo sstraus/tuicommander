@@ -50,7 +50,10 @@ beforeEach(() => {
 	storiesUi.reveal({ project: "/sizing-fixture", planId: "Alpha", storyId: null });
 	storiesUi.setVisibility("all");
 });
-afterEach(cleanup);
+afterEach(() => {
+	cleanup();
+	uiStore._testCancelPendingSave();
+});
 
 it("catches content-derived dialog height when switching between empty stories and a story", async () => {
 	const sheet = document.createElement("style");

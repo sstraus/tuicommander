@@ -317,6 +317,7 @@ export interface AcpCreateElicitationRequest {
 	sessionId?: AcpSessionId;
 	message: string;
 	requestedSchema: unknown;
+	_meta?: Record<string, unknown> | null;
 }
 
 export type AcpPendingInteraction =
@@ -357,6 +358,23 @@ export interface AcpInteractionSettlement {
  * earlier bare-newtype spelling produced a different object per state and could
  * not be typed at all.
  */
+export type AcpAnswerSource = "desktop" | "browser" | "phone";
+export interface AcpAnswerReceipt {
+	source: AcpAnswerSource;
+	at: string;
+	choice?: string | null;
+	intervention?: "terminal" | "preview";
+}
+
+export interface AcpSuggestedReply {
+	offerId: string;
+	source: AcpAnswerSource;
+}
+export interface AcpSuggestedReplyReceipt extends AcpSuggestedReply {
+	text: string;
+	at: string;
+}
+
 export type AcpClientEvent =
 	| { kind: "connectionState"; state: AcpConnectionState }
 	| { kind: "attachmentState"; state: AcpAttachmentState }
@@ -365,7 +383,13 @@ export type AcpClientEvent =
 	| { kind: "sessionUpdate"; update: AcpSessionUpdate }
 	| { kind: "turnSettled"; stopReason: string; usage: unknown | null }
 	/** The agent answered `session/prompt`: the turn's message was inserted. It does not end the turn. */
-	| { kind: "promptAccepted"; messageId: string; idempotencyKey?: string }
+	| {
+			kind: "promptAccepted";
+			messageId: string;
+			idempotencyKey?: string;
+			duringTurn?: boolean;
+			suggestedReply?: AcpSuggestedReplyReceipt;
+	  }
 	/** The agent refused a prompt that joined a running turn; nothing was inserted and the turn goes on. */
 	| { kind: "promptRefused"; message: string; idempotencyKey?: string; code?: number; data?: unknown }
 	/** A replaying resume failed after part of the history and before `replay_complete`. */
@@ -379,9 +403,19 @@ export type AcpClientEvent =
 			data?: unknown;
 	  }
 	| { kind: "permissionRequested"; requestId: AcpHostRequestId; request: AcpRequestPermissionRequest }
-	| { kind: "permissionSettled"; requestId: AcpHostRequestId; outcome: AcpRequestPermissionOutcome }
+	| {
+			kind: "permissionSettled";
+			requestId: AcpHostRequestId;
+			outcome: AcpRequestPermissionOutcome;
+			receipt?: AcpAnswerReceipt;
+	  }
 	| { kind: "elicitationRequested"; requestId: AcpHostRequestId; request: AcpCreateElicitationRequest }
-	| { kind: "elicitationSettled"; requestId: AcpHostRequestId; action: AcpElicitationAction }
+	| {
+			kind: "elicitationSettled";
+			requestId: AcpHostRequestId;
+			action: AcpElicitationAction;
+			receipt?: AcpAnswerReceipt;
+	  }
 	| { kind: "activityChanged"; activity: AcpChatActivity };
 
 /**
@@ -395,7 +429,7 @@ export type AcpClientEvent =
  * rather than being narrowed to a guess.
  */
 export type AcpSessionUpdate =
-	| { sessionUpdate: "user_message_chunk"; content: unknown }
+	| { sessionUpdate: "user_message_chunk"; content: unknown; messageId?: string }
 	| { sessionUpdate: "agent_message_chunk"; content: unknown }
 	| { sessionUpdate: "agent_thought_chunk"; content: unknown }
 	| { sessionUpdate: "user_message"; messageId: string; content: unknown[] }

@@ -15,7 +15,7 @@ The frontend counterpart to backend Diagnostics. **One master flag gates ALL fro
   window.__TUIC__.perfDebug()          // read current state
   ```
   (Run via the WebView devtools / MCP `debug invoke_js`. After toggling on in a build that started dormant, the freeze detector is (re)started automatically.)
-- **Dormant cost:** a single boolean read at each entry point — negligible even per-frame.
+- **Dormant gate:** `isPerfDebug()` reads one boolean. The gate does not suppress argument construction or other work done before it is checked. Keep expensive work behind the check; this is not a measured cost guarantee for every caller.
 
 **What it gates** (all in `src/utils/`): `markPerf`, `timeSync`, `timeBatch` (`perfTrace.ts`), `noteFrameRequest` (frame-burst detector), and `startFreezeDetector` (`freezeDetector.ts`). `frameTiming.ts` is a **heavy opt-in sub-harness subordinate to this master gate** — it has its own local enable (`__terminalFrameTiming.enable(true)`), but cannot record unless `perfDebug` is also on.
 

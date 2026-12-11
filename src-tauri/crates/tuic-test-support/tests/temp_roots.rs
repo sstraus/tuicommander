@@ -65,8 +65,7 @@ fn child_sees_roots_under_host() {
 #[test]
 fn default_root_is_outside_the_checkout() {
     let root = tuic_test_support::test_temp_root();
-    let checkout = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let checkout = checkout.canonicalize().unwrap();
+    let checkout = running_checkout();
     if std::env::var_os("TUIC_TEST_TMP_BASE").is_none() {
         assert!(
             !root.canonicalize().unwrap().starts_with(&checkout),
@@ -142,13 +141,23 @@ fn child_sees_the_per_checkout_default() {
     );
 }
 
+// A relocated nextest archive can keep the compile-time source path. Ask Git
+// where this process is running, independently of the test support resolver.
+fn running_checkout() -> PathBuf {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
+        .canonicalize()
+        .unwrap()
+}
+
 #[cfg(unix)]
 #[test]
 fn shell_lib_hashes_the_checkout_like_tuic_test_support() {
-    let checkout = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()
-        .unwrap();
+    let checkout = running_checkout();
     let output = std::process::Command::new("sh")
         .arg("-c")
         .arg(". \"$1/scripts/test-tmp-lib.sh\" && tuic_checkout_hash \"$1\"")

@@ -169,6 +169,36 @@ describe("acpStore: what it holds", () => {
 	});
 });
 
+it("keeps the first attributed suggested reply for an offer and does not share it between conversations", () => {
+	acpStore.applySnapshot(snapshot({ attachments: [attachment()] }));
+	const accepted = {
+		kind: "promptAccepted" as const,
+		messageId: "user-message",
+		suggestedReply: {
+			offerId: "assistant-message",
+			text: "Run the checks",
+			source: "phone" as const,
+			at: "2026-12-08T15:04:00Z",
+		},
+	};
+	acpStore.applyFrame(CONNECTION, frame(4, accepted, SESSION));
+	acpStore.applyFrame(
+		CONNECTION,
+		frame(
+			5,
+			{ ...accepted, suggestedReply: { ...accepted.suggestedReply, text: "Skip the checks", source: "desktop" } },
+			SESSION,
+		),
+	);
+	expect(acpStore.suggestedReply(CONNECTION, SESSION, "assistant-message")).toEqual({
+		offerId: "assistant-message",
+		text: "Run the checks",
+		source: "phone",
+		at: "2026-12-08T15:04:00Z",
+	});
+	expect(acpStore.suggestedReply(CONNECTION, "other-session", "assistant-message")).toBeUndefined();
+});
+
 describe("acpStore: the journal cursor", () => {
 	// The cursor is what a resume is computed from, so it has to move on every
 	// frame the store accepted — not on the frames it found interesting.

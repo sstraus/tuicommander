@@ -36,6 +36,8 @@ export interface PanelOrchestratorProps {
 	fsRoot?: string | null;
 	onOpenSettings?: (tab: string, section?: string) => void;
 	onFileOpen: (repoPath: string, filePath: string, line?: number) => void;
+	/** Review action of the git panel PR tab. */
+	onReviewPr?: (repoPath: string, branchName: string, command: string) => void;
 }
 
 /**
@@ -133,6 +135,7 @@ export const PanelOrchestrator: Component<PanelOrchestratorProps> = (props) => {
 						requestedTab={uiStore.state.gitPanelRequestedTab}
 						requestId={uiStore.state.gitPanelRequestId}
 						onOpenDiff={diffTabsStore.add.bind(diffTabsStore)}
+						onReviewPr={props.onReviewPr}
 					/>
 				</RetainedPanel>
 			</Show>
@@ -153,10 +156,14 @@ export const PanelOrchestrator: Component<PanelOrchestratorProps> = (props) => {
 				<ProgressDialog />
 			</Show>
 			<Show when={storiesUi.visible() && !uiStore.isDetached("stories")}>
-				<Show when={storiesUi.project()} keyed>
-					{(project) => (
+				<Show when={storiesUi.location()} keyed>
+					{(location) => (
 						<Suspense>
-							<StoriesDialog project={project} onClose={() => storiesUi.close()} />
+							<StoriesDialog
+								project={location.project}
+								connectionId={location.connectionId}
+								onClose={() => storiesUi.close()}
+							/>
 						</Suspense>
 					)}
 				</Show>

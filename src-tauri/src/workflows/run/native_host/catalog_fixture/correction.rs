@@ -109,6 +109,7 @@ pub(super) fn capture(
             max_activations: 20,
             max_concurrency: 1,
             max_duration_ms: 60_000,
+            effect_quotas: Default::default(),
         },
     };
     let started = owner

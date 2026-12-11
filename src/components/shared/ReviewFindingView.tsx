@@ -6,8 +6,11 @@ import s from "./ReviewFindingView.module.css";
 
 /**
  * The parsed index of one review comment. Every string is untrusted bot text:
- * it renders as plain text only, and the suggestion and agent prompt stay code
- * the reader copies, never markup the app renders, applies or executes.
+ * it renders as plain text only, never as markup the app renders or executes.
+ * The suggestion reaches a file only through the PR tab's explicit Apply, and
+ * only while the target lines still match the review hunk (the backend refuses
+ * otherwise; undo is guarded the same way). The agent prompt reaches an agent
+ * only fenced as untrusted text and is never submitted.
  */
 export const ReviewFindingView: Component<{ finding: WorkItemReviewFinding }> = (props) => (
 	<div class={s.finding}>

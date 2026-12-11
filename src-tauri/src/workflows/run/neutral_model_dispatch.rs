@@ -17,7 +17,9 @@ impl RuntimeOwner {
         call: ModelToolCall,
         arguments: BTreeMap<String, Value>,
     ) -> Result<NeutralEffect, String> {
-        let snapshot = self.store.neutral_execution(&call.parent.fence.run)?;
+        let snapshot = self
+            .store
+            .current_neutral_execution(&call.parent.fence.run)?;
         let mut invocation = snapshot.tool_invocation(&call, arguments)?;
         if let Some(old) = snapshot.model_tool_call(&call)? {
             if old.invocation != invocation {
@@ -46,6 +48,9 @@ impl RuntimeOwner {
                 effect: Box::new(effect.clone()),
             },
         )?;
+        if let super::neutral_execution::NeutralStatus::Limited { reason } = prepared.status {
+            return Err(reason);
+        }
         let effect = prepared.effect(&effect.key)?.clone();
         let tag = format!("invoke:{}", effect.key.digest);
         if !self.neutral_effect_calls.lock().insert(tag.clone()) {
@@ -54,7 +59,9 @@ impl RuntimeOwner {
         let dispatch = (|| {
             // Reload after taking the existing in-flight reservation: another
             // caller may already have committed dispatch or its result.
-            let snapshot = self.store.neutral_execution(&effect.key.fence.run)?;
+            let snapshot = self
+                .store
+                .current_neutral_execution(&effect.key.fence.run)?;
             let effect = snapshot.effect(&effect.key)?.clone();
             if effect.dispatched {
                 return Ok((effect, false));

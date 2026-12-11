@@ -31,7 +31,7 @@ the same directory as `config.json`), never in a repository. Stories 3104-2fd1,
 | `tuic.sqlite3` | `stories/store*`, `workflows/store.rs`, `workflows/{activity_preset,reusable_operation,neutral_publication,trigger_bindings}.rs`, `workflows/neutral_api/drafts.rs`, `mcp_http/launch_transaction.rs`, `mcp_http/mcp_usage_rollup.rs`, `work_item_visits.rs`, `worktree_policy.rs`, `timeline/` | Native plans and stories, workflow definitions, managed launch records, daily MCP usage | Per user action; MCP usage every 30 s | 2.8 MB across the 4 old files |
 | `progress.sqlite3` | `progress/store.rs` | Progress journal entries, views, contextual replies | Every agent progress line | 61 MB |
 | `automation_runs.sqlite3` | `automations/store*` | Automation run ledger, schedule cursors, notification deliveries | Every run transition | 24 MB |
-| `workflow_runs.sqlite3` | `workflows/run/*` | Neutral workflow runs, events, effect resources, native batch and policy ledgers, trigger state | Every run event | 0.2 MB |
+| `workflow_runs.sqlite3` | `workflows/run/*` (schema: `db/workflow_runs.rs`) | Neutral workflow runs, events, effect resources, native batch and policy ledgers, trigger state | Every run event | 0.2 MB |
 | `mail.sqlite3` | `mail_subscriptions.rs` | Durable peer-mail journal and subscriptions | Every peer message | 33 MB |
 | `tunnel_audit.sqlite3` | `tunnels/audit.rs` | SSH tunnel lifecycle events | Every tunnel state change | 4 MB |
 | `provider_cache.sqlite3` | `provider_gateway/l2_sqlite.rs` | zstd-compressed provider response bodies and validators (L2 of the gateway cache) | Write-behind batch every 2 s | new |
@@ -96,10 +96,10 @@ and the tunnel retention-on-connect.
 | `story_ingest` | mdkb projection revisions and tombstones | Yes: ingest sweep | Keep (one row per story) |
 | `workflow_story_proposals`, `workflow_plan_proposals`, `external_story_*` | Workflow-proposed stories, external adapter state | Yes: idempotency on retry | Keep |
 | `activity_presets`, `reusable_operations`, `neutral_workflow_drafts`, `neutral_workflow_presentation`, `neutral_workflow_publications`, `neutral_trigger_bindings` | Workflow definitions | Yes | Keep (user data) |
-| `launches` | Managed launch identity, digest and stage (`updated_ms`) | Yes: retry with the same `launch_id` | Delete `retention.launch_days` (30) after the last update once the ordinary launch is `created` or `blocked`, or the workflow worker report intake is sealed |
+| `launches` | Managed launch identity, digest and stage (`updated_ms`), including proof that an explicitly stopped workflow worker is gone | Yes: retry with the same `launch_id` | Delete `retention.launch_days` (30) after the last update once the ordinary launch is `created` or `blocked`, or the workflow worker report intake is sealed |
 | `workflow_worker_reports` | First typed report for the managed worker launch key | Yes: replay the original message ID and payload | Cascades when retention removes its launch |
 | `mcp_usage_daily` | Per-day MCP call counts | Yes: Settings > MCP > Usage (7 days) | Delete days older than `retention.mcp_usage_days` (90) |
-| `timeline_events` | Bell history rows: agent completions, git, PR and plugin events (migration 5; `dedup_key` unique index, migration 6) | Yes: the bell timeline | Delete rows older than `retention.timeline_days` (30); no exception for closed terminals |
+| `timeline_events` | Bell history rows: agent completions, git, PR and plugin events (migration 5; `dedup_key` unique index, migration 6; system error acknowledgments, migration 7) | Yes: the bell timeline | Delete rows older than `retention.timeline_days` (30); no exception for closed terminals. Worker session-to-run bindings are projected from the managed launch journal and follow launch retention. |
 | `work_item_visits` | Last visit of each issue or PR panel: comment count and time (migration 2) | Yes: the next visit's "N new" mark | Delete visits older than `retention.work_item_visit_days` (90); the next visit then marks nothing new |
 
 ### Logs
@@ -112,7 +112,7 @@ and the tunnel retention-on-connect.
 | `progress` `pty_views`, `project_views` | Last-viewed markers | Yes: unread divider | Delete when not viewed within the window (project rows only once the project has no entries) |
 | `automation_runs` `automation_runs`, `automation_deliveries` | Run snapshots and notification receipts | Yes: history and summary | Delete runs finished more than `retention.automation_run_days` (90) ago; open statuses (`reserved`, `prechecking`, `running`, `needs_you`) are never deleted; deliveries cascade |
 | `automation_runs` `automation_cursors` | Last consumed occurrence per automation | Yes: prevents replaying a consumed schedule | Keep (one row per automation) |
-| `workflow_runs` (all tables) | Neutral run events, event-linked mail intents, and native ledgers | Yes: run replay derives status from events | Keep: a run's closed state is derived, not stored, and the file is small. Mail intents share event retention; their settlement is dispatch bookkeeping, not a delivery receipt. |
+| `workflow_runs` (all tables) | Neutral run events, event-linked mail intents, and native ledgers | Yes: run replay derives status from events | Keep: a run's closed state is derived, not stored, and the file is small. Run summaries are a cache of that state; their `quiescent` flag (ended, every dispatched effect settled or resolved) only lets startup skip runs with nothing to recover. Mail intents and escalation records share event retention; their settlement is dispatch bookkeeping, not a delivery receipt. Trigger mapping waits retain exact per-binding events until intent reservation or until their binding is disabled/removed; an enabled failing binding keeps its retry evidence. |
 | `mail` `mail_events`, `mail_heads`, `mail_subscriptions` | Peer mail per recipient, newest 1000 | Yes: subscription inbox | A recipient is dead when it received nothing for `retention.mail_days` (14) and none of its subscriptions has unacknowledged mail; its rows in these three tables are deleted |
 | `mail` `workflow_mail_receipts` | Workflow event key, exact initiating session, and SHA-256 of rendered content; no body | Yes: deduplication of durable workflow acceptance | Keep for the journal database lifetime. Neither the 1000-message cap nor inactive-recipient cleanup removes receipts. Receipt pruning would need a matching end to all retries for the associated intents. |
 | `provider_cache` `l2_entries` | Provider response bodies, validators, TTL state | Yes: the L1-miss read path | Self-managed by `tuic_gateway::l2` (not the daily job): at start and every 5 min, delete rows unused for 7 days, then least recently used rows until the stored bytes fit 256 MiB; `incremental_vacuum` after; an account's rows are deleted on logout |
@@ -157,3 +157,13 @@ A rule set to 0 days is disabled. Rules: `db/retention.rs`,
 ### Worktree Keep retention
 
 `worktree_cleanup_keeps` in `tuic.sqlite3` is the only persisted Keep owner. Its key is repository plus checkout path; each row binds the checkout fingerprint, expiry and whether the user chose Keep. Human leases last 24 hours. Automatic refusal backoff lasts ten minutes and cannot shorten a human lease. Expired rows are removed on access and every profile-owner cleanup clock tick, including rows for closed repositories. A known changed fingerprint removes its old row; unreadable state keeps the lease until expiry.
+
+### Native workflow binding provenance
+
+`neutral_native_bindings` stores backend-created caller provenance and the
+original capability ceiling, workspace identity and named checks in the existing
+workflow run ledger. It has one row per run and a cascading run foreign key;
+there is currently no run-retention policy, so completed and dead run rows and
+their provenance remain stored. A run deletion cascades to its provenance. It is not a
+client-writeable authorization document. Restore requires the same project and
+current Agent registration; missing or revoked Agents remain unbound.

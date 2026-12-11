@@ -13,26 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const CONTRACT_VERSION: u32 = 1;
 
-pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS neutral_workflow_runs (
-            id TEXT PRIMARY KEY, project TEXT NOT NULL, request_id TEXT NOT NULL,
-            request_hash TEXT NOT NULL, contract_version INTEGER NOT NULL,
-            UNIQUE(project,request_id)
-        );
-        CREATE TABLE IF NOT EXISTS neutral_workflow_events (
-            run_id TEXT NOT NULL REFERENCES neutral_workflow_runs(id),
-            sequence INTEGER NOT NULL CHECK(sequence > 0), command_id TEXT NOT NULL,
-            event_json TEXT NOT NULL, sha256 TEXT NOT NULL,
-            PRIMARY KEY(run_id,sequence), UNIQUE(run_id,command_id)
-        );
-        CREATE TABLE IF NOT EXISTS neutral_run_summaries (
-            run_id TEXT PRIMARY KEY REFERENCES neutral_workflow_runs(id), project TEXT NOT NULL,
-            active INTEGER NOT NULL, sequence INTEGER NOT NULL, value_json TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS neutral_run_summaries_project ON neutral_run_summaries(project, active);
-        CREATE TABLE IF NOT EXISTS neutral_effect_resources (
-            resource TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES neutral_workflow_runs(id),
-            effect_id TEXT NOT NULL
-        );";
+/// Control-flow quota; `:` is not valid in a catalog handler name.
+pub(super) const LOOP_ITERATION_QUOTA: &str = "loop:iteration";
 
 /// Generic limits do not encode story creation, review or compiler policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -41,6 +23,9 @@ pub(crate) struct NeutralLimits {
     pub max_activations: u32,
     pub max_concurrency: u32,
     pub max_duration_ms: u64,
+    // Omit empty quotas to preserve the digests of existing starts and events.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub effect_quotas: BTreeMap<String, u32>,
 }
 
 impl NeutralLimits {
@@ -55,6 +40,11 @@ impl NeutralLimits {
                 "neutral limits require positive bounded duration and concurrency <= activations"
                     .into(),
             );
+        }
+        if self.effect_quotas.keys().any(|kind| {
+            kind != LOOP_ITERATION_QUOTA && !crate::workflows::catalog::valid_name(kind)
+        }) {
+            return Err("neutral effect quotas require handler names or loop:iteration".into());
         }
         Ok(())
     }
@@ -356,7 +346,12 @@ pub(super) fn read_run(conn: &Connection, id: &str) -> Result<NeutralRun, String
                 ))
             },
         )
-        .map_err(|e| format!("read neutral run identity: {e}"))?;
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => {
+                crate::workflows::neutral_api::refusal::RUN_NOT_FOUND.to_owned()
+            }
+            e => format!("read neutral run identity: {e}"),
+        })?;
     if version != CONTRACT_VERSION {
         return Err("unsupported neutral run contract".into());
     }

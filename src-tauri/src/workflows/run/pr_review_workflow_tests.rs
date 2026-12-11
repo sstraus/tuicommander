@@ -33,6 +33,7 @@ pub(super) struct FakeGitHub {
 pub(super) struct PrState {
     pub(super) head: String,
     pub(super) base: String,
+    pub(super) base_ref: String,
     /// Simulates a push that lands between the snapshot and the review.
     head_after_compare: Option<String>,
     // The ref can advance before the pull request reports the new head.
@@ -56,7 +57,7 @@ impl FakeGitHub {
                 "number": 1347, "state": "open", "title": "Found a bug", "body": "Fix it",
                 "labels": [], "updated_at": "2026-11-22T10:00:00Z",
                 "head": {"sha": pr.head, "ref": "feature", "repo": {"full_name": REPO}},
-                "base": {"sha": pr.base},
+                "base": {"sha": pr.base, "ref": pr.base_ref},
             })),
             ("GET", "git/refs/heads/feature") => Ok(json!({
                 "ref": "refs/heads/feature",
@@ -144,6 +145,8 @@ struct ReviewHost {
     handlers: Vec<HandlerRef>,
     catalog: WorkflowCatalog,
     provenance: Option<Arc<super::native_host::NativeHost>>,
+    approval: Option<super::neutral_effects::EffectQuestion>,
+    verified: bool,
 }
 impl NeutralCatalogHost for ReviewHost {
     fn requires_trusted_caller(&self) -> bool {
@@ -220,7 +223,7 @@ impl NeutralHost for ReviewHost {
     }
     fn prepare(&self, invocation: &NeutralInvocation) -> Result<EffectPreparation, String> {
         if invocation.descriptor.id.namespace == "github" {
-            return github::prepare(invocation);
+            return github::prepare_with_approval(invocation, self.approval.clone());
         }
         Ok(EffectPreparation {
             mutation: false,
@@ -238,6 +241,7 @@ impl NeutralHost for ReviewHost {
         }
         let api = self.github.clone();
         let repo = self.repo.clone();
+        let verified = self.verified;
         Box::pin(async move {
             let outputs = match effect.invocation.descriptor.id.namespace.as_str() {
                 "github" => return github::execute(api.as_ref(), &repo, &effect).await,
@@ -245,7 +249,7 @@ impl NeutralHost for ReviewHost {
                 _ => {
                     let request = &effect.invocation.instance.config["request"];
                     if request["output_schema"]["fields"].get("passed").is_some() {
-                        json!({"result": {"passed": true, "summary": "claims hold"}})
+                        json!({"result": {"passed": verified, "summary": "verification evidence"}})
                     } else {
                         let text = effect.invocation.inputs["text"].as_str().unwrap_or("");
                         assert!(
@@ -330,6 +334,7 @@ fn fixture_at(
     }
     let handlers: BTreeSet<_> = catalog.descriptors().map(|d| d.handler.clone()).collect();
     let github = Arc::new(FakeGitHub::default());
+    github.state.lock().base_ref = "main".into();
     owner.neutral_host(Arc::new(ReviewHost {
         github: github.clone(),
         live,
@@ -337,6 +342,8 @@ fn fixture_at(
         handlers: handlers.iter().cloned().collect(),
         catalog: catalog.clone(),
         provenance: None,
+        approval: None,
+        verified: true,
     }));
     let mut definition = crate::workflows::neutral_api::templates::templates()
         .unwrap()
@@ -356,9 +363,10 @@ fn fixture_at(
         }
     }
     workflows
-        .save_neutral_publication(project, "pr-review", 0, definition, &catalog, &handlers)
+        .publish_test_workflow(project, "pr-review", 0, definition, &catalog, &handlers)
         .unwrap();
     let draft = TriggerBindingDraft {
+        standing_grant: None,
         id: "pr-review-binding".into(),
         publication: PublicationRef {
             project: project.into(),
@@ -386,6 +394,7 @@ fn fixture_at(
             max_activations: 50,
             max_concurrency: 2,
             max_duration_ms: 600_000,
+            effect_quotas: Default::default(),
         },
     };
     let saved = workflows
@@ -440,6 +449,7 @@ impl Fixture {
                 let mut pr = self.github.state.lock();
                 pr.head = raw["head"]["sha"].as_str().unwrap().into();
                 pr.base = raw["base"]["sha"].as_str().unwrap().into();
+                pr.base_ref = raw["base"]["ref"].as_str().unwrap().into();
                 vec![from_rest(REPO, GithubResource::PullRequest, &raw).unwrap()]
             }
         };
@@ -481,6 +491,8 @@ impl Fixture {
                 handlers: self.handlers.iter().cloned().collect(),
                 catalog: self.catalog.clone(),
                 provenance: Some(provenance),
+                approval: None,
+                verified: true,
             }));
     }
 
@@ -493,8 +505,17 @@ impl Fixture {
         .await;
         self.owner.store.neutral_execution(run).unwrap().status
     }
+    /// Every run ever started, ended ones included.
     fn runs(&self) -> Vec<String> {
-        self.owner.store.neutral_recovery_run_ids().unwrap()
+        let conn = self.owner.store.connect().unwrap();
+        let mut query = conn
+            .prepare("SELECT id FROM neutral_workflow_runs ORDER BY id")
+            .unwrap();
+        query
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
     }
 }
 
@@ -628,57 +649,106 @@ async fn a_published_ref_ahead_of_the_pr_view_supersedes_the_review() {
     assert_eq!(f.github.state.lock().review_posts, [new_head]);
 }
 
-// Catches: the approval that a failed verification opens showing only a fixed
-// question, so the operator decides to publish without the verification
-// summary that caused the question.
-#[test]
-fn failed_verification_approval_shows_the_verification_summary() {
-    use crate::workflows::data_binding::{DataState, Datum, resolve_bindings};
-    let definition = crate::workflows::neutral_api::templates::templates()
-        .unwrap()
-        .into_iter()
-        .find(|t| t.key == "github-pr-review")
-        .expect("built-in PR review template")
-        .definition;
-    let summary = "median([1,2,3]) returns 1.5: the parity check is inverted";
-    let verify = BTreeMap::from([(
-        "result".to_owned(),
-        Datum {
-            state: DataState::Present(json!({"passed": false, "summary": summary})),
-            provenance: BTreeSet::new(),
-        },
-    )]);
-    let descriptor = super::native_approval::descriptor();
-    let inputs = resolve_bindings(
-        &definition.input_bindings[&4],
-        &BTreeMap::new(),
-        &BTreeMap::from([(2, verify)]),
-        &descriptor.inputs,
-        &BTreeMap::new(),
-    )
-    .unwrap()
-    .values;
-    let native = super::native_test_support::Fixture::new();
-    let run = native.start("workspace.pin", json!({}));
-    let invocation = NeutralInvocation {
-        fence: run.attempt.unwrap().fence,
-        publication: run.publication,
-        descriptor,
-        instance: definition.instances[4].clone(),
-        inputs,
-        subject: None,
-    };
-    let title = native
-        .host
-        .prepare(&invocation)
-        .unwrap()
-        .approval
-        .expect("the operator question")
-        .title;
-    assert!(
-        title.contains("Publish the review anyway?") && title.contains(summary),
-        "{title}"
-    );
+// Catches a second template question, a granted publication still asking, or a
+// connector decline failing the run or posting a review. Both verifier verdicts
+// must use the same gate and show the verifier's evidence.
+#[tokio::test]
+async fn pr_review_uses_one_connector_gate_and_decline_completes_without_a_write() {
+    use super::neutral_effects::{EffectCommand, EffectQuestion};
+    use std::time::Duration;
+    for verified in [true, false] {
+        for decision in [None, Some(true), Some(false)] {
+            let f = fixture();
+            f.owner.neutral_host(Arc::new(ReviewHost {
+                github: f.github.clone(),
+                live: None,
+                repo: f.repo.clone(),
+                handlers: f.handlers.iter().cloned().collect(),
+                catalog: f.catalog.clone(),
+                provenance: None,
+                approval: decision.map(|_| EffectQuestion {
+                    revision: 1,
+                    title: "Publish this exact-head review?".into(),
+                    deadline_ms: super::store::now_ms() + 60_000,
+                }),
+                verified,
+            }));
+            let run = started(&f.poll(Some('a')));
+            if let Some(approved) = decision {
+                let notify = Arc::new(tokio::sync::Notify::new());
+                let effect = tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        let (snapshot, yielded) = f.owner.drive_neutral_turn(&run).unwrap();
+                        assert_eq!(snapshot.status, NeutralStatus::Running);
+                        if let Some(effect) =
+                            snapshot.effects.values().find(|e| e.question.is_some())
+                        {
+                            return effect.clone();
+                        }
+                        if !yielded {
+                            match f.owner.dispatch_neutral(&snapshot, &notify) {
+                                Ok(true) => {}
+                                Err(error) if error.contains("sequence changed") => {}
+                                Err(error) => panic!("neutral dispatch failed: {error}"),
+                                Ok(false) => notify.notified().await,
+                            }
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("template did not reach the publication gate");
+                assert_eq!(
+                    effect.invocation.descriptor.handler.name,
+                    "installed.github.pull_request.review"
+                );
+                assert!(
+                    effect
+                        .question
+                        .as_ref()
+                        .unwrap()
+                        .title
+                        .contains("verification evidence")
+                );
+                assert!(!effect.dispatched);
+                assert_eq!(f.github.review_posts(), Vec::<String>::new());
+                f.owner
+                    .neutral_effect_command(
+                        &run,
+                        EffectCommand::Answer {
+                            key: effect.key,
+                            revision: 1,
+                            approved,
+                        },
+                    )
+                    .unwrap();
+            }
+            assert_eq!(
+                f.drive(&run).await,
+                NeutralStatus::Completed {
+                    outcome: if decision == Some(false) {
+                        "declined"
+                    } else {
+                        "published"
+                    }
+                    .into(),
+                }
+            );
+            let finished = f.owner.store.neutral_execution(&run).unwrap();
+            assert_eq!(
+                finished
+                    .effects
+                    .values()
+                    .filter(|e| e.question.is_some())
+                    .count(),
+                usize::from(decision.is_some())
+            );
+            assert_eq!(
+                f.github.review_posts().len(),
+                usize::from(decision != Some(false))
+            );
+        }
+    }
 }
 
 async fn reviews(api: &crate::github_pr_api::RepoApi<'_>, number: i64) -> Vec<Value> {
@@ -741,6 +811,7 @@ async fn github_sandbox_pr_gets_one_review_from_the_neutral_engine() {
         &project,
         repo,
         Some(github::GitHubHost {
+            approval: None,
             state: native.state.clone(),
             authority: Arc::new(|| Ok(())),
         }),
@@ -782,4 +853,148 @@ async fn github_sandbox_pr_gets_one_review_from_the_neutral_engine() {
     assert_eq!(only_existing(&f.admit(vec![again])), vec![run.clone()]);
     assert_eq!(f.runs(), vec![run]);
     assert_eq!(reviews(&api, number).await.len(), before + 1);
+}
+
+// Catches a manual start bypassing an active poll receipt and sending a second
+// review POST. The HTTP observer counts requests, not only ledger reservations.
+#[tokio::test]
+async fn active_poll_and_manual_review_share_one_run_and_one_http_review_post() {
+    use crate::workflows::neutral_api::model::{NeutralAction, NeutralReply};
+    use axum::{
+        Json, Router,
+        body::Bytes,
+        extract::Path,
+        http::{Method, StatusCode},
+        routing::any,
+    };
+    use std::time::Duration;
+
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().into());
+    let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let path = project.path().canonicalize().unwrap();
+    super::check::git_output(&path, &["init", "-q"]).unwrap();
+    super::check::git_output(
+        &path,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/octo-org/example.git",
+        ],
+    )
+    .unwrap();
+    let f = manual_start_fixture(path.to_str().unwrap());
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    *state.github.token.write() = Some(format!(
+        "test-native-uncertain-loopback:{}",
+        listener.local_addr().unwrap().port()
+    ));
+    let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let observed = requests.clone();
+    let github = f.github.clone();
+    let router = Router::new().route(
+        "/repos/octo-org/example/{*endpoint}",
+        any(
+            move |Path(endpoint): Path<String>, method: Method, body: Bytes| {
+                let github = github.clone();
+                let observed = observed.clone();
+                async move {
+                    observed.lock().push((method.to_string(), endpoint.clone()));
+                    let body = if body.is_empty() {
+                        Value::Null
+                    } else {
+                        serde_json::from_slice(&body).unwrap()
+                    };
+                    github
+                        .handle(method.as_str(), &endpoint, body)
+                        .map(Json)
+                        .map_err(|error| (StatusCode::BAD_REQUEST, error))
+                }
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    state.workflow_runtime.attach_owner(f.owner.clone());
+    state
+        .workflow_runtime
+        .install_neutral_catalog_host(Arc::new(ReviewHost {
+            github: f.github.clone(),
+            live: Some(github::GitHubHost {
+                state: state.clone(),
+                authority: Arc::new(|| Ok(())),
+                approval: None,
+            }),
+            repo: f.repo.clone(),
+            handlers: f.handlers.iter().cloned().collect(),
+            catalog: f.catalog.clone(),
+            provenance: Some(super::native_host::NativeHost::install(&state).unwrap()),
+            approval: None,
+            verified: true,
+        }));
+    let polled = started(&f.poll(Some('a')));
+    assert_eq!(
+        f.owner.store.neutral_execution(&polled).unwrap().status,
+        NeutralStatus::Running
+    );
+    let manual = || {
+        let state = state.clone();
+        let project = f.project.clone();
+        tokio::task::spawn_blocking(move || {
+            super::neutral_api::run_action(
+                &state,
+                &project,
+                NeutralAction::StartPrReview {
+                    pull_request: "https://github.com/octo-org/example/pull/1347".into(),
+                    binding: Some("pr-review-binding".into()),
+                },
+                Some(super::NativeCaller::Owner),
+            )
+        })
+    };
+    let NeutralReply::Inspection(first) = manual().await.unwrap().unwrap() else {
+        panic!("expected inspection")
+    };
+    assert_eq!(first["snapshot"]["run"]["id"], polled);
+    let terminal = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let changed = f.owner.neutral_effect_updates.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let current = f.owner.store.neutral_execution(&polled).unwrap();
+            if current.status != NeutralStatus::Running {
+                break current;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .expect("loopback review completes");
+    assert_eq!(
+        terminal.status,
+        NeutralStatus::Completed {
+            outcome: "published".into()
+        }
+    );
+    let NeutralReply::Inspection(replay) = manual().await.unwrap().unwrap() else {
+        panic!("expected inspection")
+    };
+    assert_eq!(replay["snapshot"]["run"]["id"], polled);
+    assert_eq!(
+        f.poll(None),
+        Vec::<crate::workflows::trigger::TriggerAdmission>::new()
+    );
+    assert_eq!(f.runs(), [polled]);
+    assert_eq!(f.github.review_posts(), ["a".repeat(40)]);
+    assert_eq!(
+        requests
+            .lock()
+            .iter()
+            .filter(|(method, endpoint)| method == "POST" && endpoint == "pulls/1347/reviews")
+            .count(),
+        1
+    );
+    server.abort();
+    let _ = server.await;
 }

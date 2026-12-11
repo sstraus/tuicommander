@@ -75,6 +75,7 @@ function mount(host: "desktop" | "mobile") {
 				}),
 			awaiting: (value: boolean) =>
 				terminalsStore.update(id, {
+					sessionActivity: value ? "question" : "idle",
 					awaitingInput: value ? "question" : null,
 					questionText: value ? "Approve command?" : null,
 				}),

@@ -15,7 +15,7 @@ import { type RepoDefaults, repoDefaultsStore } from "../stores/repoDefaults";
 import { type RepoSettings, repoSettingsStore } from "../stores/repoSettings";
 import { repositoriesStore } from "../stores/repositories";
 import { statusBarTicker } from "../stores/statusBarTicker";
-import type { AwaitingInputType } from "../stores/terminals";
+import type { TerminalData } from "../stores/terminals";
 import { terminalsStore } from "../stores/terminals";
 import { uiStore } from "../stores/ui";
 import { updaterStore } from "../stores/updater";
@@ -96,7 +96,7 @@ const simulator = {
 	},
 
 	/** Simulate a terminal awaiting input (shows ? icon on branch) */
-	question(options?: { type?: AwaitingInputType; clear?: boolean }): void {
+	question(options?: { type?: TerminalData["awaitingInput"]; clear?: boolean }): void {
 		const { branch } = ensureRepo();
 		const active = repositoriesStore.getActive();
 		if (!active) return;
@@ -109,11 +109,11 @@ const simulator = {
 
 		const termId = branchState.terminals[0];
 		if (options?.clear) {
-			terminalsStore.clearAwaitingInput(termId);
+			terminalsStore.update(termId, { awaitingInput: null, sessionActivity: "idle" });
 			console.log(`[tuic] Cleared awaitingInput on terminal ${termId}`);
 		} else {
 			const type = options?.type ?? "question";
-			terminalsStore.setAwaitingInput(termId, type);
+			terminalsStore.update(termId, { awaitingInput: type, sessionActivity: type ?? "idle" });
 			console.log(`[tuic] Set awaitingInput="${type}" on terminal ${termId} (branch: ${branch})`);
 		}
 	},

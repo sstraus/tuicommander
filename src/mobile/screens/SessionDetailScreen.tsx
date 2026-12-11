@@ -22,10 +22,10 @@ import { SuggestChips } from "../components/SuggestChips";
 import type { ComposerInputKey } from "../components/syncGuards";
 import { TerminalKeybar } from "../components/TerminalKeybar";
 import { useSessionChatView } from "../components/useSessionChatView";
-
 import { getAgentCommands } from "../config/agentCommands";
 import { useMobileVoice } from "../useMobileVoice";
 import type { ChoicePrompt, SessionInfo, SessionState } from "../useSessions";
+import { SESSION_STATUS_LABELS } from "../utils/deriveStatus";
 import { formatRetryCountdown } from "../utils/formatRetryCountdown";
 import { detectOutputLinks } from "../utils/outputLinks";
 import { isKnownAgentType } from "../utils/sessionKind";
@@ -166,18 +166,7 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 		() => props.session.session_id,
 		() => !!agentType() && props.sessionExists && !browserDictating(),
 	);
-	const statusText = () =>
-		({
-			idle: "Idle",
-			busy: "Working",
-			background: "Background",
-			"sub-tasks": "Sub-tasks",
-			question: "Input",
-			stalled: "Stalled",
-			error: "Error",
-			"rate-limited": "Rate limited",
-			unseen: "Finished",
-		})[status()];
+	const statusText = () => SESSION_STATUS_LABELS[status()];
 	const hasCommands = () => {
 		const commands = getAgentCommands(agentType());
 		return commands.commands.length > 0 || !!commands.models?.length || !!commands.permissionToggleSeq;

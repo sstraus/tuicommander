@@ -178,7 +178,10 @@ export const FloatingTerminal: Component = () => {
 	const activity = () => terminalActivityOf(tabId);
 	const isBusy = () => isWorkingActivity(activity());
 	const shellState = () => terminal()?.shellState;
-	const awaitingInput = () => terminal()?.awaitingInput;
+	const awaitingInput = () => {
+		const value = activity();
+		return value === "question" || value === "error" ? value : null;
+	};
 
 	const statusColor = () => {
 		if (awaitingInput()) return "var(--warning, #d29922)";

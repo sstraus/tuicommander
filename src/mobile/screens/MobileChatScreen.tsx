@@ -2,19 +2,22 @@ import { createEffect, createSignal, For, onMount, Show } from "solid-js";
 import { Composer } from "../../components/AIChatPanel/Composer";
 import { chatErrorView } from "../../components/AIChatPanel/chatError";
 import { aiChatDraft } from "../../components/AIChatPanel/draft";
-import { Interactions } from "../../components/AIChatPanel/Interactions";
+import { Interactions, InterventionReceipts, LinkedRequestStatus } from "../../components/AIChatPanel/Interactions";
 import { conversationLabel, SessionSettingsDialog } from "../../components/AIChatPanel/SessionControls";
+import { SetupChecklist } from "../../components/AIChatPanel/SetupChecklist";
 import { Transcript } from "../../components/AIChatPanel/Transcript";
 import { type AcpChat, createAcpChat } from "../../components/AIChatPanel/useAcpChat";
 import { Button } from "../../components/ui";
 import { ContentRenderer } from "../../components/ui/ContentRenderer";
 import { Select } from "../../components/ui/Select";
+import { acpStore } from "../../stores/acp";
 import { acpTranscript } from "../../stores/acpTranscript";
 import { appLogger } from "../../stores/appLogger";
 import { registerModal } from "../../stores/modalStack";
 import { settingsStore } from "../../stores/settings";
 import type { AcpHostRequestId } from "../../types/acp";
 import { writeClipboard } from "../../utils/clipboard";
+import { resolveFileLink } from "../../utils/openFileLink";
 import { mobileChatReadingStyle } from "../mobileFontSize";
 import styles from "./MobileChatScreen.module.css";
 
@@ -22,9 +25,11 @@ export function MobileChatScreen(props: {
 	retainChat?: (create: (active: () => boolean) => AcpChat) => AcpChat;
 	recoveryRevision?: number;
 	onOpenFile?: (candidate: string, cwd: string) => void;
+	onOpenTerminal?: (id: string) => boolean;
 }) {
 	const linkedRepository = new URLSearchParams(location.search).get("repo");
 	const linkedSession = new URLSearchParams(location.search).get("session");
+	const linkedRequest = new URLSearchParams(location.search).get("request");
 	const [tableDocument, setTableDocument] = createSignal<string | null>(null);
 	const [sharedFileError, setSharedFileError] = createSignal<string | null>(null);
 	const [linkError, setLinkError] = createSignal<string | null>(null);
@@ -34,6 +39,23 @@ export function MobileChatScreen(props: {
 	const chat = props.retainChat ? props.retainChat(createChat) : createChat(() => true);
 	const answering = new Set<AcpHostRequestId>();
 	let linkHandled = false;
+	const [linkOpened, setLinkOpened] = createSignal(false);
+	const focusRequest = () => (chat.sessionId() === linkedSession ? (linkedRequest ?? undefined) : undefined);
+	const answeredRequest = () => {
+		const request = focusRequest();
+		const connection = chat.connectionId();
+		return connection && request ? acpStore.answeredRequest(connection, request) : undefined;
+	};
+	const requestMissing = () => {
+		if (!linkedRequest || !linkOpened()) return false;
+		if (chat.sessionId() !== linkedSession) return chat.phase() === "failed";
+		if (answeredRequest() || chat.interactions().some((interaction) => interaction.requestId === linkedRequest))
+			return false;
+		if (chat.phase() === "failed") return true;
+		const id = chat.connectionId();
+		const snapshot = id ? acpStore.connection(id) : null;
+		return !!id && !!snapshot && acpStore.cursor(id) >= snapshot.latestSequence;
+	};
 	const [settingsReady, setSettingsReady] = createSignal(false);
 	createEffect(() => {
 		props.recoveryRevision;
@@ -47,7 +69,8 @@ export function MobileChatScreen(props: {
 		if (linkHandled || !linkedSession) return;
 		if (chat.phase() === "unconfigured" || chat.phase() === "starting") return;
 		linkHandled = true;
-		if (chat.sessionId() !== linkedSession) void chat.selectSession(linkedSession);
+		if (linkedRequest) void chat.selectLinkedSession(linkedSession).finally(() => setLinkOpened(true));
+		else if (chat.sessionId() !== linkedSession) void chat.selectSession(linkedSession);
 	});
 
 	onMount(() => {
@@ -185,6 +208,7 @@ export function MobileChatScreen(props: {
 			<div class={styles.reading} data-mobile-reading style={mobileChatReadingStyle()}>
 				<Transcript
 					mobile
+					conversationId={chat.sessionId()}
 					entries={chat.entries}
 					reasoning={chat.reasoning}
 					messageActions={chat.messageActions}
@@ -194,13 +218,24 @@ export function MobileChatScreen(props: {
 					busyLabel={chat.workingLabel?.()}
 					retry={chat.retry}
 					onOpenFile={openFile}
+					resultFileWorkspaceRoot={chat.root() ?? undefined}
 					observeToolDuration={false}
 					onOpenTable={setTableDocument}
 					onSuggestion={(text) => void chat.send(text)}
+					suggestionReceipt={chat.suggestedReply}
+					chooseSuggestion={
+						chat.chooseSuggestedReply && ((offer, text) => chat.chooseSuggestedReply(offer, text, "phone"))
+					}
 					onQuote={(quoted) => {
 						const session = chat.sessionId();
 						if (session) aiChatDraft.insertReference(session, quoted);
 					}}
+					setup={
+						settingsReady() &&
+						!acpTranscript.hasSuccessfulReply() && (
+							<SetupChecklist active executable={settingsStore.state.egoExecutable.trim()} />
+						)
+					}
 					emptyMessage={
 						!settingsReady()
 							? "Chat settings are unavailable. Waiting for the server…"
@@ -209,20 +244,43 @@ export function MobileChatScreen(props: {
 								: "Ask ego about any repository."
 					}
 				>
+					<LinkedRequestStatus receipt={answeredRequest()} unavailable={requestMissing()} />
+					<InterventionReceipts
+						receipts={(() => {
+							const connection = chat.connectionId();
+							const session = chat.sessionId();
+							return connection && session ? acpStore.interventionReceipts(connection, session) : [];
+						})()}
+						except={focusRequest()}
+					/>
 					<Interactions
+						focusRequestId={focusRequest()}
+						interventionWasOpened={(id) => chat.interventionsOpened?.().has(id) ?? false}
+						onInterventionOpened={chat.markInterventionOpened}
+						onOpenIntervention={async ({ kind, target }) => {
+							if (kind === "terminal") return props.onOpenTerminal?.(target) ?? false;
+							const root = chat.root();
+							if (!root || !props.onOpenFile || !(await resolveFileLink(root, target))) return false;
+							openFile(target);
+							return true;
+						}}
 						interactions={chat.interactions}
 						onPermission={(requestId, optionId) =>
-							void answerOnce(requestId, () => chat.answerPermission(requestId, optionId))
+							void answerOnce(requestId, () => chat.answerPermission(requestId, optionId, "phone"))
 						}
-						onPermissionDismissed={(requestId) => void answerOnce(requestId, () => chat.cancelPermission(requestId))}
+						onPermissionDismissed={(requestId) =>
+							void answerOnce(requestId, () => chat.cancelPermission(requestId, "phone"))
+						}
 						onElicitationAccepted={(requestId, content) =>
-							void answerOnce(requestId, () => chat.answerElicitation(requestId, { action: "accept", content }))
+							void answerOnce(requestId, () =>
+								chat.answerElicitation(requestId, { action: "accept", content }, "phone"),
+							)
 						}
 						onElicitationDeclined={(requestId) =>
-							void answerOnce(requestId, () => chat.answerElicitation(requestId, { action: "decline" }))
+							void answerOnce(requestId, () => chat.answerElicitation(requestId, { action: "decline" }, "phone"))
 						}
 						onElicitationCancelled={(requestId) =>
-							void answerOnce(requestId, () => chat.answerElicitation(requestId, { action: "cancel" }))
+							void answerOnce(requestId, () => chat.answerElicitation(requestId, { action: "cancel" }, "phone"))
 						}
 					/>
 				</Transcript>

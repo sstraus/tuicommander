@@ -71,9 +71,6 @@ describe("mcpPopupStore", () => {
 		mockRepoSettingsState.settings = {};
 		mockRepoSettingsState.localConfigs = {};
 
-		vi.doMock("@tauri-apps/api/core", () => ({
-			invoke: mockInvoke,
-		}));
 		vi.doMock("@tauri-apps/api/event", () => ({
 			listen: mockListen,
 		}));

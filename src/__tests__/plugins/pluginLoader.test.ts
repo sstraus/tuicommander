@@ -345,7 +345,12 @@ it("replays awaiting and agent type when reloading into an open question", async
 		cwd: "/repo",
 		awaitingInput: null,
 	});
-	terminalsStore.update(id, { shellState: "idle", awaitingInput: "question", awaitingInputConfident: true });
+	terminalsStore.update(id, {
+		shellState: "idle",
+		awaitingInput: "question",
+		sessionActivity: "question",
+		awaitingInputConfident: true,
+	});
 	replayActiveAgents(terminalsStore);
 	expect(pluginRegistry.dispatchStructuredEvent).toHaveBeenCalledWith(
 		"shell-state",

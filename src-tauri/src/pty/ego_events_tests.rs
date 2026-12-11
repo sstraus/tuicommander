@@ -433,6 +433,59 @@ fn ego_readiness(state: &AppState, sid: &str) -> (String, String, bool) {
     )
 }
 
+/// Catches: a foreign settings-hook prompt reopens an idle ego composer and parks queued input.
+#[cfg(unix)]
+#[test]
+fn ego_pty_readiness_ignores_side_channel_prompt() {
+    let sid = "ego-foreign-hook";
+    let (state, silence, mut processor) = ego_turn_session(sid);
+    let capture = crate::pty_capture::decode_capture(include_bytes!(
+        "../fixtures/agent_prompts/ego-hook-reopen-3404.tcap"
+    ))
+    .unwrap();
+    let ready = ("idle".into(), "idle".into(), true);
+    let mut saw_hook = false;
+    for record in capture.records {
+        if record.direction != crate::pty_capture::CaptureDirection::Output {
+            continue;
+        }
+        let chunk = String::from_utf8_lossy(&record.data);
+        if chunk == "\x1b]7770;state=prompt\x1b\\" {
+            assert_eq!(ego_readiness(&state, sid), ready, "native turn ended");
+            processor.process_hook_frames(&chunk, &silence, sid, &state);
+            assert_eq!(
+                ego_readiness(&state, sid),
+                ready,
+                "foreign hook was ignored"
+            );
+            saw_hook = true;
+            break;
+        }
+        processor.process_chunk(&chunk, &silence, sid, &state);
+    }
+    assert!(saw_hook, "capture must reach the foreign prompt hook");
+
+    feed_ego(
+        &mut processor,
+        &state,
+        &silence,
+        sid,
+        &[
+            (None, "session_start", None),
+            (Some("busy"), "turn_start", Some("t2")),
+        ],
+    );
+    assert_eq!(
+        ego_readiness(&state, sid),
+        ("busy".into(), "working".into(), false),
+    );
+    processor.process_hook_frames("\x1b]7770;state=idle\x1b\\", &silence, sid, &state);
+    assert_eq!(
+        ego_readiness(&state, sid),
+        ("busy".into(), "working".into(), false),
+    );
+}
+
 /// Catches: a turn that ends while ego still owns a detached exec held busy,
 /// so `session submit` answers agent_not_ready and queued mail never drains
 /// (t-1065, 2026-11-14); a coarse busy outside a turn (composer re-entry)

@@ -2,6 +2,7 @@ pub use crate::agy_dialog::parse_agy_dialog;
 pub use crate::ego_question::{
     parse_ego_approval, parse_ego_free_text_question, parse_ego_question,
 };
+use crate::reply_grammar::ReplyGrammar;
 use serde::Serialize;
 
 fn expand_tilde(path: &str) -> String {
@@ -1639,22 +1640,6 @@ fn parse_plan_file(clean: &str) -> Option<ParsedEvent> {
     None
 }
 
-/// Regex matching any CSI escape sequence (SGR colors, cursor movement, erase,
-/// Bullet glyphs an agent may prefix the first line of an assistant message
-/// with, before a column-0 protocol token (`intent:` / `suggest:`). Ink-hosted
-/// agents (Claude Code) decorate with ● U+25CF / ⏺ U+23FA; Codex uses
-/// • U+2022 / ◦ U+25E6. Single source of truth for the four token anchors below
-/// — they MUST stay in sync, and they drifted once: the Codex bullet was known
-/// to the spinner detector (`CODEX_BULLET_RE`) but not to these token regexes,
-/// so a Codex-emitted `• intent:` / `• suggest:` (first message line) never
-/// parsed. Char-class body only (no surrounding `[ ]`) so callers write `[{…}]`.
-const AGENT_LINE_BULLETS: &str = r"\x{25CF}\x{23FA}\x{2022}\x{25E6}";
-
-/// The same glyph set as [`AGENT_LINE_BULLETS`], for the one anchor that tests
-/// leading characters directly instead of through a regex (`dewrap_suggest_keyword`).
-/// Kept in sync by `agent_line_bullet_chars_match_the_regex_class`.
-const AGENT_LINE_BULLET_CHARS: [char; 4] = ['\u{25CF}', '\u{23FA}', '\u{2022}', '\u{25E6}'];
-
 /// The ack sentence (`TUICommander v1.7.7 is connected.`) and its trailing gap,
 /// allowed between the bullet and an `intent:` token. Char-class-free body so
 /// callers wrap it themselves: `(?:{a})?` to skip it, `({a})?` to keep it.
@@ -1671,7 +1656,7 @@ const ACK_SENTENCE_PREFIX: &str = r"TUICommander[\t ]+v[0-9][^\s]*[\t ]+is[\t ]+
 /// Remove `suggest:` plain-prefix tokens from a rendered row before it is
 /// served to PWA/REST clients. Intent text stays visible for client-side tinting.
 ///
-/// Built from the same [`AGENT_LINE_BULLETS`] and [`ACK_SENTENCE_PREFIX`] the
+/// Built from the shared bullet set and [`ACK_SENTENCE_PREFIX`] the
 /// parser anchors on, because the two had already drifted apart: `state.rs`
 /// carried its own copy knowing only the two Ink bullets, so every Codex
 /// `• suggest: [ … ]` was parsed by TUIC and then shown to the user anyway.
@@ -1685,7 +1670,7 @@ pub fn strip_plain_prefix_tokens(text: &str) -> std::borrow::Cow<'_, str> {
     lazy_static::lazy_static! {
         static ref PLAIN_PREFIX_RE: regex::Regex = regex::Regex::new(&format!(
             r"(?m)^[\t ]*(?:[{b}][\t ]+)?({a})?suggest:[\t ]+.*$",
-            b = AGENT_LINE_BULLETS,
+            b = ReplyGrammar::shared().bullets,
             a = ACK_SENTENCE_PREFIX
         ))
         .unwrap();
@@ -1736,32 +1721,17 @@ pub enum StructuredTokenAnchor {
     Suggest,
 }
 
-/// One marker grammar for backend capture and frontend row styling. Keep the
-/// data file portable between Rust regex and JavaScript RegExp.
-fn intent_anchor_pattern() -> &'static str {
-    lazy_static::lazy_static! {
-        static ref PATTERNS: serde_json::Value =
-            serde_json::from_str(include_str!("intent_marker.json")).expect("intent marker grammar");
-    }
-    PATTERNS["anchor"].as_str().expect("intent anchor")
-}
-
-lazy_static::lazy_static! {
-    static ref INTENT_ANCHOR_RE: regex::Regex =
-        regex::Regex::new(intent_anchor_pattern()).expect("intent anchor regex");
-}
-
 /// Identify a structured token at the start of a logical terminal line.
 /// Keep this shared with the parser grammar so grid filtering accepts exactly
 /// the same optional agent bullets as the authoritative token regexes.
 pub fn structured_token_anchor(clean: &str) -> Option<StructuredTokenAnchor> {
-    if INTENT_ANCHOR_RE.is_match(clean) {
+    if ReplyGrammar::shared().intent_anchor.is_match(clean) {
         return Some(StructuredTokenAnchor::Intent);
     }
     lazy_static::lazy_static! {
         static ref SUGGEST_ANCHOR_RE: regex::Regex = regex::Regex::new(&format!(
             r"^[\t ]*(?:[{b}][\t ]+)?suggest:",
-            b = AGENT_LINE_BULLETS,
+            b = ReplyGrammar::shared().bullets,
         )).unwrap();
     }
     SUGGEST_ANCHOR_RE
@@ -1776,37 +1746,16 @@ pub fn parse_intent(clean: &str, agent_active: bool) -> Option<ParsedEvent> {
     if !agent_active || !clean.contains("intent:") {
         return None;
     }
-    lazy_static::lazy_static! {
-        static ref INTENT_PLAIN_RE: regex::Regex = regex::Regex::new(&format!(
-            r"(?m){}[\t ]+(.+)$", intent_anchor_pattern()
-        )).unwrap();
-    }
-
     // The token is a single logical line, but the agent that wrote it wraps its
     // own output: rejoin the continuation rows before the single-row regex runs.
     let dewrapped = dewrap_intent_continuation(clean);
 
-    let raw_match = INTENT_PLAIN_RE
+    let raw_match = ReplyGrammar::shared()
+        .intent_line
         .captures(dewrapped.as_ref())
         .map(|caps| caps[1].trim().to_string());
 
-    build_intent_event(raw_match, &INTENT_TITLE_RE)
-}
-
-lazy_static::lazy_static! {
-    /// The shared answer boundary recovers a missing marker newline.
-    static ref INTENT_ANSWER_RE: regex::Regex = {
-        let grammar: serde_json::Value =
-            serde_json::from_str(include_str!("intent_marker.json")).expect("intent marker grammar");
-        regex::Regex::new(grammar["answer"].as_str().expect("intent answer grammar")).unwrap()
-    };
-    /// The shared title closure also bounds frontend tinting. Trailing prose
-    /// is not part of the token; earlier parenthesized asides stay in the body.
-    static ref INTENT_TITLE_RE: regex::Regex = {
-        let grammar: serde_json::Value =
-            serde_json::from_str(include_str!("intent_marker.json")).expect("intent marker grammar");
-        regex::Regex::new(grammar["title"].as_str().expect("intent title grammar")).unwrap()
-    };
+    build_intent_event(raw_match, &ReplyGrammar::shared().intent_title)
 }
 
 /// Keep pathological narrow-pane output bounded while allowing long intents.
@@ -1816,7 +1765,7 @@ pub const MAX_INTENT_CANDIDATE_CHARS: usize = 2048;
 /// Rejoin an `intent:` token that the agent hard-wrapped across physical rows.
 ///
 /// `suggest:` is bounded by its closing `]` and gets three dewrap passes;
-/// `intent:` has no terminator at all, so [`INTENT_PLAIN_RE`]'s `$` simply cuts
+/// `intent:` has no terminator at all, so the intent regex's `$` simply cuts
 /// the token at the wrap. The loss is not cosmetic — the `(title)` rides at the
 /// END of the token, so the wrapped case drops precisely the tab title the
 /// event exists to set.
@@ -1893,7 +1842,9 @@ pub fn dewrap_intent_continuation_with_rows<'a>(
 
 /// True when the last group is closed, with no unfinished later title.
 pub fn intent_row_is_complete(row: &str) -> bool {
-    INTENT_TITLE_RE.is_match(intent_before_answer(row.trim_end()))
+    ReplyGrammar::shared()
+        .intent_title
+        .is_match(intent_before_answer(row.trim_end()))
 }
 
 /// True when the row is the wrapped tail of the `intent:` row above it.
@@ -1908,7 +1859,7 @@ fn is_intent_continuation_row(row: &str) -> bool {
         // A blank row ends the paragraph, and with it the token.
         return false;
     };
-    if structured_token_anchor(row).is_some() || AGENT_LINE_BULLET_CHARS.contains(&first) {
+    if structured_token_anchor(row).is_some() || ReplyGrammar::shared().bullets.contains(first) {
         return false;
     }
     // A prompt glyph or box drawing opens chrome, never agent prose.
@@ -1920,11 +1871,15 @@ fn is_intent_continuation_row(row: &str) -> bool {
 
 /// Bound metadata before choosing its title; answer parentheses are prose.
 fn intent_before_answer(raw: &str) -> &str {
-    INTENT_ANSWER_RE
+    ReplyGrammar::shared()
+        .intent_answer
         .captures(raw)
         .and_then(|capture| {
             let prefix = raw[..capture.get(1)?.start()].trim_end();
-            INTENT_TITLE_RE.is_match(prefix).then_some(prefix)
+            ReplyGrammar::shared()
+                .intent_title
+                .is_match(prefix)
+                .then_some(prefix)
         })
         .unwrap_or(raw)
 }
@@ -1961,25 +1916,6 @@ fn build_intent_event(raw_match: Option<String>, title_re: &regex::Regex) -> Opt
     })
 }
 
-lazy_static::lazy_static! {
-    /// Bracketed suggest token, anchored at column 0 (optional leading
-    /// whitespace and a bullet glyph — see AGENT_LINE_BULLETS). Two constraints
-    /// make a false capture impossible:
-    ///   1. the capture excludes `\r`/`\n`, so it matches a single logical row,
-    ///   2. the content contains NO nested `[`/`]`.
-    /// A token wider than the terminal wraps across physical rows; that case is
-    /// rejoined upstream by [`dewrap_suggest_brackets`] (bounded by the closing
-    /// `]`, a small row window, and the same nested-bracket rejection) before
-    /// this regex runs. A mermaid edge (`EP["…"] -->|x|`) or markdown table
-    /// still fails to match — it lacks the column-0 `suggest: [` anchor or
-    /// carries a nested `[`. Capture group 1 is the item list.
-    static ref SUGGEST_RE: regex::Regex = regex::Regex::new(&format!(
-        r"(?m)^[\t ]*(?:[{b}][\t ]+)?suggest:[\t ]*\[([^\[\]\r\n]*)\]",
-        b = AGENT_LINE_BULLETS
-    ))
-    .unwrap();
-}
-
 /// Detect suggested follow-up actions: `suggest: [ A | B | C ]` at column 0.
 /// The whole token lives on one bounded logical line and its bracketed content
 /// holds no nested brackets, so stray pipes/brackets in surrounding output
@@ -2007,7 +1943,7 @@ fn parse_suggest_with_line(clean: &str, agent_active: bool) -> Option<(ParsedEve
     // Pass 3: the bracketed list itself wrapped across physical rows because the
     // token is wider than the terminal (e.g. a ~78-col `suggest: [ … ]` on a
     // 76-col window). Rejoin the newlines inside the latest `[ … ]` so the
-    // single-row SUGGEST_RE can match. Bounded by the closing `]`, a small row
+    // single-row suggestion regex can match. Bounded by the closing `]`, a small row
     // window, and nested-bracket rejection so surrounding output is never
     // absorbed.
     let bracket_cow = dewrap_suggest_brackets(content_cow.as_ref());
@@ -2018,21 +1954,20 @@ fn parse_suggest_with_line(clean: &str, agent_active: bool) -> Option<(ParsedEve
     // A full-screen repaint can include completed turns above the current
     // response. The lowest complete marker is the latest choice list; choosing
     // the first would republish consumed suggestions when Claude redraws history.
-    let caps = SUGGEST_RE.captures_iter(clean).last()?;
-    let items: Vec<String> = caps[1]
-        .split('|')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    // Protocol: 2–4 short actions (spec says exactly 3; the overlay binds number
-    // keys 1–4). Reject anything outside that range.
-    if items.len() < 2 || items.len() > 4 {
-        return None;
-    }
+    let caps = ReplyGrammar::shared()
+        .terminal_suggest
+        .captures_iter(clean)
+        .last()?;
+    let items = ReplyGrammar::suggestion_items(&caps[1])?;
 
     // Canonical, normalized form for callers that need the matched token text.
     let canonical_line = format!("suggest: [ {} ]", items.join(" | "));
-    Some((ParsedEvent::Suggest { items }, canonical_line))
+    Some((
+        ParsedEvent::Suggest {
+            items: items.into_iter().map(str::to_owned).collect(),
+        },
+        canonical_line,
+    ))
 }
 
 /// Rejoin a `suggest:` line when the terminal is so narrow that the keyword
@@ -2060,7 +1995,7 @@ fn dewrap_suggest_content(text: &str) -> std::borrow::Cow<'_, str> {
         // narrowest real Codex shape.
         static ref SUGGEST_TRAILING_RE: regex::Regex = regex::Regex::new(&format!(
             r"(?m)^([\t ]*(?:[{b}][\t ]+)?suggest:[\t ]*)[ \t]*\n",
-            b = AGENT_LINE_BULLETS
+            b = ReplyGrammar::shared().bullets
         ))
         .unwrap();
     }
@@ -2078,7 +2013,7 @@ fn dewrap_suggest_content(text: &str) -> std::borrow::Cow<'_, str> {
 pub(crate) const MAX_WRAP_ROWS: usize = 4;
 
 /// Rejoin a `suggest: [ … ]` token whose bracketed content wrapped across
-/// physical terminal rows. The single-row [`SUGGEST_RE`] cannot match once the
+/// physical terminal rows. The single-row suggestion regex cannot match once the
 /// VT buffer has split the list with `\n` (a token wider than the terminal,
 /// e.g. ~78 cols of items on a 76-col window), so the overlay never fires.
 /// We reconstruct the logical line by collapsing newlines (and the horizontal
@@ -2105,7 +2040,7 @@ fn dewrap_suggest_brackets(text: &str) -> std::borrow::Cow<'_, str> {
         // Column-0 `suggest:` anchor up to and including the opening `[`.
         static ref SUGGEST_OPEN_RE: regex::Regex = regex::Regex::new(&format!(
             r"(?m)^[\t ]*(?:[{b}][\t ]+)?suggest:[\t ]*\[",
-            b = AGENT_LINE_BULLETS
+            b = ReplyGrammar::shared().bullets
         ))
         .unwrap();
         // A newline plus the horizontal whitespace surrounding it.
@@ -2207,7 +2142,7 @@ fn dewrap_suggest_keyword(text: &str) -> std::borrow::Cow<'_, str> {
             let leading = &src[line_start..idx];
             let leading_ok = leading
                 .chars()
-                .all(|c| c == ' ' || c == '\t' || AGENT_LINE_BULLET_CHARS.contains(&c));
+                .all(|c| c == ' ' || c == '\t' || ReplyGrammar::shared().bullets.contains(c));
             if !leading_ok {
                 continue;
             }
@@ -5984,9 +5919,9 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
     fn test_dewrap_accepts_every_agent_bullet_as_leading() {
         // Same drift as the token regexes had: this leading check knew only the
         // Ink bullets, so a wrapped Codex `• sugg\nest:` stayed broken and the
-        // suggest never parsed. Every glyph in AGENT_LINE_BULLET_CHARS must
+        // suggest never parsed. Every reply bullet must
         // anchor the dewrap.
-        for bullet in super::AGENT_LINE_BULLET_CHARS {
+        for bullet in ['●', '⏺', '•', '◦'] {
             let input = format!("{bullet} sugges\nt: A | B");
             assert_eq!(
                 super::dewrap_suggest_keyword(&input).as_ref(),
@@ -6082,25 +6017,6 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
             input,
             "non-bullet, non-whitespace leading text must not dewrap"
         );
-    }
-
-    #[test]
-    fn agent_line_bullet_chars_match_the_regex_class() {
-        // The char array and the regex char-class body are two spellings of one
-        // glyph set; drift between them is exactly the bug story 458-4d7b fixed.
-        let class = regex::Regex::new(&format!(r"^[{}]$", super::AGENT_LINE_BULLETS)).unwrap();
-        for bullet in super::AGENT_LINE_BULLET_CHARS {
-            assert!(
-                class.is_match(&bullet.to_string()),
-                "{bullet:?} is in AGENT_LINE_BULLET_CHARS but not in AGENT_LINE_BULLETS"
-            );
-        }
-        for other in ['\u{25CB}', '\u{2234}', '-', '*'] {
-            assert!(
-                !class.is_match(&other.to_string()),
-                "{other:?} must not be treated as an agent line bullet"
-            );
-        }
     }
 
     #[test]

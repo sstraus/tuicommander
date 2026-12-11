@@ -15,6 +15,13 @@ PID still has no identity. Foreground/root ownership and composer readiness
 checks remain unchanged. This fallback does not recover a missing executable
 path when only that path, rather than the process name, identifies the agent.
 
+## Desktop question actions
+
+The desktop snapshot applier treats either `awaiting_input: true` or `agent_state:
+"awaiting_input"` as a question, matching the backend activity classifier. The
+next snapshot with neither signal clears the question fields. Backend errors
+still take precedence over questions for the status indicator.
+
 ## The bottom zone is not agent output — never parse it
 
 Below an agent's input box sits a status line **the user configures**: a Claude
@@ -96,6 +103,33 @@ rechecking. Agent sessions and ambiguous inputs still use the full projection.
   the snapshot. The raw `shell-state` event and the `get_shell_state` remount
   sync write `shellState` only for terminals that run no agent.
 
+## Startup confirmations
+
+Claude and Codex startup confirmations use the same Rust PTY question pipeline
+as native requests. Recognition requires an active matching agent, a live
+selected answer, the startup question, and its bottom confirmation footer.
+Claude workspace trust, additional-directory trust, and external-import
+confirmations and Codex Folder access and Hooks need review set `awaiting_input`; the sidebar and
+Activity Dashboard consume that session snapshot. A ready composer clears only
+the startup question that this owner recorded, through the guarded native
+question-clear path. A later tool request is not cleared by startup recovery.
+
+The parsed question event and the managed parent's `state_change` mail carry
+`dialog_kind`: `workspace_trust`, `additional_directory_trust`, or
+`external_imports`, or `hook_trust`. Hook review requires its selected native
+answer and `enter confirm · esc skip` footer; it is never eligible for a managed
+automatic answer. A native blocked marker can arrive first without text; the
+later screen readout enriches that wait and notifies the parent with its kind.
+Selection and wrapping changes update the question text but do not send another
+typed notice for the same dialog kind. A later empty native report cannot erase
+the named dialog. A clear requires a changed screen, not a cursor/title-only
+chunk. The kind and guarded ownership come from the native readout, not from
+classifying arbitrary question prose.
+
+Recognition does not answer any dialog in a user-opened session. The existing
+managed-child first-run answer policy is unchanged. Attachment-directory launch
+grants are maintained separately from dialog recognition (3432-19c9).
+
 ## Agent state detection — capture before you theorise
 
 Working / idle / awaiting is decided from bytes an agent writes **once**, and
@@ -167,6 +201,8 @@ and report every commit that carries the trailer (orchestrator story pending; it
 | OSC 777 `notify` | agent's own desktop notification | unambiguous `needs your permission` / `approval required` wording only; Claude's generic `is waiting for your input` also follows an ordinary completed turn and never sets awaiting |
 | `Enter to select` footer | rendered screen | Ink dialogs, including hook-instrumented sessions through the full-screen presence recovery; the changed-row parser's heuristic copy is suppressed for hooked agents |
 
+Claude can emit a native request while an unsent composer draft still owns input. An OSC 7501 `blocked` report can arrive before both the preview and the permission hook. Hold either signal internally, but do not publish the question or card until the native answer controls are on screen. The draft preview is not an answer control. Ordinary native requests without a draft still do not need a screen match.
+
 Busy/idle evidence is ranked within one submitted-turn epoch. Lower-ranked
 evidence never closes a turn held busy by a protocol signal, and the same rule
 protects protocol-ranked awaiting state from the `question-cleared` screen
@@ -182,7 +218,28 @@ its coarse busy signal, so for ego its `agent-event` turn frames own busy and id
 once `session_start` is seen: `turn_start` is busy, `turn_end` is idle. A coarse
 busy outside a turn is owned work: `agent_state` stays idle at the ready composer
 while `background_work` stays true (Background badge, suspend safety); mail, submit
-and the queue reach the composer (#3064-3141, #3185-fa22).
+and the queue reach the composer (#3064-3141, #3185-fa22). Ego has no
+settings hook: coarse state posted to the hook side channel cannot change the
+lifecycle of a recognized ego terminal (#3404-5c9e). Native
+`compaction_start` and `compaction_end` frames hold foreground busy for the
+compaction operation. While that hold is active, coarse idle remains background
+metadata and cannot notify the parent that the agent stopped. The checkpoint
+turn inside compaction does not retire the hold: successor activation remains
+inside the same scope after that turn ends. `compaction_end` retires the hold
+and settles activity only if no native turn is open; session reset also clears
+it. Duplicate ends cannot settle activity again. These are additive producer
+events, not screen-text or
+ContextOverflow inference (#3434-eee8; ego #1467-39e5).
+
+`ego-compaction-entry-3434.pty` preserves a raw retained-output excerpt from a
+real native terminal on 2026-12-09: `turn_end` with `ContextOverflow`, then a
+Compacting row. Capture was off, so original chunk timings and geometry are
+unavailable. The replay supplies 63×160 test geometry explicitly and combines
+the recorded screen paint with version-1 lifecycle contract frames; it is not
+a claim of a timed TUICCAP replay. The producer's gated-provider PTY test checks
+the real emitter separately. Managed-child
+`ended_without_result` reports and reprompts wait until owned work clears and
+then use a fresh idle grace period (#3360-2a77).
 
 | Rank | What it knows | Recorded by |
 |---|---|---|
@@ -368,3 +425,7 @@ markers, then an open dialog while the session reported working. Recovery must
 use the last pending Question/UserInput event in a chunk, not the presence of
 any Question: a later clear supersedes it. Keep the column-0 footer anchor and
 the guards against an existing badge, choice prompt, or pending question.
+
+## Pi extension status ownership
+
+Pi 0.84.2 exposes modal promises, not native prompt-start/end events. The managed extension wraps the shared public UI context at session start and retracts each modal in finally. Tool callbacks cannot publish busy through an open modal. Session shutdown invalidates old owners before their late promises settle. Accepted idle must clear a wait even when both frames share one PTY read. Native API and geometry-preserving modal evidence live in the Pi fixtures.

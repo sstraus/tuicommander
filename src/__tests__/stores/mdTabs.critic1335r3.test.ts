@@ -1,17 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { testInScope } from "../helpers/store";
 
-const mockInvoke = vi.fn().mockResolvedValue(undefined);
-vi.mock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
-
 describe("mdTabsStore MCP id image <-> markdown lifecycle (critic round 3)", () => {
 	let store: typeof import("../../stores/mdTabs").mdTabsStore;
 	let repositoriesStore: typeof import("../../stores/repositories").repositoriesStore;
 
 	beforeEach(async () => {
 		vi.resetModules();
-		mockInvoke.mockReset().mockResolvedValue(undefined);
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		store = (await import("../../stores/mdTabs")).mdTabsStore;
 		repositoriesStore = (await import("../../stores/repositories")).repositoriesStore;
 		repositoriesStore._testSetHydrated(true);

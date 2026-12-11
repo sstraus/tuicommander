@@ -40,6 +40,8 @@ export interface AutomationListItem {
 	definition: AutomationDefinition;
 	next_run_ms: number | null;
 	last_status: RunStatus | null;
+	upcoming_run_ms?: number[];
+	last_run?: { id: string; status: RunStatus; at_ms: number; reason: string | null; channels: string[] } | null;
 	run_config_error?: string | null;
 }
 export interface SavedOutput {

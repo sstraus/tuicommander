@@ -1,21 +1,21 @@
 use crate::{AppState, MAX_CONCURRENT_SESSIONS};
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::Json;
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json};
+#[cfg(test)]
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use super::guards::{Authenticated, require_local_or_auth};
+use super::guards::CallerAuthority;
 use super::types::*;
 use super::{json_result, validate_repo_path};
 
 pub(super) async fn get_config(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     let config = state.config.read().clone();
@@ -65,26 +65,35 @@ pub(crate) fn confirmation_required() -> (StatusCode, Json<serde_json::Value>) {
 
 pub(super) async fn put_config(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(request): Json<crate::config::ConfigSaveRequest<crate::config::AppConfig>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     // The merge runs INSIDE the config write lock (commit_config_change) so a partial
     // body is applied to the config as it is at write time, not to a snapshot another
     // writer has already replaced. Blocking pool: the critical section does disk I/O.
-    let saved = {
-        let state = state.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::config::commit_config_save_unconfirmed(&state, request.base, request.config)
-        })
-        .await
-    };
+    // Once dispatched, the worker owns both persistence and application, even
+    // if the HTTP deadline or a client disconnect drops the response waiter.
+    let saved = tokio::task::spawn_blocking(move || {
+        let effects =
+            crate::config::commit_config_save_unconfirmed(&state, request.base, request.config)?;
+        if effects.tools_changed {
+            let _ = state.mcp.tools_changed.send(());
+        }
+        if effects.server_changed {
+            super::restart_after_server_settings_change(
+                &state,
+                "remote-access configuration changed over HTTP",
+            );
+        }
+        Ok::<(), String>(())
+    })
+    .await;
 
-    let effects = match saved {
-        Ok(Ok(effects)) => effects,
+    match saved {
+        Ok(Ok(())) => {}
         Ok(Err(e)) if e == crate::config::CONFIRMATION_REQUIRED => {
             return confirmation_required();
         }
@@ -103,28 +112,16 @@ pub(super) async fn put_config(
                 Json(serde_json::json!({"error": format!("config save task failed: {e}")})),
             );
         }
-    };
+    }
 
-    if effects.tools_changed {
-        let _ = state.mcp.tools_changed.send(());
-    }
-    // Parity with the IPC `save_config`: rebind the listener so the running process
-    // cannot keep serving a config the disk disagrees with.
-    if effects.server_changed {
-        super::restart_after_server_settings_change(
-            &state,
-            "remote-access configuration changed over HTTP",
-        );
-    }
     (StatusCode::OK, Json(serde_json::json!({"ok": true})))
 }
 
 pub(super) async fn hash_password_http(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(req): Json<HashPasswordRequest>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     // bcrypt at cost 12 is CPU-heavy (~300ms) — run it off the async runtime.
@@ -155,11 +152,10 @@ pub(super) async fn hash_password_http(
 /// it lives in memory and changes on every daemon restart, so a client re-reads
 /// it whenever it reconnects.
 pub(super) async fn get_session_token(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     let token = state.session_token.read().clone();
@@ -173,11 +169,10 @@ pub(super) async fn get_session_token(
 }
 
 pub(super) async fn rotate_session_token(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     // Blocking pool: the rotation takes the config write lock and touches disk.
@@ -199,12 +194,11 @@ pub(super) async fn get_notification_config() -> impl IntoResponse {
 }
 
 pub(super) async fn put_notification_config(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(request): Json<crate::config::ConfigSaveRequest<crate::config::NotificationConfig>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     match crate::config::save_notification_config(request.base, request.config) {
@@ -235,12 +229,11 @@ pub(super) async fn preview_config_defaults_http(
 }
 
 pub(super) async fn put_ui_prefs(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(request): Json<crate::config::ConfigSaveRequest<crate::config::UIPrefsConfig>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     match crate::config::save_ui_prefs(request.base, request.config) {
@@ -262,12 +255,11 @@ pub(super) async fn get_repo_settings() -> impl IntoResponse {
 }
 
 pub(super) async fn put_repo_settings(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(request): Json<crate::config::ConfigSaveRequest<crate::config::RepoSettingsMap>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     match crate::config::save_repo_settings(request.base, request.config) {
@@ -293,12 +285,11 @@ pub(super) async fn get_repositories() -> impl IntoResponse {
 }
 
 pub(super) async fn put_repositories(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(config): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     match crate::config::save_and_announce_repositories(&state, config) {
@@ -324,12 +315,11 @@ pub(super) struct RepairStaleTempRepositoriesBody {
 }
 
 pub(super) async fn post_repair_stale_temp_repositories(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(body): Json<RepairStaleTempRepositoriesBody>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     match crate::config::repair_stale_temp_repositories_request(body.paths) {
@@ -349,12 +339,11 @@ pub(super) async fn get_pane_layout() -> impl IntoResponse {
 }
 
 pub(super) async fn put_pane_layout(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(request): Json<crate::config::ConfigSaveRequest<serde_json::Value>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     match crate::config::save_pane_layout(request.base, request.config) {
@@ -370,11 +359,10 @@ pub(super) async fn put_pane_layout(
 }
 
 pub(super) async fn clear_caches(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     state.clear_caches();
@@ -382,12 +370,11 @@ pub(super) async fn clear_caches(
 }
 
 pub(super) async fn clear_repo_caches(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     if let Some(path) = body.get("path").and_then(|v| v.as_str()) {
@@ -407,12 +394,11 @@ pub(super) async fn get_prompt_library() -> impl IntoResponse {
 }
 
 pub(super) async fn put_prompt_library(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(request): Json<crate::config::ConfigSaveRequest<crate::config::PromptLibraryConfig>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     match crate::config::save_prompt_library(request.base, request.config) {
@@ -434,12 +420,11 @@ pub(super) async fn get_repo_defaults() -> impl IntoResponse {
 }
 
 pub(super) async fn put_repo_defaults(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(request): Json<crate::config::ConfigSaveRequest<crate::config::RepoDefaultsConfig>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     match crate::config::save_repo_defaults(request.base, request.config) {
@@ -473,11 +458,10 @@ pub(super) async fn get_scratchpad_path() -> axum::response::Response {
 
 pub(super) async fn put_notes(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(request): Json<crate::config::ConfigSaveRequest<serde_json::Value>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     match crate::config::save_notes(request.base, request.config) {
@@ -499,11 +483,10 @@ pub(super) async fn get_activity() -> impl IntoResponse {
 }
 
 pub(super) async fn put_activity(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(request): Json<crate::config::ConfigSaveRequest<serde_json::Value>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     match crate::config::save_activity(request.base, request.config) {
@@ -522,12 +505,11 @@ pub(super) async fn get_keybindings() -> impl IntoResponse {
 }
 
 pub(super) async fn put_keybindings(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(request): Json<crate::config::ConfigSaveRequest<serde_json::Value>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     match crate::config::save_keybindings(request.base, request.config) {
@@ -560,12 +542,11 @@ pub(super) async fn get_agents_config() -> impl IntoResponse {
 }
 
 pub(super) async fn put_agents_config(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(request): Json<crate::config::ConfigSaveRequest<crate::config::AgentsConfig>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     match crate::config::save_agents_config(request.base, request.config) {
@@ -589,12 +570,11 @@ pub(super) async fn get_agent_hook_state(Path(agent): Path<String>) -> impl Into
 }
 
 pub(super) async fn put_agent_hook_instrumentation(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Path(agent): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     let enabled = body
@@ -619,12 +599,11 @@ pub(super) async fn get_agent_native_status_signals(
 }
 
 pub(super) async fn put_agent_native_status_signals(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Path(agent): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp;
     }
     let Some(enabled) = body.get("enabled").and_then(serde_json::Value::as_bool) else {
@@ -669,11 +648,10 @@ pub(super) async fn get_mcp_status_http(State(state): State<Arc<AppState>>) -> i
 // ---------------------------------------------------------------------------
 
 pub(super) async fn get_remote_connections(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     match crate::remote_connection::RemoteConnectionStore::load(&state.data_dir) {
@@ -694,12 +672,11 @@ pub(super) async fn get_remote_connections(
 }
 
 pub(super) async fn put_remote_connection(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(request): Json<crate::remote_connection::RemoteConnectionSaveRequest>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     // Validate up front so a malformed request gets a precise 400 (the shared
@@ -724,12 +701,11 @@ pub(super) async fn put_remote_connection(
 }
 
 pub(super) async fn delete_remote_connection(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     // `stop_if_running(&id)` stood here and did nothing: the tunnel is keyed by
@@ -760,13 +736,12 @@ pub(super) async fn delete_remote_connection(
 /// answers this file gives about a stored secret are "exists" and a token
 /// exchanged against the daemon.
 pub(super) async fn put_remote_connection_password(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(body): Json<RemoteConnectionPasswordRequest>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     super::json_result(
@@ -777,13 +752,12 @@ pub(super) async fn put_remote_connection_password(
 /// Import the relay pairing bundle printed by `tuic-remote --relay-pair`, or
 /// forget the pairing when the body carries an empty string.
 pub(super) async fn put_remote_connection_relay_pairing(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(body): Json<super::types::RemoteConnectionRelayPairingRequest>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     super::json_result(crate::remote_connection::set_relay_pairing_with_refresh(
@@ -794,11 +768,10 @@ pub(super) async fn put_remote_connection_relay_pairing(
 }
 
 pub(super) async fn get_remote_connection_password_exists(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     super::json_result(crate::remote_connection::connection_password_exists(&id))
@@ -810,12 +783,11 @@ pub(super) async fn get_remote_connection_password_exists(
 /// so it answers 502 rather than 500, like every other call that leaves this
 /// machine. Which of the two happened is in the message.
 pub(super) async fn post_remote_connection_token(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Path(id): Path<String>,
     Json(body): Json<RemoteConnectionTokenRequest>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     super::upstream_json_result(
@@ -827,25 +799,23 @@ pub(super) async fn post_remote_connection_token(
 /// connect: status, and — only while connected — where it answers and with
 /// which token.
 pub(super) async fn get_remote_connection_statuses(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     // Guarded like a write, not like a read: the snapshot carries the daemon's
     // session token for every connected connection.
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     super::json_result(Ok::<_, String>(state.remote.snapshot()))
 }
 
 pub(super) async fn get_remote_update_preview(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     super::upstream_json_result(crate::remote_update::prepare(&state, &id).await)
@@ -859,13 +829,12 @@ pub(super) struct RemoteUpdateRequest {
 }
 
 pub(super) async fn post_remote_update(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(request): Json<RemoteUpdateRequest>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     super::upstream_json_result(
@@ -883,12 +852,11 @@ pub(super) async fn post_remote_update(
 /// rejected password, tunnel that never came up — answer 502, as every call that
 /// leaves this machine does.
 pub(super) async fn post_remote_connection_connect(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     super::upstream_json_result(crate::remote_runtime::connect(&state, &id).await)
@@ -897,12 +865,11 @@ pub(super) async fn post_remote_connection_connect(
 /// Take a remote connection down. Always succeeds: a connection that was never
 /// up is already where the caller wants it.
 pub(super) async fn delete_remote_connection_connect(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     crate::remote_runtime::teardown(&state, &id);
@@ -910,12 +877,11 @@ pub(super) async fn delete_remote_connection_connect(
 }
 
 pub(super) async fn post_remote_connection_install(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     super::upstream_json_result(
@@ -924,12 +890,11 @@ pub(super) async fn post_remote_connection_install(
 }
 
 pub(super) async fn delete_remote_connection_install(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     super::upstream_json_result(
@@ -939,17 +904,16 @@ pub(super) async fn delete_remote_connection_install(
 
 // --- Story 066: config / themes / notes / misc stateless parity (loopback router) ---
 //
-// Mutating / action handlers carry the same `require_local_or_auth` guard as the
+// Mutating / action handlers carry the same `CallerAuthority::require_owner` guard as the
 // other config writes in this file. Pure reads skip it (matching get_prompt_library
 // / get_repo_local_config). `/exec/shell-script` and `/agent/open-in-custom` run
 // processes, so they are guarded.
 
 pub(super) async fn save_repo_local_config_http(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(body): Json<SaveRepoLocalConfigRequest>,
 ) -> axum::response::Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     if let Err(e) = validate_repo_path(&body.repo_path) {
@@ -959,11 +923,10 @@ pub(super) async fn save_repo_local_config_http(
 }
 
 pub(super) async fn set_branch_label_http(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(body): Json<SetBranchLabelRequest>,
 ) -> axum::response::Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     if let Err(e) = validate_repo_path(&body.repo_path) {
@@ -977,11 +940,10 @@ pub(super) async fn set_branch_label_http(
 }
 
 pub(super) async fn save_note_image_http(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(body): Json<SaveNoteImageRequest>,
 ) -> axum::response::Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     json_result(crate::config::save_note_image(
@@ -992,22 +954,20 @@ pub(super) async fn save_note_image_http(
 }
 
 pub(super) async fn delete_note_assets_http(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(body): Json<DeleteNoteAssetsRequest>,
 ) -> axum::response::Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     json_result(crate::config::delete_note_assets(body.note_id))
 }
 
 pub(super) async fn delete_note_assets_batch_http(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(body): Json<DeleteNoteAssetsBatchRequest>,
 ) -> axum::response::Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     json_result(crate::config::delete_note_assets_batch(body.note_ids))
@@ -1019,11 +979,10 @@ pub(super) async fn list_themes_http() -> impl IntoResponse {
 }
 
 pub(super) async fn execute_shell_script_http(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(body): Json<ExecuteShellScriptRequest>,
 ) -> axum::response::Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     if let Err(e) = validate_repo_path(&body.repo_path) {
@@ -1074,11 +1033,10 @@ pub(super) async fn claude_project_dir_http(
 }
 
 pub(super) async fn open_in_custom_http(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(body): Json<OpenInCustomRequest>,
 ) -> axum::response::Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     json_result(crate::agent::open_in_custom(
@@ -1089,11 +1047,10 @@ pub(super) async fn open_in_custom_http(
 }
 
 pub(super) async fn generate_value_http(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(body): Json<GenerateValueRequest>,
 ) -> axum::response::Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     json_result(crate::generators::generate_value(body.request))
@@ -1104,12 +1061,11 @@ pub(super) async fn fetch_plugin_registry_http() -> axum::response::Response {
 }
 
 pub(super) async fn set_project_mcp_upstreams_http(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(body): Json<SetProjectMcpUpstreamsRequest>,
 ) -> axum::response::Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     if let Err(e) = validate_repo_path(&body.repo_path) {
@@ -1126,14 +1082,65 @@ pub(super) async fn set_project_mcp_upstreams_http(
 mod tests {
     use super::*;
 
+    // A timed-out PUT can still commit after acquiring the config file lock;
+    // that commit must also notify the running MCP tool catalog.
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_config_save_applies_effects_after_the_file_lock_releases() {
+        use axum::{
+            Extension, Router, body::Body, extract::ConnectInfo, http::Request, routing::put,
+        };
+        use std::time::Duration;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _dir = crate::config::set_config_dir_override(dir.path().to_path_buf());
+        let state = super::super::tests::test_state();
+        let lock = std::fs::File::create(dir.path().join("config.json.lock")).unwrap();
+        lock.lock().unwrap();
+        let mut tools = state.mcp.tools_changed.subscribe();
+        let base = state.config.read().clone();
+        let mut config = base.clone();
+        config.collapse_tools = !base.collapse_tools;
+        let deadline = Duration::from_secs(1);
+        let router = super::super::with_server_limits(
+            Router::new()
+                .route("/config", put(put_config))
+                .layer(Extension(ConnectInfo(loopback())))
+                .with_state(state.clone()),
+            deadline,
+        );
+        let mut response = Box::pin(
+            router.oneshot(
+                Request::put("/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"base": base, "config": config}).to_string(),
+                    ))
+                    .unwrap(),
+            ),
+        );
+        assert!(futures_util::poll!(&mut response).is_pending());
+        tokio::time::advance(deadline).await;
+        assert_eq!(
+            response.await.unwrap().status(),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        drop(lock);
+
+        // Unpause so this failure bound cannot advance before the blocking worker runs.
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(10), tools.recv())
+            .await
+            .expect("committed config never notified tool clients")
+            .unwrap();
+        assert_eq!(state.config.read().collapse_tools, config.collapse_tools);
+    }
+
     fn loopback() -> SocketAddr {
         "127.0.0.1:1".parse().unwrap()
     }
     fn lan() -> SocketAddr {
         "192.168.1.2:1".parse().unwrap()
-    }
-    fn authed() -> Option<Extension<Authenticated>> {
-        Some(Extension(Authenticated))
     }
     fn req() -> Json<HashPasswordRequest> {
         Json(HashPasswordRequest {
@@ -1142,12 +1149,12 @@ mod tests {
     }
 
     // hash_password_http is a representative config route: it shares the exact
-    // `require_local_or_auth(&addr, auth.is_some())` guard every config handler
+    // `caller.require_owner()` guard every config handler
     // uses, and needs no AppState — so it cleanly proves the config guard wiring.
 
     #[tokio::test]
     async fn config_guard_loopback_passes() {
-        let resp = hash_password_http(ConnectInfo(loopback()), None, req())
+        let resp = hash_password_http(CallerAuthority::from(loopback()), req())
             .await
             .into_response();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1155,7 +1162,7 @@ mod tests {
 
     #[tokio::test]
     async fn config_guard_authenticated_remote_passes() {
-        let resp = hash_password_http(ConnectInfo(lan()), authed(), req())
+        let resp = hash_password_http(CallerAuthority::verified(lan()), req())
             .await
             .into_response();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1163,7 +1170,7 @@ mod tests {
 
     #[tokio::test]
     async fn config_guard_unauthenticated_remote_rejected() {
-        let resp = hash_password_http(ConnectInfo(lan()), None, req())
+        let resp = hash_password_http(CallerAuthority::from(lan()), req())
             .await
             .into_response();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -1208,8 +1215,7 @@ mod tests {
         state.remote.adopt_tunnel_for_test(&id, &tunnel_id);
 
         let resp = delete_remote_connection(
-            ConnectInfo(loopback()),
-            None,
+            CallerAuthority::from(loopback()),
             State(Arc::clone(&state)),
             Path(id.clone()),
         )
@@ -1252,8 +1258,7 @@ mod tests {
         .expect("first mutation");
 
         let response = put_repositories(
-            ConnectInfo(loopback()),
-            None,
+            CallerAuthority::from(loopback()),
             State(super::super::tests::test_state()),
             Json(serde_json::json!({
                 "mutationVersion": 1,
@@ -1284,8 +1289,7 @@ mod tests {
         let mut events = state.event_bus.subscribe();
 
         let response = put_repositories(
-            ConnectInfo(loopback()),
-            None,
+            CallerAuthority::from(loopback()),
             State(state.clone()),
             Json(serde_json::json!({
                 "mutationVersion": 1,
@@ -1343,8 +1347,7 @@ mod tests {
         // Same record, already on disk: accepted, but nothing moved. Announcing it
         // would make every client re-read for nothing.
         let response = put_repositories(
-            ConnectInfo(loopback()),
-            None,
+            CallerAuthority::from(loopback()),
             State(state.clone()),
             Json(serde_json::json!({
                 "mutationVersion": 1,
@@ -1375,8 +1378,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let _guard = crate::config::set_config_dir_override(dir.path().to_path_buf());
         let response = put_repositories(
-            ConnectInfo(loopback()),
-            None,
+            CallerAuthority::from(loopback()),
             State(super::super::tests::test_state()),
             Json(serde_json::json!({
                 "mutationVersion": 1,
@@ -1396,8 +1398,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let _guard = crate::config::set_config_dir_override(dir.path().to_path_buf());
         let response = put_repositories(
-            ConnectInfo(loopback()),
-            None,
+            CallerAuthority::from(loopback()),
             State(super::super::tests::test_state()),
             Json(serde_json::json!({"repos": {}, "repoOrder": []})),
         )
@@ -1425,7 +1426,7 @@ mod refresh_review_tests {
                 let desired = crate::settings::refresh_test_support::edited($section, &base);
                 let expected = serde_json::to_value(&desired).unwrap();
                 let response = $save(
-                    ConnectInfo("127.0.0.1:1234".parse().unwrap()), None, State(state.clone()),
+                    CallerAuthority::from("127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap()), State(state.clone()),
                     Json(crate::config::ConfigSaveRequest { base, config: desired }),
                 ).await.into_response();
                 assert_eq!(response.status(), StatusCode::OK, $section);
@@ -1459,8 +1460,7 @@ mod refresh_review_tests {
         );
         let mut events = state.event_bus.subscribe();
         let response = put_remote_connection(
-            ConnectInfo("127.0.0.1:1234".parse().unwrap()),
-            None,
+            CallerAuthority::from("127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap()),
             State(state.clone()),
             Json(crate::remote_connection::RemoteConnectionSaveRequest {
                 base: None,
@@ -1478,8 +1478,7 @@ mod refresh_review_tests {
         );
         assert!(events.try_recv().is_err());
         let response = delete_remote_connection(
-            ConnectInfo("127.0.0.1:1234".parse().unwrap()),
-            None,
+            CallerAuthority::from("127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap()),
             State(state.clone()),
             Path(connection.id.clone()),
         )
@@ -1494,8 +1493,7 @@ mod refresh_review_tests {
         );
         assert!(events.try_recv().is_err());
         let response = delete_remote_connection(
-            ConnectInfo("127.0.0.1:1234".parse().unwrap()),
-            None,
+            CallerAuthority::from("127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap()),
             State(state),
             Path(connection.id),
         )

@@ -1,0 +1,10 @@
+{
+	"captureSha256": "8dd79184aea0d83f205a1c08785278f56d9e0e4f4917ff389f946c790baf7bad",
+	"rows": [
+		"⏺ Bash(printf '%s\\n' '💬 quoted tool result' '💬 quoted continuation')",
+		"  ⎿  💬 quoted tool result",
+		"     💬 quoted continuation",
+		"",
+		"⏺ 💬 Direct assistant reply: I ran the command and it printed two lines:"
+	]
+}

@@ -33,7 +33,7 @@ describe("refresh coordinator close guard (#1317, critic)", () => {
 			getRepoStructure: vi.fn(async () => ({ worktree_paths: snapshot(structure), merged_branches: [] })),
 			getRepoDiffStats: vi.fn().mockResolvedValue({ diff_stats: {}, last_commit_ts: {}, workspace_statuses: {} }),
 			assessOrphanCleanup: vi.fn().mockResolvedValue([]),
-			beginOrphanCleanup: vi.fn().mockResolvedValue(undefined),
+			beginOrphanCleanup: vi.fn().mockResolvedValue("review-1"),
 			pendingOrphanCleanupAnswer: vi.fn().mockResolvedValue(null),
 			clearOrphanCleanup: vi.fn().mockResolvedValue(undefined),
 			removeOrphanWorktree: vi.fn().mockResolvedValue(undefined),

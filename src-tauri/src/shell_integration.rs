@@ -375,8 +375,8 @@ if [ "$name" = claude ]; then
   for arg in "$@"; do
     case $arg in --settings|--settings=*|--bare) claude_settings=; break;; esac
   done
+  # The settings document also grants the session's attachments folder.
   [ -z "$claude_settings" ] || set -- --settings "$claude_settings" "$@"
-  [ -z "$TUIC_ATTACHMENTS_DIR" ] || set -- "--add-dir=$TUIC_ATTACHMENTS_DIR" "$@"
 fi
 [ -n "$file" ] && [ -s "$file" ] || exec "$real" "$@"
 # True when an argument before a bare -- is one of $flags, alone or as flag=value.
@@ -1723,9 +1723,12 @@ mod tests {
                 .to_string()
         }
 
-        // Catches: disabling marker instructions also drops Claude's attachment grant.
+        // Catches: disabling marker instructions also drops Claude's attachment
+        // grant, or the shim passes `--add-dir`, which stops Claude 2.1.326+ at a
+        // startup trust dialog for the folder (3432-19c9).
         #[test]
         fn claude_attachment_grant_survives_disabled_launch_instructions() {
+            const GRANT: &str = r#"{"permissions":{"additionalDirectories":["/tuic/attachments/pty-settings-off"]}}"#;
             let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
             let agents = crate::config::AgentsConfig {
                 launch_instructions: Some(String::new()),
@@ -1743,14 +1746,18 @@ mod tests {
                 &[
                     ("TUIC_AGENT_INSTRUCTIONS_DIR", instructions.as_str()),
                     ("TUIC_ATTACHMENTS_DIR", "/tuic/attachments/pty-settings-off"),
+                    ("TUIC_CLAUDE_SETTINGS", GRANT),
                 ],
                 "claude --model opus",
             );
+            let args: Vec<&str> = lines[0].split_whitespace().collect();
             assert!(
-                lines[0]
-                    .split_whitespace()
-                    .any(|arg| arg == "--add-dir=/tuic/attachments/pty-settings-off"),
+                args.windows(2).any(|pair| pair == ["--settings", GRANT]),
                 "disabling marker instructions removed attachment access: {lines:?}"
+            );
+            assert!(
+                !args.iter().any(|arg| arg.starts_with("--add-dir")),
+                "{lines:?}"
             );
         }
 

@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 
 use axum::Json;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use parking_lot::Mutex;
@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
+use super::guards::CallerAuthority;
 use super::mcp_transport::{
     MCP_SESSION_HEADER, TUIC_SESSION_HEADER, add_result_envelope, end_mcp_session, mcp_post,
     refresh_mcp_session,
@@ -357,8 +358,7 @@ impl McpBridgeHost for AcpMcpHost {
             let body = json!({ "jsonrpc": "2.0", "id": 0, "method": method, "params": params });
             let response = Box::pin(mcp_post(
                 State(state),
-                ConnectInfo(loopback()),
-                None,
+                CallerAuthority::from(loopback()),
                 headers,
                 Json(body),
             ))
@@ -831,8 +831,7 @@ mod tests {
             .expect("tools/list over ACP");
         let over_http = mcp_post(
             State(Arc::clone(&state)),
-            ConnectInfo("127.0.0.1:0".parse().unwrap()),
-            None,
+            CallerAuthority::from("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()),
             HeaderMap::new(),
             Json(json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/list",
@@ -860,6 +859,15 @@ mod tests {
             peers.to_string().contains(PEER),
             "a tool call runs as ego's peer: {peers}"
         );
+
+        // A revoked ACP connection must not keep the loopback authority
+        // the bridge supplies to the shared MCP handler for a live link.
+        host.disconnect(&id);
+        let denied = host
+            .message(&id, "tools/list".to_owned(), None)
+            .await
+            .expect_err("a disconnected ACP caller must not reach the MCP handler");
+        assert_eq!(denied.code, -32602);
     }
 
     #[tokio::test]
@@ -999,8 +1007,7 @@ mod tests {
 
         let over_http = mcp_post(
             State(Arc::clone(&state)),
-            ConnectInfo(loopback()),
-            None,
+            CallerAuthority::from(loopback()),
             HeaderMap::new(),
             Json(json!({ "jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {} })),
         )
@@ -1194,6 +1201,184 @@ mod tests {
         state.agent_read_cursor.insert(PEER.to_owned(), last);
         tokio::time::sleep(WAKE_DEBOUNCE + COALESCE).await;
         assert_eq!(woken.lock().len(), 1, "mail already read wakes nothing");
+    }
+
+    #[tokio::test]
+    async fn urgent_send_to_busy_acp_cancels_before_submitting_one_replacement() {
+        use crate::acp::schema as acp;
+        use crate::acp::{AcpClientEvent, AcpConnectRequest, AcpSessionAuthority, EgoAcpConfig};
+        use axum::{Router, body::Body, extract::ConnectInfo, http::Request, routing::post};
+        use tower::ServiceExt;
+
+        let root = tempfile::TempDir::new_in(tuic_test_support::test_temp_root()).unwrap();
+        std::fs::copy(
+            "tests/fixtures/acp/ego-0.4.23-v2-initialize.json",
+            root.path().join("init.json"),
+        )
+        .unwrap();
+        let cancelled = json!({"step":"notify","method":"session/update","params":{"sessionId":"mail-chat","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled","background":[]}}});
+        let steps = [
+            json!({"step":"expect","method":"initialize","capture":"init"}),
+            json!({"step":"respond","to":"init","result_file":"init.json"}),
+            json!({"step":"expect","method":"session/new","capture":"new"}),
+            json!({"step":"respond","to":"new","result":{"sessionId":"mail-chat"}}),
+            json!({"step":"expect","method":"session/prompt","capture":"owner","params":{"sessionId":"mail-chat","prompt":[{"type":"text","text":"owner turn"}]}}),
+            json!({"step":"respond","to":"owner","result":{"messageId":"01a22645-3a8d-70d0-9141-f11bbee28e9c"}}),
+            json!({"step":"expect","method":"session/cancel","params":{"sessionId":"mail-chat"}}),
+            cancelled,
+            json!({"step":"expect","method":"session/prompt","capture":"replacement","params":{"sessionId":"mail-chat","prompt":[{"type":"text","text":"Change course"}]}}),
+            json!({"step":"respond","to":"replacement","result":{"messageId":"01a22646-03c9-752f-807c-4ec401960adf"}}),
+            json!({"step":"expect","method":"session/list","capture":"finish"}),
+            json!({"step":"respond","to":"finish","result":{"sessions":[]}}),
+            json!({"step":"expect_no_frame"}),
+        ];
+        std::fs::write(
+            root.path().join("scenario.jsonl"),
+            steps
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let executable = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!(
+                "tuic-acp-fixture-agent{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+        let state = test_state();
+        let connection = state
+            .acp
+            .connect_with_peer(
+                &EgoAcpConfig {
+                    executable,
+                    profile: String::new(),
+                    master_prompt: String::new(),
+                    ai_chat: false,
+                },
+                AcpConnectRequest {
+                    root: root.path().to_owned(),
+                    env: None,
+                },
+                PEER.to_owned(),
+            )
+            .await
+            .unwrap();
+        let session = state
+            .acp
+            .new_session(
+                connection.connection_id,
+                AcpSessionAuthority {
+                    cwd: root.path().to_owned(),
+                    additional_directories: vec![],
+                    mcp_servers: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let first = state
+            .acp
+            .prompt(
+                connection.connection_id,
+                session.session_id.clone(),
+                vec![acp::ContentBlock::Text(acp::TextContent::new("owner turn"))],
+            )
+            .await
+            .unwrap();
+        let sender = "550e8400-e29b-41d4-a716-446655440a02";
+        for (sid, peer) in [("owner-mcp", sender), ("recipient-mcp", PEER)] {
+            assert!(
+                super::super::mcp_transport_peer::handle_messaging(
+                    &state,
+                    &json!({"action":"register","tuic_session":peer,"name":sid}),
+                    Some(sid)
+                )["error"]
+                    .is_null()
+            );
+        }
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agent","arguments":{"action":"send","to":PEER,"urgency":"urgent","message":"Change course"}}});
+        let app = Router::new()
+            .route("/mcp", post(mcp_post))
+            .with_state(state.clone());
+        let send = |app: Router, body: Value| async move {
+            let mut req = Request::post("/mcp")
+                .header("content-type", "application/json")
+                .header(MCP_SESSION_HEADER, "owner-mcp")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback()));
+            let response = app.oneshot(req).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let response: Value = serde_json::from_slice(&bytes).unwrap();
+            serde_json::from_str::<Value>(
+                response["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{response}")),
+            )
+            .unwrap()
+        };
+        let lease = state.begin_agent_wait(PEER);
+        let mut waiter_body = body.clone();
+        waiter_body["params"]["arguments"]["message"] = json!("Waiter receives this");
+        let waiter_receipt = send(app.clone(), waiter_body).await;
+        assert_eq!(
+            waiter_receipt["delivery_path"], "waiter_and_inbox",
+            "{waiter_receipt}"
+        );
+        assert_eq!(waiter_receipt["interrupt_delivered"], false);
+        state.finish_agent_wait(PEER, lease, 0, true);
+
+        let bridge = AcpMcpHost::new(&state);
+        let (notify, _) = listener();
+        let bridge_id = bridge.connect(Some(sender), notify).unwrap();
+        let bridge_receipt = bridge
+            .message(
+                &bridge_id,
+                "tools/call".to_owned(),
+                object(json!({"name":"agent","arguments":{"action":"send","to":PEER,"urgency":"urgent","message":"Bridge inbox copy"}})),
+            )
+            .await
+            .unwrap();
+        let bridge_receipt: Value =
+            serde_json::from_str(bridge_receipt["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            bridge_receipt["interrupt_delivered"], false,
+            "{bridge_receipt}"
+        );
+        bridge.disconnect(&bridge_id);
+
+        let sent = send(app, body).await;
+        assert_eq!(sent["interrupt_delivered"], true, "{sent}");
+        state
+            .acp
+            .list_sessions(connection.connection_id, Default::default())
+            .await
+            .unwrap();
+        let page = state
+            .acp
+            .page(connection.connection_id, 0, None, None)
+            .unwrap();
+        assert!(page.events.iter().any(|e| e.turn_id == Some(first)
+            && matches!(
+                &e.event,
+                AcpClientEvent::TurnSettled {
+                    stop_reason: acp::StopReason::Cancelled,
+                    ..
+                }
+            )));
+        assert_eq!(page.events.iter().filter(|e| matches!(&e.event, AcpClientEvent::PromptSent { text } if text == "Change course")).count(), 1);
+        state
+            .acp
+            .disconnect(connection.connection_id)
+            .await
+            .unwrap();
     }
 
     // Exercises the real actor, manager, inbox and MCP forwarder together. The

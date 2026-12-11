@@ -176,23 +176,36 @@ const clickRow = (container: HTMLElement, name: string) => {
 };
 
 /**
- * Touch `dir` until `notified` settles. The OS may deliver a change late or drop it
+ * Touch `dir` until its watch signals. The OS may deliver a change late or drop it
  * under load: fs.watch returns before FSEvents is armed, and a busy machine loses
  * events. Fails at `deadlineMs` with what it tried and stops writing, so a lost
  * notification ends the test and its teardown runs.
  */
-async function nudgeUntilNotified(dir: string, notified: Promise<void>, deadlineMs = 10_000): Promise<void> {
+async function nudgeUntilNotified(dir: string, notified: AbortSignal, deadlineMs = 10_000): Promise<void> {
+	if (notified.aborted) return;
 	const started = Date.now();
-	for (let nudge = 0; ; nudge += 1) {
-		const arrived = await Promise.race([
-			notified.then(() => true),
-			new Promise<boolean>((resolve) => setTimeout(resolve, 250, false)),
-		]);
-		if (arrived) return;
-		if (Date.now() - started >= deadlineMs) {
-			throw new Error(`No native watch notification for ${dir} after ${nudge} nudges in ${deadlineMs} ms`);
-		}
-		writeFileSync(join(dir, ".watch-nudge"), String(nudge));
+	let nudge = 0;
+	let timer: ReturnType<typeof setInterval> | undefined;
+	let onNotification: (() => void) | undefined;
+	try {
+		await new Promise<void>((resolve, reject) => {
+			onNotification = resolve;
+			notified.addEventListener("abort", onNotification, { once: true });
+			timer = setInterval(() => {
+				if (Date.now() - started >= deadlineMs) {
+					reject(new Error(`No native watch notification for ${dir} after ${nudge} nudges in ${deadlineMs} ms`));
+					return;
+				}
+				try {
+					writeFileSync(join(dir, ".watch-nudge"), String(nudge++));
+				} catch (error) {
+					reject(error);
+				}
+			}, 250);
+		});
+	} finally {
+		clearInterval(timer);
+		if (onNotification) notified.removeEventListener("abort", onNotification);
 	}
 }
 
@@ -202,7 +215,7 @@ describe("nudgeUntilNotified", () => {
 		const dir = mkdtempSync(join(realpathSync(tmpdir()), "silent-watch-"));
 		vi.useFakeTimers();
 		try {
-			const rejected = expect(nudgeUntilNotified(dir, new Promise(() => {}), 600)).rejects.toThrow(
+			const rejected = expect(nudgeUntilNotified(dir, new AbortController().signal, 600)).rejects.toThrow(
 				/^No native watch notification for .+ after \d+ nudges in 600 ms$/,
 			);
 			await vi.advanceTimersByTimeAsync(750);
@@ -254,11 +267,16 @@ describe("FileBrowserPanel external filesystem refresh", () => {
 				// listing, not this cached subtree, so it would end the wait while the tree
 				// still shows the old children and leave the UI deadline to native timing.
 				await waitFor(() => expect(watchers.has(path)).toBe(true));
-				const notified = new Promise<void>((resolve) => notifications.set(path, resolve));
-				mutate();
-				// The tree reloads from disk, which already holds the mutation, so the UI
-				// assertions stay meaningful after a nudge.
-				await nudgeUntilNotified(path, notified);
+				const notified = new AbortController();
+				notifications.set(path, () => notified.abort());
+				try {
+					mutate();
+					// The tree reloads from disk, which already holds the mutation, so the UI
+					// assertions stay meaningful after a nudge.
+					await nudgeUntilNotified(path, notified.signal);
+				} finally {
+					notifications.delete(path);
+				}
 			};
 			// Real disk and native nonrecursive watches implement the transport boundary.
 			// No test-sent dir-changed event or repository revision can repair the tree.

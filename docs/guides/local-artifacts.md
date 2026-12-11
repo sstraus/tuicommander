@@ -1,9 +1,9 @@
 # Local development artifacts
 
 Development evidence and manual-check ledgers are not product inputs. They live
-in the ignored story store at `stories/artifacts/3335-c85f/`, relative to the
-canonical development checkout. Linked worktrees that share its `stories`
-symlink use the same files.
+in the canonical development checkout’s ignored story store. The local project
+instructions name the store; linked worktrees that share its `stories` symlink
+use the same files.
 
 ## Stored material
 
@@ -14,12 +14,16 @@ symlink use the same files.
 | `evidence/` | Recorded probes, screenshots and measurement reports |
 | `theme-gallery-2026-09-22/` | Historical theme-review snapshot |
 | `mocks/` | Design mockups and their verification records |
+| `design-evidence/` | Archived design reviews, screenshots and demo receipts; `manifest.json` maps them to their original paths |
 | `migration-manifest.json` | Original paths, byte counts and SHA-256 digests |
 
 The relocation preserves the evidence files. Only the manual-check index links
 were adjusted for its new directory names. Historical commands and paths inside
 the evidence are records of the original run, not current build instructions.
 They may need path adjustments before a probe can run again.
+
+The workflow story archive and completed plans are stored separately under
+`stories/artifacts/3396-43ad/`, with a byte-verified migration manifest.
 
 ## Record a manual check
 

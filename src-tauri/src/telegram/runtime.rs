@@ -9,6 +9,12 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(super) static HANDLE: OnceLock<mpsc::Sender<Command>> = OnceLock::new();
 pub(super) enum Command {
+    WorkflowNotice {
+        store: crate::workflows::RunStore,
+        run: String,
+        sequence: i64,
+        reason: String,
+    },
     Workflow {
         bot: String,
         operation: crate::workflows::TelegramOperation,
@@ -525,12 +531,16 @@ impl Runtime {
             tokio::select! {
                 command = commands.recv() => {
                     let Some(command) = command else { break; };
+                    if let Command::WorkflowNotice { store, run, sequence, reason } = command {
+                        self.workflow_notice(&store, &run, sequence, &reason).await;
+                        continue;
+                    }
                     if let Command::Automation { store, run, text } = command {
                         self.automation_notice(&store, &run, &text).await;
                         continue;
                     }
                     let (reply,result) = match command {
-                        Command::Automation { .. } => unreachable!(),
+                        Command::Automation { .. } | Command::WorkflowNotice { .. } => unreachable!(),
                         Command::Workflow { bot, operation, request, notification_run, reply } => (reply, self.workflow(&bot, operation, request, &notification_run).await),
                         Command::Tool { caller,sid,input,reply } => (reply,self.tool(&caller,&sid,input).await),
                         Command::Deliver { mail,reply } => (reply,self.deliver(mail).await),

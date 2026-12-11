@@ -3,11 +3,16 @@ import { VisibleIntersectionObserver } from "./visibleIntersectionObserver";
 
 /** Browser plumbing shared by mounted terminal tests; protocol and paint oracles stay local. */
 export function installCanvasTerminalFixture(
-	options: { cellWidth?: number; observers?: false; box?: { width: number; height: number } } = {},
+	options: {
+		cellWidth?: number;
+		observers?: false;
+		box?: { width: number; height: number };
+		loadFont?: () => Promise<unknown[]>;
+	} = {},
 ): void {
 	Object.defineProperty(document, "fonts", {
 		configurable: true,
-		value: { load: async () => [], ready: Promise.resolve() },
+		value: { load: options.loadFont ?? (async () => []), ready: Promise.resolve() },
 	});
 	if (options.observers !== false) {
 		vi.stubGlobal(

@@ -21,6 +21,7 @@ mod streaming;
 mod tool;
 mod workflow;
 pub(crate) use native::start;
+pub(crate) use notifications::workflow_notice;
 pub(crate) use tool::{definition as tool_definition, handle as handle_tool};
 pub(crate) use workflow::execute as workflow_execute;
 
@@ -106,3 +107,6 @@ pub(crate) use notifications::automation_notice;
 
 #[cfg(test)]
 mod streaming_tests;
+
+#[cfg(all(test, unix))]
+pub(crate) use notifications::deliver_workflow_notice_for_test;

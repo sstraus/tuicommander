@@ -7,9 +7,8 @@ use super::*;
 #[cfg(unix)]
 #[test]
 fn recorded_busy_turn_keeps_mail_wake_out_of_the_active_composer() {
-    let state = Arc::new(crate::state::tests_support::make_test_app_state());
     let sid = "recorded-busy-mail-wake";
-    start_recorded_busy_turn(&state, sid);
+    let state = start_recorded_busy_turn(sid);
     let written = insert_recording_session(&state, sid);
     // A busy agent parks the wake for its next idle window (see
     // repeated_mail_to_a_busy_recipient_parks_a_single_wake); it is not refused.
@@ -3273,9 +3272,11 @@ fn completion_only_notify_keeps_working_adapter_available() {
 
 // Catches: a completed parent with a real ego-owned child still running is
 // held busy, so queued mail and submits wait for the child (#3064-3141); or
-// the child stops showing as working; or final settlement never returns idle.
+// a managed ego session at that idle composer is reported or reprompted as
+// stopped before its owned work settles (#3360-2a77).
+#[cfg(unix)]
 #[test]
-fn recorded_ego_owned_child_shows_idle_and_accepts_input_after_parent_turn() {
+fn recorded_ego_owned_work_keeps_composer_ready_but_defers_child_stop_report() {
     use base64::Engine;
     let capture =
         crate::pty_capture::decode_capture(&agent_prompt_fixture("ego-owned-child-2930.tcap"))
@@ -3283,6 +3284,33 @@ fn recorded_ego_owned_child_shows_idle_and_accepts_input_after_parent_turn() {
     let (rows, cols) = capture.geometry.expect("recorded terminal geometry");
     let sid = "ego-owned-child-2930";
     let (state, silence) = chunk_trace_state(sid);
+    let written = insert_recording_session(&state, sid);
+    state
+        .session_maps
+        .session_parent
+        .insert(sid.into(), "coordinator".into());
+    state.peer_agents.insert(
+        sid.into(),
+        crate::state::PeerAgent {
+            tuic_session: sid.into(),
+            mcp_session_id: "test".into(),
+            name: "worker".into(),
+            project: None,
+            registered_at: 1,
+        },
+    );
+    // Native tasks live in the agent process, outside the process-tree guard.
+    let root = session_foreground_pid(&state, sid).expect("live foreground PTY");
+    let quiet = vec![test_process_entry(root, 1, "ego", "/bin/ego", 3600)];
+    let sweep = |now| crate::agent_health::report_stops(&state, now, &mut || Some(quiet.clone()));
+    let reports = || {
+        state.agent_inbox.get("coordinator").map_or(vec![], |mail| {
+            mail.iter()
+                .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m.content).ok())
+                .filter(|m| m["type"] == "child_report")
+                .collect()
+        })
+    };
     set_test_agent(&state, sid, "ego");
     state
         .session_maps
@@ -3351,6 +3379,24 @@ fn recorded_ego_owned_child_shows_idle_and_accepts_input_after_parent_turn() {
                 should_inject_now(&state, sid),
                 "record {index}: queued mail and submits must reach the idle composer"
             );
+            if !working_after_parent {
+                // The replay itself writes terminal protocol replies. Count
+                // only new writes after the stop reporter runs.
+                wait_for_injection_queue();
+                let before = written.lock().unwrap().len();
+                sweep(0);
+                sweep(60_000);
+                assert!(reports().is_empty(), "owned work is not a child stop");
+                assert!(!state.agent_inbox.get(sid).is_some_and(|mail| {
+                    mail.iter().any(|m| m.content.contains("report_reprompt"))
+                }));
+                wait_for_injection_queue();
+                assert_eq!(
+                    written.lock().unwrap().len(),
+                    before,
+                    "no reprompt PTY input"
+                );
+            }
             working_after_parent = true;
         }
     }
@@ -3368,6 +3414,20 @@ fn recorded_ego_owned_child_shows_idle_and_accepts_input_after_parent_turn() {
         snapshot.agent_state.as_deref(),
         Some("idle" | "completed")
     ));
+    assert!(!snapshot.background_work, "coarse idle clears owned work");
+    sweep(120_000);
+    sweep(134_999);
+    assert!(
+        reports().is_empty(),
+        "wait a fresh 15 seconds after settlement"
+    );
+    sweep(135_000);
+    sweep(135_001);
+    let reports = reports();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0]["state"], "ended_without_result");
+    assert_eq!(reports[0]["recovery"], "reprompt");
+    wait_for_injection_queue();
 }
 
 // Catches: native busy blocking a requested Codex interrupt from returning idle.
@@ -3568,4 +3628,205 @@ async fn grok_stop_hook_releases_busy_without_a_replay_golden() {
     feed_grok_hook(&state, &mut processor, sid, stop);
     assert_eq!(shell(), SHELL_IDLE);
     assert!(await_session(&state, sid, |session| !session.awaiting_input).await);
+}
+
+/// Catches: native compaction is idle, emits premature parent mail, or a stale
+/// compaction end closes the next ordinary turn. The screen bytes are retained
+/// real output; additive lifecycle frames below specify the producer contract.
+#[test]
+fn ego_native_compaction_lifecycle_keeps_working_until_settlement() {
+    use base64::Engine;
+    for next_boundary in ["compaction_end", "turn_start", "turn_end"] {
+        let sid = format!("ego-compaction-{next_boundary}");
+        let (state, silence) = chunk_trace_state(&sid);
+        set_test_agent(&state, &sid, "ego");
+        install_test_grid(&state, &sid, 63, 160, 2000);
+        state
+            .session_maps
+            .session_parent
+            .insert(sid.clone(), "parent".into());
+        state.agent_inbox.entry("parent".into()).or_default();
+        let mut processor = ChunkProcessor::new(None, None);
+        let native_session = "af85bdd3-9138-57d0-bf70-ca777654e207";
+        let frame = |event: &str, turn: Option<&str>| {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "version": 1, "agent": "ego", "session": native_session,
+                "turn": turn, "event": event, "id": null, "data": {}
+            }))
+            .unwrap();
+            format!(
+                "\x1b]7770;agent-event={}\x1b\\",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        };
+        let snapshot = || state.session_state_with_shell(&sid).unwrap().agent_state;
+        let idle_mails = || {
+            state
+                .agent_inbox
+                .get("parent")
+                .unwrap()
+                .iter()
+                .filter(|mail| {
+                    serde_json::from_str::<serde_json::Value>(&mail.content).is_ok_and(|value| {
+                        value["type"] == "state_change" && value["state"] == "idle"
+                    })
+                })
+                .count()
+        };
+        processor.process_chunk(&frame("session_start", None), &silence, &sid, &state);
+        processor.process_chunk(
+            &frame("turn_start", Some("previous-turn")),
+            &silence,
+            &sid,
+            &state,
+        );
+        processor.process_chunk("\x1b]7770;state=idle\x07", &silence, &sid, &state);
+        processor.process_chunk(
+            &frame("turn_end", Some("previous-turn")),
+            &silence,
+            &sid,
+            &state,
+        );
+        state.agent_inbox.get_mut("parent").unwrap().clear();
+        assert_eq!(
+            snapshot().as_deref(),
+            Some("idle"),
+            "fixture begins after a settled turn"
+        );
+        processor.process_chunk(&frame("compaction_start", None), &silence, &sid, &state);
+        assert_eq!(
+            snapshot().as_deref(),
+            Some("working"),
+            "native compaction must open busy"
+        );
+        let (_, screen) =
+            include_str!("../../fixtures/agent_prompts/ego-compaction-entry-3434.pty")
+                .split_once("\x1b\\")
+                .unwrap();
+        processor.process_chunk(screen, &silence, &sid, &state);
+        // Coarse idle is background metadata while the native compaction owns activity.
+        processor.process_chunk("\x1b]7770;state=idle\x07", &silence, &sid, &state);
+        assert_eq!(snapshot().as_deref(), Some("working"));
+        assert_eq!(
+            idle_mails(),
+            0,
+            "no stopped mail while compaction owns activity"
+        );
+        processor.process_chunk(
+            &frame(
+                next_boundary,
+                (next_boundary != "compaction_end").then_some("next-turn"),
+            ),
+            &silence,
+            &sid,
+            &state,
+        );
+        if next_boundary == "turn_start" {
+            processor.process_chunk(&frame("compaction_end", None), &silence, &sid, &state);
+            processor.process_chunk(
+                "\x1b[61;1H\x1b[J◓ Working 0s · Esc to interrupt\r\n> ",
+                &silence,
+                &sid,
+                &state,
+            );
+            assert_eq!(
+                snapshot().as_deref(),
+                Some("working"),
+                "stale compaction end must not close ordinary work"
+            );
+            processor.process_chunk("\x1b]7770;state=idle\x07", &silence, &sid, &state);
+            processor.process_chunk(
+                &frame("turn_end", Some("next-turn")),
+                &silence,
+                &sid,
+                &state,
+            );
+        }
+        // A ready composer may retain old compaction text in the content above it.
+        processor.process_chunk("\x1b[60;1H◓ Compacting 7m 17s · Esc to interrupt\x1b[61;1H\x1b[J▰▰▱▱▱▱▱▱▱▱ trust=yolo\r\n> ", &silence, &sid, &state);
+        processor.process_chunk(&frame("compaction_end", None), &silence, &sid, &state);
+        assert_eq!(snapshot().as_deref(), Some("idle"));
+        assert_eq!(idle_mails(), 1, "settlement must report idle exactly once");
+    }
+}
+
+/// Catches: the checkpoint model turn that ego runs inside its compaction scope
+/// (ego-core `prepare_compaction` publishes `TurnStarted`/`TurnCompleted`, and
+/// the printer writes coarse idle at that `TurnCompleted`) retires the
+/// compaction hold, so the parent gets idle mail before `compaction_end`
+/// while ego still activates the successor session.
+#[test]
+fn ego_compaction_checkpoint_turn_does_not_end_the_compaction_hold() {
+    use base64::Engine;
+    let sid = "ego-compaction-checkpoint-turn";
+    let (state, silence) = chunk_trace_state(sid);
+    set_test_agent(&state, sid, "ego");
+    install_test_grid(&state, sid, 63, 160, 2000);
+    state
+        .session_maps
+        .session_parent
+        .insert(sid.to_string(), "parent".into());
+    state.agent_inbox.entry("parent".into()).or_default();
+    let mut processor = ChunkProcessor::new(None, None);
+    let frame = |event: &str, turn: Option<&str>| {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "version": 1, "agent": "ego", "session": "af85bdd3-9138-57d0-bf70-ca777654e207",
+            "turn": turn, "event": event, "id": null, "data": {}
+        }))
+        .unwrap();
+        format!(
+            "\x1b]7770;agent-event={}\x1b\\",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    };
+    let snapshot = || state.session_state_with_shell(sid).unwrap().agent_state;
+    let idle_mails = || {
+        state
+            .agent_inbox
+            .get("parent")
+            .unwrap()
+            .iter()
+            .filter(|mail| {
+                serde_json::from_str::<serde_json::Value>(&mail.content)
+                    .is_ok_and(|value| value["type"] == "state_change" && value["state"] == "idle")
+            })
+            .count()
+    };
+    processor.process_chunk(&frame("session_start", None), &silence, sid, &state);
+    processor.process_chunk(
+        &frame("turn_start", Some("user-turn")),
+        &silence,
+        sid,
+        &state,
+    );
+    processor.process_chunk("\x1b]7770;state=busy\x07", &silence, sid, &state);
+    // A context-limit turn: ego withholds its coarse idle (1342-190c).
+    processor.process_chunk(&frame("turn_end", Some("user-turn")), &silence, sid, &state);
+    state.agent_inbox.get_mut("parent").unwrap().clear();
+    processor.process_chunk(&frame("compaction_start", None), &silence, sid, &state);
+    // The checkpoint turn inside the compaction scope, in producer wire order:
+    // coarse busy before turn_start, coarse idle before turn_end.
+    processor.process_chunk("\x1b]7770;state=busy\x07", &silence, sid, &state);
+    processor.process_chunk(
+        &frame("turn_start", Some("checkpoint")),
+        &silence,
+        sid,
+        &state,
+    );
+    processor.process_chunk("\x1b]7770;state=idle\x07", &silence, sid, &state);
+    processor.process_chunk(
+        &frame("turn_end", Some("checkpoint")),
+        &silence,
+        sid,
+        &state,
+    );
+    assert_eq!(
+        snapshot().as_deref(),
+        Some("working"),
+        "successor activation is still inside the compaction scope"
+    );
+    assert_eq!(idle_mails(), 0, "idle mail before compaction_end");
+    processor.process_chunk(&frame("compaction_end", None), &silence, sid, &state);
+    assert_eq!(snapshot().as_deref(), Some("idle"));
+    assert_eq!(idle_mails(), 1, "compaction end reports idle once");
 }

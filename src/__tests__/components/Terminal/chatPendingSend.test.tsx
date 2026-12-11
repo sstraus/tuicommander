@@ -63,6 +63,7 @@ beforeEach(() => {
 });
 
 beforeAll(async () => {
+	await import("../../../components/ComposePanel/ComposePanel");
 	const { activityStore } = await import("../../../stores/activityStore");
 	await activityStore.hydrate();
 });

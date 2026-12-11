@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { settingDescriptor } from "../../services/settingsCatalogue";
 import { testInScope, testInScopeAsync } from "../helpers/store";
 
 const mockInvoke = vi.fn().mockResolvedValue(undefined);
@@ -15,10 +16,6 @@ describe("settingsStore", () => {
 		vi.resetModules();
 		localStorage.clear();
 		mockInvoke.mockReset().mockResolvedValue(undefined);
-
-		vi.doMock("@tauri-apps/api/core", () => ({
-			invoke: mockInvoke,
-		}));
 
 		store = (await import("../../stores/settings")).settingsStore;
 	});
@@ -656,6 +653,26 @@ describe("settingsStore", () => {
 				expect(store.state.defaultFontSize).toBe(32);
 				store.setDefaultFontSize(16);
 				expect(store.state.defaultFontSize).toBe(16);
+			});
+		});
+	});
+
+	describe("setting limits come from the Rust schema", () => {
+		// Catches: a hand-written UI clamp that no longer matches the schema range Rust enforces.
+		it.each([
+			["app.default_font_size", "defaultFontSize", (n: number) => store.setDefaultFontSize(n)],
+			["app.font_weight", "fontWeight", (n: number) => store.setFontWeight(n)],
+			["app.standby_timeout_minutes", "standbyTimeoutMinutes", (n: number) => store.setStandbyTimeoutMinutes(n)],
+			["app.max_tab_name_length", "maxTabNameLength", (n: number) => store.setMaxTabNameLength(n)],
+		] as const)("%s stores exactly the schema minimum and maximum at the extremes", (id, key, set) => {
+			const { minimum, maximum } = settingDescriptor(id).schema;
+			expect(minimum).toBeDefined();
+			expect(maximum).toBeDefined();
+			testInScope(() => {
+				set((minimum as number) - 1000);
+				expect(store.state[key]).toBe(minimum);
+				set((maximum as number) + 1000);
+				expect(store.state[key]).toBe(maximum);
 			});
 		});
 	});

@@ -6,7 +6,7 @@ import MobileApp from "../MobileApp";
 
 const { rpc } = vi.hoisted(() => ({ rpc: vi.fn() }));
 
-vi.mock("../../transport", () => ({ rpc }));
+vi.mock("../../transport", () => ({ rpc, subscribeEvents: vi.fn(async () => () => {}) }));
 vi.mock("../../invoke", () => ({
 	invoke: vi.fn(),
 	listen: vi.fn(async () => () => {}),
@@ -76,8 +76,9 @@ beforeEach(async () => {
 	history.replaceState(null, "", "/mobile");
 });
 
-afterEach(() => {
+afterEach(async () => {
 	cleanup();
+	await vi.dynamicImportSettled();
 	history.replaceState(null, "", "/mobile");
 });
 

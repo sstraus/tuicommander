@@ -119,3 +119,82 @@ async fn repeated_start_with_the_same_key_returns_the_same_run_and_commits_once(
     let other = start(&f.state, &project, &story, "other");
     assert_ne!(other, first, "a different key is a different run");
 }
+
+// Catches omitted additions/truncated input, review after failed verification,
+// and an implicit whitespace-only verification policy.
+#[tokio::test]
+async fn delivery_gates_review_complete_candidate_and_skip_failed_verification() {
+    let config = scratch_config();
+    let _guard = crate::config::set_config_dir_override(config.path().into());
+    let (f, project) = setup();
+    f.state.workflow_runtime.attach_owner(f.owner.clone());
+    let review_log = f.dir.path().join("complete-review.txt");
+    let mut commands = Commands {
+        implement: python(
+            "import sys\nsys.stdin.read()\nopen('feature.txt','w').write('fixed')\nopen('addition.txt','w').write('BEGIN-CANDIDATE\\n'+'x'*10000+'\\nEND-CANDIDATE\\n')",
+            &[],
+        ),
+        verify: python(VERIFY, &[]),
+        review: python(
+            "import sys\np=sys.stdin.read()\nopen(sys.argv[1],'w').write(p)\nassert 'BEGIN-CANDIDATE' in p and 'END-CANDIDATE' in p and 'addition.txt' in p\nprint('APPROVE')",
+            &[review_log.to_str().unwrap()],
+        ),
+    };
+    install_with(&f, &project, &commands);
+    let story_id = story(&project);
+    let run = settled(&f.owner, &start(&f.state, &project, &story_id, "complete")).await;
+    assert!(delivered(&run), "{:?}", run.status);
+    let prompt = std::fs::read_to_string(&review_log).unwrap();
+    assert!(prompt.len() > 10000);
+    assert!(prompt.contains("BEGIN-CANDIDATE") && prompt.contains("END-CANDIDATE"));
+
+    // A distinct installed publication exercises the failed branch without a
+    // reviewer process or review effect, while retaining bounded corrections.
+    let (failed, failed_project) = setup();
+    failed
+        .state
+        .workflow_runtime
+        .attach_owner(failed.owner.clone());
+    commands.verify = python("import sys; sys.exit(1)", &[]);
+    install_with(&failed, &failed_project, &commands);
+    let failed_story = story(&failed_project);
+    let failed_run = settled(
+        &failed.owner,
+        &start(&failed.state, &failed_project, &failed_story, "failed"),
+    )
+    .await;
+    assert_eq!(
+        failed_run.status,
+        NeutralStatus::Completed {
+            outcome: "blocked".into()
+        }
+    );
+    assert!(
+        failed_run
+            .effects
+            .values()
+            .all(|effect| effect.invocation.descriptor.id.name != "review")
+    );
+
+    let (implicit, implicit_project) = setup();
+    implicit
+        .state
+        .workflow_runtime
+        .attach_owner(implicit.owner.clone());
+    install_with(&implicit, &implicit_project, &Commands::default());
+    let implicit_story = story(&implicit_project);
+    let refused = neutral_action(
+        &implicit.state,
+        &implicit_project,
+        NeutralAction::StartDelivery {
+            story: implicit_story,
+            key: "implicit".into(),
+        },
+        Some(super::NativeCaller::Owner),
+    );
+    assert!(
+        refused
+            .unwrap_err()
+            .contains("explicit verification_policy")
+    );
+}

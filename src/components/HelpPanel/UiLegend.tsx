@@ -16,10 +16,19 @@ interface LegendEntry {
 
 const TERMINAL_DOT_LEGEND: LegendEntry[] = [
 	{ color: "var(--fg-muted)", label: "No session", description: "Terminal never ran or was reset" },
-	{ color: "var(--accent)", label: "Busy", description: "Producing output", pulsing: true },
+	{ color: "var(--accent)", label: "Working", description: "Processing a request or running a tool", pulsing: true },
 	{ color: "var(--success)", label: "Idle", description: "Agent waiting, no recent output" },
-	{ color: "var(--unseen)", label: "Unseen", description: "Went idle while not viewed" },
-	{ color: "var(--attention)", label: "Question", description: "Agent needs input", pulsing: true },
+	{
+		color: "var(--unseen)",
+		label: "Delivered",
+		description: "Finished while not viewed; remains here briefly after you read it",
+	},
+	{
+		color: "var(--attention)",
+		label: "Waiting on you",
+		description: "Agent needs an answer or approval",
+		pulsing: true,
+	},
 	{ color: "var(--error)", label: "Error", description: "API error or agent stuck", pulsing: true },
 ];
 

@@ -33,6 +33,22 @@ export function formatElapsedShort(elapsedMs: number): string {
 	return `${Math.floor(elapsedMs / 86400000)}d`;
 }
 
+/**
+ * Compact duration at minute resolution with the two largest non-zero units:
+ * "48m", "15h 56m", "1d 1h". Minutes appear only under one day; under one minute is "<1m".
+ */
+export function formatTimeUntil(ms: number): string {
+	const totalMin = Math.floor(Math.max(0, ms) / 60_000);
+	if (totalMin < 1) return "<1m";
+	if (totalMin < 60) return `${totalMin}m`;
+	const totalHours = Math.floor(totalMin / 60);
+	const [big, small] =
+		totalHours < 24
+			? [`${totalHours}h`, totalMin % 60 ? `${totalMin % 60}m` : ""]
+			: [`${Math.floor(totalHours / 24)}d`, totalHours % 24 ? `${totalHours % 24}h` : ""];
+	return small ? `${big} ${small}` : big;
+}
+
 /** Format a duration in milliseconds as a human-readable string (e.g. "2m 5s"). */
 export function formatDuration(ms: number): string {
 	const totalSec = Math.round(ms / 1000);

@@ -71,7 +71,7 @@ it("opens the full recorded ego question on demand and submits the selected opti
 			onOpenFiles={() => {}}
 		/>
 	));
-	expect(view.container.textContent).toContain("Input");
+	expect(view.container.textContent).toContain("Awaiting");
 	expect(view.getByText(question.title)).toBeTruthy();
 	fireEvent.click(view.getByRole("button", { name: "Open ego question" }));
 	expect(view.queryByText(question.title)).toBeNull();
@@ -109,7 +109,7 @@ it("opens a recorded free-text ego question without requiring numbered options",
 			onOpenFiles={() => {}}
 		/>
 	));
-	expect(view.container.textContent).toContain("Input");
+	expect(view.container.textContent).toContain("Awaiting");
 	fireEvent.click(view.getByRole("button", { name: "Open ego question" }));
 	expect(view.getByText("Which release checks should we run?")).toBeTruthy();
 	expect(view.getByRole("textbox")).toBeTruthy();

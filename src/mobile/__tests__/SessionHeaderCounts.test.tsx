@@ -50,10 +50,13 @@ it("matches Working, Idle and Awaiting row badges and excludes finished and exit
 		/>
 	));
 	expect(header(view)).toEqual(["3Working", "1Idle", "1Awaiting"]);
-	const badges = Array.from(view.container.querySelectorAll("span"), (element) => element.textContent);
-	expect(badges.filter((label) => label === "Working")).toHaveLength(3);
-	expect(badges.filter((label) => label === "Idle")).toHaveLength(2);
-	expect(badges.filter((label) => label === "Input")).toHaveLength(1);
+	const badges = Array.from(
+		view.container.querySelectorAll('button[data-control-layout="row"] span'),
+		(element) => element.textContent,
+	);
+	expect(badges.filter((label) => label === "Working")).toHaveLength(2);
+	expect(badges.filter((label) => label === "Idle")).toHaveLength(1);
+	expect(badges.filter((label) => label === "Awaiting")).toHaveLength(1);
 	await fireEvent.click(view.getByRole("button", { name: "1Awaiting" }));
 	expect(onSelect).not.toHaveBeenCalled();
 	expect(view.getByRole("button", { name: "Open session question" })).toBeTruthy();

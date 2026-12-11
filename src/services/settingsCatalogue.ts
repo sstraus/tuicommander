@@ -23,6 +23,11 @@ export interface SettingDescriptor {
 export function settingDescriptor(id: SettingId): SettingDescriptor {
 	return settingsCatalogue.fields[id];
 }
+/** Clamp a number to the minimum and maximum the Rust schema declares for the setting. */
+export function clampToSchema(id: SettingId, value: number): number {
+	const { minimum = Number.NEGATIVE_INFINITY, maximum = Number.POSITIVE_INFINITY } = settingDescriptor(id).schema;
+	return Math.max(minimum, Math.min(maximum, value));
+}
 export function settingLabel(id: SettingId | undefined, fallback: string): string {
 	return id ? t(settingDescriptor(id).labelKey, fallback) : fallback;
 }

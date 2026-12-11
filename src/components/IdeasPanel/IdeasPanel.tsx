@@ -227,7 +227,9 @@ export const IdeasPanel: Component<IdeasPanelProps> = (props) => {
 
 			<div class={cx(p.content, s.list)}>
 				<Show when={filteredIdeas().length === 0}>
-					<div class={s.empty}>{t("ideasPanel.empty", "No ideas yet.")}</div>
+					<div class={s.empty}>
+						{t("ideasPanel.empty", "Capture a thought here, then turn it into a plan or agent task.")}
+					</div>
 				</Show>
 				<For each={filteredIdeas()}>
 					{(idea) => (

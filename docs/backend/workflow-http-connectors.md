@@ -47,8 +47,13 @@ The cumulative byte limit covers all pages. Only nonmutating operations paginate
 The resulting typed array carries activity-output provenance into 003-e678
 `ForEach` expansion and retains source order.
 
-No request is automatically retried. HTTP 429 retains a numeric Retry-After hint;
-a mutating request stays uncertain. Other write failures also retain uncertainty. Failed reads (status, transport, parsing, bounds or output validation) complete as failed activities with stopped ownership.
+Read requests retry transport failures, transient HTTP errors and HTTP 429 within
+the original effect: at most three attempts in five minutes, bounded by the run
+deadline. Numeric Retry-After seconds delay the next attempt; a hint beyond the
+budget stops retry instead of sending early. Permanent responses, parsing errors,
+bounds and output-validation failures do not retry. Exhausted reads complete as
+failed activities with stopped ownership. Mutating requests never automatically
+retry; HTTP 429 and other write failures retain uncertainty.
 HTTP 202 retains the original effect digest as the pending handle when callback
 reconciliation is declared, otherwise it stays uncertain. An installed correlation
 header carries that precommitted digest. Callback ingestion must use the existing

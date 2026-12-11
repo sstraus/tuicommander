@@ -356,7 +356,7 @@ fn child_revision_and_full_content_remain_pinned_across_reopen() {
     let saved = store
         .save_neutral_contract_fixture("/project", "parent", 0, parent, &catalog, &handlers)
         .unwrap();
-    assert_eq!(saved.closure_pins().unwrap().len(), 2);
+    assert_eq!(saved.subflow_pins.len(), 1);
     let mut edited = definition;
     edited.instances[0]
         .config

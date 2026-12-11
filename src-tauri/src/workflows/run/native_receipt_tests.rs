@@ -50,6 +50,14 @@ async fn native_nonzero_check_retains_candidate_receipt() {
     };
     let receipt = &outputs["receipt"];
     assert_eq!(receipt["exitCode"], 1);
+    assert!(
+        receipt["diagnostics"]["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("+candidate")
+    );
+    assert_eq!(receipt["diagnostics"]["stderr"], "");
+    assert_eq!(receipt["diagnostics"]["stdoutTruncated"], false);
     assert_eq!(receipt["commit"], commit);
     assert_eq!(receipt["tree"], tree);
     let direct = f

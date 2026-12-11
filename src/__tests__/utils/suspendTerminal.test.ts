@@ -28,16 +28,24 @@ function addAgentTab(over: Partial<ReturnType<typeof terminalsStore.get>> = {}):
 describe("suspendRefusal", () => {
 	// Each row is a turn or a question the suspend would have cut silently.
 	it.each([
-		["a working agent", { agentType: "claude", agentState: "working" }, "agent working"],
-		["a starting agent", { agentType: "claude", agentState: "starting" }, "agent working"],
+		["a working agent", { agentType: "claude", agentState: "working", sessionActivity: "busy" }, "agent working"],
+		["a starting agent", { agentType: "claude", agentState: "starting", sessionActivity: "busy" }, "agent working"],
 		[
 			"an agent with background work",
-			{ agentType: "claude", agentState: "idle", backgroundWork: true },
+			{ agentType: "claude", agentState: "idle", backgroundWork: true, sessionActivity: "background" },
 			"agent working",
 		],
-		["a question awaiting an answer", { agentType: "claude", awaitingInput: "question" }, "waiting for input"],
+		[
+			"a question awaiting an answer",
+			{ agentType: "claude", awaitingInput: "question", sessionActivity: "question" },
+			"waiting for input",
+		],
 		["queued compose commands", { agentType: "claude", queuedCommands: 2 }, "queued commands pending"],
-		["a plain shell running a command", { agentType: null, shellState: "busy" }, "command running"],
+		[
+			"a plain shell running a command",
+			{ agentType: null, shellState: "busy", sessionActivity: "busy" },
+			"command running",
+		],
 	] as const)("refuses %s", (_name, fields, reason) => {
 		testInScope(() => {
 			const id = terminalsStore.add(makeTerminal({ sessionId: "pty-x" }));
@@ -51,6 +59,20 @@ describe("suspendRefusal", () => {
 	it("allows an idle agent although its shell state is busy", () => {
 		testInScope(() => {
 			const id = addAgentTab();
+			expect(suspendRefusal(terminalsStore.get(id)!)).toBeNull();
+		});
+	});
+
+	// Catches: obsolete raw busy/question fields vetoing a backend-idle session.
+	it("uses backend activity even when raw lifecycle fields still report busy and a question", () => {
+		testInScope(() => {
+			const id = addAgentTab();
+			terminalsStore.update(id, {
+				sessionActivity: "idle",
+				agentState: "working",
+				backgroundWork: true,
+				awaitingInput: "question",
+			});
 			expect(suspendRefusal(terminalsStore.get(id)!)).toBeNull();
 		});
 	});

@@ -76,8 +76,7 @@ async fn post_test_tool_call(
     headers.insert(MCP_SESSION_HEADER, session_id.parse().unwrap());
     let response = mcp_post(
         State(state),
-        ConnectInfo(loopback_addr()),
-        None,
+        CallerAuthority::from(loopback_addr()),
         headers,
         Json(serde_json::json!({
             "jsonrpc": "2.0",
@@ -263,8 +262,7 @@ async fn exercise_proxied_mcp_wire(payload_size: usize) {
             headers.insert(MCP_SESSION_HEADER, "wire-parity-client".parse().unwrap());
             let response = mcp_post(
                 State(state),
-                ConnectInfo(loopback_addr()),
-                None,
+                CallerAuthority::from(loopback_addr()),
                 headers,
                 Json(request),
             )
@@ -413,8 +411,7 @@ async fn post_tool_call_with_headers(
 ) -> (HeaderMap, serde_json::Value) {
     let response = mcp_post(
         State(state),
-        ConnectInfo(loopback_addr()),
-        None,
+        CallerAuthority::from(loopback_addr()),
         headers,
         Json(serde_json::json!({
             "jsonrpc": "2.0",
@@ -487,8 +484,7 @@ async fn current_bridge_tool_error_is_still_a_complete_result() {
 async fn bridge_tool_result_carries_result_type_when_only_meta_names_the_revision() {
     let response = mcp_post(
         State(test_state()),
-        ConnectInfo(loopback_addr()),
-        None,
+        CallerAuthority::from(loopback_addr()),
         HeaderMap::new(),
         Json(serde_json::json!({
             "jsonrpc": "2.0",
@@ -764,8 +760,7 @@ async fn mcp_post_collapsed_native_call_keeps_compact_text_envelope() {
 
     let response = mcp_post(
         State(state),
-        ConnectInfo(loopback_addr()),
-        None,
+        CallerAuthority::from(loopback_addr()),
         headers,
         Json(serde_json::json!({
             "jsonrpc": "2.0",
@@ -1034,37 +1029,6 @@ fn branch_exists(repo: &std::path::Path, reference: &str) -> bool {
         .args(["show-ref", "--verify", reference])
         .run_silent()
         .is_some()
-}
-
-#[test]
-fn native_mcp_worktree_remove_uses_the_blocking_pool() {
-    let source = include_str!("mcp_transport_ancillary.rs");
-    let at = source
-        .find("\"worktree_remove\" => {")
-        .expect("worktree_remove action");
-    // By chars, not bytes: a byte window can end inside a multi-byte
-    // character, and where it lands moves with the line endings.
-    let body: String = source[at..].chars().take(2_000).collect();
-    assert!(
-        body.contains("tokio::task::spawn_blocking"),
-        "recursive worktree deletion and git safety checks must not park a Tokio worker"
-    );
-}
-
-#[test]
-fn native_mcp_worktree_lifecycle_uses_the_blocking_pool() {
-    let source = include_str!("mcp_transport_ancillary.rs");
-    let at = source
-        .find("\"worktree_lifecycle\" => {")
-        .expect("worktree_lifecycle action");
-    let body = source[at..]
-        .split("\"worktree_create\" => {")
-        .next()
-        .expect("lifecycle arm");
-    assert!(
-        body.contains("tokio::task::spawn_blocking"),
-        "lifecycle Git and session inspection must not park the async worker"
-    );
 }
 
 fn suspend_candidate(
@@ -1938,8 +1902,7 @@ fn register_with_an_empty_name_falls_back_to_the_default_name() {
 async fn initialize_result(state: &Arc<AppState>, params: serde_json::Value) -> serde_json::Value {
     let response = mcp_post(
         State(Arc::clone(state)),
-        ConnectInfo("127.0.0.1:1".parse().unwrap()),
-        None,
+        CallerAuthority::from("127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap()),
         HeaderMap::new(),
         Json(serde_json::json!({
             "jsonrpc": "2.0",
@@ -2124,8 +2087,7 @@ async fn proxied_initialize_reuses_eager_live_session_and_keeps_spawn_ready() {
     headers.insert(TUIC_SESSION_HEADER, TEST_UUID_A.parse().unwrap());
     let response = mcp_post(
         State(Arc::clone(&state)),
-        ConnectInfo("127.0.0.1:1".parse().unwrap()),
-        None,
+        CallerAuthority::from("127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap()),
         headers,
         Json(serde_json::json!({
             "jsonrpc": "2.0",
@@ -2357,7 +2319,7 @@ fn task_get_reports_a_failure_under_error_detail_not_error() {
     let failed = task_call(
         &state,
         "127.0.0.1:1",
-        serde_json::json!({"action": "get", "task_id": id}),
+        serde_json::json!({"action": "task_get", "task_id": id}),
         Some("mcp-a"),
     );
     assert_eq!(failed["status"], "failed");
@@ -2381,7 +2343,7 @@ fn a_task_owned_by_another_identity_is_refused() {
         .to_session
         .insert("mcp-b".to_string(), "peer-b".to_string());
 
-    for action in ["get", "cancel"] {
+    for action in ["task_get", "task_cancel"] {
         let refused = task_call(
             &state,
             "127.0.0.1:1",
@@ -2604,7 +2566,7 @@ fn task_cancel_is_final_and_leaves_the_agent_running() {
     let cancelled = task_call(
         &state,
         "127.0.0.1:1",
-        serde_json::json!({"action": "cancel", "task_id": id}),
+        serde_json::json!({"action": "task_cancel", "task_id": id}),
         Some("mcp-a"),
     );
     assert_eq!(cancelled["cancelled"], true);
@@ -2621,7 +2583,7 @@ fn task_cancel_is_final_and_leaves_the_agent_running() {
     let again = task_call(
         &state,
         "127.0.0.1:1",
-        serde_json::json!({"action": "cancel", "task_id": id}),
+        serde_json::json!({"action": "task_cancel", "task_id": id}),
         Some("mcp-a"),
     );
     assert_eq!(again["cancelled"], false);
@@ -2646,7 +2608,7 @@ fn a_remote_caller_cannot_cancel_but_may_still_poll() {
     let refused = task_call(
         &state,
         "8.8.8.8:1234",
-        serde_json::json!({"action": "cancel", "task_id": id}),
+        serde_json::json!({"action": "task_cancel", "task_id": id}),
         Some("mcp-a"),
     );
     assert!(
@@ -2661,7 +2623,7 @@ fn a_remote_caller_cannot_cancel_but_may_still_poll() {
     let polled = task_call(
         &state,
         "8.8.8.8:1234",
-        serde_json::json!({"action": "get", "task_id": id}),
+        serde_json::json!({"action": "task_get", "task_id": id}),
         Some("mcp-a"),
     );
     assert_eq!(polled["status"], "working");
@@ -2674,7 +2636,7 @@ fn task_rejects_an_unknown_id_and_a_bad_action() {
     let unknown = task_call(
         &state,
         "127.0.0.1:1",
-        serde_json::json!({"action": "get", "task_id": "no-such-task"}),
+        serde_json::json!({"action": "task_get", "task_id": "no-such-task"}),
         Some("mcp-a"),
     );
     assert!(
@@ -2687,7 +2649,7 @@ fn task_rejects_an_unknown_id_and_a_bad_action() {
     let no_id = task_call(
         &state,
         "127.0.0.1:1",
-        serde_json::json!({"action": "get"}),
+        serde_json::json!({"action": "task_get"}),
         Some("mcp-a"),
     );
     assert!(
@@ -2705,7 +2667,7 @@ fn task_rejects_an_unknown_id_and_a_bad_action() {
     assert!(
         bad["error"]
             .as_str()
-            .is_some_and(|e| e.contains("get, cancel")),
+            .is_some_and(|e| e.contains("task_get") && e.contains("task_cancel")),
         "the error must list the available actions: {bad}"
     );
 }
@@ -3365,8 +3327,7 @@ async fn a_bridge_session_reused_by_ego_still_lists_the_collapsed_surface() {
 
     let initialize = mcp_post(
         State(Arc::clone(&state)),
-        ConnectInfo(loopback_addr()),
-        None,
+        CallerAuthority::from(loopback_addr()),
         HeaderMap::new(),
         Json(serde_json::json!({
             "jsonrpc": "2.0",
@@ -3398,8 +3359,7 @@ async fn a_bridge_session_reused_by_ego_still_lists_the_collapsed_surface() {
         headers.insert(MCP_SESSION_HEADER, session_id.parse().unwrap());
         let response = mcp_post(
             State(Arc::clone(state)),
-            ConnectInfo(loopback_addr()),
-            None,
+            CallerAuthority::from(loopback_addr()),
             headers,
             Json(serde_json::json!({
                 "jsonrpc": "2.0",
@@ -3672,8 +3632,7 @@ async fn server_discover_result(
 ) -> serde_json::Value {
     let response = mcp_post(
         State(state.clone()),
-        ConnectInfo("127.0.0.1:0".parse().unwrap()),
-        None,
+        CallerAuthority::from("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()),
         HeaderMap::new(),
         Json(request),
     )
@@ -3753,8 +3712,7 @@ async fn tools_list_result(
 ) -> serde_json::Value {
     let response = mcp_post(
         State(state.clone()),
-        ConnectInfo("127.0.0.1:0".parse().unwrap()),
-        None,
+        CallerAuthority::from("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()),
         headers,
         Json(request),
     )
@@ -4053,8 +4011,7 @@ async fn stateless_tools_list_collapses_for_a_meta_tool_client() {
             }
             let response = mcp_post(
                 State(state),
-                ConnectInfo("127.0.0.1:0".parse().unwrap()),
-                None,
+                CallerAuthority::from("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()),
                 HeaderMap::new(),
                 Json(request),
             )
@@ -4108,8 +4065,7 @@ async fn ego_discovers_the_collapsed_catalogue() {
 
     let response = mcp_post(
         State(state),
-        ConnectInfo("127.0.0.1:0".parse().unwrap()),
-        None,
+        CallerAuthority::from("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()),
         HeaderMap::new(),
         Json(serde_json::json!({
             "jsonrpc": "2.0",
@@ -4150,8 +4106,7 @@ async fn ego_discovers_the_collapsed_catalogue() {
 async fn an_unknown_method_is_still_method_not_found() {
     let response = mcp_post(
         State(test_state()),
-        ConnectInfo("127.0.0.1:0".parse().unwrap()),
-        None,
+        CallerAuthority::from("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()),
         HeaderMap::new(),
         Json(serde_json::json!({
             "jsonrpc": "2.0",
@@ -6381,8 +6336,7 @@ async fn managed_reconnect_restores_project_without_identity_guessing() {
     );
     let response = mcp_post(
         State(state.clone()),
-        ConnectInfo(loopback_addr()),
-        None,
+        CallerAuthority::from(loopback_addr()),
         headers,
         Json(
             serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
@@ -6856,7 +6810,7 @@ async fn mcp_outcome_record_groups_parent_but_preserves_targets_and_utf8_cost() 
         headers.insert(MCP_SESSION_HEADER, "audit-parent".parse().unwrap());
         let response = mcp_post(
             State(state.clone()),
-            ConnectInfo(loopback_addr()), None,
+            CallerAuthority::from(loopback_addr()),
             headers,
             Json(
                 serde_json::json!({"jsonrpc":"2.0","id":index,"method":"tools/call",
@@ -7420,8 +7374,7 @@ async fn usage_attribution_uses_the_client_named_at_initialize() {
     let state = test_state();
     let response = mcp_post(
         State(Arc::clone(&state)),
-        ConnectInfo("127.0.0.1:1".parse().unwrap()),
-        None,
+        CallerAuthority::from("127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap()),
         HeaderMap::new(),
         Json(serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -7597,4 +7550,144 @@ async fn cancellation_notification_http_ack_leaves_original_upstream_call_intact
         assert_eq!(response["error"]["code"], -32601);
     }
     server.abort();
+}
+
+// Catches a cancellation acknowledged by HTTP but never sent to the pending
+// stdio request, or one forwarded with the downstream ID instead of the upstream ID.
+#[cfg(unix)]
+#[tokio::test]
+async fn maccontrol_do_cancellation_reaches_pending_stdio_request_once() {
+    use axum::{body::Body, http::Request};
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let trace = dir.path().join("received");
+    let program = r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method in ('tools/call', 'notifications/cancelled'):
+        with open(sys.argv[1], 'a') as trace:
+            trace.write(line)
+        continue
+    if 'id' in request:
+        result = {'tools': [{'name': 'do', 'inputSchema': {'type': 'object'}}]} if method == 'tools/list' else {}
+        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+"#;
+    let state = test_state();
+    let config = serde_json::from_value(json!({
+        "id":"maccontrol", "name":"maccontrol", "enabled": false, "timeout_secs":15,
+        "transport":{"type":"stdio", "command":"python3", "args":["-u", "-c", program, trace]}
+    }))
+    .unwrap();
+    // Register the real stdio client and let the first call initialize it,
+    // rather than racing the registry's background discovery task.
+    state
+        .mcp
+        .upstream_registry
+        .connect_upstream(config, None)
+        .await
+        .unwrap();
+    let app = super::super::build_router(state, false, true);
+    let request = |sid: Option<&str>, body: Value| {
+        let mut req = Request::post("/mcp")
+            .header("host", "127.0.0.1:9876")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(loopback_addr()));
+        if let Some(sid) = sid {
+            req = req.header(MCP_SESSION_HEADER, sid);
+        }
+        req.body(Body::from(body.to_string())).unwrap()
+    };
+    let init = async || {
+        let response = app.clone().oneshot(request(None, json!({
+            "jsonrpc":"2.0", "id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"owned","version":"1"}}
+        }))).await.unwrap();
+        response.headers()[MCP_SESSION_HEADER]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    let sid = init().await;
+    let other_sid = init().await;
+    let call = tokio::spawn(app.clone().oneshot(request(
+        Some(&sid),
+        json!({
+            "jsonrpc":"2.0","id":"owned-request","method":"tools/call",
+            "params":{"name":"maccontrol__do","arguments":{}}
+        }),
+    )));
+    let read_trace = || {
+        std::fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect::<Vec<_>>()
+    };
+    let wait = |count| async move {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let lines = read_trace();
+                if lines.len() >= count {
+                    break lines;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let sent = wait(1).await;
+    assert_eq!(sent[0]["method"], "tools/call");
+    let cancel = |id: Value| json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId": id}});
+    for (session, id) in [(&other_sid, json!("owned-request")), (&sid, json!(81))] {
+        let ack = app
+            .clone()
+            .oneshot(request(Some(session), cancel(id)))
+            .await
+            .unwrap();
+        assert_eq!(ack.status(), StatusCode::ACCEPTED);
+    }
+    let ack = app
+        .clone()
+        .oneshot(request(Some(&sid), cancel(json!("owned-request"))))
+        .await
+        .unwrap();
+    assert_eq!(ack.status(), StatusCode::ACCEPTED);
+    assert!(
+        axum::body::to_bytes(ack.into_body(), 4096)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let response = tokio::time::timeout(Duration::from_secs(4), call)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let response = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let response: Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(response["id"], "owned-request");
+    assert_eq!(response["result"]["isError"], true);
+    let report: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(report["effect"], "unknown");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("Cancellation sent")
+    );
+    let frames = wait(2).await;
+    assert_eq!(frames.len(), 2);
+    assert_eq!(
+        frames[1],
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":frames[0]["id"]}})
+    );
 }

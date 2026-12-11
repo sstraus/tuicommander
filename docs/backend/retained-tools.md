@@ -75,8 +75,8 @@ replace the manual invocation, and apply runs only after a recorded approval.
 | Field | Value |
 |---|---|
 | Id | `test-janitor-evidence` |
-| Entry point | `.agents/skills/test-janitor/scripts/evidence.py` |
+| Entry point | `~/Gits/personal/skills/test-janitor/scripts/evidence.py` (global skill repo) |
 | Invocation | Manual on request, or the `evidence` command of the Test reduction with evidence subflow (`create_test_reduction_draft`, see [Workflow definitions](workflows.md#test-reduction-with-evidence-wf16e)) |
 | Prerequisites | Two complete schema-v1 AWS mutation runs (before and after the reduction); Python 3 |
-| Owner | The orchestrator repository |
+| Owner | The global skill repository `~/Gits/personal/skills` |
 | Output receipt | stdout JSON `baseline_kills`, `retained_kills`, `lost_kills`, `retention`, `mutation_only_tolerance_met`. Exit 0 valid with the tolerance met or N/A; exit 2 invalid or incompatible evidence (no stdout); exit 3 tolerance missed (receipt printed) |

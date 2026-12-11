@@ -67,6 +67,7 @@ describe("collective shortcut zoom with real tab stores", () => {
 			const tabs = openTabs();
 			const terminalLifecycle = createLifecycle();
 			const options = {
+				reviewSafeWorktrees: () => {},
 				terminalLifecycle,
 				shortcutHandlers: createHandlers(terminalLifecycle),
 			} as Parameters<typeof dispatchNativeMenuAction>[1];

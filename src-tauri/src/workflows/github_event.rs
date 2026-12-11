@@ -84,6 +84,11 @@ pub(crate) fn from_rest(
         } else {
             None
         },
+        base_ref: if kind == GithubResource::PullRequest {
+            Some(string("/base/ref")?)
+        } else {
+            None
+        },
         updated_at: string("/updated_at")?,
         actor: None,
     };
@@ -121,7 +126,12 @@ pub(crate) async fn open_snapshots(
             if kind == GithubResource::Issue && resource.get("pull_request").is_some() {
                 continue;
             }
-            snapshots.push(from_rest(repository, kind, resource)?);
+            match from_rest(repository, kind, resource) {
+                Ok(snapshot) => snapshots.push(snapshot),
+                Err(error) => {
+                    tracing::warn!(source="workflows", number=?resource["number"], %error, "GitHub trigger item skipped; remaining page items continue")
+                }
+            }
         }
         if list.len() < 100 {
             return Ok(snapshots);
@@ -195,11 +205,16 @@ pub(crate) fn from_poller_issues(
             labels: issue.labels.iter().map(|l| l.name.clone()).collect(),
             head: None,
             base: None,
+            base_ref: None,
             updated_at: issue.updated_at.clone(),
             actor: None,
         };
-        snapshot.validate()?;
-        snapshots.push(snapshot);
+        match snapshot.validate() {
+            Ok(()) => snapshots.push(snapshot),
+            Err(error) => {
+                tracing::warn!(source="workflows", number=snapshot.number, %error, "GitHub trigger item skipped; remaining list items continue")
+            }
+        }
     }
     Ok(Some(snapshots))
 }
@@ -221,6 +236,7 @@ pub(crate) fn from_poller_prs(
                 labels: pr.labels.iter().cloned().collect(),
                 head: Some(pr.head_sha.clone()),
                 base: Some(pr.base_sha.clone()),
+                base_ref: Some(pr.base_ref.clone()),
                 updated_at: pr.updated_at.clone(),
                 actor: None,
             };

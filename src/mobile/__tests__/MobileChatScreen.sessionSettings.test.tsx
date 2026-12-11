@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const { createAcpChat } = vi.hoisted(() => ({ createAcpChat: vi.fn() }));
 vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
 vi.mock("../../stores/settings", () => ({
-	settingsStore: { hydrate: vi.fn(async () => {}), state: { chatMuteIntermediateText: true } },
+	settingsStore: { hydrate: vi.fn(async () => {}), state: { chatMuteIntermediateText: true, egoExecutable: "" } },
 }));
 vi.mock("../../components/AIChatPanel/useAcpChat", () => ({ createAcpChat }));
 

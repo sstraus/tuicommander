@@ -37,3 +37,14 @@ fn ui_confirm_without_title_or_proposal_says_at_least_one() {
         "{text}"
     );
 }
+
+/// Catches: the required field per action drifting between description, schema and handler,
+/// so `voice speak` without text reaches the handler instead of naming the field.
+#[test]
+fn voice_speak_without_text_names_the_missing_field() {
+    let error = validate("voice", &json!({"action":"speak"})).unwrap();
+    let text = error["error"].as_str().unwrap();
+    assert!(text.contains("text"), "{text}");
+    assert!(validate("voice", &json!({"action":"speak","text":"hello"})).is_none());
+    assert!(validate("voice", &json!({"action":"status"})).is_none());
+}

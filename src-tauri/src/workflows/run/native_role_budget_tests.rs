@@ -52,7 +52,11 @@ async fn policy_role_spends_shared_budget_and_exhaustion_never_starts_replacemen
                 .insert("complete".into(), "replacement".into());
             d.control.edges.insert(
                 "replacement".into(),
-                [("complete".into(), "done".into())].into(),
+                [
+                    ("complete".into(), "done".into()),
+                    ("exhausted".into(), "done".into()),
+                ]
+                .into(),
             );
         },
     );

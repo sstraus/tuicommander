@@ -24,7 +24,13 @@ async fn first_frame_is_the_bearer_and_records_travel_both_ways() {
         let mut ws = accept_async(stream).await.unwrap();
         let first = ws.next().await.unwrap().unwrap();
         ws.send(Message::Binary(vec![9, 9].into())).await.unwrap();
-        let record = ws.next().await.unwrap().unwrap();
+        // Keepalive control messages can arrive before the first record.
+        let record = loop {
+            match ws.next().await.unwrap().unwrap() {
+                Message::Ping(_) | Message::Pong(_) => continue,
+                message => break message,
+            }
+        };
         (first, record)
     });
     let mut link = connect(&url, "room-1", &bearer()).await.unwrap();

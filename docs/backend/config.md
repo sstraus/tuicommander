@@ -108,7 +108,9 @@ Manages all application configuration as JSON files in the platform config direc
 | Windows | `%APPDATA%/com.tuic.commander/` |
 
 Legacy paths `{platform_config}/tuicommander/`, `{platform_config}/tui-commander/`
-and `~/.tuicommander/` are auto-migrated on first launch.
+and `~/.tuicommander/` are auto-migrated on first launch. Migration publishes
+`config.json` last, so an incomplete copy falls back to the legacy directory and
+can be retried on the next launch.
 
 `tuic-remote --instance <id>` selects an isolated named namespace at process
 bootstrap. Named files live below the platform path above at
@@ -391,7 +393,9 @@ while the already-bound listener kept serving, surfacing only at the next boot.
 All three writers also share `server_settings_changed` and rebind the listener
 through `restart_after_server_settings_change` when `services.server.{enabled,port,
 ipv6_enabled}` or `services.auth.{username,password_hash}` move, so the running
-process can never serve a configuration the disk disagrees with.
+process can never serve a configuration the disk disagrees with. Once the HTTP
+save is dispatched, the same blocking worker owns both the commit and its runtime
+effects. A request timeout does not imply the save was rolled back.
 
 `commit_config_change` itself bumps `relay.config_revision` after every write.
 `relay_client::supervise` — spawned at boot whether or not the relay is enabled —
@@ -471,10 +475,11 @@ cleartext copy does not survive on disk.
 | `prevent_sleep_when_busy` | `bool` | `false` | Prevent idle system sleep while backend-owned agent work remains live |
 | `suggest_followups` | `bool` | `true` | Show `suggest:` follow-up actions |
 | `issue_filter` | `Option<String>` | `"assigned"` | GitHub Issues filter: "assigned", "created", "mentioned", "all", "disabled" |
-| `experimental_features_enabled` | `bool` | `false` | Opts in to the AI Chat panel shell and SSH Tunnels. It has no sub-flags: `ai_chat_enabled`, `ai_triage_enabled` and `ai_watchers_enabled` went with the embedded AI engine (#784-0aec). A `config.json` written before that upgrade still carries them and still loads — `AppConfig` has no `deny_unknown_fields`, and `a_config_written_before_the_ai_engine_was_deleted_still_loads` holds that open |
-| `auto_show_pr_popover` | `bool` | `true` | Auto-show PR popover when switching to a branch with a PR |
+| `experimental_features_enabled` | `bool` | `false` | Opts in to SSH Tunnels. AI Chat is available without this switch. It has no sub-flags: `ai_chat_enabled`, `ai_triage_enabled` and `ai_watchers_enabled` went with the embedded AI engine (#784-0aec). A `config.json` written before that upgrade still carries them and still loads — `AppConfig` has no `deny_unknown_fields`, and `a_config_written_before_the_ai_engine_was_deleted_still_loads` holds that open |
+| `auto_show_pr_popover` | `bool` | `true` | Open the git panel PR tab once when switching to a branch with an open PR |
 | `update_channel` | `String` | `"stable"` (`"beta"` in beta builds) | Update channel: "stable", "beta" or "nightly"; legacy stable choices migrate once on beta builds |
 | `inline_blame_enabled` | `bool` | `true` | Show GitLens-style inline git blame on the code editor's active line |
+| `github_pr_event_streams` | `bool` | `false` | Use native GitHub.com PR event streams after GitHub grants preview access. The poller applies changes on its next pass. |
 | `github_use_gh_cli` | `bool` | `true` | Use the gh CLI login (`gh auth token --hostname github.com`) as a github.com token source after `GH_TOKEN`/`GITHUB_TOKEN` and before OAuth |
 | `show_block_timestamps` | `bool` | `true` | Label each command block with its elapsed time while Ctrl+Cmd is held. Frontend-gated (painted by the renderer); stored here for persistence |
 | `show_scrollbar_marks` | `bool` | `true` | Draw command-block marks on the terminal scrollbar. Frontend-gated, toggled from Settings > Terminal |
@@ -1113,7 +1118,7 @@ The `ego` entry supports optional `ego_mode` (`plan|default|edits|auto|yolo`) an
 
 `agents.json` stores `launch_instructions: string` as user additions at global and agent level. The composer emits enabled modules, global additions, then agent additions. Empty additions add nothing. `launch_modules` maps stable module IDs (`markers`, `working_with_user`, `waiting`, `git_worktree`, `process_safety`, `children`) to booleans; missing means enabled. Effective flags are global AND per-agent. `launch_instructions_disabled` suppresses modules and additions at either scope. `launch_additions_migrated` records the one-time conversion of legacy replacements: exact marker-default copies are removed, real custom text is retained, and empty replacements become explicit off. Migration runs inside the existing agents-file update lock. Root and child launch files are separate; only child files contain Children. See the user guide, "Launch Instructions". When mdkb is on PATH or in a known install directory (stat-only check, cached per process, reset by `write_files` and by `install_mdkb`/`uninstall_mdkb`), `launch_instructions::MDKB_RULE` is emitted after the modules and before additions.
 
-On Unix, the shared PATH shim consumes `TUIC_CLAUDE_SETTINGS` and adds Claude hook settings before instruction injection. Named commands, `env` prefixes and script wrappers use the same path; absolute-path manual commands bypass it. The variable is removed before agent exec so tool subprocesses do not inherit the implicit hook policy. Explicit settings, bare mode and administrative commands keep precedence.
+On Unix, the shared PATH shim consumes `TUIC_CLAUDE_SETTINGS` and adds Claude hook settings before instruction injection. In a TUIC shell the variable holds one inline settings document: the hooks (when status signals are on) plus `permissions.additionalDirectories` with the session's `attachments/pty-<id>` folder, never `--add-dir` (#3432-19c9). Named commands, `env` prefixes and script wrappers use the same path; absolute-path manual commands bypass it. The variable is removed before agent exec so tool subprocesses do not inherit the implicit hook policy. Explicit settings, bare mode and administrative commands keep precedence.
 
 Each agent entry may contain `native_status_signals: boolean`. For Claude and Codex, an absent value means `true`; `false` disables launch argument injection. `hook_instrumentation` controls only explicit global installation and remains off when absent.
 

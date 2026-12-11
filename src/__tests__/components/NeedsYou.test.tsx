@@ -1,104 +1,84 @@
-import { fireEvent, render, screen } from "@solidjs/testing-library";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "@testing-library/jest-dom/vitest";
+import { fireEvent, render, screen, within } from "@solidjs/testing-library";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../../invoke", () => ({ invoke: vi.fn(() => Promise.resolve(null)), listen: vi.fn() }));
+vi.mock("../../invoke", () => ({
+	invoke: vi.fn(() => Promise.resolve(null)),
+	listen: vi.fn(() => Promise.resolve(() => {})),
+}));
+
+import { Sidebar } from "../../components/Sidebar/Sidebar";
+import { useAppShortcutHandlers } from "../../hooks/useAppShortcutHandlers";
+import { agentsSection } from "../../stores/agentsSection";
+import { repositoriesStore as repos } from "../../stores/repositories";
+import { terminalsStore as terminals } from "../../stores/terminals";
 
 import { makeTerminal } from "../helpers/store";
 
-type Stores = {
-	terminals: typeof import("../../stores/terminals").terminalsStore;
-	repos: typeof import("../../stores/repositories").repositoriesStore;
-	needsYou: typeof import("../../stores/needsYou");
-};
-
-async function load(): Promise<Stores> {
-	vi.resetModules();
-	return {
-		terminals: (await import("../../stores/terminals")).terminalsStore,
-		repos: (await import("../../stores/repositories")).repositoriesStore,
-		needsYou: await import("../../stores/needsYou"),
-	};
-}
-
-function agentIn(stores: Stores, repo: string, branch: string, name: string): string {
-	if (!stores.repos.state.repositories[repo]) stores.repos.add({ path: repo, displayName: repo.slice(1) });
-	stores.repos.setWorkspace(repo, branch, { branchName: branch });
-	const id = stores.terminals.add(makeTerminal({ name, agentType: "claude" }));
-	stores.repos.addTerminalToWorkspace(repo, branch, id);
-	return id;
-}
-
 describe("Needs you", () => {
-	beforeEach(() => vi.useFakeTimers({ toFake: ["Date"] }));
-	afterEach(() => vi.useRealTimers());
-
-	// Catches: the list (and Cmd+U) visiting sessions in creation order instead of
-	// putting the one forgotten longest first, and listing sessions nobody waits on.
-	it("lists only waiting sessions, oldest first, with repo, branch and question", async () => {
-		const stores = await load();
-		const first = agentIn(stores, "/ego", "feat/goal", "a");
-		const second = agentIn(stores, "/mdkb", "fix/lock", "b");
-		agentIn(stores, "/ego", "main", "idle");
-
-		vi.setSystemTime(1_000);
-		stores.terminals.setAwaitingInput(second, "error");
-		expect(stores.needsYou.waitingEntries().map((e) => e.id)).toEqual([second]);
-		vi.setSystemTime(5_000);
-		stores.terminals.update(first, { questionText: "Proceed with 41 files?" });
-		stores.terminals.setAwaitingInput(first, "question");
-
-		const entries = stores.needsYou.waitingEntries();
-		expect(entries.map((e) => e.id)).toEqual([second, first]);
-		expect(entries[1]).toMatchObject({
-			repoName: "ego",
-			branchName: "feat/goal",
-			question: "Proceed with 41 files?",
-			kind: "question",
-		});
-		expect(stores.needsYou.waitingCountForRepo("/ego")).toBe(1);
-
-		stores.terminals.clearAwaitingInput(second);
-		expect(stores.needsYou.waitingEntries().map((e) => e.id)).toEqual([first]);
-	});
-});
-
-describe("NeedsYouBanner placement", () => {
-	const viewport = { top: 100, bottom: 300 } as DOMRect;
-	const row = (top: number, height = 20) =>
-		({ getBoundingClientRect: () => ({ top, bottom: top + height, height }) }) as unknown as HTMLElement;
-
-	// Catches: a row scrolled out of the list counted as visible, so the banner never shows.
-	it("classifies rows against the visible part of the list", async () => {
-		const { placementOf } = await import("../../components/Sidebar/NeedsYouBanner");
-		expect(placementOf(null, viewport)).toBe("hidden");
-		expect(placementOf(row(150, 0), viewport)).toBe("hidden");
-		expect(placementOf(row(60), viewport)).toBe("above");
-		expect(placementOf(row(320), viewport)).toBe("below");
-		expect(placementOf(row(150), viewport)).toBe("visible");
-		expect(placementOf(row(290), viewport)).toBe("visible");
+	afterEach(() => {
+		agentsSection._testStopTracking();
+		repos._testCancelPendingSave();
 	});
 
-	// Catches: a waiting session inside a closed repository staying invisible, and a banner
-	// click that neither opens the repository nor the session.
-	it("shows a closed repository's waiting session and reveals it on click", async () => {
-		const stores = await load();
-		const { NeedsYouBanner } = await import("../../components/Sidebar/NeedsYouBanner");
-		const id = agentIn(stores, "/ego", "feat/goal", "a");
-		stores.repos.toggleExpanded("/ego");
-		expect(stores.repos.state.repositories["/ego"].expanded).toBe(false);
-		const scroller = document.createElement("div");
-		document.body.append(scroller);
-		render(() => <NeedsYouBanner scroller={() => scroller} />);
+	// Catches: the sidebar excludes errors while the header/repository/shortcut
+	// use a second list, or stale legacy awaitingInput overrides backend activity.
+	it("keeps_question_and_error_agents_in_the_same_sidebar_counts_and_jump_list", async () => {
+		repos.add({ path: "/repo", displayName: "repo" });
+		repos.setWorkspace("/repo", "main", { branchName: "main" });
+		const question = terminals.add(makeTerminal({ name: "question-agent", agentType: "claude" }));
+		const error = terminals.add(makeTerminal({ name: "error-agent", agentType: "claude" }));
+		for (const id of [question, error]) repos.addTerminalToWorkspace("/repo", "main", id);
+		terminals.update(question, { sessionActivity: "question", questionText: "Ship it?", lastActivityAt: 1000 });
+		terminals.update(error, { sessionActivity: "error", lastActivityAt: 2000 });
+		agentsSection.setCollapsed(false);
+		repos.toggleExpanded("/repo");
+		const noop = () => {};
+		render(() => (
+			<>
+				<Sidebar
+					onBranchSelect={noop}
+					onAddTerminal={noop}
+					onRemoveBranch={noop}
+					onRenameBranch={noop}
+					onAddWorktree={noop}
+					onAddRepo={noop}
+					onRepoSettings={noop}
+					onRemoveRepo={noop}
+					onOpenSettings={noop}
+				/>
+			</>
+		));
+		const needsYou = within(screen.getByTestId("agents-needs-you"));
+		expect(needsYou.getByText("question-agent")).toBeInTheDocument();
+		expect(needsYou.getByText("error-agent")).toBeInTheDocument();
+		expect(within(screen.getByTestId("agents-active")).queryByText("error-agent")).toBeNull();
+		expect(within(screen.getByTestId("agents-section-toggle")).getByTitle("Needs you")).toHaveTextContent("2");
+		expect(needsYou.getByText("blocked")).toBeInTheDocument();
+		expect(screen.getByTestId("repo-needs-you-count")).toHaveTextContent("2 need you");
 		expect(screen.queryByTestId("needs-you-banner")).toBeNull();
 
-		stores.terminals.setAwaitingInput(id, "question");
-		const banner = await screen.findByTestId("needs-you-banner");
-		expect(banner.textContent).toContain("1 need you");
-		expect(banner.textContent).toContain("ego");
+		fireEvent.click(needsYou.getByText("error-agent"));
+		expect(terminals.state.activeId).toBe(error);
+		const handlers = useAppShortcutHandlers({
+			terminalLifecycle: {},
+			gitOps: {},
+			splitPanes: {},
+			quickSwitcher: {},
+		} as Parameters<typeof useAppShortcutHandlers>[0]);
+		handlers.jumpWaitingTerminal?.();
+		expect(terminals.state.activeId).toBe(question);
+		handlers.jumpWaitingTerminal?.();
+		expect(terminals.state.activeId).toBe(error);
 
-		fireEvent.click(banner);
-		expect(stores.repos.state.repositories["/ego"].expanded).toBe(true);
-		expect(stores.terminals.state.activeId).toBe(id);
-		scroller.remove();
+		// Clearing backend activity retracts every count even with legacy awaitingInput set.
+		terminals.update(error, { sessionActivity: "idle", awaitingInput: "question" });
+		expect(needsYou.queryByText("error-agent")).toBeNull();
+		expect(within(screen.getByTestId("agents-section-toggle")).getByTitle("Needs you")).toHaveTextContent("1");
+		expect(screen.getByTestId("repo-needs-you-count")).toHaveTextContent("1 need you");
+		terminals.update(question, { sessionActivity: "idle" });
+		expect(within(screen.getByTestId("agents-section-toggle")).queryByTitle("Needs you")).toBeNull();
+		// The jump schedules the sidebar reveal for the next frame.
+		await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 	});
 });

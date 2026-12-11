@@ -81,24 +81,6 @@ pub(crate) struct NeutralPublication {
     pub subflow_pins: BTreeSet<PublicationPin>,
 }
 
-impl NeutralPublication {
-    /// The root identity plus the stored, verified descendant identities.
-    /// A content hash is not a signature or dispatch authority.
-    #[cfg(test)]
-    pub(crate) fn closure_pins(&self) -> Result<BTreeSet<PublicationPin>, String> {
-        let mut pins = self.subflow_pins.clone();
-        pins.insert(PublicationPin {
-            reference: PublicationRef {
-                project: self.project.clone(),
-                id: self.id.clone(),
-                revision: self.revision,
-            },
-            sha256: content_digest(self)?,
-        });
-        Ok(pins)
-    }
-}
-
 impl NeutralDefinition {
     pub(super) fn validate_schema(&self) -> Result<(), String> {
         self.inputs.check_schema("workflow inputs")?;
@@ -333,15 +315,20 @@ impl NeutralDefinition {
         outputs: &BTreeMap<usize, BTreeMap<String, super::data_binding::Datum>>,
         scopes: &super::scope_data::ScopeValues,
     ) -> Result<super::data_binding::ResolvedInputs, String> {
-        super::data_binding::resolve_bindings(
-            self.end_output_bindings
-                .get(end)
-                .unwrap_or(&self.output_bindings),
-            workflow,
-            outputs,
-            &self.outputs,
-            scopes,
-        )
+        let bindings = self
+            .end_output_bindings
+            .get(end)
+            .unwrap_or(&self.output_bindings);
+        let bindings = bindings
+            .iter()
+            .filter(|(name, source)| {
+                !matches!(source, super::data_binding::DataSource::ActivityOutput { activity, .. }
+                    if !outputs.contains_key(activity)
+                        && self.outputs.fields.get(*name).is_some_and(|field| !field.required))
+            })
+            .map(|(name, source)| (name.clone(), source.clone()))
+            .collect();
+        super::data_binding::resolve_bindings(&bindings, workflow, outputs, &self.outputs, scopes)
     }
 
     /// Validate values without asserting subject freshness or host authority.
@@ -369,29 +356,7 @@ impl NeutralDefinition {
 
 impl WorkflowStore {
     /// Create with expected revision 0; update with the current latest revision.
-    /// Each successful call inserts an immutable new revision. The catalog and
-    /// handler inventory only establish pin consistency, not permission.
-    #[cfg(test)]
-    pub(crate) fn save_neutral_publication(
-        &self,
-        project: &str,
-        id: &str,
-        expected_revision: i64,
-        definition: NeutralDefinition,
-        catalog: &WorkflowCatalog,
-        handlers: &BTreeSet<HandlerRef>,
-    ) -> Result<NeutralPublication, String> {
-        self.save_neutral_publication_checked(
-            project,
-            id,
-            expected_revision,
-            definition,
-            catalog,
-            handlers,
-            |_, _| Ok(()),
-        )
-    }
-
+    /// Each successful call inserts an immutable new revision.
     /// Runs the host service check on the same verified snapshot before insertion.
     #[allow(clippy::too_many_arguments)] // Publication identity, content and validation share one transaction.
     pub(super) fn save_neutral_publication_checked(
@@ -468,16 +433,25 @@ impl WorkflowStore {
                 )
                 .map_err(|e| format!("read publication draft fence: {e}"))?;
             if current != draft.revision {
-                return Err("neutral draft revision changed".into());
+                return Err(super::neutral_api::refusal::DRAFT_REVISION_CHANGED.into());
             }
-            let already_published:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM neutral_workflow_presentation WHERE project=?1 AND id=?2 AND draft_revision=?3)",params![project,id,draft.revision],|r|r.get(0)).map_err(|e|e.to_string())?;
-            if already_published {
-                return Err("neutral draft is unchanged since publication".into());
+            // Publishing an unchanged draft again returns its publication, not a second revision.
+            let published: Option<i64> = tx
+                .query_row(
+                    "SELECT revision FROM neutral_workflow_presentation WHERE project=?1 AND id=?2 AND draft_revision=?3 ORDER BY revision DESC LIMIT 1",
+                    params![project, id, draft.revision],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("read publication of draft: {e}"))?;
+            if let Some(revision) = published {
+                drop(tx);
+                return self.get_neutral_publication(project, id, revision, catalog, handlers);
             }
         }
         let current: i64 = tx.query_row("SELECT COALESCE(MAX(revision),0) FROM neutral_workflow_publications WHERE project=?1 AND id=?2", params![project, id], |row| row.get(0)).map_err(|e| format!("read neutral revision: {e}"))?;
         if current != expected_revision {
-            return Err("stale neutral workflow revision".into());
+            return Err(super::neutral_api::refusal::PUBLICATION_REVISION_STALE.into());
         }
         publication.subflow_pins = derive_subflow_pins(&tx, &publication, catalog, handlers)?;
         let children = read_closure_members(&tx, &publication, catalog, handlers)?;
@@ -606,6 +580,21 @@ fn read_verified(
         ));
     }
     publication.definition.validate_schema()?;
+    for pin in publication.pins.pins() {
+        if let Some(descriptor) = catalog.get(&pin.id)
+            && matches!(
+                descriptor.handler.name.as_str(),
+                "native.agent.worker" | "host.agent.role"
+            )
+            && catalog.pin(&pin.id)?.sha256 != pin.sha256
+        {
+            return Err(super::neutral_api::refusal::descriptor_republish_required(
+                &publication.id,
+                publication.revision,
+                &pin.id,
+            ));
+        }
+    }
     publication
         .pins
         .verify_instances(catalog, &publication.definition.instances, handlers)

@@ -1,6 +1,13 @@
 /** Logical-line reply grammar shared by Chat, clipboard and terminal overlays. */
 import intentMarker from "../../src-tauri/crates/tuic-terminal/src/intent_marker.json";
 export const AGENT_BULLETS = intentMarker.bullets;
+const REPLY_BULLET_RE = new RegExp(`^[${AGENT_BULLETS}]\\s*`, "u");
+export const REPLY_BULLET_BEFORE_ANSWER_RE = new RegExp(`^[\\t ${AGENT_BULLETS}]*(?=💬)`, "u");
+
+export function stripReplyBullet(line: string): string {
+	return line.trimStart().replace(REPLY_BULLET_RE, "");
+}
+
 export const ANSWER_MARKER_RE = new RegExp(intentMarker.answerPrefix);
 const INTENT_TITLE_RE = new RegExp(intentMarker.title);
 const INTENT_ANSWER_RE = new RegExp(intentMarker.answer);

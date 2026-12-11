@@ -4,6 +4,7 @@ import appChoiceOptions from "../../src-tauri/src/settings/app_choice_options.js
 import { settingStoreDefaults } from "../generated/settingStoreDefaults";
 import { setLocale } from "../i18n";
 import { invoke } from "../invoke";
+import { clampToSchema } from "../services/settingsCatalogue";
 import { settingsRefresh } from "../services/settingsRefresh";
 import { HttpRpcError } from "../transport/http";
 import type { IssueFilterMode } from "../types";
@@ -708,13 +709,13 @@ function createSettingsStore() {
 
 		/** Set terminal font weight */
 		setFontWeight(weight: number): void {
-			setState("fontWeight", Math.max(100, Math.min(900, Math.round(weight / 100) * 100)));
+			setState("fontWeight", clampToSchema("app.font_weight", Math.round(weight / 100) * 100));
 			save();
 		},
 
 		/** Set default font size */
 		setDefaultFontSize(size: number): void {
-			setState("defaultFontSize", Math.max(8, Math.min(32, size)));
+			setState("defaultFontSize", clampToSchema("app.default_font_size", size));
 			save();
 		},
 
@@ -796,7 +797,7 @@ function createSettingsStore() {
 		},
 
 		setStandbyTimeoutMinutes(minutes: number): void {
-			setState("standbyTimeoutMinutes", Math.max(0, Math.min(60, minutes)));
+			setState("standbyTimeoutMinutes", clampToSchema("app.standby_timeout_minutes", minutes));
 			save();
 		},
 
@@ -860,7 +861,7 @@ function createSettingsStore() {
 
 		/** Set max tab name length */
 		setMaxTabNameLength(length: number): void {
-			setState("maxTabNameLength", Math.max(10, Math.min(60, length)));
+			setState("maxTabNameLength", clampToSchema("app.max_tab_name_length", length));
 			save();
 		},
 
@@ -1071,14 +1072,9 @@ function createSettingsStore() {
 			return IDE_NAMES[state.ide] || IDE_NAMES[DEFAULTS.ide];
 		},
 
-		/** Whether the AI Chat panel is offered at all.
-		 *
-		 * Its own `ai_chat_enabled` sub-flag went with the embedded engine
-		 * (#784-0aec) — there is nothing left for a second toggle to switch on.
-		 * The panel is a shell until ego drives it (#785-58ca), so it stays behind
-		 * the experimental master toggle, which is off by default. */
+		/** AI Chat is always reachable; its checklist owns missing prerequisites. */
 		isAiChatEnabled(): boolean {
-			return state.experimentalFeaturesEnabled;
+			return true;
 		},
 
 		/** Whether an ego binary is named at all. Rust refuses every connect while

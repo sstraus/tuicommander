@@ -4,7 +4,7 @@ While public reasoning streams, AI Chat keeps the **Working…** indicator in pl
 
 While an agent works, Chat shows a breathing dot and ring in the theme accent color beside **Working…**. Desktop and mobile share this indicator. With reduced motion enabled, the dot is static and the ring is hidden. The indicator disappears when the turn ends; provider retry messages take its place while a request waits to retry.
 
-The open AI Chat conversation follows across desktop, phone and tablet connected to the same host. Open or select a conversation on either device to show it on the others. The last selection saved by the host wins. A device that was offline reads the current selection when it reconnects. This does not change a session header's **CLI | Chat** choice: that view stays per device. Drafts, tab layout and repository pins also stay local.
+The open AI Chat conversation follows across desktop, phone and tablet connected to the same host. Open or select a conversation on either device to show it on the others. The last selection saved by the host wins. When desktop and phone reopen the same saved conversation together, they share its connection and history replay rather than resuming it twice. A device that was offline reads the current selection when it reconnects. This does not change a session header's **CLI | Chat** choice: that view stays per device. Drafts, tab layout and repository pins also stay local.
 
 On desktop, AI Chat and session Chat share the same 14px default reading scale. Terminal zoom in, zoom out and reset also update AI Chat using the active terminal's zoom step. With no active terminal, AI Chat uses its default size. Font family, line height, weight and colors do not change when you switch between the two Chat views. Mobile keeps its device-local Chat font preference.
 
@@ -17,10 +17,19 @@ no tool loop and no sandbox of its own.
 
 Click the free-context indicator (for example, **92% free**, or **Context** before usage is reported) to see context occupancy, nominal remaining tokens, and session cost when reported. The same popup offers **Compact context** when supported and **Fresh start**. Use **Hide goal** to collapse goal details without stopping or changing the goal.
 
+The setup checklist uses the executable selected in **Settings → General**, just
+like the AI Chat settings page. An installed ego found on the host is only a
+suggestion until you select it. With no selected executable, the checklist shows
+**Not configured** and asks you to configure ego before choosing a provider or
+signing in. Provider-query failures do not clear a selected executable.
+Chat opens while this check runs. The checklist shows **Checking providers…**
+until the result arrives; a slow check does not hide the panel or composer.
+
 ## Before it can talk
 
-1. Turn on **Experimental Features** in `Settings > General`. The panel is behind
-   it and there is no separate AI Chat switch.
+AI Chat shows a setup checklist until it receives a first successful reply. The checklist uses the configured executable, the model selected in ego, and ego’s credential status. On phones, steps that cannot run there tell you where to finish on the host. A failed or stopped turn does not complete setup.
+
+1. Open **AI Chat** from the desktop status bar or **Chat** on mobile. No experimental switch is required.
 2. Set **ego executable** in `Settings > General` (**Install latest** downloads and selects the latest ego release; **Select…** opens a file picker). While it is empty, ACP is not
    configured: the panel explains why it is inactive and offers **Configure ego**, which opens
    the ego section in General. Use `Settings > AI Chat` to log in to a provider and select
@@ -42,6 +51,8 @@ acknowledges the ceiling. Without a repo selection, launch behavior is unchanged
 The desktop composer uses one compact card. Its header shows **Repository · name** and an independent repository pin. The document button on the right parks the draft; its tooltip offers restore or swap when a draft is parked. The blue play button sends while idle; while ego works it sends too, and ego takes the message into the running turn. Stop remains beside the input during a running turn. The desktop input grows with the draft. Stop and Send keep their fixed control size and align to its bottom edge. The header, input row and footer use the same content edges.
 
 Pasting an image starts ego when needed before checking image support. Finder image copies attach the image rather than its filename; mixed clipboard data with substantive text pastes as text, as in Ideas and terminal Compose. An empty text clipboard flavor does not suppress an available image.
+
+A file upload that finishes after you switch conversations is not added to the new draft. Send choices on a reply can be used once; recreating the reply row does not unlock it.
 
 While ego waits to retry a provider request, AI Chat shows the cause, attempt
 number and a live countdown. The countdown starts when the update arrives and
@@ -130,6 +141,10 @@ Nothing is sent silently. Open a conversation with
 When ego reports an exhausted context and supports compaction, AI Chat shows **Compacting conversation**, and ego continues the same conversation in compacted form; AI Chat then sends the original prompt again once. Text, images, file references and repository context stay the same. **Conversation compacted** confirms the compaction. A compaction failure stops recovery and shows the error. If the repeated prompt exhausts context again, AI Chat stops instead of compacting in a loop. The manual **Compact** action uses the same path. The conversation keeps its tab, its id and its repository pin; compaction never opens a second tab. Switching conversations while compaction is pending keeps your newer selection and prevents an automatic replay into it. A different conversation can still send while compaction is pending. Its own manual or automatic compaction waits for the first operation, then runs only if that conversation is still selected. In the compacting conversation, Send leaves your draft and attachments in the composer until compaction finishes; submit them again when ready.
 
 ## Compact panel controls
+
+After a pause is accepted, the active status says **Pause pending…** until the running tool reaches the paused boundary. **Resume** remains available.
+
+Closing a chat tab stops its running turn without disconnecting other conversations, including a prompt that is still being sent. The tab closes immediately; its saved history stays in the session list. If the stop request fails, an error notification names the conversation and warns that it may still be running. Reopen it and try **Stop** again. After a successful stop, reopen it to see the cancelled turn or send another prompt.
 
 The header contains the conversation title picker, **New**, **⋯**, and window controls. The tab strip appears only when two or more tabs are open. **⋯** contains labelled session settings, pause/resume, compact, fork, new-conversation options, and deletion actions. Capability and busy-state restrictions still apply.
 
@@ -362,13 +377,18 @@ read its full command and output.
   advertised that extension, so a build without it shows no button rather than a
   button that fails. Resume remains available when a paused turn ends at its
   boundary; select it to continue the conversation.
-- **Send during a turn** sends the message at once. The send action is labelled
-  **Steer** while a turn runs: ego takes the message into the running turn at its
-  next safe point and echoes it into the conversation. Text, images and file
-  references all go this way; there is no client-side queue. If ego cannot take
-  the message (for example, the turn was stopped before it was inserted), the
-  conversation shows the refusal and nothing is sent again. Stop affects the running turn
-  for every view.
+- **Send during a turn** uses **Steer** on desktop and phone. TUIC cancels the
+  displayed running turn, waits for cancellation, then submits the correction
+  once as a replacement turn. It never silently redirects a stale Steer action
+  to a newer turn. The correction shows **Queued** until insertion is
+  acknowledged; TUIC does not hold a second copy in a local queue.
+  **Delivered in this turn** refers to admission in the replacement turn, not
+  proof that the model acted on the correction. An explicit rejection shows **Not delivered**
+  and **Resend**, which retries the same submission. If TUIC loses the receipt
+  it shows **Delivery not confirmed** rather than offering a potentially duplicate
+  resend. **Stop** affects the active turn on all devices and leaves your unsent
+  draft in the composer. If mid-turn delivery is unavailable, you can send it
+  after the turn ends.
 - The activity indicator stays on **Working…** while a turn runs. Tool names appear in their transcript entries, not in the activity indicator. If delegated agents are still active after the turn ends, the indicator shows their count. A message sent during a turn addresses the current chat turn, not a delegated agent directly.
 - **Session settings** are published by the current conversation. On desktop, click the model,
   reasoning and mode summary below the input, or use **⋯ → Session settings**.
@@ -405,6 +425,12 @@ When AI Chat is hidden, its status-bar button shows the number of unanswered
 permissions and forms. The desktop sends one notification for each new question;
 answering it removes the badge and closes its notification.
 
+AI Chat requests in **Needs you** and phone notifications open and highlight the specific question. On a phone, shared conversation updates do not switch away from that question or interrupt its initial connection; you can still choose another conversation. If the connection still holds its receipt, the same link shows the result instead; older links say the request is no longer available. A receipt can name a fixed option from the form; free-text answers remain private.
+
+Choosing an AI Chat suggested reply sends a normal message, not a permission approval. Once accepted, the offer shows the chosen text, source and time across clients viewing the connection.
+
+For a hands-on request, choose **Open terminal** or **Open preview**. Opening the view does not answer the request. Return to the card for **Done**, or use **Skip** if you cannot intervene.
+
 On a phone, the AI Chat title and conversation picker share one header row.
 Use the **+** button (**New conversation**) to start a chat.
 The composer uses one focus frame around the editor and microphone.
@@ -440,6 +466,9 @@ The write-only command knowledge store was removed in #2115-1333. TUICommander n
 | Terminal watchers (autonomous rules) | not scheduled |
 | PR AI review, changelog generation, improvement scan | 795-320b |
 | Smart Prompts `api` execution mode | One unattended ego turn (#787-ee50), with no interactive tools and the final text routed to the prompt's configured output |
+
+If several ego accounts match the catalogue, AI Chat setup asks you to select
+an account in ego. TUICommander does not select or refresh an account on your behalf.
 
 ## See also
 
@@ -558,6 +587,18 @@ changelog generation and story drafting do not use this field. Do not use it to 
 The built-in instructions ask AI Chat to answer and plan in the conversation. For repository changes, they prefer a visible TUICommander agent and ask the chat to identify the actual delegate. Parallel work can have a named lead; the prompt does not grant a host role or create a link where no session exists. Expand **Built-in instructions** in Settings to read the exact text.
 
 The host also tells attended AI Chat sessions that fenced `mermaid` code blocks render as diagrams. When a diagram helps explain architecture, flows or relationships, the agent is asked to prefer Mermaid over ASCII. Diagrams are not required. This guidance applies with an empty or custom master prompt and when a saved conversation starts a new process. It does not consume the user prompt limit or reach unattended tasks.
+
+### Result files
+
+Selected workspace files appear beneath a reply. **Open** uses the app’s file viewer. In the web app, PDFs use the browser’s PDF viewer when supported. **Save as…** opens the desktop picker or downloads through your browser. Browser downloads and PDF previews are limited to 64 MiB. If the file is removed, its name remains in the reply and the card says **No longer available**. To select a result, the agent can put its absolute workspace path alone inside a fenced `chat-file` block.
+
+### Images in replies
+
+Ask the agent to show a screenshot next to its explanation. Selected images appear where the answer refers to them; other captures stay with their tool calls. Click, tap or press Enter on the image to enlarge it. Use **Open original** for a separate view, or **Back** or Escape to return. **Open source** appears only for an available image with a source link.
+
+If an image is unavailable, the caption and known source remain in the reply. A standalone image marker without retained image data displays an unavailable message instead of opening a file. A **Review screenshot** request lets you record **Reviewed** or **Needs changes**, even if a missing image prevents approval. The outcome stays with that request when you reopen the same conversation on this device. It is not sent to the agent.
+
+For agents: place a fenced `chat-image` block containing one JSON object at the desired position. Supply a `caption` and an absolute raster `path` in a registered workspace. `source` and HTTP(S) `sourceUrl` are optional; add a unique `reviewId` within the reply only when asking for a review. External image URLs are not loaded by this block.
 
 ### Path-based image previews
 

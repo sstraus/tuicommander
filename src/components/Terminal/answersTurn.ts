@@ -1,3 +1,4 @@
+import { stripReplyBullet } from "../../utils/replyMarkers";
 import type { DecodedRow, StyledRange } from "./canvasTerminalUtils";
 import { cellText } from "./canvasTerminalUtils";
 import {
@@ -7,6 +8,7 @@ import {
 	PROMPT_ROW_RE,
 	promptEnd,
 	type RowSnapshot,
+	toolReceiptEnd,
 } from "./suggestOverlay";
 
 /** One turn of the answers-only view: what the user asked, then only the 💬 answers. */
@@ -51,12 +53,12 @@ function joinAnswerRows(
 	markers: ReadonlySet<number>,
 	firstText = rows[from].text,
 ): string {
-	let text = firstText.trimStart().replace(/^[●⏺•]\s*/, "");
+	let text = stripReplyBullet(firstText);
 	for (let i = from + 1; i <= to; i++) {
 		const line = rows[i].text;
 		text += rows[i].isWrapped
 			? line
-			: `\n${(markers.has(i) ? line.trimStart().replace(/^[●⏺•]\s*/, "") : line.replace(/^ {1,2}/, "")).trimEnd()}`;
+			: `\n${(markers.has(i) ? stripReplyBullet(line) : line.replace(/^ {1,2}/, "")).trimEnd()}`;
 	}
 	return text.replace(/[ \t]+$/gm, "").trimEnd();
 }
@@ -106,6 +108,11 @@ export function buildAnswersTurn(rows: readonly RowSnapshot[], hasPrompt: boolea
 	while (i < rows.length) {
 		if (!rows[i].isWrapped && PROMPT_ROW_RE.test(rows[i].text)) {
 			i = promptEnd(i, rows.length, (r) => rows[r] ?? null);
+			continue;
+		}
+		const receiptEnd = toolReceiptEnd(i, rows.length, (r) => rows[r] ?? null);
+		if (receiptEnd > i) {
+			i = receiptEnd;
 			continue;
 		}
 		const logical = joinLogicalLine(rows, i);

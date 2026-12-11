@@ -86,10 +86,6 @@ describe("notificationsStore", () => {
 		nativeSend.mockReset();
 		localStorage.clear();
 
-		vi.doMock("@tauri-apps/api/core", () => ({
-			invoke: mockInvoke,
-		}));
-
 		vi.doMock("@tauri-apps/api/window", () => ({
 			getCurrentWindow: () => ({
 				setBadgeCount: mockSetBadgeCount,

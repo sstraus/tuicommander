@@ -17,7 +17,7 @@ import s from "./WorkflowDesigner.module.css";
 const ContentRenderer = lazy(() => import("../ui/ContentRenderer").then((m) => ({ default: m.ContentRenderer })));
 
 /** Shared by desktop and mobile; resolving elsewhere removes the selected question. */
-export function WorkflowApprovalHost() {
+export function WorkflowApprovalHost(props: { hideInbox?: boolean }) {
 	const [busy, setBusy] = createSignal(false);
 	const [error, setError] = createSignal("");
 	const selected = workflowApprovals.selected;
@@ -79,7 +79,7 @@ export function WorkflowApprovalHost() {
 	}
 	return (
 		<>
-			<Show when={workflowApprovals.pending().length > 0 && !selected()}>
+			<Show when={!props.hideInbox && workflowApprovals.pending().length > 0 && !selected()}>
 				<div class={s.approvalInbox}>
 					<Button onClick={() => workflowApprovals.open(workflowApprovals.pending()[0]?.id)}>
 						Workflow approvals ({workflowApprovals.pending().length})

@@ -90,9 +90,10 @@ fn native_saved_http_binding_survives_reopen_and_rejects_invalid_base() {
     let store = crate::workflows::WorkflowStore::open_at(&db).unwrap();
     assert_eq!(
         store
-            .get_reusable_operation(&project, &descriptor.id, &catalog, &registry)
-            .unwrap(),
-        descriptor
+            .build_project_catalog(&project, &catalog, &registry)
+            .unwrap()
+            .get(&descriptor.id),
+        Some(&descriptor)
     );
     let combined = store
         .build_project_catalog(&project, &catalog, &registry)

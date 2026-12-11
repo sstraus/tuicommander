@@ -13,8 +13,10 @@ use std::time::Duration;
 pub(crate) mod legacy;
 pub(crate) mod retention;
 mod tuic;
+mod workflow_runs;
 
 pub(crate) use tuic::TUIC_SCHEMA;
+pub(crate) use workflow_runs::WORKFLOW_RUNS_SCHEMA;
 
 /// Durable data: stories, workflow definitions, managed launches, MCP usage.
 pub(crate) const TUIC_DB: &str = "tuic.sqlite3";

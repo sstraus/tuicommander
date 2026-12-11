@@ -1,13 +1,5 @@
 //! Typed correction evidence. This classifies business results, never grants
 //! native authority or schedules work. The neutral loop owns the budget.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "replacement-artifact constructors are used by authored correction activities"
-    )
-)]
-
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -92,34 +84,6 @@ pub(crate) struct CorrectionState {
     pub findings: Vec<CorrectionFinding>,
     pub evidence: Vec<CorrectionReceipt>,
     pub approval: Option<CorrectionReceipt>,
-}
-
-impl CorrectionState {
-    pub(crate) fn initial(artifact: CorrectionArtifact) -> Self {
-        Self {
-            artifact,
-            seen: BTreeSet::new(),
-            findings: Vec::new(),
-            evidence: Vec::new(),
-            approval: None,
-        }
-    }
-
-    /// Called for an observed new artifact within the retained invocation.
-    /// Historical findings/receipts remain inspectable; current evidence and
-    /// approval are invalidated. The owner's correction scope is untouched.
-    pub(crate) fn advance_artifact(&mut self, artifact: CorrectionArtifact) -> Result<(), String> {
-        if artifact == self.artifact {
-            return Ok(());
-        }
-        if artifact.generation <= self.artifact.generation {
-            return Err("replacement artifact requires a newer generation".into());
-        }
-        self.artifact = artifact;
-        self.evidence.clear();
-        self.approval = None;
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

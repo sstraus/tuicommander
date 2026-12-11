@@ -38,7 +38,7 @@ groups the pages by task:
 | **Plugin settings** | Loaded plugins with registered settings, marked **Plugin** |
 | **Repositories** | One page for each repository in the sidebar |
 
-The **AI Chat** page is shown only while **Experimental Features** is on (see
+The **AI Chat** page is always available, including before ego is configured (see
 [AI Chat](#ai-chat)).
 
 Settings uses short labels and behavior descriptions. Implementation ownership and persistence details stay in the documentation rather than page introductions. Repeated scope chips and permanent usage walkthroughs are omitted. Catalogue labels have space above their controls, and header scope badges stay within the page width. Catalogue actions use a wrapping row with 8px gaps and 8px clearance below the field separator; the field effect appears once beneath its name, while the status line reports only the value source.
@@ -69,9 +69,8 @@ The following search rules are deliberate:
   then use **Accept workspace trust for managed spawns** in Expert Mode.
 - **ego permissions are searchable.** Permissions and Filesystem sandbox are
   in a visible section on the Agents page; no agent card needs expansion.
-- **Settings the current build does not render are not listed.** The same rule
-  hides the AI Chat page while Experimental Features is off, so a search does
-  not open a page that is not in the navigation.
+- **Settings the current build does not render are not listed.** AI Chat remains
+  in navigation and search regardless of the experimental switch.
 
 A result for an expert setting shows an **Expert** badge. See the next section.
 
@@ -139,7 +138,7 @@ never all expert: in basic mode it would show an empty page.
 | **Default IDE** | IDE for "Open in..." actions (**IDE** section). Only installed apps are offered, grouped by category: Code Editors (VS Code, Cursor, Zed, Windsurf, Neovim, Xcode, `$EDITOR`), JetBrains (IntelliJ IDEA, PyCharm, WebStorm, GoLand, CLion, PhpStorm, RubyMine, Rider, DataGrip, RustRover, Android Studio, Fleet), Terminals (Ghostty, WezTerm, Alacritty, Kitty, Warp, iTerm2), Git Tools (Sourcetree, GitHub Desktop, Fork, GitKraken, Sublime Merge, Tower), System (Terminal, Finder) |
 | **TUICommander shell** | Open a plain shell tab in the active repository or worktree from the Open in menu. |
 | **Custom Launchers** | Define your own tools for the "Open in" menu. Each launcher has a name, an executable (bare name resolved on `PATH`, or absolute path), and arguments (one per line). Arguments may use placeholders, expanded at launch: `{path}`/`{file}` (focused file, else repo root), `{fileDir}` (directory of the focused file), `{repo}` (repo/worktree root), `{cwd}` (focused terminal's working directory), `{home}` (your home directory), `{line}`/`{column}` (1-based editor cursor position). Args are passed verbatim (no shell parsing), so paths with spaces are safe. |
-| **Experimental Features** | One toggle, no sub-toggles. It opts in to the **AI Chat** panel (ego over ACP, #785-58ca) and **SSH Tunnels**. It also shows the **AI Chat** settings page. The AI Chat, AI Triage and AI Watchers sub-toggles went with the embedded AI engine (#784-0aec). |
+| **Experimental Features** | Opt in to **SSH Tunnels**. AI Chat and its settings are available without this switch. |
 
 ### Appearance
 
@@ -238,7 +237,7 @@ repository and worktree defaults.
 | **Auth Status** | Shows current login, avatar, token source (OAuth/env/CLI), and available scopes |
 | **Disconnect** | Clear all GitHub tokens (keyring + env cache). Falls back to next available source. |
 | **Diagnostics** | Token source details, scope verification, API connectivity check |
-| **Auto-show PR popover** | Automatically display PR details when switching branches. Only shows for OPEN pull requests — CLOSED PRs are hidden, and MERGED PRs fade after 5 minutes of user activity. (**Pull Requests** section) |
+| **Auto-show PR tab** | Open the git panel PR tab when switching to a branch, unless another right-side panel is open. Only shows for OPEN pull requests — CLOSED PRs are hidden, and MERGED PRs fade after 5 minutes of user activity. (**Pull Requests** section) |
 | **Hide Draft PRs / Hide Conflicting PRs / Hide CI Failing PRs** | Filter the pull requests the app shows |
 | **Auto-Delete on PR Close** | Off (default), Ask, or Auto — controls branch cleanup when a PR is merged/closed |
 | **Show issues / Issue Filter** | Which issues to show in the GitHub panel: Assigned (default), Created, Mentioned, All, or Disabled (**Issues** section) |
@@ -315,9 +314,9 @@ original instructions, including when reopened or forked. Do not put secrets in 
 
 If multiple accounts prevent the full catalogue from loading, Settings shows the configured default model’s provider and labels the limited list. It does not change the selected account. AI Chat model selection remains available when `ego doctor` reports a health problem. The page shows the affected health section and its detail. If doctor cannot return readable JSON, credential status is unknown, not missing; run `ego doctor --json` in a terminal to inspect it.
 
-Shows the configuration of `ego`, the engine behind the AI Chat panel. Offered
-only while **Experimental Features** (General page) is on, because that is what
-offers the AI Chat panel — the one place ego is reachable from.
+Shows the configuration of `ego`, the engine behind the AI Chat panel. Available
+without Experimental Features; open AI Chat from the desktop status bar or Chat
+in mobile navigation to follow the setup checklist.
 
 The ego binary itself is a TUICommander setting and is on the
 [General](#general) page (**ego executable**), like MDKB.
@@ -721,6 +720,8 @@ Settings search includes page titles and shared card controls. Page-title result
 An open Settings page refreshes after a durable MCP settings write. Unsaved fields stay in place; if another writer changes the same field, a warning asks you to review your edit before saving again. Incoming changes do not run startup migrations or save the snapshot back to the backend. A reconnected browser rereads its active settings sections, including after a server restart. Remote-machine changes refresh only that machine's editors, not local settings. If a write persisted but its runtime apply failed, Settings still rereads the saved state; the caller must follow the returned recovery action rather than blindly replay the write.
 
 ## All settings (Expert)
+
+**GitHub PR event streams** (`app.github_pr_event_streams`) is off by default. Enable it only after GitHub grants Event Streams preview access to your account. The change applies on the next poller pass without a restart; normal polling continues when streams are off or unavailable.
 
 The **Application → All settings (Expert)** page provides typed scalar and string-list editors from the Rust catalogue. Search results update the inspector even when this page is already open. You can also select a setting manually. Bind any stable record keys, and select a registered repository or existing Ego profile when required. The inspector edits existing records; use the dedicated domain page to create records, manage credentials or edit structured pane/forward/root data. It does not expose an opaque JSON editor.
 
