@@ -8,6 +8,8 @@
   <strong>Organize dozens of repositories. Orchestrate the agents and models working on them.<br>Every project, branch, pull request and agent in one window.</strong>
 </p>
 
+<p align="center"><img src="assets/tuicommander-demo.gif" alt="TUICommander sidebar showing which agents are working, waiting for input or rate-limited, and the Activity Dashboard with many parallel agents" width="900" /></p>
+
 <p align="center">
   <a href="https://github.com/sstraus/tuicommander/releases/latest"><img src="https://img.shields.io/github/v/release/sstraus/tuicommander?style=flat-square&color=blue" alt="Release"></a>
   <a href="https://github.com/sstraus/tuicommander/releases/tag/tip"><img src="https://img.shields.io/badge/nightly-tip-orange?style=flat-square" alt="Nightly"></a>
