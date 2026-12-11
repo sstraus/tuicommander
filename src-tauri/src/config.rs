@@ -4849,6 +4849,10 @@ fn is_under_recognized_temp_root(path: &str) -> bool {
     recognized_temp_roots()
         .iter()
         .any(|root| !root.as_os_str().is_empty() && candidate.starts_with(root))
+        && !tuic_core::temp_paths::is_under_temp_roots(
+            &candidate,
+            tuic_core::temp_paths::persistent_fixture_roots(),
+        )
 }
 
 /// One candidate the classifier found — enough for the frontend to preview
