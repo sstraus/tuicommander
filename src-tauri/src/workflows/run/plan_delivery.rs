@@ -24,6 +24,18 @@ const NAMESPACE: &str = "delivery";
 const ATTEMPT: &str = "delivery-attempt";
 /// Attempts before the loop is exhausted; the Designer can change it.
 const MAX_ATTEMPTS: u32 = 3;
+/// Scope identity shared by the delivery graph and review evidence projection.
+pub(super) const CORRECTION_SCOPE: &str = "correction";
+
+/// Default admission budget for the built-in delivery preset.
+pub(super) fn limits() -> super::neutral::NeutralLimits {
+    super::neutral::NeutralLimits {
+        max_activations: 200,
+        max_concurrency: 1,
+        max_duration_ms: 86_400_000,
+        effect_quotas: Default::default(),
+    }
+}
 
 const EGO_WORKSPACE: &[&str] = &["ego", "run", "--sandbox", "workspace", "-"];
 const EGO_READ_ONLY: &[&str] = &["ego", "run", "--sandbox", "ro", "-"];
@@ -102,6 +114,14 @@ fn script(project: &str, step: &Step) -> Result<ActivityDescriptor, String> {
         config.insert(
             "command".into(),
             json!({"value_type": "array", "required": true, "default": command}),
+        );
+    }
+    if step.name == "verify" {
+        config.insert(
+            "verification_policy".into(),
+            json!({
+                "value_type": "string", "required": false, "default": null,
+            }),
         );
     }
     let contract: ActivityDescriptor = serde_json::from_value(json!({
@@ -227,6 +247,10 @@ fn input(field: &str) -> Value {
 
 /// One attempt: implement, verify, then review the uncommitted change.
 pub(crate) fn attempt(commands: &Commands) -> Result<NeutralDefinition, String> {
+    let mut verify = activity("verify", Some(&commands.verify));
+    if commands.verify != GIT_CHECK {
+        verify["config"]["verification_policy"] = json!("command");
+    }
     serde_json::from_value(json!({
         // `reviewed` is loop-carried state only; the attempt does not read it.
         "inputs": {"fields": {
@@ -242,7 +266,7 @@ pub(crate) fn attempt(commands: &Commands) -> Result<NeutralDefinition, String> 
         "outcomes": ["attempted"],
         "instances": [
             activity("implement", Some(&commands.implement)),
-            activity("verify", Some(&commands.verify)),
+            verify,
             activity("review", Some(&commands.review)),
         ],
         "input_bindings": {
@@ -253,6 +277,7 @@ pub(crate) fn attempt(commands: &Commands) -> Result<NeutralDefinition, String> 
             "2": {"story": input("story"), "changed": output(0, "changed"),
                 "verification": {"source": "object", "fields": {
                 "passed": output(1, "passed"), "report": output(1, "report"),
+                "candidate": output(1, "candidate"),
             }}},
         },
         "output_bindings": {
@@ -265,19 +290,36 @@ pub(crate) fn attempt(commands: &Commands) -> Result<NeutralDefinition, String> 
                 "verification": output(1, "report"), "review": output(2, "findings"),
             }},
         },
-        "conditions": {}, "collections": {}, "loops": {}, "forks": {}, "subflows": [],
+        "end_output_bindings": {"verification_failed": {
+            "passed": output(1, "passed"),
+            "approved": {"source":"constant", "value":false},
+            "changed": output(0, "changed"),
+            "reviewed": {"source":"constant", "value":{}},
+            "candidate": output(1, "candidate"),
+            "findings": {"source":"object", "fields": {
+                "verification": output(1, "report"),
+                "review": {"source":"constant", "value":"Review skipped: verification failed"},
+            }},
+        }},
+        "conditions": {"verified": {
+            "operator":"compare", "comparison":"equal", "left":output(1,"passed"),
+            "right":{"source":"constant", "value":true},
+        }}, "collections": {}, "loops": {}, "forks": {}, "subflows": [],
         "control": {
             "nodes": {
                 "start": {"type": "start"},
                 "implement": {"type": "activity", "activity": 0},
                 "verify": {"type": "activity", "activity": 1},
+                "verified": {"type":"condition", "condition":"verified"},
+                "verification_failed": {"type":"end", "outcome":"attempted"},
                 "review": {"type": "activity", "activity": 2},
                 "end": {"type": "end", "outcome": "attempted"},
             },
             "edges": {
                 "start": {"next": "implement"},
                 "implement": {"ok": "verify"},
-                "verify": {"ok": "review"},
+                "verify": {"ok": "verified"},
+                "verified": {"true":"review", "false":"verification_failed", "unknown":"verification_failed"},
                 "review": {"ok": "end"},
             },
         },
@@ -304,13 +346,13 @@ pub(crate) fn root() -> Result<NeutralDefinition, String> {
             "0": {"story": input("story")},
             "1": {
                 "story": input("story"),
-                "changed": {"source": "scope_output", "scope": "correction", "field": "changed"},
-                "reviewed": {"source": "scope_output", "scope": "correction", "field": "reviewed"},
-                "candidate": {"source": "scope_output", "scope": "correction", "field": "candidate"},
+                "changed": {"source": "scope_output", "scope": CORRECTION_SCOPE, "field": "changed"},
+                "reviewed": {"source": "scope_output", "scope": CORRECTION_SCOPE, "field": "reviewed"},
+                "candidate": {"source": "scope_output", "scope": CORRECTION_SCOPE, "field": "candidate"},
             },
         },
         "output_bindings": {},
-        "loops": {"correction": {
+        "loops": {(CORRECTION_SCOPE): {
             "body": 0,
             "max_iterations": MAX_ATTEMPTS,
             "carried": {"fields": {
@@ -340,7 +382,7 @@ pub(crate) fn root() -> Result<NeutralDefinition, String> {
         "control": {
             "nodes": {
                 "start": {"type": "start"},
-                "correction": {"type": "loop", "scope": "correction", "condition": "needs_correction"},
+                "correction": {"type": "loop", "scope": CORRECTION_SCOPE, "condition": "needs_correction"},
                 "deliver": {"type": "activity", "activity": 1},
                 "delivered": {"type": "end", "outcome": "delivered"},
                 "blocked": {"type": "end", "outcome": "blocked"},
@@ -469,7 +511,12 @@ pub(super) fn install(
 pub(super) fn require_candidate_scripts(
     closure: &super::neutral::RetainedClosure,
 ) -> Result<(), String> {
-    for (name, embedded) in [("verify", VERIFY_PY), ("deliver", DELIVER_PY)] {
+    for (name, embedded) in [
+        ("implement", IMPLEMENT_PY),
+        ("verify", VERIFY_PY),
+        ("review", REVIEW_PY),
+        ("deliver", DELIVER_PY),
+    ] {
         if !closure.descriptors.iter().any(|descriptor| {
             descriptor.id == id(name)
                 && matches!(&descriptor.target,
@@ -478,6 +525,23 @@ pub(super) fn require_candidate_scripts(
         }) {
             use crate::workflows::neutral_api::refusal::DELIVERY_LEGACY_PUBLICATION;
             return Err(format!("{DELIVERY_LEGACY_PUBLICATION}: {name}"));
+        }
+    }
+    for publication in std::iter::once(&closure.root).chain(&closure.children) {
+        for instance in &publication.definition.instances {
+            if instance.descriptor == id("verify")
+                && !matches!(
+                    instance
+                        .config
+                        .get("verification_policy")
+                        .and_then(Value::as_str),
+                    Some("command" | "opt_out")
+                )
+            {
+                return Err(
+                    "delivery requires an explicit verification_policy: command or opt_out".into(),
+                );
+            }
         }
     }
     Ok(())

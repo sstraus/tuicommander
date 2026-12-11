@@ -15,6 +15,7 @@ import {
 	scopedLaunchCommand,
 } from "../../utils/agentLaunchCommand";
 import { prepareAgentLaunchCommand } from "../../utils/agentSession";
+import { isWorkingActivity } from "../../utils/terminalVisualState";
 import { usePty } from "../usePty";
 import type { AgentSeed } from "./agentSeed";
 import type { PendingCreation } from "./createRepositoryRefreshCoordinator";
@@ -139,11 +140,11 @@ export function waitForAgentComposer(termId: string, timeoutMs = AGENT_COMPOSER_
 				const term = terminalsStore.get(termId);
 				if (!term) return finish(false);
 				if (!term.sessionId || term.pendingInitCommand) return;
-				if (term.shellState === "busy" || term.agentState === "working" || term.agentState === "starting") {
+				if (isWorkingActivity(term.sessionActivity)) {
 					ran = true;
 					return;
 				}
-				if (ran && term.shellState === "idle" && !term.awaitingInput && term.agentState !== "awaiting_input") {
+				if (ran && (term.sessionActivity === "idle" || term.sessionActivity === "completed")) {
 					finish(true);
 				}
 			});

@@ -29,7 +29,7 @@ describe("repository refresh interval (#1491)", () => {
 				getRepoStructure: structure,
 				getRepoDiffStats: stats,
 				assessOrphanCleanup: vi.fn(async () => []),
-				beginOrphanCleanup: vi.fn(async () => {}),
+				beginOrphanCleanup: vi.fn(async () => "review-1"),
 				pendingOrphanCleanupAnswer: vi.fn(async () => null),
 				clearOrphanCleanup: vi.fn(async () => {}),
 				removeOrphanWorktree: vi.fn(async () => {}),

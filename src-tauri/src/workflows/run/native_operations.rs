@@ -1,4 +1,5 @@
 //! Backend-created native scope. Graph values select data, never caller identity.
+mod persistence;
 mod provenance;
 use super::check::{CheckReceipt, execute_run_check, git_output};
 use super::neutral_agent::{CoarseArtifact, CoarseWorkspace, WorkspaceMutation};
@@ -7,11 +8,12 @@ use crate::state::AppState;
 use crate::workflows::CheckDefinition;
 use crate::workflows::data_reference::{DataReference, ReferenceInputs};
 use crate::workflows::neutral_admission::HostContext;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 /// Backend-only authenticated identity. Never deserialize from workflow JSON.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum NativeCaller {
     Owner,
     Agent(String),
@@ -30,6 +32,8 @@ pub(crate) struct NativeContext {
     checks: Vec<CheckDefinition>,
     /// The run this context was bound to, set only by the native host binding.
     bound: Option<(String, super::RunStore)>,
+    /// Same-run creation evidence from the admission turn, if supplied.
+    created_story_ids: Option<Arc<BTreeSet<String>>>,
 }
 
 impl NativeContext {
@@ -96,6 +100,15 @@ impl NativeContext {
     pub(super) fn with_run(mut self, run: &str, store: super::RunStore) -> Self {
         self.bound = Some((run.into(), store));
         self
+    }
+
+    pub(super) fn with_created_story_ids(mut self, ids: BTreeSet<String>) -> Self {
+        self.created_story_ids = Some(Arc::new(ids));
+        self
+    }
+
+    pub(super) fn created_story_ids(&self) -> Option<&BTreeSet<String>> {
+        self.created_story_ids.as_deref()
     }
 
     pub(super) fn bound_run(&self) -> Option<(&str, &super::RunStore)> {
@@ -165,6 +178,39 @@ impl HostContext for NativeContext {
 }
 
 impl NativeContext {
+    pub(super) fn standing_covered(
+        &self,
+        store: &super::RunStore,
+        invocation: &super::neutral_runtime::NeutralInvocation,
+    ) -> Result<bool, String> {
+        self.current(None)?;
+        if !matches!(self.caller, NativeCaller::Owner) {
+            return Ok(false);
+        }
+        let run = store.neutral_run(&invocation.fence.run)?;
+        let Some(receipt) = run.request.request_id.strip_prefix("trigger:") else {
+            return Ok(false);
+        };
+        let Some(intent) = store.trigger_intent(receipt)? else {
+            return Ok(false);
+        };
+        if intent.admission.run_id.as_deref() != Some(run.id.as_str())
+            || intent.project != invocation.publication.project
+        {
+            return Ok(false);
+        }
+        Ok(crate::workflows::WorkflowStore::open()?
+            .stored_neutral_trigger_bindings(&intent.project)?
+            .into_iter()
+            .any(|binding| {
+                binding.enabled
+                    && binding.draft.id == intent.admission.binding_id
+                    && binding.draft.standing_grant.as_ref().is_some_and(|grant| {
+                        grant.covers(&invocation.descriptor.handler.name, &invocation.inputs)
+                    })
+            }))
+    }
+
     pub(super) fn authorize(
         &self,
         store: &super::RunStore,
@@ -215,6 +261,7 @@ impl NativeContext {
         {
             return Err("native workspace subject differs from trusted binding".into());
         }
+        let standing = self.standing_covered(store, &effect.invocation)?;
         if snapshot.status != super::neutral_execution::NeutralStatus::Running
             || !effect.dispatched
             || effect.cancel_started
@@ -229,6 +276,7 @@ impl NativeContext {
                 self.git_workspace()?.git_dir
             ))
             || (approval
+                && !standing
                 && (effect.preparation.approval.is_none()
                     || effect.answer != Some(true)
                     || effect

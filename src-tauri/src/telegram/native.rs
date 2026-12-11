@@ -217,7 +217,7 @@ async fn wait(
             command = receive.recv() => {
                 let Some(command) = command else { return; };
                 let reply = match command {
-                    Command::Automation { .. } => continue,
+                    Command::Automation { .. } | Command::WorkflowNotice { .. } => continue,
                     Command::Workflow { reply, .. } | Command::Tool { reply, .. } | Command::Deliver { reply, .. } | Command::Update { reply, .. } | Command::SetupReply { reply, .. } => reply,
                 };
                 let _ = reply.send(Err(error));

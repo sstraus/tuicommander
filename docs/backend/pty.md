@@ -45,6 +45,18 @@ to use the shared named-pipe transport.
 
 Manages pseudo-terminal sessions for all terminal tabs in the application.
 
+## Hibernated agent startup
+
+A resumed agent keeps its configured identity while the launch shell is still starting. A foreground probe of that shell does not discard the identity or strand queued input. Delivery still waits for the existing composer readiness check. After the agent has been observed in the foreground, a return to the shell revokes its identity as usual.
+
+## Agent input framing
+
+Rust injection and browser/desktop input bundle `agent_submit_profile.json` from
+`src-tauri/src/pty/`. The table owns the clear and Enter gaps, agent groups, and
+single-line paste limits. Codex counts Unicode scalar values; Claude counts
+UTF-8 bytes. Mobile draft syncing and dictation use the same local profile as
+other frontend submissions: no profile request sits on the input path.
+
 ## Final provider failures
 
 `ApiError` accumulates in `SessionState.last_error`, independent of question/awaiting state. Idle and completion output do not retract it. Both desktop and browser snapshot consumers render this value as Error. Native ego final-failure notifications are lifecycle receipts and bypass startup/resize history suppression; provider recovery snapshots remain presentation-only. See [Output parser](output-parser.md#final-failures-and-native-retries-2335-9c03) for source-backed formats and retry policy.
@@ -116,6 +128,9 @@ cannot hide newer shell output or populate the mobile composer. Both transports
 use the same screen projection; no second terminal emulator is involved.
 
 ## Session Lifecycle
+
+When PTY teardown removes a registered peer, `/events` publishes
+`peer-unregistered` with its `tuic_session`. A suspended peer keeps its registration.
 
 ```
 create_pty() / create_pty_with_worktree()
@@ -270,7 +285,7 @@ repainting its unchanged anchor does not close it as replaced prose.
 
 For a managed Claude child with workspace trust acceptance enabled, the rendered screen is also checked for its exact startup safety question, both choices, and **No, exit** selected above **Yes, I trust this folder**, as recorded in the Claude startup capture. Only then does the reader send Down followed by Enter under the PTY writer lock, once for that session. Other dialogs and user-opened terminals are never answered by this path; session cleanup removes an unused allowance.
 
-The same per-session policy (`managed_first_run`) covers every managed child: an `agent spawn` child and a workflow-launched agent use one spawn path. A managed Claude child also answers the external `CLAUDE.md` imports dialog with its default **No, disable external imports** (Enter), once. A first-run dialog that TUIC does not answer (its `Enter to confirm · Esc to cancel` footer is the last row, and it is not a known dialog with its default selection, or trust acceptance is off) sets `awaiting_input` with the dialog text. The parent receives the usual `awaiting_input` notice with that text, and a workflow run shows its awaiting-input incident. Recorded in `claude-first-run-3017.tcap` (Claude Code 2.1.322).
+The same per-session policy (`managed_first_run`) covers every managed child: an `agent spawn` child and a workflow-launched agent use one spawn path. A managed Claude child also answers the external `CLAUDE.md` imports dialog with its default **No, disable external imports** (Enter), once, with the `Esc to cancel` footer or the `Esc to disable` footer of Claude Code 2.1.339 (`claude-startup-3428.tcap`). The added-directory picker (`Esc to exit`) is not answered. A trust or imports dialog painted before the foreground agent is detected is answered when the identity arrives, without a new screen change (`startup_dialog::recover_after_identity`). A first-run dialog that TUIC does not answer (its `Enter to confirm · Esc to cancel` footer is the last row, and it is not a known dialog with its default selection, or trust acceptance is off) sets `awaiting_input` with the dialog text. The parent receives the usual `awaiting_input` notice with that text, and a workflow run shows its awaiting-input incident. Recorded in `claude-first-run-3017.tcap` (Claude Code 2.1.322).
 
 
 **Pause behavior:** When `paused` flag is set (`AtomicBool`), the reader thread sleeps in 10 ms slices instead of reading. This prevents output flooding during background operations.
@@ -430,7 +445,7 @@ wheel events costs one grid move, latest wins, and scrolling never contends with
 the PTY output processor.
 
 The entry is created by `spawn_reader_thread` — the one funnel every session
-creation path shares — and dropped by `teardown_session_state`. It belongs to
+creation path shares — and dropped by `release_live_state`. It belongs to
 the **session**, not to a subscriber: when `subscribe_terminal_grid` owned it, a
 session only a browser had ever rendered had nowhere to record a scroll, and
 closing the desktop terminal disabled scrolling for an attached browser. For the
@@ -1179,7 +1194,7 @@ keep Codex Chat unavailable. TUIC never bypasses native hook trust.
 Session attachments live in the app data directory, keyed by the runtime PTY id.
 `bind_pty_identity` provisions the directory and shell grant environment; structured
 launches pass the same directory through `agent_hook_launch::launch_args`.
-`teardown_session_state` removes it at the existing close,
+`release_live_state` removes it at the existing close,
 kill and exit boundaries. `AppState::new` sweeps session directories only when their recorded
 owner PID is provably dead. Live, reused and unknown PIDs are preserved across
 concurrent instances. The owner marker sits outside the granted directory. No cleanup visits a repository directory. Resumed tabs use

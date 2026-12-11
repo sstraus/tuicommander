@@ -133,8 +133,11 @@ document say "breaker", read "gateway budget and failure memory".
 ### PR event hints
 
 `github_events.rs` adds native, gateway-backed SSE subscriptions for open PRs
-of visible GitHub.com repositories. Enterprise hosts and accounts without
-preview access keep polling. Every attach/reconnect rereads state; events only
+of visible GitHub.com repositories when `github_pr_event_streams` is explicitly
+on. It defaults to off. Enterprise hosts and clients GitHub refuses preview
+access keep polling. A successful CLI subscription does not establish access
+for TUICommander: GitHub can refuse the same request under the application's
+own User-Agent. Every attach/reconnect rereads state; events only
 invalidate repository/PR tags and schedule `github_poll_repo`'s targeted batch
 path. They never update PR state or emit merge/review notifications directly.
 Fully covered repositories reconcile at a longer interval; any uncovered PR

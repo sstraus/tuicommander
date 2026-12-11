@@ -12,6 +12,7 @@ const {
 	mockGetOrderedRepos,
 	mockReorderRepo,
 	mockTerminalsGet,
+	mockFamilyIds,
 	mockGetSubAgentTag,
 	mockGetCheckSummary,
 	mockGetPrStatus,
@@ -35,6 +36,7 @@ const {
 	mockGetOrderedRepos: vi.fn<() => unknown[]>(() => []),
 	mockReorderRepo: vi.fn(),
 	mockTerminalsGet: vi.fn<(id: string) => unknown>(() => null),
+	mockFamilyIds: vi.fn<() => string[]>(() => []),
 	mockGetSubAgentTag: vi.fn<(id: string) => string | null>(() => null),
 	mockGetCheckSummary: vi.fn<() => unknown>(() => null),
 	mockGetPrStatus: vi.fn<(...args: unknown[]) => unknown>(() => null),
@@ -119,17 +121,27 @@ vi.mock("../../stores/repoSettings", () => ({
 	},
 }));
 
-vi.mock("../../stores/terminals", () => ({
-	registerBlockFoldingGate: vi.fn(),
-	terminalsStore: {
-		getIds: vi.fn(() => []),
-		get: mockTerminalsGet,
-		getSubAgentTag: mockGetSubAgentTag,
-		isBusy: vi.fn(() => false),
-		onRemove: vi.fn(() => () => {}),
-		state: { activeId: null as string | null },
-	},
-}));
+vi.mock("../../stores/terminals", async () => {
+	const { buildTerminalFamily } = await import("../../utils/terminalFamily");
+	return {
+		registerBlockFoldingGate: vi.fn(),
+		terminalsStore: {
+			getIds: () => liveAgentIds()?.() ?? [],
+			get: mockTerminalsGet,
+			family: () =>
+				buildTerminalFamily(
+					mockFamilyIds().flatMap((id) => {
+						const terminal = mockTerminalsGet(id) as Parameters<typeof buildTerminalFamily>[0][number] | null;
+						return terminal ? [terminal] : [];
+					}),
+				),
+			getSubAgentTag: mockGetSubAgentTag,
+			isBusy: vi.fn(() => false),
+			onRemove: vi.fn(() => () => {}),
+			state: { activeId: null as string | null },
+		},
+	};
+});
 
 vi.mock("../../utils/navigateToTerminal", () => ({
 	navigateToTerminal: mockNavigateToTerminal,
@@ -158,17 +170,6 @@ vi.mock("../../stores/userActivity", () => ({
 	},
 }));
 
-// Mock PrDetailPopover to avoid cascading store dependencies
-vi.mock("../../components/PrDetailPopover/PrDetailPopover", () => ({
-	PrDetailPopover: (props: { repoPath: string; branch: string; onClose: () => void }) => (
-		<div data-testid="pr-detail-popover" data-branch={props.branch} data-repo={props.repoPath}>
-			<button type="button" onClick={() => props.onClose()}>
-				Close PR details
-			</button>
-		</div>
-	),
-}));
-
 import { _resetMergedActivityAccum } from "../../components/Sidebar/RepoSection";
 import { Sidebar } from "../../components/Sidebar/Sidebar";
 import { appLogger } from "../../stores/appLogger";
@@ -177,12 +178,16 @@ import { githubStore } from "../../stores/github";
 import { globalWorkspaceStore } from "../../stores/globalWorkspace";
 import { keptCheckoutsStore } from "../../stores/keptCheckouts";
 import { progressStore } from "../../stores/progress";
+import { prTabStore } from "../../stores/prTab";
 import { repositoriesStore } from "../../stores/repositories";
 import { settingsStore } from "../../stores/settings";
 import { terminalsStore } from "../../stores/terminals";
 import { uiStore } from "../../stores/ui";
 import { workItemLinksStore } from "../../stores/workItemLinks";
 import { revealRepoInSidebar } from "../../utils/revealRepoInSidebar";
+
+// The pinned overview memo can already exist when the fixture installs the real stores.
+const [liveAgentIds, setLiveAgentIds] = createSignal<() => string[]>();
 
 /** Helper to create default no-op props for Sidebar */
 function defaultProps(overrides: Partial<Parameters<typeof Sidebar>[0]> = {}) {
@@ -1261,13 +1266,17 @@ describe("Sidebar", () => {
 				vi.spyOn(progressStore, "sidebarFlow").mockReturnValue(flowOf(subs) as never);
 				vi.spyOn(progressStore, "refreshSidebarFlow").mockResolvedValue();
 				settingsStore.setTabTreeEnabled(true);
+				mockFamilyIds.mockReturnValue(ids);
 				withBranch(richBranch({ terminals: ids }));
 				return render(() => <Sidebar {...defaultProps()} />);
 			};
-			afterEach(() => vi.restoreAllMocks());
+			afterEach(() => {
+				mockFamilyIds.mockReturnValue([]);
+				vi.restoreAllMocks();
+			});
 
 			// Catches: opening a wrong child repository, cross-repo nesting, or stale links after children close.
-			it("cross_repo_child_link_navigates_without_reparenting", async () => {
+			it("shares live coordinator identity across pinned agents and cross-repo links without reparenting", async () => {
 				const realRepos = (
 					await vi.importActual<typeof import("../../stores/repositories")>("../../stores/repositories")
 				).repositoriesStore;
@@ -1279,7 +1288,8 @@ describe("Sidebar", () => {
 				const savedRepos = { ...repositoriesStore };
 				const savedTerms = { ...terminalsStore };
 				Object.assign(repositoriesStore, realRepos);
-				Object.assign(terminalsStore, realTerms);
+				Object.assign(terminalsStore, realTerms, { getIds: savedTerms.getIds });
+				setLiveAgentIds(() => realTerms.getIds);
 				mockNavigateToTerminal.mockImplementation(navigateToTerminal);
 				let dispose: (() => void) | undefined;
 				try {
@@ -1323,10 +1333,25 @@ describe("Sidebar", () => {
 					const link = () => container.querySelector<HTMLButtonElement>("[data-testid='cross-repo-child-link']");
 					const childRow = () => container.querySelector("[data-sidebar-repo='/child'] .branchTabItem.active");
 					expect(link()?.textContent).toContain("2 agents in Child repo");
+					const pinnedGroup = container.querySelector('[data-agent-id="t1"]')?.closest('[data-testid="agents-agent"]');
+					expect(pinnedGroup?.querySelector('[data-agent-id="child"]')).toBeTruthy();
+					expect(pinnedGroup?.querySelector('[data-agent-id="other"]')).toBeTruthy();
 					expect(
 						container.querySelector("[data-sidebar-repo='/repo1'] .branchTabChildren > .branchTabNode"),
 					).toBeNull();
 					expect(childRow()).toBeNull();
+					// A transient cross-repo cycle must not show reciprocal worker links.
+					realTerms.update("t1", { parentSession: "tuic-child" });
+					expect(link()?.textContent).toContain("1 agent in Child repo");
+					expect(container.querySelector('[data-agent-id="child"]')).toBeTruthy();
+					expect(
+						container
+							.querySelector('[data-agent-id="t1"]')
+							?.closest('[data-testid="agents-agent"]')
+							?.querySelector('[data-agent-id="child"]'),
+					).toBeNull();
+					realTerms.update("t1", { parentSession: null });
+					expect(link()?.textContent).toContain("2 agents in Child repo");
 					const childLink = link();
 					if (!childLink) throw new Error("Missing child navigation link");
 					fireEvent.click(childLink);
@@ -1353,6 +1378,7 @@ describe("Sidebar", () => {
 					for (const key of Object.keys(terminalsStore)) Reflect.deleteProperty(terminalsStore, key);
 					Object.assign(repositoriesStore, savedRepos);
 					Object.assign(terminalsStore, savedTerms);
+					setLiveAgentIds(undefined);
 				}
 			});
 			// Catches: hiding long-idle sessions behind a fold or reordering them.
@@ -1980,12 +2006,13 @@ describe("Sidebar", () => {
 			expect(menu).not.toBeNull();
 
 			const menuItems = menu!.querySelectorAll(".item");
-			expect(menuItems.length).toBe(5);
+			expect(menuItems.length).toBe(6);
 			expect(menuItems[0].textContent).toContain("Repo Settings");
 			expect(menuItems[1].textContent).toContain("Create Worktree");
-			expect(menuItems[2].textContent).toContain("Move to Group");
-			expect(menuItems[3].textContent).toContain("Park Repository");
-			expect(menuItems[4].textContent).toContain("Remove Repository");
+			expect(menuItems[2].textContent).toContain("Remove merged worktrees");
+			expect(menuItems[3].textContent).toContain("Move to Group");
+			expect(menuItems[4].textContent).toContain("Park Repository");
+			expect(menuItems[5].textContent).toContain("Remove Repository");
 		});
 
 		it("repo menu Settings click calls onRepoSettings", () => {
@@ -2010,9 +2037,11 @@ describe("Sidebar", () => {
 			const menuBtn = container.querySelector(".repoActionBtn")!;
 			fireEvent.click(menuBtn);
 
-			// Click remove — index 4 (after "Repo Settings", "Create Worktree", "Move to Group", and "Park Repository")
-			const menuItems = container.querySelectorAll(".item");
-			fireEvent.click(menuItems[4]);
+			const removeItem = Array.from(container.querySelectorAll(".menu .item")).find(
+				(item) => item.textContent?.trim() === "Remove Repository",
+			);
+			expect(removeItem).toBeDefined();
+			fireEvent.click(removeItem!);
 			expect(onRemoveRepo).toHaveBeenCalledWith("/repo1");
 		});
 
@@ -2099,12 +2128,13 @@ describe("Sidebar", () => {
 			expect(menu).not.toBeNull();
 
 			const menuItems = menu!.querySelectorAll(".item");
-			expect(menuItems.length).toBe(5);
+			expect(menuItems.length).toBe(6);
 			expect(menuItems[0].textContent).toContain("Repo Settings");
 			expect(menuItems[1].textContent).toContain("Create Worktree");
-			expect(menuItems[2].textContent).toContain("Move to Group");
-			expect(menuItems[3].textContent).toContain("Park Repository");
-			expect(menuItems[4].textContent).toContain("Remove Repository");
+			expect(menuItems[2].textContent).toContain("Remove merged worktrees");
+			expect(menuItems[3].textContent).toContain("Move to Group");
+			expect(menuItems[4].textContent).toContain("Park Repository");
+			expect(menuItems[5].textContent).toContain("Remove Repository");
 		});
 
 		it("branch Copy Path item exposes the full path as a native tooltip", () => {
@@ -2856,30 +2886,6 @@ describe("Sidebar", () => {
 			expect(prBadge).not.toBeNull();
 			expect(prBadge!.classList.contains("prMarkOpen")).toBe(true);
 			expect(prBadge!.textContent).toBe("#44");
-		});
-	});
-
-	describe("branch activity indicator (via isBusy)", () => {
-		it("does not add hasActivity class (activity flag no longer drives sidebar)", () => {
-			setRepos({
-				"/repo1": makeRepo({
-					workspaces: {
-						main: {
-							workspaceId: "main",
-							branchName: "main",
-							isMain: true,
-							worktreePath: null,
-							terminals: ["t1"],
-							additions: 0,
-							deletions: 0,
-						},
-					},
-				}),
-			});
-			mockTerminalsGet.mockReturnValue({ activity: true });
-			const { container } = render(() => <Sidebar {...defaultProps()} />);
-			const branchItem = container.querySelector(".branchItem");
-			expect(branchItem!.classList.contains("hasActivity")).toBe(false);
 		});
 	});
 
@@ -4307,6 +4313,34 @@ describe("Sidebar", () => {
 			expect(labels).toContain("Move to Group");
 		});
 
+		it("previews and confirms only checked safe worktrees from the repository menu", async () => {
+			const row = (branch: string) => ({ workspace_id: branch, branch, path: `/worktrees/${branch}`, reason: "Clean" });
+			const preview = {
+				candidates: ["one", "two"].map((branch) => ({ ...row(branch), fingerprint: `fingerprint-${branch}` })),
+				kept: [{ ...row("busy"), reason: "Terminal open" }],
+				removed: [],
+				failed: [],
+			};
+			mockInvoke.mockImplementation(async (command) => {
+				if (command === "safe_worktrees") return preview;
+				if (command === "remove_safe_worktrees") return { ...preview, removed: [row("two")] };
+			});
+			setRepos({ "/repo1": makeRepo() });
+			const view = render(() => <Sidebar {...defaultProps()} />);
+			fireEvent.contextMenu(view.container.querySelector(".repoHeader")!);
+			expect(view.getByText("Remove merged worktrees… (0)").closest("button")).toBeDisabled();
+			fireEvent.click(await vi.waitFor(() => view.getByText("Remove merged worktrees… (2)")));
+			expect(view.getByRole("dialog", { name: "Remove merged worktrees" })).toBeVisible();
+			expect(view.getByText("Terminal open")).toBeVisible();
+			for (const name of ["one", "two"]) expect(view.getByRole("checkbox", { name })).toBeChecked();
+			fireEvent.click(view.getByRole("checkbox", { name: "one" }));
+			fireEvent.click(view.getByRole("button", { name: "Continue (1)" }));
+			expect(mockInvoke).toHaveBeenCalledWith("remove_safe_worktrees", {
+				repoPath: "/repo1",
+				selected: [{ workspace_id: "two", fingerprint: "fingerprint-two" }],
+			});
+		});
+
 		it("no groups = flat list behavior (backward compatible)", () => {
 			const repo = makeRepo();
 			setRepos({ "/repo1": repo });
@@ -4485,9 +4519,12 @@ describe("Sidebar", () => {
 		});
 	});
 
-	describe("PrDetailPopover auto-show vs manual click", () => {
-		it("PR badge click on non-active repo opens PrDetailPopover without auto-show closing it", async () => {
-			// Two repos: /repo1 is active (no PR), /repo2 has a branch with a conflicting PR
+	describe("PR tab entry points", () => {
+		const openPr = () => ({ state: "OPEN", number: 7, title: "Active PR", url: "https://example.com" });
+
+		// Catches: a PR badge on another repo opening the focused branch's PR instead of its own.
+		it("PR badge click on a non-active repo opens the PR tab pinned to that branch", async () => {
+			const openTab = vi.spyOn(uiStore, "openGitPanelOnTab").mockImplementation(() => {});
 			setRepos(
 				{
 					"/repo1": makeRepo({ path: "/repo1" }),
@@ -4511,168 +4548,64 @@ describe("Sidebar", () => {
 				},
 				"/repo1",
 			);
-
 			mockGetActive.mockReturnValue({ path: "/repo1", activeWorkspaceId: "main" });
-
-			// PR data only for /repo2/feature
-			mockGetPrStatus.mockImplementation((...args: unknown[]) => {
-				if (args[0] === "/repo2" && args[1] === "feature") {
-					return {
-						state: "OPEN",
-						number: 99,
-						title: "Feature PR",
-						url: "https://example.com",
-						mergeable: "CONFLICTING",
-					};
-				}
-				return null;
-			});
-
-			const { container } = render(() => <Sidebar {...defaultProps()} />);
-
-			// The Conflicts badge should render for /repo2/feature
-			const badge = container.querySelector("[data-tooltip='PR #99']");
-			expect(badge).not.toBeNull();
-
-			// Click the badge's parent span (which has the onClick handler)
-			await fireEvent.click(badge!.parentElement!);
-
-			// PrDetailPopover should be rendered and not immediately closed by auto-show effect
-			const popover = container.querySelector("[data-testid='pr-detail-popover']");
-			expect(popover).not.toBeNull();
-			expect(popover!.getAttribute("data-branch")).toBe("feature");
-			expect(popover!.getAttribute("data-repo")).toBe("/repo2");
+			mockGetPrStatus.mockImplementation((...args: unknown[]) =>
+				args[0] === "/repo2" && args[1] === "feature"
+					? { ...openPr(), number: 99, title: "Feature PR", mergeable: "CONFLICTING" }
+					: null,
+			);
+			try {
+				const { container } = render(() => <Sidebar {...defaultProps()} />);
+				const badge = container.querySelector("[data-tooltip='PR #99']");
+				expect(badge).not.toBeNull();
+				await fireEvent.click(badge!.parentElement!);
+				expect(prTabStore.target()).toEqual({ repoPath: "/repo2", branch: "feature" });
+				expect(openTab).toHaveBeenCalledWith("pr");
+			} finally {
+				prTabStore.unpin();
+				openTab.mockRestore();
+			}
 		});
 
-		it("auto-shows PrDetailPopover when active branch has an open PR", async () => {
-			mockGetActive.mockReturnValue({ path: "/repo1", activeWorkspaceId: "main" });
-			mockGetPrStatus.mockImplementation((...args: unknown[]) => {
-				if (args[0] === "/repo1" && args[1] === "main") {
-					return { state: "OPEN", number: 7, title: "Auto PR", url: "https://example.com" };
-				}
-				return null;
-			});
-			setRepos({ "/repo1": makeRepo() });
-
-			const { container } = render(() => <Sidebar {...defaultProps()} />);
-			// setPrDetailTarget is deferred via queueMicrotask to avoid blocking branch-switch flush
-			await new Promise<void>((r) => queueMicrotask(r));
-			const popover = container.querySelector("[data-testid='pr-detail-popover']");
-			expect(popover).not.toBeNull();
-			expect(popover!.getAttribute("data-branch")).toBe("main");
-			expect(popover!.getAttribute("data-repo")).toBe("/repo1");
-		});
-
-		it("keeps PR details dismissed after a manual close and refresh until the branch changes", async () => {
+		// Catches: auto-show reopening the PR tab on every poll refresh, or never again after a branch switch.
+		it("auto-shows the PR tab once per branch visit", async () => {
+			const openTab = vi.spyOn(uiStore, "openGitPanelOnTab").mockImplementation(() => {});
 			const [branch, setBranch] = createSignal("main");
 			const [title, setTitle] = createSignal("Active PR");
 			mockGetActive.mockImplementation(() => ({ path: "/repo1", activeWorkspaceId: branch() }));
-			mockGetPrStatus.mockImplementation(() => ({
-				state: "OPEN",
-				number: 7,
-				title: title(),
-				url: "https://example.com",
-			}));
+			mockGetPrStatus.mockImplementation(() => ({ ...openPr(), title: title() }));
 			setRepos({ "/repo1": makeRepo() });
-
-			const { getByRole, getByTestId, queryByTestId } = render(() => <Sidebar {...defaultProps()} />);
-			await Promise.resolve();
-			fireEvent.click(getByRole("button", { name: "Close PR details" }));
-			setTitle("Refreshed PR");
-			await Promise.resolve();
-			expect(queryByTestId("pr-detail-popover")).toBeNull();
-
-			setBranch("develop");
-			await Promise.resolve();
-			expect(getByTestId("pr-detail-popover")).toHaveAttribute("data-branch", "develop");
-
-			setBranch("main");
-			await Promise.resolve();
-			expect(getByTestId("pr-detail-popover")).toHaveAttribute("data-branch", "main");
+			try {
+				render(() => <Sidebar {...defaultProps()} />);
+				await Promise.resolve();
+				expect(openTab).toHaveBeenCalledTimes(1);
+				expect(openTab).toHaveBeenLastCalledWith("pr");
+				setTitle("Refreshed PR");
+				await Promise.resolve();
+				expect(openTab).toHaveBeenCalledTimes(1);
+				setBranch("develop");
+				await Promise.resolve();
+				expect(openTab).toHaveBeenCalledTimes(2);
+			} finally {
+				openTab.mockRestore();
+			}
 		});
 
-		it("manual popover stays open during branch switch (closed only via explicit close)", async () => {
-			// Two repos: /repo1 active with a PR, /repo2 has PR on feature
-			setRepos(
-				{
-					"/repo1": makeRepo({ path: "/repo1" }),
-					"/repo2": makeRepo({
-						path: "/repo2",
-						displayName: "Repo Two",
-						initials: "RT",
-						workspaces: {
-							main: { branchName: "main", isMain: true, worktreePath: null, terminals: [], additions: 0, deletions: 0 },
-							feature: {
-								workspaceId: "feature",
-								branchName: "feature",
-								isMain: false,
-								worktreePath: "/repo2-wt",
-								terminals: [],
-								additions: 4,
-								deletions: 0,
-							},
-						},
-					}),
-				},
-				"/repo1",
-			);
-
+		// Catches: auto-show closing the file browser or AI chat the user has open.
+		it("does not auto-show the PR tab over another open right-side panel", async () => {
+			const openTab = vi.spyOn(uiStore, "openGitPanelOnTab").mockImplementation(() => {});
+			const otherOpen = vi.spyOn(uiStore, "isOtherPanelOpen").mockReturnValue(true);
 			mockGetActive.mockReturnValue({ path: "/repo1", activeWorkspaceId: "main" });
-			mockGetPrStatus.mockImplementation((...args: unknown[]) => {
-				if (args[0] === "/repo2" && args[1] === "feature") {
-					return {
-						state: "OPEN",
-						number: 99,
-						title: "Feature PR",
-						url: "https://example.com",
-						mergeable: "CONFLICTING",
-					};
-				}
-				return null;
-			});
-
-			const { container } = render(() => <Sidebar {...defaultProps()} />);
-
-			// Click badge on /repo2/feature (manual open)
-			const badge = container.querySelector("[data-tooltip='PR #99']");
-			expect(badge).not.toBeNull();
-			await fireEvent.click(badge!.parentElement!);
-
-			// Manual popover should be open
-			let popover = container.querySelector("[data-testid='pr-detail-popover']");
-			expect(popover).not.toBeNull();
-			expect(popover!.getAttribute("data-repo")).toBe("/repo2");
-
-			// Simulate branch switch on the active repo — manual popover must survive
-			mockGetActive.mockReturnValue({ path: "/repo1", activeWorkspaceId: "develop" });
-			setRepos(
-				{
-					"/repo1": makeRepo({ path: "/repo1", activeWorkspaceId: "develop" }),
-					"/repo2": makeRepo({
-						path: "/repo2",
-						displayName: "Repo Two",
-						initials: "RT",
-						workspaces: {
-							main: { branchName: "main", isMain: true, worktreePath: null, terminals: [], additions: 0, deletions: 0 },
-							feature: {
-								workspaceId: "feature",
-								branchName: "feature",
-								isMain: false,
-								worktreePath: "/repo2-wt",
-								terminals: [],
-								additions: 4,
-								deletions: 0,
-							},
-						},
-					}),
-				},
-				"/repo1",
-			);
-
-			// Manual popover should STILL be open after branch switch
-			popover = container.querySelector("[data-testid='pr-detail-popover']");
-			expect(popover).not.toBeNull();
-			expect(popover!.getAttribute("data-repo")).toBe("/repo2");
+			mockGetPrStatus.mockImplementation(() => openPr());
+			setRepos({ "/repo1": makeRepo() });
+			try {
+				render(() => <Sidebar {...defaultProps()} />);
+				await Promise.resolve();
+				expect(openTab).not.toHaveBeenCalled();
+			} finally {
+				openTab.mockRestore();
+				otherOpen.mockRestore();
+			}
 		});
 	});
 

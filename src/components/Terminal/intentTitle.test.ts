@@ -33,7 +33,13 @@ describe("shouldApplyIntentTitle", () => {
 // which used to replace that name — and, persisted through set_session_name,
 // replace it for good. The agent's `intent:` title and a user rename still win.
 describe("spawn name precedence", () => {
-	const osc = { nameIsCustom: false, nameFromSpawn: false, agentIntent: null, intentTabTitle: true };
+	const osc = {
+		nameIsCustom: false,
+		nameFromSpawn: false,
+		launchTitlePending: false,
+		agentIntent: null,
+		intentTabTitle: true,
+	};
 
 	it("lets an OSC title replace a default name", () => {
 		expect(shouldApplyOscTitle(osc)).toBe(true);
@@ -55,6 +61,62 @@ describe("spawn name precedence", () => {
 	describe("through the store", () => {
 		beforeEach(() => {
 			for (const id of terminalsStore.getIds()) terminalsStore.remove(id);
+		});
+
+		function addMenuLaunch() {
+			return terminalsStore.add({
+				sessionId: null,
+				fontSize: 14,
+				name: "Claude Code",
+				cwd: null,
+				awaitingInput: null,
+				launchTitlePending: true,
+			});
+		}
+
+		function allowsOscTitle(id: string) {
+			return shouldApplyOscTitle({ ...terminalsStore.get(id)!, intentTabTitle: true });
+		}
+
+		// Catches: menu launch protection remains permanent after the agent becomes ready.
+		it.each(["idle", "awaiting_input"] as const)("allows OSC titles after the first %s agent state", (agentState) => {
+			const id = addMenuLaunch();
+			terminalsStore.update(id, { agentState: "starting" });
+			expect(allowsOscTitle(id)).toBe(false);
+			terminalsStore.update(id, { agentState });
+			expect(allowsOscTitle(id)).toBe(true);
+		});
+
+		// Catches: an initial shell prompt releases protection before the launch command runs.
+		it("protects the launch title through the initial shell prompt, then releases it on return", () => {
+			const id = addMenuLaunch();
+			terminalsStore.update(id, { pendingInitCommand: "claude" });
+			terminalsStore.update(id, { shellState: "busy" });
+			terminalsStore.update(id, { shellState: "idle" });
+			expect(allowsOscTitle(id)).toBe(false);
+			terminalsStore.update(id, { pendingInitCommand: null });
+			expect(allowsOscTitle(id)).toBe(false);
+			terminalsStore.update(id, { shellState: "busy" });
+			terminalsStore.update(id, { shellState: "idle" });
+			expect(allowsOscTitle(id)).toBe(true);
+		});
+
+		// Catches: an exited launch that never reached an agent prompt keeps its title locked.
+		it("allows OSC titles after the launch exits", () => {
+			const id = addMenuLaunch();
+			terminalsStore.update(id, { pendingInitCommand: "claude" });
+			expect(allowsOscTitle(id)).toBe(false);
+			terminalsStore.update(id, { shellState: "exited" });
+			expect(allowsOscTitle(id)).toBe(true);
+		});
+
+		// Catches: releasing ordinary menu names also releases permanent explicit spawn names.
+		it("keeps an explicit spawn name protected after agent readiness and shell return", () => {
+			const id = addMenuLaunch();
+			terminalsStore.update(id, { name: "reviewer", nameFromSpawn: true });
+			terminalsStore.update(id, { agentState: "idle", shellState: "busy" });
+			terminalsStore.update(id, { shellState: "idle" });
+			expect(allowsOscTitle(id)).toBe(false);
 		});
 
 		it("an intent title still refines a spawn name", () => {

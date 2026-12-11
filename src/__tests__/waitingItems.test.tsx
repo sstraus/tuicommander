@@ -1,11 +1,15 @@
-import { fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
+import { readFileSync } from "node:fs";
+import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { listen } from "@tauri-apps/api/event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ActivityDashboard } from "../components/ActivityDashboard/ActivityDashboard";
 import { AgentsSection } from "../components/Sidebar/AgentsSection";
 import { activityDashboardStore } from "../stores/activityDashboard";
 import { activityStore } from "../stores/activityStore";
+import { agentsSection } from "../stores/agentsSection";
+import { appLogger } from "../stores/appLogger";
 import { storiesUi } from "../stores/storiesUi";
+import { toastsStore } from "../stores/toasts";
 import { waitingItemsStore } from "../stores/waitingItems";
 import { mockInvoke } from "./mocks/tauri";
 
@@ -32,6 +36,8 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+	cleanup();
+	agentsSection._testStopTracking();
 	activityDashboardStore.close();
 	storiesUi.close();
 	activityStore.clearAll();
@@ -55,6 +61,30 @@ async function emitChanged(): Promise<void> {
 	await waitFor(() => expect(waitingItemsStore.loading()).toBe(false));
 }
 
+it("indents the rows of a nested sidebar group beyond the group's indentation level", async () => {
+	const style = document.createElement("style");
+	style.textContent = readFileSync("src/components/Sidebar/AgentsSection.module.css", "utf8");
+	document.head.append(style);
+	try {
+		render(() => <AgentsSection onShowPrDetail={() => {}} />);
+		const row = await screen.findByTestId("agents-waiting-row");
+		const section = screen.getByTestId("agents-section-toggle");
+		const group = screen.getByTestId("agents-block-needs-you");
+		const rows = document.getElementById(group.getAttribute("aria-controls") ?? "");
+		expect(rows).toContainElement(row);
+		// Happy DOM has no geometry. Use the actual stylesheet's padding for each
+		// leading icon: the flat row starts after both the group body and row inset.
+		const inset = (element: HTMLElement) => {
+			const css = getComputedStyle(element);
+			return Number.parseFloat(css.paddingInlineStart || css.paddingLeft || "0");
+		};
+		expect(inset(group)).toBeGreaterThan(inset(section));
+		expect(inset(rows!) + inset(row)).toBeGreaterThan(inset(group));
+	} finally {
+		style.remove();
+	}
+});
+
 // Catches: the section is still mounted in the dashboard.
 it("attention_section_absent_from_activity_dashboard", async () => {
 	snapshot.health = [
@@ -74,6 +104,45 @@ it("section_row_reveals_the_story", async () => {
 	expect(storiesUi.visible()).toBe(true);
 	expect(storiesUi.project()).toBe("/reviewed-project");
 	expect(storiesUi.takeTarget("/reviewed-project")).toMatchObject({ planId: "p1", storyId: "s1" });
+});
+
+// Catches: Accept and Decline sending conflicting answers while the first RPC is pending.
+it("blocks a second outside-request answer and allows retry after failure", async () => {
+	const id = "fabbrica:outside:external";
+	snapshot.items = [{ ...manualCheck, id, kind: "outside_request", title: "External request" }];
+	let reject!: (error: Error) => void;
+	const pending = new Promise((_, fail) => {
+		reject = fail;
+	});
+	mockInvoke.mockImplementation(async (command: string) => {
+		if (command === "boss_attention") return structuredClone(snapshot);
+		if (command === "answer_outside_request") return pending;
+	});
+	// The sidebar overview starts a page-lifetime clock on first mount.
+	const clock = vi.spyOn(globalThis, "setInterval");
+	render(() => <AgentsSection onShowPrDetail={() => {}} />);
+	const index = clock.mock.calls.findIndex(([, ms]) => ms === 30_000);
+	if (index >= 0) clearInterval(clock.mock.results[index].value);
+	clock.mockRestore();
+	const accept = await screen.findByRole<HTMLButtonElement>("button", { name: "Accept" });
+	const decline = screen.getByRole<HTMLButtonElement>("button", { name: "Decline" });
+	const warn = vi.spyOn(appLogger, "warn").mockImplementation(() => {});
+	fireEvent.click(accept);
+	fireEvent.click(decline);
+	expect(accept.disabled && decline.disabled).toBe(true);
+	expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "answer_outside_request")).toEqual([
+		["answer_outside_request", { requestId: "external", decision: "accept" }],
+	]);
+	try {
+		reject(new Error("Answer unavailable"));
+		await waitFor(() => expect(accept.disabled || decline.disabled).toBe(false));
+		expect(warn).toHaveBeenCalledWith("panel", "Could not answer the outside request", expect.any(Error));
+		const toast = toastsStore.toasts.find((item) => item.title === "Could not answer the outside request");
+		expect(toast).toBeDefined();
+		if (toast) toastsStore.remove(toast.id);
+	} finally {
+		warn.mockRestore();
+	}
 });
 
 // Catches: a failed refresh leaves old health visible as if it were current.
@@ -96,11 +165,10 @@ it("refresh_failure_replaces_cached_health_with_an_explicit_error", async () => 
 			warnings: [],
 		};
 	});
-	const open = vi.fn();
-	render(() => <ActivityDashboard embedded terminals={() => []} onOpenSession={open} />);
+	render(() => <ActivityDashboard embedded terminals={() => []} />);
 	expect(await screen.findByText("Failed · worker")).toBeInTheDocument();
-	await fireEvent.click(screen.getByRole("button", { name: "Inspect terminal" }));
-	expect(open).toHaveBeenCalledWith("failed-worker", null);
+	expect(screen.getByText("Session unavailable")).toBeInTheDocument();
+	expect(screen.queryByRole("button", { name: "Continue here" })).not.toBeInTheDocument();
 	failed = true;
 	await fireEvent.click(screen.getByRole("button", { name: "Refresh health" }));
 	expect(await screen.findByRole("alert")).toHaveTextContent("Agent health is unavailable");

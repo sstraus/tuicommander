@@ -50,10 +50,7 @@ async fn phone_mcp_debug(state: &Arc<AppState>, args: serde_json::Value) -> serd
     mcp_transport::handle_mcp_tool_call_with_context(
         state,
         // The phone passed token authentication, as `phone_request` does.
-        super::guards::CallerAuthority::from_request(
-            SocketAddr::from((PHONE, 12345)),
-            Some(super::guards::UserAuthenticated),
-        ),
+        super::guards::CallerAuthority::verified(SocketAddr::from((PHONE, 12345))),
         "debug",
         &args,
         None,

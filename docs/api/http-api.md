@@ -1,6 +1,16 @@
 # HTTP API Reference
 
+Coded story, neutral workflow, and GitHub merge RPC errors include a `code` field beside the display `error` string. The corresponding desktop IPC commands use the same fields. Use `code` for control flow and `error` for display; not every refusal has a code.
+
 App config reads (`GET /config` and `load_config`) can include the transient `config_recovery: { fields: string[], backup_path: string }` diagnostic after startup recovery. It names reset fields and the preserved original; it is never persisted.
+
+## Workflow executor health
+
+`GET /health` includes `workflow_executor: { state: "owned" | "standby" | "failed", diagnostic?: string }`.
+`failed` includes the most recent startup diagnostic while the executor retries.
+The server's `ok` field describes HTTP availability, not workflow ownership.
+Workflow cancel keeps command-id idempotency but accepts a stale sequence;
+other neutral commands still require the current sequence.
 
 ## Build identity
 
@@ -358,6 +368,18 @@ handler, which is what the technique avoids.
 
 `INTENTIONALLY_UNMAPPED` commands never enter the snapshot: they are not
 `COMMAND_TABLE` entries, and the Vitest half asserts the two sets stay disjoint.
+
+A separate test in `transport.test.ts` checks that every desktop Tauri command,
+including renamed and feature-gated entries, has exactly one TypeScript dispatch
+class: mapper, host-only, or dedicated WebSocket. The browser-only `detect_agents`
+and `submit_agent_reply` mapper keys are explicit exceptions. The test executes
+mappers and compares their HTTP methods and paths (including both methods for
+config defaults and GitHub diagnostics) and WebSocket upgrade paths against
+literal Axum registrations in the desktop router. It ignores query strings and
+normalizes route parameters. This source check does not invoke handlers, assert
+argument or response parity, include headless-only routes, or require unrelated
+HTTP endpoints to have Tauri equivalents. The existing runtime path probe still
+checks that the router actually mounts the mapped paths.
 
 ## Session Endpoints
 
@@ -1117,7 +1139,10 @@ header on legacy initialize. For 2026-07-28 requests, `server/discover` and
 `cacheScope: "private"`; completed `tools/call` results, including tool-level
 errors, return `resultType: "complete"` without cache fields. Legacy result
 shapes are unchanged. A `notifications/cancelled` notification receives
-`202 Accepted` with an empty body. This does not stop or retry an upstream tool.
+`202 Accepted` with an empty body. For a pending stdio `maccontrol__do` call in
+the same initialized MCP session, this requests cooperative cancellation. The
+original request reports the outcome of sending the cancellation, not a rollback
+of completed actions. Other tools are unaffected and the batch is not retried.
 
 The native `session` tool includes `action=submit` for a managed-agent command
 and bounded terminal-movement receipt in that same JSON-RPC response. It is
@@ -1430,13 +1455,17 @@ repeats them. Ignored files do not make it dirty. Assessment failures are
 unsafe.
 
 While the Ask dialog is open, `POST /repo/orphan-cleanup/begin` with
-`{ "repoPath": "...", "paths": ["..."] }` registers the pending request.
-`GET /repo/orphan-cleanup/pending?repoPath=...` returns its answer (`true` for
-remove, `false` for keep, or `null` while unanswered).
+`{ "repoPath": "...", "paths": ["..."] }` registers the pending request and
+returns its opaque generation string. `GET /repo/orphan-cleanup/pending?repoPath=...&generation=...`
+returns the reviewed generation's answer (`true` for remove, `false` for keep,
+or `null` while unanswered). A missing or replaced generation returns an error.
 `POST /repo/orphan-cleanup/answer` with `{ "repoPath": "...", "decision": "remove" }`
 answers it; remove rechecks every path server-side and refuses unsafe (including live-session) or stale
-worktrees. `POST /repo/orphan-cleanup/clear` with `{ "repoPath": "..." }` clears
-the request when the dialog closes. MCP `repo action=orphan_cleanup_answer`
+worktrees. `POST /repo/orphan-cleanup/clear` with
+`{ "repoPath": "...", "generation": "...", "kept": true }` settles that generation
+with a durable Keep. Send `kept: false` to clear it for removal. A stale
+generation cannot settle a new review. A failed Keep returns an error; refresh
+the review to retry. MCP `repo action=orphan_cleanup_answer`
 uses the same answer operation with `path` and `decision=remove|keep`.
 
 ### Remove Orphan Worktree
@@ -2815,6 +2844,10 @@ carry it) and the `plugin-watcher-lines` SSE event.
 
 ## Worktree Endpoints
 
+### Preview safe worktrees
+
+`POST /worktrees/batch/safe` with `{ "repoPath": "/repo" }` previews candidates and kept merged checkouts. It rejects selection fields and cannot request removal. The response has `candidates`, `kept`, `removed`, and `failed` arrays; the latter two are empty for previews. Each row includes `workspace_id`, `branch`, `path`, and `reason`; only candidates include a `fingerprint`. A fingerprint binds the repository, checkout path, registration and Git state; it is not consent. The MCP `repo` action `safe_worktrees` takes `path` and is also preview-only.
+
 ### List Worktrees
 
 ```
@@ -2943,7 +2976,7 @@ for commits absent from its remote-tracking branches. `commit_status` is
 satisfies the same ancestry check as `merged` while having merged nothing.
 `removal_safety` is `safe`, `requires_force`, or `unknown`. An inspection
 failure is returned as an `unknown` verdict and must never be treated as zero or
-safe. A missing registered checkout returns `missing_checkout: true`, `dirty_files: null`, no fingerprint, and `requires_force`; unknown ids remain `unknown`. The response also includes `archive_checklist` (`checks: [{ passed, label }]`, `can_delete`, `archive_explanation`, `delete_explanation`), `untracked_files`, `copied_files` (path and classification; legacy untracked paths use `uncertain-no-copy-proof`), `live_sessions` with names, and `warnings` for removal review. The preview can offer Delete for active PTYs that must be closed before the removal request; the removal endpoint still rejects any remaining live session. This is the HTTP twin of `get_workspace_lifecycle`.
+safe. A missing registered checkout returns `missing_checkout: true`, `dirty_files: null`, no fingerprint, and `requires_force`; unknown ids remain `unknown`. The response also includes `archive_checklist` (`checks: [{ passed, label }]`, `can_delete`, `archive_explanation`, `delete_explanation`), `untracked_files`, `copied_files` (path and classification; legacy untracked paths use `uncertain-no-copy-proof`), `live_sessions` with names, and `warnings` for removal review. The preview can offer Delete for active PTYs that must be closed before the removal request; the removal endpoint still rejects any remaining live session. `cleanup_decision` can report `reason: "archive-refused"` with the temporary backend refusal in `detail`; it is not a saved Keep. This is the HTTP twin of `get_workspace_lifecycle`.
 
 ### Generate Worktree Name
 
@@ -3114,7 +3147,7 @@ POST   /acp/connections/{cid}/sessions/{session_id}/fork         {authority}    
 DELETE /acp/connections/{cid}/sessions/{session_id}                                        -> null
 POST   /acp/connections/{cid}/sessions/{session_id}/close                                  -> null
 POST   /acp/connections/{cid}/sessions/{session_id}/viewed-repo  {viewedRepo: string|null} -> null (live speech context; no prompt)
-POST   /acp/connections/{cid}/sessions/{session_id}/prompt       {prompt:[ContentBlock], viewedRepo?, idempotencyKey?}   -> AcpTurnId (a prompt during a turn joins it; resend idempotencyKey to retry one submission)
+POST   /acp/connections/{cid}/sessions/{session_id}/prompt       {prompt:[ContentBlock], viewedRepo?, idempotencyKey?}   -> AcpTurnId (a ordinary busy prompts use agent-owned admission; optional steerTurnId requires a loopback owner and cancels that exact turn then sends one replacement; resend idempotencyKey to retry an ordinary submission)
 POST   /acp/connections/{cid}/sessions/{session_id}/cancel                                 -> null
 POST   /acp/connections/{cid}/sessions/{session_id}/tool-calls/{tool_call_id}/cancel      -> null (ACP v2 tool_call/cancel; the turn goes on)
 POST   /acp/connections/{cid}/sessions/{session_id}/config       {configId, value}         -> [SessionConfigOption]
@@ -3131,6 +3164,8 @@ POST   /acp/one-shot/prepare                                                    
 POST   /acp/one-shot/{request_id}/cancel                                                    -> bool
 POST   /acp/story-draft                                         {project, request, requestId} -> StoryDraft
 ```
+
+Permission and elicitation response bodies can include `source` (`desktop`, `browser`, or `phone`). Their winning settlement event includes a `receipt` with the source, server time and public choice label when available. It does not duplicate form content. The existing session prompt route also accepts a `suggestion` with `offerId` (native assistant message ID) and `source`; the connection forwards one ordinary text prompt for that offer and emits the winning `suggestedReply` with `promptAccepted`.
 
 The ACP session prompt route accepts a buffered JSON body large enough for the
 shared 10 MiB image draft cap after base64 encoding, plus 64 KiB for JSON and
@@ -3154,7 +3189,7 @@ content if an agent itself prints a value.
 is running. The agent owns insertion at its next safe boundary; TUIC keeps no
 client prompt queue. Attachment snapshots have no queue field or queue-change
 event. A `promptSent` event records the user-visible text sent to ego, and
-`promptAccepted` identifies the agent receipt. A refused busy submission emits
+`promptAccepted` identifies the agent receipt. Its optional `duringTurn: true` identifies an acknowledgement while the turn that the correction joined was still active. A refused busy submission emits
 `promptRefused` without ending the active turn. `cancel` stops the active turn
 for every view; tool-call cancellation stops only the selected tool call. The
 composer's parked drafts stay local and are not submitted until the user sends.
@@ -3472,6 +3507,8 @@ consumers use the separate session event subscription.
 
 `POST /automations/action` accepts `{ "input": { "action": "list" } }`.
 
+List rows include `upcoming_run_ms` (up to two UTC epoch-millisecond instants) and `last_run` (or `null`). `last_run` carries the saved run ID, status, creation timestamp `at_ms`, reason, and confirmed channels for the run’s current transition, not a promise of future delivery.
+
 Saved run configurations are validated against the same named-profile lookup used
 by the runner. Names are case-insensitive; a bare agent type such as `claude`
 is not a saved profile unless a profile has that name. Create, definition
@@ -3552,15 +3589,8 @@ to the desktop event. This includes failure and needs-you changes. Final runs
 retain bounded output; missed live events are reconciled from host state rather
 than replaying or restarting execution.
 
-Event run replies add nullable `outcome: {decision, pr_url, comment_url,
-failure_reason, publication_intent}`. The intent has `{repository, head, base,
-issue_number}`. This is identical through IPC and HTTP, including `run`,
-`list_runs` and `automation-run-changed` (`notice: false` on publication updates).
-Execution `completed` is distinct from outcome `published`,
-`publication_pending`, `publication_unknown`, `publication_failed` or
-`publication_refused`. `skipped_filtered` and `skipped_duplicate` history rows
-retain refusal reasons; repeated event/reason observations coalesce in one row.
-The empty default intake evaluates nothing. No comment publication is added.
+`skipped_filtered` and `skipped_duplicate` are statuses of history rows written
+by older builds, which ran issue intake as automations; no current run gets them.
 
 Automation action `run` accepts `{id: "<run id>"}` and returns the canonical saved AutomationRun independent of definition lifetime. The live `automation-run-changed` payload adds `notice: boolean`; only true invites a bell item. False and history reads never notify.
 ### Design Mode extension pilot
@@ -3606,9 +3636,14 @@ Desktop command arguments and HTTP bodies use the same camelCase fields.
 | GET | `/repo/pr-thread-comments` | `repoPath`, `threadId`, optional `after` |
 | POST | `/repo/pr-thread-resolved` | `{repoPath, threadId, resolved}` |
 | POST | `/repo/pr-thread-reply` | `{repoPath, threadId, body}` |
+| POST | `/repo/review-suggestion` | `{edit}` (see `apply_review_suggestion`) |
+| POST | `/repo/pr-thread-agent-prompt` | `{thread}` |
+| POST | `/repo/pr-conversation-view` | `{comments}` (see `pr_conversation_view`) |
+| POST | `/repo/pr-comment-checkbox` | `{toggle}` (see `toggle_pr_comment_checkbox`) |
 | POST | `/repo/pr-draft-review` | `{repoPath, prNumber, draft:{headSha, body, event, comments}}` |
 | POST | `/github/work-item-visit` | `{itemUrl, commentCount}` — returns `{count, sinceMs}` (`visit_work_item`) |
-| POST | `/timeline/list` | `{repoPath?, category?, query?, limit?}` — returns `{events}`, newest first (`timeline_list`) |
+| POST | `/timeline/list` | `{repoPath?, category?, query?, limit?, badgeOnly?}` — returns `{events, pendingErrors}`, newest first; `badgeOnly` skips fetching rows (`timeline_list`) |
+| POST | `/timeline/acknowledge` | `{id}` — acknowledges a system error without removing it (`timeline_acknowledge`) |
 | POST | `/timeline/record` | `{category, kind, title, text, detail?, repoPath?, link?, dedupKey?}` — returns the row id; a repeated `dedupKey` returns the existing row's id (`timeline_record`) |
 
 Draft submission rejects a moved reviewed head and pins REST `commit_id`. Thread and comment connections expose pagination; outdated threads retain null current lines. Thread shapes match `get_pr_line_threads`: comment authors carry `bot`, and each thread carries a nullable parsed `finding` (untrusted bot text).
@@ -4158,7 +4193,7 @@ Agent reports: `POST /mcp` tool `agent` action `send` accepts structured `report
 
 ### Waiting items and agent health
 
-`GET /agents/attention` mirrors IPC `boss_attention()` and returns `{ items, health, warnings }`. Items are stories waiting for manual checks, unanswered workflow questions and unread reports of registered local projects. They contain `id`, `kind` (`manual_check`, `question`, `help`, `approval`, `outside_request` or `report`), `title`, `detail`, `options: [{ id, label }]`, `project`, nullable `planId`, nullable `runId` nullable `story: { id, title, status }` and nullable `report: { id, kind, title, path, revision }` (the typed report reference; `path` is relative to the project). Health entries contain `sessionId`, nullable `connectionId`, `name`, `kind` and `reason`. This is a fresh read-only projection, not a report or answer store. Partial story/workflow read failures appear in `warnings`. Remote session stages are mirrored from their owning host and feed health only. `boss-attention-changed` is a payload-free invalidation on `/events`; clients reread after reconnect.
+`GET /agents/attention` mirrors IPC `boss_attention()` and returns `{ items, health, warnings, fabbrica }`. Items contain `id`, `kind` (`manual_check`, `help`, `approval` or `outside_request`), `title`, `detail`, `options: [{ id, label }]`, `project`, nullable `connectionId`, nullable `planId` and nullable `story: { id, title, status }`. Remote manual checks have owner-qualified IDs and a `connectionId`. A failed or partial read keeps that owner's last complete snapshot and adds a warning; an authoritative empty read clears it. `?local_only=true` excludes mirrored manual checks and their warnings so connections never aggregate an item across multiple hops. Health entries contain `sessionId`, nullable `connectionId`, `name`, `kind` and `reason`. `boss-attention-changed` invalidates the projection after local changes and owner refreshes.
 
 `POST /agents/attention/outside-request` mirrors IPC `answer_outside_request({ requestId, decision })`. The body is `{ "requestId": string, "decision": "accept" | "decline" }`; the reply is `{ "ok": true }`, or `502 { "error" }` when the Fabbrica control MCP refuses (for example a second answer). Items of kind `outside_request` (id `fabbrica:outside:<requestId>`) are Fabbrica outside requests in the ask state.
 
@@ -4218,7 +4253,16 @@ Native `answer` requires authenticated Owner or the bound Agent with captured
 and current Operator. Exact retries preserve the original binding. Published
 constant verification requests select installed check names; start JSON does not.
 
+Neutral `inspect` includes `value.progress.escalations` (`sequence`, readable `reason`, optional `effect` digest, `telegram`). These records use the existing cursor SSE; HTTP and desktop read the same projection. See [workflow attention](../backend/workflows.md#durable-workflow-attention).
+
 `POST /workflows/neutral/action?path=<project>` accepts the same `NeutralAction` as desktop IPC; the JSON body is the action itself. Local/authenticated guard, closed request fields, snake_case `{type,value}` replies, cursor-based inspection and lifecycle SSE are shared. See [neutral transport](../backend/workflows.md#neutral-workflow-transport-015).
+
+Native verification receipts include optional `diagnostics` with separate `stdout`,
+`stderr`, `stdoutTruncated` and `stderrTruncated` fields. These are the original
+check's bounded, redacted output, retained with its commit/tree, not a rerun.
+See [check diagnostics and retention](../backend/workflows.md#native-correction-observations).
+
+Neutral `start` and trigger binding limits may include an `effect_quotas` map from handler names (or `loop:iteration`) to unsigned counts. See [run-wide effect quotas](../backend/workflows.md#run-wide-effect-quotas). Exhaustion appears in run inspection as `status.type: "limited"`, not as an HTTP error.
 
 For `save_script` (immutable script-source capture), see the [shared action contract](../backend/workflows.md#register-a-script-source).
 
@@ -4288,8 +4332,27 @@ and timestamps. Desktop IPC uses identical snake_case fields and action bodies.
 
 ### Shared worktree cleanup policy
 
-`POST /worktrees/cleanup-keep` accepts `{ repoPath, workspaceId, kept? }` and returns a boolean. Omitting `kept` reads the lease. `true` records a shared, fingerprint-bound 24-hour Keep; `false` resets it. Desktop uses `workspace_cleanup_keep` with the same fields.
+`POST /worktrees/cleanup-keep` accepts `{ repoPath, workspaceId, kept? }` and returns a boolean. Omitting `kept` reads the lease. `true` records a shared, fingerprint-bound 24-hour Keep; `false` resets it. A write returns an error if the checkout moved or changed identity, or if a competing worktree operation holds the repository lock. Refresh after a move; retry after the competing operation finishes. Desktop uses `workspace_cleanup_keep` with the same fields.
 
 `POST /worktrees/post-merge-cleanup` accepts `{ repoPath, workspaceId, branchName, baseBranch, steps, keepWorktree, isCrossRepository, worktreeAction?, worktreeDirty, worktreeFingerprint?, unstash }`. Step ids are `worktree`, `switch`, `pull`, `delete-local`, and `delete-remote`. It returns ordered `{ id, error, note }` entries and stops at the first failed step. A fork PR skips remote deletion. A dirty cleanup requires the confirmed fingerprint. Desktop wraps this same object in the `request` argument of `post_merge_cleanup`.
 
-Repository structure returns `cleanup_keeps` by workspace id. Lifecycle returns the backend `cleanup_decision` (`eligible`, `reason`, `detail`). Automatic archive and archive retention are backend-clock work, not effects of these read endpoints. The existing local-branch deletion endpoint accepts optional `automatic: true` to enforce the shared Keep before mutation.
+Repository structure returns `cleanup_keeps` and, when present, temporary `archive_refusals` by workspace id. Lifecycle returns the backend `cleanup_decision` (`eligible`, `reason`, `detail`). Automatic archive and archive retention are backend-clock work, not effects of these read endpoints. The existing local-branch deletion endpoint accepts optional `automatic: true` to enforce the shared Keep before mutation.
+
+### Factory workflow credentials (private IPC only)
+
+The neutral action `start_factory` has `{request, credential_reference}`. Its
+`request` is the same durable start contract as `start`; the opaque reference
+is consumed only in memory and is not included in the persisted request or its
+idempotency digest. A daemon with `--factory-credentials-socket PATH` requires a
+live registration matching that request ID, project and repository. Desktop
+`start` and repository-account credential behavior are unchanged.
+
+Only TUIC's private local IPC listener mounts `POST
+/workflows/credentials/register`. This is a node control operation, not a
+public TCP route or agent MCP tool. Registration JSON is
+`{reference,bearer,request_id,project,repository,expires_at_ms}` and returns 204
+on success. Expiry and revocation belong to the node's effect-time resolver;
+TUIC has no separate revoke route or expiry clock. Registration rejects
+replacement of a live handle and never journals bearer bytes. A terminal run
+releases its registration after all effects settle. See [Factory workers](../backend/workflows.md#ci-wait-and-factory-workers)
+for effect-time resolution and restart limits.

@@ -2,12 +2,9 @@
 use super::guards::CallerAuthority;
 use crate::launch_service::transaction::{self, Request, Workspace};
 use crate::{AppState, launch_service::Authority};
-use axum::{
-    Json,
-    extract::{ConnectInfo, State},
-};
+use axum::{Json, extract::State};
 use serde_json::Value;
-use std::{net::SocketAddr, sync::Arc};
+use std::sync::Arc;
 
 pub(crate) async fn execute(state: &Arc<AppState>, caller: CallerAuthority, args: &Value) -> Value {
     execute_authority(state, Authority::from(caller), args).await
@@ -15,11 +12,9 @@ pub(crate) async fn execute(state: &Arc<AppState>, caller: CallerAuthority, args
 
 pub(crate) async fn http(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    user: Option<axum::Extension<super::guards::UserAuthenticated>>,
+    caller: CallerAuthority,
     Json(request): Json<Value>,
 ) -> Json<Value> {
-    let caller = CallerAuthority::from_request(addr, user.map(|axum::Extension(marker)| marker));
     Json(execute(&state, caller, &request).await)
 }
 

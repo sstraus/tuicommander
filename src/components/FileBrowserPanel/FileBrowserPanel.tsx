@@ -23,6 +23,7 @@ import { copyPathToClipboard } from "../../utils/clipboard";
 import { openLocalPath } from "../../utils/openUrl";
 import { freeCopyName, isAbsolutePath, joinPath, pathStartsWith, replaceBasename } from "../../utils/pathUtils";
 import { fileContextSmartMenuItem } from "../../utils/promptContext";
+import { revealInFileManager } from "../../utils/revealInFileManager";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { ContextMenu, type ContextMenuItem, createContextMenu } from "../ContextMenu";
 import { PromptDialog } from "../PromptDialog";
@@ -929,16 +930,10 @@ export const FileBrowserPanel: Component<FileBrowserPanelProps> = (props) => {
 		}
 	};
 
-	const handleRevealInOS = async (entry: DirEntry) => {
+	const handleRevealInOS = (entry: DirEntry) => {
 		const fsRoot = root();
 		if (!fsRoot) return;
-		const abs = isAbsolutePath(entry.path) ? entry.path : joinPath(fsRoot, entry.path);
-		try {
-			const { revealItemInDir } = await import("@tauri-apps/plugin-opener");
-			await revealItemInDir(abs);
-		} catch (err) {
-			appLogger.error("app", "Failed to reveal in file manager", err);
-		}
+		void revealInFileManager(isAbsolutePath(entry.path) ? entry.path : joinPath(fsRoot, entry.path));
 	};
 
 	const handleAddToGitignore = async (entry: DirEntry) => {

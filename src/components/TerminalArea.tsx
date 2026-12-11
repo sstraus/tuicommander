@@ -25,6 +25,7 @@ const DiffTab = lazy(() => import("./DiffTab/DiffTab").then((module) => ({ defau
 
 export interface TerminalAreaProps {
 	onTerminalFocus: (id: string) => void;
+	onOpenSettings?: (tab?: string) => void;
 	onCloseTab: (id: string) => void;
 	onOpenFilePath: (path: string, line?: number, col?: number) => void;
 	onContextMenu: (e: MouseEvent) => void;
@@ -127,6 +128,7 @@ export const TerminalArea: Component<TerminalAreaProps> = (props) => {
 					{(root) => (
 						<div style={{ visibility: hasActiveOrphan() ? "hidden" : "visible", display: "contents" }}>
 							<PaneNodeView
+								onOpenSettings={props.onOpenSettings}
 								node={root()}
 								visible={() => !hasActiveOrphan()}
 								onCloseTab={props.onCloseTab}
@@ -171,6 +173,7 @@ export const TerminalArea: Component<TerminalAreaProps> = (props) => {
 											data-drop-target="pane"
 										>
 											<Terminal
+												onOpenSettings={props.onOpenSettings}
 												id={id}
 												cwd={terminal?.cwd || null}
 												onFocus={props.onTerminalFocus}

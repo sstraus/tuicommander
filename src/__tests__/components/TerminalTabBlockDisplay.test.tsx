@@ -1,21 +1,12 @@
 import { cleanup, fireEvent, render } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockInvoke, mockListen } = vi.hoisted(() => ({
-	mockInvoke: vi.fn(),
-	mockListen: vi.fn().mockResolvedValue(vi.fn()),
-}));
-
-vi.mock("../../invoke", () => ({
-	invoke: mockInvoke,
-	listen: mockListen,
-}));
-
 import { TerminalTab } from "../../components/SettingsPanel/tabs/TerminalTab";
 import { settingsStore } from "../../stores/settings";
 import { terminalsStore } from "../../stores/terminals";
 import { recordedConfig } from "../fixtures/recordedConfig";
 import { makeTerminal, testInScope } from "../helpers/store";
+import { mockInvoke, registerTauriCommand, registerVoidTauriCommands } from "../mocks/tauri";
 
 /** Follow the visible label association, not the layout around the switch. */
 function toggleFor(container: HTMLElement, text: string): HTMLInputElement {
@@ -43,13 +34,6 @@ const DEFAULT_ON = [
 ] as const satisfies ReadonlyArray<{ label: string; key: string; field: keyof typeof settingsStore.state }>;
 
 /** Resolve every command the tab's onMount may issue so nothing rejects. */
-function invokeImpl(config: Record<string, unknown> = {}) {
-	return (cmd: string) => {
-		if (cmd === "load_config") return Promise.resolve(recordedConfig(config));
-		return Promise.resolve(undefined);
-	};
-}
-
 function savedConfigs(): Record<string, unknown>[] {
 	return mockInvoke.mock.calls
 		.filter(([cmd]) => cmd === "save_config")
@@ -59,8 +43,7 @@ function savedConfigs(): Record<string, unknown>[] {
 describe("TerminalTab block display toggles", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
-		mockInvoke.mockImplementation(invokeImpl());
-		mockListen.mockResolvedValue(vi.fn());
+		registerVoidTauriCommands("save_config");
 	});
 
 	afterEach(() => {
@@ -87,7 +70,9 @@ describe("TerminalTab block display toggles", () => {
 	});
 
 	it("shows the values the config was loaded with", async () => {
-		mockInvoke.mockImplementation(invokeImpl({ show_block_timestamps: false, block_folding_enabled: false }));
+		registerTauriCommand("load_config", () =>
+			recordedConfig({ show_block_timestamps: false, block_folding_enabled: false }),
+		);
 		await settingsStore.hydrate();
 		const { container } = render(() => <TerminalTab />);
 
@@ -99,7 +84,7 @@ describe("TerminalTab block display toggles", () => {
 	// registers; without the registration the toggle would show off while the
 	// fold shortcut kept folding.
 	it("disables block folding in the terminals store when the loaded config turns it off", async () => {
-		mockInvoke.mockImplementation(invokeImpl({ block_folding_enabled: false }));
+		registerTauriCommand("load_config", () => recordedConfig({ block_folding_enabled: false }));
 		await settingsStore.hydrate();
 		testInScope(() => {
 			const id = terminalsStore.add(makeTerminal());
@@ -120,7 +105,7 @@ describe("TerminalTab block display toggles", () => {
 
 	it.each(DEFAULT_ON)("persists a flipped $label into the saved config", async ({ label, key, field }) => {
 		vi.useFakeTimers();
-		mockInvoke.mockImplementation(invokeImpl({ [key]: true }));
+		registerTauriCommand("load_config", () => recordedConfig({ [key]: true }));
 		await settingsStore.hydrate();
 
 		const { container } = render(() => <TerminalTab />);
@@ -141,7 +126,7 @@ describe("TerminalTab block display toggles", () => {
 		// save writes the field, a fresh load_config returns it, the checkbox
 		// comes back off rather than snapping to the `?? true` default.
 		vi.useFakeTimers();
-		mockInvoke.mockImplementation(invokeImpl({ show_block_timestamps: true }));
+		registerTauriCommand("load_config", () => recordedConfig({ show_block_timestamps: true }));
 		await settingsStore.hydrate();
 
 		const first = render(() => <TerminalTab />);
@@ -150,7 +135,7 @@ describe("TerminalTab block display toggles", () => {
 		const written = savedConfigs()[0];
 		cleanup();
 
-		mockInvoke.mockImplementation(invokeImpl(written));
+		registerTauriCommand("load_config", () => recordedConfig(written));
 		await settingsStore.hydrate();
 		const { container } = render(() => <TerminalTab />);
 		expect(toggleFor(container, TIMESTAMPS).checked).toBe(false);

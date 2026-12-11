@@ -339,7 +339,9 @@ async fn acp_reply_ends_on_idle_not_on_the_prompt_answer() {
         turn,
         Event::PromptAccepted {
             idempotency_key: None,
+            suggested_reply: None,
             message_id: "01a22645-3a8d-70d0-9141-f11bbee28e9c".into(),
+            during_turn: false,
         },
     );
     append(&journal, turn, chunk("streamed after the answer"));

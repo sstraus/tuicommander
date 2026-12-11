@@ -4,20 +4,93 @@ use crate::AppState;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
+#[schemars(inline)]
 #[serde(deny_unknown_fields)]
 struct Request {
     fields: Vec<Field>,
     reason: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
+#[schemars(inline)]
 #[serde(deny_unknown_fields)]
 struct Run {
     names: Vec<String>,
     argv: Vec<String>,
     cwd: String,
-    /// Advertised by the tool schema for every action; shown in the consent form.
     reason: Option<String>,
+}
+
+#[derive(schemars::JsonSchema)]
+#[schemars(tag = "action", rename_all = "snake_case")]
+enum SecretAction {
+    Request(Request),
+    Run(Run),
+    Remove {
+        names: Vec<String>,
+    },
+    Put(task::Put),
+    #[schemars(rename = "put")]
+    PutReferences(provider::ReferencePut),
+}
+
+pub(super) fn input_schema() -> serde_json::Value {
+    let mut schema = crate::mcp_http::mcp_input_contract::flat_action_schema::<SecretAction>(
+        false,
+        serde_json::json!({}),
+        true,
+    );
+    // The existing validator checks flat field shapes; decode owns per-action
+    // errors and distinguishes the two put payloads by presence of references.
+    let object = schema.as_object_mut().unwrap();
+    object.remove("allOf");
+    schema["properties"]["action"]["enum"]
+        .as_array_mut()
+        .unwrap()
+        .dedup();
+    for (field, optional) in [("fields", "display"), ("references", "account")] {
+        schema["properties"][field]["items"]["properties"][optional]["type"] =
+            serde_json::json!("string");
+    }
+    schema
+}
+
+impl SecretAction {
+    fn decode(args: &serde_json::Value) -> Result<Self, String> {
+        let selector = args["action"].as_str();
+        if selector == Some("remove") {
+            // Legacy remove only consumes names, even if other known fields are present.
+            return Vec::<String>::deserialize(&args["names"])
+                .map(|names| Self::Remove { names })
+                .map_err(|_| "Invalid secret names".into());
+        }
+        let mut payload = args.clone();
+        if let Some(fields) = payload.as_object_mut() {
+            fields.remove("action");
+        }
+        match selector {
+            Some("put") if args.get("references").is_some() =>
+                serde_json::from_value(payload).map(Self::PutReferences).map_err(|error| {
+                    invalid_schema(
+                        "secret reference schema",
+                        "put references takes references [{name, op, account}], scope and ttl",
+                        &error,
+                    )
+                }),
+            Some("put") => serde_json::from_value(payload).map(Self::Put).map_err(|error| {
+                invalid_schema("task secret schema", "put takes names, values, scope and ttl", &error)
+            }),
+            Some("request") => serde_json::from_value(payload).map(Self::Request).map_err(|error| {
+                invalid_schema(
+                    "secret request schema",
+                    "request takes fields and reason; each field has name, kind and an optional display",
+                    &error,
+                )
+            }),
+            Some("run") => serde_json::from_value(payload).map(Self::Run).map_err(|error| invalid_run(&error)),
+            _ => Err("Secret actions: request, run, remove, put".into()),
+        }
+    }
 }
 
 /// Names the field serde refused. Only a field name from serde's
@@ -65,23 +138,14 @@ fn schedule_expiry(
 /// `put` with `references`: the same scope store as `put` with `values`, filled
 /// through the SecretProvider port. The reply carries names only; a provider
 /// error is the typed message and stores nothing.
-pub(crate) fn put_references<R>(
+pub(super) fn put_references<R>(
     state: &Arc<AppState>,
-    args: &serde_json::Value,
+    put: provider::ReferencePut,
     provider: &provider_op::OpProvider<R>,
 ) -> Result<serde_json::Value, String>
 where
     R: provider_op::OpRunner,
 {
-    let mut input = args.clone();
-    input.as_object_mut().map(|o| o.remove("action"));
-    let put: provider::ReferencePut = serde_json::from_value(input).map_err(|error| {
-        invalid_schema(
-            "secret reference schema",
-            "put references takes references [{name, op, account}], scope and ttl",
-            &error,
-        )
-    })?;
     let entries: Vec<_> = put
         .references
         .into_iter()
@@ -109,67 +173,35 @@ pub(crate) async fn handle_secret(
     args: &serde_json::Value,
 ) -> serde_json::Value {
     tracing::info!(source = "secrets", "Secret tool dispatched");
-    let result = match args["action"].as_str() {
-        Some("put") if args.get("references").is_some() => put_references(
+    let result = match SecretAction::decode(args) {
+        Ok(SecretAction::PutReferences(put)) => put_references(
             state,
-            args,
+            put,
             &provider_op::OpProvider(provider_op::CommandOpRunner::new(
                 "op",
                 &[],
                 std::time::Duration::from_secs(30),
             )),
         ),
-        Some("put") => {
-            let mut input = args.clone();
-            input.as_object_mut().map(|o| o.remove("action"));
-            match serde_json::from_value::<task::Put>(input) {
-                Ok(put) => {
-                    let scope = put.scope.clone();
-                    state
-                        .secrets
-                        .put(put)
-                        .map(|outcome| schedule_expiry(state, scope, outcome))
-                }
-                Err(error) => Err(invalid_schema(
-                    "task secret schema",
-                    "put takes names, values, scope and ttl",
-                    &error,
-                )),
-            }
+        Ok(SecretAction::Put(put)) => {
+            let scope = put.scope.clone();
+            state
+                .secrets
+                .put(put)
+                .map(|outcome| schedule_expiry(state, scope, outcome))
         }
-        Some("request") => {
-            let mut input = args.clone();
-            input.as_object_mut().map(|o| o.remove("action"));
-            match serde_json::from_value::<Request>(input) {
-                Ok(request) => match Form::request(request.fields, request.reason) {
-                    Ok(form) => forms::ask(state, form).await.and_then(|s| {
-                        serde_json::to_value(s).map_err(|_| "Could not encode secret status".into())
-                    }),
-                    Err(error) => Err(error),
-                },
-                Err(error) => Err(invalid_schema(
-                    "secret request schema",
-                    "request takes fields and reason; each field has name, kind and an optional display",
-                    &error,
-                )),
-            }
-        }
-        Some("run") => {
-            let mut input = args.clone();
-            input.as_object_mut().map(|o| o.remove("action"));
-            match serde_json::from_value::<Run>(input) {
-                Ok(run) => execute(state, run).await,
-                Err(error) => Err(invalid_run(&error)),
-            }
-        }
-        Some("remove") => match serde_json::from_value::<Vec<String>>(args["names"].clone()) {
-            Ok(names) => {
-                state.secrets.remove(&names);
-                Ok(serde_json::json!({"names": names, "status": "removed"}))
-            }
-            Err(_) => Err("Invalid secret names".into()),
+        Ok(SecretAction::Request(request)) => match Form::request(request.fields, request.reason) {
+            Ok(form) => forms::ask(state, form).await.and_then(|status| {
+                serde_json::to_value(status).map_err(|_| "Could not encode secret status".into())
+            }),
+            Err(error) => Err(error),
         },
-        _ => Err("Secret actions: request, run, remove, put".into()),
+        Ok(SecretAction::Run(run)) => execute(state, run).await,
+        Ok(SecretAction::Remove { names }) => {
+            state.secrets.remove(&names);
+            Ok(serde_json::json!({"names": names, "status": "removed"}))
+        }
+        Err(error) => Err(error),
     };
     match &result {
         Ok(_) => tracing::info!(source = "secrets", "Secret tool completed"),

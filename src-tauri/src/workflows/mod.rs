@@ -61,6 +61,7 @@ pub(crate) mod trigger_bindings;
 mod trigger_state;
 
 pub use definition::*;
+pub(crate) use run::factory_credentials::Registration as FactoryCredentialRegistration;
 #[cfg(test)]
 pub(crate) use run::install_github_issue_binding;
 pub use run::*;

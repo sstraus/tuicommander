@@ -8,6 +8,7 @@
 // review comment needs a concrete line.
 
 import { createStore } from "solid-js/store";
+import backendContract from "../data/backend-contract.json";
 import { invoke } from "../invoke";
 import type { PrReviewResult, ReviewedFile, ReviewFinding } from "../types";
 import { appLogger } from "./appLogger";
@@ -68,8 +69,8 @@ interface PrReviewStoreState {
 }
 
 /** Appended to every finding posted for ego, so the thread split counts it as
- *  ego's rather than a human's. Must equal `review_bots::EGO_MARKER` in Rust. */
-export const EGO_MARKER = "<!-- tuic:ego-review -->";
+ *  ego's rather than a human's. The backend asserts the shared wire contract. */
+export const EGO_MARKER = backendContract.egoReviewMarker;
 
 const reviewKey = (repoPath: string, prNumber: number): string => `${repoPath}#${prNumber}`;
 

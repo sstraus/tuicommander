@@ -108,7 +108,7 @@ pub(crate) struct TurnCollector {
     text: String,
     declined: usize,
     stop_reason: Option<acp::StopReason>,
-    failure: Option<String>,
+    failure: Option<AcpClientError>,
 }
 
 impl TurnCollector {
@@ -139,8 +139,22 @@ impl TurnCollector {
                 self.stop_reason = Some(stop_reason.clone());
                 Step::Done
             }
-            AcpClientEvent::TurnFailed { message, .. } => {
-                self.failure = Some(message.clone());
+            AcpClientEvent::TurnFailed {
+                message,
+                code,
+                data,
+                ..
+            } => {
+                let diagnostic = match data {
+                    Some(serde_json::Value::String(data)) => format!("{message}: {data}"),
+                    Some(data) => format!("{message}: {data}"),
+                    None => message.clone(),
+                };
+                let mut failure =
+                    AcpClientError::new(super::AcpClientErrorCode::AgentError, diagnostic);
+                failure.agent_code = *code;
+                failure.agent_data = data.clone().map(Box::new);
+                self.failure = Some(failure);
                 Step::Done
             }
             // The process is gone. Reading on would wait for a turn that can no
@@ -167,8 +181,8 @@ impl TurnCollector {
         })
     }
 
-    pub(crate) fn failure(&self) -> Option<&str> {
-        self.failure.as_deref()
+    pub(crate) fn failure(&self) -> Option<&AcpClientError> {
+        self.failure.as_ref()
     }
 }
 
@@ -502,11 +516,11 @@ async fn drive(
     // this depth would bound the last step and leave the three before it free.
     let collected = collect(state, connection_id, &mut events, &session_id).await?;
 
-    if let Some(message) = collected.failure() {
-        return Err(
-            AcpClientError::agent_error(connection_id, None, message.to_owned())
-                .with_session_id(session_id),
-        );
+    if let Some(failure) = collected.failure() {
+        return Err(failure
+            .clone()
+            .with_connection_id(connection_id)
+            .with_session_id(session_id));
     }
     let mut turn = collected.finish().ok_or_else(|| {
         AcpClientError::transport_closed(connection_id).with_session_id(session_id.clone())
@@ -669,20 +683,63 @@ mod tests {
         }
     }
 
+    // Catches: unattended review losing the upstream refusal data behind "Internal error".
     #[test]
     fn a_failed_prompt_ends_an_unattended_turn_with_its_diagnostic() {
-        let mut collector = TurnCollector::default();
-        assert_eq!(
-            collector.observe(&AcpClientEvent::TurnFailed {
-                idempotency_key: None,
-                message: "no capabilities are configured".to_string(),
-                state: crate::acp::AcpAttachmentState::Idle,
-                code: None,
-                data: None,
-            }),
-            Step::Done
-        );
-        assert_eq!(collector.failure(), Some("no capabilities are configured"));
+        let recorded: AcpClientEvent = serde_json::from_str(include_str!(
+            "../../tests/fixtures/acp/ego-0.5.2-one-shot-perimeter-refusal.json"
+        ))
+        .unwrap();
+        for (event, expected_message, expected_code, expected_data) in [
+            (
+                recorded,
+                "Internal error: process backend failed: perimeter-probe-temp-overlap: TMPDIR /evidence/atdog/instance is inside granted root /evidence; the negative filesystem probe cannot be proven",
+                Some(-32603),
+                Some(serde_json::json!(
+                    "process backend failed: perimeter-probe-temp-overlap: TMPDIR /evidence/atdog/instance is inside granted root /evidence; the negative filesystem probe cannot be proven"
+                )),
+            ),
+            (
+                AcpClientEvent::TurnFailed {
+                    idempotency_key: None,
+                    message: "no capabilities are configured".into(),
+                    state: crate::acp::AcpAttachmentState::Idle,
+                    code: None,
+                    data: None,
+                },
+                "no capabilities are configured",
+                None,
+                None,
+            ),
+            (
+                AcpClientEvent::TurnFailed {
+                    idempotency_key: None,
+                    message: "Refused".into(),
+                    state: crate::acp::AcpAttachmentState::Idle,
+                    code: Some(-32000),
+                    data: Some(serde_json::json!({"kind": "refused"})),
+                },
+                "Refused: {\"kind\":\"refused\"}",
+                Some(-32000),
+                Some(serde_json::json!({"kind": "refused"})),
+            ),
+        ] {
+            let mut collector = TurnCollector::default();
+            assert_eq!(collector.observe(&event), Step::Done);
+            let failure = collector.failure().unwrap();
+            assert_eq!(failure.message, expected_message);
+            assert_eq!(failure.code, super::super::AcpClientErrorCode::AgentError);
+            let wire = serde_json::to_value(failure).unwrap();
+            assert_eq!(
+                wire.get("agentCode"),
+                expected_code.map(serde_json::Value::from).as_ref()
+            );
+            assert_eq!(wire.get("agentData"), expected_data.as_ref());
+            assert!(
+                collector.finish().is_none(),
+                "a refused turn is not an answer"
+            );
+        }
     }
 
     // Catches: Cancel arriving before generation still allowing a new model process.

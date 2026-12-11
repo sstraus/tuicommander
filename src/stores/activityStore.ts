@@ -69,7 +69,12 @@ function forwardToTimeline(item: ActivityItem): void {
 	if (item.pluginId === "core" && !core) return;
 	recordTimelineEvent({
 		category: core?.category ?? "plugins",
-		kind: item.pluginId === "core" ? item.sectionId : "plugin",
+		kind:
+			item.pluginId === "core" && item.sectionId === "messages" && item.severity === "error"
+				? "system-error"
+				: item.pluginId === "core"
+					? item.sectionId
+					: "plugin",
 		title: core?.title ?? item.pluginId,
 		text: item.title,
 		detail: item.subtitle,

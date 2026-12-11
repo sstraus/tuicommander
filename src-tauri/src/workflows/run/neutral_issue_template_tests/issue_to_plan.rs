@@ -129,6 +129,7 @@ async fn launch(
             max_activations: 20,
             max_concurrency: 1,
             max_duration_ms: 120_000,
+            effect_quotas: Default::default(),
         },
     };
     let run = f

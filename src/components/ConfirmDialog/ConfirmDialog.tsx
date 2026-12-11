@@ -1,4 +1,4 @@
-import { type Component, createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { type Component, createEffect, createSignal, For, type JSX, onCleanup, Show } from "solid-js";
 import { registerModal } from "../../stores/modalStack";
 import { isOnActivatableControl } from "../../utils/enterKey";
 import d from "../shared/dialog.module.css";
@@ -9,6 +9,8 @@ export interface ConfirmDialogProps {
 	title: string;
 	message: string;
 	confirmLabel?: string;
+	confirmDisabled?: boolean;
+	children?: JSX.Element;
 	cancelLabel?: string;
 	/** Optional middle button (e.g. "Don't Save"). Rendered only when set. */
 	discardLabel?: string;
@@ -48,6 +50,7 @@ export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
 		props.onClose();
 	};
 	const confirm = () => {
+		if (props.confirmDisabled) return;
 		stopCountdown();
 		props.onConfirm();
 	};
@@ -166,6 +169,7 @@ export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
 								{props.message}
 							</p>
 						</Show>
+						{props.children}
 					</div>
 					<div class={d.actions}>
 						<Button class={d.cancelBtn} onClick={close}>
@@ -183,7 +187,7 @@ export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
 								{props.discardLabel}
 							</Button>
 						</Show>
-						<Button variant="primary" class={d.primaryBtn} onClick={confirm}>
+						<Button variant="primary" class={d.primaryBtn} disabled={props.confirmDisabled} onClick={confirm}>
 							{props.confirmLabel ?? "OK"}
 							{props.autoConfirmMs && remaining() !== null ? ` (${remaining()})` : ""}
 						</Button>

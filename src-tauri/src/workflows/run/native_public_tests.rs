@@ -178,3 +178,70 @@ async fn native_public_retry_preserves_caller_ceiling_and_answer_rechecks_operat
     );
     call(&f, answer(&waiting, 1), Some(NativeCaller::Owner)).unwrap();
 }
+
+// Catches: an API-started run parking after the executor and host restart on the
+// same database unless the original start is sent again.
+#[tokio::test]
+async fn native_public_start_continues_after_restart_without_repeated_start() {
+    use super::super::native_host::NativeHost;
+    use super::super::neutral_execution::NeutralStatus;
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().into());
+    let f = Fixture::new();
+    attach(&f);
+    let start = request(&f, "workspace.pin", json!({}));
+    // No yield between the synchronous service call and releasing the owner:
+    // its queued actor cannot dispatch before this simulated process shutdown.
+    let run = call(
+        &f,
+        NeutralAction::Start { request: start },
+        Some(NativeCaller::Owner),
+    )
+    .unwrap();
+    let db = f.owner.store.database_path().to_path_buf();
+    let Fixture {
+        state,
+        host,
+        context: _,
+        owner,
+        dir,
+    } = f;
+    state.workflow_runtime.owner.lock().take();
+    drop(host);
+    drop(owner);
+    let restarted = super::RuntimeOwner::acquire_after_shutdown(&db)
+        .await
+        .unwrap();
+    let host = NativeHost::install(&state).unwrap();
+    restarted.neutral_host(host.clone());
+    *restarted.state.lock() = std::sync::Arc::downgrade(&state);
+    *state.workflow_runtime.owner.lock() = Some(restarted.clone());
+    let id = run.run.id;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        state.workflow_runtime.wake(&id);
+        loop {
+            let changed = restarted.neutral_effect_updates.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let snapshot = restarted.store.neutral_execution(&id).unwrap();
+            if snapshot.status != NeutralStatus::Running {
+                assert!(
+                    matches!(snapshot.status, NeutralStatus::Completed { .. }),
+                    "{snapshot:?}"
+                );
+                assert_eq!(snapshot.effects.len(), 1);
+                break;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .expect("rebound API run finishes without a repeated start");
+    assert!(super::super::neutral_runtime::NeutralHost::bound(
+        host.as_ref(),
+        &id
+    ));
+    state.workflow_runtime.owner.lock().take();
+    drop(restarted);
+    drop(dir);
+}

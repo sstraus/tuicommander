@@ -40,6 +40,9 @@ pub(super) fn validate_request(
     handler: &str,
     inputs: &BTreeMap<String, Value>,
 ) -> Result<(), String> {
+    if handler == super::native_worker::STOP_HANDLER {
+        return super::native_worker::target_attempt(inputs).map(|_| ());
+    }
     if handler == super::native_worker::HANDLER {
         return super::native_worker::Request::parse(inputs).map(|_| ());
     }
@@ -293,6 +296,7 @@ fn execute(bound: &NativeBinding, effect: &NeutralEffect) -> Result<Value, Nativ
                 run_story_backend(context)?.as_ref(),
                 &request::<super::native_cohort::CreatedRequest>(inputs)?,
             )?,
+            effect.invocation.descriptor.handler.version,
         )),
         "native.story.create" => value(&super::native_story_create::create(
             context,

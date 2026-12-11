@@ -1,10 +1,11 @@
 import { fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ChangesTab } from "../../components/GitPanel/ChangesTab";
 import { repositoriesStore } from "../../stores/repositories";
 import { mockInvoke } from "../mocks/tauri";
 
 beforeEach(() => vi.clearAllMocks());
+afterEach(() => repositoriesStore._testCancelPendingSave());
 
 it("catches amend pre-filling only the subject, so the commit body is lost on amend", async () => {
 	repositoriesStore.add({ path: "/amend-repo", displayName: "Amend" });

@@ -194,7 +194,7 @@ mod webrtc {
             meson.arg("--reconfigure");
         }
 
-        if cfg!(target_os = "macos") {
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
             let link_args = "['-framework', 'CoreFoundation', '-framework', 'Foundation']";
             meson.arg(format!("-Dc_link_args={}", link_args));
             meson.arg(format!("-Dcpp_link_args={}", link_args));
@@ -311,7 +311,7 @@ fn main() -> Result<()> {
         println!("cargo:rustc-link-search=native={}", dir.display());
     }
 
-    if cfg!(target_os = "macos") {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
     }
 
@@ -319,7 +319,7 @@ fn main() -> Result<()> {
     // the Windows multimedia library. Upstream never emits this because
     // upstream never links on Windows; without it the build gets all the way
     // to the final link and dies on one unresolved `__imp_timeGetTime`.
-    if cfg!(target_os = "windows") {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rustc-link-lib=dylib=winmm");
     }
 
@@ -330,7 +330,7 @@ fn main() -> Result<()> {
     }
 
     // Set macos minimum version
-    if cfg!(target_os = "macos") {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let min_version = match env::var(MACOSX_DEPLOYMENT_TARGET_VAR) {
             Ok(ver) => ver,
             Err(_) => {

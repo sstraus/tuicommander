@@ -111,7 +111,6 @@ describe("repositoriesStore remote sync", () => {
 			return Promise.resolve(undefined);
 		});
 
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		vi.doMock("@tauri-apps/api/event", () => ({ listen: mockListen, emit: vi.fn() }));
 
 		store = (await import("../../stores/repositories")).repositoriesStore;

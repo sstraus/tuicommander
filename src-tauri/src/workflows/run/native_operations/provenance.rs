@@ -59,6 +59,7 @@ impl NativeContext {
             workspace,
             checks,
             bound: None,
+            created_story_ids: None,
         })
     }
 

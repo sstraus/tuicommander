@@ -1,0 +1,325 @@
+{
+  "/advertised/settings/properties/operation/anyOf": {
+    "description": "Asset operations retain the existing owner's allowlisted IDs and validation.\nNo caller-provided path, URL or executable is accepted.",
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "const": "assets"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {
+          "model_name": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "const": "download_model"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "model_name"
+        ]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "model_name": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "const": "delete_model"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "model_name"
+        ]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "asset": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "const": "download_asset"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "asset"
+        ]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "asset": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "const": "cancel_download"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "asset"
+        ]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "asset": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "const": "delete_asset"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "asset"
+        ]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "language": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "data_base64": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "const": "import_voice"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "language",
+          "name",
+          "data_base64"
+        ]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "language": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "const": "delete_voice"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "language",
+          "name"
+        ]
+      }
+    ]
+  },
+  "/advertised/settings/properties/store/anyOf": {
+    "type": "string",
+    "const": "voice"
+  },
+  "/validating/settings/anyOf/2/oneOf/0/oneOf": {
+    "type": "object",
+    "properties": {
+      "operation": {
+        "description": "Asset operations retain the existing owner's allowlisted IDs and validation.\nNo caller-provided path, URL or executable is accepted.",
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "const": "assets"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "model_name": {
+                "type": "string"
+              },
+              "action": {
+                "type": "string",
+                "const": "download_model"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "action",
+              "model_name"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "model_name": {
+                "type": "string"
+              },
+              "action": {
+                "type": "string",
+                "const": "delete_model"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "action",
+              "model_name"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "asset": {
+                "type": "string"
+              },
+              "action": {
+                "type": "string",
+                "const": "download_asset"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "action",
+              "asset"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "asset": {
+                "type": "string"
+              },
+              "action": {
+                "type": "string",
+                "const": "cancel_download"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "action",
+              "asset"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "asset": {
+                "type": "string"
+              },
+              "action": {
+                "type": "string",
+                "const": "delete_asset"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "action",
+              "asset"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "language": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "data_base64": {
+                "type": "string"
+              },
+              "action": {
+                "type": "string",
+                "const": "import_voice"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "action",
+              "language",
+              "name",
+              "data_base64"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "language": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "action": {
+                "type": "string",
+                "const": "delete_voice"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "action",
+              "language",
+              "name"
+            ]
+          }
+        ]
+      },
+      "store": {
+        "type": "string",
+        "const": "voice"
+      },
+      "approval": {
+        "type": "string",
+        "description": "Opaque, one-use proposal approval; bound to this exact request and caller."
+      },
+      "confirm": {
+        "type": "boolean",
+        "description": "With approval=proposalId, ask the human through the existing confirmation dialog, then replay this exact edit in the same request."
+      }
+    },
+    "required": [
+      "store",
+      "operation"
+    ]
+  }
+}

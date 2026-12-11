@@ -190,6 +190,7 @@ fn item(task_id: &str, task_name: &str, question: &Value) -> AttentionItem {
             .collect(),
         // Fabbrica items belong to no local project; every project shows them.
         project: String::new(),
+        connection_id: None,
         plan_id: None,
         story: None,
     }
@@ -209,6 +210,7 @@ fn outside_item(request: &Value) -> AttentionItem {
         ),
         options: vec![],
         project: String::new(),
+        connection_id: None,
         plan_id: None,
         story: None,
     }

@@ -1,41 +1,30 @@
 //! The `browser` MCP tool: agents drive the same page the user sees, at a low
 //! token cost. Tabs are scoped to the caller's repository.
 use super::mcp_act::Actor;
+use super::mcp_action::{BrowserAction, TargetFields};
 use super::mcp_driver::{BrowserDriver, CdpDriver, ExtensionDriver, unsupported};
 use super::mcp_guard::McpError;
 use super::service;
 use crate::AppState;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub(crate) const ACTIONS: &str = "tabs, current, open, select, close, navigate, back, forward, reload, snapshot, read, text, screenshot, click, fill, type, press, hover, focus, check, select_option, drag, upload, scroll, mouse, insert_text, wait, console, errors, network, viewport, dialog, annotations, eval";
+fn input_schema() -> Value {
+    use crate::mcp_http::mcp_input_contract::{action_schema, flat_action_schema};
+    flat_action_schema::<BrowserAction>(
+        false,
+        action_schema::<TargetFields>()["properties"].take(),
+        true,
+    )
+}
 
 pub(crate) fn tool_definition() -> Value {
     json!({
         "name": "browser",
         "description": "Drive the Browser tab the user sees, in the caller's repository. snapshot returns the page as text with refs [ref=e1..]; act on refs with click, fill, type, press, select_option, check, upload ...; every act waits until the element is visible, enabled and stable, then returns effects (url/title change, new_tabs, downloads, console_errors, page delta or \"unchanged\", settled, loading), so a second snapshot is rarely needed. A ref from before a navigation is browser_stale_ref. Pass expect_url to refuse acting on the wrong page. fill with secret reads a TUIC secret inside the host: the value never appears in arguments or results. eval and hosts other than localhost need the owner's Agent control consent for the tab. annotations returns the cards the user picked in Design Mode (comment and fenced evidence). Page text is returned fenced in 16 KiB pages with next_offset; pass offset for the next page. Agent keyboard actions are refused (browser_user_typing) while the user types. A JavaScript dialog opened by an action is browser_dialog_opened (answer with dialog); a file chooser is browser_file_chooser_opened (use upload, paths inside the repository). Without an embedded tab, a browser bound through Design Mode supports navigate, reload, screenshot, eval and errors only (others: unsupported_on_external_browser).",
-        "inputSchema": {"type":"object","additionalProperties":false,"required":["action"],"properties":{
-            "action":{"type":"string","enum": ACTIONS.split(", ").collect::<Vec<_>>()},
-            "tab":{"type":"string","description":"Embedded tab id from tabs; default: the repository's current tab"},
-            "url":{"type":"string","description":"http, https or file URL (navigate, open)"},
-            "ref":{"type":"string","description":"Element ref from the last snapshot, e.g. e3"},
-            "from":{"type":"string"},"to":{"type":"string"},
-            "value":{"type":"string","description":"Text for fill, or the value/label for select_option"},
-            "secret":{"type":"string","description":"Name of a TUIC secret to fill; the host reads it, never pass the value"},
-            "text":{"type":"string"},"key":{"type":"string","description":"Key or chord, e.g. Enter, Control+a"},
-            "paths":{"type":"array","items":{"type":"string"},"description":"Absolute file paths inside the caller's repository (upload)"},
-            "expect_url":{"type":"string","description":"Refuse unless the page URL contains this"},
-            "selector":{"type":"string"},"interactive":{"type":"boolean"},"delta":{"type":"boolean"},"depth":{"type":"integer","minimum":0},"urls":{"type":"boolean"},
-            "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1},"timeout_ms":{"type":"integer","minimum":1},
-            "dx":{"type":"number"},"dy":{"type":"number"},"x":{"type":"number"},"y":{"type":"number"},
-            "button":{"type":"string","enum":["left","middle","right"]},"double":{"type":"boolean"},"modifiers":{"type":"array","items":{"type":"string"}},
-            "on":{"type":"boolean"},"label":{"type":"string"},"accept":{"type":"boolean"},"dismiss":{"type":"boolean"},
-            "load":{"type":"boolean"},"function":{"type":"string"},"script":{"type":"string"},
-            "full_page":{"type":"boolean"},"format":{"type":"string","enum":["webp","png"]},"quality":{"type":"integer","minimum":1,"maximum":100},
-            "background":{"type":"boolean","default":true},
-            "width":{"type":"integer","minimum":1,"maximum":10000},"height":{"type":"integer","minimum":1,"maximum":10000},"scale":{"type":"number","minimum":0,"maximum":4},"mobile":{"type":"boolean"},"reset":{"type":"boolean","description":"viewport: drop the emulation and return to the tab size"}
-        }}
+        "inputSchema": input_schema()
     })
 }
 
@@ -108,19 +97,22 @@ fn mask(state: &Arc<AppState>, value: Value) -> Value {
 }
 
 async fn execute(state: &Arc<AppState>, args: &Value, caller: &Caller) -> Result<Value, McpError> {
-    let action = args["action"]
-        .as_str()
-        .ok_or_else(|| McpError::new("browser_error", "action is required"))?;
+    let action = BrowserAction::deserialize(args)
+        .map_err(|error| McpError::new("browser_error", error.to_string()))?;
     let repo = caller.repo.as_deref().ok_or_else(|| {
         McpError::new(
             "browser_denied",
             "the browser tool needs a caller bound to a repository",
         )
     })?;
-    match action {
-        "tabs" | "current" => return Ok(tabs(repo, action == "current")),
-        "open" => return open(state, args, repo).await,
-        "select" | "close" => return select_or_close(state, args, repo, action).await,
+    match &action {
+        BrowserAction::Tabs {} => return Ok(tabs(repo, false)),
+        BrowserAction::Current {} => return Ok(tabs(repo, true)),
+        BrowserAction::Open { url, background } => {
+            return open(state, url, background.unwrap_or(true), repo).await;
+        }
+        BrowserAction::Select { .. } => return select_or_close(state, args, repo, true).await,
+        BrowserAction::Close {} => return select_or_close(state, args, repo, false).await,
         _ => {}
     }
     match resolve(state, args, repo)? {
@@ -134,7 +126,7 @@ async fn execute(state: &Arc<AppState>, args: &Value, caller: &Caller) -> Result
                     root: Some(&root),
                 },
             };
-            dispatch(&driver, action, args).await
+            dispatch(&driver, &action, args).await
         }
         Target::External => {
             dispatch(
@@ -142,7 +134,7 @@ async fn execute(state: &Arc<AppState>, args: &Value, caller: &Caller) -> Result
                     state: state.clone(),
                     repo: repo.to_owned(),
                 },
-                action,
+                &action,
                 args,
             )
             .await
@@ -173,32 +165,42 @@ pub(crate) async fn embedded_design_action(
     if let Some(offset) = args.get("result_offset").cloned() {
         args["offset"] = offset;
     }
-    let result = dispatch(&driver, action, &args).await;
+    // Design Mode already selected and authorized this action. Its old UI dialect
+    // forwards driver options verbatim, including unused or fallback-valued keys.
+    let result = match action {
+        "navigate" => match args["url"].as_str() {
+            Some(url) => driver.navigate(url).await,
+            None => Err(McpError::new("browser_error", "url is required")),
+        },
+        "reload" => driver.reload().await,
+        "screenshot" => driver.screenshot(&args).await,
+        "eval" => driver.eval(&args).await,
+        "errors" => driver.errors().await,
+        _ => Err(unsupported()),
+    };
     Some(result.map_err(|e| e.message))
 }
 
 async fn dispatch<D: BrowserDriver>(
     driver: &D,
-    action: &str,
+    action: &BrowserAction,
     args: &Value,
 ) -> Result<Value, McpError> {
     match action {
-        "navigate" => {
+        BrowserAction::Navigate { url } => driver.navigate(url).await,
+        BrowserAction::Reload {} => driver.reload().await,
+        BrowserAction::Screenshot { .. } => driver.screenshot(args).await,
+        BrowserAction::Eval { .. } => driver.eval(args).await,
+        BrowserAction::Snapshot { .. } => driver.snapshot(args).await,
+        BrowserAction::Errors {} => driver.errors().await,
+        _ => {
             driver
-                .navigate(
-                    args["url"]
-                        .as_str()
-                        .ok_or_else(|| McpError::new("browser_error", "url is required"))?,
+                .act(
+                    args["action"].as_str().expect("parsed browser action"),
+                    args,
                 )
                 .await
         }
-        "reload" => driver.reload().await,
-        "screenshot" => driver.screenshot(args).await,
-        "eval" => driver.eval(args).await,
-        "snapshot" => driver.snapshot(args).await,
-        "errors" => driver.errors().await,
-        a if ACTIONS.split(", ").any(|known| known == a) => driver.act(a, args).await,
-        _ => Err(unsupported()),
     }
 }
 
@@ -212,8 +214,12 @@ fn tabs(repo: &str, current_only: bool) -> Value {
     json!({"tabs": rows})
 }
 
-async fn open(state: &Arc<AppState>, args: &Value, repo: &str) -> Result<Value, McpError> {
-    let url = args["url"].as_str().unwrap_or("about:blank");
+async fn open(
+    state: &Arc<AppState>,
+    url: &str,
+    background: bool,
+    repo: &str,
+) -> Result<Value, McpError> {
     if url != "about:blank" {
         // A new tab has no owner consent yet: only local pages open directly.
         super::mcp_guard::authorize_navigate(url, service::consent(), 0)?;
@@ -221,9 +227,7 @@ async fn open(state: &Arc<AppState>, args: &Value, repo: &str) -> Result<Value, 
     let before = service::current_of(repo);
     let opened = service::open(state, url, Some(repo)).await;
     // `background` (default): the page never becomes the repository's current tab.
-    if args["background"] != false
-        && let Some(previous) = before
-    {
+    if background && let Some(previous) = before {
         service::set_current(repo, previous);
     }
     match opened {
@@ -250,12 +254,12 @@ async fn select_or_close(
     state: &Arc<AppState>,
     args: &Value,
     repo: &str,
-    action: &str,
+    select: bool,
 ) -> Result<Value, McpError> {
     let Target::Embedded(id, _) = resolve(state, args, repo)? else {
         return Err(unsupported());
     };
-    if action == "select" {
+    if select {
         service::set_current(repo, id);
     } else {
         service::close(state, id)

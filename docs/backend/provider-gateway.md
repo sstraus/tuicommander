@@ -234,13 +234,17 @@ touched, so the PR badge refreshes immediately.
 ## GitHub PR event streams
 
 `github_events.rs` subscribes to the five PR event types of the GitHub.com
-Event Streams preview. Subscription POST/DELETE and the native SSE connection
-use the selected TUIC account through the gateway, with caller `github.events`
-and the core bucket. No CLI process, inbound webhook, or new public transport is
-needed. Stream bodies bypass both cache tiers and are bounded while decoding.
+Event Streams preview only when `github_pr_event_streams` is on (default off).
+Accounts without preview approval get HTTP 403, so enabling it for those accounts
+costs subscription POSTs without reducing polling. Subscription POST/DELETE and
+the native SSE connection use the selected TUIC account through the gateway,
+with caller `github.events` and the core bucket. Creates and deletes share the
+account's REST write pacing; the SSE open consumes core budget without taking a
+write slot. No CLI process, inbound webhook, or new public transport is needed.
+Stream bodies bypass both cache tiers and are bounded while decoding.
 
 Only open PRs from the visible client repository set are subscribed. Hidden
-windows, removed repositories, and closed PRs close the stream before DELETE.
+windows, removed repositories, closed PRs, and opting out close the stream before DELETE.
 There are at most 100 subscriptions per account; overflow PRs keep polling.
 Subscriptions renew a minute before expiry. Graceful desktop and remote-daemon
 shutdown allow five seconds for cleanup; an unavailable API or forced process
@@ -253,7 +257,7 @@ bounded and deduplicated; UI and notification transitions still come only from
 poll snapshots. CI hints force snapshot emission even when `updated_at` has not
 changed. The existing desktop emit and event-bus/SSE delivery remain unchanged.
 
-Complete live coverage permits 300-second reconciliation, subject to the
+Complete live coverage permits 120-second reconciliation, subject to the
 existing activity scheduling. Uncovered PRs, access/capacity refusal, heartbeat
 loss, and connection failures use the normal scheduler. Draft filtering cannot
 prove complete coverage, so it never enables the longer interval. A refusal

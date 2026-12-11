@@ -194,7 +194,7 @@ fn publication_validates_scope_fields_in_bindings_and_conditions() {
         broken.output_bindings = bindings(invalid.clone());
         assert!(
             store
-                .save_neutral_publication(
+                .publish_test_workflow(
                     "/project",
                     &format!("bad-{id}"),
                     0,
@@ -215,7 +215,7 @@ fn publication_validates_scope_fields_in_bindings_and_conditions() {
         );
         assert!(
             store
-                .save_neutral_publication(
+                .publish_test_workflow(
                     "/project",
                     &format!("condition-{id}"),
                     0,
@@ -308,7 +308,7 @@ fn publication_refuses_scope_body_cycles_but_keeps_explicit_loop_boundary() {
             _ => unreachable!(),
         }
         let error = store
-            .save_neutral_publication(
+            .publish_test_workflow(
                 "/project",
                 &format!("bad-{id}"),
                 0,

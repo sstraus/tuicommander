@@ -16,8 +16,12 @@ export interface ReviewThread {
 	id: string;
 	path: string;
 	line: number | null;
+	/** First line of a multi-line comment; null for a single line. */
+	startLine?: number | null;
 	originalLine: number | null;
 	diffSide: "LEFT" | "RIGHT";
+	/** Hunk of the comment that opened the thread, ending at the commented line. */
+	diffHunk?: string | null;
 	isResolved: boolean;
 	isOutdated: boolean;
 	comments: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: ReviewComment[] };

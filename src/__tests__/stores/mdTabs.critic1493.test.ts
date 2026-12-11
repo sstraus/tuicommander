@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const KEY = "tui-commander-mcp-markdown-reload";
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn().mockResolvedValue(undefined) }));
 
 describe("MCP snapshot restore — critic 1493", () => {
 	beforeEach(() => {

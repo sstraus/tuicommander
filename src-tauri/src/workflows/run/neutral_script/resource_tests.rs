@@ -263,8 +263,12 @@ fn mutation_resolution_on_unbound_native_host_names_rebind_recovery() {
         Some(crate::workflows::NativeCaller::Owner),
     )
     .unwrap_err();
+    assert_eq!(owner.store.neutral_execution(&run.run.id).unwrap(), run);
     assert!(
-        refusal.contains("original start request again"),
+        refusal.contains("automatic trusted rebind")
+            && refusal.contains("retry resolve_mutation after binding recovery")
+            && refusal.contains("original start request again")
+            && refusal.contains("original caller and project"),
         "{refusal}"
     );
     assert_eq!(

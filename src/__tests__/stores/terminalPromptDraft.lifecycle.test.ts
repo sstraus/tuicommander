@@ -27,22 +27,34 @@ vi.mocked(listen).mockImplementation(async (event, handler) => {
 	handlers[event] = (payload) => (handler as (e: { payload: unknown }) => void)({ payload });
 	return () => {};
 });
-const { terminalPromptDraft, terminalPromptDraftOwnerCount } = await import("../../stores/terminalPromptDraft");
+const { terminalPromptDraft } = await import("../../stores/terminalPromptDraft");
 
 // Catches: closed-session owners retained forever, or removed before their final active save.
 it("releases closed session owners after their final save while retaining open owners", async () => {
 	const open = terminalPromptDraft("still-open");
 	await vi.waitFor(() => expect(handlers["session-closed"]).toBeTypeOf("function"));
-	for (let index = 0; index < 12; index++) {
-		const id = `closed-${index}`;
-		terminalPromptDraft(id).set(`unsent ${index}`);
-		handlers["session-closed"]({ session_id: id });
-	}
-	expect(terminalPromptDraftOwnerCount()).toBe(13);
-	await Promise.resolve();
-	expect(saved).toHaveLength(12);
+	const closing = terminalPromptDraft("closing");
+	closing.set("unsent edit");
+	handlers["session-closed"]({ session_id: "closing" });
+	await vi.waitFor(() =>
+		expect(saved).toEqual([{ key: "terminal:closing", value: expect.objectContaining({ text: "unsent edit" }) }]),
+	);
+	expect(terminalPromptDraft("closing")).toBe(closing);
 	for (const transaction of transactions) transaction.oncomplete?.();
-	await vi.waitFor(() => expect(terminalPromptDraftOwnerCount()).toBe(1));
+	await vi.waitFor(() => expect(terminalPromptDraft("closing")).not.toBe(closing));
 	expect(terminalPromptDraft("still-open")).toBe(open);
-	expect(saved[11]).toMatchObject({ key: "terminal:closed-11", value: { text: "unsent 11" } });
+});
+
+// Catches: closing an untouched owner turns the not-yet-hydrated empty draft into a delete.
+it("does not write or delete an untouched draft when closed before hydration", async () => {
+	const id = "reopened-before-hydration";
+	terminalPromptDraft(id);
+	await Promise.resolve(); // readonly requests are deliberately held by this fixture
+	const beforeClose = transactions.length;
+	const { closeTerminalPromptDraft } = await import("../../stores/terminalPromptDraft");
+	const closing = closeTerminalPromptDraft(id);
+	await Promise.resolve();
+	for (const transaction of transactions.slice(beforeClose)) transaction.oncomplete?.();
+	await closing;
+	expect(transactions).toHaveLength(beforeClose);
 });

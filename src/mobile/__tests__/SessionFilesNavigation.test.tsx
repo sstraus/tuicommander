@@ -83,8 +83,9 @@ beforeEach(() => {
 	outputMounts.count = 0;
 });
 
-afterEach(() => {
+afterEach(async () => {
 	cleanup();
+	await vi.dynamicImportSettled();
 	vi.unstubAllGlobals();
 	history.replaceState(null, "", "/mobile");
 });

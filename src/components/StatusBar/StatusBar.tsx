@@ -23,6 +23,7 @@ import { appLogger } from "../../stores/appLogger";
 import { dictationStore } from "../../stores/dictation";
 import { ideasStore } from "../../stores/ideas";
 import { notificationsStore } from "../../stores/notifications";
+import { prTabStore } from "../../stores/prTab";
 import { rateLimitStore } from "../../stores/ratelimit";
 import { remoteConnectionsStore } from "../../stores/remoteConnections";
 import { repositoriesStore } from "../../stores/repositories";
@@ -35,7 +36,6 @@ import { writeClipboard } from "../../utils/clipboard";
 import { keyFor } from "../../utils/hotkey";
 import { activePrStatus } from "../../utils/mergedPrGrace";
 import { prReadinessOf } from "../../utils/prReadiness";
-import { PrDetailPopover } from "../PrDetailPopover/PrDetailPopover";
 import { Button } from "../ui";
 import { AgentIcon } from "../ui/AgentIcon";
 import { CountBadge } from "../ui/CountBadge";
@@ -62,7 +62,6 @@ export interface StatusBarProps {
 	cwd?: string;
 	repoRoot?: string;
 	onBranchRenamed?: (oldName: string, newName: string) => void;
-	onReviewPr?: (repoPath: string, branchName: string, command: string) => void;
 }
 
 export const StatusBar: Component<StatusBarProps> = (props) => {
@@ -78,7 +77,6 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 		);
 		notificationsStore.syncAcpAttention(interactions);
 	});
-	const [showPrDetailPopover, setShowPrDetailPopover] = createSignal(false);
 	const [cwdCopied, setCwdCopied] = createSignal(false);
 
 	// Conditional 1s tick — only runs when a merged PR or rate limit is active
@@ -271,8 +269,10 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 		if (sharedTimerRef) clearInterval(sharedTimerRef);
 	});
 
-	const handleCiBadgeClick = () => {
-		setShowPrDetailPopover(true);
+	/** The PR pill and the CI badge open the git panel PR tab on the focused branch. */
+	const openPrTab = () => {
+		const branch = github.status()?.current_branch;
+		if (props.currentRepoPath && branch) prTabStore.open(props.currentRepoPath, branch);
 	};
 
 	/**
@@ -443,10 +443,10 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 							number={activePrData()!.number}
 							title={activePrData()!.title}
 							readiness={prReadinessOf(activePrData()!)}
-							onClick={() => setShowPrDetailPopover(true)}
+							onClick={openPrTab}
 						/>
 						<Show when={activePrData()!.checks && activePrData()!.checks!.total > 0}>
-							<span onClick={handleCiBadgeClick} style={{ cursor: "pointer" }}>
+							<span onClick={openPrTab} style={{ cursor: "pointer" }}>
 								<CiBadge
 									status={
 										activePrData()!.checks!.failed > 0
@@ -597,14 +597,6 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 							quotaDashboard()?.();
 						})
 					}
-				/>
-			</Show>
-			<Show when={showPrDetailPopover()}>
-				<PrDetailPopover
-					repoPath={props.currentRepoPath || ""}
-					branch={github.status()?.current_branch || ""}
-					onClose={() => setShowPrDetailPopover(false)}
-					onReview={props.onReviewPr}
 				/>
 			</Show>
 		</div>

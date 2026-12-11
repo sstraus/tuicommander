@@ -110,7 +110,7 @@ async fn native_public_http_start_of_unknown_publication_answers_404() {
         value["error"]
             .as_str()
             .unwrap()
-            .starts_with("neutral publication not found: "),
+            .starts_with("not_found: neutral publication not found: "),
         "{value}"
     );
 }
@@ -159,7 +159,7 @@ async fn native_public_http_stale_answer_answers_409_and_changes_nothing() {
     assert_eq!(status, StatusCode::CONFLICT, "{value}");
     assert_eq!(
         value["error"],
-        "neutral approval is expired, stale or already answered"
+        "conflict: neutral approval is expired, stale or already answered"
     );
     let after = f.owner.store.neutral_execution(&waiting.run.id).unwrap();
     assert_eq!(after.sequence, waiting.sequence);

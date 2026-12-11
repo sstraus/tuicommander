@@ -70,25 +70,29 @@ fn preset_reopens_and_clones_exact_revision() {
     drop(store);
     let store = WorkflowStore::open_at(&db).unwrap();
     let mut first = store
-        .apply_activity_preset("/project", "one", 1, &catalog, &handlers)
-        .unwrap();
+        .get_activity_preset("/project", "one", 1, &catalog, &handlers)
+        .unwrap()
+        .instance;
     let second = store
-        .apply_activity_preset("/project", "one", 1, &catalog, &handlers)
-        .unwrap();
+        .get_activity_preset("/project", "one", 1, &catalog, &handlers)
+        .unwrap()
+        .instance;
     first.config.insert("path".into(), json!("edited"));
     assert_eq!(second.config.get("path"), Some(&json!("first")));
     assert_eq!(
         store
-            .apply_activity_preset("/project", "one", 1, &catalog, &handlers)
+            .get_activity_preset("/project", "one", 1, &catalog, &handlers)
             .unwrap()
+            .instance
             .config
             .get("path"),
         Some(&json!("first"))
     );
     assert_eq!(
         store
-            .apply_activity_preset("/project", "one", 2, &catalog, &handlers)
+            .get_activity_preset("/project", "one", 2, &catalog, &handlers)
             .unwrap()
+            .instance
             .config
             .get("path"),
         Some(&json!("second"))
@@ -164,7 +168,7 @@ fn preset_refuses_drift_and_missing_handler() {
         .unwrap();
     assert!(
         store
-            .apply_activity_preset("/project", "one", 1, &catalog, &BTreeSet::new())
+            .get_activity_preset("/project", "one", 1, &catalog, &BTreeSet::new())
             .unwrap_err()
             .contains("handler unavailable")
     );
@@ -173,7 +177,7 @@ fn preset_refuses_drift_and_missing_handler() {
     changed.register(descriptor).unwrap();
     assert!(
         store
-            .apply_activity_preset("/project", "one", 1, &changed, &handlers)
+            .get_activity_preset("/project", "one", 1, &changed, &handlers)
             .unwrap_err()
             .contains("content mismatch")
     );
@@ -207,7 +211,7 @@ fn preset_refuses_invalid_or_tampered_data() {
         .unwrap();
     assert!(
         store
-            .apply_activity_preset("/other", "one", 1, &catalog, &handlers)
+            .get_activity_preset("/other", "one", 1, &catalog, &handlers)
             .is_err()
     );
     let conn = rusqlite::Connection::open(db).unwrap();
@@ -225,7 +229,7 @@ fn preset_refuses_invalid_or_tampered_data() {
     .unwrap();
     assert!(
         store
-            .apply_activity_preset("/project", "one", 1, &catalog, &handlers)
+            .get_activity_preset("/project", "one", 1, &catalog, &handlers)
             .unwrap_err()
             .contains("content mismatch")
     );
@@ -240,7 +244,7 @@ fn preset_refuses_invalid_or_tampered_data() {
     .unwrap();
     assert!(
         store
-            .apply_activity_preset("/project", "one", 1, &catalog, &handlers)
+            .get_activity_preset("/project", "one", 1, &catalog, &handlers)
             .unwrap_err()
             .contains("identity or content mismatch")
     );
@@ -256,7 +260,7 @@ fn preset_refuses_invalid_or_tampered_data() {
     .unwrap();
     assert!(
         store
-            .apply_activity_preset("/project", "one", 1, &catalog, &handlers)
+            .get_activity_preset("/project", "one", 1, &catalog, &handlers)
             .unwrap_err()
             .contains("descriptor pin mismatch")
     );
@@ -270,7 +274,7 @@ fn preset_refuses_invalid_or_tampered_data() {
     .unwrap();
     assert!(
         store
-            .apply_activity_preset("/project", "one", 1, &catalog, &handlers)
+            .get_activity_preset("/project", "one", 1, &catalog, &handlers)
             .unwrap_err()
             .contains("unsupported")
     );
@@ -284,7 +288,7 @@ fn preset_refuses_invalid_or_tampered_data() {
     .unwrap();
     assert!(
         store
-            .apply_activity_preset("/project", "one", 1, &catalog, &handlers)
+            .get_activity_preset("/project", "one", 1, &catalog, &handlers)
             .unwrap_err()
             .contains("wrong type")
     );

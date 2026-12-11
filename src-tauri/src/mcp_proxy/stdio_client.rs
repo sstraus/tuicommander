@@ -11,6 +11,10 @@
 use crate::mcp_proxy::http_client::{MAX_TOOL_LIST_PAGES, UpstreamToolDef, parse_tools_page};
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::{http_client::UpstreamError, registry::ProxyCallError};
+
 use std::io::{BufRead, BufReader};
 use std::time::{Duration, Instant};
 
@@ -50,6 +54,7 @@ enum ReadEnd {
     /// outranks having something to parse, or an upstream that refills the queue
     /// faster than we drain it would keep the call alive forever.
     Timeout,
+    Cancelled,
     /// The child's stdout reached EOF, or the client was torn down.
     Closed,
 }
@@ -122,9 +127,16 @@ impl LineQueue {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).dropped
     }
 
-    fn recv_deadline(&self, deadline: Instant) -> Result<String, ReadEnd> {
+    fn recv_deadline(
+        &self,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String, ReadEnd> {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(ReadEnd::Cancelled);
+            }
             // The deadline is checked before the queue on purpose — see `Timeout`.
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -139,7 +151,14 @@ impl LineQueue {
             }
             state = self
                 .ready
-                .wait_timeout(state, remaining)
+                .wait_timeout(
+                    state,
+                    if cancel.is_some() {
+                        remaining.min(Duration::from_millis(25))
+                    } else {
+                        remaining
+                    },
+                )
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
@@ -334,8 +353,8 @@ pub(crate) struct StdioStop(std::sync::Arc<std::sync::Mutex<StopState>>);
 #[derive(Default)]
 struct StopState {
     stopped: bool,
-    /// The current child's tree and the child's pid.
-    tree: Option<(crate::agent::ScreenProbeTree, u32)>,
+    /// The current child's owned tree.
+    tree: Option<crate::process_tree::ProcessTree>,
 }
 
 impl StdioStop {
@@ -355,21 +374,18 @@ impl StdioStop {
 
     /// Own the tree of a new child. Kills it and returns false when spawns were
     /// refused while it started.
-    fn adopt(&self, tree: crate::agent::ScreenProbeTree, pid: u32) -> bool {
+    fn adopt(&self, tree: crate::process_tree::ProcessTree) -> bool {
         let mut state = self.state();
         if state.stopped {
-            tree.terminate(pid);
             return false;
         }
-        state.tree = Some((tree, pid));
+        state.tree = Some(tree);
         true
     }
 
     /// Kill whatever is left of the current tree.
     pub(crate) fn kill_tree(&self) {
-        if let Some((tree, pid)) = self.state().tree.take() {
-            tree.terminate(pid);
-        }
+        drop(self.state().tree.take());
     }
 }
 
@@ -503,7 +519,7 @@ impl StdioMcpClient {
 
         crate::cli::apply_no_window(&mut cmd);
         // After `apply_no_window`: on Windows this sets the creation flags too.
-        let tree = crate::agent::ScreenProbeTree::prepare(&mut cmd).map_err(|e| {
+        let mut tree = crate::process_tree::ProcessTree::prepare(&mut cmd).map_err(|e| {
             format!(
                 "Upstream '{}': failed to prepare the process tree: {e}",
                 self.config.name
@@ -575,7 +591,6 @@ impl StdioMcpClient {
                 self.config.name, command
             )
         })?;
-        let pid = child.id();
         if let Err(e) = tree.assign(&child) {
             let _ = child.kill();
             let _ = child.wait();
@@ -584,7 +599,7 @@ impl StdioMcpClient {
                 self.config.name
             ));
         }
-        if !self.stop.adopt(tree, pid) {
+        if !self.stop.adopt(tree) {
             let _ = child.wait();
             return Err(format!("Upstream '{}' was disconnected", self.config.name));
         }
@@ -666,7 +681,25 @@ impl StdioMcpClient {
     /// through the same throttle as every other spawn: at most one attempt per
     /// `MIN_RESPAWN_INTERVAL`, and the registry's circuit breaker stops calls
     /// from reaching a crash-looping upstream at all.
+    #[cfg(test)]
     pub(crate) fn call_tool(&mut self, tool_name: &str, args: Value) -> Result<Value, String> {
+        self.call_tool_with_cancel(tool_name, args, None)
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn call_tool_with_cancel(
+        &mut self,
+        tool_name: &str,
+        args: Value,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, UpstreamError> {
+        let stopped = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+        if stopped() {
+            return Err(maccontrol_cancelled(
+                "Request cancelled before dispatch",
+                "not_started",
+            ));
+        }
         if !self.is_alive() {
             self.spawn_and_initialize().map_err(|e| {
                 format!(
@@ -680,12 +713,13 @@ impl StdioMcpClient {
             name: &'a str,
             arguments: &'a Value,
         }
-        let mut resp = self.rpc(
+        let mut resp = self.rpc_with_cancel(
             "tools/call",
             &ToolCall {
                 name: tool_name,
                 arguments: &args,
             },
+            cancel,
         )?;
         let result = resp.as_object_mut().and_then(|body| body.remove("result"));
         Ok(result.unwrap_or(resp))
@@ -784,6 +818,22 @@ impl StdioMcpClient {
     /// Send a JSON-RPC request and read the response, matching by `id`.
     /// Server notifications (messages without an `id` field) are skipped.
     fn rpc(&mut self, method: &str, params: &impl Serialize) -> Result<Value, String> {
+        self.rpc_with_cancel(method, params, None)
+            .map_err(|e| e.to_string())
+    }
+
+    fn rpc_with_cancel(
+        &mut self,
+        method: &str,
+        params: &impl Serialize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, UpstreamError> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(maccontrol_cancelled(
+                "Request cancelled before dispatch",
+                "not_started",
+            ));
+        }
         #[derive(Serialize)]
         struct Request<'a, P> {
             jsonrpc: &'static str,
@@ -812,14 +862,23 @@ impl StdioMcpClient {
         // Loop until we get a response with matching id — skip notifications
         // and log messages the server may send in between.
         loop {
-            let msg = self.read_line(deadline)?;
+            let Some(msg) = self.read_line(deadline, cancel)? else {
+                let notice = serde_json::json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId": id}});
+                let message =
+                    match self.write_line(&notice, Instant::now() + Duration::from_secs(1)) {
+                        Ok(()) => "Cancellation sent; MacControl effects may already have occurred",
+                        Err(_) => "Could not deliver cancellation; MacControl effects are unknown",
+                    };
+                return Err(maccontrol_cancelled(message, "unknown"));
+            };
             match msg.get("id") {
                 Some(resp_id) if resp_id.as_u64() == Some(id) => {
                     if let Some(error) = msg.get("error") {
                         return Err(format!(
                             "Upstream '{}' {method} error: {error}",
                             self.config.name
-                        ));
+                        )
+                        .into());
                     }
                     return Ok(msg);
                 }
@@ -900,15 +959,20 @@ impl StdioMcpClient {
     /// still be working. `rpc` matches monotonically increasing request ids, so
     /// a late reply is discarded rather than returned as the next call's result.
     /// This does not cancel or retry the action; its external outcome is unknown.
-    fn read_line(&mut self, deadline: Instant) -> Result<Value, String> {
+    fn read_line(
+        &mut self,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<Value>, String> {
         let rx = self
             .stdout_rx
             .as_ref()
             .ok_or_else(|| format!("Upstream '{}': stdout not available", self.config.name))?;
 
         loop {
-            let line = match rx.recv_deadline(deadline) {
+            let line = match rx.recv_deadline(deadline, cancel) {
                 Ok(line) => line,
+                Err(ReadEnd::Cancelled) => return Ok(None),
                 Err(ReadEnd::Timeout) => {
                     let dropped = rx.dropped();
                     let message = format!(
@@ -941,7 +1005,7 @@ impl StdioMcpClient {
             // A server that prints a banner or a log line on stdout breaks the spec but
             // still answers: skip what is not JSON and keep waiting for the reply.
             match serde_json::from_str(line.trim()) {
-                Ok(value) => return Ok(value),
+                Ok(value) => return Ok(Some(value)),
                 Err(e) if line.trim().is_empty() => drop(e),
                 Err(e) => tracing::warn!(
                     source = "mcp_proxy",
@@ -963,6 +1027,13 @@ impl StdioMcpClient {
             format!("; stderr: {}", lines.join(" | "))
         }
     }
+}
+
+fn maccontrol_cancelled(message: &str, effect: &'static str) -> UpstreamError {
+    UpstreamError::Cancelled(ProxyCallError {
+        message: message.into(),
+        effect,
+    })
 }
 
 impl Drop for StdioMcpClient {
@@ -1662,7 +1733,7 @@ mod tests {
         }
         let deadline = Instant::now();
         assert!(
-            matches!(queue.recv_deadline(deadline), Err(ReadEnd::Timeout)),
+            matches!(queue.recv_deadline(deadline, None), Err(ReadEnd::Timeout)),
             "being out of time outranks having something to parse"
         );
     }

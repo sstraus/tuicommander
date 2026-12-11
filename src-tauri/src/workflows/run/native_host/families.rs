@@ -2,6 +2,30 @@ use super::*;
 use crate::workflows::catalog::{HandlerRef, ReusableTarget};
 
 impl NativeHost {
+    pub(super) fn require_current_outcomes(
+        publication: &NeutralPublication,
+        descriptor: &ActivityDescriptor,
+    ) -> Result<(), String> {
+        let required: &[&str] = match descriptor.handler.name.as_str() {
+            "native.agent.worker" => &["needs_input", "agent_error", "lost"],
+            "host.agent.role" => &["exhausted"],
+            _ => &[],
+        };
+        if required
+            .iter()
+            .any(|outcome| !descriptor.outcomes.contains(*outcome))
+        {
+            return Err(
+                crate::workflows::neutral_api::refusal::descriptor_republish_required(
+                    &publication.id,
+                    publication.revision,
+                    &descriptor.id,
+                ),
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn native(&self, descriptor: &ActivityDescriptor) -> bool {
         self.catalog.get(&descriptor.id) == Some(descriptor)
     }
@@ -44,6 +68,14 @@ impl NativeHost {
         caller: Option<NativeContext>,
         current: bool,
     ) -> Result<native_connectors::ConnectorAdapter, String> {
+        let covered = self
+            .bindings
+            .lock()
+            .get(&invocation.fence.run)
+            .cloned()
+            .map(|bound| bound.context.standing_covered(&bound.store, invocation))
+            .transpose()?
+            .unwrap_or(false);
         native_connectors::ConnectorAdapter::new(
             self.state
                 .upgrade()
@@ -51,7 +83,11 @@ impl NativeHost {
             &invocation.descriptor,
             self.family(invocation, current)?,
             caller,
-            Some(self.question(invocation)?),
+            if covered {
+                None
+            } else {
+                Some(self.question(invocation)?)
+            },
         )
     }
 
@@ -62,10 +98,30 @@ impl NativeHost {
         let bound = self.bindings.lock().get(&invocation.fence.run).cloned();
         let deadline_ms = match bound {
             Some(bound) => {
-                bound
-                    .store
-                    .neutral_execution(&invocation.fence.run)?
-                    .deadline_ms
+                let snapshot = bound.store.neutral_execution(&invocation.fence.run)?;
+                if let Some(question) = snapshot
+                    .effect_for(&invocation.fence)
+                    .and_then(|effect| effect.preparation.approval.as_ref())
+                {
+                    question.deadline_ms
+                } else if invocation.descriptor.handler.name == "host.approval" {
+                    invocation
+                        .instance
+                        .config
+                        .get("timeout_ms")
+                        .and_then(Value::as_u64)
+                        .map(|ms| {
+                            super::super::neutral_execution::checked_deadline(
+                                super::super::store::now_ms(),
+                                ms,
+                            )
+                        })
+                        .transpose()?
+                        .unwrap_or(snapshot.deadline_ms)
+                        .min(snapshot.deadline_ms)
+                } else {
+                    snapshot.deadline_ms
+                }
             }
             None => i64::MAX,
         };

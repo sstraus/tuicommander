@@ -12,6 +12,7 @@ import type { PrNotification } from "../../stores/prNotifications";
 import { type PrNotificationType, prNotificationsStore } from "../../stores/prNotifications";
 import { repositoriesStore } from "../../stores/repositories";
 import { terminalsStore } from "../../stores/terminals";
+import { timelineStore } from "../../stores/timeline";
 import { uiStore } from "../../stores/ui";
 import { updaterStore } from "../../stores/updater";
 import { isTauri } from "../../transport";
@@ -21,7 +22,6 @@ import { navigateToTerminal } from "../../utils/navigateToTerminal";
 import { getRepoTextColor } from "../../utils/repoColor";
 import { type SidebarDensity, type SidebarDensityMode, sidebarDensity } from "../../utils/sidebarDensity";
 import { IdeLauncher } from "../IdeLauncher";
-import { PrDetailPopover } from "../PrDetailPopover/PrDetailPopover";
 import { SmartPromptsDropdown } from "../SmartPromptsDropdown/SmartPromptsDropdown";
 import { Button } from "../ui";
 import { BellTimeline } from "./BellTimeline";
@@ -147,7 +147,6 @@ export interface ToolbarProps {
 	onBranchClick?: () => void;
 	onRun?: (shiftKey: boolean) => void;
 	onNewShell?: () => void;
-	onReviewPr?: (repoPath: string, branchName: string, command: string) => void;
 	/** Opens Settings on the Smart Prompts tab. */
 	onOpenSettings?: () => void;
 	onShowWhatsNew?: (version: string) => void;
@@ -155,7 +154,6 @@ export interface ToolbarProps {
 
 export const Toolbar: Component<ToolbarProps> = (props) => {
 	const [showNotifPopover, setShowNotifPopover] = createSignal(false);
-	const [prDetailTarget, setPrDetailTarget] = createSignal<{ repoPath: string; branch: string } | null>(null);
 	let notifRef: HTMLDivElement | undefined;
 
 	// Close popover on outside click
@@ -173,7 +171,15 @@ export const Toolbar: Component<ToolbarProps> = (props) => {
 	const hasUpdate = () => updaterStore.state.available && !!updaterStore.state.version;
 	/** The badge counts only system items that need an action; agent completions and
 	 *  progress entries are history, and the sidebar shows what needs the user now. */
-	const totalBadgeCount = () => (hasUpdate() ? 1 : 0);
+	const [openedUpdate, setOpenedUpdate] = createSignal<string | null>(null);
+	const totalBadgeCount = () =>
+		timelineStore.pendingErrors() + (hasUpdate() && openedUpdate() !== updaterStore.state.version ? 1 : 0);
+	createEffect(() => {
+		const load = () => void timelineStore.refreshBadge();
+		load();
+		const timer = setInterval(load, 15_000);
+		onCleanup(() => clearInterval(timer));
+	});
 	// Keys of last-items the user already "saw" by clicking the pill. Ephemeral
 	// (per session): hides the pill without dismissing the underlying notification,
 	// which stays in the bell dropdown until dismissed there.
@@ -559,6 +565,7 @@ export const Toolbar: Component<ToolbarProps> = (props) => {
 									class={s.notifItem}
 									onClick={(e) => {
 										e.stopPropagation();
+										setOpenedUpdate(updaterStore.state.version);
 										setShowNotifPopover(false);
 										if (updaterStore.state.restartPending) props.onRestartNow?.();
 										else updaterStore.downloadAndInstall();
@@ -652,19 +659,6 @@ export const Toolbar: Component<ToolbarProps> = (props) => {
 					/>
 				</Show>
 			</div>
-
-			{/* PR detail popover triggered from notification click */}
-			<Show when={prDetailTarget()}>
-				{(target) => (
-					<PrDetailPopover
-						repoPath={target().repoPath}
-						branch={target().branch}
-						anchor="top"
-						onClose={() => setPrDetailTarget(null)}
-						onReview={props.onReviewPr}
-					/>
-				)}
-			</Show>
 		</div>
 	);
 };

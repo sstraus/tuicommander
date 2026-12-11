@@ -404,22 +404,7 @@ pub(crate) fn tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "secret",
         "description": "Put task-scoped write-only values with a TTL in seconds, or request a private sensitive-field form, then run a user-approved argv with named values in the child environment only. Values are never returned. An approved command can exfiltrate. On a desktop host request opens a separate native form; HTTP/mobile entry uses its private one-time capability link. run takes names, argv, cwd and an optional reason, and uses user-approved command templates or asks for exact argv consent; consent, not option or program names, decides, and the program is spawned directly without a shell. Templates match exact argv, names and directory. Username fields are injected but never registered as output masks. Password, OTP and put values remain masked. Output masks exact sensitive values, JSON-escaped values and base64, hex and URL encodings, including line wraps and embedded Basic-auth payloads. put may take op:// references instead of values: they resolve once at put time through the same scope store, and a failed resolve stores nothing. Put values are selected with agent spawn scope and injected only into child env. TTL revokes new injection; masks survive until session teardown. Form values are shared by name across callers of this backend process and survive MCP reconnects. remove clears form-store query masks; existing terminal streams retain learned masks until session teardown, and in-flight approved commands retain their captured masks until completion. Already sanitized retained output is unchanged. remove zeroizes named values and returns removed, including already absent names; it does not report prior presence. On a headless host request opens no window: Web Push sends the owner its private one-time phone link and the call waits for submission; with a desktop the phone can also submit the desktop-opened form.",
-        "inputSchema": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["request", "run", "remove", "put"]},
-            "fields": {"type": "array", "items": {"type": "object", "properties": {
-                "name": {"type": "string"}, "kind": {"type": "string", "enum": ["username", "password", "otp", "sso"]}, "display": {"type": "string", "description": "HTTP(S) SSO link to display without navigating"}
-            }, "required": ["name", "kind"], "additionalProperties": false}},
-            "values": {"type": "array", "items": {"type": "string"}, "description": "Write-only values in names order (put)"},
-            "references": {"type": "array", "items": {"type": "object", "properties": {
-                "name": {"type": "string", "description": "Env var name in the child"},
-                "op": {"type": "string", "description": "op://vault/item/field, resolved now with the 1Password CLI"},
-                "account": {"type": "string", "description": "1Password account shorthand (op only)"}
-            }, "required": ["name", "op"], "additionalProperties": false}, "description": "put: resolve references instead of taking values; the reply carries names only"},
-            "scope": {"type": "string", "description": "Task id (put); agent spawn scope selects these values"},
-            "ttl": {"type": "integer", "minimum": 1, "description": "Seconds until new injection is revoked; existing session masks survive until teardown"},
-            "reason": {"type": "string"}, "names": {"type": "array", "items": {"type": "string"}},
-            "argv": {"type": "array", "items": {"type": "string"}}, "cwd": {"type": "string"}
-        }, "required": ["action"], "additionalProperties": false}
+        "inputSchema": run::input_schema()
     })
 }
 

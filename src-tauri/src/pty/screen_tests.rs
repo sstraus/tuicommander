@@ -1556,6 +1556,48 @@ fn critic5_mini_narrow_non_status_rows_stay_unknown_at_46() {
     }
 }
 
+// Catches: a foreground identity transition waiting on an unrelated config writer.
+#[test]
+fn foreground_identity_commits_while_config_writer_is_held() {
+    let scratch = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(scratch.path().into());
+    let state = crate::state::tests_support::make_test_app_state_in(scratch.path());
+    let sid = "foreground-config-writer";
+    agent_session(&state, sid, SHELL_IDLE);
+    let (observed, result) = std::sync::mpsc::channel();
+    let mut observer = None;
+    let writer = crate::config::ConfigFile::<crate::config::AgentsConfig>::at_path(
+        scratch.path().join("unrelated.json"),
+    );
+    let identity = writer
+        .update_with(|_| {
+            observer = Some(std::thread::spawn(move || {
+                let identity = apply_foreground_agent_observation(
+                    &state,
+                    sid,
+                    1,
+                    Some("codex".into()),
+                    false,
+                    false,
+                    "codex".into(),
+                );
+                let _ = observed.send(identity);
+            }));
+            Ok((
+                result.recv_timeout(std::time::Duration::from_secs(5)),
+                false,
+            ))
+        })
+        .unwrap();
+    observer.unwrap().join().unwrap();
+    assert_eq!(
+        identity
+            .expect("identity blocked on config writer")
+            .as_deref(),
+        Some("codex")
+    );
+}
+
 /// Catches: a slow shell snapshot sampled before a newer agent snapshot revokes
 /// the live agent, or a late agent snapshot re-arms a newer returned shell.
 #[test]
@@ -1858,7 +1900,12 @@ fn shell_return_restores_cursor_a_main_screen_agent_left_hidden() {
     let state = main_screen_agent_with_hidden_cursor(sid);
     apply_foreground_agent_observation(&state, sid, 1, None, true, false, "zsh".into());
     assert_eq!(
-        state.session_maps.session_states.get(sid).unwrap().agent_type,
+        state
+            .session_maps
+            .session_states
+            .get(sid)
+            .unwrap()
+            .agent_type,
         None,
         "setup: the observation must return the session to the shell"
     );
@@ -2386,20 +2433,39 @@ fn inline_tui_output_counts_as_growth_with_a_frozen_log_total() {
         inline.process(format!("tui row {n}\r\n").as_bytes());
     }
     let total = inline.total_lines();
-    assert!(vt_output_grew(&inline, total, total), "inline TUI chunk read as a repaint");
+    assert!(
+        vt_output_grew(&inline, total, total),
+        "inline TUI chunk read as a repaint"
+    );
 
     let mut plain = crate::state::VtLogBuffer::new(24, 80, 2000);
     for n in 0..60 {
         plain.process(format!("row {n}\r\n").as_bytes());
     }
     let total = plain.total_lines();
-    assert!(!vt_output_grew(&plain, total, total), "a plain repaint must not count as growth");
+    assert!(
+        !vt_output_grew(&plain, total, total),
+        "a plain repaint must not count as growth"
+    );
 }
 
-fn exit_agent_to_shell(state: &crate::state::AppState, sid: &str, mutate: impl FnOnce(&mut crate::state::SessionState)) {
+fn exit_agent_to_shell(
+    state: &crate::state::AppState,
+    sid: &str,
+    mutate: impl FnOnce(&mut crate::state::SessionState),
+) {
     agent_session(state, sid, SHELL_IDLE);
     assert_eq!(
-        apply_foreground_agent_observation(state, sid, 1, Some("claude".into()), false, false, "claude".into()).as_deref(),
+        apply_foreground_agent_observation(
+            state,
+            sid,
+            1,
+            Some("claude".into()),
+            false,
+            false,
+            "claude".into()
+        )
+        .as_deref(),
         Some("claude")
     );
     mutate(&mut state.session_maps.session_states.get_mut(sid).unwrap());

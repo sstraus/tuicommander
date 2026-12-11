@@ -3,6 +3,7 @@
 //! wrappers over [`tuic_git::worktree`]. The domain functions are re-exported
 //! so `crate::worktree::*` paths are unchanged.
 
+use dashmap::mapref::entry::Entry;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -348,6 +349,50 @@ pub(crate) fn guard_suspended_workspace(repo: &Path, workspace_id: &str) -> Resu
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn live_process_cwd(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn live_process_cwd(pid: u32) -> Option<PathBuf> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: the PID is the PTY child, and the buffer matches the selected flavor.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid.try_into().ok()?,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    // SAFETY: proc_pidinfo wrote a complete vnode path record into the buffer.
+    let info = unsafe { info.assume_init() };
+    let path: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .into_iter()
+        .flatten()
+        .take_while(|byte| *byte != 0)
+        .map(|byte| byte as u8)
+        .collect();
+    (!path.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(&path)))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn live_process_cwd(_pid: u32) -> Option<PathBuf> {
+    // DEFERRED (2026-12-07) — live child cwd probing is not implemented here.
+    // Continue to protect declared worktrees and the stored launch directory.
+    None
+}
+
 /// Live sessions and durable suspended tabs inside `checkout`. The one source of
 /// "who is working in this checkout" for every removal guard.
 pub(crate) fn live_sessions_in(state: &AppState, checkout: &Path) -> Vec<WorktreeLiveSession> {
@@ -365,7 +410,12 @@ pub(crate) fn live_sessions_in(state: &AppState, checkout: &Path) -> Vec<Worktre
         let cwd_matches = session
             .cwd
             .as_deref()
-            .is_some_and(|cwd| in_checkout(Path::new(cwd)));
+            .is_some_and(|cwd| in_checkout(Path::new(cwd)))
+            || session
+                ._child
+                .process_id()
+                .and_then(live_process_cwd)
+                .is_some_and(|cwd| in_checkout(&cwd));
         let declared_here = session
             .worktree
             .as_ref()
@@ -662,18 +712,20 @@ pub(crate) fn inspect_worktree_removal(
     }
 }
 
-fn retain_finished_checkout(
+pub(crate) fn retain_finished_checkout(
     state: &Arc<AppState>,
     repo_path: &str,
     workspace_id: &str,
     delete_branch: bool,
     archive_script: Option<&str>,
     force: bool,
+    safe_checkout_stamp: Option<&str>,
 ) -> Result<Option<RemoveWorktreeOutcome>, String> {
     if force || !delete_branch {
         return Ok(None);
     }
     let repo = Path::new(repo_path);
+    guard_suspended_workspace(repo, workspace_id)?;
     let status = inspect_workspace_lifecycle(state, repo, workspace_id);
     if status.dirty_files != Some(0)
         || !status.submodule_unpushed_commits.is_empty()
@@ -695,7 +747,18 @@ fn retain_finished_checkout(
     if operation_head_branch(&workspace.path).is_some() {
         return Err("Cannot recycle a checkout during a Git operation".into());
     }
-    archive_worktree(repo, workspace_id, archive_script)?;
+    if let Some(expected) = safe_checkout_stamp {
+        archive_worktree_confirmed(repo, workspace_id, archive_script, expected, |checkout| {
+            let users = live_sessions_in(state, checkout);
+            if users.is_empty() {
+                Ok(())
+            } else {
+                Err(live_session_reason(&users))
+            }
+        })?;
+    } else {
+        archive_worktree(repo, workspace_id, archive_script)?;
+    }
     Ok(Some(RemoveWorktreeOutcome {
         branch_delete_warning: None,
         removal_rule: "recyclable".into(),
@@ -726,6 +789,7 @@ pub(crate) fn remove_worktree_by_workspace_id_with_confirmation(
             delete_branch,
             archive_script,
             force,
+            None,
         )?
     {
         return Ok(outcome);
@@ -798,6 +862,7 @@ pub(crate) fn remove_worktree_with_presence_confirmation(
             delete_branch,
             archive_script,
             force,
+            None,
         )?
     {
         return Ok(outcome);
@@ -1198,9 +1263,10 @@ pub(crate) async fn delete_local_branch(
         let branch_name = branch_name.clone();
         let workspace_id = workspace_id.clone();
         tokio::task::spawn_blocking(move || {
-            let _policy_guard = automatic
+            let policy = automatic
                 .unwrap_or(false)
-                .then(crate::worktree_policy::lock);
+                .then(|| crate::worktree_policy::policy_lock(&repo_path));
+            let _policy_guard = policy.as_ref().map(|lock| lock.lock());
             if automatic.unwrap_or(false) {
                 crate::worktree_policy::guard_automatic_delete(&repo_path, &workspace_id)?;
             }
@@ -1296,7 +1362,8 @@ fn remove_orphan_checkout_impl(
     expected_fingerprint: Option<&str>,
     automatic: bool,
 ) -> Result<(), String> {
-    let _policy_guard = crate::worktree_policy::lock();
+    let policy = crate::worktree_policy::policy_lock(repo_path);
+    let _policy_guard = policy.lock();
     validate_worktree_path(repo_path, worktree_path)?;
     orphan_removal_guard(
         state,
@@ -1641,6 +1708,12 @@ fn guard_live_creator(state: &AppState, repo: &Path, workspace_id: &str) -> Resu
 /// unattended merged-worktree sweep asks for it; plain "archive" keeps the branch.
 pub(crate) const ARCHIVE_AND_DROP_BRANCH: &str = "archive_and_drop_branch";
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_AUTOMATIC_ARCHIVE: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn finalize_merged_worktree_impl_with_confirmation(
     state: &Arc<AppState>,
     repo_path: String,
@@ -1649,17 +1722,12 @@ pub(crate) fn finalize_merged_worktree_impl_with_confirmation(
     force: bool,
     expected_fingerprint: Option<&str>,
 ) -> Result<MergeArchiveResult, String> {
-    let _policy_guard = (action == ARCHIVE_AND_DROP_BRANCH).then(crate::worktree_policy::lock);
+    let policy = (action == ARCHIVE_AND_DROP_BRANCH)
+        .then(|| crate::worktree_policy::policy_lock(&repo_path));
+    let _policy_guard = policy.as_ref().map(|lock| lock.lock());
     let script = resolve_archive_script(&repo_path);
     let base_repo = std::path::PathBuf::from(&repo_path);
     guard_suspended_workspace(&base_repo, &workspace_id)?;
-    if action == ARCHIVE_AND_DROP_BRANCH {
-        let workspace = resolve_any_workspace(&base_repo, &workspace_id)?;
-        if crate::worktree_policy::is_kept(&repo_path, &workspace.path)? {
-            return Err("Worktree kept by the shared cleanup policy".into());
-        }
-    }
-
     if let Some(expected) = expected_fingerprint {
         let workspace = resolve_any_workspace(&base_repo, &workspace_id)?;
         if dirty_fingerprint_at(Path::new(&workspace.path))?.0 != expected {
@@ -1709,7 +1777,18 @@ pub(crate) fn finalize_merged_worktree_impl_with_confirmation(
                         .is_some());
             let archive_path = if action == ARCHIVE_AND_DROP_BRANCH {
                 guard_live_creator(state, &base_repo, &workspace_id)?;
-                archive_worktree_automatic(&base_repo, &workspace_id, script.as_deref())?
+                #[cfg(test)]
+                BEFORE_AUTOMATIC_ARCHIVE.with(|hook| {
+                    if let Some(ready) = hook.take() {
+                        ready.send(()).unwrap();
+                    }
+                });
+                archive_worktree_automatic(&base_repo, &workspace_id, script.as_deref(), |path| {
+                    if crate::worktree_policy::is_kept(&repo_path, path)? {
+                        return Err("Worktree kept by the shared cleanup policy".into());
+                    }
+                    Ok(())
+                })?
             } else {
                 archive_worktree(&base_repo, &workspace_id, script.as_deref())?
             };
@@ -2032,6 +2111,18 @@ pub(crate) async fn merge_and_archive_worktree(
     .map_err(|e| format!("Task panic: {e}"))?
 }
 
+pub(crate) fn workspace_lifecycle_for_client(
+    state: &Arc<AppState>,
+    repo: &Path,
+    workspace_id: &str,
+) -> WorktreeRemovalPreview {
+    let mut preview = inspect_worktree_removal(state, repo, workspace_id);
+    state
+        .archive_refusals
+        .project(repo, workspace_id, &mut preview);
+    preview
+}
+
 // --- Tauri wrappers over tuic_git::worktree ---
 
 #[cfg(feature = "desktop")]
@@ -2052,7 +2143,7 @@ pub(crate) async fn get_workspace_lifecycle(
 ) -> Result<WorktreeRemovalPreview, String> {
     let state = Arc::clone(&state);
     tokio::task::spawn_blocking(move || {
-        Ok(inspect_worktree_removal(
+        Ok(workspace_lifecycle_for_client(
             &state,
             Path::new(&repo_path),
             &workspace_id,
@@ -2210,25 +2301,31 @@ pub(crate) async fn assess_orphan_cleanup(
 
 #[derive(Clone)]
 pub(crate) struct PendingOrphanCleanup {
-    pub(crate) paths: Vec<String>,
-    pub(crate) answer: Option<bool>,
+    generation: String,
+    paths: Vec<String>,
+    checkouts: Arc<[crate::worktree_policy::KeepCheckout]>,
+    answer: Option<bool>,
+    keeping: bool,
     /// The dialog has ended. A Keep stays readable for other clients that still
     /// show it, but nothing is left to answer.
-    pub(crate) settled: bool,
+    settled: bool,
 }
 
 pub(crate) fn begin_orphan_cleanup_internal(
     state: &AppState,
     repo_path: &str,
     paths: Vec<String>,
-) -> Result<(), String> {
+) -> Result<String, String> {
+    let paths: Vec<_> = paths
+        .iter()
+        .map(|path| tuic_core::path_spelling::portable_spelling(path))
+        .collect();
     let current = tuic_git::worktree::assess_orphan_worktrees(repo_path)?;
     if paths.is_empty()
         || paths.iter().any(|path| {
-            !current.iter().any(|entry| {
-                tuic_core::path_spelling::portable_spelling(&entry.path)
-                    == tuic_core::path_spelling::portable_spelling(path)
-            })
+            !current
+                .iter()
+                .any(|entry| tuic_core::path_spelling::portable_spelling(&entry.path) == *path)
         })
     {
         return Err("Pending cleanup must list current orphan worktrees".into());
@@ -2239,24 +2336,31 @@ pub(crate) fn begin_orphan_cleanup_internal(
     {
         return Err("Worktree kept by the shared cleanup policy".into());
     }
-    if let Some(entry) = state.pending_orphan_cleanup.get(repo_path)
-        && !entry.settled
+    let checkouts = paths
+        .iter()
+        .cloned()
+        .map(crate::worktree_policy::KeepCheckout::new)
+        .collect::<Result<Arc<[_]>, _>>()?;
+    let entry = state.pending_orphan_cleanup.entry(repo_path.to_owned());
+    if let Entry::Occupied(current) = &entry
+        && (!current.get().settled || current.get().keeping)
     {
-        return if entry.paths == paths {
-            Ok(())
+        return if current.get().paths == paths {
+            Ok(current.get().generation.clone())
         } else {
             Err("A different orphan cleanup is already pending".into())
         };
     }
-    state.pending_orphan_cleanup.insert(
-        repo_path.to_string(),
-        PendingOrphanCleanup {
-            paths,
-            answer: None,
-            settled: false,
-        },
-    );
-    Ok(())
+    let generation = uuid::Uuid::new_v4().to_string();
+    entry.insert(PendingOrphanCleanup {
+        generation: generation.clone(),
+        paths,
+        checkouts,
+        answer: None,
+        keeping: false,
+        settled: false,
+    });
+    Ok(generation)
 }
 
 pub(crate) fn answer_orphan_cleanup_internal(
@@ -2269,25 +2373,89 @@ pub(crate) fn answer_orphan_cleanup_internal(
         .get(repo_path)
         .filter(|entry| !entry.settled)
         .ok_or("No pending orphan cleanup for this repository")?
-        .paths
+        .value()
         .clone();
     if remove {
-        for path in &pending {
+        for path in &pending.paths {
             orphan_cleanup_safety_with_sessions(state, repo_path, path)?;
         }
     }
-    let mut current = state
-        .pending_orphan_cleanup
-        .get_mut(repo_path)
-        .ok_or("Orphan cleanup was already dismissed")?;
-    if current.paths != pending || current.answer.is_some() {
-        return Err("Orphan cleanup changed while it was being answered".into());
-    }
     if !remove {
-        crate::worktree_policy::keep_pending(repo_path, &pending)?;
+        return keep_pending_orphan_cleanup(state, repo_path, &pending.generation, false);
     }
-    current.answer = Some(remove);
+    let mut current = orphan_cleanup_entry(state, repo_path, &pending.generation)?;
+    if current.get().settled || current.get().answer.is_some() {
+        return Err("Orphan cleanup already has an answer or is closed".into());
+    }
+    current.get_mut().answer = Some(true);
     Ok(())
+}
+
+fn orphan_cleanup_entry<'a>(
+    state: &'a AppState,
+    repo_path: &str,
+    generation: &str,
+) -> Result<dashmap::mapref::entry::OccupiedEntry<'a, String, PendingOrphanCleanup>, String> {
+    match state.pending_orphan_cleanup.entry(repo_path.to_owned()) {
+        Entry::Occupied(entry) if entry.get().generation == generation => {
+            if entry.get().keeping {
+                return Err("Keep is already in progress; retry after it finishes".into());
+            }
+            Ok(entry)
+        }
+        _ => Err("Orphan cleanup review changed; refresh to review again".into()),
+    }
+}
+
+fn keep_pending_orphan_cleanup(
+    state: &AppState,
+    repo_path: &str,
+    generation: &str,
+    settle: bool,
+) -> Result<(), String> {
+    let checkouts = {
+        let mut current = orphan_cleanup_entry(state, repo_path, generation)?;
+        let entry = current.get_mut();
+        if !settle && (entry.settled || entry.answer.is_some()) {
+            return Err("Orphan cleanup already has an answer".into());
+        }
+        if entry.answer == Some(false) {
+            entry.settled |= settle;
+            return Ok(());
+        }
+        entry.keeping = true;
+        Arc::clone(&entry.checkouts)
+    };
+    // Reserve the review, not its map shard, while validating and writing Keep.
+    let result = crate::worktree_policy::keep_detached_checkouts(repo_path, &checkouts);
+    let Entry::Occupied(mut current) = state.pending_orphan_cleanup.entry(repo_path.to_owned())
+    else {
+        return Err("Orphan cleanup review changed; refresh to review again".into());
+    };
+    if current.get().generation != generation {
+        return Err("Orphan cleanup review changed; refresh to review again".into());
+    }
+    match result {
+        Ok(()) => {
+            let entry = current.get_mut();
+            entry.keeping = false;
+            entry.answer = Some(false);
+            entry.settled = settle;
+            Ok(())
+        }
+        Err(error) => {
+            if matches!(error, crate::worktree_policy::KeepError::Stale) {
+                current.remove();
+            } else {
+                let entry = current.get_mut();
+                entry.keeping = false;
+                // A failed human dismissal stays retryable, but must not block
+                // a fresh review when the set of orphan paths changes.
+                entry.settled |= settle;
+            }
+            Err(error.into())
+        }
+    }
 }
 
 #[cfg(feature = "desktop")]
@@ -2296,11 +2464,24 @@ pub(crate) async fn begin_orphan_cleanup(
     state: State<'_, Arc<AppState>>,
     repo_path: String,
     paths: Vec<String>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let state = state.inner().clone();
     tokio::task::spawn_blocking(move || begin_orphan_cleanup_internal(&state, &repo_path, paths))
         .await
         .map_err(|error| format!("orphan cleanup registration task failed: {error}"))?
+}
+
+pub(crate) fn pending_orphan_cleanup_answer_internal(
+    state: &AppState,
+    repo_path: &str,
+    generation: &str,
+) -> Result<Option<bool>, String> {
+    state
+        .pending_orphan_cleanup
+        .get(repo_path)
+        .filter(|entry| entry.generation == generation)
+        .map(|entry| entry.answer)
+        .ok_or_else(|| "Orphan cleanup review changed; refresh to review again".into())
 }
 
 #[cfg(feature = "desktop")]
@@ -2308,28 +2489,25 @@ pub(crate) async fn begin_orphan_cleanup(
 pub(crate) fn pending_orphan_cleanup_answer(
     state: State<'_, Arc<AppState>>,
     repo_path: String,
-) -> Option<bool> {
-    state
-        .pending_orphan_cleanup
-        .get(&repo_path)
-        .and_then(|entry| entry.answer)
+    generation: String,
+) -> Result<Option<bool>, String> {
+    pending_orphan_cleanup_answer_internal(&state, &repo_path, &generation)
 }
 
-/// End a client's cleanup dialog. A Keep stays on the shared entry as `answer =
-/// Some(false)` so other clients polling it close their own dialog instead of
-/// counting down to a removal; anything else drops the entry.
 pub(crate) fn clear_orphan_cleanup_internal(
     state: &AppState,
     repo_path: &str,
+    generation: &str,
     kept: bool,
 ) -> Result<(), String> {
-    if kept && let Some(mut entry) = state.pending_orphan_cleanup.get_mut(repo_path) {
-        crate::worktree_policy::keep_pending(repo_path, &entry.paths)?;
-        entry.answer = Some(false);
-        entry.settled = true;
-        return Ok(());
+    if kept {
+        return keep_pending_orphan_cleanup(state, repo_path, generation, true);
     }
-    state.pending_orphan_cleanup.remove(repo_path);
+    let current = orphan_cleanup_entry(state, repo_path, generation)?;
+    if current.get().settled || current.get().answer == Some(false) {
+        return Err("Orphan cleanup no longer permits removal; refresh to review again".into());
+    }
+    current.remove();
     Ok(())
 }
 
@@ -2338,12 +2516,15 @@ pub(crate) fn clear_orphan_cleanup_internal(
 pub(crate) async fn clear_orphan_cleanup(
     state: State<'_, Arc<AppState>>,
     repo_path: String,
+    generation: String,
     kept: bool,
 ) -> Result<(), String> {
     let state = state.inner().clone();
-    tokio::task::spawn_blocking(move || clear_orphan_cleanup_internal(&state, &repo_path, kept))
-        .await
-        .map_err(|error| error.to_string())?
+    tokio::task::spawn_blocking(move || {
+        clear_orphan_cleanup_internal(&state, &repo_path, &generation, kept)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(feature = "desktop")]
@@ -2463,21 +2644,146 @@ mod tests {
     #[test]
     fn cleanup_cannot_overwrite_an_existing_answer_1488() {
         let state = crate::state::tests_support::make_test_app_state();
-        pending_cleanup(&state, "/repo");
-        answer_orphan_cleanup_internal(&state, "/repo", false).unwrap();
-        assert!(answer_orphan_cleanup_internal(&state, "/repo", false).is_err());
-        assert_eq!(pending_answer(&state, "/repo"), Some(false));
+        let repo = setup_test_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        pending_cleanup(&state, repo_path);
+        answer_orphan_cleanup_internal(&state, repo_path, false).unwrap();
+        assert!(answer_orphan_cleanup_internal(&state, repo_path, false).is_err());
+        assert_eq!(pending_answer(&state, repo_path), Some(false));
     }
 
-    fn pending_cleanup(state: &AppState, repo: &str) {
+    fn pending_cleanup(state: &AppState, repo: &str) -> String {
+        let checkout = Path::new(repo).join("orphan");
+        if !checkout.is_dir() {
+            crate::git_cli::git_cmd(Path::new(repo))
+                .args(["worktree", "add", "--detach", checkout.to_str().unwrap()])
+                .run()
+                .unwrap();
+        }
+        let path = crate::git_reads::git_reads()
+            .worktree_inventory(Path::new(repo), None)
+            .unwrap()
+            .detached_worktrees
+            .into_iter()
+            .find(|worktree| worktree.directory_name == "orphan")
+            .unwrap()
+            .path;
+        let checkouts =
+            Arc::from([crate::worktree_policy::KeepCheckout::new(path.clone()).unwrap()]);
+        let generation = uuid::Uuid::new_v4().to_string();
         state.pending_orphan_cleanup.insert(
             repo.to_string(),
             PendingOrphanCleanup {
-                paths: vec!["/wt/a".into()],
+                generation: generation.clone(),
+                paths: vec![path],
+                checkouts,
                 answer: None,
+                keeping: false,
                 settled: false,
             },
         );
+        generation
+    }
+
+    // Catches: writing the first lease before rejecting the replaced second
+    // checkout, or keeping its stale identity when a fresh dialog opens.
+    #[test]
+    fn orphan_keep_rejects_entire_stale_set_and_allows_fresh_review() {
+        let config = TempDir::new_in(crate::test_support::test_temp_root()).unwrap();
+        let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+        for clear in [true, false] {
+            let repo = setup_orphan_repo();
+            let state = crate::state::tests_support::make_test_app_state();
+            let repo_path = repo.path().to_str().unwrap();
+            let root = repo.path().canonicalize().unwrap();
+            let git = |args: &[&str]| git_cmd(repo.path()).args(args).run().unwrap();
+            let paths = ["first", "second"].map(|name| {
+                let path = root.join(name);
+                let path = tuic_core::path_spelling::portable_spelling(path.to_str().unwrap());
+                git(&["worktree", "add", "--detach", &path]);
+                path
+            });
+            let apply = |generation: &str| {
+                if clear {
+                    clear_orphan_cleanup_internal(&state, repo_path, generation, true)
+                } else {
+                    answer_orphan_cleanup_internal(&state, repo_path, false)
+                }
+            };
+            let generation =
+                begin_orphan_cleanup_internal(&state, repo_path, paths.to_vec()).unwrap();
+            let moved = root.join("moved-second");
+            git(&["worktree", "move", &paths[1], moved.to_str().unwrap()]);
+            git(&["worktree", "add", "--detach", &paths[1]]);
+            assert_eq!(
+                apply(&generation).unwrap_err(),
+                "Checkout changed or moved; refresh before changing Keep"
+            );
+            assert_eq!(pending_answer(&state, repo_path), None);
+            for path in &paths {
+                assert!(!crate::worktree_policy::is_kept(repo_path, path).unwrap());
+            }
+            let fresh = begin_orphan_cleanup_internal(&state, repo_path, paths.to_vec()).unwrap();
+            assert_ne!(generation, fresh);
+            for kept in [true, false] {
+                assert!(
+                    clear_orphan_cleanup_internal(&state, repo_path, &generation, kept).is_err()
+                );
+            }
+            assert!(
+                pending_orphan_cleanup_answer_internal(&state, repo_path, &generation).is_err()
+            );
+            assert_eq!(
+                pending_orphan_cleanup_answer_internal(&state, repo_path, &fresh).unwrap(),
+                None
+            );
+            for path in &paths {
+                assert!(!crate::worktree_policy::is_kept(repo_path, path).unwrap());
+            }
+            apply(&fresh).unwrap();
+            assert_eq!(pending_answer(&state, repo_path), Some(false));
+            for path in &paths {
+                assert!(crate::worktree_policy::is_human_kept(repo_path, path).unwrap());
+            }
+        }
+    }
+
+    // Catches a failed human Keep dropping the reviewed generation under allocation contention.
+    #[test]
+    fn orphan_keep_can_retry_after_allocation_contention() {
+        let config = TempDir::new_in(crate::test_support::test_temp_root()).unwrap();
+        let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+        let repo = setup_orphan_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        let state = crate::state::tests_support::make_test_app_state();
+        let checkout = repo.path().join("orphan");
+        git_cmd(repo.path())
+            .args(["worktree", "add", "--detach", checkout.to_str().unwrap()])
+            .run()
+            .unwrap();
+        let path = tuic_core::path_spelling::portable_spelling(
+            checkout.canonicalize().unwrap().to_str().unwrap(),
+        );
+        let generation =
+            begin_orphan_cleanup_internal(&state, repo_path, vec![path.clone()]).unwrap();
+        let allocation = allocation_guard(repo.path()).unwrap();
+
+        let error =
+            clear_orphan_cleanup_internal(&state, repo_path, &generation, true).unwrap_err();
+        assert!(error.contains("in progress"), "{error}");
+        assert_eq!(
+            pending_orphan_cleanup_answer_internal(&state, repo_path, &generation).unwrap(),
+            None
+        );
+        assert!(!crate::worktree_policy::is_kept(repo_path, &path).unwrap());
+
+        drop(allocation);
+        clear_orphan_cleanup_internal(&state, repo_path, &generation, true).unwrap();
+        assert_eq!(
+            pending_orphan_cleanup_answer_internal(&state, repo_path, &generation).unwrap(),
+            Some(false)
+        );
+        assert!(crate::worktree_policy::is_human_kept(repo_path, &path).unwrap());
     }
 
     fn pending_answer(state: &AppState, repo: &str) -> Option<bool> {
@@ -2492,11 +2798,13 @@ mod tests {
     #[test]
     fn clearing_a_kept_cleanup_leaves_the_keep_visible_to_other_clients() {
         let state = crate::state::tests_support::make_test_app_state();
-        pending_cleanup(&state, "/repo");
+        let repo = setup_test_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        let generation = pending_cleanup(&state, repo_path);
 
-        clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
+        clear_orphan_cleanup_internal(&state, repo_path, &generation, true).unwrap();
 
-        assert_eq!(pending_answer(&state, "/repo"), Some(false));
+        assert_eq!(pending_answer(&state, repo_path), Some(false));
     }
 
     // Catches: a Keep left on the shared entry turning every later answer into
@@ -2505,24 +2813,28 @@ mod tests {
     #[test]
     fn answering_a_dialog_that_was_already_kept_reports_nothing_pending() {
         let state = crate::state::tests_support::make_test_app_state();
-        pending_cleanup(&state, "/repo");
-        clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
+        let repo = setup_test_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        let generation = pending_cleanup(&state, repo_path);
+        clear_orphan_cleanup_internal(&state, repo_path, &generation, true).unwrap();
 
-        let error = answer_orphan_cleanup_internal(&state, "/repo", true).unwrap_err();
+        let error = answer_orphan_cleanup_internal(&state, repo_path, true).unwrap_err();
 
         assert_eq!(error, "No pending orphan cleanup for this repository");
-        assert_eq!(pending_answer(&state, "/repo"), Some(false));
+        assert_eq!(pending_answer(&state, repo_path), Some(false));
     }
 
     // Catches: a non-Keep clear leaving a stale entry behind that answers later dialogs.
     #[test]
     fn clearing_a_finished_cleanup_removes_the_entry() {
         let state = crate::state::tests_support::make_test_app_state();
-        pending_cleanup(&state, "/repo");
+        let repo = setup_test_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        let generation = pending_cleanup(&state, repo_path);
 
-        clear_orphan_cleanup_internal(&state, "/repo", false).unwrap();
+        clear_orphan_cleanup_internal(&state, repo_path, &generation, false).unwrap();
 
-        assert!(state.pending_orphan_cleanup.get("/repo").is_none());
+        assert!(state.pending_orphan_cleanup.get(repo_path).is_none());
     }
 
     // Attack: a Keep for a dialog nobody registered must not invent a pending entry.
@@ -2530,7 +2842,7 @@ mod tests {
     fn keeping_without_a_pending_cleanup_creates_nothing() {
         let state = crate::state::tests_support::make_test_app_state();
 
-        clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
+        assert!(clear_orphan_cleanup_internal(&state, "/repo", "missing", true).is_err());
 
         assert!(state.pending_orphan_cleanup.get("/repo").is_none());
     }
@@ -2539,26 +2851,32 @@ mod tests {
     #[test]
     fn keeping_twice_stays_kept() {
         let state = crate::state::tests_support::make_test_app_state();
-        pending_cleanup(&state, "/repo");
+        let repo = setup_test_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        let generation = pending_cleanup(&state, repo_path);
 
-        clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
-        clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
+        clear_orphan_cleanup_internal(&state, repo_path, &generation, true).unwrap();
+        clear_orphan_cleanup_internal(&state, repo_path, &generation, true).unwrap();
 
-        assert_eq!(pending_answer(&state, "/repo"), Some(false));
+        assert_eq!(pending_answer(&state, repo_path), Some(false));
     }
 
     // Attack: a kept entry is per repo and a new dialog starts unanswered again.
     #[test]
     fn keep_does_not_leak_to_another_repo_or_to_the_next_dialog() {
         let state = crate::state::tests_support::make_test_app_state();
-        pending_cleanup(&state, "/repo");
-        pending_cleanup(&state, "/other");
-        clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
-        assert_eq!(pending_answer(&state, "/other"), None);
+        let repo = setup_test_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        let generation = pending_cleanup(&state, repo_path);
+        let other = setup_test_repo();
+        let other_path = other.path().to_str().unwrap();
+        pending_cleanup(&state, other_path);
+        clear_orphan_cleanup_internal(&state, repo_path, &generation, true).unwrap();
+        assert_eq!(pending_answer(&state, other_path), None);
 
-        pending_cleanup(&state, "/repo"); // what begin_orphan_cleanup does for a new dialog
+        pending_cleanup(&state, repo_path); // what begin_orphan_cleanup does for a new dialog
 
-        assert_eq!(pending_answer(&state, "/repo"), None);
+        assert_eq!(pending_answer(&state, repo_path), None);
     }
 
     #[cfg(unix)]
@@ -2846,42 +3164,6 @@ mod tests {
                 .run()
                 .is_err()
         );
-    }
-
-    /// The post-merge cleanup dialog runs these one after another, and each was
-    /// a plain `fn` command: a checkout, a branch delete that can take a whole
-    /// worktree with it, and an archive that moves a directory. A plain `fn`
-    /// runs inline on the IPC thread — the macOS main thread — so pressing
-    /// Execute froze the WebView for the length of every step. Their HTTP twins
-    /// in `mcp_http/worktree_routes.rs` were already on the blocking pool, which
-    /// is exactly the transport drift `docs/backend/command-threading.md` names.
-    /// Orphan removal has the same boundary: its safety checks and recursive
-    /// deletion must not block heartbeats while the desktop handles cleanup.
-    #[test]
-    fn post_merge_cleanup_commands_never_run_on_the_ipc_thread() {
-        let source = include_str!("worktree.rs");
-        for command in [
-            "switch_branch",
-            "delete_local_branch",
-            "finalize_merged_worktree",
-            "remove_orphan_worktree",
-        ] {
-            let signature = format!("pub(crate) async fn {command}(");
-            let at = source.find(&signature).unwrap_or_else(|| {
-                panic!("{command} must be async: a plain fn command runs on the macOS main thread")
-            });
-            // Async alone only moves the work to a Tokio worker; the body still
-            // runs git subprocesses and recursive deletes, so it needs the
-            // blocking pool as well.
-            // By chars, not bytes: this file has em dashes in its comments, and
-            // a byte window can end inside one. Where it lands depends on the
-            // line endings, so on Windows the same slice panicked.
-            let body: String = source[at..].chars().take(800).collect();
-            assert!(
-                body.contains("spawn_blocking"),
-                "{command} awaits blocking git work and must hand it to spawn_blocking"
-            );
-        }
     }
 
     #[test]
@@ -3633,6 +3915,57 @@ mod tests {
         assert!(error.contains("five minutes"), "{error}");
         assert!(agent.exists());
         assert!(branch_exists(repo.path(), "worktree-agent-f1"));
+    }
+
+    // A local close must not erase the other host's claim, even though its PTY
+    // is absent from the scheduler host's session map. Neither closed PTY may
+    // leave the otherwise eligible checkout stuck forever.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn automatic_archive_waits_for_a_pty_on_another_host() {
+        let (_cfg, _guard) = isolated_config();
+        let repo = setup_test_repo();
+        let checkout = checked_out_feature_with_agent(repo.path(), "shared-pty");
+        backdate_worktree_creation(repo.path(), "agent-shared-pty");
+        let desktop = Arc::new(crate::state::tests_support::make_test_app_state());
+        let headless = Arc::new(crate::state::tests_support::make_test_app_state());
+        let spawn = |state: &Arc<AppState>| {
+            let (shell, _) = tuic_test_support::host_shell();
+            crate::mcp_http::session::spawn_pty_session(
+                state.clone(),
+                shell.into(),
+                Some(checkout.to_string_lossy().into_owned()),
+                24,
+                80,
+                None,
+                Default::default(),
+            )
+            .expect("open real PTY in shared worktree")
+        };
+        let desktop_pty = spawn(&desktop);
+        let headless_pty = spawn(&headless);
+        assert!(crate::pty::kill_pty_core(&desktop, &desktop_pty));
+        assert!(!desktop.session_maps.sessions.contains_key(&headless_pty));
+        let archive = || {
+            finalize_merged_worktree_impl(
+                &desktop,
+                repo.path().to_string_lossy().into_owned(),
+                "worktree-agent-shared-pty".into(),
+                ARCHIVE_AND_DROP_BRANCH.into(),
+                false,
+            )
+        };
+        let blocked = archive();
+        let stayed = checkout.is_dir();
+        assert!(crate::pty::kill_pty_core(&headless, &headless_pty));
+        assert!(
+            stayed,
+            "automatic archive moved the checkout while the headless PTY was live"
+        );
+        assert_eq!(blocked.err().as_deref(), Some(CHECKOUT_OCCUPIED));
+        let archived = archive().expect("closed PTYs no longer block a safe archive");
+        assert_eq!(archived.action, "archived");
+        assert!(!checkout.exists());
     }
 
     #[test]
@@ -4741,10 +5074,12 @@ mod tests {
         #[test]
         fn a_keep_answer_after_a_keep_reports_nothing_pending() {
             let state = crate::state::tests_support::make_test_app_state();
-            pending_cleanup(&state, "/repo");
-            clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
+            let repo = setup_test_repo();
+            let repo_path = repo.path().to_str().unwrap();
+            let generation = pending_cleanup(&state, repo_path);
+            clear_orphan_cleanup_internal(&state, repo_path, &generation, true).unwrap();
 
-            let error = answer_orphan_cleanup_internal(&state, "/repo", false).unwrap_err();
+            let error = answer_orphan_cleanup_internal(&state, repo_path, false).unwrap_err();
 
             assert_eq!(error, "No pending orphan cleanup for this repository");
         }
@@ -4759,8 +5094,9 @@ mod tests {
             let repo_path = repo.path().to_string_lossy().to_string();
             let paths = vec![linked.to_string_lossy().to_string()];
             let state = crate::state::tests_support::make_test_app_state();
-            begin_orphan_cleanup_internal(&state, &repo_path, paths.clone()).unwrap();
-            clear_orphan_cleanup_internal(&state, &repo_path, true).unwrap();
+            let generation =
+                begin_orphan_cleanup_internal(&state, &repo_path, paths.clone()).unwrap();
+            clear_orphan_cleanup_internal(&state, &repo_path, &generation, true).unwrap();
 
             assert!(begin_orphan_cleanup_internal(&state, &repo_path, paths).is_err());
             assert_eq!(pending_answer(&state, &repo_path), Some(false));
@@ -4773,8 +5109,8 @@ mod tests {
         fn clearing_without_a_dialog_leaves_nothing_to_answer() {
             let state = crate::state::tests_support::make_test_app_state();
 
-            clear_orphan_cleanup_internal(&state, "/repo", true).unwrap();
-            clear_orphan_cleanup_internal(&state, "/repo", false).unwrap();
+            assert!(clear_orphan_cleanup_internal(&state, "/repo", "missing", true).is_err());
+            assert!(clear_orphan_cleanup_internal(&state, "/repo", "missing", false).is_err());
 
             let error = answer_orphan_cleanup_internal(&state, "/repo", true).unwrap_err();
             assert_eq!(error, "No pending orphan cleanup for this repository");

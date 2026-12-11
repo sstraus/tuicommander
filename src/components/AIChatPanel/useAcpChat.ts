@@ -1,3 +1,4 @@
+import type { AcpAnswerSource } from "../../types/acp";
 import type { MessageAction, MessageReactions } from "../../types/messageActions";
 /**
  * One ego for the whole app, with one ACP session per open chat tab.
@@ -190,6 +191,7 @@ export function createAcpChat(
 	const [listedSessions, setListedSessions] = createSignal<AcpListedSession[]>([]);
 	let catalogueRequest = 0;
 	let selection = 0;
+	let linkedSelection: AcpSessionId | null = null;
 	let selecting: { session: AcpSessionId; promise: Promise<void> } | null = null;
 	let failedSession: AcpSessionId | null = null;
 	type PromptSubmission = {
@@ -201,6 +203,7 @@ export function createAcpChat(
 		repo: string | null;
 		/** One submission's key: an explicit retry resends it so ego answers the same `messageId`. */
 		idempotencyKey: string;
+		steerTurnId?: string;
 	};
 	// Presentation receipts are not an actor queue. Dismissing one never changes the agent request.
 	type SendingPrompt = Omit<PromptSubmission, "id" | "session"> & {
@@ -211,12 +214,15 @@ export function createAcpChat(
 		priorUsers?: ReadonlySet<string>;
 		messageId?: string;
 		unconfirmed?: boolean;
+		correction: boolean;
+		acceptedDuringTurn?: boolean;
 		failed: boolean;
 		failure?: string;
 	};
 	let nextSendingId = 0;
 	const [sending, setSending] = createSignal<SendingPrompt[]>([]);
 	const confirmationTimers = new Map<symbol, ReturnType<typeof setTimeout>>();
+	const dispatches = new Map<number, Promise<string>>();
 	onCleanup(() => {
 		for (const timer of confirmationTimers.values()) clearTimeout(timer);
 		confirmationTimers.clear();
@@ -351,6 +357,7 @@ export function createAcpChat(
 	): Promise<void> {
 		if (sessionId() && sessionId() !== session) await stopChatVoice(sessionId());
 		if (publish) {
+			if (linkedSelection !== session) linkedSelection = null;
 			await sharedSelection.ready;
 			sharedSelection.invalidate();
 		}
@@ -362,6 +369,14 @@ export function createAcpChat(
 		});
 		selecting = { session, promise };
 		return promise;
+	}
+
+	async function selectLinkedSession(session: AcpSessionId): Promise<void> {
+		// The initial shared selection read may revoke an attachment already in flight.
+		// Follow the explicit link after bootstrap without publishing it to other devices.
+		await sharedSelection.ready;
+		linkedSelection = session;
+		await selectSession(session, true, false);
 	}
 
 	/** The one place a selection opens a tab. `replacing` names the tab whose conversation
@@ -597,15 +612,23 @@ export function createAcpChat(
 	const [sharedRevision, setSharedRevision] = createSignal(0);
 	const [selectionReady, setSelectionReady] = createSignal(false);
 	const sharedSelection = createAiChatSelectionSync((snapshot) => {
+		// A request link is local navigation, not a follower of shared focus.
+		if (linkedSelection && snapshot.sessionId !== linkedSelection) return;
 		workspaceRoot = Promise.resolve(snapshot.workspace);
 		if (defaultBinding && defaultBinding.root !== snapshot.workspace) {
 			if (binding === defaultBinding) binding = null;
 			defaultBinding = null;
 		}
 		const session = snapshot.sessionId;
-		if (session === aiChatTabs.active(TABS) && session === sessionId() && attachment()) return;
+		if (
+			session === aiChatTabs.active(TABS) &&
+			session === sessionId() &&
+			(attachment() || selecting?.session === session)
+		)
+			return;
 		aiChatTabs.adopt(TABS, session, snapshot.replacing);
 		++selection; // Revoke an older attachment before it can republish stale focus.
+		selecting = null; // The next open must not reuse that revoked same-session attempt.
 		// A revoked attempt never clears "starting"; the effect below begins a
 		// current attempt when the selection still needs one.
 		setConnecting(false);
@@ -627,7 +650,7 @@ export function createAcpChat(
 		if (!selectionReady()) return;
 		untrack(() => {
 			const current = binding;
-			const selected = aiChatTabs.active(TABS);
+			const selected = linkedSelection ?? aiChatTabs.active(TABS);
 			setSessionId(selected ?? current?.sessionId ?? null);
 			if (!current || acpStore.connection(current.connectionId)?.state !== "ready") {
 				if (selected && !starting) {
@@ -714,10 +737,27 @@ export function createAcpChat(
 		return acpStore.interactions(id).filter((interaction) => interaction.sessionId === session);
 	};
 
+	// The mobile view unmounts while the existing terminal or file viewer is open.
+	const [interventionsOpened, setInterventionsOpened] = createSignal<ReadonlySet<AcpHostRequestId>>(new Set());
+	function markInterventionOpened(id: AcpHostRequestId): void {
+		setInterventionsOpened((current) => new Set([...current, id]));
+	}
+	createEffect(() => {
+		const open = new Set(interactions().map((request) => request.requestId));
+		// Use the daemon's settlement, not a local Done click, to revoke the intervention.
+		if (connectionId() && !connecting())
+			setInterventionsOpened((current) => new Set([...current].filter((id) => open.has(id))));
+	});
+
 	const sendingPrompts = () => sending().filter((prompt) => !prompt.messageId && prompt.session === sessionId());
 	async function retrySending(localId: number): Promise<void> {
 		const prompt = sendingPrompts().find((item) => item.localId === localId && item.failed);
-		if (prompt) await deliver({ ...prompt, id: connectionId() });
+		// Resend is a new admission attempt, not another cancellation of the old turn.
+		if (prompt) {
+			const retry = { ...prompt, id: connectionId(), steerTurnId: undefined };
+			setSending((pending) => pending.map((item) => (item.localId === localId ? retry : item)));
+			await deliver(retry);
+		}
 	}
 	function dismissUnconfirmed(localId: number): void {
 		const prompt = sendingPrompts().find((item) => item.localId === localId && !item.failed && item.unconfirmed);
@@ -765,7 +805,9 @@ export function createAcpChat(
 					text: prompt.text || (prompt.files.length && !prompt.images.length ? "Attachment" : ""),
 					images: prompt.images.map(({ mimeType, data }) => ({ mimeType, data })),
 					messageId: prompt.messageId,
+					acceptedDuringTurn: prompt.acceptedDuringTurn,
 					delivery: {
+						correction: prompt.correction,
 						state: prompt.messageId
 							? "confirmed"
 							: prompt.failed
@@ -860,7 +902,7 @@ export function createAcpChat(
 		const id = connectionId();
 		return compacting() || (!!id && acpStore.isStreaming(id) && (busy() || activity()?.state === "busy"));
 	};
-	/** A prompt sent now joins the running turn at its next safe boundary (ACP v2). */
+	/** Steer targets the displayed running turn for cancel-then-replacement. */
 	const canSteerTurn = () => {
 		const current = attachment();
 		return current?.state === "prompting" && current.activeTurn?.state === "running";
@@ -980,12 +1022,17 @@ export function createAcpChat(
 						? {
 								...prompt,
 								messageId: event.messageId,
+								acceptedDuringTurn: event.duringTurn,
 								failed: false,
 								failure: undefined,
 								unconfirmed: false,
 								dispatch: undefined,
 							}
-						: { ...prompt, failed: true, failure: event.message };
+						: // The SDK also uses JSON-RPC Internal Error for a lost reply. That is
+							// not evidence the agent rejected the correction before insertion.
+							prompt.correction && (event.code == null || event.code === -32603)
+							? { ...prompt, unconfirmed: true, failure: event.message }
+							: { ...prompt, failed: true, failure: event.message };
 				}),
 			);
 		}),
@@ -1057,7 +1104,7 @@ export function createAcpChat(
 				}, PROMPT_CONFIRMATION_TIMEOUT_MS),
 			);
 			try {
-				await client.prompt(
+				const args: Parameters<AcpChatClient["prompt"]> = [
 					current.id,
 					current.session,
 					prompt.text,
@@ -1065,7 +1112,15 @@ export function createAcpChat(
 					prompt.repo,
 					prompt.files,
 					prompt.idempotencyKey,
-				);
+				];
+				if (prompt.steerTurnId) args[8] = prompt.steerTurnId;
+				const dispatching = client.prompt(...args);
+				dispatches.set(prompt.localId, dispatching);
+				try {
+					await dispatching;
+				} finally {
+					dispatches.delete(prompt.localId);
+				}
 				dispatched = true;
 			} catch (failure) {
 				clearTimeout(confirmationTimers.get(dispatch));
@@ -1076,6 +1131,7 @@ export function createAcpChat(
 					owner?.id !== current.id ||
 					owner.session !== current.session ||
 					owner.failed ||
+					owner.unconfirmed ||
 					owner.dispatch !== dispatch
 				) {
 					dispatched = true;
@@ -1083,6 +1139,12 @@ export function createAcpChat(
 				}
 				appLogger.error("ai-chat", "sending the turn failed", failure);
 				if (connectionId() === current.id && sessionId() === current.session) setError(describe(failure));
+				if (owner.correction) {
+					// Losing the invoke reply may leave a sent prompt in flight.
+					update({ unconfirmed: true });
+					dispatched = true;
+					return;
+				}
 				throw failure;
 			}
 		} catch (failure) {
@@ -1133,6 +1195,8 @@ export function createAcpChat(
 		connection,
 		attachment,
 		interactions,
+		interventionsOpened,
+		markInterventionOpened,
 		entries,
 		reasoning: () => {
 			const id = connectionId();
@@ -1156,6 +1220,7 @@ export function createAcpChat(
 		working,
 		workingLabel: () => {
 			if (attachment()?.state === "cancelling") return "Stopping…";
+			if (attachment()?.state === "pause_pending") return "Pause pending…";
 			// The tool call already has a transcript entry. Do not let its short-lived
 			// activity replace the turn's status or resize the bottom of the chat.
 			if (busy()) return "Working…";
@@ -1313,10 +1378,41 @@ export function createAcpChat(
 
 		async closeTab(tab: AcpSessionId): Promise<void> {
 			await stopChatVoice(tab);
-			const active = aiChatTabs.close(TABS, tab);
+			const { active, closed } = aiChatTabs.close(TABS, tab);
+			if (!closed) return;
+			const pending = sending().filter((prompt) => prompt.session === tab && prompt.dispatch && !prompt.failed);
+			const owner = acpStore.connectionIds().find((id) => {
+				const attached = acpStore.attachment(id, tab);
+				return (
+					acpStore.connection(id)?.state === "ready" &&
+					(attached?.activeTurn?.state === "running" || pending.some((prompt) => prompt.id === id))
+				);
+			});
+			const stopped = owner
+				? (async () => {
+						try {
+							// The prompt IPC must reach the backend before cancellation can stop it.
+							const inFlight = pending
+								.filter((prompt) => prompt.id === owner)
+								.flatMap((prompt) => {
+									const dispatching = dispatches.get(prompt.localId);
+									return dispatching ? [dispatching] : [];
+								});
+							if (inFlight.length) await Promise.allSettled(inFlight);
+							await client.cancel(owner, tab);
+						} catch (failure) {
+							appLogger.error("ai-chat", "cancelling the closed tab's turn failed", failure);
+							toastsStore.add(
+								"Could not stop the closed conversation",
+								`Conversation ${tab} may still be running. Reopen it and try Stop again. ${describe(failure)}`,
+								"error",
+							);
+						}
+					})()
+				: Promise.resolve();
 			// Closing another tab is not an explicit retry of the refused conversation.
-			if (!active || active === failedSession) return;
-			await selectSession(active);
+			if (active && active !== failedSession) await selectSession(active);
+			await stopped;
 		},
 
 		/** Send a turn, attaching ego first when the conversation is disconnected. */
@@ -1335,10 +1431,28 @@ export function createAcpChat(
 				images: [...images],
 				files: [...files],
 				repo: operatingRepo(),
+				correction: canSteerTurn(),
+				steerTurnId: canSteerTurn() ? attachment()?.activeTurn?.turnId : undefined,
 				failed: false,
 			};
 			setSending((pending) => [...pending, prompt]);
 			await deliver(prompt);
+		},
+
+		suggestedReply(offerId: string) {
+			const current = pair();
+			return current ? acpStore.suggestedReply(current.id, current.session, offerId) : undefined;
+		},
+
+		async chooseSuggestedReply(offerId: string, text: string, source: AcpAnswerSource): Promise<void> {
+			const current = pair();
+			if (!current) {
+				setError("This suggested reply is unavailable while the conversation is disconnected.");
+				return;
+			}
+			await guard("choosing a suggested reply", () =>
+				client.prompt(current.id, current.session, text, [], operatingRepo(), [], null, { offerId, source }),
+			);
 		},
 
 		async cancel(): Promise<void> {
@@ -1401,22 +1515,36 @@ export function createAcpChat(
 			);
 		},
 
-		async answerPermission(requestId: AcpHostRequestId, optionId: string): Promise<void> {
+		async answerPermission(requestId: AcpHostRequestId, optionId: string, source?: AcpAnswerSource): Promise<void> {
 			const id = connectionId();
 			if (!id) return;
-			await guard("answering a permission request", () => client.answerPermission(id, requestId, optionId));
+			await guard("answering a permission request", () =>
+				source
+					? client.answerPermission(id, requestId, optionId, source)
+					: client.answerPermission(id, requestId, optionId),
+			);
 		},
 
-		async cancelPermission(requestId: AcpHostRequestId): Promise<void> {
+		async cancelPermission(requestId: AcpHostRequestId, source?: AcpAnswerSource): Promise<void> {
 			const id = connectionId();
 			if (!id) return;
-			await guard("dismissing a permission request", () => client.cancelPermission(id, requestId));
+			await guard("dismissing a permission request", () =>
+				source ? client.cancelPermission(id, requestId, source) : client.cancelPermission(id, requestId),
+			);
 		},
 
-		async answerElicitation(requestId: AcpHostRequestId, action: AcpElicitationAction): Promise<void> {
+		async answerElicitation(
+			requestId: AcpHostRequestId,
+			action: AcpElicitationAction,
+			source?: AcpAnswerSource,
+		): Promise<void> {
 			const id = connectionId();
 			if (!id) return;
-			await guard("answering a form", () => client.answerElicitation(id, requestId, action));
+			await guard("answering a form", () =>
+				source
+					? client.answerElicitation(id, requestId, action, source)
+					: client.answerElicitation(id, requestId, action),
+			);
 		},
 
 		/** Open another conversation tab, starting ego when none is running. */
@@ -1424,9 +1552,11 @@ export function createAcpChat(
 			const source = freshStart ? sessionId() : null;
 			const count = source ? acpTranscript.entries(source).length : 0;
 			if (sessionId()) await stopChatVoice(sessionId());
+			linkedSelection = null;
 			await sharedSelection.ready;
 			sharedSelection.invalidate();
 			const request = ++selection;
+			selecting = null;
 			const isCurrent = () => request === selection;
 			setConnecting(true);
 			try {
@@ -1476,6 +1606,7 @@ export function createAcpChat(
 		},
 
 		selectSession,
+		selectLinkedSession,
 
 		/**
 		 * Replace the process and pick the conversation back up.

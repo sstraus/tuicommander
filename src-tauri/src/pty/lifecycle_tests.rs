@@ -1881,7 +1881,7 @@ fn tombstone_transient_cleanup_removes_swarm_maps() {
     state.agent_inbox.entry(sid.to_string()).or_default();
     state.agent_inbox_evictions.insert(sid.to_string(), 2);
 
-    teardown_session_state(sid, &state, Teardown::Exited);
+    release_live_state(sid, &state);
 
     // Kept for the reader thread's exited event; removed by mark_session_exited
     // or the tombstone reap (#2788-4bd6).
@@ -1889,7 +1889,7 @@ fn tombstone_transient_cleanup_removes_swarm_maps() {
         state.session_maps.session_parent.contains_key(sid),
         "session_parent must survive until the exited event is published"
     );
-    teardown_session_state(sid, &state, Teardown::Reaped);
+    reap_tombstone(sid, &state);
     assert!(
         !state.session_maps.session_parent.contains_key(sid),
         "the tombstone reap must remove session_parent"
@@ -3055,6 +3055,27 @@ fn closing_a_session_reaps_the_swarm_maps_too() {
     assert!(!state.agent_inbox_evictions.contains_key(sid));
 }
 
+// Catches: closing a PTY updates the peer roster but leaves SSE subscribers stale.
+#[test]
+fn closing_registered_pty_notifies_peer_unregistered_once() {
+    let state = crate::state::tests_support::make_test_app_state();
+    let sid = "closing-registered-pty";
+    populate_swarm_session_maps(&state, sid, "mcp-closing-registered-pty");
+    let mut events = state.event_bus.subscribe();
+
+    cleanup_session(sid, &state);
+    cleanup_session(sid, &state);
+
+    assert!(!state.peer_agents.contains_key(sid));
+    let mut removed = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let crate::state::AppEvent::PeerUnregistered { tuic_session } = event {
+            removed.push(tuic_session);
+        }
+    }
+    assert_eq!(removed, [sid]);
+}
+
 // Catches teardown removing another live PTY's queue when its key matches
 // an alias of the closing PTY.
 #[test]
@@ -3110,7 +3131,7 @@ fn a_tombstone_drops_live_process_state_and_keeps_the_post_mortem_maps() {
     let sid = "tombstone-split";
     populate_unowned_session_maps(&state, sid);
 
-    teardown_session_state(sid, &state, Teardown::Exited);
+    release_live_state(sid, &state);
 
     assert!(
         !state.session_maps.slash_mode.contains_key(sid),
@@ -3143,7 +3164,7 @@ fn a_closed_session_drops_its_transcript_question_tail() {
     state.chat_views.seed_question_tail(sid);
     state.chat_views.seed_question_tail("other-session");
 
-    teardown_session_state(sid, &state, Teardown::Exited);
+    release_live_state(sid, &state);
 
     assert!(!state.chat_views.has_question_tail(sid));
     assert!(
@@ -3163,8 +3184,8 @@ fn reaping_a_tombstone_leaves_no_session_state_behind() {
     populate_unowned_session_maps(&state, sid);
     populate_swarm_session_maps(&state, sid, "mcp-tombstone-reaped");
 
-    teardown_session_state(sid, &state, Teardown::Exited);
-    teardown_session_state(sid, &state, Teardown::Reaped);
+    release_live_state(sid, &state);
+    reap_tombstone(sid, &state);
 
     assert!(!state.session_maps.term_aliases.contains_key(sid));
     assert!(!state.session_maps.marker_stats.contains_key(sid));
@@ -3490,7 +3511,7 @@ fn attachment_natural_exit_cleans_files_before_tombstone_expiry() {
         crate::attachments::prepare_session_directory(&state.data_dir, "pty", "live").unwrap();
     std::fs::write(ended.join("fresh.txt"), b"ended").unwrap();
     std::fs::write(live.join("fresh.txt"), b"live").unwrap();
-    teardown_session_state("exited", &state, Teardown::Exited);
+    release_live_state("exited", &state);
     assert!(!ended.exists());
     assert_eq!(std::fs::read(live.join("fresh.txt")).unwrap(), b"live");
 }
@@ -3989,7 +4010,10 @@ fn close_pty_core_unparks_a_paused_reader() {
     let paused = Arc::clone(&state.session_maps.sessions.get(sid).unwrap().lock().paused);
     paused.store(true, Ordering::Relaxed);
     close_pty_core(&state, sid, false);
-    assert!(!paused.load(Ordering::Relaxed), "close must clear the pause");
+    assert!(
+        !paused.load(Ordering::Relaxed),
+        "close must clear the pause"
+    );
 }
 
 /// Catches: a failed spawn leaves the identity binding, hook generation and
@@ -4008,16 +4032,36 @@ fn failed_spawn_binding_guard_undoes_the_identity_bind() {
         .expect("bind provisions an attachments dir");
     assert!(dir.exists());
     drop(guard);
-    assert!(!state.session_maps.live_pty_by_tuic_session.contains_key("stable-identity"));
-    assert!(!state.session_maps.hook_generations.contains_key("never-spawned"));
-    assert!(!state.session_maps.attachment_launch_dirs.contains_key("never-spawned"));
+    assert!(
+        !state
+            .session_maps
+            .live_pty_by_tuic_session
+            .contains_key("stable-identity")
+    );
+    assert!(
+        !state
+            .session_maps
+            .hook_generations
+            .contains_key("never-spawned")
+    );
+    assert!(
+        !state
+            .session_maps
+            .attachment_launch_dirs
+            .contains_key("never-spawned")
+    );
     assert!(!dir.exists(), "attachments dir leaked");
 
     // A registered session keeps its binding.
     let guard = PtyBindingGuard::new(&state, "kept");
     bind_pty_identity(&state, &mut cmd, "kept", Some("kept-identity"));
     guard.disarm();
-    assert!(state.session_maps.live_pty_by_tuic_session.contains_key("kept-identity"));
+    assert!(
+        state
+            .session_maps
+            .live_pty_by_tuic_session
+            .contains_key("kept-identity")
+    );
 }
 
 /// Catches: a leaked per-session entry after a hand-ordered sweep changes — a
@@ -4078,7 +4122,10 @@ fn exit_and_reap_leave_no_entry_in_any_session_map() {
     attachment_launch_dirs.insert(key(), std::path::PathBuf::from("launch"));
     output_buffers.insert(key(), crate::state::OutputRingBuffer::new(64).into());
     terminal_replies.insert(key(), Default::default());
-    input_buffers.insert(key(), crate::input_line_buffer::InputLineBuffer::new().into());
+    input_buffers.insert(
+        key(),
+        crate::input_line_buffer::InputLineBuffer::new().into(),
+    );
     input_transactions.insert(key(), Default::default());
     last_prompts.insert(key(), "prompt".into());
     pty_descriptions.insert(key(), "task".into());
@@ -4111,7 +4158,10 @@ fn exit_and_reap_leave_no_entry_in_any_session_map() {
 
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut held = vec![
-        ("attachment_launch_dirs", attachment_launch_dirs.contains_key(sid)),
+        (
+            "attachment_launch_dirs",
+            attachment_launch_dirs.contains_key(sid),
+        ),
         ("output_buffers", output_buffers.contains_key(sid)),
         ("terminal_replies", terminal_replies.contains_key(sid)),
         ("input_buffers", input_buffers.contains_key(sid)),
@@ -4130,15 +4180,23 @@ fn exit_and_reap_leave_no_entry_in_any_session_map() {
         ("exit_codes", exit_codes.contains_key(sid)),
         ("pending_exits", pending_exits.contains(sid)),
         ("exit_reasons", exit_reasons.contains_key(sid)),
-        ("shell_state_since_ms", shell_state_since_ms.contains_key(sid)),
+        (
+            "shell_state_since_ms",
+            shell_state_since_ms.contains_key(sid),
+        ),
         ("session_html_tabs", session_html_tabs.contains_key(sid)),
         (
             "live_pty_by_tuic_session",
-            live_pty_by_tuic_session.iter().any(|entry| entry.value() == sid),
+            live_pty_by_tuic_session
+                .iter()
+                .any(|entry| entry.value() == sid),
         ),
         ("session_parent", session_parent.contains_key(sid)),
         ("pty_event_channels", pty_event_channels.contains_key(sid)),
-        ("has_osc133_integration", has_osc133_integration.contains_key(sid)),
+        (
+            "has_osc133_integration",
+            has_osc133_integration.contains_key(sid),
+        ),
         ("term_aliases", term_aliases.contains_key(sid)),
         ("session_visibility", session_visibility.contains_key(sid)),
         ("marker_stats", marker_stats.contains_key(sid)),

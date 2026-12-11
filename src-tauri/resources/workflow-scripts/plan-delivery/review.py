@@ -42,13 +42,25 @@ def in_scope(x):
     return any(x==p or x.startswith(p.rstrip('/')+'/') for p in i['story'].get('file_scope') or [])
 v=i['verification'];paths=i['changed']
 os.environ['GIT_LITERAL_PATHSPECS']='1'
-# Only this run's own change: the paths its attempts changed.
-status=git('status','--porcelain','--',*paths).stdout if paths else ''
-diff=git('diff','HEAD','--',*paths).stdout if paths else ''
-p=('Review the uncommitted change against the story. Reply APPROVE on the first line only when it satisfies every criterion; otherwise reply FIX on the first line, then the findings.\n\n'+story()
-  +'\n\nVerification passed: '+str(v['passed'])+'\n'+v['report']
-  +'\n\nChanged files:\n'+status+'\nDiff:\n'+tail(diff))
-state=snapshot()
-out=agent(p).strip()
-first=out.splitlines()[0].strip().upper() if out else ''
-done(approved=first.startswith('APPROVE'),findings=tail(out),reviewed={x:state.get(x) for x in paths})
+# Review the immutable verified tree, including additions absent from git diff HEAD.
+candidate=v.get('candidate',{})
+try:
+    base=candidate['base'];tree=candidate['tree']
+    if checked_git('rev-parse','HEAD')!=base:
+        raise RuntimeError('HEAD changed after verification')
+    with tempfile.TemporaryDirectory(prefix='tuic-delivery-') as tmp:
+        if candidate_tree(paths,base,os.path.join(tmp,'index'))!=tree:
+            raise RuntimeError('candidate changed after verification')
+    diff=checked_git('diff','--no-ext-diff','--no-textconv','--binary','--full-index',base,tree,'--')
+    p=('Review the verified candidate against the story. Reply APPROVE on the first line only when it satisfies every criterion; otherwise reply FIX on the first line, then the findings.\n\n'+story()
+       +'\n\nVerification passed: True\n'+v['report']+'\n\nCandidate diff:\n'+diff)
+    if len(p.encode('utf-8'))>262144:
+        raise RuntimeError('complete review input exceeds 262144 bytes; narrow the candidate')
+    if 'GIT binary patch' in diff:
+        raise RuntimeError('binary candidate requires independent non-text review')
+    state=snapshot()
+    out=agent(p).strip()
+    first=out.splitlines()[0].strip().upper() if out else ''
+    done(approved=first=='APPROVE',findings=tail(out),reviewed={x:state.get(x) for x in paths})
+except (KeyError,RuntimeError,OSError) as error:
+    done(approved=False,findings='Could not review complete candidate: '+str(error),reviewed={})

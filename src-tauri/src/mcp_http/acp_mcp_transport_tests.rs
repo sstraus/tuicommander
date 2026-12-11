@@ -42,3 +42,51 @@ fn the_default_stdio_server_runs_the_installed_bridge_for_the_peer() {
         ]
     );
 }
+
+/// Catches starting a legacy TCP listener while installing the AI Chat MCP host.
+/// Nextest isolates this process; inspect actual TCP sockets, not the MCP entry.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn installing_ai_chat_mcp_does_not_bind_tcp_with_either_legacy_setting() {
+    use std::{collections::BTreeSet, net::TcpListener, process::Command};
+
+    fn listeners() -> BTreeSet<String> {
+        let output = Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-a", "-p"])
+            .arg(std::process::id().to_string())
+            .args(["-iTCP", "-sTCP:LISTEN", "-Fn"])
+            .output()
+            .expect("inspect this test process's TCP listeners");
+        let stdout = std::str::from_utf8(&output.stdout).expect("lsof field output");
+        assert!(output.status.success() || (output.status.code() == Some(1) && stdout.is_empty()));
+        assert!(output.stderr.is_empty(), "{:?}", output);
+        stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix('n').map(str::to_owned))
+            .collect()
+    }
+
+    // Positive control: an empty or mis-scoped lsof result cannot pass the test.
+    let control = TcpListener::bind("127.0.0.1:0").unwrap();
+    let baseline = listeners();
+    assert!(baseline.contains(&control.local_addr().unwrap().to_string()));
+    for legacy in [false, true] {
+        let state = super::super::tests::test_state();
+        let dir = tempfile::tempdir_in(tuic_test_support::test_temp_root()).unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({"ai_chat_mcp_http": legacy, "ide": "saved-ide"}).to_string(),
+        )
+        .unwrap();
+        let config = {
+            let _guard = crate::config::set_config_dir_override(dir.path().into());
+            crate::config::load_app_config()
+        };
+        assert_eq!(config.ide, "saved-ide");
+        *state.config.write() = config;
+        super::install(&state);
+        // The removed listener started on a spawned task, not inline in install.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(listeners(), baseline, "legacy setting: {legacy}");
+    }
+}

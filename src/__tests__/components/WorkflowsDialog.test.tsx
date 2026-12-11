@@ -45,13 +45,22 @@ describe("Workflows space (Boss Q6=A)", () => {
 		expect(storiesUi.project()).toBe("/repo");
 	});
 
-	// Catches: a manual check no longer opening its planning item.
-	it("opens a waiting manual check in planning", () => {
-		const base = { project: "/repo", planId: "plan-1", story: null } as unknown as WaitingItem;
-		revealWaitingItem({ ...base, id: "m1", kind: "manual_check" } as WaitingItem);
-		expect(workflowsUi.visible()).toBe(false);
-		expect(storiesUi.visible()).toBe(true);
-		expect(storiesUi.project()).toBe("/repo");
+	// Catches: a local or different-owner dialog consuming a remote check for the same project.
+	it("opens a waiting manual check only on its recorded planning owner", () => {
+		const base = { project: "/repo", planId: "plan-1", story: { id: "story-1" } } as WaitingItem;
+		for (const connectionId of ["remote-a", "remote-b", null]) {
+			revealWaitingItem({ ...base, id: "m1", kind: "manual_check", connectionId });
+			expect(workflowsUi.visible()).toBe(false);
+			expect(storiesUi.visible()).toBe(true);
+			expect(storiesUi.location()).toEqual({ project: "/repo", connectionId });
+			expect(storiesUi.takeTarget("/repo", connectionId === "remote-a" ? "remote-b" : "remote-a")).toBeNull();
+			expect(storiesUi.takeTarget("/repo", connectionId)).toEqual({
+				project: "/repo",
+				connectionId,
+				planId: "plan-1",
+				storyId: "story-1",
+			});
+		}
 	});
 
 	// Catches: the palette reaching workflows only through planning.

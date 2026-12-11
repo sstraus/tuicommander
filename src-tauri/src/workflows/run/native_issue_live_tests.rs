@@ -145,7 +145,12 @@ async fn native_issue_live_sandbox_comment_and_label_have_provider_receipts() {
         let observed = api
             .rest("GET", &format!("issues/comments/{id}"), Value::Null)
             .await?;
-        if observed["body"] != format!("Native exact issue approval {marker}") {
+        if observed["body"]
+            != super::native_publication_recovery::marked(
+                &format!("Native exact issue approval {marker}"),
+                &comment.effect,
+            )
+        {
             return Err("sandbox comment was not observed".into());
         }
         let current = api

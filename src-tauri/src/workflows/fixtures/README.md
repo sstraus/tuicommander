@@ -124,3 +124,5 @@ recording of an external system. It names one decision for each legacy source an
 version the cutover can meet; anything absent is refused.
 `migration::compatibility_tests` checks its template rows against `convert`; the
 other rows name the code and the existing tests that enforce them.
+
+CI-wait contract update (2026-12-09, 3452-18c2): the check-gate descriptor adds explicit `pending` and `failed` outcomes in both backend and frontend catalog fixtures. Other recorded fields are unchanged; this is a descriptor-contract update, not new live provider evidence.

@@ -31,6 +31,16 @@ CHANGELOG = """# Changelog
 
 
 class DiscordChangelogTests(unittest.TestCase):
+    def test_webhook_url_strips_whitespace_and_rejects_bad_secrets_without_echoing_them(self):
+        url = "https://discord.com/api/webhooks/123456/fake-token"
+        self.assertEqual(dc.webhook_url(f" \r\n{url}\t"), url)
+        for value in ("", "123456", f'"{url}"', "https://example.com/api/webhooks/123456/private-token"):
+            with self.subTest(value=value), self.assertRaises(SystemExit) as caught:
+                dc.webhook_url(value)
+            self.assertIn("DISCORD_CHANGELOG_WEBHOOK", str(caught.exception))
+            if value:
+                self.assertNotIn(value, str(caught.exception))
+
     def test_section_stops_at_the_next_version(self):
         self.assertEqual(dc.changelog_section(CHANGELOG, "2.1.3"), "### Fixes\n\n- fix one")
 

@@ -52,8 +52,13 @@ describe("usePluginContextActions", () => {
 			usePluginContextActions({ executeSmartPrompt, canExecute });
 		});
 
-		const branchAction = contextMenuActionsStore.getContextActions("branch")[0];
-		const terminalAction = contextMenuActionsStore.getContextActions("terminal")[0];
+		// Catches: earlier AI Chat registrations shadow the smart prompt selected by position.
+		const branchAction = contextMenuActionsStore
+			.getContextActions("branch")
+			.find((action) => action.id === "smart:branch-prompt")!;
+		const terminalAction = contextMenuActionsStore
+			.getContextActions("terminal")
+			.find((action) => action.id === "smart:terminal-prompt")!;
 		branchAction.action({ target: "branch", branchName: "feature/test" });
 		terminalAction.action({ target: "terminal" });
 		await Promise.resolve();

@@ -159,7 +159,10 @@ for 24 hours in the same app or browser profile, including after restart. A
 changed checkout fingerprint can trigger an earlier review. If the checkout
 becomes safe for automatic cleanup, the snooze does not block it. An agent can answer an open review through MCP
 `repo action=orphan_cleanup_answer path=<repo> decision=remove|keep`; the backend
-checks removal again. A confirmed dirty checkout is removed only when its reviewed fingerprint still matches. The fingerprint includes collapsed ignored path names, but does not detect edits within an already-dirty file or new entries inside an already-ignored directory. The final check and Git removal are not atomic. Dirty orphan removal is available only through the desktop confirmation path. A failed removal shows its error and is not offered again until the fingerprint changes or the app restarts. If no Git reference protects the detached HEAD commit, the review explains why removal is blocked and asks you to create a branch or tag for that commit before retrying. It still reports local changes: a ref protects the commit, not uncommitted changes. Save those separately before removing the checkout.
+checks removal again. **Keep** applies to all checkouts in the review or none of them. If a checkout moved or was replaced, refresh the repository and review the current checkouts again. A confirmed dirty checkout is removed only when its reviewed fingerprint still matches. The fingerprint includes collapsed ignored path names, but does not detect edits within an already-dirty file or new entries inside an already-ignored directory. The final check and Git removal are not atomic. Dirty orphan removal is available only through the desktop confirmation path. A failed removal shows its error and is not offered again until the fingerprint changes or the app restarts. If no Git reference protects the detached HEAD commit, the review explains why removal is blocked and asks you to create a branch or tag for that commit before retrying. It still reports local changes: a ref protects the commit, not uncommitted changes. Save those separately before removing the checkout.
+
+If an orphan Keep fails, the status line shows the error. Refresh the
+repository to review the current checkouts and try again.
 
 The scan runs during repository refresh, not on a dedicated orphan timer. It
 runs at startup and after repository operations or `repo-changed` events. Event
@@ -182,7 +185,9 @@ Right-click a worktree branch → **Merge & Archive** to:
    - **Delete**: Removes the worktree and branch entirely. Anything not committed is gone
    - **Ask**: Merge succeeds, then you choose what to do
 
-The merge uses `--no-edit` for a clean fast-forward or merge commit. If conflicts are detected, TUICommander attempts `git merge --abort` and leaves the worktree intact. If that abort fails, the error message tells you the repository may still be conflicted and includes the manual abort command. For this explicit UI request, TUICommander allows a merge commit when histories diverge: it passes `--no-ff` when `merge.ff` is false, otherwise `--ff`. This policy overrides fast-forward flags in `branch.<name>.mergeOptions`; Git still interprets the other options, including commit messages. TUICommander does not parse those options.
+If the branch has an open pull request, TUICommander asks GitHub to merge the reviewed head. If that merge fails, TUICommander keeps the worktree and does not retry with local Git.
+
+A local merge uses `--no-edit` for a clean fast-forward or merge commit. If conflicts are detected, TUICommander attempts `git merge --abort` and leaves the worktree intact. If that abort fails, the error message tells you the repository may still be conflicted and includes the manual abort command. For this explicit UI request, TUICommander allows a merge commit when histories diverge: it passes `--no-ff` when `merge.ff` is false, otherwise `--ff`. This policy overrides fast-forward flags in `branch.<name>.mergeOptions`; Git still interprets the other options, including commit messages. TUICommander does not parse those options.
 
 ### Uncommitted work in the worktree
 
@@ -201,7 +206,7 @@ deletion; incomplete or uncertain changes remain protected. If a branch reflog
 is empty or absent, its origin is unknown. The repository still loads, but that
 branch has no merge proof and safe branch deletion is refused.
 
-The automatic sweep never asks. It archives only a branch whose own commits are merged, when the worktree is clean and has no live sessions. An empty start commit is not proof of a merge: a fresh agent worktree stays available even before its session starts. Content comparisons require changes from the branch point; actual ancestry or a verified merged PR can still prove integration. The sweep keeps other worktrees and names the reason in the status line.
+The automatic sweep never asks. It archives only a branch whose own commits are merged, when the worktree is clean and has no live sessions. An empty start commit is not proof of a merge: a fresh agent worktree stays available even before its session starts. Content comparisons require changes from the branch point; actual ancestry or a verified merged PR can still prove integration. The sweep keeps other worktrees and names the reason in the status line. If an automatic archive attempt still fails after retrying, the Merged badge's tooltip shows why. This is not a manual Keep: the temporary reason expires and is not saved across backend restarts.
 
 Removing a worktree without force also refuses uncommitted changes when the
 branch will be kept, including changes inside submodules. It stops if a Git operation is in progress. If an archive
@@ -460,4 +465,4 @@ will not ignore the base or reset existing work.
 
 ### Shared Keep and cleanup clock
 
-Keep is shared by every view connected to the same host and survives a restart. It holds the inspected checkout for 24 hours, unless its known fingerprint changes or you use **Reset Keep**. A Keep from PR cleanup also stops automatic merged-worktree archiving. A client refresh does not start archive work. Desktop and headless hosts check watched repositories every minute; refused checkouts wait ten minutes before another inspection. Existing allocation-age, live-session, dirty-file and merge-proof checks still apply.
+Keep is shared by every view connected to the same host and survives a restart. It holds the inspected checkout for 24 hours, unless its known fingerprint changes or you use **Reset Keep**. A Keep from PR cleanup also stops automatic merged-worktree archiving. If a worktree operation is already in progress, retry Keep or Reset Keep after it finishes. If the checkout moved, refresh before trying again. A client refresh does not start archive work. Desktop and headless hosts check watched repositories every minute; refused checkouts wait ten minutes before another inspection. Existing allocation-age, live-session, dirty-file and merge-proof checks still apply. Automatic archive also respects live terminal and agent sessions opened in the checkout by a standby host.

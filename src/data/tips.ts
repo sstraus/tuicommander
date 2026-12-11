@@ -43,6 +43,24 @@ export const CONTEXTUAL_TIPS = {
 
 export const TIPS: Tip[] = [
 	{
+		feature: "Follow a mid-turn correction",
+		description:
+			"AI Chat shows whether a correction is queued, delivered in the active turn, or not delivered. Use Resend on an explicitly rejected correction. Stop leaves your unsent draft alone.",
+		shortcut: null,
+	},
+	{
+		feature: "Inspect screenshots in Chat",
+		description:
+			"Click or tap an inline image in a reply to inspect it. Press Escape or choose Back to return to the same reply.",
+		shortcut: null,
+	},
+	{
+		feature: "Remove merged worktrees",
+		description:
+			"On desktop, open Tools → Remove merged worktrees… to review merged checkouts before archiving the ones you select.",
+		shortcut: null,
+	},
+	{
 		feature: "Quota overview",
 		description:
 			"Click the status-bar agent badge to compare remaining quota and reported credits across detected accounts.",
@@ -99,7 +117,7 @@ export const TIPS: Tip[] = [
 	{
 		feature: "See what is waiting on you",
 		description:
-			"The sidebar Agents section lists what needs you: waiting agents, manual checks, workflow questions and pull requests. The activity bell notifies each item once. Open an entry to answer it in its source.",
+			"The sidebar Agents section lists what needs you: waiting agents, manual checks, workflow questions and pull requests. On a phone, tap Needs you to open a waiting session or workflow approval. The activity bell notifies each item once.",
 		shortcut: null,
 	},
 	{
@@ -452,7 +470,7 @@ export const TIPS: Tip[] = [
 	{
 		feature: "Launch Instruction Inspector",
 		description:
-			"Right-click a terminal and choose Inspect Launch Instructions to read captured launch sections, sources and byte sizes.",
+			"Right-click a terminal and choose Diagnostics → Inspect Launch Instructions to read captured launch sections, sources and byte sizes.",
 		shortcut: null,
 	},
 	{
@@ -510,13 +528,20 @@ export const TIPS: Tip[] = [
 	},
 	{
 		feature: "Parallel AI Chats",
-		description: "With AI Chat focused, open another tab for a separate conversation and draft in the same repository.",
+		description:
+			"Open AI Chat from the status bar (or Chat on mobile). Then open another chat tab for a separate conversation and draft in the same repository.",
 		shortcut: `${mod}+T`,
 	},
 	{
 		feature: "AI Chat Images",
 		description: "Paste an image into AI Chat, review its preview, then send it with or without text.",
 		shortcut: `${mod}+V`,
+	},
+	{
+		feature: "AI Chat Result Files",
+		description:
+			"Ask the agent to attach its report or data file to the reply, then use Open or Save as on the file card.",
+		shortcut: null,
 	},
 	{
 		feature: "Open Editor Links",

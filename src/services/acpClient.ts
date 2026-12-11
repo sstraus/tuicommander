@@ -1,3 +1,4 @@
+import type { AcpAnswerSource } from "../types/acp";
 /**
  * Everything the panel does to an ACP connection, in one place.
  *
@@ -27,6 +28,7 @@ import type {
 	AcpSessionConfigOptionValue,
 	AcpSessionId,
 	AcpStreamFrame,
+	AcpSuggestedReply,
 	EgoCompactResponse,
 } from "../types/acp";
 import { randomUuid } from "../utils/randomId";
@@ -488,6 +490,8 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 			files: { name: string; path: string }[] = [],
 			/** One submission's key; resend it to retry that submission without a second insertion. */
 			idempotencyKey: string | null = null,
+			suggestion?: AcpSuggestedReply,
+			steerTurnId?: string,
 		): Promise<string> {
 			if (images.length && !acpStore.connection(connectionId)?.capabilities?.promptImage) {
 				throw new Error("This agent does not support images.");
@@ -512,7 +516,15 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 					};
 				}),
 			];
-			return invoke<string>("acp_session_prompt", { connectionId, sessionId, prompt, viewedRepo, idempotencyKey });
+			return invoke<string>("acp_session_prompt", {
+				connectionId,
+				sessionId,
+				prompt,
+				viewedRepo,
+				idempotencyKey,
+				...(suggestion ? { suggestion } : {}),
+				...(steerTurnId ? { steerTurnId } : {}),
+			});
 		},
 
 		async cancel(connectionId: AcpConnectionId, sessionId: AcpSessionId): Promise<void> {
@@ -529,24 +541,36 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 			connectionId: AcpConnectionId,
 			requestId: AcpHostRequestId,
 			optionId: string,
+			source?: AcpAnswerSource,
 		): Promise<void> {
 			await invoke("acp_respond_permission", {
 				connectionId,
 				requestId,
 				outcome: { outcome: "selected", optionId },
+				...(source ? { source } : {}),
 			});
 		},
 
-		async cancelPermission(connectionId: AcpConnectionId, requestId: AcpHostRequestId): Promise<void> {
-			await invoke("acp_respond_permission", { connectionId, requestId, outcome: { outcome: "cancelled" } });
+		async cancelPermission(
+			connectionId: AcpConnectionId,
+			requestId: AcpHostRequestId,
+			source?: AcpAnswerSource,
+		): Promise<void> {
+			await invoke("acp_respond_permission", {
+				connectionId,
+				requestId,
+				outcome: { outcome: "cancelled" },
+				...(source ? { source } : {}),
+			});
 		},
 
 		async answerElicitation(
 			connectionId: AcpConnectionId,
 			requestId: AcpHostRequestId,
 			action: AcpElicitationAction,
+			source?: AcpAnswerSource,
 		): Promise<void> {
-			await invoke("acp_respond_elicitation", { connectionId, requestId, action });
+			await invoke("acp_respond_elicitation", { connectionId, requestId, action, ...(source ? { source } : {}) });
 		},
 
 		/** Set one of the knobs the session published, and take back the new list. */

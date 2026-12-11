@@ -11,3 +11,4 @@ pub mod terminal_grid;
 pub mod vt_log;
 
 pub mod pty_capture;
+pub mod reply_grammar;

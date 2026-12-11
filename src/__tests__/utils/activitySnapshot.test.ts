@@ -16,7 +16,6 @@ describe("activitySnapshot", () => {
 	beforeEach(async () => {
 		vi.resetModules();
 		mockInvoke.mockReset().mockResolvedValue(undefined);
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 
 		const termMod = await import("../../stores/terminals");
 		terminalsStore = termMod.terminalsStore;
@@ -141,7 +140,6 @@ describe("reconcileActivityOrder", () => {
 	let reconcileActivityOrder: typeof ReconcileFn;
 	beforeEach(async () => {
 		vi.resetModules();
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		reconcileActivityOrder = (await import("../../utils/activitySnapshot")).reconcileActivityOrder;
 	});
 

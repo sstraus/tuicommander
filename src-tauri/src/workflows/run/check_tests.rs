@@ -192,3 +192,160 @@ fn original_process_gone_refuses_a_surviving_group_and_accepts_a_gone_one() {
     std::fs::write(&record, "not a pid").unwrap();
     assert!(original_process_gone(&db, "run:script:abc").is_err());
 }
+
+// Catches: the failing check's reason is lost, output leaks supported secrets,
+// or enabling capture changes status/artifact semantics or grows receipts without a bound.
+#[cfg(unix)]
+#[test]
+fn failing_check_reason_is_retained_bounded_and_redacted_without_rerun() {
+    let repo = tempfile::tempdir().expect("repo");
+    let evidence = tempfile::tempdir().expect("invocation evidence");
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.name", "Workflow Test"],
+        vec!["config", "user.email", "workflow@example.test"],
+        vec!["commit", "-q", "--allow-empty", "-m", "initial"],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .expect("git setup")
+                .success()
+        );
+    }
+    let commit = git_output(repo.path(), &["rev-parse", "HEAD"]).unwrap();
+    let tree = git_output(repo.path(), &["rev-parse", "HEAD^{tree}"]).unwrap();
+    let ref_name = git_output(repo.path(), &["symbolic-ref", "HEAD"]).unwrap();
+    let invocation = evidence.path().join("invocations");
+    let cases = [
+        (
+            "failed",
+            "printf 'check context\\n'; printf 'AssertionError: missing checklist concept finish\\nAPI_TOKEN=fixture-secret-value\\n' >&2; exit 7",
+            7,
+        ),
+        ("passed", "printf 'verified\\n'; printf 'warning\\n' >&2", 0),
+        // Output precedes the hang, so the timeout is the behavior bound, not a setup deadline.
+        (
+            "timeout",
+            "printf 'before timeout\\n'; printf 'timeout context\\n' >&2; while :; do sleep 1; done",
+            -1,
+        ),
+        (
+            "unicode",
+            "i=0; while [ $i -lt 6000 ]; do printf '界'; i=$((i+1)); done; printf 'stderr remains separate\\n' >&2",
+            0,
+        ),
+        // The secret straddles the receipt's 16 KiB bound: redact before truncating.
+        (
+            "redaction-boundary",
+            "head -c 16380 /dev/zero | tr '\\000' x; printf 'ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ\\n'",
+            0,
+        ),
+        // Pipe readers must keep draining after 1 MiB, and must not expose partial secrets.
+        (
+            "capture-boundary",
+            "printf '%s\\n' '-----BEGIN PRIVATE KEY-----'; head -c 1100000 /dev/zero | tr '\\000' x; head -c 1100000 /dev/zero | tr '\\000' y >&2",
+            0,
+        ),
+    ];
+    for (index, (id, script, exit)) in cases.into_iter().enumerate() {
+        let script_path = evidence.path().join(format!("{id}.sh"));
+        std::fs::write(
+            &script_path,
+            format!("printf 'invoked\\n' >> \"$1\"; {script}"),
+        )
+        .unwrap();
+        let check = crate::workflows::CheckDefinition {
+            id: id.into(),
+            argv: vec![
+                "sh".into(),
+                script_path.to_string_lossy().into_owned(),
+                invocation.to_string_lossy().into_owned(),
+            ],
+            timeout_secs: if id == "timeout" { 1 } else { 10 },
+        };
+        let receipt = execute_run_check(&check, repo.path(), evidence.path(), id, false)
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        assert_eq!(receipt.exit_code, exit, "{id}");
+        assert_eq!(
+            (&receipt.commit, &receipt.tree, &receipt.ref_name),
+            (&commit, &tree, &ref_name),
+            "{id}"
+        );
+        assert_eq!(receipt.argv, check.argv, "{id}");
+        assert_eq!(
+            std::fs::read_to_string(&invocation)
+                .unwrap()
+                .lines()
+                .count(),
+            index + 1,
+            "{id}: no diagnostic rerun"
+        );
+        let diagnostics = receipt.diagnostics.as_ref().expect("captured diagnostics");
+        assert!(diagnostics.stdout.len() <= 16_384, "{id}: stdout bound");
+        assert!(diagnostics.stderr.len() <= 16_384, "{id}: stderr bound");
+        match id {
+            "failed" => {
+                assert_eq!(diagnostics.stdout, "check context\n");
+                assert_eq!(
+                    diagnostics.stderr,
+                    "AssertionError: missing checklist concept finish\nAPI_TOKEN=[REDACTED]\n"
+                );
+                assert!(!diagnostics.stdout_truncated && !diagnostics.stderr_truncated);
+            }
+            "passed" => {
+                assert_eq!(diagnostics.stdout, "verified\n");
+                assert_eq!(diagnostics.stderr, "warning\n");
+                assert!(!diagnostics.stdout_truncated && !diagnostics.stderr_truncated);
+            }
+            "timeout" => {
+                assert_eq!(diagnostics.stdout, "before timeout\n");
+                assert_eq!(diagnostics.stderr, "timeout context\n");
+            }
+            "unicode" => {
+                assert_eq!(diagnostics.stdout, "界".repeat(5461));
+                assert_eq!(diagnostics.stderr, "stderr remains separate\n");
+                assert!(diagnostics.stdout_truncated && !diagnostics.stderr_truncated);
+            }
+            "redaction-boundary" => {
+                assert_eq!(diagnostics.stdout, format!("{}[RED", "x".repeat(16380)));
+                assert!(diagnostics.stdout_truncated);
+                assert!(!diagnostics.stdout.contains("ghp_"));
+            }
+            "capture-boundary" => {
+                assert_eq!(
+                    diagnostics.stdout,
+                    "[output omitted: capture limit reached]"
+                );
+                assert_eq!(
+                    diagnostics.stderr,
+                    "[output omitted: capture limit reached]"
+                );
+                assert!(diagnostics.stdout_truncated && diagnostics.stderr_truncated);
+            }
+            _ => unreachable!(),
+        }
+        let encoded = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(encoded["diagnostics"]["stdout"], diagnostics.stdout);
+        assert_eq!(
+            encoded["diagnostics"]["stderrTruncated"],
+            diagnostics.stderr_truncated
+        );
+        assert!(!encoded.to_string().contains("fixture-secret-value"));
+        assert_eq!(
+            serde_json::from_value::<CheckReceipt>(encoded.clone()).unwrap(),
+            receipt
+        );
+        // Existing retained receipts remain readable after upgrading.
+        let mut old = encoded;
+        old.as_object_mut().unwrap().remove("diagnostics");
+        assert!(
+            serde_json::from_value::<CheckReceipt>(old)
+                .unwrap()
+                .diagnostics
+                .is_none()
+        );
+    }
+}

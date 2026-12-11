@@ -8,6 +8,7 @@ use std::time::Instant;
 #[cfg(feature = "desktop")]
 use tauri::State;
 
+use crate::error_code::ErrorCode;
 use crate::state::AppState;
 
 use crate::provider_gateway::contracts::Origin;
@@ -75,7 +76,7 @@ pub(crate) enum GqlError {
 impl GqlError {
     /// The caller-facing text; a rate limit keeps its `rate-limit:` prefix so
     /// callers can tell it from a failure.
-    fn into_message(self) -> String {
+    pub(crate) fn into_message(self) -> String {
         match self {
             GqlError::Auth(msg) | GqlError::Other(msg) => msg,
             GqlError::RateLimit { message } if message.starts_with("rate-limit:") => message,
@@ -416,33 +417,7 @@ pub(crate) async fn resolve_repo_for_rest(
     let ambient_token = state.github.token.read().clone();
     let repo_path = repo_path.to_string();
     tokio::task::spawn_blocking(move || {
-        use crate::github_account::{
-            GitHubAccountRegistry, RepoBindingStore, RepoResolution, resolve_repo_account,
-        };
-        let path = std::path::Path::new(&repo_path);
-        let registry = GitHubAccountRegistry::load();
-        let bindings = RepoBindingStore::load();
-        let resolution = resolve_repo_account(path, &registry, &bindings, Some(&default));
-
-        let (account, owner, repo) = match resolution {
-            RepoResolution::Bound {
-                account,
-                owner,
-                repo,
-            } => (account, owner, repo),
-            RepoResolution::NeedsBind(_) => {
-                return Err(
-                    "Repository matches multiple GitHub accounts or remotes — choose a binding first"
-                        .to_string(),
-                );
-            }
-            RepoResolution::NeedsAccount => {
-                return Err("No GitHub account configured for this repository".to_string());
-            }
-            RepoResolution::Unmonitored => {
-                return Err("No GitHub remote URL found for this repository".to_string());
-            }
-        };
+        let (account, owner, repo) = resolve_repo_metadata(&repo_path, &default)?;
 
         // Token: the ambient default uses the cached/rotated global token
         // (unchanged); every named account (GHE PAT or additional github.com) uses
@@ -458,6 +433,38 @@ pub(crate) async fn resolve_repo_for_rest(
     })
     .await
     .map_err(|e| format!("repo resolution task panicked: {e}"))?
+}
+
+/// Account and remote identity only; never reads token stores.
+pub(crate) fn resolve_repo_metadata(
+    repo_path: &str,
+    default: &crate::github_account::GitHubAccount,
+) -> Result<(crate::github_account::GitHubAccount, String, String), String> {
+    use crate::github_account::{
+        GitHubAccountRegistry, RepoBindingStore, RepoResolution, resolve_repo_account,
+    };
+    let path = std::path::Path::new(repo_path);
+    let registry = GitHubAccountRegistry::load();
+    let bindings = RepoBindingStore::load();
+    let resolution = resolve_repo_account(path, &registry, &bindings, Some(default));
+
+    match resolution {
+        RepoResolution::Bound {
+            account,
+            owner,
+            repo,
+        } => Ok((account, owner, repo)),
+        RepoResolution::NeedsBind(_) => Err(
+            "Repository matches multiple GitHub accounts or remotes — choose a binding first"
+                .to_string(),
+        ),
+        RepoResolution::NeedsAccount => {
+            Err("No GitHub account configured for this repository".to_string())
+        }
+        RepoResolution::Unmonitored => {
+            Err("No GitHub remote URL found for this repository".to_string())
+        }
+    }
 }
 
 /// Async wrapper around [`crate::github_auth::resolve_token_for_account`] — the
@@ -2375,8 +2382,8 @@ pub(crate) async fn get_ci_checks_impl(
     }
 }
 
-/// Marker the frontend matches (`isMergeHeadChanged`) to tell "head moved" from other merge failures.
-pub(crate) const MERGE_HEAD_CHANGED: &str = "PR head changed";
+/// Code prefix of a "head moved" merge failure (`errorCode` on the frontend).
+pub(crate) const MERGE_HEAD_CHANGED: &str = crate::error_code::ErrorCode::HeadChanged.as_str();
 
 /// REST body for the merge call: `sha` pins the merge to the head the user reviewed.
 fn merge_request_body(merge_method: &str, expected_head_sha: &str) -> serde_json::Value {
@@ -2392,7 +2399,15 @@ fn merge_failure_message(status: u16, raw: &str) -> String {
             "{MERGE_HEAD_CHANGED}: new commits were pushed after you reviewed it. Refresh and review before merging."
         );
     }
-    format!("GitHub merge failed ({status}): {raw}")
+    let message = format!("GitHub merge failed ({status}): {raw}");
+    // Codes name GitHub's own answers here, at the adapter boundary, so the UI never reads text.
+    if raw.contains("already been merged") {
+        ErrorCode::AlreadyMerged.coded(message)
+    } else if status == 405 {
+        ErrorCode::MethodNotAllowed.coded(message)
+    } else {
+        message
+    }
 }
 
 const PR_REVIEW_THREADS_QUERY: &str = r#"
@@ -2641,7 +2656,7 @@ pub(crate) async fn merge_pr_via_github(
     merge_method: String,
     expected_head_sha: String,
     state: State<'_, Arc<AppState>>,
-) -> Result<String, String> {
+) -> Result<String, crate::error_code::RpcError> {
     let state = state.inner().clone();
     merge_pr_github_impl(
         &repo_path,
@@ -2651,6 +2666,7 @@ pub(crate) async fn merge_pr_via_github(
         &state,
     )
     .await
+    .map_err(Into::into)
 }
 
 /// Get CI check details for a PR via GitHub GraphQL API (Story 060).
@@ -4065,7 +4081,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_state_label_never_claims_conflicts_while_recomputing() {
+    fn merge_readiness_never_claims_conflicts_while_recomputing() {
         // The regression: a stale CONFLICTING used to short-circuit straight to
         // the red chip, even with the status still being recomputed.
         assert_eq!(
@@ -4074,158 +4090,31 @@ mod tests {
         );
         // Once GitHub has computed it, the chip is owed.
         assert_eq!(
-            classify_merge_state(Some("CONFLICTING"), Some("DIRTY")).map(|label| label.css_class),
-            Some("conflicting".to_string())
-        );
-    }
-
-    // --- classify_merge_state tests ---
-
-    #[test]
-    fn test_classify_merge_state_conflicting_overrides_status() {
-        let result = classify_merge_state(Some("CONFLICTING"), Some("CLEAN"));
-        assert_eq!(
-            result,
-            Some(StateLabel {
-                label: "Conflicts".to_string(),
-                css_class: "conflicting".to_string()
-            })
+            classify_merge_state(Some("CONFLICTING"), Some("DIRTY")),
+            Some(MergeReadiness::Conflicts)
         );
     }
 
     #[test]
-    fn test_classify_merge_state_clean() {
-        let result = classify_merge_state(Some("MERGEABLE"), Some("CLEAN"));
-        assert_eq!(
-            result,
-            Some(StateLabel {
-                label: "Ready to merge".to_string(),
-                css_class: "clean".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn test_classify_merge_state_behind() {
-        let result = classify_merge_state(Some("MERGEABLE"), Some("BEHIND"));
-        assert_eq!(
-            result,
-            Some(StateLabel {
-                label: "Behind base".to_string(),
-                css_class: "behind".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn test_classify_merge_state_blocked() {
-        let result = classify_merge_state(Some("MERGEABLE"), Some("BLOCKED"));
-        assert_eq!(
-            result,
-            Some(StateLabel {
-                label: "Blocked".to_string(),
-                css_class: "blocked".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn test_classify_merge_state_unstable() {
-        let result = classify_merge_state(Some("MERGEABLE"), Some("UNSTABLE"));
-        assert_eq!(
-            result,
-            Some(StateLabel {
-                label: "Unstable".to_string(),
-                css_class: "blocked".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn test_classify_merge_state_draft() {
-        let result = classify_merge_state(Some("MERGEABLE"), Some("DRAFT"));
-        assert_eq!(
-            result,
-            Some(StateLabel {
-                label: "Draft".to_string(),
-                css_class: "behind".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn test_classify_merge_state_dirty() {
-        let result = classify_merge_state(Some("MERGEABLE"), Some("DIRTY"));
-        assert_eq!(
-            result,
-            Some(StateLabel {
-                label: "Conflicts".to_string(),
-                css_class: "conflicting".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn test_classify_merge_state_unknown_returns_none() {
-        assert!(classify_merge_state(Some("MERGEABLE"), Some("UNKNOWN")).is_none());
-    }
-
-    #[test]
-    fn test_classify_merge_state_has_hooks_returns_none() {
-        assert!(classify_merge_state(Some("MERGEABLE"), Some("HAS_HOOKS")).is_none());
-    }
-
-    #[test]
-    fn test_classify_merge_state_none_none_returns_none() {
-        assert!(classify_merge_state(None, None).is_none());
-    }
-
-    // --- classify_review_state tests ---
-
-    #[test]
-    fn test_classify_review_state_approved() {
-        let result = classify_review_state(Some("APPROVED"));
-        assert_eq!(
-            result,
-            Some(StateLabel {
-                label: "Approved".to_string(),
-                css_class: "approved".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn test_classify_review_state_changes_requested() {
-        let result = classify_review_state(Some("CHANGES_REQUESTED"));
-        assert_eq!(
-            result,
-            Some(StateLabel {
-                label: "Changes requested".to_string(),
-                css_class: "changes-requested".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn test_classify_review_state_review_required() {
-        let result = classify_review_state(Some("REVIEW_REQUIRED"));
-        assert_eq!(
-            result,
-            Some(StateLabel {
-                label: "Review required".to_string(),
-                css_class: "review-required".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn test_classify_review_state_none_returns_none() {
-        assert!(classify_review_state(None).is_none());
-    }
-
-    #[test]
-    fn test_classify_review_state_empty_returns_none() {
-        assert!(classify_review_state(Some("")).is_none());
+    fn classify_merge_state_maps_every_status() {
+        for (mergeable, status, expected) in [
+            ("CONFLICTING", "CLEAN", Some(MergeReadiness::Conflicts)),
+            ("MERGEABLE", "CLEAN", Some(MergeReadiness::Ready)),
+            ("MERGEABLE", "BEHIND", Some(MergeReadiness::Behind)),
+            ("MERGEABLE", "BLOCKED", Some(MergeReadiness::Blocked)),
+            ("MERGEABLE", "UNSTABLE", Some(MergeReadiness::Unstable)),
+            ("MERGEABLE", "DRAFT", Some(MergeReadiness::Draft)),
+            ("MERGEABLE", "DIRTY", Some(MergeReadiness::Conflicts)),
+            ("MERGEABLE", "UNKNOWN", None),
+            ("MERGEABLE", "HAS_HOOKS", None),
+        ] {
+            assert_eq!(
+                classify_merge_state(Some(mergeable), Some(status)),
+                expected,
+                "{mergeable}/{status}"
+            );
+        }
+        assert_eq!(classify_merge_state(None, None), None);
     }
 
     // --- parse_graphql_prs tests ---
@@ -4548,7 +4437,11 @@ mod tests {
     fn merge_other_failures_keep_status_and_message() {
         assert_eq!(
             merge_failure_message(405, "Pull Request is not mergeable"),
-            "GitHub merge failed (405): Pull Request is not mergeable"
+            "method_not_allowed: GitHub merge failed (405): Pull Request is not mergeable"
+        );
+        assert_eq!(
+            merge_failure_message(405, "Pull Request has already been merged"),
+            "already_merged: GitHub merge failed (405): Pull Request has already been merged"
         );
         // a 409 that is not a head move (e.g. merge conflict) is not "head changed"
         assert!(!merge_failure_message(409, "Merge conflict").contains(MERGE_HEAD_CHANGED));
@@ -4964,28 +4857,8 @@ mod tests {
         let result = parse_graphql_prs(&response);
         assert_eq!(result.len(), 2);
 
-        assert_eq!(
-            result[0].merge_state_label,
-            Some(StateLabel {
-                label: "Ready to merge".to_string(),
-                css_class: "clean".to_string()
-            })
-        );
-        assert_eq!(
-            result[0].review_state_label,
-            Some(StateLabel {
-                label: "Approved".to_string(),
-                css_class: "approved".to_string()
-            })
-        );
-
-        assert_eq!(
-            result[1].merge_state_label,
-            Some(StateLabel {
-                label: "Conflicts".to_string(),
-                css_class: "conflicting".to_string()
-            })
-        );
+        assert_eq!(result[0].merge_readiness, Some(MergeReadiness::Ready));
+        assert_eq!(result[1].merge_readiness, Some(MergeReadiness::Conflicts));
     }
 
     #[test]

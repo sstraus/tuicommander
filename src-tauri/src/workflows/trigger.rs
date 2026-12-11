@@ -72,9 +72,86 @@ pub(crate) struct TriggerMapping {
     pub inputs: BTreeMap<String, String>,
     pub subject: BTreeMap<String, String>,
 }
+/// Explicit owner opt-in; no wildcard actions and no Git transfer authority.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StandingGrant {
+    pub repository: String,
+    pub actions: BTreeSet<String>,
+}
+impl StandingGrant {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if super::github_trigger::repository(&self.repository)? != self.repository
+            || self.actions.is_empty()
+            || self.actions.iter().any(|action| {
+                !matches!(
+                    action.as_str(),
+                    "issue.comment"
+                        | "issue.add_label"
+                        | "issue.remove_label"
+                        | "issue.rejection_comment"
+                        | "issue.question_comment"
+                        | "issue.evidence_comment"
+                        | "issue.status_comment"
+                        | "issue.publication_status"
+                        | "issue.accepted_label"
+                        | "issue.rejection_label"
+                        | "pr.open_pr"
+                        | "pr.comment"
+                        | "pr.mark_ready"
+                        | "pr.review"
+                        | "pr.close_pr"
+                        | "pr.merge_pr"
+                )
+            })
+        {
+            return Err(
+                "standing grant requires one exact repository and named issue/PR actions".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(in crate::workflows) fn covers(
+        &self,
+        handler: &str,
+        inputs: &BTreeMap<String, Value>,
+    ) -> bool {
+        if self.validate().is_err() {
+            return false;
+        }
+        if handler == "installed.github.pull_request.review" {
+            return inputs.get("repository").and_then(Value::as_str)
+                == Some(self.repository.as_str())
+                && self.actions.contains("pr.review");
+        }
+        let Some(request) = inputs.get("request") else {
+            return false;
+        };
+        let request = if handler == "native.issue.publication" {
+            &request["publication"]
+        } else {
+            request
+        };
+        let (kind, repository) = match handler {
+            "native.issue.effect" => ("issue", &request["source"]["repository"]),
+            "native.publication.github" | "native.issue.publication" => {
+                ("pr", &request["repository"])
+            }
+            _ => return false,
+        };
+        repository.as_str() == Some(self.repository.as_str())
+            && request["action"]["type"]
+                .as_str()
+                .is_some_and(|action| self.actions.contains(&format!("{kind}.{action}")))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TriggerBindingDraft {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing_grant: Option<StandingGrant>,
     pub id: String,
     pub publication: PublicationRef,
     pub source: TriggerSource,

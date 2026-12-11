@@ -1,5 +1,5 @@
 use super::super::NativeCaller;
-use super::super::native_test_support::Fixture;
+use super::super::native_test_support::{Fixture, publish_native_fixture};
 use super::super::neutral::NeutralStartRequest;
 use super::super::neutral_execution::NeutralExecution;
 use crate::workflows::WorkflowStore;
@@ -14,17 +14,16 @@ pub(super) fn request(f: &Fixture, operation: &str, value: Value) -> NeutralStar
     let store = WorkflowStore::open().unwrap();
     let host = f.state.workflow_runtime.neutral_catalog_host().unwrap();
     let catalog = host.catalog(&template.publication.project).unwrap();
-    let handlers = host.registry().available_handlers();
-    let publication = store
-        .save_neutral_publication(
-            &template.publication.project,
-            &format!("public-{operation}"),
-            0,
-            template.publication.definition.clone(),
-            &catalog,
-            &handlers,
-        )
-        .unwrap();
+    let publication = publish_native_fixture(
+        &store,
+        host.as_ref(),
+        &catalog,
+        &template.publication.project,
+        &format!("public-{operation}"),
+        0,
+        template.publication.definition.clone(),
+    )
+    .unwrap();
     let mut request = template.run.request;
     request.publication.id = publication.id;
     request.request_id = format!("public-{operation}");

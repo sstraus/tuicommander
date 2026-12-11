@@ -2,7 +2,10 @@
 //! and the finding a known review tool encoded in its Markdown.
 //!
 //! Bot text is untrusted data. Parsing only indexes it: the full body is still
-//! rendered as Markdown, and nothing here is applied, resolved or executed.
+//! rendered as Markdown, and nothing here is applied, resolved or executed. A
+//! suggestion is written to a file only on an explicit Apply, and only while the
+//! target lines still match the review hunk (`review_suggestion.rs` refuses
+//! otherwise).
 
 mod code_scanning;
 mod codeant;
@@ -22,7 +25,7 @@ mod text;
 use serde::Serialize;
 use serde_json::Value;
 
-pub use open_threads::{MAX_LISTED_THREADS, render_open_threads};
+pub use open_threads::{MAX_LISTED_THREADS, render_open_threads, render_thread_prompt};
 
 /// Bodies above this size skip the vendor parsers (largest recorded: ~10.5 KB).
 const MAX_PARSED_BODY: usize = 64 * 1024;

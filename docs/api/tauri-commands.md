@@ -1,5 +1,7 @@
 # Tauri Commands Reference
 
+Story actions, neutral workflow actions, and GitHub merge report command errors as `{error, code?}`, matching the HTTP error body. `error` is for display; use `code` for control flow.
+
 App config reads (`GET /config` and `load_config`) can include the transient `config_recovery: { fields: string[], backup_path: string }` diagnostic after startup recovery. It names reset fields and the preserved original; it is never persisted.
 
 Planner Ideas use the same `StoryAction` envelope as plans and stories: `add_idea {text,source?}`, `list_ideas`, and `update_idea {idea_id,text}`. IPC `story_action_command`, HTTP `POST /stories/action?path=<project>` (`{action:<StoryAction>,sessionId?:string}`), CLI `tuic story`, and MCP `workflow action=story input=<StoryAction>` share the Rust owner. Add/update return `{type:"idea",value:<camelCase Idea>}`; list returns `{type:"ideas",value:[...]}`. The project sets `repoPath`; list also includes global Ideas, while update requires project ownership. Source defaults to the bound session id or `local-api`. Text is trimmed to a nonblank maximum of 16000 characters; source is nonblank with a maximum of 256. Writes use the strict locked `notes.json` owner and publish payload-free `ideas-changed` on desktop and `/events` SSE. UI `save_notes(base,config)` / `PUT /config/notes` applies per-id and per-field intent instead of replacing stale arrays. See [Ideas through the planner](../user-guide/native-stories.md#ideas-through-the-planner).
@@ -255,6 +257,8 @@ reached is an error carrying ego's own sentence, never an empty result.
 
 ## Worktree Management (`worktree.rs`)
 
+`safe_worktrees(repoPath)` previews eligible and kept worktrees. `remove_safe_worktrees(repoPath, selected)` is desktop-only and shows a native confirmation listing the selected paths. Each selection contains a `workspace_id` and checkout-bound `fingerprint` from the preview. It returns `null` on cancellation, or a report with `candidates`, `kept`, `removed`, and `failed` arrays. See [HTTP API](http-api.md#preview-safe-worktrees) for the read-only preview.
+
 | Command | Args | Returns | Description |
 |---------|------|---------|-------------|
 | `create_worktree` | `base_repo, branch_name, create_branch?, base_ref?` | `{ status: "ok", name, path, workspace_id, branch, base_repo, base_commit, instructions }` | Create a linked worktree and start warming in the background. `instructions.warm_artifacts.status` is `pending`, matching HTTP/MCP. Parent tracked changes are not carried over. |
@@ -268,16 +272,16 @@ reached is an error carrying ego's own sentence, never an empty result.
 | `checkout_remote_branch` | `repo_path, branch_name` | `()` | Check out a remote-only branch as a new local tracking branch |
 | `detect_orphan_worktrees` | `repo_path` | `Vec<String>` | Detect worktrees in detached HEAD state (branch deleted) |
 | `assess_orphan_cleanup` | `repo_path` | `Vec<{ path, safe, reason?, live_sessions? }>` | Classify every orphan for automatic removal using tracked/untracked status, branch reachability and live sessions in the checkout. The review reason also reports when no Git reference protects the detached commit, even if the checkout has local changes. |
-| `begin_orphan_cleanup` | `repo_path, paths` | `()` | Register the open Ask dialog for an agent answer. |
-| `pending_orphan_cleanup_answer` | `repo_path` | `bool?` | Read the pending answer, or `null` while unanswered. |
-| `clear_orphan_cleanup` | `repo_path` | `()` | Clear the pending answer when the dialog closes. |
+| `begin_orphan_cleanup` | `repo_path, paths` | `String` | Register the open Ask dialog and return its opaque generation. |
+| `pending_orphan_cleanup_answer` | `repo_path, generation` | `bool?` | Read the answer for this generation, or `null` while unanswered. A missing or replaced review returns an error. |
+| `clear_orphan_cleanup` | `repo_path, generation, kept` | `()` | Clear the reviewed generation for removal, or persist Keep before settling it. A failed Keep returns an error. |
 | `resolve_worktree_diagnostic_cmd` | `repo_path, worktree_path, action` | `()` | Fix one unavailable-registration sidebar diagnostic. `action=repair` runs `git worktree repair <path>` from the main checkout for a present checkout whose `.git` pointer is dead; `action=prune` drops the registration of a deleted folder (never deletes files). The path must be a current `missing` diagnostic. |
 | `resolve_detached_worktree_cmd` | `repo_path, worktree_path, action, branch?, allow_unreferenced_head?` | `{ outcome: "reattached" \| "removed" \| "head_not_on_any_ref", head? }` | Act on one detached sidebar checkout. `reattach` creates `branch` there and checks it out. `remove` runs `git worktree remove` without force; with `branch` it first saves HEAD in that branch, otherwise it removes nothing and returns `head_not_on_any_ref` when no ref contains HEAD, unless `allow_unreferenced_head`. The path must be a current detached checkout. |
 | `remove_orphan_worktree` | `repo_path, worktree_path, safe_only?, confirmed_sessions?, expected_fingerprint?` | `()` | Remove a registered detached orphan by filesystem path. A dirty checkout requires the fingerprint from the confirmed assessment. With `safe_only`, recheck clean status, branch reachability and live sessions immediately before removal. Without it, refuse when a live session in the checkout is not in `confirmed_sessions` (the session ids the user saw). |
 | `switch_branch` | `repo_path, branch_name` | `()` | Switch main worktree to a different branch (with dirty-state and process checks) |
 | `merge_and_archive_worktree` | `repo_path, branch_name, workspace_id, target_branch, after_merge, force?, expected_fingerprint?` | `MergeArchiveResult` | Merge worktree branch into base and archive or delete. A pre-flight counts commits and checks the exact checkout. For `archive` or `delete`, an unverified or dirty checkout or one with a live session returns `action: "needs_confirmation"` **before merging**. Re-call with `force: true` and the confirmed lifecycle `expected_fingerprint` to proceed; a changed fingerprint aborts. A locked checkout is not archived. If conflict cleanup abort fails, the error includes the manual abort command. |
 | `finalize_merged_worktree` | `repo_path, workspace_id, action, force?, expected_fingerprint?` | `MergeArchiveResult` | Clean up after a completed merge, or explicitly archive a reviewed workspace without merging (`action: "archive"`, `force: true`, confirmed fingerprint). Uses the same lifecycle review as one-click cleanup and also requires merged commit status before automatic cleanup. Without `force`, a dirty, unverified, or live checkout returns `action: "needs_confirmation"` (`merged: true` — only cleanup stopped). Force requires the confirmed lifecycle `expected_fingerprint` and rejects changed state. A lock stops archiving. Delete may include `branch_delete_warning` if safe branch deletion kept the branch. |
-| `get_workspace_lifecycle` | `repo_path, workspace_id` | `{ archive_checklist, dirty_files, untracked_files, copied_files, live_sessions, warnings, missing_checkout, dirty_fingerprint?, submodule_unpushed_commits, commit_status, removal_safety, error? }` | Fresh workspace-id-addressed removal preflight. `copied_files` lists paths and copy classifications; legacy untracked files are explicitly uncertain. `archive_checklist` supplies `checks: [{ passed, label }]`, `can_delete`, `archive_explanation`, and `delete_explanation`; Delete recomputes this verdict before mutation. `missing_checkout: true` identifies a registered checkout whose directory is gone; it has no dirty fingerprint and requires force confirmation. `dirty_files` counts files a removal discards (`null` when unavailable — not `0`); `commit_status` is `unmerged`, `in_sync`, `merged`, or `unknown`; `removal_safety` is `safe`, `requires_force`, or `unknown`. Unknown never authorizes removal. HTTP twin: `GET /worktrees/lifecycle`. |
+| `get_workspace_lifecycle` | `repo_path, workspace_id` | `{ archive_checklist, dirty_files, untracked_files, copied_files, live_sessions, warnings, missing_checkout, dirty_fingerprint?, submodule_unpushed_commits, commit_status, removal_safety, error? }` | Fresh workspace-id-addressed removal preflight. `copied_files` lists paths and copy classifications; legacy untracked files are explicitly uncertain. `archive_checklist` supplies `checks: [{ passed, label }]`, `can_delete`, `archive_explanation`, and `delete_explanation`; Delete recomputes this verdict before mutation. `missing_checkout: true` identifies a registered checkout whose directory is gone; it has no dirty fingerprint and requires force confirmation. `dirty_files` counts files a removal discards (`null` when unavailable — not `0`); `commit_status` is `unmerged`, `in_sync`, `merged`, or `unknown`; `removal_safety` is `safe`, `requires_force`, or `unknown`. Unknown never authorizes removal. `cleanup_decision` can include a temporary `archive-refused` reason and detail from the scheduler; it is not a saved Keep. HTTP twin: `GET /worktrees/lifecycle`. |
 | `list_base_ref_options` | `repo_path` | `Vec<String>` | List valid base refs for worktree creation |
 | `run_setup_script` | `script, cwd` | `JSON` | Run a setup script through `sh -c` / `cmd /C` in `cwd`; returns exit code and captured output |
 | `generate_clone_branch_name_cmd` | `base_name, existing_names` | `String` | Generate hybrid branch name for clone worktree |
@@ -790,7 +794,7 @@ can choose what the host runs.
 | `acp_session_delete` | `connectionId, sessionId` | `()` | `session/delete` — the session is gone for good |
 | `acp_session_close` | `connectionId, sessionId` | `()` | Detach without deleting |
 | `acp_session_set_viewed_repo` | `connectionId, sessionId, viewedRepo?` | `()` | Update or clear the attached chat's effective repository hint for spoken prompts; no prompt is submitted and cwd is unchanged |
-| `acp_session_prompt` | `connectionId, sessionId, prompt, viewedRepo?` | `AcpTurnId` | Start a turn or accept it into the server-owned FIFO when one is running. `viewedRepo` is sent as `_meta.tuicommander/viewedRepo`, a hint for that turn only |
+| `acp_session_prompt` | `connectionId, sessionId, prompt, viewedRepo?, idempotencyKey?, suggestion?, steerTurnId?` | `AcpTurnId` | Start a turn or accept it into the server-owned FIFO when one is running. With `steerTurnId`, cancel only that running turn and submit one replacement after cancelled settlement. `viewedRepo` is sent as `_meta.tuicommander/viewedRepo`, a hint for that turn only |
 | `acp_message_action` | `connectionId, sessionId, request: { messageId, text, action }` | `{ turnId, reactions }` | Send a conversational reaction addition/removal or comment about an exact native message through the original prompt queue. Not evaluation or authorization; offline refusal leaves marks unchanged |
 | `acp_message_reactions` | `sessionId` | `Record<string, string[]>` | Read backend-persisted accepted marks keyed by native message ID; browser parity: `GET /acp/chat/:sessionId/reactions` |
 | `acp_session_cancel` | `connectionId, sessionId` | `()` | Cancel the running turn |
@@ -801,8 +805,8 @@ can choose what the host runs.
 | `acp_turn_resume` | `connectionId, sessionId, requestId` | `EgoHoldResponse` | `_it.straus.ego/resume` |
 | `acp_session_compact` | `connectionId, sessionId, requestId` | `EgoCompactResponse` | `_it.straus.ego/compact`. A `durability_uncertain` publication is never retry-safe |
 | `acp_pending_interactions` | `connectionId` | `Vec<AcpPendingInteraction>` | Questions the agent is waiting on, for a client that was not listening when they were asked |
-| `acp_respond_permission` | `connectionId, requestId, outcome` | `AcpInteractionSettlement` | Answer a `session/request_permission` |
-| `acp_respond_elicitation` | `connectionId, requestId, action` | `AcpInteractionSettlement` | Answer a `session/create_elicitation` |
+| `acp_respond_permission` | `connectionId, requestId, outcome, source?` | `AcpInteractionSettlement` | Answer a `session/request_permission` |
+| `acp_respond_elicitation` | `connectionId, requestId, action, source?` | `AcpInteractionSettlement` | Answer a `session/create_elicitation` |
 | `acp_one_shot_prepare` | — | `String` | Reserve a single-use owned cancellation handle; unused handles expire after 301s |
 | `acp_one_shot_cancel` | `requestId` | `bool` | Cancel only the reserved/active one-shot handle; false means it already settled, expired or was cancelled |
 | `story_generate_draft` | `project, request, requestId` | `StoryDraft` | Consume a prepared handle, run the existing isolated one-shot and validate an unsaved draft; never persists |
@@ -935,6 +939,8 @@ and application error messages match HTTP. See the HTTP Automations action table
 for every field and reply. Blocking storage/schedule work runs off the main
 thread. Run Now executes only on the addressed backend; Once and cron definitions both run.
 
+List rows include up to two `upcoming_run_ms` timestamps and a compact `last_run` receipt, with the same shape as HTTP.
+
 `automation_action` also accepts `{input:{action:"run",id:"<run id>"}}` to fetch a canonical saved run for notification navigation. Native automation click targets are `{kind:"automation",id:"<run id>"}` on macOS.
 Design Mode v2: `start_design_mode(sessionId, browser?: "edge" | "chrome", url?: string)` opens the dedicated browser profile and installs its native host. HTTP `POST /design-mode/start` accepts the identical camelCase body. Stop/status and the terminal badge retain their existing shapes. The browser opens on the backend host.
 
@@ -947,13 +953,18 @@ the prepared launch prompt, counting escaped stdout bytes before framing/marker.
 
 ### PR line review commands
 
-- `get_pr_line_threads(repoPath, prNumber, after?)`: `{headSha, threads, hasNextPage, endCursor}`. Threads retain GitHub `line`, `originalLine`, `diffSide`, `isOutdated`, `isResolved`, and `comments` connection; every comment author carries `bot` (from the GraphQL actor type), and each thread carries a nullable `finding` parsed from its first comment by `tuic_git::review_bots` (`tool`, `title`, `severity`, `severityLabel`, `category`, `suggestion`, `agentPrompt`, `addressedIn`, `externalId`; untrusted text).
+- `get_pr_line_threads(repoPath, prNumber, after?)`: `{headSha, threads, hasNextPage, endCursor}`. Threads retain GitHub `line`, `startLine`, `originalLine`, `diffSide`, `diffHunk` (hunk of the first comment, ending at the commented line; null without one), `isOutdated`, `isResolved`, and `comments` connection; every comment author carries `bot` (from the GraphQL actor type), and each thread carries a nullable `finding` parsed from its first comment by `tuic_git::review_bots` (`tool`, `title`, `severity`, `severityLabel`, `category`, `suggestion`, `agentPrompt`, `addressedIn`, `externalId`; untrusted text).
 - `get_pr_open_threads(repoPath, prNumber)`: the `{pr_open_threads}` smart-prompt variable. A string: a preface, then a fenced untrusted block with one line per unresolved, non-outdated thread (`- path:line · tool · severity · title · url`, most severe first, at most 30 plus `+N more open threads not listed`). Each value is flattened to one line without control characters, and the fence is longer than any backtick run in the data.
 - `get_pr_thread_comments(repoPath, threadId, after?)`: GitHub comments connection.
 - `set_pr_thread_resolved(repoPath, threadId, resolved)`: confirmed thread.
 - `reply_pr_thread(repoPath, threadId, body)`: posted comment.
+- `apply_review_suggestion(edit)`: writes a review suggestion to `edit.root/edit.path`, lines `startLine..=endLine`, only when those lines still equal `edit.expected` or, without it, the new-side lines of `edit.diffHunk`; otherwise refuses with the reason and leaves the file unchanged. Paths that leave the checkout are refused. Returns `{path, startLine, endLine, previous, applied}`; undo is the same call with `expected: applied` and `replacement: previous.join("\n")`.
+- `pr_conversation_view(comments)`: parses top-level PR comments (`{id, login, bot, body, createdAt, url}`) into `{bots, commands, addressed, replies}`: the commands bots advertise in their own comments (inline code starting with `@<bot>` or `/word`), the comments that addressed a bot, and each bot reply linked to the command it answers (`matched: quote|order`, `asks`). Parsing only; nothing runs.
+- `toggle_pr_comment_checkbox(toggle)`: flips one task checkbox (`[ ]`↔`[x]`, line `toggle.line`, 0-based) in a top-level PR comment through the provider gateway. Re-reads the comment and refuses when its body differs from `toggle.expectedBody` or GitHub reports `viewerCanUpdate: false`. Returns the written body.
+- `pr_thread_agent_prompt(thread)`: one thread (`get_pr_line_threads` shape) as fenced, untrusted prompt text: thread line, suggestion, tool prompt and replies.
 - `visit_work_item(itemUrl, commentCount)`: records a visit of an issue or PR panel and returns `{count, sinceMs}`, the comments added since the previous visit and its time (`0`, `null` on a first visit). Stored in `work_item_visits` of `tuic.sqlite3`.
-- `timeline_list(query?)`: the bell timeline, `{events}` newest first. `query` is `{repoPath?, category?, query?, limit?}` (`category` is `agents`, `workflows`, `git`, `plugins` or `system`; default limit 200, max 500). Each event is `{id, tsMs, category, kind, title, text, detail?, repoPath?, link?: {kind, target}, run?: {done, total, step}, runId?}`. Merges `timeline_events` with blocked/delegated progress entries and the workflow run summaries, so a running run carries live step progress. HTTP: `POST /timeline/list`.
+- `timeline_list(query?)`: the bell timeline, `{events, pendingErrors}` with newest entries first. `query` is `{repoPath?, category?, query?, limit?, badgeOnly?}` (`category` is `agents`, `workflows`, `git`, `plugins` or `system`; default limit 200, max 500). Each event is `{id, tsMs, category, kind, title, text, detail?, repoPath?, link?: {kind, target}, run?: {done, total, step}, runId?}`. Merges `timeline_events` with blocked/delegated progress entries and the workflow run summaries, so a running run carries live step progress. Worker rows are attributed by durable launch session, and worker done reports appear without waiting for cycle completion. `pendingErrors` is the global unacknowledged `system-error` count for the backend; `badgeOnly` returns it with an empty `events` array. HTTP: `POST /timeline/list`.
+- `timeline_acknowledge(id)`: clears one system error badge without removing its row. Repeating the operation is harmless. HTTP: `POST /timeline/acknowledge`.
 - `timeline_record(event)`: records a history row a client observed (plugin messages, worktree and git notices, retained toasts): `{category, kind, title, text, detail?, repoPath?, link?, dedupKey?}`; returns the row id. `dedupKey` is derived from the event, never the clock or the client, so every client that sees it leaves one row (insert-or-ignore on a unique index); a repeat returns the existing id. Agent completions and PR transitions are recorded by the backend, never by a client: completions with the completion receipt (the agent's latest `done` text of the cycle), PR rows where the poller detects the transition. HTTP: `POST /timeline/record`.
 - `submit_pr_draft_review(repoPath, prNumber, draft)`: posted review. Draft `{headSha, body, event, comments}` accepts COMMENT, APPROVE, REQUEST_CHANGES; request changes needs a body. Inline comments retain path/line/side/body.
 
@@ -1178,7 +1189,7 @@ Managed agent inventories expose the same `stalled` flag across transports. [Sil
 
 ### Waiting items and agent health
 
-`boss_attention() -> { items, health, warnings }` reads the items that wait on the user (manual checks, unanswered workflow questions and unread reports with their typed report reference) and agent health. The HTTP twin is `GET /agents/attention`; both offload the shared read-only Rust projection to `spawn_blocking`. `boss-attention-changed` carries `{}` and invalidates the projection on desktop and SSE. No answer, report acknowledgement or digest-link parsing is performed.
+`boss_attention() -> { items, health, warnings, fabbrica }` reads the shared waiting-item and agent-health projection. Manual checks from another host carry an owner-qualified ID and a `connectionId` for routing to its story. Its HTTP twin is `GET /agents/attention`. `boss-attention-changed` invalidates the projection on desktop and SSE.
 
 ### Native update installation
 
@@ -1238,6 +1249,11 @@ open, non-archived stories across all non-archived plans through the selected
 backend project projection. It returns no story content; unavailable or changed
 backends fail without native or filesystem fallback.
 
+Native verification receipts returned by `workflow_neutral_action` include optional
+`diagnostics: {stdout, stderr, stdoutTruncated, stderrTruncated}`. The bounded,
+redacted output comes from the original check and stays bound to its commit/tree.
+HTTP returns the same receipt. See [check diagnostics and retention](../backend/workflows.md#native-correction-observations).
+
 `workflow_neutral_action` also accepts `save_script` to capture an immutable script activity from text or a repository file; see the [shared action contract](../backend/workflows.md#register-a-script-source).
 
 `workflow_neutral_action` accepts `list_runs {}` for project run discovery and
@@ -1247,7 +1263,7 @@ graph, node states and pending approvals. The HTTP equivalent remains
 
 ### Backend cleanup policy commands
 
-- `workspace_cleanup_keep(repo_path, workspace_id, kept?) -> boolean`: read a shared checkout Keep lease; `kept: true` records a fingerprint-bound 24-hour Keep, and `false` resets it. HTTP: `POST /worktrees/cleanup-keep` with the same camelCase arguments.
+- `workspace_cleanup_keep(repo_path, workspace_id, kept?) -> boolean`: read a shared checkout Keep lease; `kept: true` records a fingerprint-bound 24-hour Keep, and `false` resets it. A write can fail if the checkout moved or a competing worktree operation is in progress. HTTP: `POST /worktrees/cleanup-keep` with the same camelCase arguments.
 - `post_merge_cleanup(request) -> StepReport[]`: `request` has `repoPath`, `workspaceId`, `branchName`, `baseBranch`, `steps` (`worktree`, `switch`, `pull`, `delete-local`, `delete-remote`), `keepWorktree`, `isCrossRepository`, `worktreeAction?`, `worktreeDirty`, `worktreeFingerprint?`, and `unstash`. Dirty worktree confirmation requires the inspected fingerprint. Reports contain `{ id, error: string | null, note: string | null }`; execution stops after the first error. HTTP: `POST /worktrees/post-merge-cleanup` uses the request object directly as its body.
 
-Repository structure includes `cleanup_keeps`, keyed by workspace id. Lifecycle preflight includes `cleanup_decision: { eligible, reason, detail }`; clients display this verdict rather than deriving cleanup eligibility. `delete_local_branch` accepts `automatic?: boolean`; automatic calls recheck the backend Keep immediately before deletion. Manual removal remains a separate explicit action.
+Repository structure includes `cleanup_keeps` and, when present, temporary `archive_refusals`, keyed by workspace id. Lifecycle preflight includes `cleanup_decision: { eligible, reason, detail }`; clients display this verdict rather than deriving cleanup eligibility. `delete_local_branch` accepts `automatic?: boolean`; automatic calls recheck the backend Keep immediately before deletion. Manual removal remains a separate explicit action.

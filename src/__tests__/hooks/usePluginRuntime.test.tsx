@@ -48,7 +48,7 @@ it("runtime delivers branch shell and awaiting transitions", () => {
 
 	repositoriesStore.setWorkspace(path, "main", { branchName: "renamed" });
 	terminalsStore.update(terminalId, { shellState: "busy" });
-	terminalsStore.update(terminalId, { awaitingInput: "question" });
+	terminalsStore.update(terminalId, { awaitingInput: "question", sessionActivity: "question" });
 
 	expect(events).toEqual([
 		{ type: "branch-changed", sessionId: null, terminalId: "", detail: "renamed" },
@@ -58,7 +58,7 @@ it("runtime delivers branch shell and awaiting transitions", () => {
 	events.length = 0;
 	terminalsStore.update(terminalId, { shellState: "busy", name: "Renamed" });
 	expect(events).toEqual([]);
-	terminalsStore.update(terminalId, { awaitingInput: null, shellState: "idle" });
+	terminalsStore.update(terminalId, { awaitingInput: null, sessionActivity: "idle", shellState: "idle" });
 	expect(events.map((event) => event.type)).toEqual(["shell-state-changed", "awaiting-input-changed"]);
 	expect(events[1].detail).toBeUndefined();
 	unmount();
@@ -101,20 +101,30 @@ it("session teardown does not swallow the exited shell-state transition", () => 
 	// A new session is an initial snapshot, not a change in the exited session.
 	terminalsStore.update(terminalId, { sessionId: "replacement-session", shellState: "idle" });
 	expect(events).toEqual([]);
-	terminalsStore.update(terminalId, { shellState: "busy", awaitingInput: "question" });
+	terminalsStore.update(terminalId, { shellState: "busy", awaitingInput: "question", sessionActivity: "question" });
 	expect(events).toEqual([
 		{ type: "shell-state-changed", sessionId: "replacement-session", terminalId, detail: "busy" },
 		{ type: "awaiting-input-changed", sessionId: "replacement-session", terminalId, detail: "question" },
 	]);
 	events.length = 0;
-	terminalsStore.update(terminalId, { sessionId: null, shellState: "exited", awaitingInput: null });
+	terminalsStore.update(terminalId, {
+		sessionId: null,
+		shellState: "exited",
+		awaitingInput: null,
+		sessionActivity: "idle",
+	});
 	expect(events).toEqual([
 		{ type: "shell-state-changed", sessionId: "replacement-session", terminalId, detail: "exited" },
 		{ type: "awaiting-input-changed", sessionId: "replacement-session", terminalId, detail: undefined },
 	]);
 	events.length = 0;
 	terminalsStore.update(terminalId, { sessionId: "second-session", shellState: "idle" });
-	terminalsStore.update(terminalId, { sessionId: "third-session", shellState: "busy", awaitingInput: "question" });
+	terminalsStore.update(terminalId, {
+		sessionId: "third-session",
+		shellState: "busy",
+		awaitingInput: "question",
+		sessionActivity: "question",
+	});
 	expect(events).toEqual([]);
 	unmount();
 	terminalsStore.remove(terminalId);

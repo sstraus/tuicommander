@@ -9,6 +9,11 @@ lower version with `unsupported_protocol` before anything else is sent.
 AI Chat uses this backend through `acp_*` Tauri commands and, identically,
 through `/acp` HTTP routes.
 
+An urgent local owner mail send may cancel the current ACP turn and submit a
+replacement after the agent confirms cancellation. The actor admits that prompt
+only if the cancelled turn is still the latest turn of the idle attachment.
+Inbox delivery alone does not interrupt an ACP turn.
+
 ## Layout
 
 | File | What lives there |
@@ -161,7 +166,7 @@ that asked deserves to be told why, not just that the connection is gone.
 A turn ends only when the agent reports `state_update` `idle`. The answer to
 `session/prompt` names the message the agent inserted (`messageId`) and nothing
 more: it is journaled as `promptAccepted` and never settles the turn, because v2
-does not order it against the updates. An `idle` settles the turn when the turn
+does not order it against the updates. Its optional `duringTurn: true` means a non-starter was acknowledged while its dispatch turn was still active. The transcript matches the badge to the agent echo by session and message ID; the acknowledgement is not proof of model processing. An `idle` settles the turn when the turn
 has shown it is the agent's — the agent reported it was working, or it inserted
 the prompt that opened the turn. An earlier `idle` (a repeated snapshot from
 before the prompt) is held until the insertion arrives, and settles the turn
@@ -169,10 +174,19 @@ only if it names a stop reason.
 
 - `requires_action` shows the chat as waiting on a person; `running`, `unknown`
   and any state a later protocol adds count as busy, never as idle.
-- A prompt typed while a turn runs is sent at once. ego inserts it at the running
-  turn's next safe boundary, so the client keeps no prompt queue and sends no
-  steering request (ego serves `_it.straus.ego/steer` on v1 only). The prompt is
-  journaled under the running turn; there is no second `turnStarted`.
+- Ordinary ACP v2 prompts sent while a turn runs use the agent-owned boundary
+  handling; TUIC keeps no client prompt queue. The composer **Steer** action
+  instead includes the displayed `steerTurnId` on `acp_session_prompt` / HTTP
+  `POST .../prompt`. The Rust manager reuses the owner interrupt operation:
+  cancel only that running turn, wait for its cancelled settlement, then submit
+  exactly one replacement with the original content, context and idempotency key.
+  HTTP steering requires a loopback owner; off-host callers cannot cancel and
+  replace a turn, even when authenticated. Ordinary prompt admission is unchanged.
+  Resend after a refused replacement keeps its payload and idempotency key but
+  submits without cancelling the already-settled turn again.
+  A stale turn id is refused, never retargeted to a successor; another turn
+  starting before replacement also refuses it. This uses standard v2 cancel and
+  prompt messages, not the v1-only steering extension.
 - Every submission carries an `idempotencyKey`. A fresh UUID is minted per
   submission; a caller retrying one submission passes the key it used
   (`idempotencyKey` on `acp_session_prompt` and `POST .../prompt`), and ego

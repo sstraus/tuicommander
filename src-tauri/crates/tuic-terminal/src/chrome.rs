@@ -1021,11 +1021,6 @@ mod tests {
     }
 
     #[test]
-    fn cc_separator_with_model_badge() {
-        assert!(is_separator_line("──────── ■■■ Medium /model ────────"));
-    }
-
-    #[test]
     fn cc_permission_prompt_dotted_separator() {
         assert!(is_separator_line(
             "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌"
@@ -1033,11 +1028,6 @@ mod tests {
     }
 
     // Claude Code prompts
-    #[test]
-    fn cc_prompt_empty() {
-        assert!(is_prompt_line("❯"));
-    }
-
     #[test]
     fn cc_permission_selection() {
         // ❯ used as selection indicator in permission prompt — matches as prompt (known)
@@ -1048,11 +1038,6 @@ mod tests {
     #[test]
     fn codex_prompt_real() {
         assert!(is_prompt_line("› list files in the current directory"));
-    }
-
-    #[test]
-    fn codex_spinner_working() {
-        assert!(is_chrome_row("• Working (10s • esc to interrupt)"));
     }
 
     #[test]

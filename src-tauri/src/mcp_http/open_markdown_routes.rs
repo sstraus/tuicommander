@@ -1,15 +1,16 @@
+use super::guards::CallerAuthority;
 use crate::{
     AppState,
     open_markdown_tabs::{self, DesktopMarkdownTab},
 };
 use axum::{
     Json,
-    extract::{ConnectInfo, Query, State},
+    extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
-use std::{net::SocketAddr, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Deserialize)]
 pub(super) struct ListQuery {
@@ -40,10 +41,10 @@ pub(super) async fn get_tabs(
 /// Publication is a local desktop operation; remote clients can only read the scoped list.
 pub(super) async fn put_tabs(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    caller: CallerAuthority,
     Json(body): Json<PublishBody>,
 ) -> Response {
-    if let Err(error) = super::guards::localhost_only(&addr) {
+    if let Err(error) = caller.require_loopback() {
         return error.into_response();
     }
     super::json_result(open_markdown_tabs::publish(&state, body.tabs))
@@ -52,7 +53,9 @@ pub(super) async fn put_tabs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::extract::ConnectInfo;
     use axum::{body::Body, http::Request};
+    use std::net::SocketAddr;
     use tower::ServiceExt;
 
     // Catches: a remote client replacing the authoritative desktop snapshot via the publication twin.
@@ -61,7 +64,7 @@ mod tests {
         let state = super::super::tests::test_state();
         let response = put_tabs(
             State(state),
-            ConnectInfo("100.64.0.2:443".parse().unwrap()),
+            CallerAuthority::from("100.64.0.2:443".parse::<std::net::SocketAddr>().unwrap()),
             Json(PublishBody { tabs: vec![] }),
         )
         .await;

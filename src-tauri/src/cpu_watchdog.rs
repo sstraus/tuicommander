@@ -191,8 +191,8 @@ fn child_process_summary() -> String {
 /// The spike trigger uses `getrusage(RUSAGE_SELF)`, which by design excludes
 /// children (it watches TUIC's own runaway loops, not legitimate `cargo`/agent
 /// load). So this is the only place child CPU surfaces during a diagnostic
-/// session that ISN'T already a TUIC-process spike. `%cpu` from `ps` is the
-/// process-lifetime average, not instantaneous — good enough for visibility.
+/// session that is not already a TUIC-process spike. `%cpu` from `ps` is an
+/// averaged estimate; it cannot establish the size or timing of a short spike.
 fn child_cpu_summary() -> String {
     let pid = std::process::id();
     let output = std::process::Command::new("sh")

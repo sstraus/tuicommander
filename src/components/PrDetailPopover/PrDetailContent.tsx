@@ -15,7 +15,13 @@ import { getCiClass, getCiIcon } from "../../utils/ciDisplay";
 import { handleOpenUrl } from "../../utils/openUrl";
 import { prNextAction } from "../../utils/prNextAction";
 import { prContextVariables } from "../../utils/promptContext";
-import { PR_READINESS_LABELS, PR_READINESS_SEVERITY, prReadinessOf } from "../../utils/prReadiness";
+import {
+	MERGE_READINESS_CHIPS,
+	PR_READINESS_LABELS,
+	PR_READINESS_SEVERITY,
+	prReadinessOf,
+	REVIEW_DECISION_CHIPS,
+} from "../../utils/prReadiness";
 import { stripAnsi } from "../../utils/stripAnsi";
 import { relativeTime } from "../../utils/time";
 import { PrReviewWorkflowAction } from "../PrReviewWorkflow/PrReviewWorkflowAction";
@@ -28,13 +34,14 @@ import {
 	descriptionSummary,
 	PreviewComments,
 	PreviewDescription,
+	type WorkItemPreview,
 } from "../shared/WorkItemPreview";
 import { Button } from "../ui/Button";
 import { PanelSection } from "../ui/PanelSection";
 import { PrActionButtons } from "./PrActionButtons";
 import s from "./PrDetailPopover.module.css";
 
-/** Map backend merge state CSS class strings to module classes */
+/** Map chip tones to module classes */
 const MERGE_STATE_CLASSES: Record<string, string> = {
 	clean: s.clean,
 	behind: s.behind,
@@ -42,7 +49,7 @@ const MERGE_STATE_CLASSES: Record<string, string> = {
 	conflicting: s.conflicting,
 };
 
-/** Map backend review state CSS class strings to module classes */
+/** Map review chip tones to module classes */
 const REVIEW_STATE_CLASSES: Record<string, string> = {
 	approved: s.approved,
 	"changes-requested": s.changesRequested,
@@ -83,11 +90,17 @@ export interface PrDetailContentProps {
 	mergeLabel?: string;
 	/** Extra content rendered after CI checks (e.g. action buttons) */
 	children?: JSX.Element;
+	/** Description and comments of the PR, when the caller already reads them (the PR tab). */
+	preview?: WorkItemPreview;
+	/** Sections rendered first, in place of the built-in unresolved Threads section (the PR tab thread list). */
+	leadSections?: JSX.Element;
 }
 
 /** Shared PR detail body: status pills, labels, merge direction, timestamps, meta, CI, checks, and Open on GitHub link.
  *  Used by both PrDetailPopover (floating) and the remote-only PR accordion (inline). */
 export const PrDetailContent: Component<PrDetailContentProps> = (props) => {
+	// Checked once by key: reading the JSX prop would build its elements.
+	const hasLeadSections = "leadSections" in props;
 	const openConversation = () => {
 		const url = prData()?.url;
 		if (!url) return;
@@ -191,13 +204,14 @@ export const PrDetailContent: Component<PrDetailContentProps> = (props) => {
 
 	const mergeState = () => {
 		if (isTerminalState()) return null;
-		const label = prData()?.merge_state_label;
+		const readinessKey = prData()?.merge_readiness;
+		const label = readinessKey ? MERGE_READINESS_CHIPS[readinessKey] : null;
 		if (!label) return null;
 		// GitHub's CLEAN knows nothing of unresolved threads or running checks: while the shared
 		// verdict names a blocker, "Ready to merge" would contradict the chip beside it.
 		const kind = readiness();
 		if (
-			label.css_class === "clean" &&
+			label.tone === "clean" &&
 			kind &&
 			PR_READINESS_SEVERITY[kind] !== "ok" &&
 			PR_READINESS_SEVERITY[kind] !== "muted"
@@ -205,14 +219,14 @@ export const PrDetailContent: Component<PrDetailContentProps> = (props) => {
 			return null;
 		// The readiness chip already names it ("Conflicts" twice reads as two problems).
 		if (kind && label.label === PR_READINESS_LABELS[kind]) return null;
-		return { label: label.label, cssClass: label.css_class };
+		return { label: label.label, cssClass: label.tone };
 	};
 
 	const reviewState = () => {
 		if (isTerminalState()) return null;
-		const label = prData()?.review_state_label;
+		const label = REVIEW_DECISION_CHIPS[prData()?.review_decision ?? ""];
 		if (!label) return null;
-		return { label: label.label, cssClass: label.css_class };
+		return { label: label.label, cssClass: label.tone };
 	};
 
 	const readiness = () => {
@@ -225,7 +239,11 @@ export const PrDetailContent: Component<PrDetailContentProps> = (props) => {
 	const [threadSplit] = createResource(
 		() => {
 			const pr = prData();
-			return pr && (pr.unresolved_threads > 0 || pr.unresolved_threads_truncated) && !isTerminalState()
+			// The PR tab reads the full threads itself; the split only feeds the built-in section summary.
+			return !hasLeadSections &&
+				pr &&
+				(pr.unresolved_threads > 0 || pr.unresolved_threads_truncated) &&
+				!isTerminalState()
 				? { path: props.repoPath, prNumber: pr.number, unresolved: pr.unresolved_threads }
 				: null;
 		},
@@ -269,7 +287,7 @@ export const PrDetailContent: Component<PrDetailContentProps> = (props) => {
 		const pr = prData();
 		return !!pr && (pr.unresolved_threads > 0 || pr.unresolved_threads_truncated);
 	};
-	const preview = createWorkItemPreview(() => prData()?.url || undefined);
+	const preview = props.preview ?? createWorkItemPreview(() => prData()?.url || undefined);
 	// Loaded with the panel so the Description summary can show its length (ui-v3 reference).
 	preview.load();
 
@@ -585,6 +603,7 @@ export const PrDetailContent: Component<PrDetailContentProps> = (props) => {
 					{props.children}
 
 					{/* Accordion sections: fixed order, one auto-opens by state */}
+					{props.leadSections}
 					<PanelSection
 						title={t("prDetail.description", "Description")}
 						summary={descriptionSummary(preview)}
@@ -638,32 +657,34 @@ export const PrDetailContent: Component<PrDetailContentProps> = (props) => {
 						</PanelSection>
 					</Show>
 
-					<PanelSection
-						title={t("prDetail.threads", "Threads")}
-						summary={
-							threadSplit()
-								? t("prDetail.unresolvedSplit", "{human} human, {bot} bot, {ego} ego unresolved threads", {
-										human: String(threadSplit()?.human),
-										bot: String(threadSplit()?.bot),
-										ego: String(threadSplit()?.ego),
-									})
-								: hasOpenThreads()
-									? t("prDetail.threadsOpen", "{count} open", {
-											count: `${pr().unresolved_threads}${pr().unresolved_threads_truncated ? "+" : ""}`,
+					<Show when={!hasLeadSections}>
+						<PanelSection
+							title={t("prDetail.threads", "Threads")}
+							summary={
+								threadSplit()
+									? t("prDetail.unresolvedSplit", "{human} human, {bot} bot, {ego} ego unresolved threads", {
+											human: String(threadSplit()?.human),
+											bot: String(threadSplit()?.bot),
+											ego: String(threadSplit()?.ego),
 										})
-									: "0"
-						}
-						autoOpen={hasOpenThreads() && !checksLead()}
-						onOpen={preview.load}
-					>
-						<PreviewComments
-							preview={preview}
-							filter={(entry) => entry.kind === "review_thread" && !entry.value.resolved}
-							empty={t("prDetail.noOpenThreads", "No open threads.")}
-							onOpenAll={openConversation}
-							threadRepo={props.repoPath}
-						/>
-					</PanelSection>
+									: hasOpenThreads()
+										? t("prDetail.threadsOpen", "{count} open", {
+												count: `${pr().unresolved_threads}${pr().unresolved_threads_truncated ? "+" : ""}`,
+											})
+										: "0"
+							}
+							autoOpen={hasOpenThreads() && !checksLead()}
+							onOpen={preview.load}
+						>
+							<PreviewComments
+								preview={preview}
+								filter={(entry) => entry.kind === "review_thread" && !entry.value.resolved}
+								empty={t("prDetail.noOpenThreads", "No open threads.")}
+								onOpenAll={openConversation}
+								threadRepo={props.repoPath}
+							/>
+						</PanelSection>
+					</Show>
 
 					<PanelSection
 						title={t("prDetail.aiReview", "AI Review")}

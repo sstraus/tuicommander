@@ -2,7 +2,6 @@ import { createSignal, onCleanup } from "solid-js";
 import { appLogger } from "../stores/appLogger";
 import type { ChatViewWake } from "../stores/chatView";
 import { rpc, subscribeEvents } from "../transport";
-import { isAcpConfigured } from "../utils/acpAvailability";
 import type { SessionActivity } from "../utils/terminalVisualState";
 import { createVisibilityInterval } from "./utils/visibilityInterval";
 
@@ -159,22 +158,7 @@ export function reconcileSessions(prev: SessionInfo[], next: SessionInfo[]): Ses
  * Returns reactive signals for the session list, loading state, and error.
  */
 export function useSessions(onRecovered?: () => void) {
-	const [aiChatAvailable, setAiChatAvailable] = createSignal(false);
-	let availabilityRevision = 0;
-	async function refreshAiChatAvailability() {
-		const revision = ++availabilityRevision;
-		try {
-			const config = await rpc<{ ego_executable?: string }>("load_config");
-			if (revision === availabilityRevision) setAiChatAvailable(isAcpConfigured(config.ego_executable));
-		} catch (err) {
-			if (revision === availabilityRevision) setAiChatAvailable(false);
-			appLogger.warn("network", "Could not load AI Chat availability", err);
-		}
-	}
-	onCleanup(() => {
-		availabilityRevision++;
-	});
-	void refreshAiChatAvailability();
+	const aiChatAvailable = () => true;
 
 	const [sessions, setSessions] = createSignal<SessionInfo[]>([]);
 	const [loading, setLoading] = createSignal(true);
@@ -199,6 +183,7 @@ export function useSessions(onRecovered?: () => void) {
 	let failures = 0;
 	let nextAttemptAt = 0;
 	let request: AbortController | undefined;
+	let statesPushedDuringRequest: Map<string, SessionState> | undefined;
 	let disposed = false;
 	onCleanup(() => {
 		disposed = true;
@@ -211,12 +196,17 @@ export function useSessions(onRecovered?: () => void) {
 		request?.abort();
 		const current = new AbortController();
 		request = current;
+		const pushed = new Map<string, SessionState>();
+		statesPushedDuringRequest = pushed;
 		const timeout = setTimeout(() => current.abort(), 5_000);
 		try {
 			const result = await rpc<SessionInfo[]>("list_active_sessions", {}, undefined, current.signal);
 			if (disposed || request !== current) return;
 			const recovered = error() !== null;
 			for (const session of result) {
+				// A push received during this request owns the state; the poll still owns list membership.
+				const state = pushed.get(session.session_id);
+				if (state) session.state = state;
 				session.unseen = isUnseen(session.session_id, session.state);
 			}
 			setSessions((prev) => reconcileSessions(prev, result));
@@ -224,7 +214,6 @@ export function useSessions(onRecovered?: () => void) {
 			setAuthError(false);
 			failures = 0;
 			if (recovered || retryViews) {
-				void refreshAiChatAvailability();
 				onRecovered?.();
 			}
 		} catch (err) {
@@ -238,6 +227,7 @@ export function useSessions(onRecovered?: () => void) {
 			clearTimeout(timeout);
 			if (request === current) {
 				request = undefined;
+				statesPushedDuringRequest = undefined;
 				if (!disposed) setLoading(false);
 			}
 			// NOTE: do NOT set refreshing here — refresh() manages its own lifecycle
@@ -266,37 +256,32 @@ export function useSessions(onRecovered?: () => void) {
 	onCleanup(() => window.removeEventListener("online", onOnline));
 
 	// One shared SSE subscription: create/close refresh sessions, state snapshots
-	// updates rows, and app settings changes refresh AI Chat availability.
+	// updates rows.
 	//
 	// `subscribeEvents` turns these handler keys into the `?types=` query the
 	// /events endpoint filters on. Without it the client is sent — and has to
 	// JSON-parse — every event kind the backend publishes, the large majority of
 	// which the mobile UI has no handler for.
-	const unsubscribe = subscribeEvents(
-		{
-			"settings-changed": (payload) => {
-				if ((payload as { section: string }).section === "app") void refreshAiChatAvailability();
-			},
-			"chat-view-changed": (payload) => {
-				const { session_id } = payload as { session_id: string };
-				for (const wake of chatWakes.get(session_id) ?? []) wake();
-			},
-			"session-created": () => void fetchSessions(),
-			"session-closed": () => void fetchSessions(),
-			"session-state-changed": (payload) => {
-				const { session_id, state } = payload as { session_id: string; state: SessionState };
-				if (!state || typeof session_id !== "string") return;
-				const unseen = isUnseen(session_id, state);
-				setSessions((prev) =>
-					reconcileSessions(
-						prev,
-						prev.map((s) => (s.session_id === session_id ? { ...s, state, unseen } : s)),
-					),
-				);
-			},
+	const unsubscribe = subscribeEvents({
+		"chat-view-changed": (payload) => {
+			const { session_id } = payload as { session_id: string };
+			for (const wake of chatWakes.get(session_id) ?? []) wake();
 		},
-		{ onResync: () => void refreshAiChatAvailability() },
-	);
+		"session-created": () => void fetchSessions(),
+		"session-closed": () => void fetchSessions(),
+		"session-state-changed": (payload) => {
+			const { session_id, state } = payload as { session_id: string; state: SessionState };
+			if (!state || typeof session_id !== "string") return;
+			statesPushedDuringRequest?.set(session_id, state);
+			const unseen = isUnseen(session_id, state);
+			setSessions((prev) =>
+				reconcileSessions(
+					prev,
+					prev.map((s) => (s.session_id === session_id ? { ...s, state, unseen } : s)),
+				),
+			);
+		},
+	});
 
 	onCleanup(() => {
 		unsubscribe.then((fn) => fn()).catch(() => {});

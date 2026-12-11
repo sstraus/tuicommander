@@ -1,9 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn(), listen: vi.fn(async () => () => {}) }));
 
 import { invoke } from "../../invoke";
 import { listLaunchableWorkflows, startWorkflow } from "../../services/workflowLaunch";
+import { activityStore } from "../../stores/activityStore";
+import { toastsStore } from "../../stores/toasts";
 import { workflowsUi } from "../../stores/workflowsUi";
 
 type Action = { action: string; [key: string]: unknown };
@@ -33,6 +35,11 @@ function backend(publication: unknown) {
 beforeEach(() => {
 	vi.mocked(invoke).mockReset();
 	workflowsUi.close();
+});
+
+afterEach(() => {
+	for (const toast of toastsStore.toasts) toastsStore.remove(toast.id);
+	activityStore.clearAll();
 });
 
 describe("workflow launch from a panel", () => {

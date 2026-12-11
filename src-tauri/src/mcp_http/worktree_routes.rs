@@ -191,6 +191,22 @@ pub(super) async fn remove_worktree_http(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct SafeWorktreesRequest {
+    repo_path: String,
+}
+
+pub(super) async fn safe_worktrees_http(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SafeWorktreesRequest>,
+) -> Response {
+    if let Err(error) = validate_repo_path(&body.repo_path) {
+        return error.into_response();
+    }
+    json_result(crate::safe_worktrees::run(state, body.repo_path, None).await)
+}
+
 pub(super) async fn detect_orphan_worktrees_http(Query(q): Query<OptionalRepoQuery>) -> Response {
     let repo_path = match q.repo_path {
         Some(p) => p,
@@ -242,7 +258,7 @@ pub(super) async fn begin_orphan_cleanup_http(
     })
     .await
     {
-        Ok(Ok(())) => Json(serde_json::Value::Null).into_response(),
+        Ok(Ok(generation)) => Json(generation).into_response(),
         Ok(Err(error)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": error})),
@@ -254,23 +270,16 @@ pub(super) async fn begin_orphan_cleanup_http(
 
 pub(super) async fn pending_orphan_cleanup_http(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<OptionalRepoQuery>,
+    Query(q): Query<PendingOrphanCleanupQuery>,
 ) -> Response {
-    let Some(repo_path) = q.repo_path else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "repoPath required"})),
-        )
-            .into_response();
-    };
-    if let Err(error) = validate_repo_path(&repo_path) {
+    if let Err(error) = validate_repo_path(&q.repo_path) {
         return error.into_response();
     }
-    let answer = state
-        .pending_orphan_cleanup
-        .get(&repo_path)
-        .and_then(|entry| entry.answer);
-    Json(answer).into_response()
+    json_result(crate::worktree::pending_orphan_cleanup_answer_internal(
+        &state,
+        &q.repo_path,
+        &q.generation,
+    ))
 }
 
 pub(super) async fn answer_orphan_cleanup_http(
@@ -315,7 +324,12 @@ pub(super) async fn clear_orphan_cleanup_http(
         return error.into_response();
     }
     match tokio::task::spawn_blocking(move || {
-        crate::worktree::clear_orphan_cleanup_internal(&state, &body.repo_path, body.kept)
+        crate::worktree::clear_orphan_cleanup_internal(
+            &state,
+            &body.repo_path,
+            &body.generation,
+            body.kept,
+        )
     })
     .await
     {
@@ -497,7 +511,7 @@ pub(super) async fn workspace_lifecycle_http(
         return error.into_response();
     }
     let result = tokio::task::spawn_blocking(move || {
-        crate::worktree::inspect_worktree_removal(
+        crate::worktree::workspace_lifecycle_for_client(
             &state,
             std::path::Path::new(&q.repo_path),
             &q.workspace_id,
@@ -1301,7 +1315,7 @@ mod survivor_tests {
         // Remove first: a Keep now persists a shared cleanup lease (3282-afeb), so
         // a later dialog for the same orphan is refused, as asserted below.
         for (decision, expected) in [("remove", true), ("keep", false)] {
-            crate::worktree::begin_orphan_cleanup_internal(
+            let generation = crate::worktree::begin_orphan_cleanup_internal(
                 &state,
                 &repo_path,
                 vec![orphan.to_string_lossy().into_owned()],
@@ -1319,8 +1333,9 @@ mod survivor_tests {
             assert_eq!(json(response).await, serde_json::json!({"ok": true}));
             let pending = pending_orphan_cleanup_http(
                 State(state.clone()),
-                Query(OptionalRepoQuery {
-                    repo_path: Some(repo_path.clone()),
+                Query(PendingOrphanCleanupQuery {
+                    repo_path: repo_path.clone(),
+                    generation: generation.clone(),
                 }),
             )
             .await;
@@ -1329,7 +1344,8 @@ mod survivor_tests {
                 State(state.clone()),
                 Json(ClearOrphanCleanupRequest {
                     repo_path: repo_path.clone(),
-                    kept: false,
+                    generation: generation.clone(),
+                    kept: !expected,
                 }),
             )
             .await;
@@ -1337,12 +1353,17 @@ mod survivor_tests {
             assert_eq!(json(response).await, serde_json::Value::Null);
             let pending = pending_orphan_cleanup_http(
                 State(state.clone()),
-                Query(OptionalRepoQuery {
-                    repo_path: Some(repo_path.clone()),
+                Query(PendingOrphanCleanupQuery {
+                    repo_path: repo_path.clone(),
+                    generation: generation.clone(),
                 }),
             )
             .await;
-            assert_eq!(json(pending).await, serde_json::Value::Null);
+            if expected {
+                assert!(!pending.status().is_success());
+            } else {
+                assert_eq!(json(pending).await, serde_json::json!(false));
+            }
         }
         assert!(
             crate::worktree::begin_orphan_cleanup_internal(

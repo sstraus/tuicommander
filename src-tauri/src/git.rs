@@ -244,6 +244,8 @@ pub(crate) struct RepoStructure {
     inventory: Arc<crate::worktree::WorktreeInventory>,
     merged_branches: Arc<Vec<String>>,
     cleanup_keeps: HashMap<String, bool>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    archive_refusals: HashMap<String, String>,
 }
 
 /// Per-worktree diff stats + last-commit timestamps.
@@ -340,15 +342,25 @@ pub(crate) async fn get_repo_structure_impl(
     )
     .await?;
     let keep_inventory = inventory.clone();
-    let cleanup_keeps = tokio::task::spawn_blocking(move || {
-        keep_inventory
-            .worktree_paths
-            .iter()
-            .map(|(id, workspace)| {
-                crate::worktree_policy::is_human_kept(&repo_path_for_keeps, &workspace.path)
-                    .map(|kept| (id.clone(), kept))
-            })
-            .collect::<Result<HashMap<_, _>, _>>()
+    let refusals = state.archive_refusals.clone();
+    let (cleanup_keeps, archive_refusals) = tokio::task::spawn_blocking(move || {
+        let mut keeps = HashMap::new();
+        let mut details = HashMap::new();
+        for (id, workspace) in &keep_inventory.worktree_paths {
+            let kept =
+                crate::worktree_policy::is_human_kept(&repo_path_for_keeps, &workspace.path)?;
+            keeps.insert(id.clone(), kept);
+            if !kept
+                && let Some(detail) = refusals.for_checkout(
+                    Path::new(&repo_path_for_keeps),
+                    id,
+                    Path::new(&workspace.path),
+                )
+            {
+                details.insert(id.clone(), detail);
+            }
+        }
+        Ok::<_, String>((keeps, details))
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -356,6 +368,7 @@ pub(crate) async fn get_repo_structure_impl(
         inventory,
         merged_branches,
         cleanup_keeps,
+        archive_refusals,
     })
 }
 

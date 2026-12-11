@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { listen } from "@tauri-apps/api/event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AgentsSection } from "../components/Sidebar/AgentsSection";
 import { activityStore } from "../stores/activityStore";
+import { agentsSection } from "../stores/agentsSection";
 import { storiesUi } from "../stores/storiesUi";
 import { waitingItemsStore } from "../stores/waitingItems";
 import { mockInvoke } from "./mocks/tauri";
@@ -45,6 +46,8 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+	cleanup();
+	agentsSection._testStopTracking();
 	storiesUi.close();
 	activityStore.clearAll();
 	waitingItemsStore._resetForTest();
@@ -165,17 +168,16 @@ it("fabbrica_outside_request_listed_once", async () => {
 
 // Catches: the Accept action calls the wrong command or id — it must send the Fabbrica
 // request id (without the `fabbrica:outside:` prefix) and the decision, and nothing else.
-it("fabbrica_outside_request_answer_sends_request_id_and_decision", async () => {
+it.each([
+	["Accept", "accept"],
+	["Decline", "decline"],
+] as const)("fabbrica outside request %s sends its request ID and decision", async (action, decision) => {
 	snapshot = { items: [outsideRequest], health: [], warnings: [], fabbrica: ready };
 	const dispose = mountSection();
 	try {
-		await fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
+		await fireEvent.click(await screen.findByRole("button", { name: action }));
 		await waitFor(() =>
-			expect(mockInvoke).toHaveBeenCalledWith("answer_outside_request", { requestId: "d1", decision: "accept" }),
-		);
-		await fireEvent.click(screen.getByRole("button", { name: "Decline" }));
-		await waitFor(() =>
-			expect(mockInvoke).toHaveBeenCalledWith("answer_outside_request", { requestId: "d1", decision: "decline" }),
+			expect(mockInvoke).toHaveBeenCalledWith("answer_outside_request", { requestId: "d1", decision }),
 		);
 	} finally {
 		dispose();

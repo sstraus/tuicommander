@@ -2014,8 +2014,8 @@ export const settingsCatalogue = {
         "description": "Default font size for new terminals",
         "type": "integer",
         "format": "uint16",
-        "minimum": 1,
-        "maximum": 65535,
+        "minimum": 8,
+        "maximum": 32,
         "default": 13
       },
       "nullable": false,
@@ -2358,8 +2358,8 @@ export const settingsCatalogue = {
       "schema": {
         "type": "integer",
         "format": "uint16",
-        "minimum": 1,
-        "maximum": 65535
+        "minimum": 8,
+        "maximum": 32
       },
       "nullable": false,
       "default": 14,
@@ -2405,6 +2405,38 @@ export const settingsCatalogue = {
       "sensitivity": "public",
       "apply": "live",
       "effect": "Updates font weight for the current owner.",
+      "operations": [
+        "get",
+        "set",
+        "reset"
+      ],
+      "confirmationClass": "ordinary"
+    },
+    "app.github_pr_event_streams": {
+      "id": "app.github_pr_event_streams",
+      "store": "app",
+      "owner": "machine",
+      "area": "app",
+      "group": "github_pr_event_streams",
+      "order": 111,
+      "path": "/github_pr_event_streams",
+      "labelKey": "settings.catalogue.app.github_pr_event_streams.label",
+      "helpKey": "settings.catalogue.app.github_pr_event_streams.help",
+      "label": "github pr event streams",
+      "schema": {
+        "description": "Enable native PR event streams after GitHub grants preview access.",
+        "type": "boolean",
+        "default": false
+      },
+      "nullable": false,
+      "default": false,
+      "availability": {
+        "status": "available"
+      },
+      "choices": null,
+      "sensitivity": "public",
+      "apply": "live",
+      "effect": "Uses GitHub PR event streams for visible repositories with preview access.",
       "operations": [
         "get",
         "set",
@@ -2757,7 +2789,8 @@ export const settingsCatalogue = {
         "description": "Maximum characters for tab names before truncation",
         "type": "integer",
         "format": "uint32",
-        "minimum": 0,
+        "minimum": 10,
+        "maximum": 60,
         "default": 25
       },
       "nullable": false,
@@ -4517,7 +4550,7 @@ export const settingsCatalogue = {
         "type": "integer",
         "format": "uint16",
         "minimum": 0,
-        "maximum": 65535,
+        "maximum": 60,
         "default": 5
       },
       "nullable": false,
@@ -7354,7 +7387,8 @@ export const settingsCatalogue = {
       "schema": {
         "type": "integer",
         "format": "uint32",
-        "minimum": 0,
+        "minimum": 300,
+        "maximum": 500,
         "default": 300
       },
       "nullable": false,

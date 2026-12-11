@@ -61,13 +61,20 @@ pub(crate) fn start_watching(dir_path: &str, state: &Arc<AppState>) -> Result<()
 
     let mut watcher = notify::recommended_watcher(
         move |result: Result<notify::Event, notify::Error>| {
-            let _event = match result {
+            let event = match result {
                 Ok(e) => e,
                 Err(err) => {
                     tracing::warn!(source = "dir_watcher", path = %dir_path_owned, "Watcher error: {err}");
                     return;
                 }
             };
+            // Listing this directory (the browser's own refresh, `git status`)
+            // arrives as IN_OPEN on Linux. Answering it with `dir-changed` makes
+            // the listener list the directory again: a refresh every debounce
+            // period, and expanded tree folders flicker as they reload.
+            if crate::repo_watcher::is_ignorable_access(&event.kind) {
+                return;
+            }
 
             // Trailing debounce: cancel previous timer, start new one
             let dir_path = dir_path_owned.clone();
@@ -216,6 +223,52 @@ mod tests {
             !state.dir_watchers.contains_key(path),
             "last release leaked the watcher"
         );
+    }
+
+    #[tokio::test]
+    async fn reading_a_watched_directory_does_not_report_a_change() {
+        let tmp = TempDir::new_in(crate::test_support::test_temp_root()).unwrap();
+        let path = tmp.path().to_str().unwrap();
+        std::fs::write(tmp.path().join("notes.md"), "x").unwrap();
+        let state = make_test_state();
+        let mut events = state.event_bus.subscribe();
+        start_watching(path, &state).unwrap();
+
+        // What the file browser and `git status` do on every refresh. On Linux
+        // inotify reports these as IN_OPEN, and answering them with a refresh
+        // re-lists the directory every debounce period, forever.
+        let _ = std::fs::read_dir(tmp.path()).unwrap().count();
+        let _ = std::fs::read(tmp.path().join("notes.md")).unwrap();
+
+        let quiet = tokio::time::timeout(Duration::from_millis(DEBOUNCE_MS * 3), async {
+            loop {
+                if let AppEvent::DirChanged { dir_path } = events.recv().await.unwrap()
+                    && dir_path == path
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(
+            quiet.is_err(),
+            "reading the directory was reported as a change"
+        );
+
+        // The watch is still live: a real change gets through.
+        std::fs::write(tmp.path().join("new.md"), "y").unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let AppEvent::DirChanged { dir_path } = events.recv().await.unwrap()
+                    && dir_path == path
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("a created file was not reported");
+        stop_watching(path, &state);
     }
 
     /// FSEvents on macOS has inherent latency (~2s), making event emission tests

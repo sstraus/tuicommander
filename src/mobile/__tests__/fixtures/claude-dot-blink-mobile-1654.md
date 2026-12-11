@@ -42,8 +42,8 @@ was added after RED; the original body-coordinate assertion supplies RED evidenc
 
 Both runs used Chromium with the mac-safari profile/device emulation, and
 navigator.webdriver was undefined. Safari UA strings do not make this WebKit:
-maxTouchPoints was zero. Actual iPhone/iPad Safari PWA font and touch checks are
-tracked in stories/artifacts/3335-c85f/manual-checks.md; browser evidence does not claim them.
+maxTouchPoints was zero. This browser evidence does not verify Safari PWA font
+and touch behavior on an actual iPhone or iPad.
 
 ## Critic follow-up
 
@@ -75,5 +75,4 @@ an explicitly ignored opt-in Rust test (`src-tauri/src/chat_view/follow_http_fix
 and requires the local browser wrapper. It is not a portable CI browser path.
 No new browser framework or CI dependency was introduced. Native grid replay and
 the existing targeted mobile unit/component tests remain normal-suite coverage;
-they do not establish real browser geometry. Actual Safari PWA checks also remain
-separate in stories/artifacts/3335-c85f/manual-checks.md.
+they do not establish real browser geometry or replace checks on Safari PWA.

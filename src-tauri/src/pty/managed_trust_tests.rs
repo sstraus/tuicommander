@@ -159,7 +159,25 @@ fn replay_managed_first_run(
     passes: usize,
     until_input: bool,
 ) -> Vec<u8> {
-    let capture = recorded_claude_first_run();
+    replay_first_run_capture(
+        &recorded_claude_first_run(),
+        state,
+        silence,
+        sid,
+        passes,
+        until_input,
+    )
+}
+
+#[cfg(unix)]
+fn replay_first_run_capture(
+    capture: &tuic_terminal::pty_capture::DecodedCapture,
+    state: &Arc<AppState>,
+    silence: &Arc<Mutex<SilenceState>>,
+    sid: &str,
+    passes: usize,
+    until_input: bool,
+) -> Vec<u8> {
     let (rows, cols) = capture.geometry.unwrap();
     state.config.write().progress_tracking = false;
     let written = insert_recording_session(state, sid);
@@ -236,6 +254,103 @@ fn recorded_first_run_answers_trust_then_external_imports_once() {
     let written = replay_managed_first_run(&state, &silence, sid, 2, false);
     close_pty_core(&state, sid, false);
     assert_eq!(written, recorded);
+}
+
+// Recorded with Claude Code 2.1.339; see claude-startup-3428.md.
+#[cfg(unix)]
+fn recorded_claude_startup_2_1_339() -> tuic_terminal::pty_capture::DecodedCapture {
+    crate::pty_capture::decode_capture(&agent_prompt_fixture("claude-startup-3428.tcap")).unwrap()
+}
+
+// Catches: the managed answer only accepts the `Esc to cancel` footer, so a
+// managed child stalls on the 2.1.339 imports dialog (`Esc to disable`); or the
+// new footer widens the policy to the added-directory picker (`Esc to exit`),
+// or a user session gets an automatic answer.
+#[cfg(unix)]
+#[test]
+fn recorded_2_1_339_startup_answers_trust_and_imports_only_when_managed() {
+    let sid = "recorded-startup-2-1-339";
+    let (state, silence) = chunk_trace_state(sid);
+    state.managed_first_run.insert(
+        sid.into(),
+        crate::state::ManagedFirstRun {
+            answer_trust: true,
+            ..Default::default()
+        },
+    );
+    // Two passes: a repaint of an answered dialog sends nothing more.
+    let written = replay_first_run_capture(
+        &recorded_claude_startup_2_1_339(),
+        &state,
+        &silence,
+        sid,
+        2,
+        false,
+    );
+    close_pty_core(&state, sid, false);
+    // Trust: Down + Enter. Added directory: no answer. Imports: Enter (= No).
+    assert_eq!(written, b"\x1b[B\r\r");
+
+    let sid = "user-startup-2-1-339";
+    let (state, silence) = chunk_trace_state(sid);
+    let written = replay_first_run_capture(
+        &recorded_claude_startup_2_1_339(),
+        &state,
+        &silence,
+        sid,
+        1,
+        false,
+    );
+    close_pty_core(&state, sid, false);
+    assert!(written.is_empty(), "user session answered: {written:?}");
+}
+
+// Catches: a managed trust dialog painted before the foreground agent is known
+// stays unanswered on a static screen, because only a new chunk runs the policy.
+#[cfg(unix)]
+#[test]
+fn managed_trust_painted_before_identity_is_answered_when_identity_arrives() {
+    let sid = "managed-late-identity-trust";
+    let (state, _) = chunk_trace_state(sid);
+    let written = insert_recording_session(&state, sid);
+    state.managed_first_run.insert(
+        sid.into(),
+        crate::state::ManagedFirstRun {
+            answer_trust: true,
+            ..Default::default()
+        },
+    );
+    let capture = recorded_claude_startup_2_1_339();
+    let (rows, cols) = capture.geometry.unwrap();
+    {
+        let grid = state.grid.vt_log_buffers.get(sid).unwrap();
+        let mut grid = grid.lock();
+        grid.resize(rows, cols);
+        let mut found = false;
+        for record in capture.records {
+            if record.direction == crate::pty_capture::CaptureDirection::Input {
+                break;
+            }
+            grid.process(&record.data);
+            found |= managed_claude_trust_dialog(&grid.screen_rows());
+        }
+        assert!(found, "recording must paint the default-No trust dialog");
+    }
+    assert!(written.lock().unwrap().is_empty());
+    for _ in 0..2 {
+        screen::apply_foreground_agent_observation(
+            &state,
+            sid,
+            1,
+            Some("claude".into()),
+            false,
+            false,
+            "claude".into(),
+        );
+    }
+    let answer = written.lock().unwrap().clone();
+    close_pty_core(&state, sid, false);
+    assert_eq!(answer, b"\x1b[B\r");
 }
 
 // Catches: a first-run dialog TUIC does not answer (here trust with the

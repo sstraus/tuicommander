@@ -70,6 +70,7 @@ pub(super) async fn health(State(state): State<Arc<AppState>>) -> Json<HealthRes
     Json(HealthResponse {
         ok: true,
         uptime_secs: uptime,
+        workflow_executor: state.workflow_runtime.health(),
         session_count,
         protocol_version: crate::remote_runtime::REMOTE_PROTOCOL_VERSION as u32,
         build: crate::remote_deploy::assets::running_build_identity().ok(),
@@ -997,11 +998,11 @@ fn spawn_pty_launch_with_emitter(
         .entry(session_id.clone())
         .or_default()
         .spawn_root_role = crate::state::SpawnRootRole::Shell;
-    if let Some(mut snapshot) = state.session_maps.session_states.get_mut(&session_id) {
-        snapshot.agent_type = requested.agent_type.as_deref().map(Arc::from);
-        if requested.agent_type.is_some() {
-            snapshot.agent_state = Some("starting".into());
-        }
+    if requested.agent_type.is_some()
+        && let Some(mut snapshot) = state.session_maps.session_states.get_mut(&session_id)
+    {
+        snapshot.seed_configured_agent(requested.agent_type);
+        snapshot.agent_state = Some("starting".into());
     }
     let paused = Arc::new(AtomicBool::new(false));
     register_pty_session(

@@ -159,6 +159,7 @@ export interface CanvasTerminalRef {
 }
 
 export interface CanvasTerminalProps {
+	ownsSessionEvents?: () => boolean;
 	sessionId: string;
 	terminalId: string;
 	onOpenFilePath?: (path: string, line?: number, col?: number, openingRepoPath?: string) => void;
@@ -2689,8 +2690,11 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 			transport.onStreamExhausted?.((maxAttempts) => {
 				showStreamError(new Error(`Reconnect failed after ${maxAttempts} attempts`));
 			});
-			await transport.onEvent("bell", () => props.onBell?.());
+			await transport.onEvent("bell", () => {
+				if (props.ownsSessionEvents?.() !== false) props.onBell?.();
+			});
 			await transport.onEvent("cwd", (payload) => {
+				if (props.ownsSessionEvents?.() === false) return;
 				const { cwd } = payload as { cwd: string };
 				terminalsStore.update(props.terminalId, { cwd });
 				// A cd does NOT re-home an owned tab — it stays in the repo it was
@@ -2699,12 +2703,14 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 				props.onCwdChange?.(props.terminalId, cwd);
 			});
 			await transport.onEvent("osc133", (payload) => {
+				if (props.ownsSessionEvents?.() === false) return;
 				const { marker, line, exit_code } = payload as { marker: string; line: number; exit_code: number | null };
 				terminalsStore.handleOsc133(props.terminalId, marker, line, exit_code ?? undefined);
 			});
 			// Lines assembled by the Rust reader, carrying the ids it already
 			// matched. No raw stream is scanned here any more.
 			await transport.onEvent("watcher-lines", (payload) => {
+				if (props.ownsSessionEvents?.() === false) return;
 				const { lines } = payload as { lines: Array<{ text: string; matched_ids: string[] }> };
 				pluginRegistry.handleWatcherLines(props.sessionId, lines);
 			});

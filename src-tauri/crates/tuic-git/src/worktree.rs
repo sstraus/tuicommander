@@ -1147,6 +1147,10 @@ fn commits_outside_integration(repo: &Path, tip: &str, bases: &[String]) -> Resu
     if is_ancestor(repo, tip, "HEAD")? {
         return Ok(0);
     }
+    commits_outside_bases(repo, tip, bases)
+}
+
+fn commits_outside_bases(repo: &Path, tip: &str, bases: &[String]) -> Result<usize, String> {
     let mut args = vec!["rev-list", "--count", tip, "--not"];
     args.extend(bases.iter().map(String::as_str));
     git_cmd(repo)
@@ -1175,6 +1179,17 @@ pub fn workspace_commits_outside_default(
     let tip = rev_at(Path::new(&workspace.path), "HEAD")?;
     let count = commits_outside_integration(repo, &tip, &bases)?;
     Ok((describe_bases(&bases), count))
+}
+
+/// Strict trunk reachability for batch cleanup. The main checkout's current HEAD
+/// can prove the sidebar badge, but it may itself be on a non-trunk branch.
+pub fn commits_outside_trunk(repo: &Path, tip: &str) -> Result<usize, String> {
+    let default = get_remote_default_branch(&repo.to_string_lossy())?;
+    let bases = integration_bases(repo, &default);
+    if bases.is_empty() {
+        return Err(format!("default branch '{default}' was not found"));
+    }
+    commits_outside_bases(repo, tip, &bases)
 }
 
 fn is_ancestor_of_any(repo: &Path, tip: &str, bases: &[String]) -> Result<bool, String> {
@@ -3176,9 +3191,30 @@ pub fn finish_worktree(base_repo: &Path, checkout: &Path) -> Result<(), String> 
 
 /// Serialize create/recycle across processes; dropping the file releases the lock.
 pub fn allocation_guard(base_repo: &Path) -> Result<std::fs::File, String> {
+    let file = open_allocation_lock(base_repo)?;
+    file.lock()
+        .map_err(|error| format!("Cannot acquire worktree allocation lock: {error}"))?;
+    Ok(file)
+}
+
+/// Keep cannot wait for an archive script that may call back into Keep.
+pub fn try_allocation_guard(base_repo: &Path) -> Result<std::fs::File, String> {
+    let file = open_allocation_lock(base_repo)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err("Worktree operation in progress; retry Keep after it finishes".into())
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(format!("Cannot acquire worktree allocation lock: {error}"))
+        }
+    }
+}
+
+fn open_allocation_lock(base_repo: &Path) -> Result<std::fs::File, String> {
     let common = rev_at(base_repo, "--git-common-dir")?;
     let lock = base_repo.join(common).join("tuic-allocation-lock");
-    let file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
@@ -3188,10 +3224,7 @@ pub fn allocation_guard(base_repo: &Path) -> Result<std::fs::File, String> {
                 "Cannot open worktree allocation lock {}: {error}",
                 lock.display()
             )
-        })?;
-    file.lock()
-        .map_err(|error| format!("Cannot acquire worktree allocation lock: {error}"))?;
-    Ok(file)
+        })
 }
 
 /// At the domain boundary the app supplies authoritative live-session exclusion.
@@ -5159,6 +5192,109 @@ fn has_operation_in_progress(worktree_path: &str) -> bool {
         .any(|marker| admin.join(marker).exists())
 }
 
+/// The same registration inode is used by every TUIC host, independently of
+/// profile/standby status and the spelling of the checkout path.
+pub const CHECKOUT_OCCUPIED: &str =
+    "A terminal or agent is open in this checkout, or it is being archived";
+
+fn checkout_lease(admin: &Path, exclusive: bool) -> Result<std::fs::File, String> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(admin.join("tuic-checkout-use.lock"))
+        .map_err(|error| format!("Cannot open checkout ownership lease: {error}"))?;
+    let result = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match result {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) if exclusive => Err(CHECKOUT_OCCUPIED.into()),
+        Err(std::fs::TryLockError::WouldBlock) => Err("Checkout is being archived".into()),
+        Err(error) => Err(format!("Cannot establish checkout ownership: {error}")),
+    }
+}
+
+/// Acquire before starting a terminal/attachment and hold until it closes.
+pub fn claim_checkout_use(cwd: &Path) -> Result<Option<std::fs::File>, String> {
+    let cwd = cwd.canonicalize().map_err(|error| {
+        format!(
+            "Working directory {} is unavailable: {error}",
+            cwd.display()
+        )
+    })?;
+    for path in cwd.ancestors() {
+        if let Some(admin) = crate::git::resolve_git_dir(path)
+            && admin.join("commondir").is_file()
+        {
+            let lease = checkout_lease(&admin, false)?;
+            // A move may have completed after we resolved the registration,
+            // but before we got its lock. Never spawn at the old location.
+            if crate::git::resolve_git_dir(path).as_deref() != Some(&admin) || !cwd.is_dir() {
+                return Err("Checkout moved before the session could start".into());
+            }
+            return Ok(Some(lease));
+        }
+    }
+    if !cwd.is_dir() {
+        return Err("Working directory moved before the session could start".into());
+    }
+    Ok(None)
+}
+
+/// A freshness stamp, not an authorization credential. Bind the Git proof to
+/// this repository, canonical checkout path and registration incarnation.
+pub fn safe_checkout_stamp(repo: &Path, path: &str, fingerprint: &str) -> Result<String, String> {
+    let admin = registered_worktree_admin_dir(repo, Path::new(path))?
+        .ok_or("Missing linked worktree registration")?;
+    let mut stamp = Sha256::new();
+    for path in [repo, Path::new(path), admin.as_path()] {
+        let canonical = path.canonicalize().map_err(|error| error.to_string())?;
+        stamp.update(canonical.as_os_str().as_encoded_bytes());
+        stamp.update([0]);
+    }
+    let registration = admin
+        .join("gitdir")
+        .metadata()
+        .map_err(|error| error.to_string())?;
+    if let Ok(created) = registration.created().or_else(|_| registration.modified()) {
+        stamp.update(format!("{created:?}"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        stamp.update(registration.dev().to_le_bytes());
+        stamp.update(registration.ino().to_le_bytes());
+    }
+    stamp.update(fingerprint);
+    Ok(hex::encode(stamp.finalize()))
+}
+
+/// A preview must not offer a checkout owned by another host either. Release
+/// this probe immediately; the effect takes its own lease through the move.
+pub fn safe_checkout_preview_guard(repo: &Path, path: &str) -> Result<(), String> {
+    linked_checkout_removal_blocker(repo, path)?;
+    let admin = registered_worktree_admin_dir(repo, Path::new(path))?
+        .ok_or("Missing linked worktree registration")?;
+    checkout_lease(&admin, true).map(drop)
+}
+
+/// Reject linked checkouts that cannot be removed without overriding Git's safeguards.
+fn linked_checkout_removal_blocker(repo: &Path, path: &str) -> Result<(), String> {
+    let admin = registered_worktree_admin_dir(repo, Path::new(path))?
+        .ok_or("Missing linked worktree registration")?;
+    if admin.join("locked").exists() {
+        return Err("Git worktree is locked".into());
+    }
+    if has_operation_in_progress(path) {
+        return Err("A Git operation is in progress".into());
+    }
+    reject_index_flagged_files(Path::new(path))
+}
+
 /// Branch a detached worktree was on before the in-flight operation started. Git records it in
 /// `head-name` for both rebase backends; merge/cherry-pick/revert never detach, so they have no
 /// equivalent (and need none). Bisect records the original name in `BISECT_START`;
@@ -6349,20 +6485,54 @@ fn archive_worktree_at(
     archive_script: Option<&str>,
     clock: impl FnOnce() -> Result<u64, String>,
 ) -> Result<String, String> {
-    archive_worktree_at_impl(base_repo, workspace_id, archive_script, clock, false)
+    archive_worktree_at_impl(
+        base_repo,
+        workspace_id,
+        archive_script,
+        clock,
+        |_| Ok(()),
+        None,
+        None::<fn(&Path) -> Result<(), String>>,
+    )
 }
 
+/// Run the caller's policy check under the allocation lock, on the checkout to move.
 pub fn archive_worktree_automatic(
     base_repo: &Path,
     workspace_id: &str,
     archive_script: Option<&str>,
+    check_policy: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<String, String> {
     archive_worktree_at_impl(
         base_repo,
         workspace_id,
         archive_script,
         archive_clock_seconds,
-        true,
+        |path| {
+            check_policy(path)?;
+            guard_recent_allocation(base_repo, Path::new(path))
+        },
+        None,
+        Some(|_: &Path| Ok(())),
+    )
+}
+
+/// Use the recycling path, bound to the checkout inspected by the caller.
+pub fn archive_worktree_confirmed(
+    repo: &Path,
+    workspace_id: &str,
+    archive_script: Option<&str>,
+    stamp: &str,
+    check_occupancy: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<String, String> {
+    archive_worktree_at_impl(
+        repo,
+        workspace_id,
+        archive_script,
+        archive_clock_seconds,
+        |_| Ok(()),
+        Some(stamp),
+        Some(check_occupancy),
     )
 }
 
@@ -6371,16 +6541,15 @@ fn archive_worktree_at_impl(
     workspace_id: &str,
     archive_script: Option<&str>,
     clock: impl FnOnce() -> Result<u64, String>,
-    automatic: bool,
+    preflight: impl FnOnce(&str) -> Result<(), String>,
+    stamp: Option<&str>,
+    check_occupancy: Option<impl FnOnce(&Path) -> Result<(), String>>,
 ) -> Result<String, String> {
     let _allocation_guard = allocation_guard(base_repo)?;
-    if automatic {
-        let workspace = resolve_workspace(base_repo, workspace_id)?;
-        guard_recent_allocation(base_repo, Path::new(&workspace.path))?;
-    }
     // Resolve the checkout by id — the archive directory name is derived from the
     // record's branch, so a same-branch sibling can never be the one moved away.
     let workspace = resolve_workspace(base_repo, workspace_id)?;
+    preflight(&workspace.path)?;
     let wt_path = PathBuf::from(&workspace.path);
     let lock = warm_lock(&wt_path);
     let _warm_guard = lock.as_ref().map(|lock| {
@@ -6396,7 +6565,22 @@ fn archive_worktree_at_impl(
         return Err("Cannot archive worktree: checkout directory is missing".into());
     }
 
-    // Run archive script before archiving (if configured)
+    let _exclusive = check_occupancy
+        .is_some()
+        .then(|| checkout_lease(&admin, true))
+        .transpose()?;
+    let check_stamp = || -> Result<(), String> {
+        if let Some(expected) = stamp {
+            linked_checkout_removal_blocker(base_repo, &workspace.path)?;
+            let fingerprint = dirty_fingerprint_at(&wt_path)?.0;
+            if safe_checkout_stamp(base_repo, &workspace.path, &fingerprint)? != expected {
+                return Err("Checkout changed since confirmation".into());
+            }
+        }
+        Ok(())
+    };
+    check_stamp()?;
+    // Run archive script before archiving (if configured).
     if let Some(script) = archive_script
         && !script.is_empty()
     {
@@ -6413,6 +6597,13 @@ fn archive_worktree_at_impl(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(format!("Cannot read allocation marker: {error}")),
     };
+    check_stamp()?;
+    if stamp.is_some() && commits_outside_trunk(base_repo, &rev_at(&wt_path, "HEAD")?)? != 0 {
+        return Err("Checkout has commits not on trunk".into());
+    }
+    if let Some(check_occupancy) = check_occupancy {
+        check_occupancy(&wt_path)?;
+    }
     move_registered_checkout(base_repo, &wt_path, &archive_dest)?;
     let archived = (|| -> Result<(), String> {
         let tip = rev_at(&archive_dest, "HEAD")?;
@@ -8112,7 +8303,7 @@ mod tests {
             |_| true,
         )
         .unwrap();
-        assert!(archive_worktree_automatic(repo.path(), "first", None).is_err());
+        assert!(archive_worktree_automatic(repo.path(), "first", None, |_| Ok(())).is_err());
         assert!(first.path.exists());
         archive_worktree(repo.path(), "first", None).unwrap();
 
@@ -8124,7 +8315,7 @@ mod tests {
         )
         .unwrap();
         assert!(reused.is_some());
-        assert!(archive_worktree_automatic(repo.path(), "second", None).is_err());
+        assert!(archive_worktree_automatic(repo.path(), "second", None, |_| Ok(())).is_err());
         assert!(second.path.exists());
 
         let marker = allocation_marker(repo.path(), &second.path).unwrap();
@@ -8137,7 +8328,7 @@ mod tests {
             .unwrap();
         // Windows refuses to replace a file another handle still has open.
         drop(file);
-        let archived = archive_worktree_automatic(repo.path(), "second", None).unwrap();
+        let archived = archive_worktree_automatic(repo.path(), "second", None, |_| Ok(())).unwrap();
         assert!(Path::new(&archived).exists());
         assert!(!second.path.exists());
     }
@@ -8169,7 +8360,9 @@ mod tests {
 
         let lock = allocation_guard(repo.path()).unwrap();
         let base = repo.path().to_path_buf();
-        let archive = std::thread::spawn(move || archive_worktree_automatic(&base, "shared", None));
+        let archive = std::thread::spawn(move || {
+            archive_worktree_automatic(&base, "shared", None, |_| Ok(()))
+        });
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(
             !archive.is_finished(),

@@ -30,7 +30,7 @@ def build_body(workflow, changelog):
         "      - name:", 1
     )[0])
     # Stop before the publication boundary: never invoke gh, even in a test.
-    script = script.split('# A stable release leaves "latest"', 1)[0]
+    script = script.split('# Keep the SHA marker in the draft', 1)[0]
     scratch = ROOT / ".tmp/tuic-tests"
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch) as directory:

@@ -104,6 +104,31 @@ describe("browser repository preview boundary", () => {
 		expect(url.searchParams.get("repoPath")).toBe("/outside");
 		expect(url.searchParams.get("file")).toBe("shot.png");
 	});
+	it("reads an explicitly opened absolute PDF without a registered repository", async () => {
+		const fetchFile = vi.fn(async (_url: string) =>
+			Response.json({ offset: 0, totalSize: 5, bytesRead: 5, data: btoa("%PDF-") }),
+		);
+		vi.stubGlobal("fetch", fetchFile);
+		const originalUrl = URL;
+		vi.stubGlobal(
+			"URL",
+			class extends originalUrl {
+				static createObjectURL = vi.fn(() => "blob:proof");
+				static revokeObjectURL = vi.fn();
+			},
+		);
+		try {
+			const view = render(() => <HtmlPreviewTab tab={tab("/outside/proof.pdf")} />);
+			expect(await view.findByTitle("proof.pdf")).toHaveAttribute("src", "blob:proof");
+			const url = new URL(fetchFile.mock.calls[0][0]);
+			expect(url.pathname).toBe("/fs/read");
+			expect(url.searchParams.get("repoPath")).toBe("/outside");
+			expect(url.searchParams.get("file")).toBe("proof.pdf");
+		} finally {
+			cleanup();
+			vi.unstubAllGlobals();
+		}
+	});
 	it("asks the backend to read an external HTML tab — catches: frontend registration checks blocking local previews", async () => {
 		const { container } = render(() => <HtmlPreviewTab tab={tab("/outside/page.html")} />);
 		await waitFor(() => expect(container.querySelector("iframe")?.getAttribute("srcdoc")).toContain("<html>"));

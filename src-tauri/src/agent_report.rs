@@ -107,17 +107,3 @@ pub(crate) fn parse(args: &Value) -> Result<Option<AgentReport>, String> {
     }
     Ok(Some(report))
 }
-
-pub(crate) fn schema() -> Value {
-    serde_json::json!({"type":"object","additionalProperties":false,"required":["state"],
-        "description":"Optional typed report on send. message remains required. waiting requires wait_for. A question is allowed only when waiting on boss. ready means waiting_on_review; progress alone never changes stage.",
-        "properties":{
-            "state":{"type":"string","enum":["ready","waiting","blocked","failed","dropped","progress"]},
-            "artifacts":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":4096}},
-            "wait_for":{"type":"string","enum":["boss","review","dependency"]},
-            "question":{"type":"object","additionalProperties":false,"required":["id","text"],"properties":{
-                "id":{"type":"string","minLength":1},"text":{"type":"string","minLength":1},
-                "options":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,
-                    "required":["id","label"],"properties":{"id":{"type":"string","minLength":1},"label":{"type":"string","minLength":1}}}},
-                "recommended_option_id":{"type":"string"}}}}})
-}

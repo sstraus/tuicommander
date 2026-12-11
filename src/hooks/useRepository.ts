@@ -398,6 +398,7 @@ export function useRepository() {
 		worktree_diagnostics?: WorktreeDiagnostic[];
 		merged_branches: string[];
 		cleanup_keeps?: Record<string, boolean>;
+		archive_refusals?: Record<string, string>;
 	}> {
 		try {
 			return await invoke("get_repo_structure", { repoPath });
@@ -465,16 +466,16 @@ export function useRepository() {
 		return await invoke("assess_orphan_cleanup", { repoPath });
 	}
 
-	async function beginOrphanCleanup(repoPath: string, paths: string[]): Promise<void> {
-		await invoke("begin_orphan_cleanup", { repoPath, paths });
+	async function beginOrphanCleanup(repoPath: string, paths: string[]): Promise<string> {
+		return await invoke("begin_orphan_cleanup", { repoPath, paths });
 	}
 
-	async function pendingOrphanCleanupAnswer(repoPath: string): Promise<boolean | null> {
-		return await invoke<boolean | null>("pending_orphan_cleanup_answer", { repoPath });
+	async function pendingOrphanCleanupAnswer(repoPath: string, generation: string): Promise<boolean | null> {
+		return await invoke<boolean | null>("pending_orphan_cleanup_answer", { repoPath, generation });
 	}
 
-	async function clearOrphanCleanup(repoPath: string, kept: boolean): Promise<void> {
-		await invoke("clear_orphan_cleanup", { repoPath, kept });
+	async function clearOrphanCleanup(repoPath: string, generation: string, kept: boolean): Promise<void> {
+		await invoke("clear_orphan_cleanup", { repoPath, generation, kept });
 	}
 
 	/** Remove a detached-HEAD worktree by path (no branch to look up). */

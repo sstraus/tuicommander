@@ -522,6 +522,8 @@ fn check_watcher_cap(state: &AppState, plugin_id: &str) -> Result<(), String> {
 
 /// Start watching a path for filesystem changes.
 /// Returns a watch_id (UUID) that can be used with plugin_unwatch.
+pub(crate) const CHANGE_EVENT_PREFIX: &str = "plugin-fs-change-";
+
 /// Emits `plugin-fs-change-{watch_id}` Tauri events on changes. The name is
 /// keyed on the watch, not the plugin: a plugin with K watches would otherwise
 /// have every change delivered to all K of its callbacks.
@@ -541,7 +543,7 @@ pub async fn plugin_watch_path(
     let canonical = resolve_absolute(&path)?;
 
     let watch_id = uuid::Uuid::new_v4().to_string();
-    let event_name = format!("plugin-fs-change-{watch_id}");
+    let event_name = format!("{CHANGE_EVENT_PREFIX}{watch_id}");
     let debounce = std::time::Duration::from_millis(debounce_ms.unwrap_or(300));
     let mode = if recursive.unwrap_or(false) {
         RecursiveMode::Recursive

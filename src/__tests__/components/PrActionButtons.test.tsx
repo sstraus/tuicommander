@@ -135,14 +135,14 @@ describe("PrActionButtons", () => {
 	it("shows the backend error and no success notice when a write fails", async () => {
 		mockInvoke.mockImplementation(async (cmd: string) => {
 			if (cmd !== "set_pr_auto_merge") return {};
-			throw new Error("PR head changed: Refresh and review before merging");
+			throw new Error("head_changed: Refresh and review before merging");
 		});
 		const warn = vi.spyOn(appLogger, "warn").mockImplementation(() => {});
 		render(() => <PrActionButtons actions={ALL_ACTIONS} repoPath="/r" pr={pr()} checks={[]} />);
 		const enable = await screen.findByRole("button", { name: "Enable auto-merge" });
 		await waitFor(() => expect(enable).not.toBeDisabled());
 		fireEvent.click(enable);
-		expect(await screen.findByRole("alert")).toHaveTextContent("PR head changed");
+		expect(await screen.findByRole("alert")).toHaveTextContent("head_changed");
 		expect(screen.queryByRole("status")).toBeNull();
 		expect(warn).toHaveBeenCalledWith("github", "PR action failed", expect.anything());
 	});

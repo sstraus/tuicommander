@@ -300,6 +300,21 @@ describe("acpClient: talking to a session", () => {
 		expect(acpTranscript.entries(SESSION)).toEqual([]);
 	});
 
+	// Catches: the composer target being dropped before either transport sees it.
+	it("forwards the displayed turn id with a steering submission", async () => {
+		await client.connect(ROOT);
+		await client.prompt(CONNECTION, SESSION, "Correct course", [], ROOT, [], "steer-key", undefined, "displayed-turn");
+		expect(mockInvoke).toHaveBeenCalledWith(
+			"acp_session_prompt",
+			expect.objectContaining({
+				steerTurnId: "displayed-turn",
+				idempotencyKey: "steer-key",
+				prompt: [{ type: "text", text: "Correct course" }],
+				viewedRepo: ROOT,
+			}),
+		);
+	});
+
 	it("shows the message when the server reports it reached the agent", async () => {
 		await client.connect(ROOT);
 

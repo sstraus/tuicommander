@@ -9,6 +9,7 @@ use super::{NewEvent, TimelineEvent, TimelineQuery};
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TimelineList {
     pub events: Vec<TimelineEvent>,
+    pub pending_errors: u32,
 }
 
 fn db_path() -> std::path::PathBuf {
@@ -17,7 +18,16 @@ fn db_path() -> std::path::PathBuf {
 
 async fn list_now(query: TimelineQuery) -> Result<TimelineList, String> {
     tokio::task::spawn_blocking(move || {
-        super::list(&db_path(), &query).map(|events| TimelineList { events })
+        let path = db_path();
+        let events = if query.badge_only {
+            Vec::new()
+        } else {
+            super::list(&path, &query)?
+        };
+        Ok(TimelineList {
+            events,
+            pending_errors: super::pending_errors(&path)?,
+        })
     })
     .await
     .map_err(|e| format!("timeline task: {e}"))?
@@ -51,4 +61,21 @@ pub(crate) async fn endpoint_list(Json(query): Json<TimelineQuery>) -> Response 
 /// HTTP twin of [`timeline_record`].
 pub(crate) async fn endpoint_record(Json(event): Json<NewEvent>) -> Response {
     crate::mcp_http::json_result(record_now(event).await)
+}
+
+/// Clear one error badge without removing its timeline history.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub(crate) async fn timeline_acknowledge(id: i64) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || super::acknowledge(&db_path(), id))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct AcknowledgeInput {
+    id: i64,
+}
+
+pub(crate) async fn endpoint_acknowledge(Json(input): Json<AcknowledgeInput>) -> Response {
+    crate::mcp_http::json_result(timeline_acknowledge(input.id).await)
 }

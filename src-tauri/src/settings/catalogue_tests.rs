@@ -218,6 +218,7 @@ fn generated_typescript_matches_native_catalogue() {
     let prefs: crate::config::UIPrefsConfig = serde_json::from_value(json!({})).unwrap();
     let mut wrong = Vec::new();
     for (id, effective) in [
+        ("app.github_pr_event_streams", json!(false)),
         ("preferences.sidebar_width", json!(300)),
         ("preferences.settings_nav_width", json!(232)),
         ("voice.speech_engine", json!("edge")),
@@ -236,6 +237,19 @@ fn generated_typescript_matches_native_catalogue() {
             "serde preferences: {} / {}",
             prefs.sidebar_width, prefs.settings_nav_width
         ));
+    }
+    // Catches: fresh installs or legacy files opt in without the user choosing it.
+    let mut legacy_app = serde_json::to_value(crate::config::AppConfig::default()).unwrap();
+    if legacy_app["github_pr_event_streams"] != json!(false) {
+        wrong.push("fresh app config enabled PR event streams".into());
+    }
+    legacy_app
+        .as_object_mut()
+        .unwrap()
+        .remove("github_pr_event_streams");
+    let legacy_app: crate::config::AppConfig = serde_json::from_value(legacy_app).unwrap();
+    if legacy_app.github_pr_event_streams {
+        wrong.push("legacy app config enabled PR event streams".into());
     }
     // An absent legacy choice must still reach the existing installation resolver.
     let legacy: crate::config::DictationConfig = serde_json::from_value(json!({})).unwrap();

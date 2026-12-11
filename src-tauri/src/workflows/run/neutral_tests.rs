@@ -138,6 +138,7 @@ fn fixture() -> (
             max_activations: 20,
             max_concurrency: 2,
             max_duration_ms: 60_000,
+            effect_quotas: Default::default(),
         },
     };
     (dir, workflows, catalog, handlers, request)

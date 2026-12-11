@@ -74,7 +74,7 @@ export interface WorkspaceLifecycleStatus {
 }
 
 /** Why a workspace is or is not eligible for cleanup. Proof and safety stay separate. */
-export type WorkspaceCleanupReason = "merged" | "uncertain" | "unmerged" | "safety-blocked";
+export type WorkspaceCleanupReason = "merged" | "uncertain" | "unmerged" | "safety-blocked" | "archive-refused";
 
 /** One workspace with its terminals. */
 export interface WorkspaceState {

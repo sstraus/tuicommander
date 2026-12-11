@@ -76,16 +76,18 @@ A repo with exactly one matching account/remote resolves automatically without a
 
 ## PR Monitoring
 
-For GitHub.com accounts with Event Streams preview access, visible repositories
-receive PR review, merge, push, conflict and check-suite hints over a native
-connection. TUIC then fetches the latest state. It does not need a webhook or a
+After GitHub grants Event Streams preview access, enable **GitHub PR event streams**
+in **Settings → Application → All settings (Expert)**. It is off by default.
+When enabled, visible GitHub.com repositories receive PR review, merge, push,
+conflict and check-suite hints over a native connection. TUIC then fetches the
+latest state. It does not need a webhook or a
 running CLI command. Other accounts and Enterprise hosts continue to poll.
 
-When every open PR has a live stream, periodic reconciliation can wait five
-minutes. New PRs and issues are still discovered by polling. Connection errors,
+When every open PR has a live stream, periodic reconciliation can run less often.
+New PRs and issues are still discovered by polling. Connection errors,
 preview refusal, and subscription capacity limits preserve normal polling.
-Streams close when a repository or window is hidden, when its PR closes, and
-when TUIC stops. Commit statuses and conversation comments still rely on polling.
+Streams close when you turn the setting off, when a repository or window is
+hidden, when its PR closes, and when TUIC stops. Commit statuses and conversation comments still rely on polling.
 
 
 When you have a branch with an open pull request, the sidebar shows:
@@ -101,7 +103,7 @@ A colored badge next to the branch name showing the PR number:
 | Red | Closed |
 | Gray/dim | Draft |
 
-Click the PR badge to open the PR detail popover.
+Click the PR badge to open the PR tab of the git panel.
 
 ### CI Ring
 
@@ -119,9 +121,9 @@ The ring segments are proportional to the number of checks in each state. Click 
 
 Per-branch addition/deletion counts shown as `+N / -N` next to the branch name.
 
-## PR Detail Popover
+## PR Tab
 
-Click a PR badge or CI ring to open the detail popover. Shows:
+Click a PR badge or CI ring to open the **PR** tab of the git panel. It follows the focused worktree. When you open it for another branch, the header names that branch until you focus another worktree. Shows:
 
 - **PR title and number** with link to GitHub
 - **Author and timestamps** (created, last updated)
@@ -160,7 +162,7 @@ When any branch has a PR event that needs attention, a bell icon with a count ba
 
 ### Interacting with Notifications
 
-- **Click a notification item** — Opens the full PR detail popover for that branch
+- **Click a notification item** — Opens that PR conversation in Tasks
 - **Click the dismiss (x) button** on an item — Dismiss that single notification
 - **Click "Dismiss All"** — Clear all notifications at once
 
@@ -170,7 +172,7 @@ While TUICommander is in the background, **ready**, **CI failed**, **changes req
 
 ### PR Badge on Sidebar Branches
 
-Click the colored PR status badge on any branch in the sidebar to open the PR detail popover directly. If the details do not fit, scroll inside the popover. The PR title and close button stay visible. Dismissing the popover keeps it closed on the current branch, even after PR data refreshes. Click the PR badge to reopen it, or switch branches to let auto-show run again.
+Click the colored PR status badge on any branch in the sidebar to open the PR tab for that branch. The PR title stays visible while the tab scrolls. Auto-show opens the tab once per branch visit and never replaces another open right-side panel.
 
 ## Polling
 
@@ -246,9 +248,9 @@ When a branch exists only on the remote (not checked out locally) but has an ope
 - **Checkout** — Creates a local tracking branch from the remote
 - **Create Worktree** — Creates a worktree for the branch
 
-### PR Detail Popover Actions
+### PR Tab Actions
 
-Clicking the PR badge on any branch (local or remote-only) opens the detail popover. Available actions:
+Clicking the PR badge on any branch (local or remote-only) opens the PR tab. Available actions:
 
 | Button | When Shown | What It Does |
 |--------|------------|--------------|
@@ -258,7 +260,7 @@ Clicking the PR badge on any branch (local or remote-only) opens the detail popo
 
 ### Post-Merge Cleanup
 
-After merging a PR from the popover, a **cleanup dialog** appears with checkable steps:
+After merging a PR from the PR tab, a **cleanup dialog** appears with checkable steps:
 
 1. **Switch to base branch** — if the working directory has uncommitted changes, they are automatically stashed. An inline warning shows with an optional "Unstash after switch" checkbox
 2. **Pull base branch** — fast-forward only
@@ -388,4 +390,7 @@ interval. GitHub can use this response for an inaccessible private repository to
 
 ### Shared post-merge cleanup
 
-PR details, the GitHub sidebar and the app cleanup dialog use the same backend step runner. A failed step stops later steps and leaves the dialog open with the error. An unchecked worktree step preserves its checkout when the local branch is deleted. Keep writes the same host-owned, fingerprint-bound lease used by automatic worktree archive; **Reset Keep** clears it for all views.
+PR details, the GitHub sidebar and the app cleanup dialog use the same backend step runner. A failed step stops later steps and leaves the dialog open with the error. An unchecked worktree step preserves its checkout when the local branch is deleted. Keep writes the same host-owned, fingerprint-bound lease used by automatic worktree archive; A checkout hook can change that fingerprint when Git detaches the worktree;
+the runner refreshes the lease after detaching. If that refresh fails after
+branch deletion, the step reports a warning instead of reporting the deletion
+as failed. **Reset Keep** clears it for all views.

@@ -117,6 +117,7 @@ impl ConnectorAdapter {
             }
             FamilyBinding::GitHub => Ok(Self::GitHub(GitHubHost {
                 state,
+                approval,
                 authority: Arc::new(grant),
             })),
             FamilyBinding::Model | FamilyBinding::Approval => {

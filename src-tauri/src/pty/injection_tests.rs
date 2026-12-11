@@ -2230,7 +2230,7 @@ fn agent_submission_writer_lock_prevents_raw_input_splicing() {
     );
 }
 
-/// `INJECT_ENTER_GAP` is 50 ms of REAL time that cannot be shortened, paid
+/// The Ctrl-U gap is 50 ms of REAL time that cannot be shortened, paid
 /// twice per message (~100 ms: before the text and before the Enter), and it is
 /// held under the session writer mutex on purpose — `agent_submission_writer_
 /// lock_prevents_raw_input_splicing` pins that exact byte sequence. So the only
@@ -2255,7 +2255,7 @@ fn flush_hands_the_enter_gap_to_the_injection_worker_not_the_caller() {
     flush_pending_injections(&state, "detached-flush");
     let returned_in = started.elapsed();
     assert!(
-        returned_in < INJECT_ENTER_GAP / 2,
+        returned_in < injection_clear_gap() / 2,
         "the caller must not wait out the injection's Enter gap; returned in {returned_in:?}"
     );
 
@@ -3369,32 +3369,40 @@ fn long_single_line_payload_framing_and_known_agent_gaps() {
         "future-agent",
     ] {
         let profile = agent_submit_profile(Some(agent));
-        assert_eq!((profile.payload)(&long), long, "{agent} must stay plain");
+        assert_eq!(profile.payload(&long), long, "{agent} must stay plain");
         assert!(
-            profile.enter_gap >= std::time::Duration::from_millis(50),
+            profile.enter_gap() >= std::time::Duration::from_millis(50),
             "{agent} gap"
         );
     }
-    assert_eq!((agent_submit_profile(None).payload)(&long), long);
-    assert!(agent_submit_profile(None).enter_gap >= std::time::Duration::from_millis(50));
+    assert_eq!(agent_submit_profile(None).payload(&long), long);
+    assert!(agent_submit_profile(None).enter_gap() >= std::time::Duration::from_millis(50));
     let codex = agent_submit_profile(Some("codex"));
-    assert_eq!((codex.payload)(&long), format!("\x1b[200~{long}\x1b[201~"));
+    // Astral input must cross the same scalar boundary as browser-originated input.
+    let at_limit = "🚀".repeat(500);
+    assert_eq!(codex.payload(&at_limit), at_limit);
+    let above_limit = format!("{at_limit}🚀");
+    assert_eq!(
+        codex.payload(&above_limit),
+        format!("\x1b[200~{above_limit}\x1b[201~")
+    );
+    assert_eq!(codex.payload(&long), format!("\x1b[200~{long}\x1b[201~"));
     // Short text, a slash command and a one-key answer stay plain keystrokes.
     for short in ["y", "/status", &"x".repeat(500)] {
-        assert_eq!((codex.payload)(short), short);
+        assert_eq!(codex.payload(short), short);
     }
     let claude = agent_submit_profile(Some("claude"));
-    assert_eq!((claude.payload)(&long), format!("\x1b[200~{long}\x1b[201~"));
+    assert_eq!(claude.payload(&long), format!("\x1b[200~{long}\x1b[201~"));
     for short in ["y", "/status", &"x".repeat(500)] {
-        assert_eq!((claude.payload)(short), short);
+        assert_eq!(claude.payload(short), short);
     }
     // Catches: counting characters misses multibyte text beyond the read margin.
     let multibyte = "界".repeat(167);
     assert_eq!(
-        (claude.payload)(&multibyte),
+        claude.payload(&multibyte),
         format!("\x1b[200~{multibyte}\x1b[201~")
     );
-    assert!(codex.enter_gap >= std::time::Duration::from_millis(50));
+    assert!(codex.enter_gap() >= std::time::Duration::from_millis(50));
 }
 
 /// Critic (1163): a human answer to a Codex question is a keypress, not prose.
@@ -3555,7 +3563,7 @@ fn exited_event_reaches_parent_when_tombstone_cleanup_runs_before_the_reader() {
 
     // Killer thread finishes first; the reader reaches EOF afterwards. A second
     // call (the panic path) must not duplicate the event.
-    teardown_session_state(child_id, &state, Teardown::Exited);
+    release_live_state(child_id, &state);
     mark_session_exited(child_id, &state);
     mark_session_exited(child_id, &state);
 

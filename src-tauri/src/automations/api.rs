@@ -10,23 +10,18 @@ use super::{
 };
 use crate::state::AppState;
 use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum AutomationAction {
-    List {},
-    Templates {},
     Profiles {},
-    Template {
-        template_id: String,
-        repository: String,
-        run_config: String,
-        timezone: Option<String>,
-    },
+    List {},
     Get {
+        /// Definition id, or saved run id for run/worktree_preview/cleanup_worktree
         id: String,
     },
     Create {
@@ -36,6 +31,7 @@ pub(crate) enum AutomationAction {
     },
     Update {
         id: Option<String>,
+        #[schemars(with = "Value")]
         definition: Option<AutomationDefinition>,
         enabled: Option<bool>,
     },
@@ -57,17 +53,13 @@ pub(crate) enum AutomationAction {
     ListRuns {
         id: Option<String>,
         #[serde(default = "history_limit")]
+        #[schemars(range(min = 1, max = 100))]
         limit: u32,
         #[serde(default)]
         offset: u32,
         #[serde(default)]
+        /// Group identical failures before pagination; each representative includes failure_count
         group_failures: bool,
-    },
-    WorktreePreview {
-        id: String,
-    },
-    CleanupWorktree {
-        id: String,
     },
     Summary {
         window: SummaryWindow,
@@ -76,15 +68,33 @@ pub(crate) enum AutomationAction {
         cron: String,
         timezone: Option<String>,
         #[serde(default = "preview_count")]
+        #[schemars(range(min = 1, max = 20))]
         count: usize,
     },
     PreviewDefinition {
+        #[schemars(with = "Value")]
         definition: AutomationDefinition,
         #[serde(default = "preview_count")]
+        #[schemars(range(min = 1, max = 20))]
         count: usize,
     },
     Preset {
+        #[schemars(with = "Value")]
         preset: SchedulePreset,
+    },
+    Templates {},
+    Template {
+        /// Built-in template id from templates
+        template_id: String,
+        repository: String,
+        run_config: String,
+        timezone: Option<String>,
+    },
+    WorktreePreview {
+        id: String,
+    },
+    CleanupWorktree {
+        id: String,
     },
 }
 fn history_limit() -> u32 {
@@ -121,18 +131,25 @@ pub(crate) async fn execute_as(
     state: Arc<AppState>,
     caller: Caller,
 ) -> Result<Value, String> {
-    let reply = execute_action(input, state, caller).await?;
+    execute_decoded(parse(input)?, state, caller).await
+}
+
+pub(crate) async fn execute_decoded(
+    action: AutomationAction,
+    state: Arc<AppState>,
+    caller: Caller,
+) -> Result<Value, String> {
+    let reply = execute_action(action, state, caller).await?;
     // Whether an automation exists decides if MCP lists `automations`.
     crate::mcp_http::tool_usage::note_definitions_changed();
     Ok(reply)
 }
 
 async fn execute_action(
-    input: Value,
+    mut action: AutomationAction,
     state: Arc<AppState>,
     caller: Caller,
 ) -> Result<Value, String> {
-    let mut action = parse(input)?;
     caller.creator(&action)?;
     if let AutomationAction::Create {
         definition,
@@ -256,23 +273,52 @@ fn execute_stored_configured(
             let config = definitions.load()?;
             for definition in &config.definitions {
                 let cursor = cursor(runs, &definition.id)?;
-                let schedule = definition.schedule()?;
-                let next = if definition.enabled && !schedule.is_completed(cursor) {
-                    schedule.next_after(now.max(cursor.unwrap_or(now)))?
+                let profile_error = validate_profile(definition).err();
+                let upcoming = if definition.enabled && profile_error.is_none() {
+                    schedule::once::preview_definition(
+                        definition,
+                        now.max(cursor.unwrap_or(now)),
+                        2,
+                        cursor,
+                    )?
+                    .occurrences
+                    .into_iter()
+                    .map(|instant| instant.timestamp_millis())
+                    .collect::<Vec<_>>()
                 } else {
-                    None
+                    Vec::new()
                 };
-                let last = runs
-                    .history(Some(&definition.id), 1, 0)?
-                    .first()
-                    .map(|run| run.status);
-                let profile_error = profiles.and_then(|profiles| {
-                    profiles
-                        .require_named_run_config(&definition.run_config)
-                        .err()
+                let history = runs.history(Some(&definition.id), 1, 0)?;
+                let last = history.first().map(|run| {
+                    let channels =
+                        super::notifications::transition(run).map_or_else(Vec::new, |transition| {
+                            ["bell", "push", "telegram"]
+                                .into_iter()
+                                .filter(|channel| {
+                                    runs.notification(&run.id, transition, channel).is_ok_and(
+                                        |delivery| {
+                                            delivery.status == super::run::DeliveryStatus::Confirmed
+                                        },
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                    json!({
+                        "id": run.id,
+                        "status": run.status,
+                        "at_ms": run.created_ms,
+                        "reason": run.reason,
+                        "channels": channels,
+                    })
                 });
-                let next = next.filter(|_| profile_error.is_none());
-                items.push(json!({"definition": definition, "next_run_ms": next.map(|t| t.timestamp_millis()), "last_status": last, "run_config_error": profile_error}));
+                items.push(json!({
+                    "definition": definition,
+                    "next_run_ms": upcoming.first(),
+                    "upcoming_run_ms": upcoming,
+                    "last_status": history.first().map(|run| run.status),
+                    "last_run": last,
+                    "run_config_error": profile_error,
+                }));
             }
             Ok(Value::Array(items))
         }

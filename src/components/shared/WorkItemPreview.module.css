@@ -20,6 +20,64 @@
   font-size: var(--font-sm);
 }
 
+/* Markdown inside a panel preview follows the panel text, not the full-size viewer
+   (global #markdown-content rules in ui/markdown-content.css). */
+.markdown :global(#markdown-content),
+.comments :global(#markdown-content) {
+  padding: 0;
+  font-size: inherit;
+  line-height: 1.45;
+}
+
+.markdown :global(#markdown-content > :first-child),
+.comments :global(#markdown-content > :first-child) {
+  margin-top: 0;
+}
+
+.markdown :global(#markdown-content :is(h1, h2, h3)),
+.comments :global(#markdown-content :is(h1, h2, h3)) {
+  font-size: var(--font-md);
+  margin: 10px 0 4px;
+  padding-bottom: 0;
+  border-bottom: 0;
+  line-height: 1.3;
+}
+
+.markdown :global(#markdown-content :is(h4, h5, h6)),
+.comments :global(#markdown-content :is(h4, h5, h6)) {
+  font-size: inherit;
+  margin: 8px 0 2px;
+}
+
+.markdown :global(#markdown-content :is(p, ul, ol, pre, blockquote, table)),
+.comments :global(#markdown-content :is(p, ul, ol, pre, blockquote, table)) {
+  margin-bottom: 6px;
+}
+
+.markdown :global(#markdown-content :is(ul, ol)),
+.comments :global(#markdown-content :is(ul, ol)) {
+  padding-left: 1.4em;
+}
+
+.markdown :global(#markdown-content li + li),
+.comments :global(#markdown-content li + li) {
+  margin-top: 2px;
+}
+
+/* Loose lists wrap the task checkbox in a <p>. */
+.markdown :global(#markdown-content li:has(> input[type="checkbox"], > p > input[type="checkbox"])),
+.comments :global(#markdown-content li:has(> input[type="checkbox"], > p > input[type="checkbox"])) {
+  list-style: none;
+  margin-left: -1.2em;
+}
+
+
+.markdown :global(#markdown-content pre),
+.comments :global(#markdown-content pre) {
+  padding: 6px 8px;
+  font-size: var(--font-xs);
+}
+
 button[data-control-layout="row"].openAll {
   background: none;
   border: none;

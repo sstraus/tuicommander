@@ -2915,51 +2915,7 @@ button.crossRepoChildren {
 	text-overflow: ellipsis;
 }
 
-/* "Needs you": waiting sessions whose rows are out of sight. */
-button[data-control-layout="card"].needsYouBanner {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 6px 8px 2px;
-  padding: 6px 9px;
-  border: 1px solid var(--attention);
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--attention) 14%, var(--bg-secondary));
-  color: var(--attention);
-  font: inherit;
-  font-weight: 600;
-  text-align: left;
-  cursor: pointer;
-  flex: none;
-  min-width: 0;
-}
-
-button[data-control-layout="card"].needsYouBanner:hover {
-  background: color-mix(in srgb, var(--attention) 24%, var(--bg-secondary));
-}
-
-.needsYouBannerDot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--attention);
-  flex: none;
-}
-
-.needsYouBannerNames {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg-secondary);
-  font-weight: 400;
-}
-
-.needsYouBannerArrow {
-  margin-left: auto;
-  flex: none;
-}
-
+/* Repository attention counts use the pinned Agents section. */
 .needsYouChip {
   color: var(--attention);
   font-weight: 600;

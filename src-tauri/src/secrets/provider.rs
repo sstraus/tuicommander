@@ -47,19 +47,25 @@ pub(crate) trait SecretProvider {
 }
 
 /// One entry of `secret put references`: an `op://` reference and an optional account.
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
+#[schemars(inline)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReferencePut {
+    /// put: resolve references instead of taking values; the reply carries names only
     pub references: Vec<ReferenceEntry>,
     pub scope: String,
     pub ttl: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
+#[schemars(inline)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReferenceEntry {
+    /// Env var name in the child
     pub name: String,
+    /// op://vault/item/field, resolved now with the 1Password CLI
     pub op: String,
+    /// 1Password account shorthand (op only)
     pub account: Option<String>,
 }
 

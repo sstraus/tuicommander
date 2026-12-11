@@ -44,8 +44,10 @@ vi.mock("@tauri-apps/api/window", () => ({
 vi.mock("@tauri-apps/plugin-dialog", () => ({
 	open: vi.fn().mockResolvedValue(null),
 }));
+const mockRevealItemInDir = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 vi.mock("@tauri-apps/plugin-opener", () => ({
 	openUrl: vi.fn().mockResolvedValue(undefined),
+	revealItemInDir: mockRevealItemInDir,
 }));
 
 import type { ContextMenuItem } from "../../components/ContextMenu/ContextMenu";
@@ -122,6 +124,7 @@ describe("TabBar", () => {
 			fontSize: number;
 			cwd: string | null;
 			awaitingInput: AwaitingInputType;
+			sessionActivity: import("../../utils/terminalVisualState").SessionActivity;
 			lastError: string;
 		}> = {},
 	) {
@@ -130,10 +133,12 @@ describe("TabBar", () => {
 			sessionId: overrides.sessionId ?? null,
 			fontSize: overrides.fontSize ?? 14,
 			cwd: overrides.cwd ?? null,
-			awaitingInput: overrides.awaitingInput ?? null,
+			awaitingInput: overrides.awaitingInput === "question" ? "question" : null,
 			...(overrides.lastError ? { lastError: overrides.lastError } : {}),
 		});
-		if (overrides.awaitingInput) terminalsStore.update(id, { sessionActivity: overrides.awaitingInput });
+		if (overrides.sessionActivity || overrides.awaitingInput) {
+			terminalsStore.update(id, { sessionActivity: overrides.sessionActivity ?? overrides.awaitingInput });
+		}
 		return id;
 	}
 
@@ -207,20 +212,26 @@ describe("TabBar", () => {
 		const { useTerminalContextMenus } = await import("../../hooks/useTerminalContextMenus");
 		const { handleIntentEvent } = await import("../../components/Terminal/intentTitle");
 		const id = addTerminal({ name: "Terminal" });
-		const menus = useTerminalContextMenus({
-			agentDetection: { getAvailable: () => [{ type: "ego" }] },
-			gitOps: { handleAddTerminalToWorkspace: async () => id },
-		} as never);
-		const view = render(() => (
-			<TabBar
-				onTabSelect={() => {}}
-				onTabClose={() => {}}
-				onCloseOthers={() => {}}
-				onCloseToRight={() => {}}
-				onNewTab={() => {}}
-			/>
-		));
-		await (await menus.buildNewTabAgentMenuItems("/repo", "main"))[0].action();
+		let menus!: ReturnType<typeof useTerminalContextMenus>;
+		const view = render(() => {
+			menus = useTerminalContextMenus({
+				contextMenuVisible: () => false,
+				agentDetection: { detections: () => new Map([["ego", { type: "ego", available: true }]]) },
+				gitOps: { handleAddTerminalToWorkspace: async () => id },
+			} as never);
+			return (
+				<TabBar
+					onTabSelect={() => {}}
+					onTabClose={() => {}}
+					onCloseOthers={() => {}}
+					onCloseToRight={() => {}}
+					onNewTab={() => {}}
+				/>
+			);
+		});
+		const launch = (await menus.buildNewTabAgentMenuItems("/repo", "main")).find((item) => item.agentType === "ego")!;
+		await launch.action();
+		expect(view.getByText("ego")).toBeTruthy();
 		handleIntentEvent({
 			terminalId: id,
 			text: "Working on images",
@@ -552,27 +563,6 @@ describe("TabBar", () => {
 		expect(tabs[1].classList.contains("active")).toBe(false);
 	});
 
-	it("activity flag does NOT produce a visible dot class (busy covers it)", () => {
-		const id1 = addTerminal({ name: "Active" });
-		const id2 = addTerminal({ name: "Background" });
-		terminalsStore.setActive(id1);
-		terminalsStore.update(id2, { activity: true });
-
-		const { container } = render(() => (
-			<TabBar
-				onTabSelect={() => {}}
-				onTabClose={() => {}}
-				onCloseOthers={() => {}}
-				onCloseToRight={() => {}}
-				onNewTab={() => {}}
-			/>
-		));
-		const tabs = container.querySelectorAll(".tab");
-		// activity flag no longer drives dot color — busy state does
-		expect(tabs[0].classList.contains("hasActivity")).toBe(false);
-		expect(tabs[1].classList.contains("hasActivity")).toBe(false);
-	});
-
 	it("tab awaiting input has 'awaitingInput awaitingQuestion' class", () => {
 		const id = addTerminal({ name: "Waiting", awaitingInput: "question" });
 		terminalsStore.setActive(id);
@@ -594,7 +584,12 @@ describe("TabBar", () => {
 	// Catches: the agent's error text never reaches the tab, so a dead tab
 	// looks the same as any other failure.
 	it("tab awaiting error input has correct class and shows the error text", () => {
-		const id = addTerminal({ name: "Error", awaitingInput: "error", lastError: "model refuses it" });
+		const id = addTerminal({
+			name: "Error",
+			awaitingInput: null,
+			sessionActivity: "error",
+			lastError: "model refuses it",
+		});
 		terminalsStore.setActive(id);
 
 		const { container } = render(() => (
@@ -1643,6 +1638,30 @@ describe("TabBar", () => {
 			expect(mockOpenLocalPath).not.toHaveBeenCalled();
 		});
 
+		// Catches: a report opened from outside every repository having no way to be
+		// found on disk, or the reveal receiving a repo-relative path.
+		it("reveals an out-of-repo markdown file in the file manager by its absolute path", async () => {
+			mockRevealItemInDir.mockClear();
+			mdTabsStore.add("/repo", "/Users/boss/Gits/.tmp/it/report.md");
+			const { container } = renderTabBar();
+			fireEvent.contextMenu(container.querySelector(".mdTab")!);
+			const labels = Array.from(container.querySelectorAll(".menu .item .label")).map((l) => l.textContent);
+			expect(labels.indexOf("Reveal in File Manager")).toBe(labels.indexOf("Copy Path") + 1);
+			const item = Array.from(container.querySelectorAll(".menu .item")).find(
+				(i) => i.querySelector(".label")?.textContent === "Reveal in File Manager",
+			)!;
+			fireEvent.click(item);
+			await vi.waitFor(() => expect(mockRevealItemInDir).toHaveBeenCalledWith("/Users/boss/Gits/.tmp/it/report.md"));
+		});
+
+		it("offers no Reveal in File Manager for a panel tab with inline HTML only", () => {
+			mdTabsStore.openUiTab("inline2", "Inline panel", "<p>hi</p>", false, undefined, false);
+			const { container } = renderTabBar();
+			fireEvent.contextMenu(container.querySelector(".panelTab")!);
+			const labels = Array.from(container.querySelectorAll(".menu .item .label")).map((l) => l.textContent);
+			expect(labels).not.toContain("Reveal in File Manager");
+		});
+
 		it("offers no Copy Path for a panel tab with inline HTML only", () => {
 			mdTabsStore.openUiTab("inline", "Inline panel", "<p>hi</p>", false, undefined, false);
 			const { container } = renderTabBar();
@@ -1659,6 +1678,43 @@ describe("TabBar", () => {
 		});
 	});
 
+	function openDiagnostics(container: HTMLElement) {
+		if (
+			Array.from(container.querySelectorAll(".menu .label")).some((node) =>
+				/^(Alias|Session):/.test(node.textContent ?? ""),
+			)
+		)
+			return;
+		const label = Array.from(container.querySelectorAll(".menu .label")).find(
+			(node) => node.textContent === "Diagnostics",
+		);
+		if (label) fireEvent.click(label);
+	}
+
+	// Catches: Diagnostics blending into workspace actions or opening with a divider.
+	it("separates Diagnostics from ordinary actions without a leading submenu divider", () => {
+		const id = addTerminal({ sessionId: "diagnostics-session" });
+		const { container } = render(() => (
+			<TabBar
+				onTabSelect={() => {}}
+				onTabClose={() => {}}
+				onCloseOthers={() => {}}
+				onCloseToRight={() => {}}
+				onNewTab={() => {}}
+			/>
+		));
+		fireEvent.contextMenu(container.querySelector(`[data-tab-id="${id}"]`)!);
+		const label = Array.from(container.querySelectorAll(".menu .label")).find(
+			(node) => node.textContent === "Diagnostics",
+		)!;
+		const row = label.closest(".itemWrap")!;
+		expect(row.previousElementSibling?.classList.contains("separator")).toBe(true);
+		fireEvent.click(label);
+		const submenu = row.querySelector(".submenu")!;
+		expect(submenu.firstElementChild?.classList.contains("separator")).toBe(false);
+		expect(submenu.textContent).toContain("Session: diagnostics-session");
+	});
+
 	describe("alias context menu item", () => {
 		const renderTabBar = () =>
 			render(() => (
@@ -1673,6 +1729,7 @@ describe("TabBar", () => {
 
 		function aliasItem(container: HTMLElement): Element | undefined {
 			fireEvent.contextMenu(container.querySelector(".tab")!);
+			openDiagnostics(container);
 			return Array.from(container.querySelectorAll(".menu .item")).find((item) =>
 				item.querySelector(".label")?.textContent?.startsWith("Alias:"),
 			);
@@ -1739,6 +1796,7 @@ describe("TabBar", () => {
 				);
 				const view = renderIdentifierMenu();
 				fireEvent.contextMenu(view.container.querySelector(`[data-tab-id="${id}"]`)!);
+				openDiagnostics(view.container);
 				fireEvent.click(view.getByText("Alias: durable-alias"));
 				expect(mockWriteClipboard).toHaveBeenLastCalledWith("durable-alias");
 				finish?.([]);
@@ -1774,6 +1832,7 @@ describe("TabBar", () => {
 			await settleIdentity();
 			expect(view.queryByText("Alias: old-alias")).toBeNull();
 			expect(view.queryByText("Alias: wrong-host")).toBeNull();
+			openDiagnostics(view.container);
 			fireEvent.click(view.getByText("Alias: new-alias"));
 			expect(mockWriteClipboard).toHaveBeenLastCalledWith("new-alias");
 			await settleIdentity();
@@ -1792,6 +1851,8 @@ describe("TabBar", () => {
 			);
 			const view = renderIdentifierMenu();
 			fireEvent.contextMenu(view.container.querySelector(`[data-tab-id="${id}"]`)!);
+			openDiagnostics(view.container);
+			expect(view.getByText("Session: old-session")).toBeTruthy();
 			terminalsStore.update(id, { sessionId: null });
 			finish([{ session_id: "old-session", alias: "stale-alias" }]);
 			await settleIdentity();
@@ -1828,6 +1889,7 @@ describe("TabBar", () => {
 			));
 			fireEvent.contextMenu(view.container.querySelector(`[data-tab-id="${second}"]`)!);
 			for (let n = 0; n < 5; n++) await Promise.resolve();
+			openDiagnostics(view.container);
 			const labels = Array.from(view.container.querySelectorAll(".menu .label"), (node) => node.textContent);
 			expect(labels.filter((label) => /Alias:|Session:|Copy (alias|session|process)/.test(label ?? ""))).toEqual([
 				"Session: a1223344-5566-7788-99aa-bbccddeeff00",
@@ -1839,6 +1901,7 @@ describe("TabBar", () => {
 			]) {
 				fireEvent.contextMenu(view.container.querySelector(`[data-tab-id="${second}"]`)!);
 				for (let n = 0; n < 5; n++) await Promise.resolve();
+				openDiagnostics(view.container);
 				fireEvent.click(view.getByText(label));
 				for (let n = 0; n < 5; n++) await Promise.resolve();
 				expect(mockWriteClipboard).toHaveBeenCalledWith(value);
@@ -1889,6 +1952,31 @@ describe("TabBar", () => {
 		});
 
 		describe("Split pane menu", () => {
+			// Catches: menu split actions target the active tab instead of the right-clicked tab.
+			it("offers both split directions for the selected tab without a prior split", () => {
+				const id = addTerminal({ name: "Agent" });
+				const split = vi.fn();
+				const view = render(() => (
+					<TabBar
+						onTabSelect={() => {}}
+						onTabClose={() => {}}
+						onCloseOthers={() => {}}
+						onCloseToRight={() => {}}
+						onNewTab={() => {}}
+						onSplit={split}
+					/>
+				));
+				for (const [label, direction] of [
+					["Split Right", "vertical"],
+					["Split Down", "horizontal"],
+				]) {
+					fireEvent.contextMenu(view.container.querySelector(`[data-tab-id="${id}"]`)!);
+					fireEvent.click(view.getByText(label));
+					expect(split).toHaveBeenLastCalledWith(id, direction);
+				}
+				expect(view.getByTitle(/Launch agent/).textContent).toBe("+");
+			});
+
 			afterEach(() => paneLayoutStore.reset());
 			const menuLabels = (container: HTMLElement) =>
 				Array.from(container.querySelectorAll(".menu .item .label")).map((n) => n.textContent);
