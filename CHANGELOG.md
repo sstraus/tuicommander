@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A `suggest:` line cut off before its closing `]` no longer hides everything down to the next `]` on the screen. A shortened Claude Code recap could hide the agent's input box and whole answers (#177, #178, thanks to @mliebischer).
+
 ## [2.1.5] - 2026-12-10
 
 ### CI
