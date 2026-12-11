@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- When a terminal tab cuts a long name, its tooltip now starts with the full name, above the alias and shortcut (#174, #176, thanks to @mliebischer).
+
 ## [2.1.5] - 2026-12-10
 
 ### CI

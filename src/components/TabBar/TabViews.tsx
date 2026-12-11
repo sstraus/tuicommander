@@ -1,4 +1,4 @@
-import { type Component, createSignal, For, Show } from "solid-js";
+import { type Component, createEffect, createSignal, For, Show } from "solid-js";
 import { t } from "../../i18n";
 import { diffTabsStore } from "../../stores/diffTabs";
 import { editorTabsStore } from "../../stores/editorTabs";
@@ -133,6 +133,26 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 		else props.onSelect(props.id);
 	};
 
+	// A name the tab cuts goes into the tooltip. Only the name counts, not the prefix and
+	// the badges beside it. Measured while the pointer is over the tab, again on a rename.
+	let nameEl: HTMLSpanElement | undefined;
+	const [nameCut, setNameCut] = createSignal(false);
+	createEffect(() => {
+		if (!hovered() || props.isEditing || !terminal()?.name) return;
+		const box = nameEl?.parentElement;
+		if (!nameEl || !box) return;
+		// A badge that overflows brings the "…" (at most 1em wide), which can hide the end of the name.
+		const dots = box.scrollWidth > box.clientWidth ? Number.parseFloat(getComputedStyle(box).fontSize) || 0 : 0;
+		setNameCut(nameEl.getBoundingClientRect().right > box.getBoundingClientRect().right - dots);
+	});
+	const title = () => {
+		const term = terminal();
+		const handle = term?.alias ?? `Terminal ${props.index + 1}`;
+		const shortcut = props.index < 9 ? ` (${keyFor(`switch-tab-${props.index + 1}`)})` : "";
+		const background = showBackground() && t("tabBar.backgroundWork", "Background work");
+		return [nameCut() && term?.name, `${handle}${shortcut}`, background, term?.lastError].filter(Boolean).join("\n");
+	};
+
 	return (
 		<Show when={terminal()}>
 			<div
@@ -164,7 +184,7 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 					}
 				}}
 				onContextMenu={(event) => props.onContextMenu(event, props.id)}
-				title={`${terminal()?.alias ?? `Terminal ${props.index + 1}`}${props.index < 9 ? ` (${keyFor(`switch-tab-${props.index + 1}`)})` : ""}${showBackground() ? `\n${t("tabBar.backgroundWork", "Background work")}` : ""}${terminal()?.lastError ? `\n${terminal()?.lastError}` : ""}`}
+				title={title()}
 				onPointerDown={(event) => !props.isEditing && props.onPointerDown(event, props.id)}
 				onMouseEnter={() => setHovered(true)}
 				onMouseLeave={() => setHovered(false)}
@@ -189,7 +209,7 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 							<Show when={terminal()?.isExternallyCreated && terminal()?.agentType}>
 								<span class={s.ptyPrefix}>PTY · </span>
 							</Show>
-							{terminal()?.name}
+							<span ref={(el) => (nameEl = el)}>{terminal()?.name}</span>
 							<Show when={terminal()?.providerRecovery}>
 								<span> · recovering</span>
 							</Show>
