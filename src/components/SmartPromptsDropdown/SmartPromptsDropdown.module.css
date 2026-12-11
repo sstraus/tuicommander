@@ -130,3 +130,8 @@
 }
 
 .searchInput { width: 100%; }
+
+.errorBanner {
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 8%, transparent);
+}

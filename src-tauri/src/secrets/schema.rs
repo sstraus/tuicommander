@@ -1,7 +1,8 @@
 //! Request schema contains metadata only, never values.
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
+#[schemars(inline)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FieldKind {
     Username,
@@ -10,11 +11,13 @@ pub(crate) enum FieldKind {
     Sso,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[schemars(inline)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Field {
     pub name: String,
     pub kind: FieldKind,
+    /// HTTP(S) SSO link to display without navigating
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<String>,
 }

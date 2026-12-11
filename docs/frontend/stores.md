@@ -32,7 +32,6 @@ interface TerminalData {
   awaitingInput: AwaitingInputType; // "question" | "error" | null
   awaitingInputConfident: boolean;  // High-confidence detection — don't clear on idle→busy
   shellState: ShellState;           // "busy" | "idle" | null
-  activity: boolean;
   unseen: boolean;                  // Terminal completed work while user wasn't viewing it
   progress: number | "indeterminate" | null; // OSC 9;4 progress (0-100), "indeterminate" for state 3, null when inactive
   agentType: AgentType | null;      // Detected foreground agent process (e.g. "claude")
@@ -67,7 +66,7 @@ interface TabLayout {
 |--------|-------------|
 | `add(data)` | Add a terminal |
 | `remove(id)` | Remove a terminal |
-| `setActive(id)` | Set active terminal (clears activity flag) |
+| `setActive(id)` | Set active terminal (clears the unseen receipt) |
 | `update(id, data)` | Partial update terminal data |
 | `setSessionId(id, sessionId)` | Update session ID |
 | `setFontSize(id, fontSize)` | Update font size |
@@ -104,6 +103,15 @@ The settings refresh coordinator owns repository reads and adoption. The legacy
 reader as settings events. Notifications queued together share a read; a notice
 during a read invalidates that result and schedules a replacement. Reconnects
 also use this reader. No keyboard or rendering delay is added.
+
+Both notices of one write carry the same settings `generation`, so the pair
+shares one fence and costs one read even when they arrive in different ticks.
+The save reply names the generation of this window's own write; its echo is not
+read. A generation announced while a save is in flight waits for that save to
+settle and is read only when it is not the window's own. A record whose disk
+copy differs from the baseline only in derived fields (diffstat, focus) is not
+re-adopted. `setWorkspace` does not save a patch of derived fields alone; they
+reach disk with the next real edit or the periodic terminal snapshot.
 
 Adoption waits for in-flight saves, keeps unsaved local intent, and advances the
 persisted baseline with adopted state. State and baseline changes are published
@@ -458,7 +466,7 @@ from a notification burst to overlap.
 ACP interaction notifications are keyed by connection and request ID, so a
 re-render cannot send a duplicate. Settlement closes the matching notification.
 
-`acpStore.turnOutcome` retains the latest streamed completion per attached session, including the turn ID on ACP v1 failures after `activeTurn` clears. Older replayed completions cannot replace it, and removed attachments release it. AI Chat matches it to locally submitted prompts before using the shared compact action and a single replay; history or another client's turn cannot start recovery.
+`acpStore.turnOutcome` retains the latest streamed completion per attached session, including the turn ID on failures after `activeTurn` clears. Older replayed completions cannot replace it, and removed attachments release it. AI Chat matches it to locally submitted prompts before using the shared compact action and a single replay; history or another client's turn cannot start recovery.
 
 `acpTranscript` also projects ACP session titles and usage by session ID. The
 AI Chat header, conversation picker and usage footer read that projection.
@@ -474,11 +482,12 @@ restore the same tabs; `useAcpChat` replays their ACP histories after connecting
 `config_option_update`, including an empty set. It applies the published options
 directly, without a snapshot request that could arrive after a confirmed settings
 change. Explicit requests still refresh the authoritative backend snapshot.
-`acpStore` takes `queuedPrompts` from the connection snapshot and replaces it
-on each `promptQueueChanged` event, so desktop and browser views share the
-same FIFO. `acpTranscript` adds a user message on `promptSent`, when the host
-has sent it to ego; a queued prompt cancelled before dispatch never enters
-the transcript.
+On ACP v2 the backend keeps no prompt queue: a prompt sent during a turn goes
+to ego at once. Snapshots and events carry no client queue state. `acpTranscript`
+adds a user message on `promptSent`, when the host has sent it to ego, and a
+failed entry on `promptRefused` when ego did not insert a prompt that joined a
+running turn (the turn goes on). `replayTruncated`, like a connection that ends
+during a replay, marks the session's history as incomplete.
 `turnFailed` carries an ACP error diagnostic into the transcript and restores
 the attachment state. A completed turn with no agent message receives an
 explicit no-reply entry.
@@ -577,7 +586,9 @@ Active prompt overlay state and agent stats buffer.
 ### diffTabsStore (`diffTabs.ts`) / mdTabsStore (`mdTabs.ts`)
 Open diff and markdown tab management (identical API patterns).
 
-MCP native Markdown file tabs survive document reloads through a per-window `sessionStorage` snapshot. `initApp` restores their MCP identity, file target, repository/branch scope and pin state after terminal adoption. The store then saves relevant changes synchronously, including closes, pinning and selection, so native recovery does not depend on `beforeunload`. The unload handler also saves a final snapshot. Both automatic and explicit saves wait until initial restoration finishes, preserving the unread snapshot if another reload interrupts startup. Restoration consumes the prior snapshot only once per document and still runs if restoring the active repository branch fails. The selected document is selected again; background tabs remain inactive. A new MCP event received during startup takes precedence over the snapshot, including one that moves the identity to an editor tab. Snapshots are consumed before parsing so corrupt JSON is not replayed on the next initialization. Restoration indexes existing Markdown/editor identities once, accepts the first valid entry per identity, and appends the new tabs and their display order in one batch; duplicate-heavy snapshots do not rescan the growing tab collection. User-opened files and generated or iframe panels are not included. This is reload recovery, not backend persistence across app restarts.
+All non-terminal tabs survive a reload of the same window through per-window `sessionStorage` snapshots. This includes user-opened Markdown and code files, diffs, generated tabs and iframe panels. The shared tab manager restores definitions, repository/branch scope, pins and IDs before startup opens are handled. It restores display order too, and reserves restored IDs so new tabs cannot overwrite existing ones. Selection is applied after terminal and branch restoration; a new non-terminal open during startup takes precedence. Snapshots are not updated until initialization finishes, so an interrupted boot cannot replace the previous document with an empty snapshot. Later close, pin and selection changes are saved synchronously. Each editor change updates the single store-owned draft and its original disk baseline, not just the first dirty transition. Editor draft storage writes wait for 400 ms of idle; an abrupt WebContent failure can lose edits within that interval. Draft text plus baselines have a shared limit of 1,000,000 UTF-16 characters per snapshot. A draft over the remaining limit is omitted with a warning, while its tab definition and other eligible drafts remain recoverable. Save large files before reloading. Unload and native background snapshots also flush the current state. Recovering a draft does not write it to disk; if disk content changed in the meantime, the conflict banner remains visible unless disk already equals the draft. A failed disk read retains the draft, and saving clears it. If storage rejects an editor snapshot, it retries once without drafts to keep tab definitions. Browser storage failures are logged; if even definitions cannot be written, the stale key is removed. Large generated panels or PR diff bodies can exceed window storage and prevent recovery of that domain. This is same-window reload recovery, not backend persistence across app restarts or shared state between windows.
+
+The existing MCP-native Markdown snapshot remains supported. A current startup event wins over its old identity, including a move from Markdown to an editor. Corrupt or duplicate MCP snapshot entries are not reopened, and repeated initialization does not replay a consumed snapshot.
 
 `mdTabsStore.openUiTab` treats URL and HTML content as alternatives. Updating an existing URL tab with HTML clears its URL; updating an HTML tab with a URL clears its HTML. Visibility is decided by the tab renderers, which unload hidden plugin and URL iframes.
 
@@ -848,4 +859,22 @@ Terminal Chat pending receipt matching uses the Rust-cleaned `pendingTexts` retu
 
 ### AI Chat voice bindings
 
-`chatVoiceTargets()` reads host-owned ACP attachments through `get_voice_targets`, so the Voice picker does not depend on the current window holding the chat stream. `stopChatVoice(sessionId)` releases only that chat binding; without a session id it releases the AI Chat binding when the last panel view closes. Terminal bindings are not affected. Spoken prompts enter the existing backend ACP prompt queue, not the terminal store or Compose.
+`chatVoiceTargets()` reads host-owned ACP attachments through `get_voice_targets`, so the Voice picker does not depend on the current window holding the chat stream. `stopChatVoice(sessionId)` releases only that chat binding; without a session id it releases the AI Chat binding when the last panel view closes. Terminal bindings are not affected. Spoken prompts are sent as ordinary backend ACP prompts, not through the terminal store or Compose.
+
+Terminal prompt draft owners share the transport's `session-closed` event on
+desktop and mobile. A closed owner flushes its active draft through the IndexedDB
+transaction boundary before `terminalPromptDraft` releases its cache entry;
+open sessions keep their owner and parked draft. The one app-lifetime event
+subscription does not grow with the number of sessions.
+
+### Activity ownership
+
+`TerminalData.sessionActivity` is the backend-owned status used by suspend eligibility,
+work-start composer readiness, question/error badges, native Chat prompts and
+waiting-session queries. A parsed server error can supply the retry-tip context,
+but the tip is shown only while the snapshot reports an error.
+`awaitingInput` retains question context only; it is not an error or busy status.
+Parsed PTY input/error events do not override the snapshot activity. The write-only
+`TerminalData.activity` flag is removed; `unseen` remains the local read receipt.
+Desktop and mobile share `BUSY_HOLD_MS` for plain shells only. Mobile status labels
+come from `SESSION_STATUS_LABELS`, whose keys match the states `deriveStatus` emits.

@@ -45,6 +45,7 @@ fn definition(inputs: ObjectSchema, outputs: ObjectSchema) -> NeutralDefinition 
         collections: BTreeMap::new(),
         loops: BTreeMap::new(),
         forks: BTreeMap::new(),
+        end_output_bindings: BTreeMap::new(),
         output_bindings: BTreeMap::new(),
         subflows: vec![],
     }
@@ -197,13 +198,9 @@ fn documented_list_output_feeds_bounded_subflow_aggregate_and_condition() {
         activity: 0,
         field: "items".into(),
     };
-    let api_values = catalog
-        .validate_output(
-            &catalog.pin(&api.id).unwrap(),
-            &handlers,
-            "done",
-            &BTreeMap::from([("items".into(), items)]),
-        )
+    let api_values = api
+        .outputs
+        .resolve(&BTreeMap::from([("items".into(), items)]), "outputs")
         .unwrap();
     let outputs = BTreeMap::from([(
         0,
@@ -237,15 +234,7 @@ fn documented_list_output_feeds_bounded_subflow_aggregate_and_condition() {
     for item in expanded.items().iter().rev() {
         let returned = child
             .definition
-            .resolve_outputs(&item.inputs, &BTreeMap::new(), &BTreeMap::new())
-            .unwrap();
-        catalog
-            .validate_output(
-                &catalog.pin(&subflow.id).unwrap(),
-                &handlers,
-                "done",
-                &returned.values,
-            )
+            .resolve_outputs("done", &item.inputs, &BTreeMap::new(), &BTreeMap::new())
             .unwrap();
         let fields = returned
             .values
@@ -311,7 +300,7 @@ fn documented_list_output_feeds_bounded_subflow_aggregate_and_condition() {
     );
     assert!(
         root.definition
-            .resolve_outputs(&BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new())
+            .resolve_outputs("done", &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new())
             .unwrap_err()
             .contains("unknown")
     );
@@ -326,7 +315,7 @@ fn documented_list_output_feeds_bounded_subflow_aggregate_and_condition() {
     assert!(evaluated.provenance.contains(&api_origin));
     let returned = root
         .definition
-        .resolve_outputs(&BTreeMap::new(), &BTreeMap::new(), &scopes)
+        .resolve_outputs("done", &BTreeMap::new(), &BTreeMap::new(), &scopes)
         .unwrap();
     assert_eq!(returned.values["total"], json!(2));
     assert_eq!(

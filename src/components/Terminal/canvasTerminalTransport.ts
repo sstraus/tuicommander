@@ -1,6 +1,6 @@
 import { appLogger } from "../../stores/appLogger";
 import { isTauri, rpc } from "../../transport";
-import { getRemoteBaseUrl, withRemoteToken } from "../../transportRuntime";
+import { getRemoteBaseUrl, onRemoteConnectionChange, withRemoteToken } from "../../transportRuntime";
 import { isPerfDebug } from "../../utils/perfDebug";
 import { canDecodeDeflate, DEFLATE_SUBPROTOCOL, decodeTaggedFrame } from "./wsFrameCodec";
 
@@ -19,6 +19,13 @@ export interface TerminalTransport {
 	 */
 	ackFrame(received: number): void;
 	setVisible?(visible: boolean): void;
+	/**
+	 * True when this transport completed a grid subscription and a later one for
+	 * the same session has since replaced it. The desktop backend keeps ONE grid
+	 * channel per session, so the replaced instance receives no more frames until
+	 * it resubscribes. Absent on transports with one stream per instance.
+	 */
+	lostGrid?(): boolean;
 	onEvent(type: string, handler: (payload: unknown) => void): Promise<void>;
 	/** WS lifecycle errors are local notifications, not backend PTY events. */
 	onStreamError?(handler: (error: unknown) => void): void;
@@ -59,6 +66,9 @@ export function createTransport(sessionId: string, connectionId?: string): Termi
 	if (connectionId) return new WsTransport(sessionId, connectionId);
 	return isTauri() ? new TauriTransport(sessionId) : new WsTransport(sessionId);
 }
+
+/** The transport holding each session's single desktop grid channel. */
+const gridOwners = new Map<string, TauriTransport>();
 
 export class TauriTransport implements TerminalTransport {
 	private sessionId: string;
@@ -123,6 +133,7 @@ export class TauriTransport implements TerminalTransport {
 			channel,
 			visible: this.visible,
 		})) as number;
+		gridOwners.set(this.sessionId, this);
 		this.setVisible(this.visible);
 		await this.visibilityPublication;
 	}
@@ -132,6 +143,7 @@ export class TauriTransport implements TerminalTransport {
 			this.invokeRef?.("unsubscribe_terminal_grid", { sessionId: this.sessionId, epoch: this.epoch }).catch(() => {});
 			this.epoch = null;
 		}
+		if (gridOwners.get(this.sessionId) === this) gridOwners.delete(this.sessionId);
 		for (const unlisten of this.unlisteners) {
 			// Tauri's unlisten is async under the hood and REJECTS if its internal
 			// registry entry is already gone (webview/session teardown race — common
@@ -140,6 +152,10 @@ export class TauriTransport implements TerminalTransport {
 			Promise.resolve(unlisten() as unknown).catch(() => {});
 		}
 		this.unlisteners = [];
+	}
+
+	lostGrid(): boolean {
+		return this.epoch !== null && gridOwners.get(this.sessionId) !== this;
 	}
 
 	async invoke(cmd: string, args: Record<string, unknown>): Promise<unknown> {
@@ -214,6 +230,8 @@ export class WsTransport implements TerminalTransport {
 	private reconnectingHandler?: (attempt: number, maxAttempts: number) => void;
 	private recoveredHandler?: () => void;
 	private exhaustedHandler?: (maxAttempts: number) => void;
+	/** Abandons a pending wait for the remote connection, or null when none waits. */
+	private stopWaitingForRemote: (() => void) | null = null;
 
 	constructor(sessionId: string, connectionId?: string) {
 		this.sessionId = sessionId;
@@ -243,6 +261,7 @@ export class WsTransport implements TerminalTransport {
 	}
 
 	private clearTimers(): void {
+		this.stopWaitingForRemote?.();
 		this.clearInitialFrameTimer();
 		if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
 		this.reconnectTimer = null;
@@ -324,22 +343,51 @@ export class WsTransport implements TerminalTransport {
 		ws.close();
 	}
 
+	/**
+	 * Resolve with the base URL once the connection reports connected, or with
+	 * undefined when the transport abandons the wait (unsubscribe, resubscribe).
+	 * The status push triggers the check, so the wait never polls the daemon.
+	 */
+	private waitForRemote(connectionId: string): Promise<string | undefined> {
+		this.stopWaitingForRemote?.();
+		return new Promise((resolve) => {
+			const finish = (baseUrl: string | undefined) => {
+				stopListening();
+				if (this.stopWaitingForRemote === abandon) this.stopWaitingForRemote = null;
+				resolve(baseUrl);
+			};
+			const abandon = () => finish(undefined);
+			const stopListening = onRemoteConnectionChange((changed) => {
+				if (changed !== connectionId) return;
+				const baseUrl = getRemoteBaseUrl(connectionId);
+				if (baseUrl) finish(baseUrl);
+			});
+			this.stopWaitingForRemote = abandon;
+		});
+	}
+
 	private async connect(): Promise<void> {
 		let url: string;
-		const remoteBaseUrl = this.connectionId ? getRemoteBaseUrl(this.connectionId) : undefined;
+		let remoteBaseUrl = this.connectionId ? getRemoteBaseUrl(this.connectionId) : undefined;
+		if (this.connectionId && !remoteBaseUrl) {
+			// Not connected, or connected but unauthenticated: there is no URL to
+			// open yet. At boot a remote tab mounts before the first status push,
+			// so wait for the push that brings the URL. Opening blindly would spin
+			// against a daemon that answers 401 to the upgrade.
+			appLogger.info("terminal", "Terminal stream waits for its remote connection", {
+				sessionId: this.sessionId,
+				connectionId: this.connectionId,
+			});
+			remoteBaseUrl = await this.waitForRemote(this.connectionId);
+			if (!remoteBaseUrl || this.closed) return;
+		}
 		// Only a remote connection has a link worth compressing, and only a
 		// runtime with the platform inflate can read the answer. Asking for an
 		// encoding we cannot decode would break the terminal rather than slow
 		// it down, so both have to hold.
 		const asksForCompression = Boolean(this.connectionId) && canDecodeDeflate();
 		const query = asksForCompression ? "format=grid&compress=deflate" : "format=grid";
-		if (this.connectionId) {
-			if (!remoteBaseUrl) {
-				// Not connected, or connected but unauthenticated: there is no URL to
-				// open. Reconnecting blindly would spin against a daemon that answers
-				// 401 to the upgrade, so give up and let connect() surface the reason.
-				throw new Error(`Remote connection ${this.connectionId} not connected`);
-			}
+		if (this.connectionId && remoteBaseUrl) {
 			// Remote: convert http(s) baseUrl to ws(s). The upgrade request cannot
 			// carry an Authorization header, so the token rides in the query string.
 			const wsBase = remoteBaseUrl.replace(/^http/, "ws");

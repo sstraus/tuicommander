@@ -22,6 +22,11 @@ export function terminalAnswerRows(entries: AcpTranscriptEntry[], intermediate: 
 		for (const entry of turn) {
 			if (!ids.has(entry.id)) rows.push(entry);
 			else if (entry === last && entry.kind === "agent") {
+				// One answer is its own row: a copy per streamed chunk would remount the whole answer.
+				if (answers.length === 1) {
+					rows.push(entry);
+					continue;
+				}
 				const text = answers.map((answer) => (answer.kind === "agent" ? answer.text : "")).join("\n\n");
 				let row = joinedRows.get(entry);
 				if (row?.kind !== "agent" || row.text !== text) {

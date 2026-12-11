@@ -4,6 +4,7 @@ import { invoke } from "../../invoke";
 import { appLogger } from "../../stores/appLogger";
 import { workflowsUi } from "../../stores/workflowsUi";
 import { HttpRpcError } from "../../transport";
+import { randomUuid } from "../../utils/randomId";
 import { Button } from "../ui/Button";
 import s from "./StoriesDialog.module.css";
 
@@ -26,13 +27,18 @@ const statusText = (run: DeliveryRun): string => {
 
 /** Runs the plan and story delivery workflow for one story and lists its runs. The
  *  backend installs the workflow on first use, owns the story snapshot and the run link. */
-export const StoryDelivery: Component<{ project: string; storyId: string }> = (props) => {
+export const StoryDelivery: Component<{ project: string; connectionId?: string | null; storyId: string }> = (props) => {
 	const [runs, setRuns] = createSignal<DeliveryRun[]>([]);
 	const [busy, setBusy] = createSignal(false);
 	const [error, setError] = createSignal("");
 	let request = 0;
+	const ownerArgs = props.connectionId === undefined ? ([] as const) : ([props.connectionId] as const);
 	const call = (action: Record<string, unknown>) =>
-		invoke<{ type: string; value: unknown }>("workflow_neutral_action", { project: props.project, action });
+		invoke<{ type: string; value: unknown }>(
+			"workflow_neutral_action",
+			{ project: props.project, action },
+			...ownerArgs,
+		);
 	const fail = (cause: unknown) => {
 		appLogger.warn("store", "Stories: delivery workflow action failed", { error: String(cause) });
 		setError(cause instanceof HttpRpcError ? cause.detail : cause instanceof Error ? cause.message : String(cause));
@@ -76,7 +82,7 @@ export const StoryDelivery: Component<{ project: string; storyId: string }> = (p
 		<section aria-label={t("stories.delivery.title", "Delivery workflow")}>
 			<h4>{t("stories.delivery.title", "Delivery workflow")}</h4>
 			<div class={s.inline}>
-				<Button type="button" disabled={busy()} onClick={() => void start(crypto.randomUUID())}>
+				<Button type="button" disabled={busy()} onClick={() => void start(randomUuid())}>
 					{t("stories.delivery.run", "Run delivery workflow")}
 				</Button>
 				<Button type="button" onClick={() => workflowsUi.open(props.project)}>

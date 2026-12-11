@@ -1,3 +1,4 @@
+import submitTable from "../../src-tauri/src/pty/agent_submit_profile.json";
 import { isWindows } from "../platform";
 import { appLogger } from "../stores/appLogger";
 import { rpc } from "../transport";
@@ -10,56 +11,18 @@ export type ShellFamily = "posix" | "windows-native" | "unknown";
  *  use and reused afterwards — the shell doesn't change mid-session. */
 const shellFamilyCache = new Map<string, ShellFamily>();
 
-/** Real-time gap between Ctrl-U and payload, and between payload and Enter
- *  for every verified agent. Mirrors `INJECT_ENTER_GAP` in `pty.rs`.
- *
- *  That constant's comment used to claim the frontend "gets this gap for free —
- *  its two `writeFn` calls are separate IPC round-trips". It does not: a Tauri
- *  IPC round-trip completes far inside the child's read-scheduling latency, so
- *  both writes routinely land in one `read()` and the agent renders a newline
- *  instead of submitting. Separate flushes never guaranteed separate reads —
- *  only elapsed time does. */
-export const AGENT_ENTER_GAP_MS = 50;
-/** Gap for an agent type whose input semantics are not verified. Mirrors
- *  `UNVERIFIED_ENTER_GAP` in `pty.rs`. */
-export const UNVERIFIED_ENTER_GAP_MS = 200;
+export const AGENT_ENTER_GAP_MS = submitTable.clearGapMs;
+export const UNVERIFIED_ENTER_GAP_MS = submitTable.fallback.enterGapMs;
 
-/** Codex ingests a long plain write as a paste burst for hundreds of
- *  milliseconds, and an Enter inside that burst is swallowed (measured live on
- *  0.159.0: 1000 chars at a 200ms gap stay in the composer). No fixed gap
- *  covers a payload whose ingestion time grows with its length, so a long
- *  Codex payload is a bracketed paste. Shorter text stays plain keystrokes:
- *  Codex approval and choice overlays ignore a paste event. Mirrors
- *  `CODEX_PASTE_FRAME_MIN_CHARS` in `pty.rs`. */
-export const CODEX_PASTE_FRAME_MIN_CHARS = 500;
-
-// Keep in step with Rust's agent_submit_profile: an unrecognized type must use
-// the longer gap until its input semantics are known.
-const SHORT_ENTER_GAP_AGENTS = new Set([
-	"claude",
-	"codex",
-	"gemini",
-	"opencode",
-	"amp",
-	"cursor",
-	"goose",
-	"grok",
-	"droid",
-	"pi",
-]);
-
-/** Claude 2.1.311 drops the initial read of a long unframed paste. A native
- *  1159-byte probe retained only its last 137 bytes. Frame above 500 UTF-8
- *  bytes, before that observed read boundary, including multibyte dictation.
- *  Short dialog replies remain key events. Mirrors claude_payload in Rust. */
-const CLAUDE_PASTE_FRAME_MIN_BYTES = 500;
+const profiles = new Map(submitTable.rules.flatMap((rule) => rule.agents.map((agent) => [agent, rule] as const)));
 
 /** Encode pasted text identically for submission and review-only dictation. */
 export function agentInputPayload(text: string, agentType?: string | null): string {
+	const paste = agentType ? profiles.get(agentType)?.paste : undefined;
 	const bracketed =
 		text.includes("\n") ||
-		(agentType === "codex" && text.length > CODEX_PASTE_FRAME_MIN_CHARS) ||
-		(agentType === "claude" && new TextEncoder().encode(text).length > CLAUDE_PASTE_FRAME_MIN_BYTES);
+		(paste?.unit === "scalars" && [...text].length > paste.above) ||
+		(paste?.unit === "bytes" && new TextEncoder().encode(text).length > paste.above);
 	return bracketed ? `\x1b[200~${text}\x1b[201~` : text;
 }
 
@@ -67,7 +30,8 @@ const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 
 /** Keep Enter in its own read after the last input write. */
 export function waitForAgentEnterGap(agentType?: string | null): Promise<void> {
-	return delay(agentType && SHORT_ENTER_GAP_AGENTS.has(agentType) ? AGENT_ENTER_GAP_MS : UNVERIFIED_ENTER_GAP_MS);
+	const profile = agentType ? profiles.get(agentType) : undefined;
+	return delay(profile?.enterGapMs ?? UNVERIFIED_ENTER_GAP_MS);
 }
 
 /** Fetch (and cache) the shell family for a PTY session. Returns "unknown"

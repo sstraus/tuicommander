@@ -1,9 +1,6 @@
 import { fireEvent, render, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../../../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() },
-}));
 // Only `rpc` is replaced: `invoke` (the config defaults) needs the real
 // `isTauri` and connection resolver to reach the Tauri mock.
 vi.mock("../../../transport", async (importOriginal) => ({
@@ -27,6 +24,7 @@ import { LocalMcpPanel } from "../../../components/SettingsPanel/tabs/services/L
 import { settingsExpertStore } from "../../../stores/settingsExpert";
 import { uiStore } from "../../../stores/ui";
 import { rpc } from "../../../transport";
+import { recordedConfig } from "../../fixtures/recordedConfig";
 import { mockInvoke } from "../../mocks/tauri";
 
 const nativeTools = [
@@ -68,6 +66,7 @@ describe("LocalMcpPanel", () => {
 			}
 			if (command === "load_config") {
 				return Promise.resolve({
+					...recordedConfig(),
 					mcp_capabilities: { denied: [], migration_unknown_tools: [] },
 					collapse_tools: false,
 				});

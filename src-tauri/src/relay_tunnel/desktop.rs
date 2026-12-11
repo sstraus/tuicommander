@@ -11,9 +11,12 @@
 //! Like the SSH forward, the loopback port accepts any local process, but a
 //! caller without D cannot authenticate to the daemon behind it.
 
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::TcpListener;
+use bytes::Bytes;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -110,7 +113,10 @@ impl RelaySession {
             handle,
             mut inbound,
         } = mux::start(Role::Initiator, channel, tx, records, timing.mux);
-        let daemon_token = tokio::time::timeout(timing.credential, async {
+        // From here the mux owns tasks that outlive this future: any early exit,
+        // including the caller cancelling the attach, must shut it down (review #146).
+        let mut guard = ShutdownOnDrop(Some(handle.clone()));
+        let credential = tokio::time::timeout(timing.credential, async {
             loop {
                 match inbound.recv().await {
                     Some(Inbound::Credential(bytes)) => return Some(bytes),
@@ -122,15 +128,15 @@ impl RelaySession {
                 }
             }
         })
-        .await
-        .ok()
-        .flatten()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .map(Zeroizing::new);
-        let Some(daemon_token) = daemon_token else {
-            handle.shutdown();
-            return Err(RelayFailure::PairingRejected);
-        };
+        .await;
+        // A silent or vanished link is a lost link, not a rejected pairing: only a
+        // credential that arrived and is not text says the pairing is wrong (review #76).
+        let daemon_token = match credential {
+            Ok(Some(bytes)) => String::from_utf8(bytes.to_vec())
+                .map(Zeroizing::new)
+                .map_err(|_| RelayFailure::PairingRejected),
+            Ok(None) | Err(_) => Err(RelayFailure::LinkLost),
+        }?;
         drop(inbound);
 
         let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -141,16 +147,15 @@ impl RelaySession {
             .map_err(|e| RelayFailure::RelayUnreachable(format!("loopback listener: {e}")))?
             .port();
         let opener = handle.clone();
-        let accept = tokio::spawn(async move {
-            while let Ok((tcp, _)) = listener.accept().await {
-                let opener = opener.clone();
-                tokio::spawn(async move {
-                    if let Ok(stream) = opener.open().await {
-                        bridge(stream, tcp).await;
-                    }
-                });
-            }
-        });
+        let listener = Arc::new(listener);
+        let accept = tokio::spawn(serve_loopback(
+            move || {
+                let listener = listener.clone();
+                async move { listener.accept().await }
+            },
+            opener,
+        ));
+        guard.0 = None;
         Ok(Self {
             port,
             daemon_token,
@@ -174,6 +179,43 @@ impl RelaySession {
             let _: CloseReason = handle.closed().await;
             RelayFailure::LinkLost
         }
+    }
+}
+
+/// Shuts the multiplexer down when dropped while still armed.
+struct ShutdownOnDrop(Option<MuxHandle>);
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.shutdown();
+        }
+    }
+}
+
+/// Bridge every loopback connection into a new mux stream.
+async fn serve_loopback<Accept, Next>(mut accept: Accept, opener: MuxHandle)
+where
+    Accept: FnMut() -> Next,
+    Next: std::future::Future<Output = std::io::Result<(TcpStream, SocketAddr)>>,
+{
+    loop {
+        let tcp = match accept().await {
+            Ok((tcp, _)) => tcp,
+            Err(error) => {
+                // Transient accept errors (fd exhaustion, aborted handshake) must not
+                // end the listener for the whole session (review #147).
+                tracing::warn!(source = "relay_tunnel", %error, "loopback accept failed");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let opener = opener.clone();
+        tokio::spawn(async move {
+            if let Ok(stream) = opener.open().await {
+                bridge(stream, tcp).await;
+            }
+        });
     }
 }
 
@@ -239,7 +281,7 @@ async fn handshake(
 
 /// Feed the multiplexer records only. When the daemon leaves the room the
 /// feed ends, so the session ends at once instead of waiting for the heartbeat.
-fn records_until_peer_leaves(mut rx: mpsc::Receiver<LinkItem>) -> mpsc::Receiver<Vec<u8>> {
+fn records_until_peer_leaves(mut rx: mpsc::Receiver<LinkItem>) -> mpsc::Receiver<Bytes> {
     let (tx, records) = mpsc::channel(32);
     tokio::spawn(async move {
         while let Some(item) = rx.recv().await {

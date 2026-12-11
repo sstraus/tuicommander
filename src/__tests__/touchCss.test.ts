@@ -23,25 +23,29 @@ const blockEnd = (source: string, open: number) => {
 	throw new Error("unbalanced css");
 };
 
+type Device = "touch" | "hover";
+
 /**
- * happy-dom cannot evaluate `(hover: ...)`, so resolve the queries for a touch
- * device by hand: `(hover: none)` blocks apply (unwrapped), `(hover: hover)` blocks do not.
+ * happy-dom cannot evaluate `(hover: ...)`, so resolve the queries by hand: a touch
+ * device applies `(hover: none)` blocks (unwrapped), a hover-capable device applies
+ * `(hover: hover)` blocks; the other kind is dropped.
  */
-const forTouchDevice = (source: string) => {
+const forDevice = (source: string, device: Device) => {
+	const applies = device === "touch" ? "none" : "hover";
 	let out = source;
 	for (;;) {
 		const m = /@media \(hover: (none|hover)\)\s*\{/.exec(out);
 		if (!m) return out;
 		const open = m.index + m[0].length - 1;
 		const end = blockEnd(out, open);
-		const body = m[1] === "none" ? out.slice(open + 1, end - 1) : "";
+		const body = m[1] === applies ? out.slice(open + 1, end - 1) : "";
 		out = out.slice(0, m.index) + body + out.slice(end);
 	}
 };
 
-const addCss = (source: string) => {
+const addCss = (source: string, device: Device = "touch") => {
 	const style = document.createElement("style");
-	style.textContent = forTouchDevice(source);
+	style.textContent = forDevice(source, device);
 	document.head.appendChild(style);
 };
 
@@ -73,6 +77,17 @@ describe("touch stylesheet contract (#1329-a31a)", () => {
 		expect(getComputedStyle(document.querySelector(".branchActions") as HTMLElement).display).toBe("none");
 	});
 
+	// Catches: a + button with a long-press agent list left pannable, so a finger
+	// wobble raises pointercancel and cancels the press timer (long press never opens).
+	it.each([
+		["components/Sidebar/Sidebar.module.css", "branchAddBtn"],
+		["components/TabBar/TabBar.module.css", "newBtn"],
+	])("%s .%s opts out of panning on a touch device", (file, className) => {
+		addCss(css(file));
+		document.body.innerHTML = `<button class="${className}"></button>`;
+		expect(getComputedStyle(document.querySelector("button") as HTMLElement).touchAction).toBe("none");
+	});
+
 	// Catches: attach/send buttons staying vertically centred when the mobile
 	// composer grows to several lines, instead of sticking to the bottom edge.
 	it("mobile command composer row aligns its buttons to the bottom of a growing input", () => {
@@ -89,5 +104,26 @@ describe("touch stylesheet contract (#1329-a31a)", () => {
 		document.body.innerHTML =
 			'<div class="inputArea"><div class="inputBody"><textarea class="textarea"></textarea></div><button class="sendBtn"></button></div>';
 		expect(getComputedStyle(document.querySelector(".inputArea") as HTMLElement).alignItems).toBe("flex-end");
+	});
+});
+
+describe("touch stylesheet on a hover-capable device (#1329-a31a)", () => {
+	// Catches: the touch-action restriction escaping its (hover: none) block and
+	// disabling pinch/double-tap gestures on laptops and desktop touchscreens.
+	it("global.css leaves touch-action untouched for an ordinary element", () => {
+		addCss(css("global.css"), "hover");
+		document.body.innerHTML = '<div id="row"></div>';
+		expect(getComputedStyle(document.getElementById("row") as HTMLElement).touchAction).not.toMatch(/pan-x/);
+	});
+
+	// Catches: the touch-only sidebar rule leaking to hover-capable desktops
+	// (actions permanently visible with a mouse).
+	it("idle sidebar branch actions stay hidden and click-through until hover", () => {
+		addCss(css("components/Sidebar/Sidebar.module.css"), "hover");
+		document.body.innerHTML =
+			'<div class="sidebar" data-density="compact"><div class="branchItem"><div class="branchActions"></div></div></div>';
+		const actions = getComputedStyle(document.querySelector(".branchActions") as HTMLElement);
+		expect(actions.opacity).toBe("0");
+		expect(actions.pointerEvents).toBe("none");
 	});
 });

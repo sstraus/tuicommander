@@ -20,6 +20,51 @@ pub(crate) fn first_difference(expected: &[Value], actual: &[Value]) -> Option<S
     })
 }
 
+/// Keep the first state and subsequent changes, without losing event rows or
+/// their original capture record indices. Events do not reset state ownership.
+pub(crate) fn state_changes(trace: Vec<Value>) -> Vec<Value> {
+    let mut previous = None;
+    trace
+        .into_iter()
+        .filter(|row| {
+            let Some(state) = row.get("state") else {
+                return true;
+            };
+            if previous.as_ref() == Some(state) {
+                return false;
+            }
+            previous = Some(state.clone());
+            true
+        })
+        .collect()
+}
+
+// Catches: an intervening parsed event retains duplicate states, or compression
+// drops a return to a previous state or renumbers the original capture records.
+#[test]
+fn state_changes_preserves_events_and_return_transitions() {
+    use serde_json::json;
+    let trace = vec![
+        json!({"fixture":"recorded"}),
+        json!({"record":0,"state":{"agent":"working"}}),
+        json!({"record":1,"event":{"type":"question"}}),
+        json!({"record":1,"state":{"agent":"working"}}),
+        json!({"record":5,"state":{"agent":"awaiting"}}),
+        json!({"record":6,"state":{"agent":"awaiting"}}),
+        json!({"record":9,"state":{"agent":"working"}}),
+        json!({"ring_len":42}),
+    ];
+    let expected = vec![
+        trace[0].clone(),
+        trace[1].clone(),
+        trace[2].clone(),
+        trace[4].clone(),
+        trace[6].clone(),
+        trace[7].clone(),
+    ];
+    assert_eq!(state_changes(trace), expected);
+}
+
 pub(crate) fn assert_golden(relative: &Path, actual: &[Value]) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/fixtures/replay_oracle")

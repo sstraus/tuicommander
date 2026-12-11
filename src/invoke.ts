@@ -12,6 +12,7 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 import { isTauri, owningConnectionFor, rpc } from "./transport";
+import { ipcRpcError } from "./transport/http";
 import { emitSseLocalEvent, subscribeSse } from "./transport/sse";
 import { backendMismatchMessage } from "./utils/backendMismatch";
 
@@ -83,17 +84,22 @@ const DEDUP_COMMANDS = new Set([
 
 function invokeLocal<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 	const result = args !== undefined ? tauriInvoke<T>(cmd, args) : tauriInvoke<T>(cmd);
-	if (!import.meta.env.DEV) return result;
 	return result.catch((failure: unknown) => {
 		const message = failure instanceof Error ? failure.message : failure;
-		if (message === `Command ${cmd} not found`) {
+		if (import.meta.env.DEV && message === `Command ${cmd} not found`) {
 			throw new Error(backendMismatchMessage(cmd), { cause: failure });
 		}
-		throw failure;
+		throw ipcRpcError(failure);
 	});
 }
 
-export function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+export function invoke<T>(cmd: string, args?: Record<string, unknown>, connectionId?: string | null): Promise<T> {
+	// A recorded event owns its backend even if repository ownership changes later.
+	// null pins the local backend; undefined keeps ordinary argument-based routing.
+	if (connectionId !== undefined) {
+		if (connectionId === null && isTauri()) return invokeLocal<T>(cmd, args);
+		return rpc<T>(cmd, args ?? {}, connectionId);
+	}
 	if (isTauri()) {
 		// A repository held by another machine is not reachable over this process's
 		// IPC. The desktop path skips rpc() entirely, so it has to ask the same

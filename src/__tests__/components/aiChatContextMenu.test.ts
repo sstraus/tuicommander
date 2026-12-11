@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
  * The terminal's AI entries, which the panel's rebuild had to bring back.
@@ -17,9 +17,6 @@ const ui = vi.hoisted(() => ({ setAiChatPanelVisible: vi.fn() }));
 
 vi.mock("../../stores/terminals", () => ({ terminalsStore: terminals }));
 vi.mock("../../stores/ui", () => ({ uiStore: ui }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-}));
 
 import { registerAiChatContextActions, truncateText } from "../../components/AIChatPanel/contextMenuActions";
 import { aiChatDraft } from "../../components/AIChatPanel/draft";
@@ -44,10 +41,14 @@ let registered: Array<{ dispose(): void }> = [];
 
 beforeEach(() => {
 	vi.clearAllMocks();
-	registered.forEach((disposable) => disposable.dispose());
-	aiChatDraft.clear();
 	terminals.state.terminals = { t1: terminal("") };
 	registered = registerAiChatContextActions();
+});
+
+afterEach(() => {
+	registered.forEach((disposable) => disposable.dispose());
+	// clear() is a user edit and would schedule a new draft save.
+	aiChatDraft.reset();
 });
 
 describe("truncateText", () => {

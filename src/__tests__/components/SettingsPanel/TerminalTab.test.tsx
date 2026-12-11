@@ -7,31 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // on the new page, gone from the old ones — and that the fields that moved
 // still round-trip through the exact config key they always used.
 
-const { mockInvoke, mockListen } = vi.hoisted(() => ({
-	mockInvoke: vi.fn(),
-	mockListen: vi.fn().mockResolvedValue(vi.fn()),
-}));
-
-vi.mock("../../../invoke", () => ({
-	invoke: mockInvoke,
-	listen: mockListen,
-}));
-
-vi.mock("../../../stores/appLogger", () => ({
-	appLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-}));
-
 import { AppearanceTab } from "../../../components/SettingsPanel/tabs/AppearanceTab";
 import { GeneralTab } from "../../../components/SettingsPanel/tabs/GeneralTab";
 import { TerminalTab } from "../../../components/SettingsPanel/tabs/TerminalTab";
 import { settingsStore } from "../../../stores/settings";
-
-function invokeImpl(config: Record<string, unknown> = {}) {
-	return (cmd: string) => {
-		if (cmd === "load_config") return Promise.resolve({ ...config });
-		return Promise.resolve(undefined);
-	};
-}
+import { recordedConfig } from "../../fixtures/recordedConfig";
+import { mockInvoke, registerTauriCommand, registerVoidTauriCommands } from "../../mocks/tauri";
 
 function savedConfigs(): Record<string, unknown>[] {
 	return mockInvoke.mock.calls
@@ -50,8 +31,7 @@ function headingExists(container: HTMLElement, heading: string): boolean {
 describe("TerminalTab placement", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
-		mockInvoke.mockImplementation(invokeImpl());
-		mockListen.mockResolvedValue(vi.fn());
+		registerVoidTauriCommands("save_config");
 	});
 
 	afterEach(() => {
@@ -91,7 +71,7 @@ describe("TerminalTab placement", () => {
 
 	it("persists a Shell edit into the saved config under the same key it always used", async () => {
 		vi.useFakeTimers();
-		mockInvoke.mockImplementation(invokeImpl({ shell: "/bin/bash" }));
+		registerTauriCommand("load_config", () => recordedConfig({ shell: "/bin/bash" }));
 		await settingsStore.hydrate();
 
 		const { container } = render(() => <TerminalTab />);

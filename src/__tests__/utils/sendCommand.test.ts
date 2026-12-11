@@ -3,6 +3,7 @@ import claudeLongInput from "../../../src-tauri/src/fixtures/agent_prompts/claud
 import { resetPlatformCache } from "../../platform";
 import {
 	AGENT_ENTER_GAP_MS,
+	agentInputPayload,
 	containsShellMetacharacters,
 	sendCommand,
 	shouldAutoSubmitSuggestion,
@@ -37,6 +38,14 @@ function setPlatform(value: string) {
 	});
 	resetPlatformCache();
 }
+
+// Catches: an astral character using two UTF-16 units and triggering a paste early.
+it("uses Unicode code points for the Codex paste threshold", () => {
+	const atLimit = "😀".repeat(500);
+	expect(agentInputPayload(atLimit, "codex")).toBe(atLimit);
+	const aboveLimit = `${atLimit}a`;
+	expect(agentInputPayload(aboveLimit, "codex")).toBe(`\x1b[200~${aboveLimit}\x1b[201~`);
+});
 
 describe("sendCommand", () => {
 	const originalPlatform = navigator.platform;
@@ -186,12 +195,46 @@ describe("sendCommand", () => {
 	 * wake left in the composer at a 200ms gap, live on 0.159.0. A bracketed paste
 	 * arrives as one event, so the same CR is an ordinary Enter.
 	 */
+	it("frames Codex astral input only past 500 Unicode scalars", async () => {
+		const atLimit = "🚀".repeat(500);
+		const aboveLimit = `${atLimit}🚀`;
+		const { calls, writeFn } = makeRecorder();
+		// Appending review-only dictation must not clear the input or wait for Enter.
+		await sendCommand(writeFn, atLimit, "codex", "posix", false, undefined, false);
+		await sendCommand(writeFn, aboveLimit, "codex", "posix", false, undefined, false);
+		expect(calls).toEqual([atLimit, `\x1b[200~${aboveLimit}\x1b[201~`]);
+	});
+
 	it("frames a long single-line Codex payload as a bracketed paste", async () => {
 		setPlatform("MacIntel");
 		const { writeFn, calls } = makeRecorder();
 		const longLine = "BG DONE exit=100 ".repeat(100).trim();
 		await sendCommand(writeFn, longLine, "codex", "posix");
 		expect(calls).toEqual(["\x15", `\x1b[200~${longLine}\x1b[201~`, "\r"]);
+	});
+
+	// Catches: a short plain prompt swallows a CR at 50 ms, despite separate reads.
+	// Native 0.174.0 PTY capture: 50.568 ms stayed in the composer; 204.459 ms submitted.
+	it("waits out short prompt paste suppression before submitting", async () => {
+		vi.useFakeTimers();
+		try {
+			const writes: { data: string; at: number }[] = [];
+			const sending = sendCommand(
+				async (data) => {
+					writes.push({ data, at: Date.now() });
+				},
+				"Reply with OK only",
+				"codex",
+				"posix",
+			);
+			await vi.runAllTimersAsync();
+			await sending;
+			expect(writes.map(({ data }) => data)).toEqual(["\x15", "Reply with OK only", "\r"]);
+			expect(writes[1].at - writes[0].at).toBe(50);
+			expect(writes[2].at - writes[1].at).toBe(200);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("keeps the existing Enter gap for Claude", async () => {
@@ -309,7 +352,7 @@ describe("sendCommand framing (critic 1163)", () => {
 	// shell, which would paste "ls" into a shell prompt as literal escape bytes.
 	it("frames long verified paste payloads, and keeps other agents plain", async () => {
 		const long = "x".repeat(1000);
-		for (const agent of ["gemini", "opencode", "grok", "pi", "future-agent", null]) {
+		for (const agent of ["agy", "opencode", "grok", "pi", "future-agent", null]) {
 			const { writeFn, calls } = makeRecorder();
 			await sendCommand(writeFn, long, agent, "posix");
 			expect(calls.at(-2)!, String(agent)).not.toContain("\x1b[200~");

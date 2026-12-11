@@ -7,41 +7,26 @@
 # `#N` only LINKS the issue — it does not auto-close it — so a fix pushed that
 # way leaves the issue open (exactly what bit us on #100-#104).
 #
-# Skips silently when it cannot verify (gh missing / unauthenticated / offline)
-# — a network hiccup must never block a push. Reference-only commits that
+# Applies only to GitHub remotes: closing keywords pushed to another host (the
+# private Gitea mirror) close nothing. Skips silently when it cannot verify
+# (gh missing / unauthenticated / offline) — a network hiccup must never block
+# a push. Reference-only commits that
 # legitimately use a bare `#N` bypass with `git push --no-verify` or
 # `TUIC_SKIP_ISSUE_CHECK=1 git push`.
-#
-# It also enforces agent capabilities (story 2713). TUIC sets TUIC_CAPABILITIES
-# for an agent it spawned with a fixed set; such an agent pushes a branch only
-# with `push` and a tag only with `tag`. Unset means the session is not capped.
-# The issue-check bypass does not skip this rule.
 set -Eeuo pipefail
 trap 'printf "pre-push failed at line %s (exit %s)\n" "$LINENO" "$?" >&2' ERR
 
-# stdin: <local-ref> <local-sha> <remote-ref> <remote-sha>, read once for both rules.
+# stdin: <local-ref> <local-sha> <remote-ref> <remote-sha>, read once.
 push_refs="$(cat)"
-
-if [ -n "${TUIC_CAPABILITIES+set}" ]; then
-  while read -r _ _ cap_remote_ref _; do
-    [ -n "$cap_remote_ref" ] || continue
-    case "$cap_remote_ref" in
-      refs/tags/*) needed=tag ;;
-      *) needed=push ;;
-    esac
-    case ",${TUIC_CAPABILITIES}," in
-      *",${needed},"*) ;;
-      *)
-        printf '\n\033[1;31m✗ pre-push blocked:\033[0m this agent lacks the %s capability (%s)\n' "$needed" "$cap_remote_ref" >&2
-        printf 'TUIC fixed its capabilities at spawn: [%s]. Ask the agent that spawned you.\n' "$TUIC_CAPABILITIES" >&2
-        exit 1 ;;
-    esac
-  done <<<"$push_refs"
-fi
 
 [ "${TUIC_SKIP_ISSUE_CHECK:-}" = "1" ] && exit 0
 
 remote_name="${1:-origin}"
+remote_url="${2:-$(git remote get-url "$remote_name" 2>/dev/null || true)}"
+case "$remote_url" in
+  *github.com[:/]*) ;;
+  *) exit 0 ;;
+esac
 
 # Only enforce on the default branch — that's where closing keywords take effect
 # on push (this repo pushes directly to main).
@@ -55,24 +40,15 @@ gh auth status >/dev/null 2>&1 || exit 0
 # Closing keywords GitHub recognises, immediately preceding the #N.
 close_kw='([Cc]los(e|es|ed)|[Ff]ix(es|ed)?|[Rr]esolv(e|es|ed))'
 
-# bash 3.2 (macOS default) has no associative arrays — memoise gh lookups in a
-# plain string of " N=STATE" tokens.
-issue_state_cache=" "
+# One request for every open issue, not one per referenced number: a long push
+# references hundreds of numbers (PRs, review findings, story ids).
+# `|| true` inside the substitution keeps the inherited ERR trap quiet.
+open_issues="$(gh issue list --state open --limit 10000 --json number -q '.[].number' 2>/dev/null || true)"
+[ -n "$open_issues" ] || exit 0  # no open issues, or offline → nothing to verify
 offenders=()                     # "sha #N subject" lines to report
 
 issue_is_open() {
-  local n="$1" state
-  case "$issue_state_cache" in
-    *" $n="*) state="${issue_state_cache##* $n=}"; state="${state%% *}" ;;
-    *)
-      if state="$(gh issue view "$n" --json state -q .state 2>/dev/null)"; then
-        :
-      else
-        state="UNKNOWN"          # not an issue / no access / offline → don't block
-      fi
-      issue_state_cache="$issue_state_cache$n=$state " ;;
-  esac
-  [ "$state" = "OPEN" ]
+  grep -qx "$1" <<<"$open_issues"
 }
 
 check_range() {

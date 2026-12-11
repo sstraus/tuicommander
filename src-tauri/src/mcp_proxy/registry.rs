@@ -20,10 +20,11 @@
 //! - Background task runs `health_check` every 60s on every Ready upstream.
 
 use crate::mcp_proxy::http_client::{HttpMcpClient, UpstreamError, UpstreamToolDef};
-use crate::mcp_proxy::stdio_client::StdioMcpClient;
+use crate::mcp_proxy::stdio_client::{StdioMcpClient, StdioStop};
 use crate::mcp_upstream_config::{FilterMode, UpstreamMcpServer, UpstreamTransport};
 use dashmap::DashMap;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -54,8 +55,14 @@ const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 // Types
 // ---------------------------------------------------------------------------
 
+pub(crate) type MacControlCancel = Arc<std::sync::atomic::AtomicBool>;
+
+tokio::task_local! {
+    pub(crate) static MACCONTROL_CANCEL: Option<MacControlCancel>;
+}
+
 /// Dispatch failures retain whether a tool could have started; prose is not an effect contract.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ProxyCallError {
     pub(crate) message: String,
     pub(crate) effect: &'static str,
@@ -174,6 +181,14 @@ impl CircuitBreaker {
         }
         false
     }
+
+    /// A failed recovery probe of a `Failed` upstream: it stays exhausted and
+    /// waits out another Failed backoff. Only a successful probe resets it.
+    fn record_failed_recovery(&self) {
+        let mut s = self.state.lock();
+        s.failure_count = 0;
+        s.open_until = Some(Instant::now() + Duration::from_millis(CB_FAILED_MS as u64));
+    }
 }
 
 /// Per-upstream call metrics (lock-free counters).
@@ -209,7 +224,9 @@ impl UpstreamMetrics {
 /// cloned into `spawn_blocking` closures without any unsafe lifetime extension.
 pub(crate) enum UpstreamClient {
     Http(Box<tokio::sync::RwLock<HttpMcpClient>>),
-    Stdio(Arc<std::sync::Mutex<StdioMcpClient>>),
+    /// The stop handle kills the process tree without the mutex, which a call in
+    /// flight holds.
+    Stdio(Arc<std::sync::Mutex<StdioMcpClient>>, StdioStop),
 }
 
 /// One upstream server tracked in the registry.
@@ -254,7 +271,7 @@ pub(crate) struct UpstreamRegistry {
     entries: DashMap<String, Arc<UpstreamEntry>>,
     pub(crate) settings_publisher: parking_lot::RwLock<crate::settings::changes::Publisher>,
     /// Broadcast bus for emitting upstream status change events (optional).
-    event_bus: parking_lot::RwLock<Option<tokio::sync::broadcast::Sender<crate::state::AppEvent>>>,
+    event_bus: parking_lot::RwLock<Option<crate::app_event_bus::AppEventBus>>,
     /// MCP tools_changed signal — fired when upstream tool availability changes.
     mcp_tools_tx: parking_lot::RwLock<Option<tokio::sync::broadcast::Sender<()>>>,
     /// OAuth flow orchestrator. Stored as `Weak` to avoid an `Arc` cycle since
@@ -326,10 +343,7 @@ impl UpstreamRegistry {
     }
 
     /// Wire the event bus so status changes emit SSE events.
-    pub(crate) fn set_event_bus(
-        &self,
-        bus: tokio::sync::broadcast::Sender<crate::state::AppEvent>,
-    ) {
+    pub(crate) fn set_event_bus(&self, bus: crate::app_event_bus::AppEventBus) {
         *self.event_bus.write() = Some(bus);
     }
 
@@ -463,9 +477,9 @@ impl UpstreamRegistry {
     /// is added after boot so its tools aren't missed on the next `tools/list`.
     //
     // DEFERRED (2026-06-13) — concurrent callers during the boot window each spin
-    // their own 50ms poll loop instead of sharing one wake signal. Harmless in
-    // practice (CC sends a single tools/list at handshake) but a tokio::sync::Notify
-    // would collapse them. Revisit if multi-client boot latency shows up.
+    // their own 50ms poll loop instead of sharing one wake signal. The timeout
+    // bounds each caller's wait, not the number of concurrent polling loops.
+    // A shared wake signal would avoid repeating this work across clients.
     pub(crate) async fn await_initial_settle(&self, timeout: std::time::Duration) {
         use std::sync::atomic::Ordering;
         if self.initial_settle_done.load(Ordering::Acquire) {
@@ -555,7 +569,7 @@ impl UpstreamRegistry {
         prefixed_name: &str,
         args: Value,
     ) -> Result<Value, String> {
-        self.proxy_tool_call_for_repo(prefixed_name, args, None)
+        self.proxy_tool_call_for_repo(prefixed_name, Cow::Owned(args), None)
             .await
             .map_err(|error| error.message)
     }
@@ -566,7 +580,7 @@ impl UpstreamRegistry {
     pub(crate) async fn proxy_tool_call_for_repo(
         &self,
         prefixed_name: &str,
-        args: Value,
+        args: Cow<'_, Value>,
         allowed_upstreams: Option<&[String]>,
     ) -> Result<Value, ProxyCallError> {
         let (upstream_name, tool_name) = split_prefixed_name(prefixed_name)?;
@@ -580,12 +594,13 @@ impl UpstreamRegistry {
             );
         }
 
+        // Clone before dispatch so the map read guard does not prevent
+        // disconnect from removing this entry while a tool is in flight.
         let entry = self
             .entries
             .get(upstream_name)
+            .map(|entry| Arc::clone(entry.value()))
             .ok_or_else(|| format!("Unknown upstream '{upstream_name}'"))?;
-
-        let entry = Arc::clone(entry.value());
 
         // Re-apply the allow/deny filter at call time. Listing already excludes
         // filtered tools from discovery, but with the collapsed meta-tool API
@@ -624,7 +639,12 @@ impl UpstreamRegistry {
 
         entry.metrics.call_count.fetch_add(1, Ordering::Relaxed);
         let t0 = Instant::now();
-        let result = dispatch_tool_call(&entry.client, tool_name, args).await;
+        let cancel = if upstream_name == "maccontrol" && tool_name == "do" {
+            MACCONTROL_CANCEL.try_with(Clone::clone).ok().flatten()
+        } else {
+            None
+        };
+        let result = dispatch_tool_call(&entry.client, tool_name, args, cancel).await;
         let elapsed_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
         entry
             .metrics
@@ -642,7 +662,8 @@ impl UpstreamRegistry {
                 }
                 Ok(v)
             }
-            Err(UpstreamError::NeedsOAuth { .. }) => {
+            Err(UpstreamError::Cancelled(e)) => Err(e),
+            Err(UpstreamError::NeedsOAuth) => {
                 // Don't trip the circuit breaker — this is an auth state, not a failure.
                 // Flag as NeedsAuth and wait for the user to click "Authorize"; never
                 // auto-open a browser (RFC 8252 §8.11, guards against a compromised
@@ -836,10 +857,21 @@ impl UpstreamRegistry {
         // off that stall. `std::thread` (not `spawn_blocking`) because this fn
         // is sync and also runs from non-runtime contexts (tests, config
         // reconcile), where `spawn_blocking` would panic for lack of a runtime.
-        if let UpstreamClient::Stdio(ref mutex) = entry.client {
-            let mutex = std::sync::Arc::clone(mutex);
+        if let UpstreamClient::Stdio(ref mutex, ref stop) = entry.client {
+            stop.refuse_spawns();
+            let (mutex, stop) = (std::sync::Arc::clone(mutex), stop.clone());
             std::thread::spawn(move || {
-                if let Ok(mut client) = mutex.lock() {
+                // A call in flight holds the mutex for its whole deadline (a year
+                // with `timeout_secs = 0`): kill its process tree so it ends.
+                let client = match mutex.try_lock() {
+                    Ok(client) => Some(client),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        stop.kill_tree();
+                        mutex.lock().ok()
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => None,
+                };
+                if let Some(mut client) = client {
                     client.shutdown();
                 }
             });
@@ -1002,12 +1034,10 @@ impl UpstreamRegistry {
     /// on every `Ready` upstream. Failures update the circuit breaker.
     // DEFERRED (2026-09-06) — story #672-c1a3 asked this loop to start/stop
     // based on need. `run_health_checks` already no-ops when the registry has
-    // zero upstreams (the common case), so the wasted work per tick is a
-    // no-op iteration over an empty map, not real I/O. Building a start/stop
-    // state machine (mirroring the AI scheduler's `ensure_running`/
-    // `reconcile_after_config_change`) for a 60s no-op was judged not worth
-    // the added complexity. Revisit if `HEALTH_CHECK_INTERVAL` is tightened
-    // or the no-op cost stops being negligible.
+    // zero upstreams. The task still wakes and snapshots shared state on each
+    // tick, but sends no upstream probes for an empty registry. This does not
+    // implement the requested need-based lifecycle or establish that a polling
+    // loop is appropriate for other background tasks.
     pub(crate) fn spawn_health_checker(registry: Arc<UpstreamRegistry>) {
         tokio::spawn(async move {
             loop {
@@ -1062,9 +1092,11 @@ fn build_client(
                 config.timeout_secs,
             )
             .ok_or_else(|| format!("Failed to build stdio client for '{name}'"))?;
-            Ok(UpstreamClient::Stdio(Arc::new(std::sync::Mutex::new(
-                client,
-            ))))
+            let stop = client.stop_handle();
+            Ok(UpstreamClient::Stdio(
+                Arc::new(std::sync::Mutex::new(client)),
+                stop,
+            ))
         }
     }
 }
@@ -1099,59 +1131,43 @@ fn apply_filter(tool_name: &str, config: &UpstreamMcpServer) -> bool {
 async fn dispatch_tool_call(
     client: &UpstreamClient,
     tool_name: &str,
-    args: Value,
+    args: Cow<'_, Value>,
+    cancel: Option<MacControlCancel>,
 ) -> Result<Value, UpstreamError> {
     match client {
         UpstreamClient::Http(rwlock) => {
+            let args = args.as_ref();
             // Try with read lock first — allows concurrent tool calls
             let result = {
                 let guard = rwlock.read().await;
-                guard.call_tool(tool_name, args.clone()).await
+                guard.call_tool(tool_name, args).await
             };
-            match result {
-                Ok(val) => Ok(val),
-                Err(UpstreamError::NeedsOAuth { www_authenticate }) => {
-                    Err(UpstreamError::NeedsOAuth { www_authenticate })
-                }
-                Err(UpstreamError::AuthFailed) => Err(UpstreamError::AuthFailed),
-                Err(UpstreamError::Other(e_str)) => {
-                    if e_str.contains("400")
-                        || e_str.contains("connection")
-                        || e_str.contains("session")
-                    {
-                        // Reconnectable error — take exclusive lock for initialize + retry
-                        let mut guard = rwlock.write().await;
-                        if let Err(ie) = guard.initialize().await {
-                            // Surface the original error class too, but preserve NeedsOAuth if it surfaced on reconnect.
-                            return match ie {
-                                UpstreamError::NeedsOAuth { www_authenticate } => {
-                                    Err(UpstreamError::NeedsOAuth { www_authenticate })
-                                }
-                                other => Err(UpstreamError::Other(format!(
-                                    "Upstream reconnect failed: {other} (original: {e_str})"
-                                ))),
-                            };
-                        }
-                        guard.call_tool(tool_name, args).await
-                    } else {
-                        Err(UpstreamError::Other(e_str))
+            if matches!(result, Err(UpstreamError::SessionLost(_))) {
+                // Repair the session for future calls, not by resending this tool.
+                // A fresh OAuth challenge must still move the entry to NeedsAuth.
+                match rwlock.write().await.initialize().await {
+                    Err(UpstreamError::NeedsOAuth) => return Err(UpstreamError::NeedsOAuth),
+                    Err(error) => {
+                        tracing::debug!(source = "mcp_registry", %error, "Upstream session repair failed")
                     }
+                    Ok(_) => {}
                 }
             }
+            result
         }
-        UpstreamClient::Stdio(mutex) => {
+        UpstreamClient::Stdio(mutex, _) => {
             // StdioMcpClient is sync — clone the Arc and run in a blocking thread.
             let arc = Arc::clone(mutex);
             let tool_name = tool_name.to_string();
+            let args = args.into_owned();
             tokio::task::spawn_blocking(move || {
                 let mut guard = arc
                     .lock()
                     .map_err(|e| format!("Stdio client mutex poisoned: {e}"))?;
-                guard.call_tool(&tool_name, args)
+                guard.call_tool_with_cancel(&tool_name, args, cancel.as_deref())
             })
             .await
             .map_err(|e| UpstreamError::Other(format!("spawn_blocking panicked: {e}")))?
-            .map_err(UpstreamError::Other)
         }
     }
 }
@@ -1166,7 +1182,7 @@ async fn dispatch_tool_call(
 fn mark_entry_needs_auth(
     entry: &Arc<UpstreamEntry>,
     name: &str,
-    bus: Option<&tokio::sync::broadcast::Sender<crate::state::AppEvent>>,
+    bus: Option<&crate::app_event_bus::AppEventBus>,
 ) {
     {
         let mut status = entry.status.write();
@@ -1193,7 +1209,7 @@ fn mark_entry_needs_auth(
 async fn initialize_entry_with_oauth(
     entry: &Arc<UpstreamEntry>,
     name: &str,
-    bus: Option<&tokio::sync::broadcast::Sender<crate::state::AppEvent>>,
+    bus: Option<&crate::app_event_bus::AppEventBus>,
     flow_mgr: Option<Arc<crate::mcp_oauth::flow::OAuthFlowManager>>,
     tools_tx: Option<&tokio::sync::broadcast::Sender<()>>,
 ) {
@@ -1209,7 +1225,7 @@ async fn initialize_entry_with_oauth(
             }
             guard.initialize().await
         }
-        UpstreamClient::Stdio(mutex) => {
+        UpstreamClient::Stdio(mutex, _) => {
             let arc = Arc::clone(mutex);
             tokio::task::spawn_blocking(move || {
                 let mut guard = arc.lock().map_err(|e| e.to_string())?;
@@ -1230,7 +1246,7 @@ async fn initialize_entry_with_oauth(
             tracing::info!(source = "mcp_registry", %name, tool_count, "Initialized (Ready)");
             "ready"
         }
-        Err(UpstreamError::NeedsOAuth { .. }) => {
+        Err(UpstreamError::NeedsOAuth) => {
             tracing::info!(
                 source = "mcp_registry",
                 %name,
@@ -1370,7 +1386,7 @@ async fn run_health_checks(registry: &UpstreamRegistry) {
                         let _ = tx.send(());
                     }
                 }
-                Err(UpstreamError::NeedsOAuth { .. }) => {
+                Err(UpstreamError::NeedsOAuth) => {
                     tracing::info!(
                         source = "mcp_registry",
                         %name,
@@ -1382,7 +1398,15 @@ async fn run_health_checks(registry: &UpstreamRegistry) {
                 Err(e) => {
                     let e_str = e.to_string();
                     *entry.last_error.write() = Some(e_str.clone());
-                    let exhausted = entry.cb.record_failure();
+                    // A Failed upstream leaves Failed only through a successful
+                    // probe. Treating its failed probe as a fresh failure opened the
+                    // circuit, which re-lists the dead tools (#3169-b29c).
+                    let exhausted = if status == UpstreamStatus::Failed {
+                        entry.cb.record_failed_recovery();
+                        true
+                    } else {
+                        entry.cb.record_failure()
+                    };
                     let new_status = if exhausted {
                         // Only log on first transition to Failed, not on repeated probe failures
                         if status != UpstreamStatus::Failed {
@@ -1425,10 +1449,15 @@ async fn run_health_checks(registry: &UpstreamRegistry) {
 async fn health_check_entry(entry: &UpstreamEntry) -> Result<Vec<UpstreamToolDef>, UpstreamError> {
     match &entry.client {
         UpstreamClient::Http(rwlock) => {
-            let guard = rwlock.read().await;
-            guard.health_check().await
+            let result = rwlock.read().await.health_check().await;
+            match result {
+                // The upstream restarted and forgot the session: repeat the handshake
+                // here, since the circuit and Failed gates keep calls from doing it.
+                Err(UpstreamError::SessionLost(_)) => rwlock.write().await.initialize().await,
+                other => other,
+            }
         }
-        UpstreamClient::Stdio(mutex) => {
+        UpstreamClient::Stdio(mutex, _) => {
             let arc = Arc::clone(mutex);
             tokio::task::spawn_blocking(move || {
                 arc.lock().map_err(|e| e.to_string())?.health_check()
@@ -1468,6 +1497,24 @@ mod tests {
             tool_filter: None,
             auth: None,
         }
+    }
+
+    /// The fixture MCP server beside the unit-test binary (see the stdio client tests).
+    fn fixture_server() -> std::path::PathBuf {
+        let mut fixture = std::env::current_exe().unwrap();
+        fixture.pop();
+        if fixture.file_name().is_some_and(|name| name == "deps") {
+            fixture.pop();
+        }
+        fixture.push(format!(
+            "tuic-mcp-fixture-server{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        assert!(
+            fixture.is_file(),
+            "fixture server must be built by nextest setup"
+        );
+        fixture
     }
 
     fn http_server_config_disabled(name: &str, url: &str) -> UpstreamMcpServer {
@@ -1721,7 +1768,8 @@ mod tests {
     #[tokio::test]
     async fn health_flap_does_not_signal_tools_changed() {
         let registry = UpstreamRegistry::new();
-        let (bus, mut events) = tokio::sync::broadcast::channel(16);
+        let bus = crate::app_event_bus::AppEventBus::new(16);
+        let mut events = bus.subscribe();
         registry.set_event_bus(bus);
         let (tx, mut rx) = tokio::sync::broadcast::channel::<()>(4);
         registry.set_mcp_tools_tx(tx);
@@ -1758,6 +1806,67 @@ mod tests {
         assert_eq!(registry.aggregated_tools().len(), 1);
     }
 
+    /// A dead upstream that already reached `Failed` stays `Failed` when its
+    /// recovery probe fails. Catches the failed probe moving it to CircuitOpen,
+    /// which re-lists the dead tools and sends list_changed, and the later
+    /// CircuitOpen → Failed step that removes them again: every ~13 minutes
+    /// Claude Code reported "MCP server disconnected" for all proxied tools.
+    #[tokio::test]
+    async fn failed_upstream_stays_hidden_when_its_recovery_probe_fails() {
+        let registry = UpstreamRegistry::new();
+        let bus = crate::app_event_bus::AppEventBus::new(16);
+        let mut events = bus.subscribe();
+        registry.set_event_bus(bus);
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<()>(16);
+        registry.set_mcp_tools_tx(tx);
+        // Nothing listens on port 1, so every probe fails.
+        let config = http_server_config("dead", "http://127.0.0.1:1/mcp");
+        let client = HttpMcpClient::new(
+            "dead".to_string(),
+            "http://127.0.0.1:1/mcp".to_string(),
+            2,
+            false,
+        );
+        let entry = Arc::new(UpstreamEntry::new(
+            config,
+            UpstreamClient::Http(Box::new(tokio::sync::RwLock::new(client))),
+        ));
+        *entry.tools.write() = vec![make_tool_def("tool")];
+        exhaust(&entry.cb);
+        *entry.status.write() = UpstreamStatus::Failed;
+        registry
+            .entries
+            .insert("dead".to_string(), Arc::clone(&entry));
+
+        // The first probe after the backoff and three further ones.
+        for probe in 1..=4 {
+            entry.cb.state.lock().open_until = Some(Instant::now() - Duration::from_secs(1));
+            run_health_checks(&registry).await;
+            tokio::time::timeout(Duration::from_secs(30), events.recv())
+                .await
+                .unwrap_or_else(|_| panic!("probe {probe} must publish its status"))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                registry.status("dead"),
+                Some(UpstreamStatus::Failed),
+                "probe {probe}: a failed probe must keep the upstream Failed"
+            );
+            assert!(
+                registry.aggregated_tools().is_empty(),
+                "probe {probe}: a Failed upstream must not list its tools"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "probe {probe}: a failed probe must not send list_changed"
+            );
+            assert!(
+                !should_probe(&UpstreamStatus::Failed, &entry.cb),
+                "probe {probe}: the failed probe must re-arm the Failed backoff"
+            );
+        }
+    }
+
     /// An upstream that comes back from an open circuit with a different tool
     /// set must still signal, even when the tool count is unchanged. Catches the
     /// recovery path comparing only counts: clients and the search index keep a
@@ -1767,19 +1876,7 @@ mod tests {
     /// drop the upstream's tools on every flap.
     #[tokio::test]
     async fn circuit_open_recovery_with_renamed_tool_signals_tools_changed() {
-        let mut fixture = std::env::current_exe().unwrap();
-        fixture.pop();
-        if fixture.file_name().is_some_and(|name| name == "deps") {
-            fixture.pop();
-        }
-        fixture.push(format!(
-            "tuic-mcp-fixture-server{}",
-            std::env::consts::EXE_SUFFIX
-        ));
-        assert!(
-            fixture.is_file(),
-            "fixture server must be built by nextest setup"
-        );
+        let fixture = fixture_server();
         let mut config = http_server_config_disabled("renamed", "");
         config.transport = UpstreamTransport::Stdio {
             command: fixture.to_string_lossy().into_owned(),
@@ -2116,19 +2213,7 @@ mod tests {
     #[tokio::test]
     async fn registry_respawns_an_exited_stdio_upstream() {
         // Catches health checks treating a dead child as a failing endpoint forever.
-        let mut fixture = std::env::current_exe().unwrap();
-        fixture.pop();
-        if fixture.file_name().is_some_and(|name| name == "deps") {
-            fixture.pop();
-        }
-        fixture.push(format!(
-            "tuic-mcp-fixture-server{}",
-            std::env::consts::EXE_SUFFIX
-        ));
-        assert!(
-            fixture.is_file(),
-            "fixture server must be built by nextest setup"
-        );
+        let fixture = fixture_server();
         let mut config = http_server_config("respawn", "");
         config.transport = UpstreamTransport::Stdio {
             command: fixture.to_string_lossy().into_owned(),
@@ -2186,6 +2271,69 @@ mod tests {
         );
         assert_eq!(registry.aggregated_tools().len(), 1);
         registry.disconnect_upstream("respawn").unwrap();
+    }
+
+    // Catches: the health tick never re-initializing a lost HTTP session, so an
+    // upstream that restarted (404 on the old session) stays Failed forever.
+    #[tokio::test]
+    async fn health_tick_re_initializes_a_session_the_upstream_forgot() {
+        use axum::{
+            Json, http::HeaderMap, http::StatusCode, response::IntoResponse, routing::post,
+        };
+        let app = axum::Router::new().route(
+            "/mcp",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                let id = body["id"].clone();
+                let method = body["method"].as_str().unwrap_or("").to_owned();
+                let session = headers
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                match method.as_str() {
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "initialize" => (
+                        [("mcp-session-id", "fresh")],
+                        Json(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}})),
+                    )
+                        .into_response(),
+                    // The restarted server only knows the session it just issued.
+                    _ if session.as_deref() == Some("fresh") => Json(serde_json::json!({
+                        "jsonrpc":"2.0","id":id,
+                        "result":{"tools":[{"name":"t","inputSchema":{"type":"object"}}]}
+                    }))
+                    .into_response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let registry = UpstreamRegistry::new();
+        let config = http_server_config("restarted", &url);
+        let mut client = HttpMcpClient::new("restarted".to_string(), url, 5, false);
+        client.set_session_id_for_test("stale");
+        let entry = Arc::new(UpstreamEntry::new(
+            config,
+            UpstreamClient::Http(Box::new(tokio::sync::RwLock::new(client))),
+        ));
+        *entry.status.write() = UpstreamStatus::Ready;
+        registry
+            .entries
+            .insert("restarted".to_string(), Arc::clone(&entry));
+
+        run_health_checks(&registry).await;
+        // The probe fails once on the stale session and must repair it in the same tick.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while entry.tools.read().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the probe must re-initialize and list the tools");
+        assert_eq!(registry.status("restarted"), Some(UpstreamStatus::Ready));
+        assert!(entry.last_error.read().is_none());
     }
 
     #[tokio::test]
@@ -2319,7 +2467,8 @@ mod tests {
         registry.connect_upstream(cfg, None).await.unwrap();
         let entry = Arc::clone(registry.entries.get("needs-auth-1").unwrap().value());
 
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let tx = crate::app_event_bus::AppEventBus::new(4);
+        let mut rx = tx.subscribe();
         super::mark_entry_needs_auth(&entry, "needs-auth-1", Some(&tx));
 
         assert_eq!(*entry.status.read(), UpstreamStatus::NeedsAuth);
@@ -2340,7 +2489,8 @@ mod tests {
         let entry = Arc::clone(registry.entries.get("needs-auth-idem").unwrap().value());
         *entry.status.write() = UpstreamStatus::NeedsAuth;
 
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let tx = crate::app_event_bus::AppEventBus::new(4);
+        let mut rx = tx.subscribe();
         super::mark_entry_needs_auth(&entry, "needs-auth-idem", Some(&tx));
 
         // Second call on an already-NeedsAuth entry must be silent.
@@ -2357,7 +2507,8 @@ mod tests {
         let entry = Arc::clone(registry.entries.get("needs-auth-active").unwrap().value());
         *entry.status.write() = UpstreamStatus::Authenticating;
 
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let tx = crate::app_event_bus::AppEventBus::new(4);
+        let mut rx = tx.subscribe();
         super::mark_entry_needs_auth(&entry, "needs-auth-active", Some(&tx));
 
         assert_eq!(*entry.status.read(), UpstreamStatus::Authenticating);
@@ -2426,7 +2577,8 @@ mod tests {
             *entry.status.write() = UpstreamStatus::Authenticating;
         }
 
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let tx = crate::app_event_bus::AppEventBus::new(4);
+        let mut rx = tx.subscribe();
         registry.set_event_bus(tx);
         registry.cancel_authenticating("cancel-auth");
         assert_eq!(registry.status("cancel-auth"), Some(UpstreamStatus::Failed));
@@ -2446,7 +2598,8 @@ mod tests {
         let cfg = http_server_config_disabled("cancel-noop", "http://127.0.0.1:1/mcp");
         registry.connect_upstream(cfg, None).await.unwrap();
         // Default status is Connecting
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let tx = crate::app_event_bus::AppEventBus::new(4);
+        let mut rx = tx.subscribe();
         registry.set_event_bus(tx);
         registry.cancel_authenticating("cancel-noop");
         assert!(rx.try_recv().is_err());
@@ -2521,7 +2674,7 @@ mod tests {
         let err = registry
             .proxy_tool_call_for_repo(
                 "blocked-server__some_tool",
-                serde_json::json!({}),
+                Cow::Owned(serde_json::json!({})),
                 Some(&allowed),
             )
             .await
@@ -2542,7 +2695,11 @@ mod tests {
         // With None allowlist, should NOT reject (will fail at actual call since
         // there's no real upstream, but it should not be a filter error)
         let result = registry
-            .proxy_tool_call_for_repo("any-server__some_tool", serde_json::json!({}), None)
+            .proxy_tool_call_for_repo(
+                "any-server__some_tool",
+                Cow::Owned(serde_json::json!({})),
+                None,
+            )
             .await;
         // Either Ok (unlikely without real server) or Err that's NOT about filtering
         if let Err(e) = result {
@@ -2552,5 +2709,293 @@ mod tests {
                 "should not be filtered: {e:?}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Tool-call failure recovery
+    // -----------------------------------------------------------------------
+
+    /// A scripted HTTP upstream that counts `tools/call` effects. After the
+    /// effect it answers with a JSON-RPC error that names a connection, or, with
+    /// `drop_after_effect`, closes the connection before any response.
+    async fn effect_counting_upstream(
+        drop_after_effect: bool,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&effects);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    // One request per connection: every response closes it.
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let body = loop {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&request).into_owned();
+                        let Some(end) = text.find("\r\n\r\n") else {
+                            continue;
+                        };
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| {
+                                let line = line.to_ascii_lowercase();
+                                line.strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if text.len() >= end + 4 + length {
+                            break text[end + 4..end + 4 + length].to_string();
+                        }
+                    };
+                    let request: Value = serde_json::from_str(&body).unwrap();
+                    let id = request["id"].clone();
+                    let reply = match request["method"].as_str() {
+                        Some("initialize") => {
+                            serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}})
+                        }
+                        Some("tools/list") => {
+                            serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"tools":[]}})
+                        }
+                        Some("tools/call") => {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            if drop_after_effect {
+                                return;
+                            }
+                            serde_json::json!({"jsonrpc":"2.0","id":id,"error":{
+                                "code":-32000,"message":"connection lost after updating item"
+                            }})
+                        }
+                        _ => {
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                    };
+                    let reply = reply.to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nmcp-session-id: s1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (url, effects)
+    }
+
+    // Catches a replay of a tool that already ran (story 3311-3925): an upstream
+    // error that mentions a connection, or a connection lost after the request
+    // was sent, says nothing about whether the tool ran, so it is never retried.
+    #[tokio::test]
+    async fn a_failed_http_tool_call_is_never_replayed() {
+        for drop_after_effect in [false, true] {
+            let (url, effects) = effect_counting_upstream(drop_after_effect).await;
+            let registry = UpstreamRegistry::new();
+            let client = HttpMcpClient::new("counter".to_string(), url.clone(), 5, false);
+            let entry = Arc::new(UpstreamEntry::new(
+                http_server_config("counter", &url),
+                UpstreamClient::Http(Box::new(tokio::sync::RwLock::new(client))),
+            ));
+            *entry.status.write() = UpstreamStatus::Ready;
+            registry.entries.insert("counter".to_string(), entry);
+
+            let result = registry
+                .proxy_tool_call("counter__update", serde_json::json!({}))
+                .await;
+
+            assert!(result.is_err(), "drop_after_effect={drop_after_effect}");
+            assert_eq!(
+                effects.load(Ordering::SeqCst),
+                1,
+                "the tool ran more than once (drop_after_effect={drop_after_effect})"
+            );
+        }
+    }
+
+    // A server that rejects an old session with 400 still needs a handshake,
+    // but that handshake must not resend the failed tool call.
+    async fn session_repair_fixture(challenge: bool) -> (UpstreamRegistry, Arc<AtomicU32>) {
+        use axum::{
+            Json, http::HeaderMap, http::StatusCode, response::IntoResponse, routing::post,
+        };
+        use serde_json::json;
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let count = Arc::clone(&calls);
+        let app = axum::Router::new().route(
+            "/mcp",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let count = Arc::clone(&count);
+                async move {
+                    let id = &body["id"];
+                    let fresh = headers
+                        .get("mcp-session-id")
+                        .is_some_and(|id| id == "fresh");
+                    match body["method"].as_str() {
+                        Some("initialize") if challenge => (
+                            StatusCode::UNAUTHORIZED,
+                            [("www-authenticate", "Bearer realm=\"test\"")],
+                        )
+                            .into_response(),
+                        Some("initialize") => (
+                            [("mcp-session-id", "fresh")],
+                            Json(json!({"jsonrpc":"2.0","id":id,"result":{}})),
+                        )
+                            .into_response(),
+                        Some("notifications/initialized") => StatusCode::ACCEPTED.into_response(),
+                        Some("tools/list") if fresh => Json(json!({
+                            "jsonrpc":"2.0","id":id,"result":{"tools":[]}
+                        }))
+                        .into_response(),
+                        Some("tools/call") => {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            if fresh {
+                                Json(json!({"jsonrpc":"2.0","id":id,"result":{"content":[]}}))
+                                    .into_response()
+                            } else {
+                                StatusCode::BAD_REQUEST.into_response()
+                            }
+                        }
+                        _ => StatusCode::BAD_REQUEST.into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let registry = UpstreamRegistry::new();
+        let mut client = HttpMcpClient::new("counter".into(), url.clone(), 5, false);
+        client.set_session_id_for_test("stale");
+        let entry = Arc::new(UpstreamEntry::new(
+            http_server_config("counter", &url),
+            UpstreamClient::Http(Box::new(tokio::sync::RwLock::new(client))),
+        ));
+        *entry.status.write() = UpstreamStatus::Ready;
+        registry.entries.insert("counter".into(), entry);
+
+        (registry, calls)
+    }
+
+    #[tokio::test]
+    async fn http_400_repairs_the_session_without_replaying_the_tool() {
+        use serde_json::json;
+        let (registry, calls) = session_repair_fixture(false).await;
+        let error = registry
+            .proxy_tool_call("counter__update", json!({}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("400"), "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "failed call was replayed");
+        let result = registry
+            .proxy_tool_call("counter__update", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"content":[]}));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn oauth_challenge_during_session_repair_marks_needs_auth_without_replay() {
+        let (registry, calls) = session_repair_fixture(true).await;
+        let error = registry
+            .proxy_tool_call("counter__update", serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("awaiting OAuth authentication"), "{error}");
+        assert_eq!(registry.status("counter"), Some(UpstreamStatus::NeedsAuth));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "failed call was replayed");
+    }
+
+    // Catches a disconnect that waits behind the request it must stop (story
+    // 3312-ba04): a call with no deadline holds the client mutex the shutdown
+    // needs, and a descendant that holds the inherited pipes keeps the reader
+    // blocked after the direct child dies.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disconnect_stops_a_call_in_flight_and_its_process_tree() {
+        let mut config = http_server_config("stuck", "");
+        config.timeout_secs = 0;
+        config.transport = UpstreamTransport::Stdio {
+            command: fixture_server().to_string_lossy().into_owned(),
+            args: vec!["mute-with-descendant".into()],
+            env: Default::default(),
+            cwd: None,
+        };
+        let registry = Arc::new(UpstreamRegistry::new());
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        registry.set_mcp_tools_tx(tx);
+        registry.connect_upstream(config, None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let pid_file = dir.path().join("pids");
+        let call = tokio::spawn({
+            let registry = Arc::clone(&registry);
+            let args = serde_json::json!({"pid_file": pid_file});
+            async move { registry.proxy_tool_call("stuck__hang", args).await }
+        });
+        // Setup bound: the fixture writes the file once the call is in flight.
+        let pids: Vec<i32> = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                    break text
+                        .split_whitespace()
+                        .map(|pid| pid.parse().unwrap())
+                        .collect();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the call must reach the fixture");
+
+        registry.disconnect_upstream("stuck").unwrap();
+        let returned = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .is_ok();
+        let alive = |pid: i32| {
+            // A Linux runner may not promptly reap an orphan. A zombie has
+            // already exited and does not hold any pipe descriptors.
+            #[cfg(target_os = "linux")]
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                return !stat
+                    .rsplit_once(") ")
+                    .is_some_and(|(_, rest)| rest.starts_with('Z'));
+            }
+            (unsafe { libc::kill(pid, 0) }) == 0
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pids.iter().any(|&pid| alive(pid)) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let survivors: Vec<i32> = pids.iter().copied().filter(|&pid| alive(pid)).collect();
+        // Clean up before asserting: a blocked call would otherwise keep the
+        // runtime waiting on its blocking thread after the failure.
+        for &pid in &survivors {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(
+            returned,
+            "disconnect must end the call in flight; surviving child/descendant: {survivors:?}"
+        );
+        assert!(
+            survivors.is_empty(),
+            "child and descendant must exit: {survivors:?}"
+        );
     }
 }

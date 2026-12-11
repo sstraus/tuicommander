@@ -47,3 +47,5 @@
   text-align: center;
   max-width: 240px;
 }
+
+.backgroundRow { display: grid; gap: 6px; padding: 10px 12px; overflow-wrap: anywhere; }

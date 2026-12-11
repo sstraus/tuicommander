@@ -23,7 +23,6 @@ it("does not lose a second paste when capabilities arrive before the initial ses
 		sessionId,
 		phase: () => (connected && sessionId() ? "live" : "starting"),
 		busy: () => false,
-		queuedPrompts: () => [],
 		sendingPrompts: () => [],
 		retrySending: vi.fn(),
 		configOptions: () => [],

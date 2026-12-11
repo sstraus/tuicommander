@@ -14,6 +14,7 @@ pub(super) struct GrokCli {
 
 impl GrokCli {
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     pub(super) fn with_program(program: PathBuf) -> Self {
         Self {
             program: parking_lot::Mutex::new(Some(program)),

@@ -28,6 +28,7 @@ where
     let mut supervised_seen = false;
     let mut wait_for_restart_seen = false;
     let mut no_automations_seen = false;
+    let mut no_workflow_triggers_seen = false;
     let mut remote = tuicommander_lib::RemoteOptions::default();
     let mut args = args.into_iter().map(Into::into);
     while let Some(arg) = args.next() {
@@ -140,6 +141,25 @@ where
                 }
                 wait_for_restart_seen = true;
                 remote.wait_for_restart = true;
+            }
+            "--factory-credentials-socket" => {
+                if remote.factory_credentials_socket.is_some() {
+                    anyhow::bail!("--factory-credentials-socket may only be specified once");
+                }
+                let socket = std::path::PathBuf::from(args.next().ok_or_else(|| {
+                    anyhow::anyhow!("--factory-credentials-socket requires a path")
+                })?);
+                if !socket.is_absolute() {
+                    anyhow::bail!("--factory-credentials-socket requires an absolute path");
+                }
+                remote.factory_credentials_socket = Some(socket);
+            }
+            "--no-workflow-triggers" => {
+                if no_workflow_triggers_seen {
+                    anyhow::bail!("--no-workflow-triggers may only be specified once");
+                }
+                no_workflow_triggers_seen = true;
+                remote.workflow_triggers = false;
             }
             "--no-automations" => {
                 if no_automations_seen {

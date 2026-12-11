@@ -13,22 +13,26 @@ import { randomId } from "../utils/randomId";
 
 const [requestedDefinition, setRequestedDefinition] = createSignal<string | null>(null);
 const [requestedRun, setRequestedRun] = createSignal<string | null>(null);
+const [runOwner, setRunOwner] = createSignal<{ connectionId?: string }>();
 const [visible, setVisible] = createSignal(false);
 export const automationsUi = {
 	visible,
 	requestedRun,
 	requestedDefinition,
+	runOwner,
 	openDefinition: (id: string) => {
 		setRequestedRun(null);
 		setRequestedDefinition(id);
 		setVisible(true);
 	},
 	open: () => {
+		setRunOwner(undefined);
 		setRequestedDefinition(null);
 		setRequestedRun(null);
 		setVisible(true);
 	},
-	openRun: (id: string) => {
+	openRun: (id: string, owner?: { connectionId?: string }) => {
+		setRunOwner(owner);
 		setRequestedDefinition(null);
 		setRequestedRun(id);
 		setVisible(true);

@@ -12,7 +12,6 @@ describe("createBranchSelectionCoordinator", () => {
 	beforeEach(async () => {
 		vi.resetModules();
 		mockInvoke.mockReset().mockResolvedValue(undefined);
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		createBranchSelectionCoordinator = (await import("../../hooks/git/createBranchSelectionCoordinator"))
 			.createBranchSelectionCoordinator;
 		repositoriesStore = (await import("../../stores/repositories")).repositoriesStore;
@@ -127,6 +126,38 @@ describe("createBranchSelectionCoordinator", () => {
 			expect(restored.map((t) => t?.alias)).toEqual(["al-3"]);
 			expect(restored.map((t) => t?.tuicSession)).toEqual(["tab-uuid"]);
 		});
+	});
+
+	// Catches: recreating a remote repo's saved tab, which the remote daemon refuses
+	// with 403 because it cannot know an identity this desktop saved.
+	it("leaves a remote repo's saved tabs to live-session adoption", async () => {
+		const { setRepoConnectionLookup } = await import("../../transportRuntime");
+		setRepoConnectionLookup((path) => (path.startsWith("/remote/") ? "conn-1" : undefined));
+		try {
+			await testInScope(async () => {
+				repositoriesStore.add({ path: "/remote/beta", displayName: "beta" });
+				const saved = {
+					name: "brew",
+					cwd: "/remote/beta",
+					fontSize: 14,
+					agentType: "claude" as const,
+					agentSessionId: null,
+					tuicSession: "remote-tab",
+					agentLaunchCommand: null,
+				};
+				repositoriesStore.setWorkspace("/remote/beta", "main", {
+					worktreePath: "/remote/beta",
+					savedTerminals: [saved],
+				});
+
+				await makeCoordinator().handleBranchSelectInner("/remote/beta", "main");
+
+				expect(terminalsStore.getIds()).toEqual([]);
+				expect(repositoriesStore.get("/remote/beta")?.workspaces.main?.savedTerminals).toEqual([saved]);
+			});
+		} finally {
+			setRepoConnectionLookup(() => undefined);
+		}
 	});
 
 	/**

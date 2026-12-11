@@ -32,7 +32,6 @@ describe("freeze detector lifecycle", () => {
 		vi.resetModules();
 		vi.useFakeTimers();
 		vi.doMock("../../utils/perfDebug", () => ({ isPerfDebug: () => true }));
-		vi.doMock("../../stores/appLogger", () => ({ appLogger: { debug: vi.fn(), diag: { warn: vi.fn() } } }));
 		const raf = vi.fn();
 		vi.stubGlobal("requestAnimationFrame", raf);
 		const { startFreezeDetector, stopFreezeDetector } = await import("../../utils/freezeDetector");
@@ -46,6 +45,5 @@ describe("freeze detector lifecycle", () => {
 		vi.useRealTimers();
 		vi.unstubAllGlobals();
 		vi.doUnmock("../../utils/perfDebug");
-		vi.doUnmock("../../stores/appLogger");
 	});
 });

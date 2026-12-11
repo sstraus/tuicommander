@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>What changed since I last looked? Project Progress — TUICommander Blog</title>
+  <meta name="description" content="Project Progress is an append-only journal of what each agent started, finished and got stuck on while you were away, with a Flow view that draws the hand-offs between agents." />
+
+  <meta property="og:title" content="What changed since I last looked? Project Progress — TUICommander" />
+  <meta property="og:description" content="Project Progress is an append-only journal of what each agent started, finished and got stuck on while you were away, with a Flow view that draws the hand-offs between agents." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/project-progress.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-10-26">October 26, 2026</time>
+      <h1>What changed since I last looked? Project Progress</h1>
+      <p class="blog-post-summary">Project Progress is an append-only journal of what each agent started, finished and got stuck on while you were away, with a Flow view that draws the hand-offs between agents.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>The question you ask after lunch</h2>
+      <p>You start three agents, go to a meeting, and come back. Each terminal has a screen full of output, and none of it tells you in one line what happened. You scroll, you guess, you ask the agent to summarise itself.</p>
+      <p>We wanted one place that answers a single question: <strong>what happened in this terminal while I was not watching?</strong> That is Project Progress. It is a journal. Entries are appended and never edited. You read it, and you delete what you do not want to keep. There is nothing else to operate.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>What lands in the journal</h2>
+      <p>There are seven kinds of entry. Two are written by the agent through the <code>progress</code> MCP tool: <code>done</code> (the work it announced is finished) and <code>blocked</code> (it cannot continue without you). The other five are written by TUICommander itself:</p>
+      <ul>
+        <li><code>intent</code> &mdash; recorded from the agent’s <code>intent:</code> marker, so even an agent that never calls the tool leaves a trail of what it set out to do.</li>
+        <li><code>delegated</code> &mdash; the agent started another agent; the text is the task it handed over.</li>
+        <li><code>message</code> &mdash; the agent sent another agent a message.</li>
+        <li><code>question</code> and <code>answer</code> &mdash; the side questions you ask from the journal (more below).</li>
+      </ul>
+      <p>The list shows done, blocked, question and answer by default. The <strong>Activity</strong> toggle adds the host trace: intent, delegated and message. A <code>blocked</code> report also marks the agent’s tab as waiting for you, and the mark clears when you reply or when the same terminal later reports <code>done</code>.</p>
+      <p>The journal redacts secrets from intents and agent reports before writing them, and shortens long notes to 500 characters.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Open it, read it, reply</h2>
+      <p>Open Progress from the command palette (<code>progress</code>), with <code>Cmd/Ctrl+Shift+P</code>, or from <strong>Terminal Progress</strong> in the toolbar bell. The dialog opens on the active terminal, newest first. The selector switches to another terminal in the project or to <strong>All repo</strong>, and an <strong>All projects</strong> view lists every project’s entries with kind and unread filters. A badge counts the entries that arrived since you last opened the dialog, and each view keeps its own last-visit divider.</p>
+      <p>A <code>blocked</code> entry is red on desktop. When an agent asks a yes/no question, the report can show Yes and No buttons. You can also reply to a Progress report directly, without switching repositories, from the same row of actions as <strong>Open Progress</strong>. A failed draft survives a retry, and the UI tells you whether the reply was queued or sent.</p>
+      <p>On a phone the list defaults to Started, Done and Blocked, and filters before paging so messages do not leave short pages. Long entries fold behind <strong>More</strong>.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Ask without interrupting</h2>
+      <p>With a terminal selected, the box above the list asks the agent a question without interrupting it. <code>Cmd+Alt+Q</code> opens Progress with that box focused. TUICommander answers in a read-only fork of the agent’s session that reuses the session’s prompt cache, and follow-ups in the thread continue the same fork. A question you type to a Claude agent in its own terminal, ending with <code>?</code>, is filed with its final answer when the turn ends.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>The Flow view</h2>
+      <p>When agents hand work to each other, a flat list hides the shape of it. <strong>List | Flow</strong> in the dialog header switches to a sequence diagram of the same journal. Each terminal is a column, and so is each Claude subagent of an open terminal. Rows run from oldest at the top to newest at the bottom.</p>
+      <ul>
+        <li>A delegation is an arrow from parent to child, labelled with the task.</li>
+        <li>A child’s <code>done</code> (green) or <code>blocked</code> (red) is an arrow back to its parent.</li>
+        <li>A message is an arrow from sender to recipient.</li>
+        <li>An <code>intent</code> is a muted note on its own column.</li>
+      </ul>
+      <p>Click a label to read all of it. <strong>All repo</strong> shows every terminal; one terminal shows itself, the terminal that started it, and the terminals it started.</p>
+      <figure class="blog-figure">
+        <img src="/shots/o-flow.webp" alt="The Progress dialog in Flow view: an orchestrator column with arrows delegating tasks to four agent columns, and green done notes coming back" width="2000" height="1181" loading="lazy" />
+        <figcaption>Flow view: one orchestrator delegates four tasks, one agent messages another, and the results come back as green DONE notes.</figcaption>
+      </figure>
+    </div>
+
+    <div class="blog-section">
+      <h2>Where it lives, and how to turn it off</h2>
+      <p>Entries are stored in one SQLite database, <code>progress.sqlite3</code>, in TUICommander’s configuration directory. Nothing is written inside your repositories: no <code>.tuic</code> directory, nothing for Git to ignore. A worktree’s entries are filed under its parent project, so a repository and its worktrees show one history.</p>
+      <p><strong>Settings → Agents → Collect project progress</strong> turns collection off for every agent, and each agent also has its own <strong>Collect progress</strong> toggle. The global switch wins. Muting a completion popup hides completion popups for the current app session, but blocked reports keep their warning popup because an agent is waiting for you.</p>
+      <p>Limits: there is no export, pause, clear or edit. An entry is there, or you deleted it. An agent running outside any registered repository writes nothing, because there is no project to file it under.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Run an agent with a couple of subagents, close the laptop for a coffee, then press <code>Cmd/Ctrl+Shift+P</code>. The full reference is in the <a href="https://tuicommander.com/docs/user-guide/project-progress.html">Project Progress guide</a>. For the messaging behind the arrows, see <a href="/blog/agent-messaging.html">agent messaging</a>.</p>
+    </div>
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

@@ -9,6 +9,8 @@ import { appLogger } from "./stores/appLogger";
 import { settingsStore } from "./stores/settings";
 import { terminalsStore } from "./stores/terminals";
 import { applyAppTheme, applyFontFamily, listenForThemeChanges, loadThemes, themesLoaded } from "./themes";
+import { terminalActivityOf } from "./utils/terminalActivityOf";
+import { isWorkingActivity } from "./utils/terminalVisualState";
 import { FONT_STEP, MAX_FONT_SIZE, MIN_FONT_SIZE } from "./utils/terminalZoom";
 
 /** Parse URL hash params: #/floating?sessionId=...&tabId=...&name=... */
@@ -172,14 +174,19 @@ export const FloatingTerminal: Component = () => {
 	});
 
 	const terminal = () => terminalsStore.get(tabId);
-	const isBusy = () => terminalsStore.isBusy(tabId);
+	// The host activity decides busy and idle (#3281-3a0d); `exited` is the PTY lifecycle.
+	const activity = () => terminalActivityOf(tabId);
+	const isBusy = () => isWorkingActivity(activity());
 	const shellState = () => terminal()?.shellState;
-	const awaitingInput = () => terminal()?.awaitingInput;
+	const awaitingInput = () => {
+		const value = activity();
+		return value === "question" || value === "error" ? value : null;
+	};
 
 	const statusColor = () => {
 		if (awaitingInput()) return "var(--warning, #d29922)";
 		if (isBusy()) return "var(--activity, #58a6ff)";
-		if (shellState() === "idle") return "var(--success, #3fb950)";
+		if (activity() === "idle") return "var(--success, #3fb950)";
 		if (shellState() === "exited") return "var(--text-muted, #666)";
 		return "var(--text-secondary, #848d97)";
 	};
@@ -189,7 +196,7 @@ export const FloatingTerminal: Component = () => {
 		if (awaitingInput() === "error") return "Error";
 		if (awaitingInput()) return "Awaiting input";
 		if (isBusy()) return "Running";
-		if (shellState() === "idle") return "Idle";
+		if (activity() === "idle") return "Idle";
 		if (shellState() === "exited") return "Exited";
 		return "";
 	};

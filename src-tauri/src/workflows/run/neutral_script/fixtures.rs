@@ -33,6 +33,7 @@ pub(super) fn policy(mutation: bool) -> ScriptPolicy {
         } else {
             BTreeSet::new()
         },
+        hold_resources_for_run: false,
         environment_refs: BTreeMap::new(),
         secret_refs: BTreeMap::new(),
         mutation,
@@ -134,6 +135,7 @@ pub(super) fn prepared(
     let adapter = ScriptAdapter {
         runs_db: dir.path().join("runs.sqlite3"),
         input_directory: dir.path().join("inputs"),
+        instance_socket: None,
     };
     let host = Host {
         adapter: adapter.clone(),
@@ -236,5 +238,8 @@ impl NeutralHost for Host {
     fn cancel(&self, effect: NeutralEffect) -> ObservationFuture {
         let observation = self.adapter.cancel(&effect);
         Box::pin(async move { Ok(observation) })
+    }
+    fn original_stopped(&self, effect: &NeutralEffect) -> Result<(), String> {
+        self.adapter.original_stopped(effect)
     }
 }

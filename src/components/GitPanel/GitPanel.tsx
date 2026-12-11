@@ -1,7 +1,9 @@
-import { type Component, createEffect, createSignal, Match, Show, Switch } from "solid-js";
+import { type Component, createEffect, createSignal, Match, onCleanup, Show, Switch } from "solid-js";
 import { type DiffStatus, diffTabsStore } from "../../stores/diffTabs";
+import type { GitPanelTab } from "../../stores/ui";
 import { cx } from "../../utils";
 import { onClickKeyDown } from "../../utils/a11y";
+import { pathBasename } from "../../utils/pathUtils";
 import p from "../shared/panel.module.css";
 import { PanelResizeHandle } from "../ui/PanelResizeHandle";
 import { PanelWindowControls } from "../ui/PanelWindowControls";
@@ -12,6 +14,8 @@ import { ChangesTab } from "./ChangesTab";
 import s from "./GitPanel.module.css";
 import { HistoryTab } from "./HistoryTab";
 import { LogTab } from "./LogTab";
+import { PrTab, type ReviewPrFn } from "./PrTab";
+import { createPrWatch } from "./prWatch";
 import { StashesTab } from "./StashesTab";
 
 export type OpenDiffFn = (
@@ -22,16 +26,29 @@ export type OpenDiffFn = (
 	untracked?: boolean,
 ) => void;
 
-type GitTab = "changes" | "log" | "stashes" | "branches";
+type GitTab = GitPanelTab;
 
 const TABS: { id: GitTab; label: string }[] = [
 	{ id: "changes", label: "Changes" },
 	{ id: "log", label: "Log" },
 	{ id: "stashes", label: "Stashes" },
 	{ id: "branches", label: "Branches" },
+	{ id: "pr", label: "PR" },
 ];
 
+export interface GitPanelView {
+	tab: GitTab;
+	requestId: number | undefined;
+	root: string | null;
+	selectedFile: string | null;
+	historyExpanded: boolean;
+	blameExpanded: boolean;
+}
+
 export interface GitPanelProps {
+	initialView?: GitPanelView;
+	onSaveView?: (view: GitPanelView) => void;
+	onRetainChange?: (retain: boolean) => void;
 	visible: boolean;
 	repoPath: string | null;
 	/** Effective filesystem root (worktree path when on a linked worktree) */
@@ -39,32 +56,57 @@ export interface GitPanelProps {
 	onClose: () => void;
 	/** When set, switches to the given tab (used by external shortcuts like toggle-branches-tab) */
 	requestedTab?: GitTab | null;
+	requestId?: number;
 	/** "inline" (default) = embedded in main window; "detached" = separate panel window */
 	mode?: "inline" | "detached";
 	/** Override for diff-tab opening. When omitted, calls diffTabsStore.add() directly. */
 	onOpenDiff?: OpenDiffFn;
+	/** Review action of the PR tab: opens a terminal on the branch and queues the review command. */
+	onReviewPr?: ReviewPrFn;
 }
 
 export const GitPanel: Component<GitPanelProps> = (props) => {
-	const [activeTab, setActiveTab] = createSignal<GitTab>("changes");
-	const [selectedFile, setSelectedFile] = createSignal<string | null>(null);
-	const [historyExpanded, setHistoryExpanded] = createSignal(false);
-	const [blameExpanded, setBlameExpanded] = createSignal(false);
-	const gitPath = () => (props.fsRoot || props.repoPath) as string | null;
+	const gitPath = () => props.fsRoot || props.repoPath;
+	const view = props.initialView;
+	const sameRoot = view?.root === gitPath();
+	const [activeTab, setActiveTab] = createSignal<GitTab>(view?.tab ?? "changes");
+	const [selectedFile, setSelectedFile] = createSignal(sameRoot ? (view?.selectedFile ?? null) : null);
+	const [historyExpanded, setHistoryExpanded] = createSignal(view?.historyExpanded ?? false);
+	const [blameExpanded, setBlameExpanded] = createSignal(view?.blameExpanded ?? false);
+	let requestId = view?.requestId;
+	let root = gitPath();
+	createEffect(() => {
+		const next = gitPath();
+		if (next === root) return;
+		root = next;
+		setSelectedFile(null);
+	});
+	onCleanup(() =>
+		props.onSaveView?.({
+			tab: activeTab(),
+			requestId,
+			root,
+			selectedFile: selectedFile(),
+			historyExpanded: historyExpanded(),
+			blameExpanded: blameExpanded(),
+		}),
+	);
 	const mode = () => props.mode ?? "inline";
+	const prWatch = createPrWatch({
+		repoPath: () => (props.visible ? props.repoPath : null),
+		fsRoot: () => props.fsRoot,
+		shown: () => props.visible && activeTab() === "pr",
+	});
+	const tabs = () => TABS.map((tab) => (tab.id === "pr" ? { ...tab, badge: prWatch.badge() } : tab));
 	const openDiff: OpenDiffFn = (...args) => (props.onOpenDiff ?? diffTabsStore.add.bind(diffTabsStore))(...args);
 
 	// Switch to the requested tab when an external action (e.g. keyboard shortcut) specifies one
 	createEffect(() => {
 		const tab = props.requestedTab;
-		if (tab) setActiveTab(tab);
+		const next = props.requestId;
+		if (tab && (next === undefined || next !== requestId)) setActiveTab(tab);
+		requestId = next;
 	});
-
-	/** Split path into basename for compact display */
-	function basename(path: string): string {
-		const i = path.lastIndexOf("/");
-		return i === -1 ? path : path.slice(i + 1);
-	}
 
 	return (
 		<div
@@ -89,7 +131,7 @@ export const GitPanel: Component<GitPanelProps> = (props) => {
 						e.preventDefault();
 					}}
 				>
-					<SegmentedControl options={TABS} value={activeTab()} onChange={setActiveTab} aria-label="Git views" />
+					<SegmentedControl options={tabs()} value={activeTab()} onChange={setActiveTab} aria-label="Git views" />
 				</div>
 				<PanelWindowControls panelId="git" mode={mode()} onInlineClose={props.onClose} />
 			</div>
@@ -103,6 +145,7 @@ export const GitPanel: Component<GitPanelProps> = (props) => {
 							repoPath={props.visible ? gitPath() : null}
 							storeRepoPath={props.visible ? props.repoPath : null}
 							onFileSelect={setSelectedFile}
+							onRetainChange={props.onRetainChange}
 							onOpenDiff={openDiff}
 						/>
 					</Match>
@@ -110,10 +153,13 @@ export const GitPanel: Component<GitPanelProps> = (props) => {
 						<LogTab repoPath={props.visible ? gitPath() : null} onOpenDiff={openDiff} />
 					</Match>
 					<Match when={activeTab() === "stashes"}>
-						<StashesTab repoPath={props.visible ? gitPath() : null} />
+						<StashesTab onRetainChange={props.onRetainChange} repoPath={props.visible ? gitPath() : null} />
 					</Match>
 					<Match when={activeTab() === "branches"}>
-						<BranchesTab repoPath={props.visible ? gitPath() : null} />
+						<BranchesTab onRetainChange={props.onRetainChange} repoPath={props.visible ? gitPath() : null} />
+					</Match>
+					<Match when={activeTab() === "pr"}>
+						<PrTab repoPath={props.visible ? props.repoPath : null} fsRoot={props.fsRoot} onReview={props.onReviewPr} />
 					</Match>
 				</Switch>
 			</div>
@@ -130,7 +176,7 @@ export const GitPanel: Component<GitPanelProps> = (props) => {
 						<span class={cx(s.subChevron, !historyExpanded() && s.subChevronCollapsed)}>&#x25BC;</span>
 						<span class={s.subPanelLabel}>History</span>
 						<Show when={selectedFile()}>
-							<span class={s.subPanelFile}>{basename(selectedFile()!)}</span>
+							<span class={s.subPanelFile}>{pathBasename(selectedFile()!)}</span>
 						</Show>
 					</div>
 					<Show when={historyExpanded()}>
@@ -148,7 +194,7 @@ export const GitPanel: Component<GitPanelProps> = (props) => {
 						<span class={cx(s.subChevron, !blameExpanded() && s.subChevronCollapsed)}>&#x25BC;</span>
 						<span class={s.subPanelLabel}>Blame</span>
 						<Show when={selectedFile()}>
-							<span class={s.subPanelFile}>{basename(selectedFile()!)}</span>
+							<span class={s.subPanelFile}>{pathBasename(selectedFile()!)}</span>
 						</Show>
 					</div>
 					<Show when={blameExpanded()}>

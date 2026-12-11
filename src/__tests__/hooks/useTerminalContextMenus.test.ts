@@ -1,27 +1,20 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createRoot, createSignal } from "solid-js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const {
-	mockAgentConfigs,
-	mockRemoteAgentConfigs,
-	mockContextActions,
-	mockPaneLayout,
-	mockTerminals,
-	mockWriteClipboard,
-	mockRpc,
-} = vi.hoisted(() => ({
-	mockAgentConfigs: { getRunConfigs: vi.fn() },
-	mockRemoteAgentConfigs: { getRunConfigs: vi.fn() },
-	mockContextActions: { getActions: vi.fn(), getContextActions: vi.fn() },
-	mockPaneLayout: { state: { activeGroupId: null as string | null }, isSplit: vi.fn(), canSplit: vi.fn() },
-	mockTerminals: {
-		state: { activeId: null as string | null },
-		getActive: vi.fn(),
-		get: vi.fn(),
-		update: vi.fn(),
-	},
-	mockWriteClipboard: vi.fn(),
-	mockRpc: vi.fn(),
-}));
+const { mockAgentConfigs, mockRemoteAgentConfigs, mockContextActions, mockTerminals, mockWriteClipboard, mockRpc } =
+	vi.hoisted(() => ({
+		mockAgentConfigs: { getRunConfigs: vi.fn() },
+		mockRemoteAgentConfigs: { getRunConfigs: vi.fn() },
+		mockContextActions: { getActions: vi.fn(), getContextActions: vi.fn() },
+		mockTerminals: {
+			state: { activeId: null as string | null },
+			getActive: vi.fn(),
+			get: vi.fn(),
+			update: vi.fn(),
+		},
+		mockWriteClipboard: vi.fn(),
+		mockRpc: vi.fn(),
+	}));
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../../platform", () => ({ getModifierSymbol: () => "⌘", isWindows: vi.fn(() => false) }));
@@ -40,7 +33,6 @@ vi.mock("../../stores/agentConfigs", () => {
 });
 const REMOTE_REPO = "/srv/work/api";
 vi.mock("../../stores/contextMenuActionsStore", () => ({ contextMenuActionsStore: mockContextActions }));
-vi.mock("../../stores/paneLayout", () => ({ paneLayoutStore: mockPaneLayout }));
 vi.mock("../../stores/repositories", () => ({ repositoriesStore: { state: { activeRepoPath: "/repo" } } }));
 vi.mock("../../stores/settings", () => ({
 	settingsStore: { state: { shell: null as string | null }, isAgentEnabled: vi.fn(() => true) },
@@ -54,15 +46,34 @@ vi.mock("../../utils/sendCommand", () => ({
 }));
 vi.mock("../../transport", () => ({ rpc: mockRpc }));
 
-import { useTerminalContextMenus } from "../../hooks/useTerminalContextMenus";
+import { useAgentDetection } from "../../hooks/useAgentDetection";
+import { useTerminalContextMenus as createTerminalContextMenus } from "../../hooks/useTerminalContextMenus";
+import { invoke } from "../../invoke";
 import { isWindows } from "../../platform";
 import { appLogger } from "../../stores/appLogger";
+import { paneLayoutStore } from "../../stores/paneLayout";
 import { settingsStore } from "../../stores/settings";
 import { getShellFamily, sendCommand } from "../../utils/sendCommand";
 
+const menuDisposers: Array<() => void> = [];
+function useTerminalContextMenus(options: Parameters<typeof createTerminalContextMenus>[0]) {
+	return createRoot((dispose) => {
+		menuDisposers.push(dispose);
+		return createTerminalContextMenus(options);
+	});
+}
+afterEach(() => {
+	for (const dispose of menuDisposers.splice(0)) dispose();
+});
+
 function createOptions(available: Array<{ type: string }> = []) {
+	const detected = available.map((agent) => ({ ...agent, available: true }));
 	return {
-		agentDetection: { getAvailable: vi.fn(() => available) },
+		contextMenuVisible: () => false,
+		agentDetection: {
+			getAvailable: vi.fn(() => detected),
+			detections: vi.fn(() => new Map(detected.map((agent) => [agent.type, agent]))),
+		},
 		gitOps: { handleAddTerminalToWorkspace: vi.fn().mockResolvedValue("new-term") },
 		splitPanes: { handleSplit: vi.fn() },
 		terminalLifecycle: { copyFromTerminal: vi.fn(), pasteToTerminal: vi.fn(), clearTerminal: vi.fn() },
@@ -85,8 +96,6 @@ describe("useTerminalContextMenus", () => {
 		mockRemoteAgentConfigs.getRunConfigs.mockReset().mockReturnValue([]);
 		mockContextActions.getActions.mockReset().mockReturnValue([]);
 		mockContextActions.getContextActions.mockReset().mockReturnValue([]);
-		mockPaneLayout.isSplit.mockReset().mockReturnValue(false);
-		mockPaneLayout.canSplit.mockReset().mockReturnValue(true);
 		mockWriteClipboard.mockReset().mockResolvedValue(undefined);
 		mockRpc.mockReset().mockImplementation(async (_command: string, args: { args?: string[] }) => args?.args ?? []);
 		vi.mocked(getShellFamily).mockResolvedValue("posix");
@@ -103,7 +112,82 @@ describe("useTerminalContextMenus", () => {
 		expect(items.map((item) => item.label)).toEqual(
 			expect.arrayContaining(["Copy", "Paste", "Split Right", "Clear", "Close Terminal"]),
 		);
+		// Catches the least relevant inspector appearing before everyday terminal actions.
+		expect(items[0]?.label).not.toBe("Inspect Launch Instructions…");
 		expect(items.find((item) => item.label === "Split Right")?.disabled).toBe(true);
+	});
+
+	it("hides diagnostics without a captured launch receipt and shows it when capture exists", async () => {
+		mockTerminals.getActive.mockReturnValue({ sessionId: "one" });
+		vi.mocked(invoke).mockResolvedValueOnce({ sections: [{ status: "not_observable" }] });
+		const options = createOptions();
+		const [visible, setVisible] = createSignal(false);
+		options.contextMenuVisible = visible;
+		let dispose!: () => void;
+		const menu = createRoot((d) => {
+			dispose = d;
+			return useTerminalContextMenus(options as never);
+		});
+		setVisible(true);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(menu.getContextMenuItems().find((item) => item.label === "Diagnostics")).toBeUndefined();
+		setVisible(false);
+		vi.mocked(invoke).mockResolvedValueOnce({ sections: [{ status: "served" }] });
+		setVisible(true);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const items = menu.getContextMenuItems();
+		expect(items.at(-2)?.children?.[0]?.label).toBe("Inspect Launch Instructions…");
+		dispose();
+	});
+
+	it("ignores a receipt that arrives after the active session changes", async () => {
+		let resolveReceipt!: (value: unknown) => void;
+		vi.mocked(invoke).mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					resolveReceipt = resolve;
+				}),
+		);
+		mockTerminals.getActive.mockReturnValue({ sessionId: "one" });
+		const options = createOptions();
+		const [visible, setVisible] = createSignal(false);
+		options.contextMenuVisible = visible;
+		const menu = useTerminalContextMenus(options as never);
+		setVisible(true);
+		mockTerminals.getActive.mockReturnValue({ sessionId: "two" });
+		resolveReceipt({ sections: [{ status: "served" }] });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(menu.getContextMenuItems().find((item) => item.label === "Diagnostics")).toBeUndefined();
+	});
+
+	describe("Remove from Split", () => {
+		afterEach(() => {
+			paneLayoutStore.reset();
+			paneLayoutStore._testCancelPendingSave();
+		});
+
+		it("removes the terminal that opened the menu even if focus changes before selection", () => {
+			const first = paneLayoutStore.createGroup();
+			paneLayoutStore.setRoot({ type: "leaf", id: first });
+			paneLayoutStore.addTab(first, { id: "term-1", type: "terminal" });
+			const second = paneLayoutStore.split(first, "vertical")!;
+			paneLayoutStore.addTab(second, { id: "term-2", type: "terminal" });
+			paneLayoutStore.addTab(second, { id: "term-3", type: "terminal" });
+			const menus = useTerminalContextMenus(createOptions() as never);
+			const removalItem = () => menus.getContextMenuItems().find(({ label }) => label === "Remove from Split");
+			mockTerminals.state.activeId = "term-2";
+			const item = removalItem();
+			expect(item).toBeDefined();
+
+			mockTerminals.state.activeId = "term-1";
+			item!.action();
+			expect(paneLayoutStore.getGroupForTab("term-2")).toBeNull();
+			expect(paneLayoutStore.getGroupForTab("term-1")).toBe(first);
+			expect(paneLayoutStore.getGroupForTab("term-3")).toBe(second);
+
+			mockTerminals.state.activeId = "term-2";
+			expect(removalItem()).toBeUndefined();
+		});
 	});
 
 	it("copies only the last command block output", async () => {
@@ -168,10 +252,9 @@ describe("useTerminalContextMenus", () => {
 			{ name: "Thorough", command: "claude", args: ["--model", "opus"], is_default: true },
 		].slice(0, count);
 		mockAgentConfigs.getRunConfigs.mockReturnValue(configs);
-		const items = useTerminalContextMenus(createOptions([{ type: "claude" }]) as never).buildSidebarAgentMenuItems(
+		const items = await useTerminalContextMenus(createOptions([{ type: "claude" }]) as never).buildNewTabAgentMenuItems(
 			"/repo",
 			"feature",
-			true,
 		);
 		expect(
 			items.map(({ label, agentType, agentName, configName, isDefault }) => ({
@@ -214,6 +297,7 @@ describe("useTerminalContextMenus", () => {
 			"new-term",
 			expect.objectContaining({
 				agentLaunchCommand: count === 2 ? "claude --model opus" : count === 1 ? "claude --model sonnet" : "claude",
+				launchTitlePending: true,
 			}),
 		);
 	});
@@ -569,5 +653,34 @@ describe("useTerminalContextMenus", () => {
 
 		expect(items.find((item) => item.label === "Actions")?.children?.map((item) => item.label)).toEqual(["Legacy"]);
 		expect(items.find((item) => item.label === "Prompts")?.children?.map((item) => item.label)).toEqual(["Prompt"]);
+	});
+
+	// Catches: non-installed agents shown in the new-tab launcher.
+	it("lists installed agents and omits missing agents in the new-tab launcher", async () => {
+		vi.mocked(invoke).mockResolvedValueOnce({ claude: { path: "/usr/bin/claude", version: null } });
+		const agentDetection = useAgentDetection();
+		await agentDetection.detectAll();
+		const items = await useTerminalContextMenus({
+			...createOptions(),
+			agentDetection,
+		} as never).buildNewTabAgentMenuItems("/repo", "main");
+		expect(items.find((item) => item.agentType === "claude")).toBeDefined();
+		expect(items.find((item) => item.agentType === "codex")).toBeUndefined();
+	});
+
+	// Catches: an empty discovery result showing non-installed agents.
+	it("shows no agents when discovery finds none installed", async () => {
+		vi.mocked(invoke).mockResolvedValueOnce({});
+		const agentDetection = useAgentDetection();
+		await agentDetection.detectAll();
+		const options = { ...createOptions(), agentDetection };
+		const items = await useTerminalContextMenus(options as never).buildNewTabAgentMenuItems("/repo", "main");
+		expect(items).toEqual([]);
+	});
+
+	// Catches: the empty discovery cache (pending or failed probe) claims every binary is missing.
+	it("does not claim agent installation before discovery supplies evidence", async () => {
+		const menus = useTerminalContextMenus(createOptions() as never);
+		expect(await menus.buildNewTabAgentMenuItems("/repo", "main")).toEqual([]);
 	});
 });

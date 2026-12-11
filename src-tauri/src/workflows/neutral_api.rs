@@ -1,7 +1,9 @@
 //! One neutral workflow wire contract; transports do not own service authority.
+pub(crate) mod agent_view;
 pub(crate) mod drafts;
 pub(crate) mod model;
 pub(crate) mod refusal;
+mod scripts;
 pub(crate) mod templates;
 mod triggers;
 pub(crate) mod validation;
@@ -60,10 +62,37 @@ pub(crate) fn neutral_action(
     if !crate::fs::is_absolute_on_any_platform(project) {
         return Err(refusal::PROJECT_NOT_ABSOLUTE.into());
     }
-    let project = crate::progress::resolve_owning_project(Some(project))?
-        .to_string_lossy()
-        .into_owned();
+    // Workflow publications and native policy belong to the selected checkout,
+    // not the shared Progress journal owner inferred from workspace inventory.
+    let project_path = std::fs::canonicalize(project).map_err(|error| {
+        format!("project_unavailable: cannot access project root '{project}': {error}")
+    })?;
+    if !project_path.is_dir() {
+        return Err(format!(
+            "project_unavailable: project root '{}' is not a directory",
+            project_path.display()
+        ));
+    }
+    let project = project_path.to_string_lossy().into_owned();
     let store = WorkflowStore::open()?;
+    if matches!(&action, NeutralAction::SaveTriggerBinding { draft, .. } if draft.standing_grant.is_some())
+        && !matches!(&caller, Some(super::NativeCaller::Owner))
+    {
+        return Err("standing grants require authenticated Owner authority".into());
+    }
+
+    if let NeutralAction::EnableTriggerBinding {
+        id, enabled: true, ..
+    } = &action
+        && !matches!(&caller, Some(super::NativeCaller::Owner))
+        && store
+            .stored_neutral_trigger_bindings(&project)?
+            .iter()
+            .any(|binding| binding.draft.id == *id && binding.draft.standing_grant.is_some())
+    {
+        return Err("enabling a standing grant requires authenticated Owner authority".into());
+    }
+
     if matches!(&action, NeutralAction::CreateDraft { .. }) {
         crate::mcp_http::tool_usage::note_definitions_changed();
     }
@@ -110,12 +139,18 @@ pub(crate) fn neutral_action(
                 .map(NeutralReply::Draft);
         }
         NeutralAction::Start { .. }
+        | NeutralAction::StartFactory { .. }
         | NeutralAction::StartDelivery { .. }
         | NeutralAction::DeliveryRuns { .. }
+        | NeutralAction::PrReviewTargets { .. }
+        | NeutralAction::StartPrReview { .. }
+        | NeutralAction::ListRuns { .. }
+        | NeutralAction::ReleaseWorkspace { .. }
         | NeutralAction::Inspect { .. }
         | NeutralAction::Events { .. }
         | NeutralAction::Cancel { .. }
         | NeutralAction::Answer { .. }
+        | NeutralAction::ResolveMutation { .. }
         | NeutralAction::OperatorAnswer { .. } => {
             return super::run::neutral_api::run_action(state, &project, action, caller);
         }
@@ -216,6 +251,48 @@ pub(crate) fn neutral_action(
                 expected_version,
                 descriptor.clone(),
                 &catalog,
+                &registry,
+            )?;
+            Ok(NeutralReply::Operation(descriptor))
+        }
+        NeutralAction::SaveSubflow {
+            expected_version,
+            id,
+            publication,
+        } => {
+            if publication.project != project {
+                return Err(refusal::PUBLICATION_FOREIGN_PROJECT.into());
+            }
+            let child = store.get_neutral_publication(
+                &project,
+                &publication.id,
+                publication.revision,
+                &catalog,
+                &handlers,
+            )?;
+            let descriptor = super::reusable_operation::published_subflow(id, &child)?;
+            store.save_reusable_operation(
+                &project,
+                expected_version,
+                descriptor.clone(),
+                &catalog,
+                &registry,
+            )?;
+            Ok(NeutralReply::Operation(descriptor))
+        }
+        NeutralAction::SaveScript {
+            expected_version,
+            script,
+        } => {
+            let descriptor = script.capture(&project)?;
+            // Script targets are self-contained. With the installed catalog we
+            // preserve host collisions, and the store handles saved-version
+            // conflicts under its transaction even for a repeated exact id.
+            store.save_reusable_operation(
+                &project,
+                expected_version,
+                descriptor.clone(),
+                &installed,
                 &registry,
             )?;
             Ok(NeutralReply::Operation(descriptor))

@@ -1,12 +1,10 @@
 import { createRoot } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockAppLogger, mockPromptLibraryStore } = vi.hoisted(() => ({
-	mockAppLogger: { error: vi.fn() },
+const { mockPromptLibraryStore } = vi.hoisted(() => ({
 	mockPromptLibraryStore: { getSmartByPlacement: vi.fn() },
 }));
 
-vi.mock("../../stores/appLogger", () => ({ appLogger: mockAppLogger }));
 vi.mock("../../stores/promptLibrary", () => ({ promptLibraryStore: mockPromptLibraryStore }));
 
 import { usePluginContextActions } from "../../hooks/usePluginContextActions";
@@ -33,7 +31,6 @@ describe("usePluginContextActions", () => {
 		contextMenuActionsStore.clear();
 		executeSmartPrompt.mockClear();
 		canExecute.mockClear();
-		mockAppLogger.error.mockClear();
 		mockPromptLibraryStore.getSmartByPlacement.mockImplementation((placement: string) => {
 			if (placement === "git-branches") return [branchPrompt];
 			if (placement === "terminal-context") return [terminalPrompt];
@@ -55,8 +52,13 @@ describe("usePluginContextActions", () => {
 			usePluginContextActions({ executeSmartPrompt, canExecute });
 		});
 
-		const branchAction = contextMenuActionsStore.getContextActions("branch")[0];
-		const terminalAction = contextMenuActionsStore.getContextActions("terminal")[0];
+		// Catches: earlier AI Chat registrations shadow the smart prompt selected by position.
+		const branchAction = contextMenuActionsStore
+			.getContextActions("branch")
+			.find((action) => action.id === "smart:branch-prompt")!;
+		const terminalAction = contextMenuActionsStore
+			.getContextActions("terminal")
+			.find((action) => action.id === "smart:terminal-prompt")!;
 		branchAction.action({ target: "branch", branchName: "feature/test" });
 		terminalAction.action({ target: "terminal" });
 		await Promise.resolve();

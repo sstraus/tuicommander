@@ -19,6 +19,14 @@ pub(crate) const OPERATIONS: &[(&str, &str)] = &[
         "Review an exact native artifact under an immutable run-wide reviewer admission budget",
     ),
     (
+        "agent.worker",
+        "Run a visible worker and wait for its typed report",
+    ),
+    (
+        "agent.worker.stop",
+        "Stop one exact worker attempt from this run and return proof with its retained report",
+    ),
+    (
         "agent.context.read",
         "Read bounded source-bound plan, story, member and artifact material without tool authority",
     ),
@@ -161,13 +169,58 @@ pub(crate) fn native_operation_catalog() -> Result<WorkflowCatalog, String> {
             } else {
                 ObjectSchema::default()
             },
-            inputs: object("request", ValueType::Object),
-            subject: Some(SubjectSchema {
-                required: true,
-                fields: object("workspace", ValueType::WorkspaceReference),
+            inputs: if *name == "agent.worker" {
+                ObjectSchema {
+                    fields: [
+                        ("run_config", ValueType::String, true),
+                        ("workspace", ValueType::WorkspaceReference, true),
+                        ("prompt", ValueType::String, true),
+                        ("name", ValueType::String, false),
+                        ("idle_ms", ValueType::Integer, true),
+                        ("overall_ms", ValueType::Integer, true),
+                    ]
+                    .into_iter()
+                    .map(|(name, value_type, required)| {
+                        (
+                            name.into(),
+                            FieldSchema {
+                                value_type,
+                                required,
+                                default: None,
+                            },
+                        )
+                    })
+                    .collect(),
+                }
+            } else if *name == "agent.worker.stop" {
+                object("attempt", ValueType::String)
+            } else {
+                object("request", ValueType::Object)
+            },
+            subject: (!matches!(*name, "agent.worker" | "agent.worker.stop")).then(|| {
+                SubjectSchema {
+                    required: true,
+                    fields: object("workspace", ValueType::WorkspaceReference),
+                }
             }),
             outputs: object("receipt", ValueType::Object),
-            outcomes: if *name == "issue.publication" {
+            outcomes: if *name == "agent.worker" {
+                [
+                    "ready",
+                    "blocked",
+                    "failed",
+                    "exit_without_report",
+                    "idle_without_report",
+                    "overall_timeout",
+                    "needs_input",
+                    "agent_error",
+                    "lost",
+                ]
+                .map(str::to_owned)
+                .into()
+            } else if *name == "agent.worker.stop" {
+                BTreeSet::from(["stopped".into()])
+            } else if *name == "issue.publication" {
                 BTreeSet::from(["published".into(), "refused".into(), "uncertain".into()])
             } else if name.starts_with("operator.") {
                 BTreeSet::from(["resumed".into(), "declined".into()])
@@ -184,5 +237,17 @@ pub(crate) fn native_operation_catalog() -> Result<WorkflowCatalog, String> {
             execution_policies: BTreeSet::from(["native".into()]),
         })?;
     }
+    let mut created = catalog
+        .get(&DescriptorId {
+            namespace: "native".into(),
+            name: "story.cohort.created".into(),
+            version: 1,
+        })
+        .expect("v1 is registered above")
+        .clone();
+    created.id.version = 2;
+    created.handler.version = 2;
+    created.purpose = "Return the created story cohort in order, with compact member items".into();
+    catalog.register(created)?;
     Ok(catalog)
 }

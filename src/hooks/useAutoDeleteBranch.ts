@@ -2,10 +2,8 @@ import { onCleanup } from "solid-js";
 import { invoke } from "../invoke";
 import { appLogger } from "../stores/appLogger";
 import { githubStore } from "../stores/github";
-import { keptCheckoutsStore } from "../stores/keptCheckouts";
 import { repoSettingsStore } from "../stores/repoSettings";
 import { repositoriesStore } from "../stores/repositories";
-import { recordWorkspaceCleanup } from "./git/workspaceCleanupDecision";
 import type { ConfirmOptions } from "./useConfirmDialog";
 import { useRepository } from "./useRepository";
 
@@ -17,7 +15,7 @@ interface AutoDeleteDeps {
 /** Retry delays after a transient failure; the list length is the retry budget. */
 export const AUTO_DELETE_RETRY_DELAYS_MS = [5_000, 30_000, 120_000];
 
-type Phase = "inflight" | "retry" | "done" | "keep";
+type Phase = "inflight" | "retry" | "done";
 interface Entry {
 	phase: Phase;
 	attempt: number;
@@ -26,26 +24,21 @@ interface Entry {
 }
 type Outcome = "done" | "retry" | "keep" | "idle";
 
-export interface AutoDeleteControls {
-	/** The documented user-controlled reset of an explicit Keep: the next PR notification for it is processed again. */
-	resetKeep: (repoPath: string, prNumber: number) => void;
-}
-
 /**
  * Cleans up the local branch/checkout of a PR that reached a terminal state.
  *
  * Reads the per-repo `autoDeleteOnPrClose` setting (off/ask/auto):
  * - off: does nothing and consumes nothing — a later notification is still processed
- * - ask: confirm dialog; answering Keep is sticky until `resetKeep`
+ * - ask: confirm dialog; answering Keep writes the shared backend lease (the sidebar can reset it)
  * - auto: deletes silently only when a fresh backend inspection proves the work merged
  *   and the checkout safe (no local changes, sessions, locks)
  *
  * Each PR transition is one entry: in-flight (duplicates ignored), retry (transient failure,
- * bounded, always behind a fresh inspection), done, or keep. A closed-unmerged PR is never
+ * bounded, always behind a fresh inspection), or done. Keep is read from the backend. A closed-unmerged PR is never
  * proof of integration, and nothing is forced: the backend revalidates identity at removal.
  * Safety: never deletes the default/main branch.
  */
-export function useAutoDeleteBranch(deps: AutoDeleteDeps): AutoDeleteControls {
+export function useAutoDeleteBranch(deps: AutoDeleteDeps) {
 	const entries = new Map<string, Entry>();
 	const repo = useRepository();
 
@@ -87,8 +80,8 @@ export function useAutoDeleteBranch(deps: AutoDeleteDeps): AutoDeleteControls {
 				AUTO_DELETE_RETRY_DELAYS_MS[entry.attempt++],
 			);
 		} else {
-			entry.phase = outcome === "keep" ? "keep" : "done";
-			if (outcome === "keep") keptCheckoutsStore.add(repoPath, branch, prNumber);
+			if (outcome === "keep") entries.delete(key);
+			else entry.phase = "done";
 		}
 	}
 
@@ -116,6 +109,7 @@ export function useAutoDeleteBranch(deps: AutoDeleteDeps): AutoDeleteControls {
 		// No workspace has it checked out — nothing local to delete.
 		if (repoState && !workspaceId) return "done";
 		const id = workspaceId ?? branch;
+		if (await invoke<boolean>("workspace_cleanup_keep", { repoPath, workspaceId: id })) return "keep";
 
 		const inspected = await inspect(repoPath, id);
 		if (!inspected) {
@@ -141,7 +135,11 @@ export function useAutoDeleteBranch(deps: AutoDeleteDeps): AutoDeleteControls {
 				cancelLabel: "Keep",
 				kind: "warning",
 			});
-			if (!confirmed) return "keep";
+			if (!confirmed) {
+				await invoke("workspace_cleanup_keep", { repoPath, workspaceId: id, kept: true });
+				repositoriesStore.setWorkspace(repoPath, id, { cleanupKept: true });
+				return "keep";
+			}
 			// The dialog can stay open for minutes: delete only the exact state the user was shown.
 			const again = await inspect(repoPath, id);
 			if (
@@ -155,10 +153,12 @@ export function useAutoDeleteBranch(deps: AutoDeleteDeps): AutoDeleteControls {
 			}
 		}
 
-		await invoke("delete_local_branch", { repoPath, branchName: branch, workspaceId: id }).catch((err) => {
-			appLogger.warn("git", `Failed to delete branch '${branch}': ${err}`);
-			throw err;
-		});
+		await invoke("delete_local_branch", { repoPath, branchName: branch, workspaceId: id, automatic: true }).catch(
+			(err) => {
+				appLogger.warn("git", `Failed to delete branch '${branch}': ${err}`);
+				throw err;
+			},
+		);
 		repositoriesStore.bumpGitRevision(repoPath);
 		appLogger.info("git", `Auto-deleted branch '${branch}' (PR #${prNumber} ${type})`);
 		return "done";
@@ -167,31 +167,25 @@ export function useAutoDeleteBranch(deps: AutoDeleteDeps): AutoDeleteControls {
 	async function inspect(repoPath: string, workspaceId: string) {
 		try {
 			const status = await repo.getWorkspaceLifecycle(repoPath, workspaceId);
-			return { status, decision: recordWorkspaceCleanup(workspaceId, status, Date.now()).decision };
+			return {
+				status,
+				decision: status.cleanupDecision ?? {
+					eligible: false,
+					reason: "uncertain",
+					detail: "backend cleanup verdict unavailable",
+				},
+			};
 		} catch (error) {
 			appLogger.warn("git", `Removal preview failed for '${workspaceId}'`, error);
 			return null;
 		}
 	}
 
-	function resetKeep(repoPath: string, prNumber: number): void {
-		const key = `${repoPath}:${prNumber}`;
-		const entry = entries.get(key);
-		if (entry?.phase !== "keep") return;
-		entries.delete(key);
-		keptCheckoutsStore.remove(repoPath, entry.branch);
-	}
-
 	githubStore.setOnPrTerminal(handlePrTerminal);
-	keptCheckoutsStore.setResetHandler(resetKeep);
 
 	onCleanup(() => {
 		githubStore.setOnPrTerminal(null);
-		keptCheckoutsStore.setResetHandler(null);
-		keptCheckoutsStore.clear();
 		for (const entry of entries.values()) clearTimeout(entry.timer);
 		entries.clear();
 	});
-
-	return { resetKeep };
 }

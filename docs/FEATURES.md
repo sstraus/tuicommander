@@ -1,5 +1,17 @@
 # TUICommander — Complete Feature Reference
 
+Native workflow merge is off by default. An enabled binding can grant `pr.merge_pr`; current passing checks, complete exact-head approvals, the retained destination branch and a SHA-guarded merge are mandatory. Without the grant, workflows stop at mark-ready (#3453-6d66).
+
+Native workflow PR updates use an exact remote-head lease. The originating binding suppresses only the resulting head-only poll transition; foreign updates still supersede it (#3451-b2aa).
+
+- **Mobile Needs you actions** — Project-labelled waiting rows open the shared story detail and criterion/QA controls or the Fabbrica console. Outside requests use the same Accept/Decline controls as desktop (#3469-354a).
+
+The neutral Workflow Designer has a graph-first workspace with named routes,
+click-to-connect, fit/zoom, a searchable installed catalog and a focused node
+inspector. Typed input/return forms, preview/retained runs and advanced definitions
+have separate views. Backend validation and the shared IPC/HTTP/MCP contracts
+remain authoritative. See [Workflow Designer](frontend/workflow-designer.md).
+
 Linux ARM64 desktop packaging is prepared for 2.1.2. Native package architecture
 and install/update selection are checked; actual ARM64 installation and desktop
 smoke remain release gates. See [the platform contract](guides/ci.md#native-linux-arm64-desktop-packages-212).
@@ -40,13 +52,12 @@ See [the script interface](backend/workflow-script-interface.md).
   destinations and method semantics; bounded cursor output feeds collections.
   Configured host composition is installed; authenticated public start binds trusted backend callers. See [the contract](backend/workflow-http-connectors.md).
 
-- Forced steering: Chat Send now, Compose Steer and urgent peer mail interrupt the active Claude Code, Codex or ego turn before submitting the full message, including during Stop hooks.
+- Forced steering: Chat Send now and Compose Steer can interrupt Claude Code, Codex or ego; urgent peer mail only steers supported Claude Code or ego terminals.
 
 Prompt composers share Enter/Ctrl+Enter to send, Shift+Enter for newline, and
-Cmd+S/Ctrl+S to park or swap drafts without sending. See
-[the keyboard model](frontend/prompt-input-keyboard-inventory.md).
+Cmd+S/Ctrl+S to park or swap drafts without sending.
 
-Managed worker recovery: after the configurable stall threshold, a silent local managed PTY receives one nudge and its parent one `stalled` notice that names the stop command. Recovery never stops the PTY; the parent decides. A BLOCKED hold is not silence; running background work is reported in the notice. Independently, a managed child that stops (idle, refused turn, dialog or exit) without a RESULT or BLOCKED for its current task gives its parent one typed `child_report` mail of subscription kind `report` within about 15 s. A parent mail to an idle managed child that starts no turn within 20 s gives the parent one typed `delivery_failed` mail with the reason.
+Managed worker recovery: after the configurable stall threshold, a silent local managed PTY receives one nudge and its parent one `stalled` notice that names the stop command. Recovery never stops the PTY; the parent decides. A BLOCKED hold is not silence; running background work is reported in the notice. Independently, a managed child that stops (idle, refused turn, dialog or exit) without a report to its parent for its current task (any mail except a typed `progress` report) gives its parent one typed `child_report` mail of subscription kind `report` within about 15 s. A parent mail to an idle managed child that starts no turn within 20 s gives the parent one typed `delivery_failed` mail with the reason.
 
 - **Typed agent reports** — Claude, Codex and ego can send ready/waiting/blocked/failed/dropped/progress metadata and structured questions. Session inventories derive stages from live facts and expose host report time. See [Agent Teams](user-guide/agent-teams.md#typed-reports-and-agent-stages).
 
@@ -63,12 +74,19 @@ Internal neutral workflows have typed native workspace/artifact pins, named veri
 - Mobile terminal and AI Chat composers add one space after a pasted HTTP(S) URL when neither the paste nor the following draft character supplies whitespace (#2494-921f).
 - Mobile list identities stay inside their rows; long session and file names use ellipsis, badges and actions remain visible, and Progress text wraps (#2493-061e).
 
-AI Chat shares the active conversation across desktop and mobile for the configured host workspace. The last saved selection wins; reconnect catches up. Open-tab layout, drafts and the session CLI | Chat switch remain per device.
+Mobile AI Chat keeps pending and refused sends with their conversation as you switch app tabs.
+
+AI Chat shares the active conversation across desktop and mobile for the configured host workspace. The last saved selection wins; reconnect catches up. Selecting a conversation the host already has open on the same connection keeps the messages already visible without requesting another replay. Open-tab layout, drafts and the session CLI | Chat switch remain per device.
 
 - **Mobile Chat queue** — Terminal CLI and Chat show pending prompt text and a Queued count above the input, including CLI/desktop additions. Cancel one prompt or clear the queue; delivered entries disappear (#2463-ad1c).
-- **Chat message menus** — User and assistant messages in AI Chat and Session Chat have a quiet **⋯** menu with Copy, raw/formatted Markdown, and Quote reply. AI Chat adds conversational thumbs up/down, heart, celebrate, and comments for completed answers with native IDs. Add/remove actions name the exact source and use the original conversation queue; accepted marks persist across desktop and phone. Offline errors do not change marks. Terminal Chat retains drafted response feedback. Menus stay inside the viewport and support keyboard navigation (#2539-6c53, #2872-6aff).
+- **Chat message menus** — User and assistant messages in AI Chat and Session Chat have a quiet **⋯** menu with Copy, raw/formatted Markdown, and Quote reply. AI Chat adds conversational thumbs up/down, heart, celebrate, and comments for completed answers with native IDs. Add/remove actions name the exact source and are sent as prompts of the original conversation; accepted marks persist across desktop and phone. Offline errors do not change marks. Terminal Chat retains drafted response feedback. Menus stay inside the viewport and support keyboard navigation (#2539-6c53, #2872-6aff).
 - **AI Chat state from ACP** — Each AI Chat shows working while its turn, a tool call or an ego child runs, and waiting while a permission or question is open. The state is derived once in Rust and is the same on desktop, browser and phone; a child in one chat never marks another busy, and an answered question does not return after a reconnect (#2637-c6d3).
-- **Chat working feedback** — Desktop and mobile AI Chat and Session Chat show a theme-accent breathing orb with accessible **Working…** text. Reduced motion shows a static dot. Existing busy state controls its lifetime; provider retry status, native questions and permissions take precedence (#2535-8b6b).
+- **AI Chat defaults** — Built-in instructions prefer visible delegates for implementation and name the actual agent. Settings shows those defaults beside a full-width editor for custom instructions.
+- **AI Chat tabs** — Each tab shows its own live activity, uses available space for its title, and supports local renaming by double-click or **F2**.
+- **AI Chat context popup** — Click **Ctx** for context occupancy and nominal free space, plus **Compact context** when supported and **Fresh start**. Goal details can be collapsed without stopping the goal.
+- **Fresh start** — Clear AI Chat context without deleting the old conversation. A dated divider separates the visible history from the new session.
+- **Retry now** — AI Chat can wake a provider retry without sending the message again.
+- **Chat working feedback** — Desktop and mobile AI Chat and Session Chat show a theme-accent breathing orb with accessible **Working…** text. Reduced motion shows a static dot. Existing busy state controls its lifetime. AI Chat shows **Stopping…** after the host sends Stop, until the agent settles the turn. When not stopping, provider retry status, native questions and permissions take precedence (#2535-8b6b).
 
 AI Chat automatically connects on opening, restores the selected conversation, and keeps its transcript visible when stopped. Retry after a failed initial connection starts connecting without Send (#2407-84f5). Session model changes keep the same conversation; the global default affects new ego runs only (#2404-e946).
 
@@ -84,7 +102,7 @@ The Plans column groups Edit plan with Archive plan and keeps the archived toggl
 
 Workflows is a separate space (palette **Workflows**) with Definitions/Designer and every project run; it links to and from Plans and Stories, which keeps planning and linked plan runs.
 
-Plans and Stories offers an explicit All plans choice for a combined List/Kanban view. Rust supplies the project-scoped stories, visible ids and columns. Rows and cards label their plan; existing filters and archive scopes still apply. Story actions and dependency candidates retain plan ownership. Select one plan for plan actions or story creation (#2358-b0b2).
+Plans and Stories opens with All plans for a combined List/Kanban view; choosing one plan is optional. Rust supplies the project-scoped stories, visible ids and columns. Rows and cards label their plan; existing filters and archive scopes still apply. Story actions and dependency candidates retain plan ownership. Select one plan for plan actions or story creation (#2358-b0b2).
 
 Native story API and CLI lists support combined state, priority and type filters, with optional cursor pages of 1–100 records; existing full-list reads and dispatch order are unchanged (#2174-6b3f).
 
@@ -98,7 +116,7 @@ Native story API and CLI lists support combined state, priority and type filters
 
 - AI Chat tables protect short fields, scroll wide content, toggle exact Markdown source, copy Markdown, and open read-only documents (#1923-c6fb).
 
-- AI Chat automatically compacts an exhausted ego context through the advertised extension, opens the continuation and replays the original prompt once. Failures and a second overflow stop recovery (#2392-b2e3).
+- AI Chat automatically compacts an exhausted ego context through the advertised extension and replays the original prompt once in the same conversation (ACP v2 keeps its id). Failures and a second overflow stop recovery (#2392-b2e3).
 - AI Chat uses a compact title picker, labelled overflow actions and one-line process disclosures; model and repository sit below the composer (#1958-b67e).
 
 Repository Settings exposes inherited overrides, scripts, team sharing, and a scoped reset card in the shared Settings vocabulary.
@@ -119,12 +137,15 @@ Mobile terminal Send supports long-press Queue for the next agent ready window.
 
 Published story workflows can start in Plans and Stories through the owning daemon. When the existing readiness check reports no imported host routing policy, Plans and Stories hides workflow Start controls and shows a neutral sentence. Routing policy controls arrive in a later version. Hosts with a policy retain the existing start flow. Run history renders graph positions, decisions, evidence and paged event payloads, with explicit graph recovery and cancellation. IPC/HTTP and the generated `workflow action=run` MCP schema share the native run service. Plan start remains visibly unavailable pending plan dispatch. The grouped `workflow` MCP tool exposes typed story, run, proposal_create, report and launch actions through existing service owners. Proposal retries preserve coordinator ownership and proposal-key idempotency. Legacy workflow tools remain until cutover; scheduled automations stay separate. `tuic workflow` forwards the same envelope.
 
+Workflow inspection retains event-linked attention records for questions, uncertainty, failure, expiry and worker input/error outcomes. Trigger runs use the installed Telegram host; operator consent remains explicit. Failed trigger mappings retry per binding, manual PR reviews share same-head poll receipts, native publication recovery reads exact effect evidence without another write, and settled non-worker effects permit workspace release. See [workflow attention](backend/workflows.md#durable-workflow-attention).
+
+Neutral workflow callers can set [run-wide effect quotas](backend/workflows.md#run-wide-effect-quotas) for worker launches, story creation, and loop iterations. The ledger applies the same quotas to fan-out and child publications.
+
 Terminal workflow runs remove their own untouched checkouts and branches after verified agent closure. Changed or still-owned work is retained with a run incident and a base-cleanup refusal that names its run. Allocation receipts survive restart; caller-supplied checkouts keep their existing lifecycle. See [Run checkout lifecycle](backend/workflows.md#run-checkout-lifecycle).
 
 Native workflow backend definitions support bounded Fork/all-Join regions, nested and collection branches, typed If/else outcomes, persisted resource waits and generation-fenced critic repair. Exclusive Join and old serial replay remain unchanged. Dedicated Designer controls are a separate delivery.
 
 > Canonical capability inventory. Update this file when adding, changing, or removing user-visible features.
-> See [AGENTS.md](../AGENTS.md) for the maintenance requirement.
 >
 > This document intentionally serves two audiences: users need a searchable overview of what exists, while LLMs and contributors need stable names, shortcuts, settings, and implementation anchors. It is an inventory, not a replacement for the chronological [CHANGELOG](../CHANGELOG.md).
 
@@ -132,7 +153,7 @@ Native workflow backend definitions support bounded Fork/all-Join regions, neste
 **Last verified:** 2026-09-16  
 **Recent feature delta:** See the [Unreleased](https://github.com/sstraus/tuicommander/blob/main/CHANGELOG.md#unreleased) changelog section for what changed recently. Keep this page focused on the current state; do not duplicate the full changelog here.
 
-Desktop AI Chat uses the terminal composer’s pin and blue play buttons. The pin highlights a parked draft; tooltips identify Park, Restore, Swap, Send and Queue. Mobile Park and Stop share the input row with Attach and Send.
+Desktop AI Chat uses the terminal composer’s pin and blue play buttons. The pin highlights a parked draft; tooltips identify Park, Restore, Swap, Send and Steer. Mobile Park and Stop share the input row with Attach and Send.
 
 AI Chat image paste discovers capabilities on first use and shares clipboard precedence with Ideas, terminal Compose, and terminal input: Finder image filenames allow attachments, while substantive text takes priority. An empty text clipboard flavor does not suppress an available image.
 
@@ -143,6 +164,8 @@ does not become the shell composer draft (#2178-24da).
 ## Connected PR conversations
 
 PR popovers, unresolved-thread counts and notifications open the exact account-scoped PR in Tasks at Comments, including its first review-thread page. Without a loaded provider they open the GitHub conversation. Tasks PR details return to a matching live sidebar branch/worktree through the normal branch-selection path (#2559-dc9e).
+
+The PR popover and the Tasks PR detail offer **Review with workflow**: it starts the project's published PR review workflow, selected through its GitHub `pull_request` trigger binding, on the head and base GitHub reports at the click. A repeated request for the same head returns the existing run; several bindings require a choice; **Open run** opens the run in the Designer.
 
 ## Desktop close and quit
 
@@ -198,6 +221,10 @@ The component is available for Tasks shell integration; it does not add a tab by
   The exec-sandbox badge reports unverified enforcement when ego says `not_checked`
   and renders measured capability arrays without inferring enforcement from backend names.
 
+## Discussion side questions
+
+The Progress journal holds both directions of the exchange with an agent: its `done` and `blocked` reports, and your `question`s with their `answer`s. `Cmd+Alt+Q` (or "Ask the agent a side question" in the Command Palette) opens Progress on the active terminal with the ask box focused. TUIC runs the question in a headless, read-only fork of the agent's session (`claude -p --resume <id> --fork-session --permission-mode plan`) that reuses the session's prompt cache: about $0.007 on a 46k-token session. The answer is classified (`answer`, `action`, `unknown`), toasts like `done`, and opens inline with follow-up, copy and "send to agent" (queued for the agent's next idle window). Questions asked directly in a Claude, Codex, Grok or ego terminal and ending with `?` are captured when the turn ends, from the same normalized transcript the Chat view reads; the capture retries for a few seconds when the final reply is not written yet. Answers in the journal, captured or forked, are filed without the `💬`, `intent:` and `suggest:` markers (code blocks keep them). The default list hides the host trace (`intent`, `delegated`, `message`) behind an Activity toggle; "All projects" lists every project's entries. The backend also answers for Codex (`codex exec fork --ephemeral`, read-only sandbox, hooks off; a follow-up forks the main session again and replays the thread in its prompt, because an ephemeral fork cannot be resumed). For ego in a terminal it runs `ego fork` and then `ego resume <fork> <question> --mode plan --no-hooks --output jsonl`; a follow-up resumes the same fork. An ego fork reads the prompt cache only with an ego release later than 0.4.18. The ask box accepts Claude, Codex and ego terminals.
+
 ## How to use this reference
 
 - **Users:** start with the relevant section, then follow its user-guide link.
@@ -238,6 +265,8 @@ Plans and Stories keeps a stable, viewport-bounded size while tabs and selection
 
 Versioned workflow definitions are available through IPC and HTTP. The Plans and Stories Designer tab can select a seeded draft, add nodes by dragging (mouse, pen or touch) to a canvas position or by clicking, move nodes by six-dot handle or arrow keys with a persisted layout, apply Author presets (Planner, Research, Prompt draft, Mockup, Implement, Validate) that keep the host route authoritative, add For each and Splitter regions, connect, re-label and remove outcome links, edit node settings, save, and publish. Published revisions are immutable and validated before use. The two built-in templates are `Story delivery` and `Resolve plan`; automatic graph execution is still under development.
 
+A workflow can stop one exact worker it launched and wait for process-exit proof before cleanup. The stop receipt retains that attempt's report and can be replayed after a restart without launching a replacement.
+
 Durable workflow run storage records event history, pinned graph revisions, node attempts, external effect intents, TUIC-run check receipts, and checked integration receipts. Desktop and HTTP clients can start and inspect a run, list a plan's runs, replay events, and send explicit run commands. The Plans and Stories dialog shows a run timeline with paged events. A managed MCP caller can explicitly launch a pinned attempt in a registered isolated worktree, create a plan story with an idempotent proposal key, and submit a typed outcome bound to the spawned session. Story attempts with overlapping or unknown file scope are serialized, and story worktree assignments are recorded before spawn. Dependents remain held until the accepted prerequisite has a current canonical integration receipt; an operator performs the merge explicitly in this slice. An unrelated canonical commit requires a fresh TUIC-computed recertification with pinned checks before release resumes. Reviewer reports can retain criterion-indexed findings and an artifact digest as advisory evidence. A worker input request pauses its run until an operator records an answer and resumes it; valid reports from other running workers remain durable during that pause. The daemon now owns run recovery, serial graph positioning, explicit graph resume, cancellation and idle duration timers under a database owner lock. Serial Agent effects, independent story policy and plan dispatch execute in the owning daemon; public story graph starts and history controls are available. Public API plan starts use slice E dispatch; the plan UI control remains visibly unavailable. E2E evaluation remains pending.
 
 ---
@@ -248,7 +277,7 @@ Durable workflow run storage records event history, pinned graph revisions, node
 
 - **Bounded input frame priority** — Desktop and browser/PWA input can wake the existing grid ticker after reader-applied output, without waiting for animation rate floors. A rolling send budget preserves output coalescing; newer reader work retains its bounded retry across a send. Desktop receipt gates and synchronized output remain in force.
 
-On desktop and mobile CLI views, adjacent `💬` answer paragraphs share one continuous green left bar without a background tint (Paper uses its darker success green for contrast), including blank rows between them. Mobile places this bar in a separate gutter outside the text box, so column-zero text stays clear and existing agent indentation stays unchanged. An unmarked prose paragraph after a blank row ends the answer; an uninterrupted indented continuation stays inside. The CLI gutter joins separate marked answer sections across internal blank rows and indented section headings when a later marked answer closes the gap. Trailing unmarked prose, unmarked list siblings, tools, prompts and status rows stay outside that gutter; extracted Answers and Chat keep their semantic paragraph boundaries. Lists, tables, quotations and fenced code remain attached to the answer. Fenced blocks keep a separate Copy row above the code on desktop and mobile, without covering wrapped text. A non-answer output row or prompt ends the region. The CLI blanks only the marker glyph cells; selection and search retain their grid coordinates. Clipboard copy removes answer-prefix markers through the same helper used by AI Chat answer buttons (including mobile) and selectable Answers text. Inline emoji and fenced examples stay literal. Chat uses the same answer extent and strips every paragraph marker.
+On desktop and mobile CLI views, adjacent `💬` answer paragraphs share one continuous green left bar without a background tint (Paper uses its darker success green for contrast), including blank rows between them. Mobile places this bar in a separate gutter outside the text box, so column-zero text stays clear and existing agent indentation stays unchanged. An unmarked prose paragraph after a blank row ends the answer; an uninterrupted indented continuation stays inside. The CLI gutter joins separate marked answer sections across internal blank rows and indented section headings when a later marked answer closes the gap. Trailing unmarked prose, unmarked list siblings, tools, prompts and status rows stay outside that gutter; extracted Answers and Chat keep their semantic paragraph boundaries. Lists, tables, quotations and fenced code remain attached to the answer. Fenced blocks keep a separate Copy row above the code on desktop and mobile, without covering wrapped text. A non-answer output row or prompt ends the region. The CLI blanks only the marker glyph cells; selection and search retain their grid coordinates. CLI selection copy and the Answers view remove answer-prefix markers but keep inline emoji literal. Terminal Chat uses the same answer extent, recognizes markers anywhere in assistant prose, and omits them from the rendered reply and message copy. Code and Markdown blockquotes stay literal.
 
 Terminal prompt colours apply to Chat user messages only. The CLI grid retains prompt scrollbar ticks and answers-only prompt grouping without tinting prompt rows.
 
@@ -303,6 +332,7 @@ Expanded tool rows use theme colours for Bash/execute commands, flags, strings a
 - **Mobile session Chat appearance** — The session detail CLI/Chat view shares desktop prompt/answer theme tokens and transcript typography. Mobile keeps its existing touch-sized switch and native input; AI Chat is a separate surface.
 - **Deferred update restart** — After an in-app update installs, TUICommander restarts only when no session is busy or awaiting input; the APP UPDATE notification shows how many are busy and offers **Restart now** (with confirmation). Turn off in **Settings → General → Updates → Wait for agents before restarting** (`defer_update_relaunch`, default on).
 - **Eager resume after an update** — When the app restarts to apply an update, every agent tab with a confirmed session id resumes by itself on every branch, without selecting the branch first. Tabs without a confirmed id keep the click-to-resume banner. Turn off in **Settings → General → Updates → Resume all agents after an update** (`eager_resume_after_update`, default on).
+- **Terminal Chat suggested replies** — On desktop and mobile web, clicking a reply published in the transcript sends it (queued while the agent is busy); Alt+click fills and focuses the composer instead. On mobile web, Markdown file links open in the session file viewer.
 - **Terminal Chat reading layout** — One reading card per turn with whole-answer Copy on hover or focus. The green bar encloses adjacent CLI-owned answer blocks in an outer region, not the whole message, on desktop and mobile. A marked item at any nesting level puts its intact outer list inside the rail; unmarked items remain context without acquiring answer ownership. Bullets and numbering always stay to the right of the rail; 96-character answer and 80-character prompt limits, collapsible two-line terminal pastes, and compact system notices. Tool activity stays in its collapsed row; Claude Bash uses its description when present. No time separators are shown because transcript entries carry no timestamp.
 - **Codex tool activity** — Trusted native tool hooks restore Working for the exact session and turn. Native user-input questions set Input and settle on their own result, prompt replacement, stop, interruption or exit. Background tools preserve open human approvals; permission-owner hooks await upstream support (#2626-f570, #2695-41da).
 - **Current tool readout** — The mobile session card and details sheet show the tool an agent runs now, from verified native metadata of Claude, Codex, Grok, ego terminals, Pi and OpenCode. Name only (64 characters), never arguments; one tool end never hides another live tool; turn, session and shell end clear it. Metadata only, never a state change (#2636-5551).
@@ -324,9 +354,10 @@ Expanded tool rows use theme colours for Bash/execute commands, flags, strings a
 - Tab status dot (left of name): grey=idle, blue-pulse=busy, green=done, purple=unseen (completed while not viewed), orange-pulse=question (needs input), red-pulse=error
 - Tab type colors: red gradient=diff, blue gradient=editor, teal gradient=markdown, purple gradient=panel, amber gradient=remote PTY session
 - Remote PTY sessions (created via HTTP/MCP) show "PTY:" prefix and amber styling
-- Progress bar (OSC 9;4)
+- Progress bar for reported percentages (OSC 9;4); the activity dot shows agent activity independently
 - Context menu (right-click): Close Tab, Close Other Tabs, Close Tabs to the Right, Detach to Window, Copy Path. Terminal tabs show clickable **Session: <full ID>** and **Alias: <value>** rows when available. Each row copies its displayed value; the tab menu does not show a process ID.
   - Copy Path appears on every file-backed tab — diff, editor, markdown, HTML preview, and a plugin panel opened from a `file://` url — and copies the ABSOLUTE path with `$HOME` shortened to `~`. The tab stores keep `filePath` relative to the tab's filesystem root, so the root is joined back on before copying
+  - Reveal in File Manager follows Copy Path on the same tabs in the desktop app and selects the file in Finder, Explorer or the Linux file manager, including files outside every registered repository
   - "Open in Browser" on a `file://` plugin panel hands the file to the OS default application, not to the URL allowlist (which permits only http/https/mailto, because the URLs it was built for come off a PTY)
 - **Context menu shortcut chords** — while a context menu is open, pressing a menu item's keyboard shortcut chord (modifier + key, or Enter) fires that action directly without needing to click. Modifier-only keystrokes (Cmd, Shift, etc.) do not close the menu so multi-key chords can form; any other non-matching key closes the menu normally
 - Detach to Window: right-click a tab to open it in a floating OS window
@@ -426,8 +457,11 @@ filed under a stale workspace survive and are re-homed. See [MCP backend](backen
 
 ### 1.12 Kitty Keyboard Protocol
 - Supports Kitty keyboard protocol flag 1 (disambiguate escape codes)
-- Per-session flag tracking via `get_kitty_flags` Tauri command
+- The terminal VT owns the flag stack: push (`CSI > flags u`), pop (`CSI < u`), set (`CSI = flags ; mode u`), separate stacks for the primary and alternate screen, reset on RIS; it answers the query `CSI ? u` with `CSI ? flags u`
+- Every grid frame carries the active flags (`keyboard_flags`) to the CanvasTerminal key encoder, so Ctrl+Enter reaches a program that pushed flag 1 as `CSI 13 ; 5 u`
 - Enables correct handling of `Shift+Enter` (multi-line input), `Ctrl+Backspace`, and modifier key combinations in agents that request the protocol (e.g. Claude Code)
+- xterm modifyOtherKeys: the VT stores the level from `CSI > 4 ; Pv m` (0, 1, 2; `CSI > 4 m` and RIS reset it), answers `CSI ? 4 m` with `CSI > 4 ; Pv m`, and the frame carries it in `keyboard_flags` bits 6-7. When no Kitty flags are set, the encoder sends modified Enter, Tab, Backspace and Escape as `CSI 27 ; mod ; code ~` (formatOtherKeys 0) for the keys that level reports, so Ctrl+Enter arrives as `CSI 27 ; 5 ; 13 ~`. Kitty flags take precedence
+- Application cursor keys (DECCKM, `CSI ? 1 h`): the frame cursor byte bit 1 carries the mode, and unmodified arrows, Home and End are sent as SS3 (`ESC O A`..`D`, `ESC O H`/`F`); modified keys keep `CSI 1 ; mod`
 
 ### 1.13 File Drag & Drop
 - Drag files from Finder/Explorer onto the terminal area or any panel
@@ -503,7 +537,7 @@ A multi-line editor docked under the terminal for writing a prompt without fight
 
 Idle, unfocused terminals can be paused to reduce CPU and battery use. A background checker (every 30s) sends `SIGSTOP` only when the PTY child owns the foreground process group. An agent running as a separate foreground job inside an interactive shell is not stopped: shell job control would reclaim the terminal and leave that job suspended. Processes in the eligible child's group are paused together.
 
-- **Entry conditions (all required)** — timeout enabled (`> 0`), tab not focused, shell state idle, no tracked agent background work, idle for at least the timeout, session startup settled, and not already in standby. Claude/Codex/Gemini/Grok/pi/OpenCode additionally require confirmed idle (explicit lifecycle marker or stable ready screen); silence-only idle cannot suspend them. Grok distinguishes its active Braille-spinner status row from the persistent `❯` composer.
+- **Entry conditions (all required)** — timeout enabled (`> 0`), tab not focused, shell state idle, no tracked agent background work, idle for at least the timeout, session startup settled, and not already in standby. Claude/Codex/agy/Grok/pi/OpenCode additionally require confirmed idle (explicit lifecycle marker or stable ready screen); silence-only idle cannot suspend them. Grok distinguishes its active Braille-spinner status row from the persistent `❯` composer.
 - **Remote activity** — remote input, HTTP output reads, and remote observer disconnects start a full timeout window before standby can resume; connected terminal WebSockets and SSE observers prevent standby. Recent local input also prevents standby. Desktop raw input wakes an already parked shell through the same visibility-serialized activity path.
 - **Wake** — `SIGCONT` targets the exact recorded stopped group when the tab is focused, remote input/output arrives, or a message arrives for the agent; the process resumes where it stopped (no session loss, no restart)
 - **Safety** — the process-group id is validated before signalling; an unsafe pgid is refused rather than risking a stop sent to the wrong group
@@ -561,13 +595,13 @@ Right-click the main worktree row → **Switch Branch** submenu to checkout a di
 - `+` button: click opens a terminal in that branch; long press (500 ms) lists the enabled agents and opens a tab running the chosen one (a shell row has no agents, so there a long press acts as it did before: a click, or the row menu on touch); right-click opens the row menu
 - CI ring: proportional arc segments (green=passed, red=failed, yellow=pending)
 - PR badge: always shows `#number` plus its highest-priority state when applicable (Draft, Conflicts, CI, review, merged/closed), with state color — click for detail popover
-- Diff stats: `+N / -N` additions/deletions. Clicking the stats chip or the `N dirty` chip selects that workspace and opens the Git panel on the Changes tab (it stays open if already there)
+- Diff stats: `+N / -N` additions/deletions. Clicking the stats chip or the dirty badge selects that workspace and opens the Git panel on the Changes tab (it stays open if already there)
 - Merged badge: branches merged into main show a "Merged" badge
-- Unmerged mark: a small neutral outlined square shows commits outside the default branch even when the diff and dirty counts are zero
+- Unmerged mark: a small neutral `↑` shows commits outside the default branch even when the diff and dirty counts are zero
 - Question indicator: `?` icon (orange, pulsing) when agent asks a question
 - Idle indicator: branch icons turn grey when the repo has no active terminals
 - Quick switcher badge: numbered index shown when `Cmd+Ctrl` held
-- Remote-only branches with open PRs: shown in sidebar with PR badge and inline accordion actions (Checkout, Create Worktree). Additional actions when PR popover is open: Merge, View Diff, Approve, Dismiss
+- Remote-only branches with open PRs: shown in sidebar with PR badge and inline accordion actions (Checkout, Create Worktree). Additional actions when PR popover is open: Merge, View Diff, Approve; the row `⋯` menu holds Hide from list
 - Dismiss/Show Dismissed: remote-only PRs can be dismissed from the sidebar; a "Show Dismissed" toggle reveals them again
 - Branch sorting: main/master/develop always first, then alphabetical; merged PR branches sorted last
 
@@ -578,9 +612,11 @@ Right-click the main worktree row → **Switch Branch** submenu to checkout a di
 - Agent rows show the agent icon, terminal name, current intent/task (falling back to the last substantial prompt), compact age since the backend's last semantic session activity, and the same busy/idle signal used by the terminal tab and branch icon. Terminal redraws do not reset this age. Plain shells remain visible as terminal rows.
 - A sub-agent row shows a muted robot tag with its parent agent in the tooltip; the repo GitHub badge retains the accent color to distinguish its action from session metadata.
 - Clicking a row switches to that session.
-- Every branch shows its agents by default; collapsing is remembered per workspace. A separate, always-visible chevron toggles the list by click or Enter/Space. The status icon and row select the branch without changing agent visibility.
+- Every branch shows its agents by default; collapsing is remembered per workspace. The branch icon toggles the list by click or Enter/Space; the rest of the row selects the branch without changing agent visibility.
 - Single-session branches can expand too.
-- A collapsed list shows its session count beside the chevron; an expanded list hides the count.
+- A collapsed list shows its session count beside the branch icon; an expanded list hides the count.
+
+Needs you, Active, and Delivered share the same nested heading and row layout in the pinned Agents section. Agent rows show repository names in the repository's configured or inherited group colour, with the same light-theme shading as the repository list. Branch names and uncoloured repositories retain their muted foreground. A height drag ends when the pinned section's view closes; it keeps the last height.
 
 ### 2.4 Git Quick Actions
 - Bottom of sidebar when a repo is active
@@ -601,14 +637,17 @@ Right-click the main worktree row → **Switch Branch** submenu to checkout a di
 - **Group park/unpark**: right-click a group header or use the command palette to park or unpark all repos in a group at once
 - Parked repos are hidden from the main repository list
 - Sidebar footer button opens a popover showing all parked repos
+- Each parked repo in the popover has Unpark (↑) and Remove (×, with confirmation; nothing deleted on disk)
 - Unpark a repo from the popover to restore it to the main list
 
 ### 2.7a Sidebar Layout (compact / rich)
 - Rich repository metadata hides zero PR and worktree counts; positive counts update live
 - Toolbar button (left of the filter icon) cycles rich, compact and harness-only and prints the mode (R, C, H); H keeps rich rows and only branches with live harness sessions; the mode is saved in UI prefs (`sidebar_density`)
 - Compact: one-line rows. Rich: compact-sized navigation with inline branch facts and expanded intent only for working agents. H: only branches with live harness sessions, using rich rows
-- Rich branch row: PR state word and title; last-commit age, ahead/behind the upstream, diff stats, dirty-file count (opens Changes), merged, stale (no commit for 30 days), unknown (removal blocked), unmerged; never stale, merged, dirty or unknown on a main checkout. Compact carries the age, ahead/behind and stale rule on the branch name tooltip
-- Rich agent row: state (working, idle, needs input, error) and the agent's intent, task or last prompt; in-session subagents (state, title, tool calls, age; more than 3 fold into a count); TUIC child sessions nested under the parent. Compact carries state and line on the row tooltip
+- Rich branch row: full branch name with a muted path prefix (wraps, never truncates), unmerged `↑` mark and last-commit age beside it; facts right-aligned on the name line or on a second line when they do not fit: ahead/behind the upstream, diff stats, yellow `● N` dirty badge (opens Changes), stale (no commit for 30 days), unknown (removal blocked), PR badge; PR title on its own line; never stale, merged, dirty or unknown on a main checkout. Compact carries the age, ahead/behind and stale rule on the branch name tooltip, and also mutes the path prefix
+- Quiet section (R and C): branches with no session, diff, dirty files, PR, lifecycle chip or Keep mark fold under a **Quiet · N branches · oldest X** fold line; the main checkout and the selected branch never fold; H has none
+- Rich merged worktree: when removal is available, the Merged pill turns into Clean on hover or focus and starts the removal workflow, including on the wrapped facts line
+- Rich agent row: Working, Needs input or Error pill beside the title (subagent rows keep the robot icon), and the agent's intent, task or last prompt; in-session subagents (state, title, tool calls, age; more than 3 fold into a count); TUIC child sessions nested under the parent with a connecting guide. Compact carries state and line on the row tooltip
 - Rich repo header: current branch, open PR count, worktree count, age of the last remote poll
 
 ### 2.8 Active-Only Filter
@@ -623,6 +662,7 @@ Right-click the main worktree row → **Switch Branch** submenu to checkout a di
 - Keeps only session rows whose harness is alive (working, idle or awaiting input); shell-only terminals and ended harness sessions are dropped
 - Keeps only branches with such a session, repositories with a kept branch and groups with a kept repository; other branches of a qualifying repository are hidden. Order, indentation, icons and badges of the kept rows are unchanged
 - Shares the banner, the `shown / total` count and the "Show all" empty state with the Active-only filter; visibility follows session state live
+- Selecting a hidden repository with `Cmd+P` clears the sidebar filters. Selecting a visible repository keeps them in place.
 - Session-only (not persisted across restarts)
 
 ---
@@ -650,9 +690,10 @@ Replaced by the Git Panel's Changes tab (section 3.8). `Cmd+Shift+D` now opens t
 - File list from repository's markdown files
 - Clickable file paths in terminal open `.md` files here
 - Auto-show: adding any markdown tab automatically opens the Markdown panel if it's closed
-- Header bar shows file path (or title for virtual tabs) with Edit button (pencil icon) to open in CodeEditor
+- Header bar shows the file path (or title for virtual tabs). **Edit** opens the source in the code editor. From the editor, **Markdown** opens the rendered view of a saved `.md` or `.mdx` file without closing the editor.
 - `Cmd+F` search: find text in rendered markdown with highlight navigation (shared SearchBar component)
 - **Interactive GFM checkboxes**: `- [ ]`, `- [x]`, and `- [~]` task-list items render as clickable checkboxes. Clicking cycles through unchecked → checked → in-progress → unchecked. Changes are written back to the source `.md` file on disk. The `[~]` state renders as an indeterminate (half-filled) checkbox — non-standard GFM extension for tracking in-progress items
+- **Checkboxes in table cells**: a `[ ]`/`[x]`/`[~]` at the start of a table cell (`[x] fix — in progress`) or after an option separator `·`, `•`, `,`, `;` or `/` (`[ ] fix · [ ] story · [ ] skip`) is also clickable, each addressed by its own column. A mark in the middle of a sentence, in a code span or in a link label stays text
 - **Mermaid diagrams**: fenced code blocks with ` ```mermaid ` are rendered as interactive SVG diagrams. Mermaid.js is lazy-loaded on first use with dark theme
 - **Inline review comments (tweaks)**: review-comment any passage of a rendered markdown file without leaving the viewer.
   - **Create**: select text in the rendered markdown → a floating **Comment** button appears next to the selection → click it to open an inline popover and type the note (`Ctrl+Enter` to save)
@@ -666,6 +707,9 @@ Replaced by the Git Panel's Changes tab (section 3.8). `Cmd+Shift+D` now opens t
   - **Rendering**: highlights are wrapped in the DOM *after* markdown parsing, so a selection that straddles inline formatting (`**bold**`, `` `code` ``) stays intact and the highlight spans contiguously. Implemented in `ContentRenderer`, whose consumers are the Markdown panel and the AI Chat transcript
 
 ### 3.4 File Browser Panel (`Cmd+E`)
+
+The inline File Browser and Git panels are mounted on first use and release their views after 60 seconds closed. They reload file and Git data on reopening while keeping lightweight navigation state. The File Browser restores the top visible row and its offset after expanded folders load, even when reopened before the timeout. Unfinished forms or confirmations defer release; detached windows are unchanged.
+
 
 - **Bounded remote file API**: `/fs/read` can return exact byte pages as base64, including files above the text editor limit. Pages are capped at 1 MiB with total size, continuation and clamp fields. Existing text reads are unchanged.
 
@@ -746,7 +790,9 @@ Replaced by the Git Panel's Changes tab (section 3.8). `Cmd+Shift+D` now opens t
 - Keyboard shortcuts are now in the Settings > Keyboard Shortcuts page (auto-generated from `actionRegistry.ts`)
 
 ### 3.8 Git Panel (`Cmd+Shift+D`)
-Tabbed side panel with four tabs: Changes, Log, Stashes, Branches. Replaces the former Git Operations Panel floating overlay and the standalone Diff Panel.
+Tabbed side panel with five tabs: Changes, Log, Stashes, Branches, PR. Replaces the former Git Operations Panel floating overlay and the standalone Diff Panel.
+
+**PR tab:** the one PR detail view (section 8.3). It follows the focused worktree; a PR entry point for another branch pins the tab to that branch and names it in the header until the focus moves.
 
 **Changes tab:**
 - Porcelain v2 working tree status via `get_working_tree_status` (branch, upstream, ahead/behind, stash count, staged/unstaged/untracked files)
@@ -826,6 +872,11 @@ Tabbed side panel with four tabs: Changes, Log, Stashes, Branches. Replaces the 
 - Powered by `actionRegistry.ts` (`ACTION_META` map)
 
 ### 3.12 Activity Dashboard (`Cmd+Shift+A`)
+
+Background agent rows identify the parent when available. Recent automation activity shows scheduled/manual origin, the recorded outcome and **Continue here** to open the saved run.
+
+Agent tabs, sidebar rows, mobile sessions and the Activity Dashboard distinguish
+**Background** from idle when a ready composer still has tracked work.
 - Open from the status bar **Agents** ticker by clicking its label or counts, or focus it and press Enter or Space. The cycle badge advances tickers without opening the dashboard
 - Real-time view of all active terminal sessions in a compact list
 - The inline overlay stays close to the detached window's compact width and fits narrow main windows
@@ -914,21 +965,25 @@ Tabbed side panel with four tabs: Changes, Log, Stashes, Branches. Replaces the 
 - Click: `.md`/`.mdx` files open in Markdown panel; others open in IDE
 - Dismiss (×) button to hide without opening
 
-### 4.4 Notification Bell
-- Bell icon with count badge when notifications are available
-- Click: opens popover listing all active notifications
-- Empty state: shows "No notifications" when nothing is pending
-- **PR Updates section** — types: Merged, Closed, Conflicts, CI Failed, CI Passed, Changes Requested, Ready
-- **Git section** — background git operation results (push, pull, fetch) with success/failure status
-- **Worktrees section** — worktree creation events (from MCP/agent)
-- **Messages section** — agent/MCP notices and agent spawns go directly to the bell, with repository scope and an explicit **Open terminal** action when a session is known. Consecutive identical notices from the same origin within five seconds produce one item and one requested sound. User-action toasts are also retained when **Keep toasts in the bell** is enabled. Overflow from the two-card limit is retained even with that setting off; dedicated-domain toasts that explicitly opt out of Messages stay visible or queued.
+### 4.4 Scratchpad
+- Notepad icon (right side, left of the notification bell) opens the global scratchpad
+- One Markdown file, `scratchpad.md` in the config directory, shared by every repository
+- Opens in the regular code editor tab, pinned in every repository; save with the editor's usual save action
+- Select a block: a small bar under the selection offers **Add to Ideas** (global idea) and **Send to agent** (active terminal, disabled without a session)
+
+### 4.5 Notification Bell
+- The bell is a **history and system timeline**; the sidebar Agents section stays the only live "Needs you" surface. The bell has no WAITING ON YOU section, no Progress row and no PR UPDATES list, and the toolbar has no Needs-you pill
+- **Badge** — counts only system items that need an action (an unopened app update or unacknowledged retained system errors). Agent completions, progress entries and PR events never count
+- **System** — the available app update, with Update and What's new
+- **Timeline** — one line per event, newest first, grouped by day (Today, Yesterday, then dates), time on the right. Filters **All / Agents / Workflows / Git / Plugins**, a search box, and a repository chip that toggles this repository against all. Rows have no dismiss: they are history, kept by `retention.timeline_days` (30 days), closed terminals included
+- **Agents** — a finished run shows the agent's latest progress `done` text from that cycle (else its announced `intent`) and how long it ran; progress `blocked` and `delegated` entries are rows of their own. Clicking a row focuses the terminal while it is open
+- **Workflows** — one row per run: a running run shows live step progress (`done/total`, current step), a finished run shows completed or failed at its step with step count and duration, and the row opens the run view. The Workflows filter includes progress from worker sessions explicitly launched by that run, including `done` reports before the worker goes idle. Approvals stay in the sidebar
+- **Git / Plugins** — PR events (merged, closed, CI failed…), background git operation results, worktree events, plugin messages and retained toasts
+- **Full journal ↗** in the footer opens the Progress journal (by project and agent)
 - **Automatic agent toast cards** — MCP toast notices show a transient card only while their origin terminal tab is active. Settings → Notifications → **Show cards from the active terminal** defaults on and is saved per client; turning it off restores urgent-only cards. Urgent notices always show a card, and notices without an origin session remain bell-only unless urgent.
 - **Transient toast placement** — top-right of the terminal area, offset left of a docked panel, with at most two visible cards. Same-kind notices in the same repository/session within five seconds show a ×N summary; every new member restarts its dismissal timer. Errors take a visible slot ahead of informational cards. Tall cards scroll within the upper region so their action buttons remain reachable without covering the bottom input. Clicking a card dismisses it; navigation uses its explicit action.
-- **Plugin activity sections** — registered by plugins via activityStore
-- Click PR notification: opens full PR detail popover for that branch
-- Individual dismiss (×) per notification, section "Dismiss All", auto-dismiss after 5min focused time
 
-### 4.5 IDE Launcher
+### 4.6 IDE Launcher
 
 - The Terminals section opens a TUICommander shell tab in the active repository or worktree.
 - Button with current IDE icon — click to open repo/file in IDE
@@ -952,11 +1007,11 @@ Tabbed side panel with four tabs: Changes, Log, Stashes, Branches. Replaces the 
 - One group, in order: agent usage badge (or provider recovery), plugin tickers, Offline machines, PR/CI badges, panel controls. The cwd stays left; unused space is before the right group. Labels truncate and excess tickers rotate at narrow widths.
 - Unified agent badge with priority cascade:
   1. Rate limit warning (highest): count + countdown timer when sessions are rate-limited
-  2. Matching Claude or Codex Usage API ticker: live utilization from the active provider (click opens that provider's dashboard)
+  2. Matching agent Usage API ticker: live utilization from the active provider. Click the badge to compare detected accounts, including the agent that holds each account, remaining quota, reset times and reported credit balances. The panel offers the active session dashboard when available.
   3. PTY usage limit: weekly/session percentage from terminal output detection
   4. Agent name (lowest): icon + name of detected agent
-  - Claude usage HTTP 429 returns an immediate **rate-limited, retry HH:MM** badge in host local time, with a shared per-profile two-to-five-minute cooldown and credential-free profile diagnostics. The request never sleeps through a provider retry hint or invokes a generating fallback for that throttle.
-  - The subscription quota registry registers Claude and Codex readers. Codex can use recorded rollout limits; active reads use non-generating usage endpoints. An expired Claude login is rejected before a request. The Claude usage dashboard no longer sends a generating fallback when the usage request fails.
+  - The remaining-credits ticker keeps the last good quota during transient read failures. The first two actual failed reads stay quiet; from the third, it adds `retry`. Without a previous value it shows `updating` before that threshold. A successful read or newer passive quota clears the warning. Authentication and response-contract errors remain immediate. This display policy does not change provider reads, retry timing or cooldowns.
+  - The subscription quota registry registers Claude and Codex readers. Codex can use recorded rollout limits; active reads use non-generating usage endpoints. An expired Claude access token is not sent: the entry keeps its last value as stale until Claude renews the token, and only a rejected login shows `auth invalid`. The Claude usage dashboard no longer sends a generating fallback when the usage request fails.
   - The status-bar quota display shares the registry store with the Claude and Codex dashboards. Switching between bound sessions selects cached quota, with no provider request or frontend quota interval. Mobile session details read cached Claude/Codex quota from the registry through the session usage endpoint. A Grok reader joins the registry: the Grok CLI's ACP `_x.ai/billing` request runs with the bound `GROK_HOME` (TUIC never reads the Grok token store), the current period gives the window, and a failed read waits for the registry cooldown; an expired login waits for a new `grok login`. The Grok dashboard reads the same registry entry, so it no longer starts the CLI on every refresh.
   - The registry also registers an ego reader. It reads only ego's `rate_limits` contract: passively from the usage report v6 that the session usage reader already runs, and actively from `ego auth usage <provider> --json` with the bound `EGO_HOME`. No Claude, Codex or Grok CLI is needed. This requires an ego release with `auth usage`; an older ego reports the quota as unavailable.
   - Color coding: blue < 70%, yellow 70–95%, red pulsing >= 96%
@@ -971,9 +1026,9 @@ Tabbed side panel with four tabs: Changes, Log, Stashes, Branches. Replaces the 
 
 ### 5.3 GitHub Section (inside the right group)
 - Branch badge: name + ahead/behind counts — click for branch popover
-- PR badge: number + highest-priority state label and color — click for PR detail popover
+- PR badge: number + highest-priority state label and color — click to open the git panel PR tab
   - PR lifecycle filtering: CLOSED PRs hidden immediately; MERGED PRs hidden after 5 minutes of accumulated user activity
-- CI badge: ring indicator — click for PR detail popover
+- CI badge: ring indicator — click to open the git panel PR tab
 
 ### 5.3 Right Section — Panel Toggles
 - Ideas (lightbulb icon) — `Cmd+Alt+N`
@@ -1015,7 +1070,7 @@ The terminal context menu offers **Inspect Launch Instructions…**. Collapsible
 | Agent | Binary | Resume Command |
 |-------|--------|----------------|
 | Claude Code | `claude` | `claude --resume <uuid>` (session-aware) / `claude --continue` (fallback) |
-| Gemini CLI | `gemini` | `gemini --resume <uuid>` (session-aware) / `gemini --resume` (fallback) |
+| Antigravity CLI | `agy` | `agy --conversation <uuid>` (session-aware) / `agy --continue` (fallback) |
 | OpenCode | `opencode` | `opencode -c` |
 | Codex CLI | `codex` | `codex resume <uuid>` (session-aware) / `codex resume --last` (fallback) |
 | Amp | `amp` | `amp threads continue` |
@@ -1025,13 +1080,13 @@ The terminal context menu offers **Inspect Launch Instructions…**. Collapsible
 | pi | `pi` | `pi --continue` |
 | Git (background) | `git` | — |
 
-The per-agent **Prevent alternate screen** setting defaults on. New TUIC shells export Claude's environment control and, after a supported-CLI probe, the Codex/Grok `--no-alt-screen` and OpenCode `--mini` choices for manually typed commands. A timed-out help probe is cached for that binary version and its child process tree is stopped, so later launches do not repeat the delay. One Rust policy also covers menu, IPC/HTTP/MCP, worktree, and resume launches. A CLI without a verified control receives no invented option; an unexpected alternate-screen entry emits one warning per session.
+The per-agent **Prevent alternate screen** setting defaults on. New TUIC shells export Claude's environment control and, after a supported-CLI probe, the Codex/Grok `--no-alt-screen`, OpenCode `--mini` and Antigravity `--settings={"altScreenMode":"never"}` choices for manually typed commands. A timed-out help probe is cached for that binary version and its child process tree is stopped, so later launches do not repeat the delay. One Rust policy also covers menu, IPC/HTTP/MCP, worktree, and resume launches. A CLI without a verified control receives no invented option; an unexpected alternate-screen entry emits one warning per session.
 
 ### 6.1.1 Session-Aware Resume
 When an agent is detected running in a terminal, TUICommander automatically discovers its session ID from the filesystem and stores it per-terminal (`agentSessionId`). On restore, this enables session-specific resume instead of generic fallback commands.
 
 - **Claude Code** — Sessions stored as `~/.claude/projects/<slug>/<uuid>.jsonl`; UUID from filename. Windows drive colons become dashes in the project slug (`C:\Users\foo\bar` → `C--Users-foo-bar`).
-- **Gemini CLI** — Sessions stored in `~/.gemini/tmp/<project>/chats/session-*.jsonl` (legacy `.json` also supported). Discovery and restore match the recorded `projectHash` to the session project and read `sessionId` from metadata. Discovery selects the newest unclaimed recent session; multiple tabs in the same project remain heuristic.
+- **Antigravity CLI (`agy`)** — Conversations stored as `~/.gemini/antigravity-cli/conversations/<uuid>.db`; UUID from filename. The files carry no readable project, so discovery selects the newest unclaimed recent conversation and multiple tabs stay heuristic. Resume uses `agy --conversation <id>`.
 - **Codex CLI** — Sessions stored in `~/.codex/sessions/YYYY/MM/DD/rollout-*-<UUID>.jsonl`; UUID from filename. Codex does *not* partition by project, so candidates are filtered on the working directory recorded in the rollout's first `session_meta` record — otherwise a terminal in one project would bind to another project's session. A rollout whose `cwd` can't be read is rejected rather than accepted
 - **Goose turn completion** — A reply followed by the ready composer returns the tab to idle and allows the next submission, without the five-minute stale recovery (#1812-022d).
 - **Goose** — Sessions stored in SQLite (`~/Library/Application Support/Block/goose/sessions/sessions.db`); shell wrapper injects `--name $TUIC_SESSION` for deterministic binding on normal `session`/`run` launches, preserving explicit names, paths, resume and stateless arguments; resume by name
@@ -1046,7 +1101,7 @@ Every terminal tab has a stable UUID (`tuicSession`) injected as the `TUIC_SESSI
 - **Automatic session binding**: Shell integration injects wrapper functions that transparently bind agent sessions to the current tab (zsh, bash, fish):
   - **Claude Code**: `claude()` adds `--session-id $TUIC_SESSION`; bypassed when `--session-id`, `--resume`, or `--continue` are explicit
   - **Goose**: `goose()` adds `--name $TUIC_SESSION` to `session` and `run` subcommands; bypassed when `--name`, `-n`, `--resume`, or `-r` are explicit
-  - **Session conflict handling**: When an agent reports a session conflict (in-use or not-found), TUICommander creates a `no-session-inject.$TUIC_SESSION` flag file in the config directory. Shell wrappers check for this file and skip `--session-id` injection when it exists — avoiding PTY writes that could corrupt TUI output
+  - **Session conflict handling**: When an agent reports a session conflict (in-use or not-found) at the shell prompt, TUICommander drops the message and writes nothing to the PTY
 - **Automatic resume**: On restore, TUICommander verifies if the session file exists on disk (`verify_agent_session`) before using `--resume $TUIC_SESSION`
 - **UI spawn coherence**: When spawning agents via the context menu, `TUIC_SESSION` is used as `--session-id` automatically
 - **Custom scripts**: `$TUIC_SESSION` is available as a stable key for any tab-specific state
@@ -1086,6 +1141,7 @@ Every terminal tab has a stable UUID (`tuicSession`) injected as the `TUIC_SESSI
 - Codex `/plan` questions export narrow-layout choices with separate wrapped hints and retain Input through delayed idle hooks until answered. Native counter and footer anchors remain required.
 - Recognizes interactive prompts (yes/no, multiple choice, numbered options)
 - Tab dot turns orange (pulsing) when awaiting input; sidebar branch icon shows `?` in orange
+- **Needs you** — Backend question and error agents share the pinned sidebar list, including workers with their coordinator context. **Cmd+U** visits its agent entries in section order; repository counts use the same list, including all PRs in a repository summary. The pinned section replaces the duplicate banner; there is no separate toolbar pill.
 - Prompt overlay: keyboard navigation (↑/↓, Enter, number keys 1-9, Escape)
 - Two detection strategies run in priority order:
   1. **Screen-based** (Strategy 1): reads the live terminal screen, finds the last chat line above the prompt box (delimited by separator lines), checks if it ends with `?`. Works with Claude Code, Codex (`›` prompt), and Gemini (`> ` prompt) layouts
@@ -1130,8 +1186,8 @@ Every terminal tab has a stable UUID (`tuicSession`) injected as the `TUIC_SESSI
   cap, and prepaid balance from Grok Build's official `_x.ai/billing` ACP
   extension, read through the quota registry. The short-lived connection is
   telemetry-only; normal Grok tabs remain PTY sessions.
-- **Gemini:** terminal rate-limit detection remains available, but there is no
-  account dashboard because Gemini CLI has no stable machine-readable account
+- **Antigravity CLI:** terminal rate-limit detection remains available, but there is no
+  account dashboard because Antigravity CLI has no stable machine-readable account
   quota interface. Session-local `/stats` is not treated as account headroom.
 
 ### Coordinator mail address
@@ -1153,7 +1209,7 @@ Every terminal tab has a stable UUID (`tuicSession`) injected as the `TUIC_SESSI
 ### 6.8 API Error Detection
 - Detects API errors (server errors, auth failures) from agent output and provider-level JSON error responses
 - Claude friendly auth/transport detection excludes tool receipts and their indented diagnostic continuations
-- Covers Claude Code, Codex CLI, Gemini CLI, Copilot, and raw API error JSON from providers (OpenAI, Anthropic, Google, OpenRouter, MiniMax)
+- Covers Claude Code, Codex CLI, Antigravity CLI, Copilot, and raw API error JSON from providers (OpenAI, Anthropic, Google, OpenRouter, MiniMax)
 - Retains final failures in the red Error state through idle and unsuccessful auto-retry; supports Claude connection-loss prose, Codex native final-error rows and ego native provider-failure notifications. Native recovery countdowns do not set Error.
 - Triggers error notification sound and logs to the Error Log Panel
 
@@ -1166,11 +1222,12 @@ Every terminal tab has a stable UUID (`tuicSession`) injected as the `TUIC_SESSI
 - **Run configurations:** Named command templates per agent (binary, args, optional model, env vars). MCP spawn can override the model and environment per child.
 - **Default config:** One run config per agent marked as default for quick launching. Codex defaults carry the approvals/sandbox bypass explicitly in editable args, with a warning icon; removing the argument persists.
 - **MCP bridge install:** One-click install/remove of `tui-mcp-bridge` into agent's native MCP config file
-- **Supported MCP agents:** Claude, Cursor, Windsurf, VS Code, Zed, Amp, Gemini, Codex, Grok, OpenCode, Droid, Goose, pi (through pi-mcp-adapter)
-- **Shared settings files are opt-in:** Zed, Amp and Gemini store MCP servers inside their general `settings.json`, so those three are never written automatically — the panel says so and the Install button does it on request
+- **Supported MCP agents:** Claude, Cursor, Windsurf, VS Code, Zed, Amp, Antigravity, Codex, Grok, OpenCode, Droid, Goose, pi (through pi-mcp-adapter)
+- **Shared settings files are opt-in:** Zed and Amp store MCP servers inside their general `settings.json`, so those two are never written automatically — the panel says so and the Install button does it on request
 - **Remove all MCP integrations:** Lists every client holding a bridge entry and clears them in one action, so uninstalling TUICommander does not leave a dangling `tuic-bridge` server behind
 - **Edit agent config:** Opens agent's own configuration file in the user's preferred IDE
 - **Context menu integration:** Right-click terminal > Agents submenu with per-agent run configurations; selected environment variables apply only to the launched agent, including from the sidebar menu
+- **Run configuration notes:** In Settings > Agents, use the optional **When to use** field to record when to select a configuration. Before choosing `agent_type`, MCP callers can run `agent action=list_run_configs` to see the host's saved profiles, their model and default status, and their notes.
 - **Busy detection:** Agents submenu disabled when a process is already running in the active terminal
 - **Environment Flags** — Per-agent environment variables injected into every new terminal session. Configure in Settings > Agents > expand an agent > Environment Flags. Useful for setting feature flags like `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` without manual export.
 
@@ -1199,6 +1256,8 @@ Every terminal tab has a stable UUID (`tuicSession`) injected as the `TUIC_SESSI
 - `slash_mode` cleared on user-input events and status-line events
 
 ### 6.13 Inter-Agent Messaging
+
+- **Managed Codex**: automatic mail and lifecycle notices stay in the inbox if no active reader claims them. Urgent mail does not interrupt or type into an unverified thread. Background command results remain visible and cancellable as held in Compose, even if a different agent takes over the terminal. Explicit input still works.
 - **Ego interactive spawn**: the built-in MCP spawn fallback sends the task as one positional argument, without the headless `run` subcommand. Explicit arguments and named run profiles keep precedence.
 - **Claude background output**: managed MCP peers default to `CLAUDE_CODE_TMPDIR=$HOME/Gits/.tmp/claude/`, created before spawn; explicit inherited, run-config or caller values take precedence.
 - Agent-to-agent coordination when multiple agents are spawned in parallel, carried by the `agent` MCP tool — there is no separate `messaging` tool
@@ -1213,6 +1272,11 @@ Every terminal tab has a stable UUID (`tuicSession`) injected as the `TUIC_SESSI
 - **Durable task handles**: `agent action=spawn` returns `task_id` and `poll_interval_ms` alongside `session_id`. The `agent` MCP tool polls that handle without blocking — `agent action=task_get` returns `{task_id, status, status_message?, result?, error_detail?, poll_interval_ms}` where status is `working|input_required|completed|failed|cancelled` (the last three final), and `agent action=task_cancel` marks the task cancelled **without** killing the agent (`session action=kill` does that). Use this instead of `agent action=wait` / `session action=wait` when work runs past their 300 s cap or when the client may reconnect: the outcome is recorded by the session exit path whether or not anyone was listening. Tasks live for the TUICommander process only — they are deliberately not persisted, because a restart tears down every PTY
 
 ### 6.14 AI Chat Panel (`Cmd+Alt+A`) — ego over ACP
+
+- Selected result files appear under the reply with a size and Open and Save as actions. Mobile Chat uses the conversation’s workspace to locate its files, and browsers with PDF support can preview PDFs in the file viewer. Missing files keep an unavailable card.
+
+- Selected screenshots and diagrams can appear between reply paragraphs in AI Chat and Terminal Chat. Select a figure to inspect it without leaving the conversation. AI Chat can keep a screenshot review outcome on this device.
+- **Transient reasoning** — After ego accepts and dispatches a prompt, AI Chat shows an italic **Processing** placeholder, then the public reasoning text of that turn in italics as it streams. The transient row disappears when the answer starts, the turn ends or fails, or its stream closes; the stored thought stays available in the transcript. Late chunks never revive a finished turn or appear in another conversation. Desktop and mobile use the same projection; private provider continuation data is never displayed.
 - When no ego executable is configured, AI Chat offers the detected path with **Use this**. Only confirmation saves it; **Configure ego** remains available.
 
 AI Chat keeps the active conversation usable while saved-conversation discovery is pending or fails. Background saved-tab load failures do not replace the selected conversation’s state. **New chat** opens a fresh session without first replaying the saved conversation, so an old greeting title or refused replay cannot block it.
@@ -1234,8 +1298,7 @@ one configured ego binary and speaks ACP to it, per
   activity. Desktop and mobile clients connecting to one peer share one ego process, even
   when both connect at the same time.
 - Docked on the right, resizable by its left edge (session-scoped width, not
-  persisted); detaches into its own window, with `DetachedPlaceholder` in the
-  main window meanwhile
+  persisted); detaches into its own window, and the main window hides it meanwhile
 - The conversation view loads on first opening, including in a detached window;
   the desktop terminal is ready before this optional view loads
 - Multiple chat tabs keep separate ACP sessions, transcripts and composer drafts
@@ -1283,6 +1346,9 @@ one configured ego binary and speaks ACP to it, per
 - Mobile AI Chat transcript links open resolved files or directories in the
   **Files** screen, using the chat workspace as the path base.
 - **Permission requests** are answered with one of the option ids ego published.
+  An ACP v2 request shows its plain-text title, its sanitized Markdown description
+  and its subject (tool call, or command with working directory). A request the
+  agent withdraws with `$/cancel_request` closes as cancelled (#3235-21b5).
   Small single-choice **elicitations** use direct answer buttons; other elicitations
   are drawn as a form, and only in `form` mode — the client
   declines every other mode before it reaches a person
@@ -1298,7 +1364,7 @@ one configured ego binary and speaks ACP to it, per
   extension
 - **A stream gap is a state, not a skip**: the panel says it missed part of the
   conversation and offers the one recovery there is — a fresh process replaying
-  the history through `session/load`
+  the history through `session/resume` with `replayFrom: start`
 - Terminal right-click keeps **Explain with AI** and **Fix this error**; both
   write a question about the selection into the composer and open the panel
 - Gated by `experimental_features_enabled` (`settingsStore.isAiChatEnabled`,
@@ -1344,6 +1410,10 @@ What went with the embedded engine (#784-0aec) and did not come back here:
 - Repo watcher: monitors `.git/index`, `.git/refs/`, `.git/HEAD`, `.git/MERGE_HEAD` for changes
 
 ### 7.2 Worktrees
+
+- **Remove merged worktrees…** in the desktop Tools menu, command palette, and repository menu previews merged local checkouts, excludes active or protected work, and runs the normal removal flow for each selected row after native confirmation.
+
+Keep and automatic cleanup are host-owned. A fingerprint-bound Keep is shared across views and survives restart for up to 24 hours. The backend runs automatic archive and retention ticks in desktop and headless mode; PR detail, sidebar and app cleanup use one typed step runner and report the same failures.
 - MCP creation receipts and worktree inventory include the durable creator's TUIC session identity, including ACP peers without a terminal. Legacy and unbound checkouts report `null`; recycled allocations receive the new creator.
 - Shared story, plan, and idea stores link only when the main checkout already ignores them. Directory-only ignores also cover the new symlinks; unignored stores are skipped with a warning instead of making the worktree dirty or hiding main-checkout files.
 - Auto-creation on branch select (non-main branches)
@@ -1356,7 +1426,7 @@ What went with the embedded engine (#784-0aec) and did not come back here:
 - Setup script: runs once after creation (e.g., `npm install`)
 - Archive script: runs before an existing worktree is archived or deleted; non-zero exit blocks the operation. Cleanup of an already missing checkout skips it
 - Removal previews distinguish untouched branch history from merged commits, name live sessions, and count uncommitted and untracked files. Automatic PR-close cleanup and merged-worktree archiving skip live or dirty worktrees.
-- Merge & Archive: right-click → merge branch into main, then archive or delete based on setting. Conflict cleanup reports `(aborted)` only when `git merge --abort` succeeds; if abort fails, the error includes the manual recovery command.
+- Merge & Archive: right-click → merge branch into main, then archive or delete based on setting. A failed GitHub merge of an open PR does not fall back to local Git. Conflict cleanup reports `(aborted)` only when `git merge --abort` succeeds; if abort fails, the error includes the manual recovery command.
 - Archived worktrees remain usable Git checkouts under `__archived`, including HEAD, reflogs, and initialized submodule refs; locked checkouts are left in place and archived paths are hidden from the active workspace list.
 - External worktree detection: monitors `.git/worktrees/` for changes from CLI or other tools
 - Remove via sidebar `×` button or context menu (with confirmation)
@@ -1368,6 +1438,7 @@ What went with the embedded engine (#784-0aec) and did not come back here:
   - Desktop IPC, HTTP, and MCP creation payloads report `warm_artifacts.status` (`pending` until the background copy finishes) and state the linked-worktree isolation semantics; workspace path listing reports the current status. A cancelled create marks warming failed; removal and archive cancel queued copies
   - The Archive workspace dialog shows backend-owned file, commit and open-session checks with counts. Failed or unknown checks disable Delete; Archive keeps dirty and unmerged work.
   - The Archive workspace dialog offers a red Delete alternative for a clean, integrated checkout without live sessions. Delete removes the checkout and local branch through the existing safety checks instead of recycling it; Archive remains the default.
+  - When the commits are not proven integrated, a clean checkout without sessions or unpushed submodule commits gets **Remove, keep branch** instead: the folder goes, the branch and its commits stay. The backend rechecks before removal; branch deletion still needs proof (#3239-3724).
   - Removal without force keeps dirty worktrees and submodules, refuses an in-progress Git operation, and keeps a branch that changed after the removal check. Submodule commits, stash history, and reflog-only commits receive durable refs in the initialized main-checkout module repository. An uninitialized, misdirected, or deinitialized module with retained Git history stops removal, including nested modules with names different from their paths. A registered checkout whose directory is missing has an explicit lifecycle verdict and needs confirmed force to prune its registration; cleanup skips its inaccessible archive script. Dirty-file force still proves branch safety and never overrides a lock by itself
   - Automatic archive keeps fresh empty-start branches, including those without a live session. Content-based integration requires a delta from the branch point; an unchanged virtual merge is not enough for an empty-start branch
   - Branch deletion accepts default-branch ancestry, ancestry in the checked-out integration branch, patch equivalence, or a merged GitHub PR whose fetched head contains the local tip
@@ -1377,6 +1448,7 @@ What went with the embedded engine (#784-0aec) and did not come back here:
   - Dedicated overlay listing all worktrees across all repos with metadata: branch name, repo badge, PR state (open/merged/closed), dirty stats, last commit timestamp
   - Dirty, merged, and unknown badges from the shared progressive refresh
   - Orphan worktree detection with warning badge and Prune action; pruning refuses in-progress Git operations and detached commits absent from durable refs
+  - Archived worktrees: lists every `__archived/` checkout with size and Git status, asks one confirmation and removes them keeping branches; reports each refused path (`list_archived_worktrees`/`remove_archived_worktrees`, HTTP `/worktrees/archived`, MCP `repo archived_list|archived_remove`) (#3239-3724)
   - Repo filter pills and text search for branch names
   - Multi-select with checkboxes and select-all for batch operations
   - Batch delete and batch merge & archive
@@ -1418,22 +1490,35 @@ What went with the embedded engine (#784-0aec) and did not come back here:
 ## 8. GitHub Integration
 
 ### 8.1 PR Monitoring
+
+- Opt-in native GitHub.com PR event streams for preview-enabled accounts. Review, state, head, conflict, and check-suite hints trigger a fresh targeted poll; disabled or unavailable streams keep normal polling.
 - GraphQL API (replaces `gh` CLI for data fetching)
 - PR badge colors: green (open), purple (merged), red (closed), gray (draft)
 - Merge state: Ready to merge, Checks failing, Has conflicts, Behind base, Blocked, Draft
 - Review state: Approved, Changes requested, Review required
 - PR lifecycle rules: CLOSED PRs hidden from sidebar and status bar; MERGED PRs shown for 5 minutes of accumulated user activity then hidden
-- Auto-show PR popover filters out CLOSED and MERGED PRs (configurable in Settings > Git & GitHub > Pull Requests). The popover is non-modal: wheel scrolling over the sidebar keeps terminal keyboard focus; an outside press dismisses it and reaches the underlying control.
+- Auto-show PR tab: a visit to a branch with an open, non-draft PR opens the git panel PR tab once (configurable in Settings > Git & GitHub > Pull Requests). It never replaces another open right-side panel.
 
 ### 8.2 CI Checks
 - Ring indicator with proportional segments
-- Individual check names and status in PR detail popover
+- Individual check names and status in the git panel PR tab
 - Labels with GitHub-matching colors
 
-### 8.3 PR Detail Popover
+### 8.3 PR Tab (git panel)
+- Opened by the sidebar PR badge, the agents list, the status-bar PR pill and CI badge, and auto-show
 - Title, number, link to GitHub
 - Author, timestamps, state, merge readiness, review decision
-- CI check details, labels, line changes, commit count
+- CI check details, labels, line changes; Description shows its size ("N lines") while collapsed
+- Conversation: top-level comments and review summaries, oldest first, with a "New since your last visit" divider (backend `visit_work_item`); a comment box pinned under the tab body posts through the work-item provider, with a Markdown preview, and keeps its draft per PR across worktree switches
+- Apply suggestion: writes a thread's suggested change to the file in the focused worktree only while the target lines still match the review hunk; otherwise it refuses with the reason. Undo restores the lines under the same check (`apply_review_suggestion`)
+- Agent: pastes one thread, fenced and labeled untrusted (`pr_thread_agent_prompt`), into the focused terminal without pressing Enter; refused when the focused terminal is not an agent
+- Conversational bots (no built-in list): typing `@` or `/` in the comment box completes the bots on this PR and the commands they advertise in their own comments, shown as plain text; picking one only fills the box. A command you sent waits for the bot's reply with a pending row, re-reading the conversation every 15 s for at most 10 min. Bot replies sit under the command that addressed them (labeled "grouped" when only time order links them; "asks you" for a question back), with an Oldest first view one click away. A task checkbox in a bot comment toggles between `[ ]` and `[x]` on GitHub, refused when the comment changed since it was shown or you cannot edit it (`toggle_pr_comment_checkbox`)
+- Bot top-level comments show as one collapsed card each, with a bot tag and their first line as plain text
+- Tab badge: the number of comments (human and bot, never your own) newer than the last time the tab showed this PR
+- Threads are read for the shown PR only, when its polled `updated_at` or unresolved-thread count changed, and cached per PR number; a freshness line ("Threads read 2m ago") and Refresh show and renew the copy
+- Each thread shows the last 4 lines of its diff hunk (from the first comment), expandable to the whole hunk, with Open in editor (path:line in the focused worktree) and Diff (PR diff tab)
+- Review threads: the thread renderer of the PR diff tab, open threads first, resolved threads collapsed, filters Unresolved / Mine (open threads waiting on you) / All; Reply and Resolve (`reply_pr_thread`, `set_pr_thread_resolved`)
+- Split button (`✦ Review ▾`): Start actions, the project's published workflows (started with the PR as subject; a required input without default opens the Workflows space), agent prompts, Manage workflows…
 - View Diff button: opens PR diff as a dedicated panel tab with collapsible file sections, dual line numbers, and color-coded additions/deletions
 - AI Review: one unattended ego turn over the PR diff (#795-320b). Findings are listed with severity, path and line; each one with a concrete line can be
   selected and posted to GitHub as an inline review comment. Findings below the confidence threshold (default `0.7`, `TUIC_REVIEW_CONFIDENCE_THRESHOLD`
@@ -1451,33 +1536,31 @@ What went with the embedded engine (#784-0aec) and did not come back here:
 - Per-repo overrides (Settings > [Repo] > PR Visibility): tri-state toggle per filter (Show / Default / Hide)
 - Default = inherit from global setting, shown in parentheses (e.g. "Draft PRs (Show)")
 - Resolution chain: per-repo override → global setting
-- TriStateToggle component: 3-position pill switch (left=hide, center=default, right=show) matching existing toggle style
 
 ### 8.5 Auto-Heal
 - Auto-heal resolves failing checks from the exact commit over account-bound GraphQL, including external CI; check pagination and newest-rerun deduplication do not depend on the open PR count.
 - When a PR on a branch with an active agent terminal becomes blocked, auto-heal hands the problem to the agent:
   - **CI failure** — fetches failure logs and injects them with a fix prompt
   - **Merge conflict** (`mergeable === "CONFLICTING"`) — injects a resolve-conflicts prompt
-- Toggle per-branch via pill-switch toggle in PR detail popover (visible when CI is failing or the PR is conflicting), styled consistently with CI check item rows
+- Toggle per-branch via pill-switch toggle in the PR tab (visible when CI is failing or the PR is conflicting), styled consistently with CI check item rows
 - Fetches completed failed-job logs directly via the GitHub Actions jobs API and configured CircleCI jobs, including when sibling jobs keep the workflow run in progress; logs are sanitised and truncated before injection
 - Waits for agent to be idle/awaiting input before injecting
 - Max 3 delivered attempts per block cycle, then stops and logs a warning; log-fetch and terminal-delivery failures do not consume the budget
 - Enabling while already blocked kicks off a heal immediately
-- Attempt counter visible in PR detail popover
+- Attempt counter visible in the PR tab
 - Status tracked per-branch in `BranchState.ciAutoHeal`
 
 ### 8.6 PR Notifications
 - Types: Merged, Closed, Conflicts, CI Failed, Changes Requested, Ready
-- Toolbar bell with count badge
-- Individual dismiss or dismiss all
-- Click to open PR detail popover
+- Recorded as Git rows in the bell timeline (no dismiss, kept for `retention.timeline_days`)
+- Click a row to open the PR
 
 ### 8.7 Merge PR via GitHub API
 - Merge PRs directly from TUICommander without switching to GitHub web
 - Configurable merge strategy per repo: merge commit, squash, or rebase (Settings > Repository > Worktree tab)
 - Merge method auto-detected from repo's allowed methods via GitHub API (`get_repo_merge_methods`); auto-fallback to squash on HTTP 405 rejection. Squash is preferred first when several methods are allowed (`src/utils/prMerge.ts`)
 - Merge stays available while CI is still running: `canMergePr` requires the PR to be open, non-draft, approved, and free of *definitively failed* checks — pending checks do not hide the action
-- Triggered from: PR detail popover (local branches), remote-only PR popover, Merge & Archive workflow (sidebar context menu)
+- Triggered from: PR detail popover (local branches), remote-only PR popover, Merge & Archive workflow (sidebar context menu). In the sidebar PR panel, Merge is the next action only when the readiness verdict is "ready" (UI v3, `src/utils/prNextAction.ts`)
 - Post-merge cleanup dialog: sequential steps executed via Rust backend (not PTY — terminal may be occupied by AI agent)
   - Switch to base branch (auto-stash if dirty — inline warning shown with "Unstash after switch" checkbox)
   - Pull base branch (ff-only)
@@ -1486,6 +1569,7 @@ What went with the embedded engine (#784-0aec) and did not come back here:
   - Steps are checkable — user can toggle which to execute
   - Per-step status reporting: pending → running → success/error
 - After-merge behavior setting for worktrees: `archive` (auto-archive), `delete` (remove), `ask` (show dialog)
+- The sidebar Merged badge explains a transient automatic archive refusal without recording a durable Keep.
 - When `afterMerge=ask`: unified cleanup dialog includes an archive/delete worktree step (with inline selector) alongside branch cleanup steps — replaces the old 3-button MergePostActionDialog
 
 ### 8.8 Auto-Delete Branch on PR Close
@@ -1501,10 +1585,12 @@ What went with the embedded engine (#784-0aec) and did not come back here:
 - Issues displayed in a collapsible section within the GitHub panel alongside PRs
 - Filter modes: Assigned (default), Created, Mentioned, All, Disabled
 - Filter persisted in app config (`issue_filter` field) and configurable in Settings > Git & GitHub > Issues
-- Each issue shows: number, title, state (OPEN/CLOSED), author, labels, assignees, milestone, comment count, timestamps
+- Each issue shows: number, title, state (OPEN/CLOSED), author, labels, assignees, milestone, comment count, last update
 - Labels rendered with GitHub-matching colors (background opacity 0.7, contrast-aware text color)
-- Issue actions: Open in GitHub, Close/Reopen, Copy issue number
-- Expand accordion to see full details (milestone, assignees, labels, timestamps)
+- The expanded issue follows the UI v3 layout (`docs/frontend/ui-v3.md`):
+  - Next action by state: **Reopen** (closed); **Create draft PR** · Open worktree (the `autofix/issue-N` branch has a worktree and no PR); **Work on it ▾** (open): the main part runs Auto-fix in worktree or the last pick; `▾` lists Start, Workflow (published workflows, started with the issue as subject) and Agent prompt groups, then Manage workflows…; **Assign me** adds the viewer to the current assignees; Comments has a reply composer. Comments added since the last visit of the panel show as "N new" in the pill and the why line, make **Reply** the next action, open Comments by itself and carry a "New" mark (`visit_work_item`, `work_item_visits` in `tuic.sqlite3`, `retention.work_item_visit_days` 90). The issue `⋯` menu holds Hide from list; **Show N** in the Issues header brings hidden issues back
+  - Fixed toolbar: GitHub, Copy `#N`, Tasks; the `⋯` menu holds Create draft PR from the auto-fix branch and Close issue
+  - Description and Comments sections render inside the panel through the Tasks work-item provider; the comments pill opens the conversation in Tasks
 - Skeleton loading rows shown during first fetch
 - Empty state message when no issues match the filter
 - MCP HTTP endpoint: `GET /repo/issues?path=...` returns issues JSON
@@ -1528,9 +1614,9 @@ What went with the embedded engine (#784-0aec) and did not come back here:
 - API budget: ~2 calls/min/repo
 
 ### 8.12 Token Resolution
-- Priority: `GH_TOKEN` env → `GITHUB_TOKEN` env → OAuth keyring token
+- Priority: `GH_TOKEN` env → `GITHUB_TOKEN` env → gh CLI login (on by default) → OAuth keyring token
 - Empty environment variables are ignored
-- The `gh` CLI login is not a token source
+- The `gh` CLI login is a token source only when **Use gh CLI login** is on (on by default)
 
 ### 8.13 OAuth Device Flow Login
 - One-click GitHub authentication from the Settings > Git & GitHub page
@@ -1773,7 +1859,7 @@ Variables are resolved from the Rust backend (`resolve_context_variables`) and f
 | `{pr_open_threads}` | `get_pr_open_threads` | Open, current review threads as a fenced untrusted list (max 30, most severe first) |
 | `{merge_status}` | GitHub store | PR mergeable status |
 | `{review_decision}` | GitHub store | PR review decision |
-| `{agent_type}` | terminal store | Active agent type (claude, gemini, etc.) |
+| `{agent_type}` | terminal store | Active agent type (claude, agy, etc.) |
 | `{cwd}` | terminal store | Active terminal working directory |
 | `{issue_number}` | manual | Prompted from user at execution time |
 
@@ -1807,7 +1893,7 @@ Variables are resolved from the Rust backend (`resolve_context_variables`) and f
 
 - Settings → Agents → per-agent "Headless Command Template" field
 - Template uses `{prompt}` placeholder for the resolved prompt text
-- Example: `claude -p "{prompt}"`, `gemini -p "{prompt}"`
+- Example: `claude -p "{prompt}"`, `agy -p "{prompt}"`
 - Required for headless execution mode; without it, headless prompts fall back to inject
 
 ---
@@ -1884,7 +1970,7 @@ Three pages under **Integrations**. They were one "Services & MCP" tab; each pag
 - Per-event: question, error, completed, warning, info
 - Test buttons per sound
 - Reset to defaults
-- **Keep toasts in the bell** — mirrors toasts into the bell's Messages section (see **4.4**). Outside the audio block, because the bell is visual and must stay configurable without an audio device
+- **Keep toasts in the bell** — records toasts in the bell timeline (see **4.5**). Outside the audio block, because the bell is visual and must stay configurable without an audio device
 
 ### 11.6 Keyboard Shortcuts
 - Settings > Keyboard Shortcuts page (`Cmd+,` to open Settings), also accessible from Help > Keyboard Shortcuts (same editor)
@@ -1923,6 +2009,7 @@ ego's own configuration; the `ego_executable` path and the `ai_chat_workspace` f
 ### 11.10 Git & GitHub
 - GitHub authentication (see **8.13**), additional accounts and repository bindings (see **8.14**)
 - Pull requests: auto-show PR popover, hide draft / conflicting / CI-failing PRs, auto-delete on PR close
+- All settings (Expert): opt in to GitHub.com PR event streams after preview approval (off by default)
 - Issues: show issues, issue filter
 - Repository defaults: base branch, copy ignored files, copy untracked files (two separate toggles), setup/run/archive scripts
 - Worktree defaults: storage strategy, prompt on create, delete branch on remove, auto-archive, orphan cleanup, PR merge strategy, after-merge behavior, auto-fetch interval
@@ -2016,7 +2103,7 @@ Buffer eviction is reported; it does not create another output store.
 - Exposes terminal sessions, git operations, agent spawning
 - WebSocket streaming, Streamable HTTP transport
 - Used by Claude Code, Cursor, and other tools via MCP protocol
-- `tuic-bridge` ships as a Tauri sidecar; auto-installs MCP configs on first launch for Claude Code, Cursor, Windsurf, VS Code, Codex, Grok, opencode, Droid, goose and pi — but only for the ones actually installed on the machine. Zed, Amp and Gemini keep MCP inside their general `settings.json` and wait for an explicit install. JSON configs are edited member-by-member, never reserialized, so comments, key order and indentation survive (see [MCP auto-install](backend/config.md#mcp-bridge-auto-install))
+- `tuic-bridge` ships as a Tauri sidecar; auto-installs MCP configs on first launch for Claude Code, Cursor, Windsurf, VS Code, agy, Codex, Grok, opencode, Droid, goose and pi — but only for the ones actually installed on the machine. Zed and Amp keep MCP inside their general `settings.json` and wait for an explicit install. JSON configs are edited member-by-member, never reserialized, so comments, key order and indentation survive (see [MCP auto-install](backend/config.md#mcp-bridge-auto-install))
 - Local connections use Unix domain socket (`<config_dir>/mcp.sock`) on macOS/Linux or named pipe (`\\.\pipe\tuicommander-mcp`) on Windows; TCP port reserved for remote access only
 - Unix socket lifecycle is crash-safe: RAII guard removes the socket file on `Drop`; bind retries 3× (×100 ms) removing any stale file before each attempt; liveness check uses a real `connect()` probe so a dead socket from a crashed run never blocks MCP tool loading
 
@@ -2076,7 +2163,8 @@ Terminal Compose uses `Enter` to send, `Ctrl+Enter` or `Shift+Enter` for a new l
 | `Cmd+C` | Copy selection |
 | `Cmd+V` | Paste to terminal |
 | `Cmd+Home` | Scroll to top |
-| `Cmd+End` | Scroll to bottom |
+| `Cmd+End` | Scroll to bottom (in the Chat view: the end of the conversation) |
+| `PageDown` (Chat view) | Go to the end of the conversation and follow new output, from the transcript or Compose. In the CLI view the key goes to the terminal |
 | `Down` (while scrolled back) | Scroll to bottom. The key is not sent to the terminal; at the bottom, `Down` goes to the program as usual |
 | `Shift+PageUp` | Scroll one page up |
 | `Shift+PageDown` | Scroll one page down |
@@ -2135,6 +2223,7 @@ Terminal Compose uses `Enter` to send, `Ctrl+Enter` or `Shift+Enter` for a new l
 | `Cmd+Shift+M` | MCP servers popup (per-repo) |
 | `Cmd+I` | Toggle compose panel |
 | `Cmd+Alt+L` | Toggle outline panel |
+| `Cmd+Alt+Q` | Ask the active agent a side question (opens Progress) |
 
 ### Git
 | Shortcut | Action |
@@ -2334,7 +2423,7 @@ shortcuts and the Global Hotkey. Keys macOS itself claims before the process
 
 ### 17.5 Preinstalled External Plugins
 - **Plan Tracker** — Detects agent plan files from structured events and opens them as background tabs
-- **Stories Ticker** — Shows the active repository's open story count in the shared status ticker
+- **Stories Ticker** — Shows the selected backend's open, non-archived story count across all non-archived plans for the active repository. The dedicated `stories:read` PluginHost aggregate and invalidation subscription share the Plans and Stories projection, with no filename inference or backend fallback
 - Both are seeded once during migration, then remain independently uninstallable and updateable through the plugin catalog
 
 > **Note:** Claude Usage Dashboard was promoted from a plugin to a native SolidJS feature (see section 6.6). It is managed via Settings > Agents > Claude > Usage Dashboard toggle.
@@ -2382,7 +2471,7 @@ Phone-optimized progressive web app for monitoring AI agents remotely. Separate 
 Both mobile composers share the + menu, text box with browser dictation, and
 Send layout. Attach file and Take photo use separate pickers. Terminal Queue
 keeps its long-press shortcut; Commands (/) inserts a slash in agent terminals.
-AI Chat offers Park/Restore/Swap draft, plus Queue and Stop while busy.
+AI Chat offers Park/Restore/Swap draft, plus Steer and Stop while busy. Mid-turn corrections show a queued, acknowledged, or explicitly rejected receipt. Only explicit rejection offers Resend; Stop retains the draft (#3419-ac4b).
 Unsupported actions are hidden. Menus close on outside tap or Escape and use
 44 px action targets. Desktop Chat controls and Ctrl+S are unchanged.
 
@@ -2403,7 +2492,7 @@ Unsupported actions are hidden. Menus close on outside tap or Escape and use
 - Hero metrics header: Working, Idle and Awaiting counts with large tabular-nums display. Counts share the row badge state and Working hold across poll updates. Sub-tasks rows count as Working; Finished, Error and Rate Limited rows count in none of these totals. Exited sessions leave the live list.
 - Search button at the top right filters the live session list by name, repository path, worktree path, branch, or agent type; closing search restores the full list
 - Waiting sessions appear first; the list preserves order within waiting, idle-agent, and shell groups. Session names keep their original casing, and busy state reads "Working".
-- The new-session sheet selects Claude Code, Codex, or Gemini, searches repositories, and opens the created agent session. Its close button and backdrop dismiss the sheet.
+- The new-session sheet selects Claude Code, Codex, or Antigravity, searches repositories, and opens the created agent session. Its close button and backdrop dismiss the sheet.
 - Question banners identify the session and repository; the AWAITING tile is the only awaiting total and opens the first waiting session.
 - Elevated session cards with agent icon, status badge, project/branch, relative time
 - Rich sub-rows per card: agent intent (crosshair icon) or last prompt (speech bubble), current task (gear icon) with inline progress bar, usage limit percentage
@@ -2445,7 +2534,7 @@ Unsupported actions are hidden. Menus close on outside tap or Escape and use
 - Slash menu overlay: the keybar `/` inserts at the composer selection through the same input path as typing; both sync to the PTY and show only detected agent menu entries with navigation. Surrounding draft text is preserved. Removed commands are hidden, and the close button dismisses the menu. Picking a command fills the input; submitting waits for the agent's Enter gap
 - Quick-action chips: Yes, No, y, n, Enter, Ctrl-C
 - **Mobile terminal queue:** CLI and Chat share the pending prompt list. An older host without the queue-read endpoint does not show an error when there is no pending count or accepted local enqueue. Other queue-read failures remain visible and retryable.
-- **TerminalKeybar:** 44 px tall, horizontally scrollable row of `/`, Ctrl, Tab, Esc, arrow and Enter keys above the main input, with no visible scrollbar. Ctrl opens a menu for Ctrl+C, Ctrl+B, Ctrl+D and Ctrl+Enter; Ctrl+C and Ctrl+D are danger-coloured. A choice sends once and closes the menu; an outside tap or Escape dismisses without sending. Ctrl+Enter follows the agent registry: CSI-u submits in Claude Code and inserts a newline in OpenCode; LF supplies the newline fallback for Codex, Goose, Grok and pi; CSI-u steers a busy turn in current ego. Uninstalled agents use documented newline fallbacks or conservative CSI-u; see `docs/evidence/ctrl-menu-1660/README.md`. When the agent is awaiting input without native choices or suggested actions, it adds Yes/No quick-reply buttons. Current suggested actions take priority over these generic confirmations without clearing the Input state. Tab and Up/Down still reach a waiting terminal picker when no parsed choices exist, without importing picker text into a local answer draft. The composer input and Send button also have 44 px touch targets. After the session ends, the keybar and composer are disabled and the stale status badge is hidden
+- **TerminalKeybar:** 44 px tall, horizontally scrollable row of `/`, Ctrl, Tab, Esc, arrow and Enter keys above the main input, with no visible scrollbar. Ctrl opens a menu for Ctrl+C, Ctrl+B, Ctrl+D and Ctrl+Enter; Ctrl+C and Ctrl+D are danger-coloured. A choice sends once and closes the menu; an outside tap or Escape dismisses without sending. Ctrl+Enter follows the agent registry: CSI-u submits in Claude Code and inserts a newline in OpenCode; LF supplies the newline fallback for Codex, Goose, Grok and pi; CSI-u steers a busy turn in current ego. Uninstalled agents use documented newline fallbacks or conservative CSI-u. When the agent is awaiting input without native choices or suggested actions, it adds Yes/No quick-reply buttons. Current suggested actions take priority over these generic confirmations without clearing the Input state. Tab and Up/Down still reach a waiting terminal picker when no parsed choices exist, without importing picker text into a local answer draft. The composer input and Send button also have 44 px touch targets. After the session ends, the keybar and composer are disabled and the stale status badge is hidden
 - **CLI command widget:** agent-specific quick commands (e.g., `/compact` for Claude Code and `/status` for Codex) accessible via expandable button
 - Text command input with 16px font (prevents iOS auto-zoom), `inputmode="text"`
 - **Offline retry queue:** `write_pty` calls that fail due to network disconnection are queued and retried when connectivity resumes
@@ -2484,9 +2573,11 @@ Unsupported actions are hidden. Menus close on outside tap or Escape and use
 - Mobile session and AI Chat composers accept camera photos and files from one
   picker. Binary files stream to `attachments/<session>/` under TUIC's data
   directory. Uploads never create repository files or edit `.git/info/exclude`.
-  Claude gets `--add-dir` and Gemini gets `--include-directories`. Gemini uses a
-  session-owned trusted-folders overlay that preserves existing trust decisions
-  and trusts only this upload directory; global Gemini settings stay unchanged.
+  Claude gets this one session folder in `permissions.additionalDirectories` of
+  the `--settings` document TUIC generates (file access only: no startup trust
+  dialog, no CLAUDE.md or commands loaded from it); a launch with its own
+  `--settings` or `--bare` gets no grant. agy gets `--add-dir`; TUIC writes no
+  trust configuration for agy.
   Codex and Grok need no extra flag. Ego PTY launches get `--read-only-dir` for
   this directory, including confined runs; no stored ego configuration changes.
 - Close, kill and process exit delete that session's uploads. Startup removes
@@ -2498,7 +2589,7 @@ Unsupported actions are hidden. Menus close on outside tap or Escape and use
   upload error asking for a new session. Absolute binary paths bypass shell
   shims; use TUIC's structured agent launch to receive its directory grant.
   Custom wrapper binaries keep their arguments without added harness grant flags.
-  A wrapper that calls Claude/Gemini/ego by name uses the inherited shell shim; an
+  A wrapper that calls Claude/agy/ego by name uses the inherited shell shim; an
   absolute harness hop must arrange its own read access. Disabling launch marker
   instructions does not disable the Claude directory grant.
   Typed ego commands receive the same read-only directory grant. Structured ego
@@ -2586,8 +2677,8 @@ TUICommander aggregates upstream MCP servers and exposes them through its own `/
 
 `agent action=send urgency=urgent` (`interrupt` is an alias) uses the same
 forced-steer flow as Chat Send now and Compose Steer. It sends Escape to a safe
-working Claude Code, Codex or ego, confirms idle within ten seconds, then submits
-the full message. Dialogs and drafts block input. Unsupported agents and timeouts
+working Claude Code or ego, confirms idle, then submits
+the full message. Dialogs and drafts block input. Codex, unsupported agents and timeouts
 stay inbox-only, never an ordinary queued notice. Receipts report
 `urgent_delivered`, `interrupt_delivered`, both failure reasons and `delivery_path`.
 Normal mail remains non-interrupting. Interrupted tools may leave partial work,
@@ -2600,6 +2691,7 @@ and their child processes may continue.
 - Tool routing: names containing `__` are routed to the upstream registry; all others handled natively
 
 ### 19.1.1 Lazy Tool Discovery (`collapse_tools`)
+- `batch` runs up to 32 tool calls of any tools, in order, in one request (`calls=[{tool,arguments},…]`). Each call passes the same gates as a separate call; results return in call order with an error count, and `stop_on_error=true` stops at the first failure. Listed in both the direct and the collapsed catalogue.
 - Native MCP switches in Settings use domain sections, with rare and conditional tools separate. Each tool retains its own saved switch and existing permission gates.
 - When `collapse_tools: true` (Settings > MCP > TUIC Tools > "Collapse tools"), the full tool list is replaced with 3 meta-tools: `search_tools`, `get_tool_schema`, `call_tool`
 - Grok sessions (`clientInfo.name` matching `grok-shell-*`) receive the same 3 meta-tools automatically because Grok rejects nested qualified names such as `tuicommander__upstream__tool`; this per-session compatibility mode leaves the global setting and other clients unchanged, and the bridge restores it after TUIC reconnects
@@ -2849,6 +2941,12 @@ and their child processes may continue.
   schedule, issue event or pull-request review starts a run or session, and the
   run ledger is not opened. Workflow runs started through the workflow API keep
   executing their steps. Without the flag, automations run as before
+- `--no-workflow-triggers` suppresses new local workflow source starts while
+  explicit assignments and existing runs continue; enabled by default without
+  the flag
+- `--factory-credentials-socket PATH` selects a private node lease broker for
+  ephemeral factory workflow credentials; native writes re-resolve per write
+  with no account-token fallback, while desktop accounts stay unchanged
 - `TUIC_PAIRING_TOKEN` is consumed once as the daemon session token and removed
   from the environment before child processes can inherit it
 
@@ -2982,8 +3080,8 @@ and their child processes may continue.
   desktop restart so Connect can rejoin the same daemon
 
 ### 24.3 Authentication
-- Both desktop and `tuic-remote` require credentials on protected TCP requests, including loopback and LAN. Origin/Host checks reject foreign websites and DNS rebinding before any handler. Local IPC retains its existing trust.
-- `tuic-remote` authenticates every TCP request: the headless build has no loopback bypass and `run_remote` forces `lan_auth_bypass` off, so an SSH tunnel does not make it local. `GET /health` is the only unauthenticated route
+- Loopback HTTP is credential-free by default on desktop and `tuic-remote`. Set `services.auth.require_local_auth=true` to require local credentials. Non-loopback clients still require authentication. Origin/Host checks and local IPC trust are unchanged.
+- `tuic-remote` keeps remote authentication; `run_remote` still forces the obsolete `lan_auth_bypass` off. Loopback follows `require_local_auth`, including SSH tunnels that terminate locally. `GET /health` remains public, on the desktop listener too, so a desktop with Remote Access is a valid Direct target
 - On connect, the backend trades the vault password for the daemon's session token (`GET /api/auth/session-token`, Basic Auth) — in Rust, so the password never reaches the WebView
 - The token is appended as `?token=` to HTTP, the terminal WebSocket and the `/events` SSE stream by the single helper `withRemoteToken` (`transportRuntime.ts`). A WS upgrade cannot set a header and `Access-Control-Allow-Origin: *` rules out credentialed cookies, so the query string is the only credential all three share
 - Held in memory only, never persisted: the daemon mints a new one on every restart, and a 401 from the status poll triggers one re-authentication
@@ -3064,7 +3162,7 @@ agent over the Agent Client Protocol (v1). No frontend surface yet.
 - The agent's questions back — permission and elicitation — parked so a person
   answers them without freezing the connection, and listed so a client that was
   not running when they were asked still finds them
-- ego's own extensions: `_ego/pause`, `_ego/resume`, `_ego/compact`, each gated
+- ego's own extensions: `_it.straus.ego/pause`, `_it.straus.ego/resume`, `_it.straus.ego/compact`, each gated
   on the version ego advertised
 
 ### 26.2 Where it is reachable
@@ -3074,14 +3172,8 @@ agent over the Agent Client Protocol (v1). No frontend surface yet.
 - The turn stream is a dedicated Channel on the desktop and a dedicated
   WebSocket in the browser; `/events` carries only the low-frequency
   `acp-notice` wake signal
-- Text sent during a running turn uses advertised ego v1 ACP steering and enters
-  the current query at the next provider request. Accepted steering is shown only
-  through ego’s user-message echo and is never resent. A not-busy response uses
-  the normal prompt path. Attachments, unavailable steering, and rejections
-  retain the shared queue.
-- Queued prompt submissions share one FIFO per ACP session across desktop and phone;
-  queued entries are visible and removable from either view, and active-turn
-  cancellation is shared. Queue snapshots and events omit image bytes.
+- **ACP v2 turns** (#3228-4000, #3230-e201): the client asks for protocol v2 and refuses a v1 agent. A turn ends only on ego's `state_update` `idle`; the prompt answer only names the inserted message. A message sent while a turn runs goes to ego at once (labelled **Steer**) and joins the running turn; there is no client-side queue. Every submission carries an idempotency key, and an explicit retry resends it so ego never inserts it twice. Active-turn cancellation is shared across desktop and phone.
+- **ACP v2 resume** (#3232-32c4): reopening a tab is `session/resume` with `replayFrom: start`; a replay cut short before `replay_complete` keeps what arrived and is marked incomplete; a fork's child is attached by replaying its history, not by a client-side copy.
 
 ### 26.3 Process authority
 The one binary this may launch is the `ego_executable` setting, read at each
@@ -3092,12 +3184,13 @@ The optional `ego_profile` setting selects one profile in ego's user
 configuration at ACP launch. Empty adds no `--profile` argument. TUIC sends no
 profile rules or allow/deny policy in `session/new`. A workspace's `.tuic.json`
 may select `ego_profile`; TUIC passes that name and the explicit machine selection
-as `_meta.ego.{profile,ceilingProfile}`. Ego owns restrictive composition of mode,
+as `_meta["it.straus.ego/{profile,ceilingProfile}"]`. Ego owns restrictive composition of mode,
 sandbox and perimeter. Its returned warnings appear as AI Chat warning notices.
 Missing machine selection or missing ego acknowledgement refuses attachment.
 
 ## 27. Terminal Progress
 
+- **Contextual replies:** Reply appears in the existing action row beside Open Progress. Open it to type below; Enter sends and Shift+Enter adds a line without changing the selected repository. Structured binary questions show Yes and No. Failed drafts remain, retries are deduplicated, and status distinguishes queued from delivered. The toast remains visible while editing or sending.
 - **Session-only popup mute:** select Mute on a completion popup, then Unmute in Terminal Progress to restore future popups. Existing and queued completion cards close, but journal entries, unread counts and blocked warning popups remain. Restart or browser reload restores popups; native notification settings do not change.
 
 - One append-only journal per project with each new entry attributed to its source PTY when known: entries are written once, then kept or deleted. No pause, clear, correction, revision, deduplication or Markdown export
@@ -3223,17 +3316,17 @@ The owning daemon executes pinned plan coordinator and Create Stories visits thr
 
 Terminal stream reconnect notices identify the session and show the transport’s current attempt (up to 10). A received grid frame or confirmed empty replay removes only that stream notice; socket opening alone does not. Exhausted retries leave a persistent failure notice.
 
-In rich mode, sessions idle for more than two hours fold into an expandable count. Backend activity timestamps determine age; busy sessions, awaiting input, unread output, selected rows and parents of visible children stay visible. Expanding preserves row order. Compact mode does not fold idle sessions.
+Sessions are never folded by idle age: every session row stays visible in its own order.
 
-Rich working agent rows reserve two clamped intent lines. Idle, awaiting-input and error rows stay on one line with status dots; their full intent, task or prompt remains in the tooltip. Compact rows keep their one-line layout.
+Rich working agent rows show their intent on at most two lines, with no reserved blank space when there is none. Idle, awaiting-input and error rows stay on one line with a state pill; their full intent, task or prompt remains in the tooltip. Compact rows keep their one-line layout.
 
-Rich navigation keeps compact typography and padding. Branch identity and facts share one line, with names truncated and full PR/lifecycle facts in tooltips. Repository metadata disappears when PR and worktree counts are both zero. Header controls use compact sizing to protect repo names. Returned subagents fold into an expandable count independently of running work.
+Rich navigation keeps compact typography and padding. Branch names show in full and wrap; facts share the name line when they fit and move to a right-aligned second line otherwise. Repository metadata disappears when PR and worktree counts are both zero. Header controls use compact sizing to protect repo names. Returned subagents fold into an expandable count. Interrupted subagents are labeled **Interrupted** and do not count as returned.
 
 In rich mode, ungrouped repositories with open terminals appear first, followed by an Idle section. Manual order is preserved inside each section. Idle headers start on one line; disclosure reveals their branches without changing activity or saved order. Headers count agents in the backend working state, independently of open-terminal membership.
 
 Rich active/idle sections also apply independently inside each existing repository group. Group membership and group ordering remain intact; active-only filtering hides idle-only groups and empty Idle headings.
 
-Rich merged linked worktrees with no sessions and verified lifecycle facts use a one-line summary: Merged, N uncommitted, Clean up. Live, unmerged, or unknown worktrees retain full rows. Clean up enters the existing lifecycle preflight and confirmation workflow; cancellation preserves the worktree.
+Rich merged linked worktrees with no sessions and verified lifecycle facts use a one-line summary: name, dirty badge and a Merged pill. Live, unmerged, or unknown worktrees retain full rows. Where removal is available, the Merged pill turns into Clean on hover or focus in either layout. Clean enters the existing lifecycle preflight and confirmation workflow; cancellation preserves the worktree. Branches show **⎇**; merged branches show a purple **⌥**; the main checkout shows **✳**. A lock in the Merged pill marks a worktree that cleanup must keep (dirty files, unsafe removal or a sweep refusal); the tooltip gives the reason. Done subagents fold into **› N done**. Repository header counts (working, needs you) are small chips.
 
 Rich parent terminal rows show N agents in each other repository containing live children. Clicking reveals the child group, repository and workspace, then selects a child through existing terminal navigation. Session placement and same-branch nesting stay intact; closed children disappear from summaries.
 
@@ -3525,7 +3618,7 @@ App settings share bundled font and IDE option metadata between Rust and the UI.
 
 Internal voice settings refresh resolves devices, model state, installed voices and language-filtered Edge voices through existing owners. Describe is cache-only; typed asset actions retain existing owner validation and runtime effects. Public settings transport cutover remains separate.
 
-AI Chat replies use plain chat prose without the terminal answer rail. Literal Markdown blockquotes keep their normal quote style.
+AI Chat replies use plain chat prose without the Terminal Chat answer rail. Inline answer markers in assistant prose are hidden in the rendered reply and omitted from message copy; code and Markdown blockquotes keep literal markers.
 
 AI Chat can pin repository context per conversation. A separate composer control shows Pinned repository or Follow repository and the configured repository name color; draft parking stays independent.
 
@@ -3636,7 +3729,7 @@ GitHub access diagnostics group exact API messages by account and owner, disting
 GitHub Settings Refresh status releases NOT_FOUND retry delays for all accounts;
 ordinary diagnostics reads do not alter the retry cache (#2133-9213).
 
-Detached checkout visibility: the sidebar shows directory name, short HEAD SHA and detached state in non-selectable rows, with a header count when folded. Discovery preserves newline paths and distinguishes the configured archive pool from unrelated `__archived` folders.
+Detached checkout visibility: the sidebar shows directory name, short HEAD SHA and detached state in non-selectable rows, with a header count when folded. Row actions reattach the checkout to a new branch or remove it; removal of a commit that no ref contains asks to save it in a branch or remove anyway (`resolve_detached_worktree_cmd`). Discovery preserves newline paths and distinguishes the configured archive pool from unrelated `__archived` folders.
 
 ### Mobile session usage (#2150-4e0c)
 
@@ -3661,8 +3754,11 @@ Native story notes: the shared project-scoped story service appends immutable co
 
 ## AI Chat slash commands
 
-Local **Sending…** receipts show submitted text and attachments before the ACP
-receipt. Backend queue, active-turn, or settlement evidence clears each receipt.
+Desktop and mobile AI Chat show pending submissions as muted bubbles with inline
+**Sending…**. Only a journal outcome with the matching submission key confirms or
+refuses the bubble. The committed message ID reconciles the confirmed bubble with
+its transcript entry. If no matching result arrives within 30 seconds after
+dispatch, Chat shows **Delivery not confirmed** with a local dismiss action.
 Failed submissions retain their payload for explicit retry without changing newer
 drafts. These local receipts have no cancel or recall action. Agent-advertised
 slash offers stay available when no active host handler owns the same name.
@@ -3707,7 +3803,7 @@ plans and the story mutation API are unchanged. See the native stories guide.
 
 ## Archived worktree retention
 
-Opt-in global and per-repository retention in days (0/Off by default). Repository refresh removes only eligible recorded checkouts under `__archived/`, keeps dirty or unsafe archives with named status reasons, and retains commit recovery refs. No new timer or branch deletion. See [Worktrees](user-guide/worktrees.md#archived-worktree-retention).
+Opt-in global and per-repository retention in days (0/Off by default). Repository refresh removes only eligible recorded checkouts under `__archived/`, keeps dirty or unsafe archives with named status reasons, and retains commit recovery refs. Ignored build output (`target`, `node_modules`, `dist`, `build`, `.tmp` directories) does not keep an archive; any other ignored file does (#3239-3724). No new timer or branch deletion. See [Worktrees](user-guide/worktrees.md#archived-worktree-retention).
 
 ### Typed workflow commands (WF05)
 
@@ -3793,7 +3889,7 @@ The Plans and Stories toolbar pill shows active-plan, Ready and In progress coun
 
 Spoken prompts retain the conversation's pinned repository or the currently viewed worktree, just like typed prompts. Unpinning, switching repository or clearing the view updates the next spoken prompt's hint without changing the agent cwd.
 
-The Voice target picker includes attached AI Chat sessions, docked or detached. Speech uses the existing ACP prompt queue and caller-bound speech service. Switching targets or closing the bound chat releases the binding.
+The Voice target picker includes attached AI Chat sessions, docked or detached. Speech is sent as ordinary ACP prompts through the caller-bound speech service. Switching targets or closing the bound chat releases the binding.
 
 ### Native Windows agent hook availability
 
@@ -3811,9 +3907,15 @@ Run history offers **Inspect delivery and cost**: a committed snapshot and bound
 
 ### Waiting on you
 
-Plans and Stories lists the project's stories that wait for manual checks, its unanswered workflow questions and its unread reports under **Waiting on you**. An entry selects its story, opens Run history on the question's run, or opens the report in the main window. The activity bell notifies each item once in **WAITING ON YOU**; a refresh, a reseed or a restart does not notify it again, and the entry leaves the bell when the item is resolved. An unreadable source hides its items without clearing them. Activity Dashboard shows agent health only: failures, input delivery stalls and host-owned stalled flags.
+AI Chat suggested replies record one accepted choice across viewers of the active connection. Intervention requests open existing terminals or file previews and explicitly return control with Done or Skip.
 
-Fabbrica help requests, approvals and ask-state outside requests also appear under **Waiting on you** in every project and in the bell. TUIC reads them through the Fabbrica control MCP, added as the MCP upstream named `fabbrica` in Settings › MCP (OAuth, one owner consent). It polls every 30 s, and at once when that upstream changes state: `tasks_list`, then `help_list` for each active task, then `outside_requests_list`. An entry opens the Fabbrica console. Help requests and approvals are answered there; an outside request also has **Accept** and **Decline** in the section (`outside_request_answer`, once, then the list is read again); an answered item leaves the section and the bell on the next read. Without consent the section says **Connect Fabbrica**; when a read fails it says that Fabbrica state is unknown, and the bell keeps its Fabbrica entries.
+AI Chat requests open their exact card from **Needs you** or a phone notification and show the retained answer receipt once settled.
+
+On the phone, **Needs you** opens session questions and workflow approvals in their existing views and shows manual checks and Fabbrica items from the same attention snapshot as the sidebar. Use the full sidebar for PRs, reports, Active and Delivered, or to act on those read-only items.
+
+Stories that wait for manual checks, unanswered workflow questions and Fabbrica items are listed under **Needs you** in the sidebar **Agents** section (see Sidebar › Agents section); Plans and Stories no longer has its own strip. A manual check opens its story, a workflow question opens Run history on its run. The activity bell shows history and system alerts, not live waiting items. An unreadable source hides its items without clearing them, and the section says which source it could not read. Activity Dashboard shows agent health (failures, input delivery stalls and host-owned stalled flags) alongside background activity.
+
+Fabbrica help requests, approvals and ask-state outside requests also appear under **Needs you** and in the bell. TUIC reads them through the Fabbrica control MCP, added as the MCP upstream named `fabbrica` in Settings › MCP (OAuth, one owner consent). It polls every 30 s, and at once when that upstream changes state: `tasks_list`, then `help_list` for each active task, then `outside_requests_list`. An entry opens the Fabbrica console. Help requests and approvals are answered there; an outside request also has **Accept** and **Decline** in the section (`outside_request_answer`, once, then the list is read again); an answered item leaves the section and the bell on the next read. Without consent the section says **Connect Fabbrica**; when a read fails it says that Fabbrica state is unknown, and the bell keeps its Fabbrica entries.
 
 ### Portfolio delivery intake
 
@@ -3832,7 +3934,10 @@ Unread answers stay until acknowledged, expiry upkeep never drops them, digest r
 Automation definitions accept optional `close_on_finish` (default `false`) through
 MCP, HTTP, IPC and the editor. Confirmed completed runs close only their recorded
 session through the existing tab-close lifecycle. Failed, unknown and input-blocked
-runs stay open. This option does not remove worktrees, branches or sibling tabs.
+runs stay open. This option does not remove worktrees, branches or sibling tabs. A completed
+run whose session still parents a live managed child closes later, once the child
+exits, the agent is idle and no peer mail is unread; input after completion
+cancels that close.
 
 ## Automations timezone selection
 
@@ -3897,3 +4002,18 @@ Mediated model restart continuation reconciles owned tool effects, then sends th
 Review policy composition exposes a durable shared reviewer admission budget, source-bound role findings and native proposal dispositions through `native.review.bounded`, `native.correction.policy.assess` and the shared `correction_policy_region` action. Native independent review/current configured checks remain required. Accounting separates reviews, corrections, check attempts and proposals; exhaustion routes to the existing operator port. See [backend workflow policy composition](backend/workflows.md#retained-review-and-correction-policy-composition).
 
 - **Retained workflow operator decisions:** exact typed waits, human and proof-gated automatic closure, and frozen-scope release consent through existing native authorities. See [contract](backend/workflow-operator-decisions.md).
+
+Workflow runs are discoverable from a project run list, with live pinned-graph
+node states and a distinct approval wait state. Retained approvals use shared
+desktop/mobile dialogs with Markdown evidence, attention cards, a pending inbox
+count and mobile push, while existing sequence and revision fences select one answer.
+
+AI Chat is available from the desktop status bar and mobile Chat tab without enabling experimental features. Its setup checklist remains available before ego is configured.
+
+Workflow bindings support explicit, Owner-authored standing grants for named issue
+and PR actions in one repository. Other bindings retain per-effect approval.
+The PR-review template asks once with verification evidence; declining completes
+without publication. A matching `pr.review` grant makes this gate unattended.
+Inbox approval has declined and author-timed expired routes; native restart
+rebinding preserves caller authority and scoped role reports. See
+[workflow contracts](backend/workflows.md#binding-standing-grants-and-question-routes).

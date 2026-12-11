@@ -13,7 +13,6 @@ describe("uiStore sidebar density launch reset versus runtime sync", () => {
 		vi.resetModules();
 		localStorage.clear();
 		mockInvoke.mockReset().mockImplementation(async (cmd: string) => (cmd === "load_ui_prefs" ? saved : undefined));
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		const { settingsRefresh } = await import("../../services/settingsRefresh");
 		vi.spyOn(settingsRefresh, "register").mockImplementation((reader) => {
 			if (reader.section === "preferences") apply = reader.apply as (value: unknown) => void;
@@ -62,7 +61,6 @@ describe("uiStore sidebar density launch reset versus runtime sync", () => {
 			.mockImplementation(async (cmd: string) =>
 				cmd === "load_ui_prefs" ? { sidebar_density: "harness" } : undefined,
 			);
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		store = (await import("../../stores/ui")).uiStore;
 		await store.hydrate();
 		expect(store.state.sidebarDensityMode).toBe("rich");

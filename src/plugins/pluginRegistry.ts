@@ -1,5 +1,7 @@
+import { createEffect, createRoot, on } from "solid-js";
 import { urlResolverRegistry } from "../components/CommandPalette/urlPaste";
 import type { ReviewThreadsPage } from "../components/PrDiffTab/reviewThreads";
+import backendContract from "../data/backend-contract.json";
 import { startWork } from "../hooks/git/startWork";
 import { invoke, listen } from "../invoke";
 import { activityStore } from "../stores/activityStore";
@@ -18,6 +20,8 @@ import { sidebarPluginStore } from "../stores/sidebarPluginStore";
 import { statusBarTicker } from "../stores/statusBarTicker";
 import { terminalsStore } from "../stores/terminals";
 import { workItemLinksStore } from "../stores/workItemLinks";
+import { owningConnectionFor, subscribeEvents } from "../transport";
+import { getRemoteBaseUrl } from "../transportRuntime";
 import type { WorkItemRef } from "../types/work-items.gen";
 import type { GitRemote } from "../types/workItemLinks";
 import { randomId, randomUuid } from "../utils/randomId";
@@ -26,6 +30,7 @@ import { getShellFamily, sendCommand } from "../utils/sendCommand";
 import { dashboardRegistry } from "./dashboardRegistry";
 import { fileIconRegistry } from "./fileIconRegistry";
 import { filePreviewRegistry } from "./filePreviewRegistry";
+import { withFreshness } from "./freshness";
 import { markdownProviderRegistry } from "./markdownProviderRegistry";
 import { guardPluginAsyncCallback, guardPluginCallback, guardPluginPredicate } from "./pluginCallbackGuard";
 import type {
@@ -49,6 +54,7 @@ import type {
 	RepoSettingsSnapshot,
 	RepoSnapshot,
 	StateChangeEvent,
+	StoryCountSnapshot,
 	TerminalAction,
 	TerminalStateSnapshot,
 	TuiPlugin,
@@ -497,9 +503,65 @@ function createPluginRegistry() {
 					shellState: terminal.shellState,
 					agentType: terminal.agentType,
 					agentActive: terminal.agentType !== null,
-					awaitingInput: terminal.awaitingInput,
+					awaitingInput:
+						terminal.sessionActivity === "question" || terminal.sessionActivity === "error"
+							? terminal.sessionActivity
+							: null,
 					repoPath,
 				};
+			},
+
+			async getStoryCount(repoPath: string): Promise<StoryCountSnapshot> {
+				requireCapability(pluginId, capabilities, "stories:read");
+				if (!repositoriesStore.get(repoPath)) throw new Error("Story count requires a registered repository");
+				const reply = await invoke<{ type: string; value: StoryCountSnapshot }>("story_action_command", {
+					project: repoPath,
+					action: { action: "open_story_count" },
+				});
+				if (reply.type !== "open_story_count") throw new Error("Unexpected story count reply");
+				return reply.value;
+			},
+
+			async watchStoryCount(repoPath: string, callback: () => void): Promise<Disposable> {
+				requireCapability(pluginId, capabilities, "stories:read");
+				if (!repositoriesStore.get(repoPath)) throw new Error("Story count requires a registered repository");
+				let disposed = false;
+				const cleanups: Array<() => void> = [];
+				const disposable = track({
+					dispose() {
+						disposed = true;
+						for (const cleanup of cleanups) cleanup();
+					},
+				});
+				const guarded = guardPluginCallback(pluginId, "story count invalidation", callback);
+				const notify = () => {
+					if (!disposed && isActive()) guarded();
+				};
+				try {
+					const owner = owningConnectionFor("story_action_command", { project: repoPath });
+					const baseUrl = owner ? getRemoteBaseUrl(owner) : undefined;
+					if (owner && !baseUrl) throw new Error("Story backend is disconnected");
+					const stop = await subscribeEvents(
+						{
+							"stories-changed": notify,
+							"boss-attention-changed": notify,
+							"workflow-run-changed": notify,
+						},
+						{ baseUrl, onResync: notify },
+					);
+					if (disposed) stop();
+					else {
+						cleanups.push(stop);
+						createRoot((dispose) => {
+							cleanups.push(dispose);
+							createEffect(on(() => repositoriesStore.getRevision(repoPath), notify, { defer: true }));
+						});
+					}
+					return disposable;
+				} catch (error) {
+					disposable.dispose();
+					throw error;
+				}
 			},
 
 			onStateChange(callback: (event: StateChangeEvent) => void): Disposable {
@@ -797,7 +859,7 @@ function createPluginRegistry() {
 				// Keyed on the watch, not the plugin: a plugin with K watches used to
 				// get every change delivered to all K callbacks, and each one had no
 				// way to tell whose path it was.
-				const eventName = `plugin-fs-change-${watchId}`;
+				const eventName = `${backendContract.pluginFsChangePrefix}${watchId}`;
 				const unlisten = await listen<FsChangeEvent[]>(eventName, (event) => {
 					try {
 						callback(event.payload);
@@ -911,9 +973,11 @@ function createPluginRegistry() {
 					const response = await invoke<HttpResponse>("plugin_http_fetch", {
 						url,
 						method: options?.method ?? null,
-						headers: options?.headers ?? null,
+						headers: withFreshness(options),
 						body: options?.body ?? null,
 						account: options?.account ?? null,
+						timeoutMs: options?.timeoutMs ?? null,
+						maxResponseBytes: options?.maxResponseBytes ?? null,
 						pluginId,
 						requestId,
 					});
@@ -1016,7 +1080,8 @@ function createPluginRegistry() {
 						try {
 							d.dispose();
 						} catch {
-							/* cleanup best-effort */
+							// Continue disposing the remaining resources. A failed disposer
+							// has already been removed from the list and is not retried.
 						}
 					}
 				},

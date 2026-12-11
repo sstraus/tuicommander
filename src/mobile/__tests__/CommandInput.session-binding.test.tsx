@@ -5,6 +5,7 @@ import { CommandInput } from "../components/CommandInput";
 import type { ChoicePrompt } from "../useSessions";
 
 vi.mock("../../transport", () => ({
+	subscribeEvents: vi.fn(async () => () => {}),
 	buildHttpUrl: (path: string) => `http://localhost${path}`,
 	rpc: vi.fn(() => Promise.resolve(undefined)),
 	HttpRpcError: class extends Error {},

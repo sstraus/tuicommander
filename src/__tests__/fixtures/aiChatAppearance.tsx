@@ -12,7 +12,6 @@ const [busy, setBusy] = createSignal(true);
 const chat = {
 	sessionId: () => "appearance-fixture",
 	busy,
-	queuedPrompts: () => [],
 	configOptions: () => [],
 	send: async () => {},
 	cancel: async () => {},

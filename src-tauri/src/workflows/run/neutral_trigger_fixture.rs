@@ -33,6 +33,7 @@ pub(super) fn fixture() -> Fixture {
         catalog.register(descriptor.clone()).unwrap();
     }
     let draft = TriggerBindingDraft {
+        standing_grant: None,
         id: "binding-a".into(),
         publication: run.run.request.publication.clone(),
         source: TriggerSource::Github,
@@ -159,6 +160,9 @@ pub(super) fn pr_event(generation: &str, head: char) -> TriggerEvent {
     event
         .values
         .insert("base".into(), serde_json::json!("f".repeat(40)));
+    event
+        .values
+        .insert("base_ref".into(), serde_json::json!("main"));
     event.generation = generation.into();
     event
 }
@@ -170,8 +174,7 @@ pub(crate) fn install_github_issue_binding(repository: &str) -> tempfile::TempDi
     let mut draft = f.draft.clone();
     draft.resource_prefix = format!("github:{repository}/");
     f.enable_without_baseline(draft, 0);
-    let target =
-        rusqlite::Connection::open(crate::config::config_dir().join("workflows.sqlite3")).unwrap();
+    let target = crate::db::open(&crate::db::path(crate::db::TUIC_DB)).unwrap();
     target
         .execute(
             "ATTACH DATABASE ?1 AS fixture",

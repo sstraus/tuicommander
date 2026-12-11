@@ -23,8 +23,8 @@ impl IssueServices for ChildOwner {
         _: &'a EffectKey,
         _: &'a super::native_issue_read::IssueReadReceipt,
         _: &'a IssueProfile,
-    ) -> IssueFuture<'a, ScopedTriage> {
-        Box::pin(async { Err("no triage in child lifecycle scenario".into()) })
+    ) -> TriageFuture<'a> {
+        Box::pin(async { Err(String::from("no triage in child lifecycle scenario").into()) })
     }
     fn handoff<'a>(
         &'a self,
@@ -107,7 +107,7 @@ async fn native_issue_child_observe_and_cancel_keep_original_identity_without_di
         observes: AtomicUsize::new(0),
         cancels: AtomicUsize::new(0),
     });
-    f.host.install_issue_services(owner.clone());
+    super::native_host::issue_fixture::install(&f.host, owner.clone());
     let observed = f.host.reconcile(effect.clone()).await.unwrap();
     assert!(observed.stopped);
     let output = match observed.outcome {
@@ -125,12 +125,15 @@ async fn native_issue_child_observe_and_cancel_keep_original_identity_without_di
     assert_eq!(owner.cancels.load(Ordering::SeqCst), 1);
     let mut replaced = owner.receipt.clone();
     replaced.child = "replacement-child".into();
-    f.host.install_issue_services(Arc::new(ChildOwner {
-        receipt: replaced,
-        starts: AtomicUsize::new(0),
-        observes: AtomicUsize::new(0),
-        cancels: AtomicUsize::new(0),
-    }));
+    super::native_host::issue_fixture::install(
+        &f.host,
+        Arc::new(ChildOwner {
+            receipt: replaced,
+            starts: AtomicUsize::new(0),
+            observes: AtomicUsize::new(0),
+            cancels: AtomicUsize::new(0),
+        }),
+    );
     assert!(matches!(
         f.host.reconcile(effect).await.unwrap().outcome,
         EffectOutcome::Uncertain { .. }

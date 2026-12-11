@@ -1,0 +1,17 @@
+/* An 8px hit area drawn as the 1px pane border; the accent shows only while it is grabbed. */
+.resizer {
+  flex: none;
+  width: 8px;
+  z-index: 1;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  background: linear-gradient(var(--border), var(--border)) center / 1px 100% no-repeat;
+}
+
+.resizer:hover,
+.resizer:focus-visible,
+.resizer:active {
+  background: linear-gradient(var(--accent), var(--accent)) center / 2px 100% no-repeat;
+  outline: none;
+}

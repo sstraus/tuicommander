@@ -16,6 +16,5 @@ export interface ThemeProposal {
 	colors?: Record<string, string>;
 }
 
-// The 2026-09-22 review was applied to the shipped themes; its state before
-// the edits is kept in docs/design/theme-gallery-2026-09-22/.
+// The 2026-09-22 review was applied to the shipped themes.
 export const THEME_PROPOSALS: Record<string, ThemeProposal> = {};

@@ -1,9 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { testInScope } from "../helpers/store";
 
-const mockInvoke = vi.fn().mockResolvedValue(undefined);
-vi.mock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
-
 describe("mdTabsStore", () => {
 	let store: typeof import("../../stores/mdTabs").mdTabsStore;
 	let uiStore: typeof import("../../stores/ui").uiStore;
@@ -12,8 +9,6 @@ describe("mdTabsStore", () => {
 
 	beforeEach(async () => {
 		vi.resetModules();
-		mockInvoke.mockReset().mockResolvedValue(undefined);
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		const mdTabsMod = await import("../../stores/mdTabs");
 		store = mdTabsMod.mdTabsStore;
 		resolveRepoForCwd = mdTabsMod.resolveRepoForCwd;

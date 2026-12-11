@@ -25,9 +25,6 @@ vi.mock("../../hooks/usePty", () => ({
 	usePty: () => ({ sendCommand: (...args: unknown[]) => sendCommand(...args) }),
 }));
 vi.mock("../../utils/agentSession", () => ({ prepareAgentLaunchCommand: async (cmd: string) => cmd }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() },
-}));
 
 import { AGENT_COMPOSER_TIMEOUT_MS, createStartWork } from "../../hooks/git/startWork";
 
@@ -36,7 +33,13 @@ function deps() {
 		listBaseRefOptions: async () => [{ name: "main", is_default: true }],
 		createWorktree: async () => ({ status: "ok" as const, workspace_id: "ws", branch: "feat/x", path: "/wt/x" }),
 		setupNewWorktree: async () => {
-			setTerms("t1", { sessionId: "s1", pendingInitCommand: null, agentLaunchCommand: "claude", shellState: "busy" });
+			setTerms("t1", {
+				sessionId: "s1",
+				pendingInitCommand: null,
+				agentLaunchCommand: "claude",
+				shellState: "busy",
+				sessionActivity: "busy",
+			});
 		},
 		setStatusInfo: vi.fn(),
 		creatingWorktreeRepos: () => new Set<string>(),
@@ -62,7 +65,12 @@ describe("start work delivery when the agent never reaches its composer (critic 
 			agentType: "claude",
 			delivery: "submit",
 		});
-		setTerms("t1", { shellState: "idle", agentState: "awaiting_input", awaitingInput: true });
+		setTerms("t1", {
+			shellState: "idle",
+			agentState: "awaiting_input",
+			awaitingInput: true,
+			sessionActivity: "question",
+		});
 
 		await vi.advanceTimersByTimeAsync(AGENT_COMPOSER_TIMEOUT_MS + 1_000);
 

@@ -154,10 +154,15 @@ visibility does not grant cleanup permission. Outside temporary roots, a missing
 checkout directory remains eligible for registration cleanup. Detached checkouts
 without that branch protection retain the dirty-file, operation and live-session
 checks. Clean, reachable checkouts without live sessions are removed silently;
-other candidates require review in Ask mode. Choosing **Keep** holds until the
-checkout fingerprint changes. An agent can answer an open review through MCP
+other candidates require review in Ask mode. Choosing **Keep** snoozes the review
+for 24 hours in the same app or browser profile, including after restart. A
+changed checkout fingerprint can trigger an earlier review. If the checkout
+becomes safe for automatic cleanup, the snooze does not block it. An agent can answer an open review through MCP
 `repo action=orphan_cleanup_answer path=<repo> decision=remove|keep`; the backend
-checks removal again. A confirmed dirty checkout is removed only when its reviewed fingerprint still matches. The fingerprint includes collapsed ignored path names, but does not detect edits within an already-dirty file or new entries inside an already-ignored directory. The final check and Git removal are not atomic. Dirty orphan removal is available only through the desktop confirmation path. A failed removal shows its error and is not offered again until the fingerprint changes or the app restarts.
+checks removal again. **Keep** applies to all checkouts in the review or none of them. If a checkout moved or was replaced, refresh the repository and review the current checkouts again. A confirmed dirty checkout is removed only when its reviewed fingerprint still matches. The fingerprint includes collapsed ignored path names, but does not detect edits within an already-dirty file or new entries inside an already-ignored directory. The final check and Git removal are not atomic. Dirty orphan removal is available only through the desktop confirmation path. A failed removal shows its error and is not offered again until the fingerprint changes or the app restarts. If no Git reference protects the detached HEAD commit, the review explains why removal is blocked and asks you to create a branch or tag for that commit before retrying. It still reports local changes: a ref protects the commit, not uncommitted changes. Save those separately before removing the checkout.
+
+If an orphan Keep fails, the status line shows the error. Refresh the
+repository to review the current checkouts and try again.
 
 The scan runs during repository refresh, not on a dedicated orphan timer. It
 runs at startup and after repository operations or `repo-changed` events. Event
@@ -180,7 +185,9 @@ Right-click a worktree branch → **Merge & Archive** to:
    - **Delete**: Removes the worktree and branch entirely. Anything not committed is gone
    - **Ask**: Merge succeeds, then you choose what to do
 
-The merge uses `--no-edit` for a clean fast-forward or merge commit. If conflicts are detected, TUICommander attempts `git merge --abort` and leaves the worktree intact. If that abort fails, the error message tells you the repository may still be conflicted and includes the manual abort command. For this explicit UI request, TUICommander allows a merge commit when histories diverge: it passes `--no-ff` when `merge.ff` is false, otherwise `--ff`. This policy overrides fast-forward flags in `branch.<name>.mergeOptions`; Git still interprets the other options, including commit messages. TUICommander does not parse those options.
+If the branch has an open pull request, TUICommander asks GitHub to merge the reviewed head. If that merge fails, TUICommander keeps the worktree and does not retry with local Git.
+
+A local merge uses `--no-edit` for a clean fast-forward or merge commit. If conflicts are detected, TUICommander attempts `git merge --abort` and leaves the worktree intact. If that abort fails, the error message tells you the repository may still be conflicted and includes the manual abort command. For this explicit UI request, TUICommander allows a merge commit when histories diverge: it passes `--no-ff` when `merge.ff` is false, otherwise `--ff`. This policy overrides fast-forward flags in `branch.<name>.mergeOptions`; Git still interprets the other options, including commit messages. TUICommander does not parse those options.
 
 ### Uncommitted work in the worktree
 
@@ -199,13 +206,15 @@ deletion; incomplete or uncertain changes remain protected. If a branch reflog
 is empty or absent, its origin is unknown. The repository still loads, but that
 branch has no merge proof and safe branch deletion is refused.
 
-The automatic sweep never asks. It archives only a branch whose own commits are merged, when the worktree is clean and has no live sessions. An empty start commit is not proof of a merge: a fresh agent worktree stays available even before its session starts. Content comparisons require changes from the branch point; actual ancestry or a verified merged PR can still prove integration. The sweep keeps other worktrees and names the reason in the status line.
+The automatic sweep never asks. It archives only a branch whose own commits are merged, when the worktree is clean and has no live sessions. An empty start commit is not proof of a merge: a fresh agent worktree stays available even before its session starts. Content comparisons require changes from the branch point; actual ancestry or a verified merged PR can still prove integration. The sweep keeps other worktrees and names the reason in the status line. If an automatic archive attempt still fails after retrying, the Merged badge's tooltip shows why. This is not a manual Keep: the temporary reason expires and is not saved across backend restarts.
 
 Removing a worktree without force also refuses uncommitted changes when the
 branch will be kept, including changes inside submodules. It stops if a Git operation is in progress. If an archive
 script adds a commit after the removal check, the worktree can be removed, but
 the branch stays and the result warns that the branch changed.
 The confirmation lists submodule commits absent from remote-tracking branches.
+A worktree clones each submodule from the main checkout, so a commit on any
+branch or remote-tracking branch of that submodule in the main checkout is not listed.
 A changed checkout status, HEAD, or submodule ref after force confirmation stops removal
 for a fresh review. The status check tracks which paths are dirty, not further
 edits to a path that was already dirty. Initialized submodule refs, stash entries,
@@ -251,11 +260,25 @@ Delete would lose or interrupt. Unknown state never counts as a pass.
 **Cancel**, **Delete**, and **Archive** remain visible. **Archive** moves the whole
 checkout into the archive pool and keeps its local branch and uncommitted changes.
 It does not merge unmerged commits. **Delete** removes the checkout and local branch;
-it is disabled unless every check passes. Submodule commits without a remote copy
-also block Delete. The backend repeats the checklist before deleting, so a stale
-dialog cannot authorize new dirty files, commits or sessions. The commit check uses
-actual containment in the default integration refs; a squash-equivalent branch can
-still have commits absent from those refs and must be archived instead.
+it requires a clean and integrated checkout with no unpushed submodule commits.
+Open terminals or agents trigger a warning, not a block. After you confirm,
+TUICommander closes only the reviewed sessions it can identify in that window.
+The backend rechecks before deleting and refuses if any session is still open.
+Suspended tabs still block Delete. The commit check
+passes when the commits are contained in the default integration refs (merge or
+fast-forward), or when a squash or rebase merge put their changes there with a
+content proof that branch deletion accepts. In the second case the check reads
+"All changes are in … (squash merge)" and Delete states that the original commits
+are not kept.
+
+When the commits are not proven integrated (for example a squash merge with review
+edits, a GitLab or Gitea merge, or a moved main), Delete stays off and the middle
+button becomes **Remove, keep branch**. It removes only the checkout folder: the
+local branch, its commits and any `refs/archive/` recovery ref stay, so nothing is
+lost. It needs no uncommitted changes (tracked or untracked), no open terminal,
+agent or suspended tab, and no unpushed submodule commits. The backend checks
+these again before it removes the folder. Branch deletion still needs integration
+proof (merge, patch equivalence, squash proof or a merged PR).
 Enter selects Archive; Escape cancels. Explicit keep-branch removal and missing
 checkout registration cleanup retain their separate removal confirmations.
 
@@ -321,6 +344,24 @@ Select multiple worktrees using the checkboxes (shown when more than one selecta
 - **Delete (N)** — Deletes all selected worktrees
 
 Use the **Select All** checkbox in the toolbar to toggle all non-main worktrees.
+
+### Archived worktrees
+
+**Show archived worktrees** lists every checkout under `__archived/` for the
+repositories in view, with its size, branch and `git status` lines. Ignored files
+show as `!!` lines. Ignored files that are not build output (for example
+`.env.local` or a local database) are also named on their own line, because the
+removal deletes them. Ignored paths that are unmodified copy-on-write clones are
+named on a separate line: they share every block with their source and hold no
+data of their own. Ignored paths that are byte for byte the same paths in the
+main checkout are named on a third line. A checkout that must stay
+shows its reason: uncommitted changes, a lock, an open terminal or agent, hidden
+index flags, or a detached commit on no ref. **Remove archived worktrees (N)** asks
+one confirmation with the total size, then removes the other checkouts without
+force. Branches, their commits and archive refs are kept; ignored files go with the
+folder. The result lists each path Git refused and why. The same action is
+available as `GET /worktrees/archived`, `POST /worktrees/archived/remove` and MCP
+`repo action=archived_list|archived_remove`.
 
 New worktrees share existing `stories`, `plans`, and `ideas` directories through symlinks only when the main checkout already ignores each store. TUICommander adds a root-anchored, symlink-compatible Git exclude when needed, so directory-only ignore patterns do not produce a dirty badge. An unignored store is not linked and produces a creation warning; its files remain visible to Git in the main checkout. Existing worktrees are not changed.
 
@@ -403,9 +444,9 @@ Bare repository metadata does not appear as a missing checkout. Linked checkouts
 
 Set **Archived worktree retention (days)** in Settings → Git & GitHub → Worktree Defaults, or override it in the repository Worktree page. `0` is **Off** and is the global default. An empty repository field inherits the global setting (or `.tuic.json` value). The stored field is `archive_retention_days`.
 
-Cleanup runs with the existing repository-refresh cleanup, even if automatic archive is off. It adds no timer. At N × 86400 elapsed seconds, a recorded archive becomes eligible. The archive operation writes Unix seconds, checkout path, branch and tip to `tuic-archive.json` in the checkout’s Git administration directory. Later writes and directory modification times do not reset this age. Existing archives without a valid record are kept, not assigned a guessed date.
+Cleanup runs on the backend cleanup clock, even if automatic archive is off. A UI refresh does not start it. At N × 86400 elapsed seconds, a recorded archive becomes eligible. The archive operation writes Unix seconds, checkout path, branch and tip to `tuic-archive.json` in the checkout’s Git administration directory. Later writes and directory modification times do not reset this age. Existing archives without a valid record are kept, not assigned a guessed date.
 
-Only registered, completed checkouts immediately inside `__archived/`, at their recorded path, can be deleted. Active checkouts outside this folder are never retention candidates. Locked archives, live sessions, changed tips, missing commit recovery refs, index flags that can hide local edits (`skip-worktree` or `assume-unchanged`), and failed Git safety checks are kept. A branch-tip archive ref does not recover uncommitted files: dirty archives are kept because Archive does not create a dirty-file recovery snapshot. Submodules can also cause Git to refuse removal. Cleanup does not force deletion and does not run the archive script again.
+Only registered, completed checkouts immediately inside `__archived/`, at their recorded path, can be deleted. Active checkouts outside this folder are never retention candidates. Locked archives, live sessions, changed tips, missing commit recovery refs, index flags that can hide local edits (`skip-worktree` or `assume-unchanged`), and failed Git safety checks are kept. Ignored build output does not keep an archive: it is regenerable and goes with the folder. Build output is every ignored path under a directory named `target`, `node_modules`, `dist`, `build` or `.tmp`, at any depth. An ignored file that is still an unmodified copy-on-write clone does not keep an archive either: worktree warming clones ignored directories (for example `.mdkb`), and an unchanged clone shares every block with its source, so the removal loses no data. TUICommander asks the filesystem, not a record: on macOS (APFS) the file must report zero private bytes, on Linux every extent must be marked shared. A clone changed in the archive, a compressed file, or any file on a filesystem that cannot answer counts as holding its own data. Such a file gets a second check: it does not keep the archive when the main checkout (the checkout that owns the Git common directory) holds a regular file at the same path with the same size and the same content. TUICommander compares the size first and reads the content only when the sizes match. A file that differs, a file the main checkout does not hold, a link in the main checkout, and every such file of a bare repository count as unique data. Any ignored file with unique data (for example `.env.local`, a local database or local configuration that differs from the main checkout) keeps the archive, and the status line names the first such path found. The check reads plain files first and stops at the first file that holds unique data. Measured 2026-11-29 on three warmed worktrees of this repository (51 or 52 ignored paths outside build output): 9 to 27 ms for all paths, against 124 to 555 ms for the `git status` call that lists them; a 1.5 GB directory of plain copies identical to the main checkout took 0.24 to 0.55 s with the files in the page cache. Links to the shared `stories`, `plans` and `ideas` stores do not count. Use **Remove archived worktrees** in the Worktree Manager to review and remove such an archive yourself. A branch-tip archive ref does not recover uncommitted files: dirty archives are kept because Archive does not create a dirty-file recovery snapshot. Submodules can also cause Git to refuse removal. Cleanup does not force deletion and does not run the archive script again.
 
 The status line names deleted archives and retained archives with their reasons. Removal also removes the corresponding Git worktree registration. `refs/archive/<branch>` (or its collision-safe SHA suffix) stays, so committed work remains recoverable with Git. If a parent archive ref blocks a nested branch name, a deterministic flat `refs/tuic-archive/<sha256>` fallback preserves that branch and tip instead. Retention never deletes local branches or archive refs.
 
@@ -416,7 +457,12 @@ The WF07 backend trial is disabled by default for each repository. Enable it onl
 ### Explicit bases in automation
 
 For MCP `repo action=worktree_create`, set `base_ref` to a commit, branch or tag.
+Pass `branch` with a short name for the task (for example `fix/<topic>`); without it, TUIC generates a random adjective-character name.
 Check the returned `base_commit` before using the checkout as test evidence.
 An invalid base fails without creating a branch or checkout. If the requested
 branch already exists at a different commit, choose another branch name; TUIC
 will not ignore the base or reset existing work.
+
+### Shared Keep and cleanup clock
+
+Keep is shared by every view connected to the same host and survives a restart. It holds the inspected checkout for 24 hours, unless its known fingerprint changes or you use **Reset Keep**. A Keep from PR cleanup also stops automatic merged-worktree archiving. If a worktree operation is already in progress, retry Keep or Reset Keep after it finishes. If the checkout moved, refresh before trying again. A client refresh does not start archive work. Desktop and headless hosts check watched repositories every minute; refused checkouts wait ten minutes before another inspection. Existing allocation-age, live-session, dirty-file and merge-proof checks still apply. Automatic archive also respects live terminal and agent sessions opened in the checkout by a standby host.

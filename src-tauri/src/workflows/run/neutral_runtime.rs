@@ -26,7 +26,7 @@ pub(crate) type ObservationFuture =
 #[serde(deny_unknown_fields)]
 pub(crate) struct NeutralInvocation {
     pub fence: NeutralAttemptFence,
-    pub publication: NeutralPublication,
+    pub publication: Arc<NeutralPublication>,
     pub descriptor: ActivityDescriptor,
     pub instance: ActivityInstance,
     pub inputs: BTreeMap<String, Value>,
@@ -38,6 +38,14 @@ pub(crate) struct NeutralInvocation {
 /// their own permission/resource invariants in addition to this ledger.
 pub(crate) trait NeutralHost: Send + Sync {
     fn context(&self, invocation: &NeutralInvocation) -> Result<Box<dyn HostContext>, String>;
+    fn context_for_execution(
+        &self,
+        root: &NeutralInvocation,
+        _invocation: &NeutralInvocation,
+        _snapshot: &NeutralExecution,
+    ) -> Result<Box<dyn HostContext>, String> {
+        self.context(root)
+    }
     fn registry(&self) -> HostRegistry<'_>;
     /// Authoring intent only. The returned value is never a dispatch permit.
     fn preview(&self, invocation: &NeutralInvocation) -> Result<EffectPreparation, String> {
@@ -78,8 +86,22 @@ pub(crate) trait NeutralHost: Send + Sync {
     fn forget_original(&self, _effect: &NeutralEffect) {}
     /// False while the host lacks the caller binding of this run, as after a
     /// restart: the run then waits for a resume instead of failing its next step.
+    fn rebind(&self, _store: &super::RunStore, _run: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn bound(&self, _run: &str) -> bool {
         true
+    }
+    /// Reobserve long-lived effects at this interval while retaining active observers.
+    fn reconciliation_interval_ms(&self) -> Option<i64> {
+        None
+    }
+    fn periodically_reconciles(&self, _effect: &NeutralEffect) -> bool {
+        false
+    }
+    /// A host-owned question may expire independently of the run deadline.
+    fn question_deadline_ms(&self, _effect: &NeutralEffect) -> Option<i64> {
+        None
     }
 }
 
@@ -92,7 +114,7 @@ pub(super) fn admitted(
     let registry = host.registry();
     let ancestors = snapshot.ancestor_invocations()?;
     let root = ancestors.first().unwrap_or(parent.unwrap_or(invocation));
-    let mut context = host.context(root)?;
+    let mut context = host.context_for_execution(root, invocation, snapshot)?;
     for parent in &ancestors {
         context = registry.subflow_context(context.as_ref(), &parent.descriptor, &parent.inputs)?;
     }
@@ -139,7 +161,7 @@ impl RuntimeOwner {
     ) -> Result<NeutralExecution, String> {
         let command_id = format!("effect:{}", content_digest(&command)?);
         loop {
-            let snapshot = self.store.neutral_execution(id)?;
+            let snapshot = self.store.neutral_projection(&self.store.connect()?, id)?;
             let command_id = match &command {
                 EffectCommand::Observe { key, .. } => {
                     let current = snapshot.effect(key)?.reruns;
@@ -165,20 +187,18 @@ impl RuntimeOwner {
                     command: command.clone(),
                 },
             ) {
-                Err(error) if error.contains("sequence changed") => continue,
+                Err(error)
+                    if crate::workflows::neutral_api::refusal::is_sequence_changed(&error) =>
+                {
+                    continue;
+                }
                 result => {
-                    if result.is_ok() {
-                        // Resource release can unblock a different run, while
-                        // approval/callback wakes its branch in the same owner.
-                        self.wake_neutral_actors();
-                        self.neutral_effect_updates.notify_waiters();
-                        if let (Ok(next), EffectCommand::Observe { key, .. }) = (&result, &command)
-                            && let Ok(effect) = next.effect(key)
-                            && effect.settled()
-                            && let Some(host) = self.neutral_host.lock().clone()
-                        {
-                            host.forget_original(effect);
-                        }
+                    if let (Ok(next), EffectCommand::Observe { key, .. }) = (&result, &command)
+                        && let Ok(effect) = next.effect(key)
+                        && effect.settled()
+                        && let Some(host) = self.neutral_host.lock().clone()
+                    {
+                        host.forget_original(effect);
                     }
                     return result;
                 }
@@ -188,7 +208,7 @@ impl RuntimeOwner {
 
     pub(super) fn drive_neutral_turn(&self, id: &str) -> Result<(NeutralExecution, bool), String> {
         for _ in 0..32 {
-            let snapshot = self.store.neutral_execution(id)?;
+            let snapshot = self.store.neutral_projection(&self.store.connect()?, id)?;
             if snapshot.status != NeutralStatus::Running {
                 return Ok((snapshot, false));
             }
@@ -200,7 +220,11 @@ impl RuntimeOwner {
             );
             let next = match result {
                 Ok(next) => next,
-                Err(error) if error.contains("sequence changed") => continue,
+                Err(error)
+                    if crate::workflows::neutral_api::refusal::is_sequence_changed(&error) =>
+                {
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             if next.sequence == snapshot.sequence {
@@ -208,7 +232,7 @@ impl RuntimeOwner {
             }
         }
         self.store
-            .neutral_execution(id)
+            .neutral_projection(&self.store.connect()?, id)
             .map(|snapshot| (snapshot, true))
     }
 
@@ -309,11 +333,11 @@ impl RuntimeOwner {
                 // and cannot prevent independent candidates from being examined.
                 Err(_) => continue,
             };
-            let (effect, sequence, newly_prepared) = if let Some(effect) = existing {
+            let (effect, sequence) = if let Some(effect) = existing {
                 if effect.key != prepared.key {
                     continue;
                 }
-                (effect.clone(), snapshot.sequence, false)
+                (effect.clone(), snapshot.sequence)
             } else {
                 let retained = match self.neutral_effect_command(
                     &snapshot.run.id,
@@ -326,10 +350,10 @@ impl RuntimeOwner {
                         return self.fail_neutral_preparation(snapshot, &attempt.fence, diagnostic);
                     }
                 };
-                if !prepared.approved() {
+                if retained.status != NeutralStatus::Running || !prepared.approved() {
                     return Ok(true);
                 }
-                (prepared, retained.sequence, true)
+                (prepared, retained.sequence)
             };
             // Current permission and current resolved resource/approval policy
             // are checked above on every dispatch, including resumed approval.
@@ -352,7 +376,7 @@ impl RuntimeOwner {
             } else {
                 format!("effect-dispatch:{}", effect.key.digest)
             };
-            let claimed = match self.neutral_command(
+            let claimed = self.neutral_command(
                 &snapshot.run.id,
                 &dispatch_id,
                 sequence,
@@ -361,24 +385,22 @@ impl RuntimeOwner {
                         key: effect.key.clone(),
                     },
                 },
-            ) {
-                Err(error) if error.contains("resource conflict") => {
-                    if newly_prepared {
-                        return Ok(true);
-                    }
-                    continue;
+            )?;
+            if claimed.effect(&effect.key)?.resource_wait.is_some() {
+                if claimed.sequence > snapshot.sequence {
+                    return Ok(true);
                 }
-                Err(error) => return Err(error),
-                Ok(claimed) => claimed,
-            };
+                continue;
+            }
             let effect = claimed.effect(&effect.key)?.clone();
             if !effect.dispatched {
                 // Expired approval settled this branch without adapter entry.
                 return Ok(true);
             }
             let call = format!("invoke:{}:{}", effect.reruns, effect.key.digest);
-            self.neutral_effect_calls.lock().insert(call.clone());
+            // Dispatch is durable, but a panicking host constructor has no observer.
             let future = host.invoke_effect(effect.clone());
+            self.neutral_effect_calls.lock().insert(call.clone());
             self.observe_neutral_future(
                 snapshot.run.id.clone(),
                 &effect,
@@ -401,14 +423,40 @@ impl RuntimeOwner {
     ) {
         let key = effect.key.clone();
         let generation = effect.reruns;
+        let remaining = if call.starts_with("cancel:") {
+            if super::native_agent::is_model(&effect.invocation.descriptor.handler.name) {
+                super::neutral_model_adapter::CANCEL_OBSERVATION_TIMEOUT
+            } else {
+                std::time::Duration::from_secs(5)
+            }
+        } else {
+            std::time::Duration::from_millis(self.store.current_neutral_execution(&run).map_or(
+                5_000,
+                |snapshot| {
+                    if snapshot.status == NeutralStatus::Running {
+                        snapshot.deadline_ms.saturating_sub(now_ms()).max(0) as u64
+                    } else {
+                        5_000
+                    }
+                },
+            ))
+        };
         let owner = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let observation = future.await.unwrap_or_else(|diagnostic| EffectObservation {
-                outcome: EffectOutcome::Uncertain { diagnostic },
-                stopped: false,
-            });
+        let mut tasks = self.neutral_effect_tasks.lock();
+        let task_call = call.clone();
+        let task = tokio::spawn(async move {
+            let observation = tokio::time::timeout(remaining, future)
+                .await
+                .map_err(|_| "neutral adapter exceeded its deadline".to_owned())
+                .and_then(|result| result)
+                .unwrap_or_else(|diagnostic| EffectObservation {
+                    outcome: EffectOutcome::Uncertain { diagnostic },
+                    stopped: false,
+                });
             if let Some(owner) = owner.upgrade() {
-                if let Err(error) = owner.neutral_effect_command_for_generation(
+                let worker = owner.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                if let Err(error) = worker.neutral_effect_command_for_generation(
                     &run,
                     EffectCommand::Observe {
                         key: key.clone(),
@@ -424,7 +472,7 @@ impl RuntimeOwner {
                         },
                         stopped: false,
                     };
-                    if let Err(error) = owner.neutral_effect_command_for_generation(
+                    if let Err(error) = worker.neutral_effect_command_for_generation(
                         &run,
                         EffectCommand::Observe {
                             key,
@@ -435,10 +483,18 @@ impl RuntimeOwner {
                         tracing::warn!(source = "workflows", %run, %error, "Neutral observation unavailable");
                     }
                 }
-                owner.neutral_effect_calls.lock().remove(&call);
+                worker.neutral_effect_calls.lock().remove(&call);
+                worker.neutral_effect_tasks.lock().remove(&call);
+                }).await;
+                if let Err(error) = result {
+                    tracing::warn!(source = "workflows", %error, "Neutral observation worker unavailable");
+                }
             }
             notify.notify_one();
         });
+        tasks.insert(task_call, task.abort_handle());
+        #[cfg(test)]
+        self.neutral_effect_observers.lock().push(task);
     }
 
     /// One new question revision on the effect: run again, or abandon.
@@ -470,12 +526,14 @@ impl RuntimeOwner {
         Ok(())
     }
 
-    /// A read-only script whose output is lost waits for an operator decision, as
+    /// A read-only effect whose result is lost waits for an operator decision, as
     /// an effect approval does: run the original again, or abandon the activity.
+    /// It asks once its own reconciliation settled, never during one.
     fn ask_script_rerun(&self, snapshot: &NeutralExecution) -> Result<bool, String> {
         if snapshot.status != NeutralStatus::Running {
             return Ok(false);
         }
+        let calls = self.neutral_effect_calls.lock().clone();
         let due = snapshot.effects.values().find(|effect| {
             effect.rerun_candidate()
                 && effect
@@ -483,14 +541,23 @@ impl RuntimeOwner {
                     .as_ref()
                     .is_none_or(|_| effect.answer.is_some())
                 && snapshot.effect_attempt_pending(&effect.key)
+                && !calls.iter().any(|call| call.ends_with(&effect.key.digest))
         });
         let Some(effect) = due else {
             return Ok(false);
         };
+        let id = &effect.invocation.descriptor.id;
+        let diagnostic = match effect.observation.as_ref().map(|o| &o.outcome) {
+            Some(EffectOutcome::Uncertain { diagnostic }) => diagnostic.as_str(),
+            _ => "result unknown",
+        };
         self.ask_operator(
             snapshot,
             effect,
-            "The script output was lost. Run the script again, or abandon the activity?".into(),
+            format!(
+                "The result of {}.{} (activation {}) was lost: {diagnostic}. Run it again, or abandon the activity?",
+                id.namespace, id.name, effect.key.fence.activation
+            ),
         )?;
         Ok(true)
     }
@@ -509,9 +576,9 @@ impl RuntimeOwner {
         for effect in snapshot
             .effects
             .values()
-            .filter(|effect| effect.dispatched && !effect.settled())
+            .filter(|effect| effect.dispatched && !effect.resources_released())
         {
-            if effect.invocation.descriptor.handler.name == super::native_issue_publication::HANDLER
+            if super::neutral_recovery::rule(&effect.invocation.descriptor).uncertainty_immutable
                 && matches!(
                     &effect.observation,
                     Some(EffectObservation {
@@ -532,7 +599,18 @@ impl RuntimeOwner {
             {
                 continue;
             }
+            let periodic = host.periodically_reconciles(effect);
             let ended = snapshot.status != NeutralStatus::Running;
+            if periodic
+                && !ended
+                && self
+                    .neutral_effect_calls
+                    .lock()
+                    .iter()
+                    .any(|call| call.ends_with(&effect.key.digest))
+            {
+                continue;
+            }
             if ended && !effect.cancel_started {
                 self.neutral_effect_command(
                     &snapshot.run.id,
@@ -540,11 +618,24 @@ impl RuntimeOwner {
                         key: effect.key.clone(),
                     },
                 )?;
+                {
+                    let mut tasks = self.neutral_effect_tasks.lock();
+                    let mut calls = self.neutral_effect_calls.lock();
+                    tasks.retain(|call, task| {
+                        if call.ends_with(&effect.key.digest) {
+                            task.abort();
+                            calls.remove(call);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
                 let call = format!("cancel:{}:{}", effect.reruns, effect.key.digest);
-                self.neutral_effect_calls.lock().insert(call.clone());
                 let mut effect = effect.clone();
                 effect.cancel_started = true;
                 let future = host.cancel(effect.clone());
+                self.neutral_effect_calls.lock().insert(call.clone());
                 self.observe_neutral_future(
                     snapshot.run.id.clone(),
                     &effect,
@@ -565,8 +656,8 @@ impl RuntimeOwner {
             if !seen.contains(&effect.key) {
                 seen.push(effect.key.clone());
                 let call = format!("reconcile:{}:{}", effect.reruns, effect.key.digest);
-                self.neutral_effect_calls.lock().insert(call.clone());
                 let future = host.reconcile(effect.clone());
+                self.neutral_effect_calls.lock().insert(call.clone());
                 self.observe_neutral_future(
                     snapshot.run.id.clone(),
                     effect,
@@ -581,97 +672,234 @@ impl RuntimeOwner {
     }
 }
 
+enum ActorTurn {
+    Continue,
+    Wait(Option<u64>),
+    Stop,
+}
+
+/// The whole database/reducer/effect-preparation turn stays off Tokio workers.
+fn actor_turn(
+    current: &Arc<RuntimeOwner>,
+    id: &str,
+    notify: &Arc<Notify>,
+    observed: &mut Vec<EffectKey>,
+    reconciliation_tick: &mut i64,
+) -> Result<ActorTurn, String> {
+    let (snapshot, yielded) = current.drive_neutral_turn(id)?;
+    let host = current.neutral_host.lock().clone();
+    if snapshot.status == NeutralStatus::Running {
+        if let Some(host) = &host
+            && let Err(error) = host.rebind(&current.store, id)
+        {
+            tracing::debug!(source="workflows", %id, %error, "Run awaits trusted binding");
+        }
+        if let Some(effect) = snapshot.effects.values().find(|effect| {
+            !effect.dispatched
+                && effect.answer.is_none()
+                && snapshot.effect_attempt_pending(&effect.key)
+                && host
+                    .as_ref()
+                    .and_then(|host| host.question_deadline_ms(effect))
+                    .is_some_and(|deadline| deadline <= now_ms())
+        }) {
+            current.neutral_effect_command(
+                id,
+                EffectCommand::ExpireQuestion {
+                    key: effect.key.clone(),
+                },
+            )?;
+            return Ok(ActorTurn::Continue);
+        }
+    }
+
+    if snapshot.status == NeutralStatus::Running && current.neutral_run_unbound(id) {
+        // Agent sessions may re-register after startup; never replace their ceiling.
+        return Ok(ActorTurn::Wait(Some(
+            (snapshot.deadline_ms.saturating_sub(now_ms()).max(0) as u64).min(1000),
+        )));
+    }
+    let now = now_ms();
+    let periodic = |effect: &NeutralEffect| {
+        host.as_ref()
+            .is_some_and(|host| host.periodically_reconciles(effect))
+    };
+    if now >= *reconciliation_tick {
+        observed.retain(|key| !snapshot.effect(key).is_ok_and(periodic));
+        *reconciliation_tick = host
+            .as_ref()
+            .and_then(|host| host.reconciliation_interval_ms())
+            .map_or(now, |interval| now.saturating_add(interval));
+    }
+    match current
+        .recover_neutral_effects(&snapshot, notify, observed)
+        .and_then(|acted| {
+            if acted {
+                Ok(true)
+            } else {
+                current.ask_script_rerun(&snapshot)
+            }
+        }) {
+        Ok(true) => return Ok(ActorTurn::Continue),
+        Err(error) => {
+            tracing::warn!(source = "workflows", %id, %error, "Neutral reconciliation unavailable")
+        }
+        Ok(false) => {}
+    }
+    if snapshot.status != NeutralStatus::Running {
+        if snapshot.effects.values().any(|effect| {
+            periodic(effect)
+                && current
+                    .neutral_effect_calls
+                    .lock()
+                    .iter()
+                    .any(|call| call.ends_with(&effect.key.digest))
+        }) {
+            return Ok(ActorTurn::Wait(None));
+        }
+        if let Some(host) = &host {
+            snapshot
+                .effects
+                .values()
+                .for_each(|effect| host.forget_original(effect));
+        }
+        // Retained claims survive actor exit and restart. A callback can settle
+        // them, but cannot reopen this graph.
+        return Ok(ActorTurn::Stop);
+    }
+    if yielded {
+        return Ok(ActorTurn::Continue);
+    }
+    match current.dispatch_neutral(&snapshot, notify) {
+        Ok(true) => {
+            let retained = current
+                .store
+                .neutral_projection(&current.store.connect()?, id)?;
+            for (_, attempt) in snapshot.pending_invocations() {
+                if let Some(effect) = retained.effect_for(&attempt.fence)
+                    && effect.dispatched
+                    && !observed.contains(&effect.key)
+                {
+                    observed.push(effect.key.clone());
+                }
+            }
+            return Ok(ActorTurn::Continue);
+        }
+        Err(error) if crate::workflows::neutral_api::refusal::is_sequence_changed(&error) => {
+            return Ok(ActorTurn::Continue);
+        }
+        Err(error) => tracing::warn!(source = "workflows", %id, %error, "Neutral dispatch failed"),
+        Ok(false) => {}
+    }
+    let mut due = snapshot
+        .wait_due_ms
+        .unwrap_or(snapshot.deadline_ms)
+        .min(snapshot.deadline_ms)
+        .min(
+            snapshot
+                .effects
+                .values()
+                .filter(|effect| {
+                    effect.answer.is_none()
+                        && !effect.dispatched
+                        && snapshot.effect_attempt_pending(&effect.key)
+                })
+                .filter_map(|effect| {
+                    host.as_ref()
+                        .and_then(|host| host.question_deadline_ms(effect))
+                })
+                .min()
+                .unwrap_or(snapshot.deadline_ms),
+        );
+    if snapshot
+        .effects
+        .values()
+        .any(|effect| periodic(effect) && effect.dispatched && !effect.resources_released())
+    {
+        due = due.min(*reconciliation_tick);
+    }
+    Ok(ActorTurn::Wait(Some(
+        due.saturating_sub(now_ms()).max(0) as u64
+    )))
+}
+
 pub(super) async fn actor(owner: Weak<RuntimeOwner>, id: &str, notify: &Arc<Notify>) {
     let mut observed = Vec::new();
+    let mut reconciliation_tick = 0;
+    let mut retry_ms = 100u64;
     loop {
         let Some(current) = owner.upgrade() else {
             return;
         };
-        let (snapshot, yielded) = match current.drive_neutral_turn(id) {
-            Ok(snapshot) => snapshot,
+        let retry = retry_ms;
+        let run_id = id.to_owned();
+        let mailbox = notify.clone();
+        let mut observations = std::mem::take(&mut observed);
+        let result = tokio::task::spawn_blocking(move || {
+            let turn = actor_turn(
+                &current,
+                &run_id,
+                &mailbox,
+                &mut observations,
+                &mut reconciliation_tick,
+            );
+            let retry = if turn.is_err() {
+                current
+                    .store
+                    .current_neutral_execution(&run_id)
+                    .ok()
+                    .map_or(retry, |snapshot| {
+                        let remaining = snapshot.deadline_ms.saturating_sub(now_ms());
+                        if remaining > 0 {
+                            retry.min(remaining as u64)
+                        } else {
+                            retry
+                        }
+                    })
+            } else {
+                retry
+            };
+            (turn, observations, reconciliation_tick, retry)
+        })
+        .await;
+        let turn = match result {
+            Ok((turn, observations, tick, retry)) => {
+                observed = observations;
+                reconciliation_tick = tick;
+                (turn, retry)
+            }
             Err(error) => {
-                tracing::warn!(source = "workflows", %id, %error, "Neutral history unavailable");
-                drop(current);
-                notify.notified().await;
+                tracing::warn!(source = "workflows", %id, %error, "Neutral actor worker failed; retrying turn");
+                // The worker lost its observations. Reconcile from the durable
+                // ledger instead of waiting indefinitely for an unrelated wake.
+                reconciliation_tick = 0;
+                tokio::select! {
+                    _ = notify.notified() => {},
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+                }
                 continue;
             }
         };
-        if snapshot.status == NeutralStatus::Running && current.neutral_run_unbound(id) {
-            // Caller provenance is volatile and a restart drops it. A resume
-            // (the same start request) rebinds it and wakes this actor; until
-            // then nothing is admitted, reconciled or failed.
-            drop(current);
-            notify.notified().await;
-            continue;
+        let (turn, retry) = turn;
+        if turn.is_ok() {
+            retry_ms = 100;
         }
-        match current
-            .recover_neutral_effects(&snapshot, notify, &mut observed)
-            .and_then(|acted| {
-                if acted {
-                    Ok(true)
-                } else {
-                    current.ask_script_rerun(&snapshot)
-                }
-            }) {
-            Ok(true) => {
-                tokio::task::yield_now().await;
-                continue;
-            }
+        match turn {
+            Ok(ActorTurn::Stop) => return,
+            Ok(ActorTurn::Continue) => tokio::task::yield_now().await,
+            Ok(ActorTurn::Wait(Some(remaining))) => tokio::select! {
+                _ = notify.notified() => {},
+                _ = tokio::time::sleep(std::time::Duration::from_millis(remaining)) => {},
+            },
+            Ok(ActorTurn::Wait(None)) => notify.notified().await,
             Err(error) => {
-                tracing::warn!(source = "workflows", %id, %error, "Neutral reconciliation unavailable");
-            }
-            _ => {}
-        }
-        if snapshot.status != NeutralStatus::Running {
-            if let Some(host) = current.neutral_host.lock().clone() {
-                snapshot
-                    .effects
-                    .values()
-                    .for_each(|effect| host.forget_original(effect));
-            }
-            // Retained claims survive actor exit and restart. A later callback
-            // may settle them but can never reopen this graph.
-            return;
-        }
-        if yielded {
-            tokio::task::yield_now().await;
-            continue;
-        }
-        match current.dispatch_neutral(&snapshot, notify) {
-            Ok(true) => {
-                match current.store.neutral_execution(id) {
-                    Ok(retained) => {
-                        for (_, attempt) in snapshot.pending_invocations() {
-                            if let Some(effect) = retained.effect_for(&attempt.fence)
-                                && effect.dispatched
-                                && !observed.contains(&effect.key)
-                            {
-                                observed.push(effect.key.clone());
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(source = "workflows", %id, %error, "Neutral dispatch observation unavailable")
-                    }
+                tracing::warn!(source = "workflows", %id, %error, "Neutral actor turn unavailable");
+                tokio::select! {
+                    _ = notify.notified() => {},
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(retry)) => {},
                 }
-                tokio::task::yield_now().await;
-                continue;
+                retry_ms = (retry_ms * 2).min(5_000);
             }
-            Err(error) if error.contains("sequence changed") => continue,
-            Err(error) => {
-                tracing::warn!(source = "workflows", %id, %error, "Neutral dispatch failed");
-            }
-            Ok(false) => {}
-        }
-        let due = snapshot
-            .wait_due_ms
-            .unwrap_or(snapshot.deadline_ms)
-            .min(snapshot.deadline_ms);
-        let remaining = due.saturating_sub(now_ms()).max(0) as u64;
-        drop(current);
-        tokio::select! {
-            _ = notify.notified() => {},
-            _ = tokio::time::sleep(std::time::Duration::from_millis(remaining)) => {},
         }
     }
 }

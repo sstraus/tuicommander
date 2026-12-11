@@ -10,7 +10,18 @@ use serde_json::{Value, json};
 use crate::AppState;
 
 pub(super) fn resolve(state: &AppState, args: &Value) -> Option<Result<(String, String), Value>> {
-    let address = args["session_id"].as_str()?;
+    resolve_address(
+        state,
+        args["session_id"].as_str()?,
+        args["connection_id"].as_str(),
+    )
+}
+
+pub(super) fn resolve_address(
+    state: &AppState,
+    address: &str,
+    connection: Option<&str>,
+) -> Option<Result<(String, String), Value>> {
     if address.trim().is_empty() {
         return Some(Err(json!({"error":"session_id must not be empty"})));
     }
@@ -21,17 +32,14 @@ pub(super) fn resolve(state: &AppState, args: &Value) -> Option<Result<(String, 
             ));
         }
         if host == "local" {
-            if args["connection_id"]
-                .as_str()
-                .is_some_and(|explicit| explicit != "local")
-            {
+            if connection.is_some_and(|explicit| explicit != "local") {
                 return Some(Err(
                     json!({"error":"connection_id conflicts with qualified session_id"}),
                 ));
             }
             return None;
         }
-        if let Some(explicit) = args["connection_id"].as_str()
+        if let Some(explicit) = connection
             && explicit != host
         {
             return Some(Err(
@@ -45,7 +53,7 @@ pub(super) fn resolve(state: &AppState, args: &Value) -> Option<Result<(String, 
         }
         return Some(Ok((host.to_string(), id.to_string())));
     }
-    if let Some(host) = args["connection_id"].as_str() {
+    if let Some(host) = connection {
         return (host != "local").then(|| Ok((host.to_string(), address.to_string())));
     }
     match state.resolve_session_ref_checked(address) {
@@ -111,7 +119,13 @@ pub(super) async fn call_with_caller(
     let rows = if direct_id {
         json!([{"session_id":id}])
     } else {
-        match request(host, state.remote.http_client().get(url.clone())).await {
+        match request(
+            host,
+            state.remote.http_client().get(url.clone()),
+            REQUEST_TIMEOUT,
+        )
+        .await
+        {
             Ok(rows) => rows,
             Err(value) => return value,
         }
@@ -146,7 +160,7 @@ pub(super) async fn call_with_caller(
             "Cannot close own session. Use exit to terminate yourself.",
         );
     }
-    if !matches!(action, "output" | "submit" | "close") {
+    if !matches!(action, "output" | "submit" | "close" | "input") {
         return failure(
             host,
             format!("MCP session action '{action}' is not supported remotely"),
@@ -156,8 +170,14 @@ pub(super) async fn call_with_caller(
     match url.path_segments_mut() {
         Ok(mut path) => {
             path.push(canonical);
-            if action != "close" {
-                path.push(action);
+            match action {
+                "close" => {}
+                "input" => {
+                    path.push("mcp-input");
+                }
+                _ => {
+                    path.push(action);
+                }
             }
         }
         Err(_) => return failure(host, "invalid session URL"),
@@ -165,6 +185,13 @@ pub(super) async fn call_with_caller(
     credential(state, host, &mut url);
     let request_builder = if action == "close" {
         state.remote.http_client().delete(url)
+    } else if action == "input" {
+        let mut body = args.clone();
+        if let Some(object) = body.as_object_mut() {
+            object.remove("session_id");
+            object.remove("connection_id");
+        }
+        state.remote.http_client().post(url).json(&body)
     } else if action == "submit" {
         state
             .remote
@@ -203,7 +230,14 @@ pub(super) async fn call_with_caller(
         }
         state.remote.http_client().get(url)
     };
-    match request(host, request_builder).await {
+    // `input` with `wait_ms` holds the reply until the shell settles.
+    // Same rule as the owner: any non-null value waits, a non-integer for the maximum.
+    let max = super::mcp_transport_session_agent::INPUT_READ_MAX_MS;
+    let wait = Duration::from_millis(match &args["wait_ms"] {
+        Value::Null => 0,
+        value => value.as_u64().unwrap_or(max).min(max),
+    });
+    match request(host, request_builder, REQUEST_TIMEOUT + wait).await {
         Ok(mut value) => {
             if let Some(budget) = requested_budget {
                 if value["encoding"] != "json-text" {
@@ -266,17 +300,19 @@ fn credential(state: &AppState, host: &str, url: &mut reqwest::Url) {
     }
 }
 
-async fn request(host: &str, builder: reqwest::RequestBuilder) -> Result<Value, Value> {
-    let response = builder
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await
-        .map_err(|_| {
-            failure(
-                host,
-                "session transport failed; submit delivery may be uncertain, do not resend blindly",
-            )
-        })?;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+async fn request(
+    host: &str,
+    builder: reqwest::RequestBuilder,
+    timeout: Duration,
+) -> Result<Value, Value> {
+    let response = builder.timeout(timeout).send().await.map_err(|_| {
+        failure(
+            host,
+            "session transport failed; submit delivery may be uncertain, do not resend blindly",
+        )
+    })?;
     let status = response.status();
     let mut value: Value = response
         .json()
@@ -460,6 +496,87 @@ mod tests {
             assert_eq!(page["has_more"], true);
         }
         server.abort();
+    }
+
+    // Catches: remote `input` is refused, or reaches the owner as a bare write
+    // that drops the special key, so a typed shell command never runs there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_mcp_input_types_text_and_key_into_the_owner_pty() {
+        let hub = test_state();
+        let remote = test_state();
+        let id = uuid::Uuid::new_v4().to_string();
+        let written = crate::test_support::insert_recording_session(&remote, &id);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let token = remote.session_token.read().clone();
+        hub.remote
+            .force_connected_for_test("mint", &url, Some(&token));
+        let owner = Arc::clone(&remote);
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                super::super::build_remote_router(owner)
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let reply = call(
+            &hub,
+            "mint",
+            &id,
+            &json!({"action":"input","input":"echo $HOME","special_key":"enter"}),
+        )
+        .await;
+        server.abort();
+        assert_eq!(reply, json!({"ok":true,"connection_id":"mint"}));
+        assert_eq!(written.lock().unwrap().as_slice(), b"echo $HOME\r");
+    }
+
+    // Catches: the remote owner gate omits `input`, so an unauthenticated LAN
+    // caller types into a remote machine's shell through the owner's credential.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_mcp_input_from_a_non_owner_caller_never_reaches_the_owner_pty() {
+        let hub = test_state();
+        let remote = test_state();
+        let id = uuid::Uuid::new_v4().to_string();
+        let written = crate::test_support::insert_recording_session(&remote, &id);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let token = remote.session_token.read().clone();
+        hub.remote
+            .force_connected_for_test("mint", &url, Some(&token));
+        let owner = Arc::clone(&remote);
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                super::super::build_remote_router(owner)
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        for action in ["input", "submit", "close", "force_retry"] {
+            let reply = super::super::mcp_transport::handle_mcp_tool_call(
+                &hub,
+                "192.168.1.42:12345".parse().unwrap(),
+                "session",
+                &json!({"action":action,"session_id":id,"connection_id":"mint",
+                    "input":"touch pwned","special_key":"enter"}),
+                None,
+            )
+            .await;
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("restricted to localhost")),
+                "{action}: {reply}"
+            );
+        }
+        server.abort();
+        assert!(written.lock().unwrap().is_empty());
     }
 
     // Catches: HTTP rejection status hides the native semantic submit reason.

@@ -3,43 +3,30 @@ import releaseNotes from "../../assets/release-notes.json";
 import { useGitHub } from "../../hooks/useGitHub";
 import { t } from "../../i18n";
 import type { ActivityItem } from "../../plugins/types";
-import { openTaskConversation } from "../../services/taskNavigation";
+import { openScratchpad } from "../../services/scratchpad";
 import { activityStore } from "../../stores/activityStore";
 import { commandPaletteStore } from "../../stores/commandPalette";
 import { editorTabsStore } from "../../stores/editorTabs";
-import { githubStore } from "../../stores/github";
 import { mdTabsStore } from "../../stores/mdTabs";
-import { pluginStore } from "../../stores/pluginStore";
 import type { PrNotification } from "../../stores/prNotifications";
 import { type PrNotificationType, prNotificationsStore } from "../../stores/prNotifications";
-import { progressStore } from "../../stores/progress";
 import { repositoriesStore } from "../../stores/repositories";
 import { terminalsStore } from "../../stores/terminals";
+import { timelineStore } from "../../stores/timeline";
 import { uiStore } from "../../stores/ui";
 import { updaterStore } from "../../stores/updater";
 import { isTauri } from "../../transport";
-import { getRepoConnection } from "../../transportRuntime";
 import { cx } from "../../utils";
 import { keyFor } from "../../utils/hotkey";
 import { navigateToTerminal } from "../../utils/navigateToTerminal";
 import { getRepoTextColor } from "../../utils/repoColor";
 import { type SidebarDensity, type SidebarDensityMode, sidebarDensity } from "../../utils/sidebarDensity";
 import { IdeLauncher } from "../IdeLauncher";
-import { PrDetailPopover } from "../PrDetailPopover/PrDetailPopover";
 import { SmartPromptsDropdown } from "../SmartPromptsDropdown/SmartPromptsDropdown";
 import { Button } from "../ui";
+import { BellTimeline } from "./BellTimeline";
 import { StoriesButton } from "./StoriesButton";
 import s from "./Toolbar.module.css";
-
-function relativeAge(timestamp: number): string {
-	const seconds = Math.floor((Date.now() - timestamp) / 1000);
-	if (seconds < 60) return "just now";
-	const minutes = Math.floor(seconds / 60);
-	if (minutes < 60) return `${minutes}m ago`;
-	const hours = Math.floor(minutes / 60);
-	if (hours < 24) return `${hours}h ago`;
-	return `${Math.floor(hours / 24)}d ago`;
-}
 
 const DENSITY_TITLES: Record<SidebarDensityMode, () => string> = {
 	rich: () => t("toolbar.densityRich", "Sidebar layout: rich (details on every row) — click for compact"),
@@ -76,17 +63,6 @@ const DENSITY_LABELS: Record<SidebarDensityMode, () => string> = {
 const DENSITY_ICON_PATHS: Record<SidebarDensity, string> = {
 	compact: "M2 2.5h12M2 5.5h12M2 8.5h12M2 11.5h12M2 14.5h12",
 	rich: "M2 3h12M2 5.5h7M2 10.5h12M2 13h7",
-};
-
-const NOTIFICATION_LABELS: Record<PrNotificationType, { label: string; icon: string; cls: string }> = {
-	merged: { label: "Merged", icon: "\u2714", cls: s.notifMerged },
-	closed: { label: "Closed", icon: "\u2716", cls: s.notifClosed },
-	blocked: { label: "Conflicts", icon: "\u26A0", cls: s.notifBlocked },
-	ci_failed: { label: "CI Failed", icon: "\u2716", cls: s.notifCiFailed },
-	ci_recovered: { label: "CI Passed", icon: "\u2714", cls: s.notifReady },
-	changes_requested: { label: "Changes Req.", icon: "\u270E", cls: s.notifChanges },
-	ready: { label: "Ready", icon: "\u2713", cls: s.notifReady },
-	review_started: { label: "Reviewing", icon: "▶", cls: s.notifReady },
 };
 
 // ---------------------------------------------------------------------------
@@ -171,7 +147,6 @@ export interface ToolbarProps {
 	onBranchClick?: () => void;
 	onRun?: (shiftKey: boolean) => void;
 	onNewShell?: () => void;
-	onReviewPr?: (repoPath: string, branchName: string, command: string) => void;
 	/** Opens Settings on the Smart Prompts tab. */
 	onOpenSettings?: () => void;
 	onShowWhatsNew?: (version: string) => void;
@@ -179,7 +154,6 @@ export interface ToolbarProps {
 
 export const Toolbar: Component<ToolbarProps> = (props) => {
 	const [showNotifPopover, setShowNotifPopover] = createSignal(false);
-	const [prDetailTarget, setPrDetailTarget] = createSignal<{ repoPath: string; branch: string } | null>(null);
 	let notifRef: HTMLDivElement | undefined;
 
 	// Close popover on outside click
@@ -194,27 +168,18 @@ export const Toolbar: Component<ToolbarProps> = (props) => {
 		onCleanup(() => document.removeEventListener("mousedown", handler));
 	});
 
-	// Tick signal to refresh relative ages in the popover (every 30s while open)
-	const [ageTick, setAgeTick] = createSignal(0);
-	createEffect(() => {
-		if (!showNotifPopover()) return;
-		const interval = setInterval(() => setAgeTick((n) => n + 1), 30_000);
-		onCleanup(() => clearInterval(interval));
-	});
-
-	const activeNotifs = createMemo(() => prNotificationsStore.getActive());
-	const activitySections = createMemo(() => activityStore.getSections().filter((s) => !s.panelOnly));
 	const hasUpdate = () => updaterStore.state.available && !!updaterStore.state.version;
-	/** Count only activity items visible in the popover (filtered by active repo) */
-	const visibleActivityCount = createMemo(() => {
-		const repoPath = repositoriesStore.state.activeRepoPath ?? undefined;
-		return activityStore.countActiveInSections(
-			activitySections().map((s) => s.id),
-			repoPath,
-		);
-	});
+	/** The badge counts only system items that need an action; agent completions and
+	 *  progress entries are history, and the sidebar shows what needs the user now. */
+	const [openedUpdate, setOpenedUpdate] = createSignal<string | null>(null);
 	const totalBadgeCount = () =>
-		activeNotifs().length + visibleActivityCount() + progressStore.unreadCount + (hasUpdate() ? 1 : 0);
+		timelineStore.pendingErrors() + (hasUpdate() && openedUpdate() !== updaterStore.state.version ? 1 : 0);
+	createEffect(() => {
+		const load = () => void timelineStore.refreshBadge();
+		load();
+		const timer = setInterval(load, 15_000);
+		onCleanup(() => clearInterval(timer));
+	});
 	// Keys of last-items the user already "saw" by clicking the pill. Ephemeral
 	// (per session): hides the pill without dismissing the underlying notification,
 	// which stays in the bell dropdown until dismissed there.
@@ -272,15 +237,6 @@ export const Toolbar: Component<ToolbarProps> = (props) => {
 			return `${mdTab.repoPath}/${mdTab.filePath}`;
 		}
 		return undefined;
-	};
-
-	/** Open an activity item: virtual content tab or direct action */
-	const openActivityItem = (item: ActivityItem) => {
-		if (item.contentUri) {
-			mdTabsStore.addVirtual(item.title, item.contentUri, item.repoPath);
-		} else if (item.onClick) {
-			item.onClick();
-		}
 	};
 
 	/** The pill is a preview of the newest bell notification — clicking it opens the
@@ -497,6 +453,24 @@ export const Toolbar: Component<ToolbarProps> = (props) => {
 				<Show when={props.repoPath}>
 					<StoriesButton repoPath={props.repoPath as string} />
 				</Show>
+				<Button
+					size="compact"
+					variant="ghost"
+					type="button"
+					class={s.watcherBtn}
+					onClick={() => void openScratchpad()}
+					title={t("toolbar.scratchpad", "Scratchpad")}
+					aria-label="Scratchpad"
+					data-testid="toolbar-scratchpad"
+				>
+					<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+						<path d="M2.5 2h9A1.5 1.5 0 0 1 13 3.5V7h-1V3.5a.5.5 0 0 0-.5-.5h-9a.5.5 0 0 0-.5.5v9a.5.5 0 0 0 .5.5H6v1H2.5A1.5 1.5 0 0 1 1 12.5v-9A1.5 1.5 0 0 1 2.5 2ZM3.5 5h6v1h-6V5Zm0 2.5h4v1h-4v-1Z" />
+						<path
+							d="m12.6 8.1 2.3 2.3-5 5-2.9.6.6-2.9 5-5Zm0 1.4-4.2 4.2-.2 1 1-.2 4.2-4.2-.8-.8Z"
+							fill-rule="evenodd"
+						/>
+					</svg>
+				</Button>
 				{/* Notification group: smart prompts + last-item pill + bell.
 				    The pill is a preview of the bell's newest notification, so the two
 				    stay adjacent. */}
@@ -578,37 +552,7 @@ export const Toolbar: Component<ToolbarProps> = (props) => {
 						</Show>
 					</Button>
 					<Show when={showNotifPopover()}>
-						<div class={s.popover}>
-							<div class={s.sectionHeader}>
-								<span class={s.sectionLabel}>PROGRESS</span>
-								<Show when={progressStore.unreadCount > 0}>
-									<Button size="compact" variant="ghost" class={s.dismissAll} onClick={() => progressStore.markRead()}>
-										{t("toolbar.markAsRead", "Mark as read")}
-									</Button>
-								</Show>
-							</div>
-							<div
-								class={s.activityItem}
-								onClick={(event) => {
-									event.stopPropagation();
-									setShowNotifPopover(false);
-									progressStore.open(repositoriesStore.state.activeRepoPath);
-								}}
-							>
-								<span class={s.activityItemIcon}>
-									<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor">
-										<path d="M2 13.5h12v1H1.5a.5.5 0 0 1-.5-.5V1h1v12.5zM4 10l2.5-3 2 2L13 3.5l1 1-5.5 7-2-2L5 11z" />
-									</svg>
-								</span>
-								<div class={s.activityItemBody}>
-									<span class={s.activityItemTitle}>Terminal Progress</span>
-									<span class={s.activityItemSubtitle}>
-										<Show when={progressStore.unreadCount > 0} fallback="Open project journal">
-											{progressStore.unreadCount} new update{progressStore.unreadCount === 1 ? "" : "s"}
-										</Show>
-									</span>
-								</div>
-							</div>
+						<div class={cx(s.popover, s.timelinePopover)}>
 							{/* App update section */}
 							<Show when={hasUpdate()}>
 								<div class={s.notifHeader}>
@@ -621,6 +565,7 @@ export const Toolbar: Component<ToolbarProps> = (props) => {
 									class={s.notifItem}
 									onClick={(e) => {
 										e.stopPropagation();
+										setOpenedUpdate(updaterStore.state.version);
 										setShowNotifPopover(false);
 										if (updaterStore.state.restartPending) props.onRestartNow?.();
 										else updaterStore.downloadAndInstall();
@@ -671,171 +616,7 @@ export const Toolbar: Component<ToolbarProps> = (props) => {
 								</div>
 							</Show>
 
-							{/* Plugin activity sections (shown above PR updates) */}
-							<For each={activitySections()}>
-								{(section) => {
-									const sectionItems = () =>
-										activityStore.getForSection(section.id, repositoriesStore.state.activeRepoPath ?? undefined);
-									const sectionPluginId = () => section.pluginId;
-									const sectionPlugin = () =>
-										sectionPluginId() ? pluginStore.getPlugin(sectionPluginId()!) : undefined;
-									const isExternal = () => {
-										const p = sectionPlugin();
-										return p && !p.builtIn;
-									};
-									return (
-										<Show when={sectionItems().length > 0}>
-											<div class={s.sectionHeader}>
-												<span class={s.sectionLabel}>{section.label}</span>
-												<div class={s.sectionActions}>
-													<Show when={isExternal() && sectionPlugin()}>
-														<Button
-															size="compact"
-															variant="ghost"
-															class={cx(s.pluginToggle, sectionPlugin()!.paused && s.pluginToggleOff)}
-															onClick={(e) => {
-																e.stopPropagation();
-																const p = sectionPlugin()!;
-																pluginStore.setPaused(p.id, !p.paused);
-															}}
-															title={sectionPlugin()!.paused ? "Resume plugin" : "Pause plugin"}
-														>
-															{sectionPlugin()!.paused ? (
-																<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor">
-																	<path d="M4 2l10 6-10 6z" />
-																</svg>
-															) : (
-																<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor">
-																	<path d="M3 2h3v12H3zm7 0h3v12h-3z" />
-																</svg>
-															)}
-														</Button>
-													</Show>
-													<Show when={section.canDismissAll}>
-														<Button
-															size="compact"
-															variant="ghost"
-															class={s.activityDismissAll}
-															onClick={() => activityStore.dismissSection(section.id)}
-														>
-															{t("toolbar.dismissAll", "Dismiss All")}
-														</Button>
-													</Show>
-												</div>
-											</div>
-											<For each={sectionItems()}>
-												{(item) => (
-													<div
-														class={s.activityItem}
-														onClick={(e) => {
-															e.stopPropagation();
-															setShowNotifPopover(false);
-															openActivityItem(item);
-														}}
-													>
-														<span class={s.activityItemIcon} innerHTML={item.icon} />
-														<div class={s.activityItemBody}>
-															<span class={s.activityItemTitle}>{item.title}</span>
-															<span class={s.activityItemSubtitle}>
-																{ageTick() >= 0 && relativeAge(item.createdAt)}
-																{item.subtitle ? ` · ${item.subtitle}` : ""}
-															</span>
-														</div>
-														<Show when={item.dismissible}>
-															<Button
-																size="compact"
-																variant="ghost"
-																class={s.activityItemDismiss}
-																onClick={(e) => {
-																	e.stopPropagation();
-																	activityStore.dismissItem(item.id);
-																}}
-															>
-																&times;
-															</Button>
-														</Show>
-													</div>
-												)}
-											</For>
-										</Show>
-									);
-								}}
-							</For>
-
-							{/* PR Updates section */}
-							<Show when={activeNotifs().length > 0}>
-								<div class={s.notifHeader}>
-									<span class={s.notifTitle}>{t("toolbar.prUpdates", "PR UPDATES")}</span>
-									<Button
-										size="compact"
-										variant="ghost"
-										class={s.dismissAll}
-										onClick={() => {
-											prNotificationsStore.dismissAll();
-											setShowNotifPopover(false);
-										}}
-									>
-										{t("toolbar.dismissAll", "Dismiss All")}
-									</Button>
-								</div>
-								<For each={activeNotifs()}>
-									{(notif) => {
-										const info = NOTIFICATION_LABELS[notif.type];
-										return (
-											<div
-												class={cx(s.notifItem, info.cls)}
-												onClick={(e) => {
-													e.stopPropagation();
-													setShowNotifPopover(false);
-													requestAnimationFrame(() => {
-														if (getRepoConnection(notif.repoPath) !== notif.connectionId) return;
-														const pr = githubStore.getBranchPrData(notif.repoPath, notif.branch);
-														const url =
-															notif.url ?? pr?.url?.replace(/\/pull\/\d+(?:[?#].*)?$/, `/pull/${notif.prNumber}`);
-														if (url) void openTaskConversation(url);
-														else setPrDetailTarget({ repoPath: notif.repoPath, branch: notif.branch });
-													});
-												}}
-											>
-												<span class={s.notifIcon}>{info.icon}</span>
-												<div class={s.notifDetails}>
-													<span
-														class={s.notifRepo}
-														style={(() => {
-															const color = getRepoTextColor(notif.repoPath);
-															return color ? { color } : undefined;
-														})()}
-													>
-														{repositoriesStore.get(notif.repoPath)?.displayName ?? notif.repoPath.split(/[\\/]/).pop()}
-													</span>
-													<span class={s.notifPr}>
-														#{notif.prNumber} {info.label}
-													</span>
-													<span class={s.notifBranch} title={notif.title}>
-														{notif.branch}
-													</span>
-												</div>
-												<Button
-													size="compact"
-													variant="ghost"
-													class={s.notifClose}
-													onClick={(e) => {
-														e.stopPropagation();
-														prNotificationsStore.dismiss(notif.id);
-													}}
-												>
-													&times;
-												</Button>
-											</div>
-										);
-									}}
-								</For>
-							</Show>
-
-							{/* Empty state */}
-							<Show when={totalBadgeCount() === 0}>
-								<div class={s.emptyState}>{t("toolbar.noNotifications", "No notifications")}</div>
-							</Show>
+							<BellTimeline close={() => setShowNotifPopover(false)} />
 						</div>
 					</Show>
 				</div>
@@ -878,19 +659,6 @@ export const Toolbar: Component<ToolbarProps> = (props) => {
 					/>
 				</Show>
 			</div>
-
-			{/* PR detail popover triggered from notification click */}
-			<Show when={prDetailTarget()}>
-				{(target) => (
-					<PrDetailPopover
-						repoPath={target().repoPath}
-						branch={target().branch}
-						anchor="top"
-						onClose={() => setPrDetailTarget(null)}
-						onReview={props.onReviewPr}
-					/>
-				)}
-			</Show>
 		</div>
 	);
 };

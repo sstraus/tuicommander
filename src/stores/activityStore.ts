@@ -3,6 +3,7 @@ import { invoke } from "../invoke";
 import type { ActivityItem, ActivitySection, Disposable } from "../plugins/types";
 import { createConfigDeltaWriter } from "../utils/configDeltaWriter";
 import { appLogger } from "./appLogger";
+import { recordTimelineEvent } from "./timeline";
 
 /** Serializable subset of ActivityItem (no onClick function) */
 type PersistedActivityItem = Omit<ActivityItem, "onClick">;
@@ -52,6 +53,36 @@ function saveActivity(items: ActivityItem[]): void {
 	}, 300);
 }
 
+/** Sections whose items are history rows, not live bell content. `terminals` and
+ *  `waiting` are absent on purpose: completions are recorded by the backend and
+ *  waiting items belong to the sidebar. */
+const TIMELINE_SECTIONS: Record<string, { category: string; title: string }> = {
+	"git-ops": { category: "git", title: "Git" },
+	worktrees: { category: "git", title: "Worktree" },
+	messages: { category: "system", title: "Notice" },
+};
+
+/** Forward a new, dismissible item to the backend timeline (history, no dismiss). */
+function forwardToTimeline(item: ActivityItem): void {
+	if (item.dismissible === false) return;
+	const core = TIMELINE_SECTIONS[item.sectionId];
+	if (item.pluginId === "core" && !core) return;
+	recordTimelineEvent({
+		category: core?.category ?? "plugins",
+		kind:
+			item.pluginId === "core" && item.sectionId === "messages" && item.severity === "error"
+				? "system-error"
+				: item.pluginId === "core"
+					? item.sectionId
+					: "plugin",
+		title: core?.title ?? item.pluginId,
+		text: item.title,
+		detail: item.subtitle,
+		repoPath: item.repoPath,
+		dedupKey: `${item.pluginId}:${item.sectionId}:${item.id}:${item.title}:${item.subtitle ?? ""}`,
+	});
+}
+
 function createActivityStore() {
 	const [state, setState] = createStore<ActivityStoreState>({
 		items: [],
@@ -70,10 +101,13 @@ function createActivityStore() {
 			activityWriter.loaded(Array.isArray(loaded) ? loaded : (loaded?.items ?? []));
 			const items = Array.isArray(loaded) ? loaded : loaded?.items;
 			if (Array.isArray(items)) {
-				const migrated = items.map((item) => ({
-					...item,
-					dismissed: item.dismissed ?? false,
-				}));
+				// Completion rows now live in the backend timeline; a persisted backlog of them is dropped.
+				const migrated = items
+					.filter((item) => item.sectionId !== "terminals")
+					.map((item) => ({
+						...item,
+						dismissed: item.dismissed ?? false,
+					}));
 				setState(
 					produce((s) => {
 						// Merge: existing (live) items take precedence over saved ones
@@ -134,6 +168,7 @@ function createActivityStore() {
 
 	function addItem(item: Omit<ActivityItem, "createdAt">): void {
 		const full: ActivityItem = { ...item, createdAt: Date.now() };
+		if (!state.items.some((i) => i.id === full.id)) forwardToTimeline(full);
 		setState(
 			produce((s) => {
 				const idx = s.items.findIndex((i) => i.id === full.id);

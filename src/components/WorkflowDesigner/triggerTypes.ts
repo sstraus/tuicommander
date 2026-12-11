@@ -1,5 +1,5 @@
 import type { JsonValue, ObjectSchema } from "./catalogTypes";
-import type { PublicationRef } from "./neutralClient";
+import type { NeutralLimits, PublicationRef } from "./neutralClient";
 
 /** Exact serialized source-neutral contract from workflows/trigger.rs. */
 export type TriggerSource = "github" | "gitlab" | "scheduled";
@@ -19,6 +19,8 @@ export interface TriggerMapping {
 	subject: Record<string, string>;
 }
 export interface TriggerBindingDraft {
+	/** Explicit Owner opt-in; omitted bindings retain per-effect approval. */
+	standing_grant?: { repository: string; actions: string[] };
 	id: string;
 	publication: PublicationRef;
 	source: TriggerSource;
@@ -29,7 +31,7 @@ export interface TriggerBindingDraft {
 	filters: Record<string, JsonValue>;
 	ignored_actors: string[];
 	mapping: TriggerMapping;
-	limits: { max_activations: number; max_concurrency: number; max_duration_ms: number };
+	limits: NeutralLimits;
 }
 export interface NeutralTriggerBinding {
 	draft: TriggerBindingDraft;

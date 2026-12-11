@@ -21,7 +21,7 @@ not live UI convergence or complete authentication onboarding.
    `expectedRevision`. Never combine different stores in one patch. Stable
    collection keys are not array indexes or arbitrary file paths.
 
-The opt-in `settings-ipc-test` Cargo feature tests the generated
+The opt-in `ipc-mock-test` Cargo feature (enabled by the Linux CI job) tests the generated
 `settings_action` command with Tauri's mock runtime and real `InvokeRequest`
 argument extraction. Run the targeted
 `settings_generated_mock_ipc_agrees_with_mcp_and_http` test through the repository
@@ -220,7 +220,7 @@ of the human authentication or external-response steps above.
 The tip catalogue includes contextual entries for disabled opt-ins. After one
 minute of active agent work, a terminal shows idle-sleep guidance when sleep
 prevention is off. This is conservative guidance, not a battery or OS policy
-probe. Expanded setup for Gemini, Grok and OpenCode offers the global hook tip
+probe. Expanded setup for Antigravity, Grok and OpenCode offers the global hook tip
 when global instrumentation is off; Claude and Codex use their separate
 launch-scoped status controls. A recoverable server API error offers retry
 guidance only when retry is disabled for that agent. Auth and tool errors do

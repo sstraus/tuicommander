@@ -78,12 +78,6 @@ vi.mock("../settingsSearchIndex", async (importOriginal) => {
 import { uiStore } from "../../../stores/ui";
 import { SettingsPanel } from "../SettingsPanel";
 
-const DEFAULTS = {
-	app: { osc52_clipboard: true, background: { webview_unload_minutes: 10 } },
-	notifications: {},
-	agent_settings: {},
-};
-
 const searchInput = (container: HTMLElement) => container.querySelector("nav input[type='text']") as HTMLInputElement;
 const expertSwitch = (container: HTMLElement) =>
 	container.querySelector("input[role='switch']") as HTMLInputElement | null;
@@ -97,9 +91,6 @@ describe("SettingsPanel expert mode", () => {
 		vi.clearAllMocks();
 		uiStore.setSettingsExpertMode(false);
 		vi.mocked(uiStore.setSettingsExpertMode).mockClear();
-		mockInvoke.mockImplementation((cmd: string) =>
-			cmd === "get_config_defaults" ? Promise.resolve(DEFAULTS) : Promise.resolve(undefined),
-		);
 	});
 
 	it("loads the config defaults when Settings opens", () => {

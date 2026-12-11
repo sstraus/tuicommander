@@ -105,7 +105,7 @@ async fn adapter_preserves_other_fields() {
     let neighbour = f.file.with_file_name("notifications.json");
     std::fs::write(&neighbour, "{\"sentinel\":true}").unwrap();
     let before = get(&f, &["/sidebar_width"]).await;
-    set(&f, before.revision, "/sidebar_width", json!(260))
+    set(&f, before.revision, "/sidebar_width", json!(360))
         .await
         .unwrap();
     let after = get(
@@ -119,7 +119,7 @@ async fn adapter_preserves_other_fields() {
     )
     .await;
     let v = |p: &str| after.values[p].stored.clone();
-    assert_eq!(v("/sidebar_width"), json!(260));
+    assert_eq!(v("/sidebar_width"), json!(360));
     assert_eq!(v("/sidebar_visible"), json!(false));
     assert_eq!(v("/sidebar_density"), json!("compact"));
     assert_eq!(v("/diff_panel_width"), json!(555));
@@ -158,7 +158,7 @@ async fn adapter_secret_fields_presence_only() {
         texts.push(serde_json::to_string(&result.unwrap_err()).unwrap());
     }
     texts.push(
-        serde_json::to_string(&set(&f, rev, "/sidebar_width", json!(280)).await.unwrap()).unwrap(),
+        serde_json::to_string(&set(&f, rev, "/sidebar_width", json!(380)).await.unwrap()).unwrap(),
     );
     for text in texts {
         assert!(!text.contains(CANARY), "{text}");
@@ -200,13 +200,13 @@ async fn unknown_density_is_rejected_and_nothing_is_written() {
 /// Catches: a no-op edit rewriting the file (mtime churn, cross-process clobber window).
 #[tokio::test]
 async fn unchanged_value_does_not_write() {
-    let f = fixture(Some(json!({"sidebar_width": 250, "future_key": 1})));
+    let f = fixture(Some(json!({"sidebar_width": 350, "future_key": 1})));
     let snapshot = get(&f, &["/sidebar_width"]).await;
-    let reply = set(&f, snapshot.revision, "/sidebar_width", json!(250))
+    let reply = set(&f, snapshot.revision, "/sidebar_width", json!(350))
         .await
         .unwrap();
     assert!(!reply.persisted);
-    assert_eq!(on_disk(&f), json!({"sidebar_width": 250, "future_key": 1}));
+    assert_eq!(on_disk(&f), json!({"sidebar_width": 350, "future_key": 1}));
 }
 
 /// Catches: corrupt JSON read as defaults, then overwritten by the next edit.

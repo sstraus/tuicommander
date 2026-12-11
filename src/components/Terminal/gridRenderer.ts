@@ -38,7 +38,7 @@ import { omitAnswerMarker, ViewportProjection } from "./viewportProjection";
  * the canvas terminal instead of the agent's status glyph. Appending U+FE0E
  * (VS15, the text variation selector) forces text presentation so they match
  * the desktop look. Mirrors the mobile DOM fix in utils/logLine.ts
- * (forceTextPresentation). Covers Claude Code, Codex, Copilot, Gemini glyphs:
+ * (forceTextPresentation). Covers Claude Code, Codex, Copilot, Antigravity glyphs:
  * ● ○ ⏺ ⏵ • ◦ ∴ ✢ ⚙ ✻ ◉
  */
 const EMOJI_PRESENTATION_CPS = new Set<number>([
@@ -1450,9 +1450,11 @@ export function createGridRenderer(ctx: GridContext2D, deps: GridRendererDeps): 
 				const display = projection.displayRow(index);
 				if (display !== null) dirtySlots.add(display);
 			}
+			// A moved viewport top puts another all-time row in every slot, so damage
+			// says nothing about the slots it left out: compare all of them (#3459-80e1).
 			if (paintedLayout) {
-				for (const [slot, key] of paintedLayout) if (layout.get(slot) !== key) dirtySlots.add(slot);
-				for (const [slot, key] of layout) if (paintedLayout.get(slot) !== key) dirtySlots.add(slot);
+				for (const [slot, key] of paintedLayout) if (scrollRows !== 0 || layout.get(slot) !== key) dirtySlots.add(slot);
+				for (const [slot, key] of layout) if (scrollRows !== 0 || paintedLayout.get(slot) !== key) dirtySlots.add(slot);
 			}
 			for (const slot of dirtySlots) {
 				const y = slot * m.cellHeight;

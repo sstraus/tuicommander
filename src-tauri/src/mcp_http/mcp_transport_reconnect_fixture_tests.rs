@@ -37,8 +37,7 @@ async fn replay(
     }
     let response = mcp_post(
         State(state),
-        ConnectInfo(loopback_addr()),
-        None,
+        CallerAuthority::from(loopback_addr()),
         headers,
         Json(row["request"].clone()),
     )

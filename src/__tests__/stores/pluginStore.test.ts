@@ -17,11 +17,10 @@ beforeEach(() => {
 
 describe("registerPlugin", () => {
 	it("adds a new plugin entry", () => {
-		pluginStore.registerPlugin("test-plugin", { builtIn: false, loaded: true });
+		pluginStore.registerPlugin("test-plugin", { loaded: true });
 		const plugin = pluginStore.getPlugin("test-plugin");
 		expect(plugin).toBeDefined();
 		expect(plugin!.id).toBe("test-plugin");
-		expect(plugin!.builtIn).toBe(false);
 		expect(plugin!.loaded).toBe(true);
 		expect(plugin!.enabled).toBe(true); // default
 		expect(plugin!.error).toBeNull();

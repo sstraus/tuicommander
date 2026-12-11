@@ -29,14 +29,14 @@ function header(view: ReturnType<typeof render>) {
 // Catches: counting raw awaiting_input or total sessions instead of the row's prioritized status.
 it("matches Working, Idle and Awaiting row badges and excludes finished and exited sessions", async () => {
 	const [sessions, setSessions] = createSignal([
-		session("working", { agent_state: "working" }),
-		session("shell", { shell_state: "busy" }),
-		session("idle", { agent_state: "idle" }),
-		session("question", { agent_state: "awaiting_input" }),
-		session("finished", { agent_state: "completed" }),
-		session("error", { awaiting_input: true, last_error: "Failed" }),
-		session("limited", { awaiting_input: true, rate_limited: true }),
-		session("delegated", { active_sub_tasks: 1 }),
+		session("working", { activity: "busy" }),
+		session("shell", { activity: "busy" }),
+		session("idle", { activity: "idle" }),
+		session("question", { activity: "question" }),
+		session("finished", { activity: "completed" }),
+		session("error", { activity: "error", awaiting_input: true, last_error: "Failed" }),
+		session("limited", { activity: "error", awaiting_input: true, rate_limited: true }),
+		session("delegated", { activity: "background", active_sub_tasks: 1 }),
 	]);
 	const onSelect = vi.fn();
 	const view = render(() => (
@@ -50,10 +50,13 @@ it("matches Working, Idle and Awaiting row badges and excludes finished and exit
 		/>
 	));
 	expect(header(view)).toEqual(["3Working", "1Idle", "1Awaiting"]);
-	const badges = Array.from(view.container.querySelectorAll("span"), (element) => element.textContent);
-	expect(badges.filter((label) => label === "Working")).toHaveLength(3);
-	expect(badges.filter((label) => label === "Idle")).toHaveLength(2);
-	expect(badges.filter((label) => label === "Input")).toHaveLength(1);
+	const badges = Array.from(
+		view.container.querySelectorAll('button[data-control-layout="row"] span'),
+		(element) => element.textContent,
+	);
+	expect(badges.filter((label) => label === "Working")).toHaveLength(2);
+	expect(badges.filter((label) => label === "Idle")).toHaveLength(1);
+	expect(badges.filter((label) => label === "Awaiting")).toHaveLength(1);
 	await fireEvent.click(view.getByRole("button", { name: "1Awaiting" }));
 	expect(onSelect).not.toHaveBeenCalled();
 	expect(view.getByRole("button", { name: "Open session question" })).toBeTruthy();
@@ -66,7 +69,7 @@ it("matches Working, Idle and Awaiting row badges and excludes finished and exit
 // Catches: the header switches to Idle while the row still holds its Working badge.
 it("shares the row's Working hold and immediate question override", () => {
 	vi.useFakeTimers();
-	const [item, setItem] = createStore(session("agent", { agent_state: "working" }));
+	const [item, setItem] = createStore(session("agent", { activity: "busy" }));
 	const view = render(() => (
 		<SessionsScreen
 			sessions={[item]}
@@ -77,12 +80,12 @@ it("shares the row's Working hold and immediate question override", () => {
 			onSelectSession={() => {}}
 		/>
 	));
-	setItem("state", "agent_state", "idle");
+	setItem("state", "activity", "idle");
 	expect(header(view)).toEqual(["1Working", "0Idle", "0Awaiting"]);
 	vi.advanceTimersByTime(2000);
 	expect(header(view)).toEqual(["0Working", "1Idle", "0Awaiting"]);
-	setItem("state", "agent_state", "working");
-	setItem("state", "agent_state", "awaiting_input");
+	setItem("state", "activity", "busy");
+	setItem("state", "activity", "question");
 	expect(header(view)).toEqual(["0Working", "0Idle", "1Awaiting"]);
 });
 
@@ -99,8 +102,7 @@ it("keeps Working for the hold window when reconcileSessions replaces the sessio
 			awaiting_input: false,
 			rate_limited: false,
 			last_activity_ms: 0,
-			agent_type: "claude",
-			shell_state: shell,
+			activity: shell,
 		},
 	});
 	const [list, setList] = createSignal<SessionInfo[]>([mk("busy")]);
@@ -126,7 +128,9 @@ it("keeps Working for the hold window when reconcileSessions replaces the sessio
 
 // Catches: an agent running delegated work is omitted from the Working total.
 it("counts Sub-tasks rows as Working and stops when delegated work ends", () => {
-	const [sessions, setSessions] = createSignal([session("parent", { active_sub_tasks: 2 })]);
+	const [sessions, setSessions] = createSignal([
+		session("parent", { activity: "background", active_sub_tasks: 2, agent_type: "claude" }),
+	]);
 	const view = render(() => (
 		<SessionsScreen
 			sessions={sessions()}
@@ -137,9 +141,11 @@ it("counts Sub-tasks rows as Working and stops when delegated work ends", () => 
 			onSelectSession={() => {}}
 		/>
 	));
-	expect(view.getByText("Sub-tasks")).toBeTruthy();
+	expect(view.getByText("Background")).toBeTruthy();
 	expect(header(view)).toEqual(["1Working", "0Idle", "0Awaiting"]);
-	setSessions((previous) => reconcileSessions(previous, [session("parent", { active_sub_tasks: 0 })]));
+	setSessions((previous) =>
+		reconcileSessions(previous, [session("parent", { activity: "idle", active_sub_tasks: 0, agent_type: "claude" })]),
+	);
 	expect(header(view)).toEqual(["0Working", "1Idle", "0Awaiting"]);
 });
 
@@ -147,8 +153,8 @@ it("counts Sub-tasks rows as Working and stops when delegated work ends", () => 
 it("drops a removed session's hold and starts a re-added id fresh", () => {
 	vi.useFakeTimers();
 	const [list, setList] = createSignal<SessionInfo[]>([
-		session("a", { agent_state: "working" }),
-		session("b", { agent_state: "idle" }),
+		session("a", { activity: "busy" }),
+		session("b", { activity: "idle" }),
 	]);
 	const view = render(() => (
 		<SessionsScreen
@@ -164,7 +170,7 @@ it("drops a removed session's hold and starts a re-added id fresh", () => {
 	setList((prev) => prev.filter((item) => item.session_id !== "a"));
 	expect(header(view)).toEqual(["0Working", "1Idle", "0Awaiting"]);
 	vi.advanceTimersByTime(3000);
-	setList((prev) => [session("a", { agent_state: "idle" }), ...prev]);
+	setList((prev) => [session("a", { activity: "idle" }), ...prev]);
 	expect(header(view)).toEqual(["0Working", "2Idle", "0Awaiting"]);
 	setList((prev) => [...prev].reverse());
 	expect(header(view)).toEqual(["0Working", "2Idle", "0Awaiting"]);

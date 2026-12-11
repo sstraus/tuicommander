@@ -17,7 +17,7 @@ import { toastsStore } from "../../stores/toasts";
 import { uiStore } from "../../stores/ui";
 import { copyPathToClipboard } from "../../utils/clipboard";
 import { openFileAction } from "../../utils/filePreview";
-import { buildMarkdownReviewPrompt } from "../../utils/markdownReviewPrompt";
+import { buildMarkdownReviewPrompt, type MarkdownReviewChanges } from "../../utils/markdownReviewPrompt";
 import { openConfirmedLink } from "../../utils/openUrl";
 import { isAbsolutePath, joinPath, normalizeSep, pathDirname } from "../../utils/pathUtils";
 import { consumePendingHeading, setPendingHeading } from "../../utils/pendingHeadings";
@@ -45,6 +45,7 @@ import { CommentOverlay } from "./CommentOverlay";
 import { LiveMarkdownEditor } from "./LiveMarkdownEditor";
 import { liveModeSupported } from "./liveMarkdown";
 import s from "./MarkdownTab.module.css";
+import { arrangeReviewAgents } from "./reviewAgentOptions";
 
 export interface MarkdownTabProps {
 	tab: MdTabData;
@@ -529,7 +530,9 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 		const tab = props.tab;
 		if (tab.type === "file") {
 			const ft = tab as FileTab;
-			editorTabsStore.add(ft.fsRoot || ft.repoPath, ft.filePath);
+			// Same identity as the editor that opened this view (repoPath plus worktree
+			// fsRoot), so Edit returns to that tab instead of opening a second buffer.
+			editorTabsStore.add(ft.repoPath, ft.filePath, undefined, { fsRoot: ft.fsRoot || ft.repoPath });
 		}
 	};
 
@@ -580,11 +583,28 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 	const reviewAgents = createMemo(() => {
 		const tab = props.tab;
 		if (tab.type !== "file") return [];
-		return repositoryReviewAgents(
-			terminalsStore.getIds().map((id) => terminalsStore.get(id)),
-			tab.repoPath,
-		);
+		const terminals = terminalsStore.getIds().map((id) => terminalsStore.get(id));
+		// A file outside every registered repository has no owning repo to match:
+		// every live agent is a valid reviewer.
+		if (!tab.repoPath) {
+			return terminals
+				.filter((terminal) => terminal?.sessionId && terminal.agentType)
+				.map((terminal) => ({
+					sessionId: terminal!.sessionId!,
+					label: terminal!.name ?? terminal!.sessionId!,
+				}));
+		}
+		return repositoryReviewAgents(terminals, tab.repoPath);
 	});
+	/** Workers under their coordinator, and the agent that opened this file named. */
+	const agentOptions = createMemo(() =>
+		arrangeReviewAgents(
+			reviewAgents(),
+			terminalsStore.getIds().map((id) => terminalsStore.get(id)),
+			props.tab.type === "file" ? props.tab.openerTuicSession : undefined,
+			t("markdownTab.openedThisFile", "opened this file"),
+		),
+	);
 
 	createEffect(() => {
 		const agents = reviewAgents();
@@ -611,7 +631,7 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 		const captured = reviewBaseline.capture();
 		setSendingChanges(true);
 		try {
-			const changedLines = await invoke<string | null>("markdown_review_changed_lines", {
+			const changedLines = await invoke<MarkdownReviewChanges | null>("markdown_review_changed_lines", {
 				path,
 				baseline: captured.baseline,
 				expected: sentContent,
@@ -751,7 +771,7 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 								<Show when={reviewAgents().length === 0}>
 									<option value="">{t("markdownTab.noAgents", "No agents")}</option>
 								</Show>
-								<For each={reviewAgents()}>{(agent) => <option value={agent.sessionId}>{agent.label}</option>}</For>
+								<For each={agentOptions()}>{(agent) => <option value={agent.sessionId}>{agent.label}</option>}</For>
 							</Select>
 							<Button
 								class={e.btn}

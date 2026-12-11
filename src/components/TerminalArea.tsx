@@ -13,6 +13,7 @@ import { uiStore } from "../stores/ui";
 import { markdownDocumentPanelId } from "../utils/markdownDocumentPanelId";
 import { shouldAutoSubmitSuggestion } from "../utils/sendCommand";
 import { sendTextToSession } from "../utils/sendToActiveTerminal";
+import { CodeEditorTabHost } from "./CodeEditorPanel/CodeEditorTabHost";
 import { PaneNodeView } from "./PaneTree/PaneTree";
 import SuggestOverlay from "./SuggestOverlay/SuggestOverlay";
 import { MdTabContent } from "./shared/MdTabContent";
@@ -20,13 +21,11 @@ import { Terminal } from "./Terminal";
 import s from "./TerminalArea.module.css";
 import TipOfTheDay from "./TipOfTheDay/TipOfTheDay";
 
-const CodeEditorTab = lazy(() =>
-	import("./CodeEditorPanel/CodeEditorTab").then((module) => ({ default: module.CodeEditorTab })),
-);
 const DiffTab = lazy(() => import("./DiffTab/DiffTab").then((module) => ({ default: module.DiffTab })));
 
 export interface TerminalAreaProps {
 	onTerminalFocus: (id: string) => void;
+	onOpenSettings?: (tab?: string) => void;
 	onCloseTab: (id: string) => void;
 	onOpenFilePath: (path: string, line?: number, col?: number) => void;
 	onContextMenu: (e: MouseEvent) => void;
@@ -42,7 +41,7 @@ const SuggestOverlayContainer: Component = () => {
 	const activeId = () => terminalsStore.state.activeId;
 	const dismissed = () => active()?.suggestDismissed;
 	return (
-		<Show when={actions()?.length && !dismissed()}>
+		<Show when={active()?.viewMode !== "chat" && actions()?.length && !dismissed()}>
 			{(() => {
 				// Capture terminal ID at render time so dismiss always targets the right terminal
 				const capturedId = activeId()!;
@@ -99,9 +98,15 @@ export const TerminalArea: Component<TerminalAreaProps> = (props) => {
 		}
 	});
 
+	const openTerminalMenu = (e: MouseEvent) => {
+		// The split pane still sees the event to activate its group, but the Browser tab owns its menu.
+		if (e.target instanceof Element && e.target.closest("[data-browser-tab]")) return;
+		props.onContextMenu(e);
+	};
+
 	return (
 		<div id="terminal-container">
-			<div id="terminal-panes" ref={attachTo} onContextMenu={props.onContextMenu}>
+			<div id="terminal-panes" ref={attachTo} onContextMenu={openTerminalMenu}>
 				{/* Empty state when no tabs are open and no split active */}
 				<Show
 					when={
@@ -123,6 +128,7 @@ export const TerminalArea: Component<TerminalAreaProps> = (props) => {
 					{(root) => (
 						<div style={{ visibility: hasActiveOrphan() ? "hidden" : "visible", display: "contents" }}>
 							<PaneNodeView
+								onOpenSettings={props.onOpenSettings}
 								node={root()}
 								visible={() => !hasActiveOrphan()}
 								onCloseTab={props.onCloseTab}
@@ -167,10 +173,10 @@ export const TerminalArea: Component<TerminalAreaProps> = (props) => {
 											data-drop-target="pane"
 										>
 											<Terminal
+												onOpenSettings={props.onOpenSettings}
 												id={id}
 												cwd={terminal?.cwd || null}
 												onFocus={props.onTerminalFocus}
-												onSessionCreated={() => {}}
 												onOpenFilePath={props.onOpenFilePath}
 												metaHotkeys={metaHotkeys()}
 												onCwdChange={props.onCwdChange}
@@ -240,18 +246,16 @@ export const TerminalArea: Component<TerminalAreaProps> = (props) => {
 											onContextMenu={(e) => e.stopPropagation()}
 										>
 											{editTab && (
-												<Suspense>
-													<CodeEditorTab
-														id={id}
-														repoPath={editTab.repoPath}
-														fsRoot={editTab.fsRoot}
-														filePath={editTab.filePath}
-														initialLine={editTab.initialLine}
-														initialCol={editTab.initialCol}
-														externalEditable={editTab.externalEditable}
-														onClose={() => props.onCloseTab(id)}
-													/>
-												</Suspense>
+												<CodeEditorTabHost
+													id={id}
+													repoPath={editTab.repoPath}
+													fsRoot={editTab.fsRoot}
+													filePath={editTab.filePath}
+													initialLine={editTab.initialLine}
+													initialCol={editTab.initialCol}
+													externalEditable={editTab.externalEditable}
+													onClose={() => props.onCloseTab(id)}
+												/>
 											)}
 										</div>
 									);

@@ -3,6 +3,7 @@ use super::native_host::NativeBinding;
 use super::native_issue_source::IssueSource;
 use super::neutral_effects::EffectKey;
 use crate::github_pr_api::{PrApi, RepoApi};
+use crate::provider_gateway::contracts::Origin;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -14,7 +15,7 @@ pub(super) struct IssueReadRequest {}
 pub(super) struct IssueReadReceipt {
     pub source: IssueSource,
     pub issue: Value,
-    /// The issue as model input: the JSON of `context()`. A workflow binds a
+    /// The issue as model input: the marked JSON of `context()`. A workflow binds a
     /// model `text` input to it, so the model sees the title and labels too.
     #[serde(default)]
     pub text: String,
@@ -26,7 +27,8 @@ impl IssueReadReceipt {
             issue,
             text: String::new(),
         };
-        receipt.text = receipt.context().to_string();
+        receipt.text =
+            super::neutral_model_request::untrusted_remote_text(&receipt.context().to_string());
         receipt
     }
     /// Repository, number, title, body and label names of the issue.
@@ -70,7 +72,13 @@ pub(super) async fn read(
         .store
         .trigger_intent(receipt)?
         .ok_or("issue trigger receipt unavailable")?;
-    let api = RepoApi::resolve(&state, &bound.context.workspace_path().to_string_lossy()).await?;
+    let api = RepoApi::workflow(
+        &state,
+        &bound.context.workspace_path().to_string_lossy(),
+        Origin::background("workflow.native_issue_read.read"),
+        &key.fence.run,
+    )
+    .await?;
     let source = IssueSource {
         receipt: receipt.into(),
         account: api.account.id.clone(),

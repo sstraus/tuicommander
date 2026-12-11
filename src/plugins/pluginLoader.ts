@@ -12,6 +12,7 @@ import { appLogger } from "../stores/appLogger";
 import { pluginStore } from "../stores/pluginStore";
 import { terminalsStore } from "../stores/terminals";
 import { isTauri } from "../transport";
+import { randomUuid } from "../utils/randomId";
 import { compareAppVersion } from "../utils/semver";
 import { updateAppConfig } from "../utils/updateAppConfig";
 import { importPluginModule } from "./pluginModuleImport";
@@ -25,17 +26,6 @@ import type { TuiPlugin } from "./types";
 
 /** Current app version for minAppVersion checks */
 const APP_VERSION = __APP_VERSION__;
-
-// ---------------------------------------------------------------------------
-// Built-in plugin registry (populated by initPlugins to avoid circular imports)
-// ---------------------------------------------------------------------------
-
-const builtInPluginMap = new Map<string, TuiPlugin>();
-
-/** Register a built-in plugin so it can be toggled on/off */
-export function registerBuiltInPlugin(plugin: TuiPlugin): void {
-	builtInPluginMap.set(plugin.id, plugin);
-}
 
 // ---------------------------------------------------------------------------
 // Manifest type (matches Rust PluginManifest serialization)
@@ -145,39 +135,25 @@ export async function setPluginEnabled(id: string, enabled: boolean): Promise<vo
 	disabledPluginIds = list;
 	pluginStore.updatePlugin(id, { enabled });
 
-	// Check if this is a built-in plugin
-	const builtIn = builtInPluginMap.get(id);
-
 	if (enabled) {
-		if (builtIn) {
-			// Re-register built-in plugin
-			await pluginRegistry.register(builtIn);
-		} else {
-			// Load external plugin from disk
-			const manifests = await invoke<PluginManifest[]>("list_user_plugins");
-			const manifest = manifests.find((m) => m.id === id);
-			if (manifest) {
-				const error = validateManifest(manifest);
-				if (error) {
-					pluginStore.getLogger(id).error(error);
-					pluginStore.updatePlugin(id, { error, loaded: false });
-				} else {
-					await loadPlugin(manifest);
-				}
+		// Load external plugin from disk
+		const manifests = await invoke<PluginManifest[]>("list_user_plugins");
+		const manifest = manifests.find((m) => m.id === id);
+		if (manifest) {
+			const error = validateManifest(manifest);
+			if (error) {
+				pluginStore.getLogger(id).error(error);
+				pluginStore.updatePlugin(id, { error, loaded: false });
+			} else {
+				await loadPlugin(manifest);
 			}
 		}
 	} else {
 		// Retire pending imports before an asynchronous unregister can yield.
 		activeLoads.delete(id);
-		// Unload the plugin
-		if (builtIn) {
-			await pluginRegistry.unregister(id);
-			pluginStore.updatePlugin(id, { loaded: false });
-		} else {
-			// pluginRegistry.unregister() already issues the Rust-side unregister.
-			await pluginRegistry.unregister(id);
-			loadedPluginIds.delete(id);
-		}
+		// pluginRegistry.unregister() already issues the Rust-side unregister.
+		await pluginRegistry.unregister(id);
+		loadedPluginIds.delete(id);
 	}
 }
 
@@ -216,6 +192,13 @@ export function pluginModuleUrl(id: string, main: string, windows: boolean, vers
 const activeLoads = new Map<string, symbol>();
 let lastModuleVersion = 0;
 
+// A WebView reload aborts every import the outgoing document still has in flight.
+// Those rejections say nothing about the plugin: the incoming document loads it again.
+let documentUnloading = false;
+globalThis.addEventListener?.("pagehide", () => {
+	documentUnloading = true;
+});
+
 async function loadPlugin(manifest: PluginManifest): Promise<void> {
 	const cycle = Symbol();
 	activeLoads.set(manifest.id, cycle);
@@ -232,7 +215,6 @@ async function loadPluginCycle(manifest: PluginManifest, cycle: symbol): Promise
 	// Register in pluginStore so UI can see it even before load completes
 	pluginStore.registerPlugin(manifest.id, {
 		manifest,
-		builtIn: false,
 		enabled: true,
 		loaded: false,
 	});
@@ -253,7 +235,7 @@ async function loadPluginCycle(manifest: PluginManifest, cycle: symbol): Promise
 	// supplies. A per-plugin token was considered and rejected: same-realm JS can
 	// read, proxy or monkey-patch it, so it would be a boundary in name only.
 	//
-	const loadCycleId = crypto.randomUUID();
+	const loadCycleId = randomUuid();
 	const isCurrent = () => activeLoads.get(manifest.id) === cycle && !disabledPluginIds.has(manifest.id);
 	let mod: unknown;
 	// Three attempts total, with four seconds of scheduled delay. Only import
@@ -272,6 +254,10 @@ async function loadPluginCycle(manifest: PluginManifest, cycle: symbol): Promise
 			break;
 		} catch (err) {
 			if (!isCurrent()) return;
+			if (documentUnloading) {
+				appLogger.debug("plugin", `Import of plugin "${manifest.id}" aborted by document unload`, { url });
+				return;
+			}
 			// Read error fields across realms too; instanceof can miss a native loader error.
 			const importError = err as { name?: unknown; message?: unknown; status?: unknown } | null | undefined;
 			const msg = typeof importError?.message === "string" ? importError.message : String(err);
@@ -398,7 +384,7 @@ export function replayActiveAgents(store: typeof terminalsStore): void {
 			});
 			pluginRegistry.dispatchStructuredEvent(
 				"awaiting",
-				{ awaiting: t.awaitingInput === "question", confident: t.awaitingInputConfident === true },
+				{ awaiting: t.sessionActivity === "question", confident: t.awaitingInputConfident === true },
 				t.sessionId,
 			);
 			if (t.shellState) {
@@ -465,7 +451,6 @@ export async function loadPluginsConcurrently(
 			if (disabledPluginIds.has(manifest.id)) {
 				pluginStore.registerPlugin(manifest.id, {
 					manifest,
-					builtIn: false,
 					enabled: false,
 					loaded: false,
 				});

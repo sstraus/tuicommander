@@ -8,6 +8,7 @@ const diagnostics = vi.hoisted(() => ({ enabled: true }));
 vi.mock("../../utils/perfDebug", () => ({ isPerfDebug: () => diagnostics.enabled }));
 vi.mock("../../stores/appLogger", () => ({ appLogger: { debug: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 vi.mock("../../transport", () => ({
+	subscribeEvents: vi.fn(async () => () => {}),
 	rpc: vi.fn(async () => ({})),
 	HttpRpcError: class extends Error {},
 }));

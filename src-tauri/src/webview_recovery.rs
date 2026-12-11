@@ -36,10 +36,9 @@
 
 use std::time::Duration;
 
-/// How often the main frame's URL is checked. The probe is a round trip through
-/// the event loop, so it is kept well below the cost of the diagnostics tick;
-/// fifteen seconds of white screen before self-healing is not worth polling
-/// harder for.
+/// Interval between main-frame URL probes. A lost document can remain blank
+/// until the next probe, plus event-loop and recovery delay. This interval is
+/// a recovery-latency trade-off, not a measured probe-cost guarantee.
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Let the window boot before judging it. A webview that has not committed its

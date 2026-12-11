@@ -1,7 +1,7 @@
 /** Supported agent types */
 export type AgentType =
 	| "claude"
-	| "gemini"
+	| "agy"
 	| "opencode"
 	| "codex"
 	| "amp"
@@ -17,7 +17,7 @@ export type AgentType =
 /** Runtime array for validating backend strings against AgentType */
 export const AGENT_TYPES: readonly AgentType[] = [
 	"claude",
-	"gemini",
+	"agy",
 	"opencode",
 	"codex",
 	"amp",
@@ -54,24 +54,8 @@ export interface AgentConfig {
 	 * Null for agents with no local session storage (cloud-only, single-file, SQLite, etc.).
 	 */
 	sessionDiscovery: SessionDiscoveryConfig | null;
-	spawnArgs: (prompt: string, options?: AgentSpawnOptions) => string[];
-	outputFormat: "text" | "jsonl" | "markdown";
 	/** Default headless command template. Used when user hasn't configured a custom one. */
 	defaultHeadlessTemplate?: string;
-	detectPatterns: {
-		rateLimit: RegExp[];
-		completion: RegExp[];
-		error: RegExp[];
-		prompt: RegExp[];
-	};
-}
-
-/** Options for spawning an agent */
-export interface AgentSpawnOptions {
-	model?: string;
-	printMode?: boolean;
-	outputFormat?: string;
-	cwd?: string;
 }
 
 /** Agent definitions */
@@ -87,45 +71,17 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		resumeCommand: "claude --continue",
 		ctrlEnterSequence: "\x1b[13;5u",
 		sessionDiscovery: { resumeWithId: (id) => `claude --resume ${id}` },
-		spawnArgs: (prompt, options = {}) => {
-			const args: string[] = [];
-			if (options.printMode) args.push("--print");
-			if (options.outputFormat) args.push("--output-format", options.outputFormat);
-			if (options.model) args.push("--model", options.model);
-			args.push(prompt);
-			return args;
-		},
-		outputFormat: "text",
-		detectPatterns: {
-			rateLimit: [/rate.?limit/i, /429/, /too many requests/i, /overloaded/i],
-			completion: [/Done \(\d+ tool uses?/i, /completed successfully/i],
-			error: [/error:/i, /failed:/i, /exception:/i],
-			prompt: [/^\s*\d+[.)]\s+.+$/gm, /\[y\/n\]/i, /select an option/i],
-		},
 	},
-	gemini: {
-		type: "gemini",
-		name: "Gemini CLI",
-		binary: "gemini",
-		description: "Google's Gemini CLI",
+	agy: {
+		type: "agy",
+		name: "Antigravity CLI",
+		binary: "agy",
+		description: "Google's Antigravity CLI (agy)",
 		interactivePromptArg: true,
-		defaultHeadlessTemplate: 'gemini "{prompt}"',
-		resumeCommand: "gemini --resume",
+		defaultHeadlessTemplate: 'agy -p "{prompt}"',
+		resumeCommand: "agy --continue",
 		ctrlEnterSequence: "\x1b[13;5u",
-		sessionDiscovery: { resumeWithId: (id) => `gemini --resume ${id}` },
-		spawnArgs: (prompt, options = {}) => {
-			const args: string[] = [];
-			if (options.model) args.push("--model", options.model);
-			args.push(prompt);
-			return args;
-		},
-		outputFormat: "text",
-		detectPatterns: {
-			rateLimit: [/rate.?limit/i, /429/, /quota exceeded/i, /RESOURCE_EXHAUSTED/i],
-			completion: [/task completed/i, /done/i],
-			error: [/error:/i, /failed:/i],
-			prompt: [/^\s*\d+[.)]\s+.+$/gm],
-		},
+		sessionDiscovery: { resumeWithId: (id) => `agy --conversation ${id}` },
 	},
 	opencode: {
 		type: "opencode",
@@ -136,19 +92,6 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		resumeCommand: "opencode -c",
 		ctrlEnterSequence: "\x1b[13;5u",
 		sessionDiscovery: null, // sessions stored in SQLite DB — not yet supported
-		spawnArgs: (prompt, options = {}) => {
-			const args: string[] = [];
-			if (options.model) args.push("--model", options.model);
-			args.push(prompt);
-			return args;
-		},
-		outputFormat: "text",
-		detectPatterns: {
-			rateLimit: [/rate.?limit/i, /429/, /too many requests/i],
-			completion: [/completed/i],
-			error: [/error:/i, /failed:/i],
-			prompt: [/^\s*\d+[.)]\s+.+$/gm],
-		},
 	},
 	codex: {
 		type: "codex",
@@ -160,19 +103,6 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		resumeCommand: "codex resume --last",
 		ctrlEnterSequence: "\n",
 		sessionDiscovery: { resumeWithId: (id) => `codex resume ${id}` },
-		spawnArgs: (prompt, options = {}) => {
-			const args: string[] = [];
-			if (options.model) args.push("--model", options.model);
-			args.push(prompt);
-			return args;
-		},
-		outputFormat: "jsonl",
-		detectPatterns: {
-			rateLimit: [/rate.?limit/i, /429/, /too many requests/i],
-			completion: [/completed/i],
-			error: [/error:/i, /failed:/i],
-			prompt: [/^\s*\d+[.)]\s+.+$/gm],
-		},
 	},
 	amp: {
 		type: "amp",
@@ -183,16 +113,6 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		resumeCommand: "amp threads continue",
 		ctrlEnterSequence: "\n",
 		sessionDiscovery: null, // cloud-only, no local session files
-		spawnArgs: (prompt) => {
-			return [prompt];
-		},
-		outputFormat: "text",
-		detectPatterns: {
-			rateLimit: [/rate.?limit/i, /429/, /too many requests/i, /overloaded/i],
-			completion: [],
-			error: [/error:/i, /failed:/i],
-			prompt: [/Allow this command\?/i, /\[y\/n\/!\]/i, /\[y\/n\]/i],
-		},
 	},
 	cursor: {
 		type: "cursor",
@@ -203,16 +123,6 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		resumeCommand: "cursor-agent resume",
 		ctrlEnterSequence: "\n",
 		sessionDiscovery: null, // closed-source, storage path undocumented
-		spawnArgs: (prompt) => {
-			return [prompt];
-		},
-		outputFormat: "text",
-		detectPatterns: {
-			rateLimit: [/User Provided API Key Rate Limit Exceeded/i, /RateLimitError/, /429/],
-			completion: [],
-			error: [/error:/i, /failed:/i],
-			prompt: [/\(Y\)es\/\(N\)o/],
-		},
 	},
 	goose: {
 		type: "goose",
@@ -223,20 +133,6 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		resumeCommand: "goose session --resume",
 		ctrlEnterSequence: "\n",
 		sessionDiscovery: { resumeWithId: (id) => `goose session --resume --name ${id}` },
-		spawnArgs: (prompt, options = {}) => {
-			// goose 1.49: `session` takes no positional prompt; `run -s -t` runs it, then stays interactive.
-			const args: string[] = ["run", "-s"];
-			if (options.model) args.push("--model", options.model);
-			args.push("-t", prompt);
-			return args;
-		},
-		outputFormat: "text",
-		detectPatterns: {
-			rateLimit: [/rate.?limit/i, /429/, /too many requests/i],
-			completion: [],
-			error: [/error:/i, /failed:/i],
-			prompt: [/\[y\/n\]/i],
-		},
 	},
 	grok: {
 		type: "grok",
@@ -248,19 +144,6 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		resumeCommand: "grok --continue",
 		ctrlEnterSequence: "\n",
 		sessionDiscovery: { resumeWithId: (id) => `grok --resume ${id}` },
-		spawnArgs: (prompt, options = {}) => {
-			const args: string[] = [];
-			if (options.model) args.push("--model", options.model);
-			args.push(prompt);
-			return args;
-		},
-		outputFormat: "text",
-		detectPatterns: {
-			rateLimit: [/rate.?limit/i, /429/, /too many requests/i, /overloaded/i],
-			completion: [],
-			error: [/error:/i, /failed:/i],
-			prompt: [/\[y\/n\]/i],
-		},
 	},
 	droid: {
 		type: "droid",
@@ -271,16 +154,6 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		resumeCommand: null,
 		ctrlEnterSequence: "\x1b[13;5u",
 		sessionDiscovery: null,
-		spawnArgs: (prompt) => {
-			return [prompt];
-		},
-		outputFormat: "text",
-		detectPatterns: {
-			rateLimit: [/rate.?limit/i, /429/, /too many requests/i],
-			completion: [],
-			error: [/error:/i, /failed:/i],
-			prompt: [/\[y\/n\]/i],
-		},
 	},
 	pi: {
 		type: "pi",
@@ -294,20 +167,6 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		// `--continue` already resumes the newest session for the cwd, which is what resume
 		// needs. Disk discovery stays unwired until something requires a specific session id.
 		sessionDiscovery: null,
-		spawnArgs: (prompt, options = {}) => {
-			const args: string[] = [];
-			if (options.printMode) args.push("--print");
-			if (options.model) args.push("--model", options.model);
-			args.push(prompt);
-			return args;
-		},
-		outputFormat: "text",
-		detectPatterns: {
-			rateLimit: [/rate.?limit/i, /429/, /too many requests/i, /overloaded/i],
-			completion: [],
-			error: [/error:/i, /failed:/i],
-			prompt: [/\[y\/n\]/i],
-		},
 	},
 	ego: {
 		type: "ego",
@@ -320,14 +179,6 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		resumeCommand: "ego resume",
 		ctrlEnterSequence: "\x1b[13;5u",
 		sessionDiscovery: { resumeWithId: (id) => `ego resume ${id}` },
-		spawnArgs: (prompt) => [prompt],
-		outputFormat: "text",
-		detectPatterns: {
-			rateLimit: [/rate.?limit/i, /429/, /too many requests/i],
-			completion: [],
-			error: [/error:/i, /failed:/i],
-			prompt: [],
-		},
 	},
 	git: {
 		type: "git",
@@ -337,14 +188,6 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		resumeCommand: null,
 		ctrlEnterSequence: "\x1b[13;5u",
 		sessionDiscovery: null,
-		spawnArgs: () => [],
-		outputFormat: "text",
-		detectPatterns: {
-			rateLimit: [],
-			completion: [],
-			error: [/error:/i, /failed:/i, /fatal:/i],
-			prompt: [],
-		},
 	},
 	api: {
 		type: "api",
@@ -355,14 +198,6 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		resumeCommand: null,
 		ctrlEnterSequence: "\x1b[13;5u",
 		sessionDiscovery: null,
-		spawnArgs: () => [],
-		outputFormat: "text",
-		detectPatterns: {
-			rateLimit: [],
-			completion: [],
-			error: [],
-			prompt: [],
-		},
 	},
 };
 
@@ -372,6 +207,7 @@ export interface AgentRunConfig {
 	command: string;
 	args: string[];
 	model?: string;
+	when_to_use?: string;
 	env: Record<string, string>;
 	is_default: boolean;
 }
@@ -457,7 +293,7 @@ export const LIMITED_SUPPORT_LABEL = "limited support, need more tests";
 /** Which agents support MCP configuration */
 export const MCP_SUPPORT: Record<AgentType, boolean> = {
 	claude: true,
-	gemini: true,
+	agy: true,
 	opencode: true,
 	codex: true,
 	amp: true,
@@ -479,11 +315,11 @@ export const MCP_SUPPORT: Record<AgentType, boolean> = {
  * Agent adapters for hook state instrumentation. Availability is host-specific:
  * Settings must also read get_agent_hook_state on the owning machine; native
  * Windows reports unsupported regardless of these adapter declarations.
- * Claude/Gemini/Grok/Codex use settings-hooks; OpenCode uses a code-extension plugin.
+ * Claude/Antigravity/Grok/Codex use settings-hooks; OpenCode uses a code-extension plugin.
  */
 export const HOOK_SUPPORT: Record<AgentType, boolean> = {
 	claude: true,
-	gemini: true,
+	agy: true,
 	opencode: true,
 	codex: true,
 	amp: false,
@@ -502,7 +338,7 @@ export const HOOK_SUPPORT: Record<AgentType, boolean> = {
 /** Agent display info for UI */
 export const AGENT_DISPLAY: Record<AgentType, { icon: string; color: string; foreground: string }> = {
 	claude: { icon: "C", color: "#d97706", foreground: "var(--identity-on-light)" },
-	gemini: { icon: "G", color: "#4285f4", foreground: "var(--identity-on-light)" },
+	agy: { icon: "G", color: "#4285f4", foreground: "var(--identity-on-light)" },
 	opencode: { icon: "O", color: "#10a37f", foreground: "var(--identity-on-light)" },
 	codex: { icon: "X", color: "#ffffff", foreground: "var(--identity-on-light)" },
 	amp: { icon: "A", color: "#ff5543", foreground: "var(--identity-on-light)" },

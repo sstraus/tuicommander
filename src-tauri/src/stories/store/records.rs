@@ -113,10 +113,10 @@ pub(super) fn require_actionable_dependency(dependency: &Story) -> Result<(), St
 
 pub(super) fn check_revision(story: &Story, expected: i64) -> Result<(), String> {
     if story.revision != expected {
-        return Err(format!(
-            "stale story revision: expected {expected}, current {}",
+        return Err(crate::error_code::ErrorCode::StaleRevision.coded(format!(
+            "story revision: expected {expected}, current {}",
             story.revision
-        ));
+        )));
     }
     Ok(())
 }
@@ -132,7 +132,7 @@ pub(super) fn save_story(
         params![encode(story)?, story.status.as_str(), story.revision, story.claim_session, story.id, expected],
     ).map_err(|e| format!("save story: {e}"))?;
     if updated != 1 {
-        return Err("stale story revision".into());
+        return Err(crate::error_code::ErrorCode::StaleRevision.coded("story revision changed"));
     }
     Ok(())
 }

@@ -18,7 +18,12 @@ interface Transition {
 }
 
 /** The stable identity remains visible even after the claiming terminal closes. */
-export function StoryMetadata(props: { project: string; story: EditableStory & { claimSession: string | null } }) {
+export function StoryMetadata(props: {
+	project: string;
+	connectionId?: string | null;
+	story: EditableStory & { claimSession: string | null };
+}) {
+	const ownerArgs = props.connectionId === undefined ? ([] as const) : ([props.connectionId] as const);
 	const [history, setHistory] = createSignal<Transition[]>([]);
 	const [error, setError] = createSignal("");
 	const [loading, setLoading] = createSignal(false);
@@ -35,10 +40,14 @@ export function StoryMetadata(props: { project: string; story: EditableStory & {
 		setLoading(true);
 		setError("");
 		try {
-			const reply = await invoke<{ type: string; value: Transition[] }>("story_action_command", {
-				project: props.project,
-				action: { action: "transition_history", story_id: storyId },
-			});
+			const reply = await invoke<{ type: string; value: Transition[] }>(
+				"story_action_command",
+				{
+					project: props.project,
+					action: { action: "transition_history", story_id: storyId },
+				},
+				...ownerArgs,
+			);
 			if (reply.type !== "transitions") throw new Error("Invalid transition history response");
 			if (current === request) setHistory(reply.value);
 		} catch (cause) {

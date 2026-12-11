@@ -1,6 +1,7 @@
 //! Strict typed requests; the native provider never accepts argv or shell text.
 use super::native_git::{CommitRequest, NativeFailure, PushRequest};
 use super::native_host::NativeBinding;
+use super::native_operations::NativeContext;
 use super::native_story::StoryRequest;
 use super::neutral_effects::{EffectObservation, EffectOutcome, NeutralEffect};
 use super::neutral_execution::NeutralResult;
@@ -39,6 +40,12 @@ pub(super) fn validate_request(
     handler: &str,
     inputs: &BTreeMap<String, Value>,
 ) -> Result<(), String> {
+    if handler == super::native_worker::STOP_HANDLER {
+        return super::native_worker::target_attempt(inputs).map(|_| ());
+    }
+    if handler == super::native_worker::HANDLER {
+        return super::native_worker::Request::parse(inputs).map(|_| ());
+    }
     if handler == super::correction_policy::HANDLER {
         return super::correction_policy::validate(inputs);
     }
@@ -171,15 +178,13 @@ fn execute(bound: &NativeBinding, effect: &NeutralEffect) -> Result<Value, Nativ
             bound,
             &effect.key,
             &request::<super::native_issue_graph::Request>(inputs)?,
-            crate::stories::story_backend_for(&context.workspace_path().to_string_lossy())?
-                .as_ref(),
+            run_story_backend(context)?.as_ref(),
         )?),
         super::native_issue_prepare::HANDLER => value(&super::native_issue_prepare::prepare(
             bound,
             &effect.key,
             &request::<super::native_issue_prepare::Request>(inputs)?,
-            crate::stories::story_backend_for(&context.workspace_path().to_string_lossy())?
-                .as_ref(),
+            run_story_backend(context)?.as_ref(),
         )?),
         "native.issue.read" => value(
             &tokio::runtime::Handle::current()
@@ -198,8 +203,7 @@ fn execute(bound: &NativeBinding, effect: &NeutralEffect) -> Result<Value, Nativ
         super::native_role_context::HANDLER => value(&super::native_role_context::read(
             bound,
             &effect.key,
-            crate::stories::story_backend_for(&context.workspace_path().to_string_lossy())?
-                .as_ref(),
+            run_story_backend(context)?.as_ref(),
             &request::<super::native_role_context::Request>(inputs)?,
         )?),
         "native.agent.report.read" => {
@@ -276,14 +280,12 @@ fn execute(bound: &NativeBinding, effect: &NeutralEffect) -> Result<Value, Nativ
         "native.story.cohort.observe" => value(&super::native_cohort::observe(
             context,
             &effect.key,
-            crate::stories::story_backend_for(&context.workspace_path().to_string_lossy())?
-                .as_ref(),
+            run_story_backend(context)?.as_ref(),
             &request::<super::native_cohort::Cohort>(inputs)?,
         )?),
         "native.story.read" => value(&super::native_story::read(
             context,
-            crate::stories::story_backend_for(&context.workspace_path().to_string_lossy())?
-                .as_ref(),
+            run_story_backend(context)?.as_ref(),
             &request::<super::native_story::ReadRequest>(inputs)?,
         )?),
         "native.story.cohort.created" => value(&super::native_cohort::created_receipt(
@@ -291,24 +293,23 @@ fn execute(bound: &NativeBinding, effect: &NeutralEffect) -> Result<Value, Nativ
                 context,
                 &bound.store,
                 &effect.key,
-                crate::stories::story_backend_for(&context.workspace_path().to_string_lossy())?
-                    .as_ref(),
+                run_story_backend(context)?.as_ref(),
                 &request::<super::native_cohort::CreatedRequest>(inputs)?,
             )?,
+            effect.invocation.descriptor.handler.version,
         )),
         "native.story.create" => value(&super::native_story_create::create(
             context,
             &bound.store,
             &effect.key,
-            crate::stories::story_backend_for(&context.workspace_path().to_string_lossy())?
-                .as_ref(),
+            run_story_backend(context)?.as_ref(),
             &request::<super::native_story_create::CreateRequest>(inputs)?,
         )?),
         "native.story.transition" => value(&super::native_story::transition(
             context,
             &bound.store,
             &effect.key,
-            crate::stories::story_backend()?.as_ref(),
+            run_story_backend(context)?.as_ref(),
             &request::<StoryRequest>(inputs)?,
         )?),
         handler => Err(NativeFailure::Refused(format!(
@@ -316,6 +317,13 @@ fn execute(bound: &NativeBinding, effect: &NeutralEffect) -> Result<Value, Nativ
         ))),
     }
 }
+/// The story backend a run reads and moves stories through: its project's.
+pub(super) fn run_story_backend(
+    context: &NativeContext,
+) -> Result<Box<dyn crate::stories::StoryBackend>, String> {
+    crate::stories::story_backend_for(&context.workspace_path().to_string_lossy())
+}
+
 pub(super) fn invoke(bound: &NativeBinding, effect: &NeutralEffect) -> EffectObservation {
     if matches!(
         effect.invocation.descriptor.handler.name.as_str(),

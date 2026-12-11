@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Seeing every agent at a glance — TUICommander Blog</title>
+  <meta name="description" content="Which agent is working, which is waiting for you, and which tool is it using right now? The status bar, Activity Dashboard, sidebar cards and menu-bar icon each answer at a different distance." />
+
+  <meta property="og:title" content="Seeing every agent at a glance — TUICommander" />
+  <meta property="og:description" content="Which agent is working, which is waiting for you, and which tool is it using right now? The status bar, Activity Dashboard, sidebar cards and menu-bar icon each answer at a different distance." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/agents-at-a-glance.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-30">November 30, 2026</time>
+      <h1>Seeing every agent at a glance</h1>
+      <p class="blog-post-summary">Which agent is working, which is waiting for you, and which tool is it using right now? The status bar, Activity Dashboard, sidebar cards and menu-bar icon each answer at a different distance.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>Different questions, different distances</h2>
+      <p>With one agent, you look at its terminal. With ten, you need to ask three different questions. What is this agent doing right now? Which of them needs me? And, when the window is hidden, is anything happening at all?</p>
+      <p>We covered the tab dots in <a href="/blog/agent-observability.html">agent observability</a>. Since then we added four more views, each for a different distance from the screen.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Which tool is it using now</h2>
+      <p>While an agent runs a tool, the agent badge in the status bar shows the tool name after a dot, for example <code>claude · Bash</code>. On mobile, the session card and the session details sheet show it as <strong>Current tool</strong>.</p>
+      <p>The name comes only from verified native metadata of the terminal’s own session: Claude, Codex and Grok hooks, ego terminal events, and the managed Pi extension and OpenCode plugin. TUICommander shows only the name, at most 64 characters, and never the tool arguments. If several tools run at once, the newest shows, and a turn end, a cancelled turn, a session end or an idle prompt clears them. The readout never changes Working, Idle or Input. agy and ego AI Chat show no tool readout, and the Pi extension and OpenCode plugin need a reinstall in Settings after an update to get it.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>The Agents ticker and the Activity Dashboard</h2>
+      <p>Click the <strong>Agents</strong> ticker in the status bar, or press <code>Cmd+Shift+A</code>, to open the Activity Dashboard. Each row shows the terminal name, the detected agent with its brand icon, a colored status and a relative last-activity time that refreshes on its own. Green means working, yellow waiting for input, red rate-limited with a countdown, and gray idle. Spawned agents carry a small robot marker; hover it to see the parent terminal.</p>
+      <p>The overlay stays compact in the main window, and you can detach it into its own window and keep it on a second screen. The dashboard also lists reported failures, blocked agents and undelivered input, and shows an agent’s <code>stalled</code> flag only when its host reports it.</p>
+      <figure class="blog-figure">
+        <img src="/shots/o-activity.webp" alt="The Activity Dashboard listing many terminals across projects, each with its agent type, a Working status and a one-line intent" width="2000" height="1181" loading="lazy" />
+        <figcaption>The Activity Dashboard: every terminal with its project, agent, status and what it says it is doing.</figcaption>
+      </figure>
+    </div>
+
+    <div class="blog-section">
+      <h2>Agent cards in the sidebar</h2>
+      <p>Turn on <strong>Settings → Appearance → Tabs → Nested Terminal Tabs</strong>. Each branch with open terminals then gets a branch icon that shows or hides its agents, while clicking the rest of the row still opens the branch. Expanded, one activity card lists the sessions of that branch: agent icon, terminal name, current intent or task, age of the last update and status. Plain shells appear as terminal rows too.</p>
+      <p>The <strong>layout button</strong> in the sidebar toolbar cycles between three modes and prints the current one on itself: <strong>R</strong> (rich), <strong>C</strong> (compact) and <strong>H</strong> (harness-only, with rich rows). Rich adds a Working, Needs input or Error pill, the intent line below a working agent, in-session subagents and, for the branch, ahead/behind, diff stats and a dirty badge. Compact keeps one-line rows and puts the same facts in tooltips.</p>
+      <figure class="blog-figure">
+        <img src="/shots/o-sidebar.webp" alt="The sidebar in rich layout, with projects, branches and agent rows showing a Working pill and the current intent" width="2000" height="1181" loading="lazy" />
+        <figcaption>Rich layout (the R on the toolbar): each agent row shows its state and what it is working on.</figcaption>
+      </figure>
+    </div>
+
+    <div class="blog-section">
+      <h2>When the window is not in front</h2>
+      <p>In <strong>General → Confirmations</strong>, <strong>Tray and menu-bar icon</strong> selects Always, Only in background (the default) or Never. The tray menu offers Show TUICommander, live working and awaiting counts, and Quit. An attention mark appears when something needs you and clears when you show the window. If the tray cannot be created, or the Linux desktop has no tray host such as stock GNOME, closing minimizes the window so it stays reachable.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <p>Nested rows are off by default and only show agents in terminals you have open and assigned to a branch; enabling them does not detect or start anything else. The H layout is not restored at startup: a saved H opens as R, because harness sessions are not live yet then. The tool readout depends on the agent exposing verified metadata, so some agents show none.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Open the Activity Dashboard with <code>Cmd+Shift+A</code> while a few agents run, then enable Nested Terminal Tabs and cycle the layout button. The sidebar and dashboard are described in the <a href="https://tuicommander.com/docs/user-guide/sidebar.html">sidebar guide</a> and the <a href="https://tuicommander.com/docs/user-guide/command-palette.html">command palette and dashboard guide</a>.</p>
+    </div>
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

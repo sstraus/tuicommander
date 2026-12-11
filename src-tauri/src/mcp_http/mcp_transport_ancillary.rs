@@ -1,56 +1,54 @@
 use crate::AppState;
 use crate::pty::resolve_shell;
+use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::Arc;
 #[cfg(feature = "desktop")]
 use tauri::Emitter;
 
+use super::mcp_debug_action::DebugAction;
+use super::mcp_remote_action::RemoteAction;
+use super::mcp_repo_action::RepoAction;
 use super::mcp_transport::insert_optional_value;
 use super::mcp_transport::run_blocking_handler;
 use super::mcp_transport::to_json_or_error;
-use super::mcp_transport_catalogue::DEBUG_ACTIONS;
-use super::mcp_transport_catalogue::REMOTE_ACTIONS;
-use super::mcp_transport_catalogue::REPO_ACTIONS;
-use super::mcp_transport_catalogue::UI_ACTIONS;
-#[cfg(feature = "dictation")]
-use super::mcp_transport_catalogue::VOICE_ACTIONS;
 use super::mcp_transport_catalogue::validate_mcp_repo_path;
 use super::mcp_transport_peer::PEER_IDENTITY_BIND_LOCK;
-use super::mcp_transport_session_agent::require_action;
-use super::mcp_transport_session_agent::require_path;
+use super::mcp_ui_action::UiAction;
 
-#[cfg(test)]
-pub(super) static WORKTREE_LIST_TIMINGS: std::sync::LazyLock<
-    dashmap::DashMap<String, Vec<(String, std::time::Duration)>>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
+#[cfg(feature = "dictation")]
+use super::mcp_voice_action::VoiceAction;
 
 pub(super) async fn handle_remote_update(
     state: &Arc<AppState>,
     args: &serde_json::Value,
 ) -> serde_json::Value {
-    let action = match require_action(args, "remote", REMOTE_ACTIONS) {
+    let action = match RemoteAction::deserialize(args) {
         Ok(action) => action,
-        Err(error) => return error,
+        Err(error) => return serde_json::json!({"error": error.to_string()}),
     };
-    let Some(id) = args["connection_id"].as_str().filter(|id| !id.is_empty()) else {
-        return serde_json::json!({"error": "remote action requires connection_id"});
-    };
-    let result = match action {
-        "preview" => crate::remote_update::prepare(state, id).await,
-        "update" => {
-            let Some(count) = args["confirmed_sessions"]
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-            else {
-                return serde_json::json!({"error": "remote update requires confirmed_sessions"});
-            };
-            let Some(digest) = args["expected_sha256"].as_str() else {
-                return serde_json::json!({"error": "remote update requires expected_sha256"});
-            };
-            crate::remote_update::update_and_restart(state, id, count, digest).await
+    let id = match &action {
+        RemoteAction::Preview { connection_id } | RemoteAction::Update { connection_id, .. } => {
+            connection_id
         }
-        _ => {
-            return serde_json::json!({"error": format!("Unknown remote action {action}. Available: {REMOTE_ACTIONS}")});
+    };
+    if id.is_empty() {
+        return serde_json::json!({"error": "remote action requires connection_id"});
+    }
+    let result = match &action {
+        RemoteAction::Preview { .. } => crate::remote_update::prepare(state, id).await,
+        RemoteAction::Update {
+            confirmed_sessions,
+            expected_sha256,
+            ..
+        } => {
+            crate::remote_update::update_and_restart(
+                state,
+                id,
+                *confirmed_sessions,
+                expected_sha256,
+            )
+            .await
         }
     };
     match result {
@@ -67,75 +65,62 @@ fn registered_spelling(path: &str) -> std::io::Result<String> {
     ))
 }
 
-pub(super) async fn handle_github(
-    state: &Arc<AppState>,
-    args: &serde_json::Value,
-) -> serde_json::Value {
-    let action = match require_action(args, "repo", REPO_ACTIONS) {
-        Ok(a) => a,
-        Err(e) => return e,
-    };
-    match action {
-        "status" => {
-            // Cross-repo aggregate (or the one repo named by `path`): for each workspace repo, return branch/ahead/behind/open PRs
-            // Reads from poller cache to avoid fan-out API calls
-            let repo_data = crate::config::load_repositories();
-            let repo_order = repo_data
-                .get("repoOrder")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            // Same spelling `repo add` stores, so a trailing slash or symlink still matches.
-            // An unresolvable path keeps its raw spelling and is reported as unregistered.
-            let requested = args["path"]
-                .as_str()
-                .map(|raw| registered_spelling(raw).unwrap_or_else(|_| raw.to_string()));
-            let requested = requested.as_deref();
-            if let Some(requested) = requested
-                && !repo_order.iter().any(|p| p.as_str() == Some(requested))
-            {
-                let given = args["path"].as_str().unwrap_or(requested);
-                return serde_json::json!({"error": format!(
-                    "Path '{given}' is not a registered repository. Use repo action=list to see registered paths."
-                )});
-            }
-            let mut results: Vec<serde_json::Value> = Vec::new();
-            for path_val in &repo_order {
-                let Some(path) = path_val.as_str() else {
-                    continue;
-                };
-                if requested.is_some_and(|requested| requested != path) {
-                    continue;
-                }
-                let info = crate::git::get_repo_info_cached(state, path);
-                if !info.is_git_repo {
-                    continue;
-                }
-                let gh = crate::github::get_github_status_cached(state, path);
-                let cached_prs: Vec<crate::github::BranchPrStatus> = state
-                    .git_cache
-                    .github_status
-                    .get(path)
-                    .map(|a| (*a).clone())
-                    .unwrap_or_default();
-                let open_prs = cached_prs.len();
-                let failing_ci = cached_prs.iter().filter(|p| p.checks.failed > 0).count();
-                results.push(serde_json::json!({
-                    "path": path,
-                    "branch": info.branch,
-                    "status": info.status,
-                    "ahead": gh.ahead,
-                    "behind": gh.behind,
-                    "open_prs": open_prs,
-                    "failing_ci": failing_ci,
-                }));
-            }
-            serde_json::json!(results)
-        }
-        other => serde_json::json!({"error": format!(
-            "Unknown action '{}' for tool 'repo'. Available: {}", other, REPO_ACTIONS
-        )}),
+fn handle_repo_status(state: &Arc<AppState>, path: Option<&str>) -> serde_json::Value {
+    // Cross-repo aggregate (or the one repo named by `path`): for each workspace repo, return branch/ahead/behind/open PRs
+    // Reads from poller cache to avoid fan-out API calls
+    let repo_data = crate::config::load_repositories();
+    let repo_order = repo_data
+        .get("repoOrder")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    // Same spelling `repo add` stores, so a trailing slash or symlink still matches.
+    // An unresolvable path keeps its raw spelling and is reported as unregistered.
+    let requested = path.map(|raw| registered_spelling(raw).unwrap_or_else(|_| raw.to_string()));
+    let requested = requested.as_deref();
+    if let Some(requested) = requested
+        && !repo_order.iter().any(|p| p.as_str() == Some(requested))
+    {
+        let given = path.unwrap_or(requested);
+        return serde_json::json!({"error": format!(
+            "Path '{given}' is not a registered repository. Use repo action=list to see registered paths."
+        )});
     }
+    let mut results: Vec<serde_json::Value> = Vec::new();
+    for path_val in &repo_order {
+        let Some(path) = path_val.as_str() else {
+            continue;
+        };
+        if requested.is_some_and(|requested| requested != path) {
+            continue;
+        }
+        let info = crate::git::get_repo_info_cached(state, path);
+        if !info.is_git_repo {
+            continue;
+        }
+        let gh = crate::github::get_github_status_cached(state, path);
+        let (open_prs, failing_ci) =
+            state
+                .git_cache
+                .github_status
+                .get(path)
+                .map_or((0, 0), |prs| {
+                    (
+                        prs.len(),
+                        prs.iter().filter(|p| p.checks.failed > 0).count(),
+                    )
+                });
+        results.push(serde_json::json!({
+            "path": path,
+            "branch": info.branch,
+            "status": info.status,
+            "ahead": gh.ahead,
+            "behind": gh.behind,
+            "open_prs": open_prs,
+            "failing_ci": failing_ci,
+        }));
+    }
+    serde_json::json!(results)
 }
 
 /// Create a PTY session in the given directory, returning the session ID.
@@ -188,7 +173,7 @@ async fn remove_detached_checkout(
     let _ = (force, expected_fingerprint);
     let state = state.clone();
     match tokio::task::spawn_blocking(move || {
-        crate::worktree::remove_orphan_checkout(&state, &repo_path, &worktree_path, true, &[], None)
+        crate::worktree::remove_orphan_checkout_explicit(&state, &repo_path, &worktree_path)
     })
     .await
     {
@@ -206,32 +191,29 @@ pub(super) async fn handle_worktree(
     args: &serde_json::Value,
     is_claude_code: bool,
 ) -> serde_json::Value {
-    handle_worktree_with_caller(state, args, is_claude_code, None).await
+    match RepoAction::deserialize(args) {
+        Ok(action) => handle_worktree_with_caller(state, action, is_claude_code, None).await,
+        Err(error) => serde_json::json!({"error": error.to_string()}),
+    }
 }
 
 async fn handle_worktree_with_caller(
     state: &Arc<AppState>,
-    args: &serde_json::Value,
+    action: RepoAction,
     is_claude_code: bool,
     mcp_session_id: Option<&str>,
 ) -> serde_json::Value {
-    let action = match require_action(args, "repo", REPO_ACTIONS) {
-        Ok(a) => a,
-        Err(e) => return e,
+    let single = matches!(action, RepoAction::BranchIntegration { .. });
+    let branch = match &action {
+        RepoAction::BranchIntegration { branch, .. } => Some(branch.clone()),
+        _ => None,
     };
+    let remove_archive = matches!(action, RepoAction::ArchivedRemove { .. });
     match action {
-        "branch_integrations" | "branch_integration" => {
-            let path = match require_path(args, action) {
-                Ok(path) => path,
-                Err(error) => return error,
-            };
+        RepoAction::BranchIntegrations { path, .. }
+        | RepoAction::BranchIntegration { path, .. } => {
             if let Err(error) = validate_mcp_repo_path(&path) {
                 return error;
-            }
-            let single = action == "branch_integration";
-            let branch = args["branch"].as_str().map(str::to_owned);
-            if single && branch.is_none() {
-                return serde_json::json!({"error":"Action 'branch_integration' requires 'branch' parameter"});
             }
             let proof_state = Arc::clone(state);
             match tokio::task::spawn_blocking(move || {
@@ -252,16 +234,19 @@ async fn handle_worktree_with_caller(
                 }
             }
         }
-        "worktree_list" => {
-            let path = match require_path(args, "worktree_list") {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
+        RepoAction::SafeWorktrees { path } => {
             if let Err(e) = validate_mcp_repo_path(&path) {
                 return e;
             }
-            #[cfg(test)]
-            let inventory_started = std::time::Instant::now();
+            match crate::safe_worktrees::run(state.clone(), path, None).await {
+                Ok(report) => to_json_or_error(report),
+                Err(error) => serde_json::json!({"error": error}),
+            }
+        }
+        RepoAction::WorktreeList { path } => {
+            if let Err(e) = validate_mcp_repo_path(&path) {
+                return e;
+            }
             let inventory_path = path.clone();
             let mut wts = match tokio::task::spawn_blocking(move || {
                 crate::worktree::get_worktree_paths(inventory_path)
@@ -274,11 +259,6 @@ async fn handle_worktree_with_caller(
                     return serde_json::json!({"error": format!("worktree inventory task failed: {error}")});
                 }
             };
-            #[cfg(test)]
-            WORKTREE_LIST_TIMINGS
-                .entry(path.clone())
-                .or_default()
-                .push(("inventory".into(), inventory_started.elapsed()));
             // Keep full, fresh checkout safety fields, but share the sidebar's
             // ref-keyed merge proofs instead of rerunning every integration read.
             // GitHub evidence is cache-only here; monitoring fills it separately.
@@ -287,43 +267,12 @@ async fn handle_worktree_with_caller(
                 let workspace_id = workspace_id.clone();
                 let workspace = workspace.clone();
                 let base_repo = path.clone();
-                #[cfg(test)]
-                let queued = std::time::Instant::now();
                 lifecycle_handles.push(tokio::task::spawn_blocking(move || {
-                    #[cfg(test)]
-                    let started = std::time::Instant::now();
-                    #[cfg(test)]
-                    let _ = tuic_git::worktree::take_lifecycle_timings();
                     let lifecycle = tuic_git::worktree::inspect_workspace_listing_with_pr(
                         std::path::Path::new(&base_repo),
                         &workspace,
                         crate::worktree::merged_github_pr_proves_tip_cached,
                     );
-                    #[cfg(test)]
-                    WORKTREE_LIST_TIMINGS
-                        .entry(base_repo.clone())
-                        .or_default()
-                        .extend([
-                            (
-                                format!("{workspace_id}: queue"),
-                                started.duration_since(queued),
-                            ),
-                            (
-                                format!("{workspace_id}: inspect {:?}", workspace.path),
-                                started.elapsed(),
-                            ),
-                        ]);
-                    #[cfg(test)]
-                    WORKTREE_LIST_TIMINGS
-                        .entry(base_repo.clone())
-                        .or_default()
-                        .extend(
-                            tuic_git::worktree::take_lifecycle_timings()
-                                .into_iter()
-                                .map(|(stage, elapsed)| {
-                                    (format!("{workspace_id}: {stage}"), elapsed)
-                                }),
-                        );
                     (workspace_id, lifecycle)
                 }));
             }
@@ -343,20 +292,13 @@ async fn handle_worktree_with_caller(
             }
             to_json_or_error(wts)
         }
-        "worktree_lifecycle" => {
-            let path = match require_path(args, "worktree_lifecycle") {
-                Ok(path) => path,
-                Err(error) => return error,
-            };
+        RepoAction::WorktreeLifecycle {
+            path,
+            branch: workspace_id,
+        } => {
             if let Err(error) = validate_mcp_repo_path(&path) {
                 return error;
             }
-            let workspace_id = match args["branch"].as_str() {
-                Some(id) => id.to_owned(),
-                None => {
-                    return serde_json::json!({"error": "Action 'worktree_lifecycle' requires 'branch' parameter"});
-                }
-            };
             let state = Arc::clone(state);
             match tokio::task::spawn_blocking(move || {
                 crate::worktree::inspect_worktree_removal(
@@ -373,16 +315,15 @@ async fn handle_worktree_with_caller(
                 }
             }
         }
-        "worktree_create" => {
-            let path = match require_path(args, "worktree_create") {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
+        RepoAction::WorktreeCreate {
+            path,
+            branch,
+            base_ref,
+            spawn_session,
+        } => {
             if let Err(e) = validate_mcp_repo_path(&path) {
                 return e;
             }
-            let branch = args["branch"].as_str().map(|s| s.to_string());
-            let base_ref = args["base_ref"].as_str().map(|s| s.to_string());
 
             // Generate a branch name if not specified
             let branch_name = branch.unwrap_or_else(|| {
@@ -398,14 +339,17 @@ async fn handle_worktree_with_caller(
                 crate::worktree::generate_worktree_name(&existing)
             });
 
-            match super::worktree_routes::create_worktree_shared(
+            match crate::launch_service::workspace::create_worktree_shared(
                 state,
-                path.clone(),
-                branch_name,
-                base_ref,
-                resolve_mcp_origin_pty(state, mcp_session_id),
-                args["spawn_session"].as_bool().unwrap_or(false),
-                resolve_mcp_origin_session(state, mcp_session_id),
+                crate::launch_service::workspace::CreateWorktreeOptions {
+                    base_repo: path.clone(),
+                    branch_name,
+                    base_ref,
+                    creator_session: resolve_mcp_origin_pty(state, mcp_session_id),
+                    spawn_session: spawn_session.unwrap_or(false),
+                    creator_peer: resolve_mcp_origin_session(state, mcp_session_id),
+                    create_branch: true,
+                },
             )
             .await
             {
@@ -427,7 +371,7 @@ async fn handle_worktree_with_caller(
                         "worktree_rename": &created.instructions["worktree_rename"],
                     });
                     // Optionally spawn a PTY session in the new worktree
-                    if args["spawn_session"].as_bool().unwrap_or(false) {
+                    if spawn_session.unwrap_or(false) {
                         match create_session_in_dir(state, &wt_path) {
                             Ok(sid) => {
                                 response["session_id"] = serde_json::json!(sid);
@@ -459,37 +403,40 @@ async fn handle_worktree_with_caller(
                     }
                     response
                 }
-                Err((_status, body)) => body.0,
+                Err(error) => serde_json::json!({"error":error.message}),
             }
         }
-        "worktree_remove" => {
-            let path = match require_path(args, "worktree_remove") {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
+        RepoAction::WorktreeRemove {
+            path,
+            branch,
+            worktree_path,
+            force,
+            delete_branch,
+            override_lock,
+            expected_fingerprint,
+        } => {
             if let Err(e) = validate_mcp_repo_path(&path) {
                 return e;
             }
-            if let Some(worktree_path) = args["worktree_path"].as_str() {
+            if let Some(worktree_path) = worktree_path.as_deref() {
                 return remove_detached_checkout(
                     state,
                     path,
                     worktree_path.to_owned(),
-                    args["force"].as_bool().unwrap_or(false),
-                    args["expected_fingerprint"].as_str().map(str::to_owned),
+                    force.unwrap_or(false),
+                    expected_fingerprint,
                 )
                 .await;
             }
-            let workspace_id = match args["branch"].as_str() {
-                Some(b) => b.to_string(),
+            let workspace_id = match branch {
+                Some(b) => b,
                 None => {
                     return serde_json::json!({"error": "Action 'worktree_remove' requires 'branch' parameter"});
                 }
             };
-            let force = args["force"].as_bool().unwrap_or(false);
-            let delete_branch = args["delete_branch"].as_bool().unwrap_or(!force);
-            let override_lock = args["override_lock"].as_bool().unwrap_or(false);
-            let expected_fingerprint = args["expected_fingerprint"].as_str().map(str::to_owned);
+            let force = force.unwrap_or(false);
+            let delete_branch = delete_branch.unwrap_or(!force);
+            let override_lock = override_lock.unwrap_or(false);
             if force && expected_fingerprint.is_none() {
                 return serde_json::json!({"error": "force requires expected_fingerprint from worktree_lifecycle after user confirmation"});
             }
@@ -537,17 +484,50 @@ async fn handle_worktree_with_caller(
                 }),
             }
         }
-        "orphan_cleanup_answer" => {
-            let path = match require_path(args, "orphan_cleanup_answer") {
-                Ok(path) => path,
-                Err(error) => return error,
-            };
+        RepoAction::ArchivedList {
+            path,
+            worktree_path: only,
+        }
+        | RepoAction::ArchivedRemove {
+            path,
+            worktree_path: only,
+        } => {
             if let Err(error) = validate_mcp_repo_path(&path) {
                 return error;
             }
-            let remove = match args["decision"].as_str() {
-                Some("remove") => true,
-                Some("keep") => false,
+            let remove = remove_archive;
+            let state = state.clone();
+            match tokio::task::spawn_blocking(move || {
+                if !remove {
+                    return crate::archived_worktrees::list_archived_worktrees_impl(&state, &path)
+                        .map(to_json_or_error);
+                }
+                let paths = match only {
+                    Some(one) => vec![one],
+                    None => crate::archived_worktrees::list_archived_worktrees_impl(&state, &path)?
+                        .into_iter()
+                        .map(|checkout| checkout.path)
+                        .collect(),
+                };
+                crate::archived_worktrees::remove_archived_worktrees_impl(&state, &path, &paths)
+                    .map(to_json_or_error)
+            })
+            .await
+            {
+                Ok(Ok(value)) => value,
+                Ok(Err(error)) => serde_json::json!({"error": error}),
+                Err(error) => {
+                    serde_json::json!({"error": format!("archived worktree task failed: {error}")})
+                }
+            }
+        }
+        RepoAction::OrphanCleanupAnswer { path, decision } => {
+            if let Err(error) = validate_mcp_repo_path(&path) {
+                return error;
+            }
+            let remove = match decision.as_str() {
+                "remove" => true,
+                "keep" => false,
                 _ => return serde_json::json!({"error": "decision must be remove or keep"}),
             };
             let state = state.clone();
@@ -563,17 +543,10 @@ async fn handle_worktree_with_caller(
                 }
             }
         }
-        "branch_delete" => {
-            let path = match require_path(args, "branch_delete") {
-                Ok(path) => path,
-                Err(error) => return error,
-            };
+        RepoAction::BranchDelete { path, branch } => {
             if let Err(error) = validate_mcp_repo_path(&path) {
                 return error;
             }
-            let Some(branch) = args["branch"].as_str().map(str::to_owned) else {
-                return serde_json::json!({"error":"Action 'branch_delete' requires 'branch' parameter"});
-            };
             let proof_state = Arc::clone(state);
             match tokio::task::spawn_blocking(move || {
                 crate::worktree::delete_integrated_local_branch(&proof_state, &path, &branch)
@@ -592,204 +565,191 @@ async fn handle_worktree_with_caller(
                 }
             }
         }
-        other => serde_json::json!({"error": format!(
-            "Unknown action '{}' for tool 'repo'. Available: {}", other, REPO_ACTIONS
-        )}),
+        _ => serde_json::json!({"error":"Not a worktree action"}),
     }
 }
 
-fn handle_debug(state: &Arc<AppState>, args: &serde_json::Value) -> serde_json::Value {
-    let action = match require_action(args, "debug", DEBUG_ACTIONS) {
-        Ok(a) => a,
-        Err(e) => return e,
-    };
-    match action {
-        "agent_detection" => {
-            let session_ids: Vec<String> = if let Some(sid) = args["session_id"].as_str() {
-                vec![sid.to_string()]
-            } else {
-                state
-                    .session_maps
-                    .sessions
-                    .iter()
-                    .map(|e| e.key().clone())
-                    .collect()
-            };
-            let results: Vec<serde_json::Value> = session_ids.iter().map(|sid| {
-                let entry = match state.session_maps.sessions.get(sid) {
-                    Some(e) => e,
-                    None => return serde_json::json!({ "error": "session not found", "session_id": sid }),
-                };
-                let session = entry.value().lock();
-                #[cfg(not(windows))]
-                {
-                    let raw_fd = session.master.as_raw_fd();
-                    let pgid = session.master.process_group_leader();
-                    let name = pgid.and_then(|p| crate::pty::process_name_from_pid(p as u32));
-                    let classified = name.as_deref().and_then(crate::pty::classify_agent);
-                    serde_json::json!({
-                        "session_id": sid,
-                        "master_raw_fd": raw_fd,
-                        "process_group_leader": pgid,
-                        "process_name": name,
-                        "classified_agent": classified,
-                        "child_pid": session._child.process_id(),
-                    })
-                }
-                #[cfg(windows)]
-                {
-                    let child_pid = session._child.process_id();
-                    let leaf = child_pid.and_then(crate::pty::deepest_descendant_pid);
-                    let name = leaf.and_then(crate::pty::process_name_from_pid);
-                    let classified = name.as_deref().and_then(crate::pty::classify_agent);
-                    serde_json::json!({
-                        "session_id": sid,
-                        "child_pid": child_pid,
-                        "leaf_pid": leaf,
-                        "process_name": name,
-                        "classified_agent": classified,
-                    })
-                }
-            }).collect();
-            serde_json::json!(results)
+/// Bound for one read from a connected daemon; a stalled host cannot hold the list.
+const REMOTE_REPO_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// GET one repository route from the daemon that owns `connection_id`.
+async fn remote_repo_get(
+    state: &AppState,
+    connection_id: &str,
+    route: &str,
+    repo_path: &str,
+) -> Result<serde_json::Value, String> {
+    let base = state
+        .remote
+        .base_url(connection_id)
+        .ok_or("remote connection is not connected")?;
+    let mut url = reqwest::Url::parse(&base).map_err(|error| error.to_string())?;
+    url.set_path(route);
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("path", repo_path);
+        if let Some(token) = state.remote.token(connection_id) {
+            query.append_pair("token", &token);
         }
-        "logs" => {
-            let level_filter = args["level"].as_str();
-            let source_filter = args["source"].as_str();
-            let limit = args["limit"].as_u64().unwrap_or(50) as usize;
-            let buf = state.log_buffer.lock();
-            let all = buf.get_entries(0);
-            let filtered: Vec<_> = all
-                .into_iter()
-                .filter(|e| level_filter.is_none_or(|l| e.level == l))
-                .filter(|e| source_filter.is_none_or(|s| e.source == s))
-                .collect();
-            let start = filtered.len().saturating_sub(limit);
-            serde_json::json!(filtered[start..])
-        }
-        "sessions" => {
-            let sessions: Vec<serde_json::Value> = state
-                .session_maps
-                .sessions
-                .iter()
-                .map(|entry| {
-                    let sid = entry.key().clone();
-                    let session = entry.value().lock();
-                    #[cfg(not(windows))]
-                    let pgid = session.master.process_group_leader();
-                    #[cfg(windows)]
-                    let pgid = session._child.process_id();
-                    #[cfg(not(windows))]
-                    let process_name =
-                        pgid.and_then(|p| crate::pty::process_name_from_pid(p as u32));
-                    #[cfg(windows)]
-                    let process_name = pgid.and_then(crate::pty::process_name_from_pid);
-                    serde_json::json!({
-                        "session_id": sid,
-                        "cwd": session.cwd,
-                        "child_pid": session._child.process_id(),
-                        "foreground_pgid": pgid,
-                        "foreground_process": process_name,
-                    })
-                })
-                .collect();
-            serde_json::json!(sessions)
-        }
-        "invoke_js" => {
-            // invoke_js executes arbitrary JS in the WebView — it is served only by
-            // handle_debug_unified, which shares the HTTP route's evaluation guard.
-            serde_json::json!({"error": "invoke_js must be called via the debug tool"})
-        }
-        other => serde_json::json!({"error": format!(
-            "Unknown action '{}' for tool 'debug'. Available: {}", other, DEBUG_ACTIONS
-        )}),
     }
+    // The URL carries the owner token as `?token=`: never echo it.
+    let response = state
+        .remote
+        .http_client()
+        .get(url)
+        .timeout(REMOTE_REPO_READ_TIMEOUT)
+        .send()
+        .await
+        .map_err(|error| error.without_url().to_string())?;
+    let status = response.status();
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| error.without_url().to_string())?;
+    if !status.is_success() {
+        return Err(body["error"]
+            .as_str()
+            .map_or_else(|| format!("HTTP {status}"), str::to_owned));
+    }
+    Ok(body)
 }
 
-fn handle_repo_listing(state: &Arc<AppState>, args: &serde_json::Value) -> serde_json::Value {
-    let action = match require_action(args, "repo", REPO_ACTIONS) {
-        Ok(a) => a,
-        Err(e) => return e,
-    };
+/// A repository registered under a remote connection lives on that host. Local
+/// git cannot see its path, so the owning daemon answers for its row.
+async fn remote_repo_row(
+    state: &AppState,
+    connection_id: &str,
+    path: &str,
+    mut entry: serde_json::Value,
+) -> serde_json::Value {
+    let (info, worktrees) = tokio::join!(
+        remote_repo_get(state, connection_id, "/repo/info", path),
+        remote_repo_get(state, connection_id, "/worktrees/paths", path),
+    );
+    match info {
+        Ok(info) => {
+            if entry["name"].as_str().is_none_or(str::is_empty) {
+                entry["name"] = info["name"].clone();
+            }
+            entry["branch"] = info["branch"].clone();
+            entry["status"] = info["status"].clone();
+            entry["is_git_repo"] = info["is_git_repo"].clone();
+        }
+        Err(error) => {
+            entry["status"] = serde_json::json!("unavailable");
+            entry["remote_error"] = serde_json::json!(error);
+            return entry;
+        }
+    }
+    match worktrees {
+        Ok(map) if map.as_object().is_some_and(|map| !map.is_empty()) => {
+            entry["worktrees"] = map;
+        }
+        Ok(_) => {}
+        Err(error) => entry["worktree_error"] = serde_json::json!(error),
+    }
+    entry
+}
+
+/// Rows for `repo action=list`, in `repoOrder`. Remote rows are read from their
+/// daemons concurrently; local rows from the local git caches.
+pub(super) async fn repo_list_rows(
+    state: &AppState,
+    repo_data: &serde_json::Value,
+) -> Vec<serde_json::Value> {
+    let repos = repo_data
+        .get("repos")
+        .cloned()
+        .unwrap_or(serde_json::json!({}));
+    let repo_order = repo_data
+        .get("repoOrder")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut repo_group: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if let Some(groups_obj) = repo_data.get("groups").and_then(|g| g.as_object()) {
+        for group in groups_obj.values() {
+            let group_name = group["name"].as_str().unwrap_or("").to_string();
+            for path in group["repoOrder"].as_array().into_iter().flatten() {
+                if let Some(path) = path.as_str() {
+                    repo_group.insert(path.to_string(), group_name.clone());
+                }
+            }
+        }
+    }
+
+    let mut results: Vec<serde_json::Value> = Vec::new();
+    let mut remote_rows = Vec::new();
+    for path in repo_order.iter().filter_map(|p| p.as_str()) {
+        let repo_entry = repos.get(path);
+        let display_name = repo_entry
+            .and_then(|r| r["displayName"].as_str())
+            .unwrap_or("");
+        let mut entry = serde_json::json!({ "path": path });
+        if let Some(group_name) = repo_group.get(path) {
+            entry["group"] = serde_json::json!(group_name);
+        }
+        super::mcp_transport_catalogue::tag_repo_connection(&mut entry, repo_entry);
+        if let Some(connection_id) = entry["connection_id"].as_str().map(str::to_owned) {
+            entry["name"] = serde_json::json!(display_name);
+            remote_rows.push((results.len(), connection_id, path.to_owned()));
+            results.push(entry);
+            continue;
+        }
+
+        let info = crate::git::get_repo_info_cached(state, path);
+        entry["name"] = serde_json::json!(if display_name.is_empty() {
+            &info.name
+        } else {
+            display_name
+        });
+        entry["branch"] = serde_json::json!(info.branch);
+        entry["status"] = serde_json::json!(info.status);
+        entry["is_git_repo"] = serde_json::json!(info.is_git_repo);
+        // Include ahead/behind for git repos with remotes
+        if info.is_git_repo {
+            let gh = crate::github::get_github_status_cached(state, path);
+            if gh.has_remote {
+                entry["ahead"] = serde_json::json!(gh.ahead);
+                entry["behind"] = serde_json::json!(gh.behind);
+            }
+        }
+        match crate::worktree::get_worktree_paths_cached(state, path) {
+            Ok(inventory) if !inventory.worktree_paths.is_empty() => {
+                entry["worktrees"] = to_json_or_error(&inventory.worktree_paths)
+            }
+            Err(error) => entry["worktree_error"] = serde_json::json!(error),
+            _ => {}
+        }
+        results.push(entry);
+    }
+
+    let filled = futures_util::future::join_all(remote_rows.into_iter().map(
+        |(index, connection_id, path)| {
+            let entry = results[index].clone();
+            async move {
+                (
+                    index,
+                    remote_repo_row(state, &connection_id, &path, entry).await,
+                )
+            }
+        },
+    ))
+    .await;
+    for (index, entry) in filled {
+        results[index] = entry;
+    }
+    results
+}
+
+async fn handle_repo_listing(state: &Arc<AppState>, action: RepoAction) -> serde_json::Value {
     match action {
-        "list" => {
+        RepoAction::List {} => {
             let repo_data = crate::config::load_repositories();
-            let repos = repo_data
-                .get("repos")
-                .cloned()
-                .unwrap_or(serde_json::json!({}));
-            let repo_order = repo_data
-                .get("repoOrder")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let groups = repo_data
-                .get("groups")
-                .cloned()
-                .unwrap_or(serde_json::json!({}));
-
-            // Build group membership lookup: repo_path → group name
-            let mut repo_group: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
-            if let Some(groups_obj) = groups.as_object() {
-                for (_gid, group) in groups_obj {
-                    let group_name = group["name"].as_str().unwrap_or("").to_string();
-                    if let Some(order) = group["repoOrder"].as_array() {
-                        for path_val in order {
-                            if let Some(path) = path_val.as_str() {
-                                repo_group.insert(path.to_string(), group_name.clone());
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut results: Vec<serde_json::Value> = Vec::new();
-            for path_val in &repo_order {
-                let path = match path_val.as_str() {
-                    Some(p) => p,
-                    None => continue,
-                };
-                let repo_entry = repos.get(path);
-                let display_name = repo_entry
-                    .and_then(|r| r["displayName"].as_str())
-                    .unwrap_or("")
-                    .to_string();
-
-                let info = crate::git::get_repo_info_cached(state, path);
-                let worktrees = crate::worktree::get_worktree_paths_cached(state, path);
-
-                let mut entry = serde_json::json!({
-                    "path": path,
-                    "name": if display_name.is_empty() { &info.name } else { &display_name },
-                    "branch": info.branch,
-                    "status": info.status,
-                    "is_git_repo": info.is_git_repo,
-                });
-                // Include ahead/behind for git repos with remotes
-                if info.is_git_repo {
-                    let gh = crate::github::get_github_status_cached(state, path);
-                    if gh.has_remote {
-                        entry["ahead"] = serde_json::json!(gh.ahead);
-                        entry["behind"] = serde_json::json!(gh.behind);
-                    }
-                }
-                if let Some(group_name) = repo_group.get(path) {
-                    entry["group"] = serde_json::json!(group_name);
-                }
-                super::mcp_transport_catalogue::tag_repo_connection(&mut entry, repo_entry);
-                match worktrees {
-                    Ok(worktrees) if !worktrees.is_empty() => {
-                        entry["worktrees"] = to_json_or_error(&worktrees)
-                    }
-                    Err(error) => entry["worktree_error"] = serde_json::json!(error),
-                    _ => {}
-                }
-                results.push(entry);
-            }
-            serde_json::json!(results)
+            serde_json::json!(repo_list_rows(state, &repo_data).await)
         }
-        "active" => {
+        RepoAction::Active {} => {
             let repo_data = crate::config::load_repositories();
             let active_path = match repo_data.get("activeRepoPath").and_then(|v| v.as_str()) {
                 Some(p) => p.to_string(),
@@ -826,16 +786,14 @@ fn handle_repo_listing(state: &Arc<AppState>, args: &serde_json::Value) -> serde
             }
             result
         }
-        other => serde_json::json!({"error": format!(
-            "Unknown action '{}' for tool 'repo'. Available: {}", other, REPO_ACTIONS
-        )}),
+        _ => serde_json::json!({"error":"Not a repository listing action"}),
     }
 }
 
 /// The TUIC session behind an MCP call, when the caller is bound to a PTY.
 /// `None` for an unbound caller — never guess one, a wrong id would send a
 /// toast click to somebody else's terminal.
-pub(super) fn resolve_mcp_origin_session(
+pub(crate) fn resolve_mcp_origin_session(
     state: &Arc<AppState>,
     mcp_session_id: Option<&str>,
 ) -> Option<String> {
@@ -861,7 +819,7 @@ pub(super) fn resolve_mcp_parent_session(
 /// Not the peer id: a hand-opened tab registers under its `$TUIC_SESSION`
 /// while its PTY carries the UUID `create_pty` minted, and anything bound to a
 /// terminal (hands-free, a progress entry) holds the PTY key.
-pub(super) fn resolve_mcp_origin_pty(
+pub(crate) fn resolve_mcp_origin_pty(
     state: &Arc<AppState>,
     mcp_session_id: Option<&str>,
 ) -> Option<String> {
@@ -912,27 +870,6 @@ pub(super) fn resolve_mcp_origin_repo_path(
         })
 }
 
-fn parse_progress_report_input(
-    args: &serde_json::Value,
-) -> Result<crate::progress::ProgressReportInput, serde_json::Value> {
-    let kind = args["type"]
-        .as_str()
-        .ok_or_else(|| serde_json::json!({"error": "progress requires 'type'"}))
-        .and_then(|value| {
-            crate::progress::ProgressKind::parse_reportable(value)
-                .map_err(|error| serde_json::json!({"error": error}))
-        })?;
-    let text = args["text"]
-        .as_str()
-        .ok_or_else(|| serde_json::json!({"error": "progress requires 'text'"}))?
-        .to_string();
-    Ok(crate::progress::ProgressReportInput {
-        kind,
-        text,
-        step: args["step"].as_str().map(str::to_string),
-    })
-}
-
 /// The agent type of the peer that is reporting, for the per-agent half of
 /// `progress_tracking`. It comes from the peer's live PTY session, which is the
 /// only place an agent type is recorded — the MCP session knows a client name,
@@ -940,7 +877,7 @@ fn parse_progress_report_input(
 fn resolve_mcp_origin_agent_type(
     state: &Arc<AppState>,
     mcp_session_id: Option<&str>,
-) -> Option<String> {
+) -> Option<Arc<str>> {
     let peer = resolve_mcp_origin_session(state, mcp_session_id)?;
     let pty = state.live_pty_for_peer(&peer)?;
     state
@@ -965,9 +902,9 @@ pub(super) fn handle_voice(
     use crate::dictation::{DictationState, commands as dictation};
     use tauri::Manager;
 
-    let action = match require_action(args, "voice", VOICE_ACTIONS) {
+    let action: VoiceAction = match serde_json::from_value(args.clone()) {
         Ok(action) => action,
-        Err(error) => return error,
+        Err(error) => return serde_json::json!({"error": format!("invalid voice action: {error}")}),
     };
 
     let pty = resolve_mcp_origin_pty(state, mcp_session_id);
@@ -1001,19 +938,15 @@ pub(super) fn handle_voice(
     let caller = dictation::Caller::Model(&caller);
 
     match action {
-        "speak" => {
-            let Some(text) = args["text"].as_str() else {
-                return serde_json::json!({"error": "Missing 'text' for action=speak"});
-            };
-            let turn = args["turn"].as_u64();
-            match dictation::speak(&dictation_state, caller, text, turn) {
+        VoiceAction::Speak { text, turn } => {
+            match dictation::speak(&dictation_state, caller, &text, turn) {
                 Ok(reply) => to_json_or_error(reply),
                 Err(error) => {
                     serde_json::json!({"available": false, "unavailableReason": error, "error": error})
                 }
             }
         }
-        "stop" => match dictation::stop_speaking(&dictation_state, caller) {
+        VoiceAction::Stop => match dictation::stop_speaking(&dictation_state, caller) {
             Ok(status) => to_json_or_error(status),
             Err(error) => {
                 serde_json::json!({"available": false, "unavailableReason": error, "error": error})
@@ -1022,19 +955,15 @@ pub(super) fn handle_voice(
         // Status answers whether this caller *could* speak, so it checks the
         // binding too: a model bound elsewhere must be told it is not the
         // target rather than shown another conversation's queue.
-        "status" => match dictation::speech_status_for(
-            &dictation_state,
-            caller,
-            args["utterance_id"].as_str(),
-        ) {
-            Ok(status) => to_json_or_error(status),
-            Err(error) => {
-                serde_json::json!({"available": false, "unavailableReason": error, "error": error})
+        VoiceAction::Status { utterance_id } => {
+            match dictation::speech_status_for(&dictation_state, caller, utterance_id.as_deref()) {
+                Ok(status) => to_json_or_error(status),
+                Err(error) => {
+                    serde_json::json!({"available": false, "unavailableReason": error, "error": error})
+                }
             }
-        },
-        other => serde_json::json!({"error": format!(
-            "Unknown voice action '{other}'. Available: {VOICE_ACTIONS}"
-        )}),
+        }
+        VoiceAction::Help => serde_json::json!({"error": "help is answered before dispatch"}),
     }
 }
 
@@ -1089,6 +1018,15 @@ pub(super) fn story_action_schema() -> serde_json::Value {
     schema
 }
 
+fn workflow_pr_review_unbound(error: &str) -> serde_json::Value {
+    serde_json::json!({
+        "error": format!("{error}. Ask the project owner to use Review with workflow in the PR details."),
+        "code": "pr_review_caller_unbound",
+        "effect": "not_started",
+        "retryable": false,
+    })
+}
+
 pub(super) fn handle_workflow(
     state: &Arc<AppState>,
     caller: super::guards::CallerAuthority,
@@ -1106,6 +1044,10 @@ pub(super) fn handle_workflow(
             if !caller.is_owner() {
                 return serde_json::json!({"error":"neutral workflow requires a local or authenticated caller"});
             }
+            let manual_review = matches!(
+                input.as_ref(),
+                crate::workflows::neutral_api::model::NeutralAction::StartPrReview { .. }
+            );
             let bound = resolve_mcp_origin_pty(state, mcp_session_id)
                 .and_then(|pty| {
                     Some((
@@ -1126,7 +1068,12 @@ pub(super) fn handle_workflow(
                     ))
                 });
             let Some((project, identity)) = bound else {
-                return serde_json::json!({"error":"neutral workflow requires a bound live managed session with a project"});
+                let error = "neutral workflow requires a bound live managed session with a project";
+                return if manual_review {
+                    workflow_pr_review_unbound(error)
+                } else {
+                    serde_json::json!({"error":error})
+                };
             };
             match crate::workflows::neutral_api::neutral_action(
                 state,
@@ -1134,7 +1081,16 @@ pub(super) fn handle_workflow(
                 *input,
                 Some(crate::workflows::NativeCaller::Agent(identity)),
             ) {
-                Ok(reply) => to_json_or_error(reply),
+                Ok(reply) => {
+                    crate::workflows::neutral_api::agent_view::compact(to_json_or_error(reply))
+                }
+                Err(error)
+                    if manual_review
+                        && error
+                            == crate::workflows::neutral_api::refusal::NATIVE_CALLER_UNBOUND =>
+                {
+                    workflow_pr_review_unbound(&error)
+                }
                 Err(error) => serde_json::json!({"error":error}),
             }
         }
@@ -1225,10 +1181,15 @@ pub(super) async fn handle_progress(
             "Managed children must not call progress; report to your parent with agent action=send to={parent} message=<RESULT or BLOCKED report>."
         )});
     }
-    let input = match parse_progress_report_input(args) {
-        Ok(input) => input,
-        Err(error) => return error,
+    let input = match super::mcp_progress_input::McpProgressInput::deserialize(args) {
+        Ok(input) => input.into(),
+        Err(error) => {
+            return serde_json::json!({"error": format!(
+                "{error}; {}", crate::progress::ProgressKind::REPORTABLE_TYPES
+            )});
+        }
     };
+    let author = resolve_mcp_origin_session(state, mcp_session_id);
     let agent_name = resolve_mcp_origin_session(state, mcp_session_id)
         .and_then(|id| state.peer_agents.get(&id).map(|peer| peer.name.clone()));
     let agent_type = resolve_mcp_origin_agent_type(state, mcp_session_id);
@@ -1239,14 +1200,14 @@ pub(super) async fn handle_progress(
         .map(|(_, session)| session.to_string());
     let state = state.clone();
     run_blocking_handler(move || {
-        match report_progress(
+        match report_progress_with_origin(
             &state,
             workspace_path.as_deref(),
             input,
-            agent_name,
-            agent_type.as_deref(),
+            (agent_name, agent_type.as_deref()),
             pty_id.as_deref(),
             acp_session_id.as_deref(),
+            author.as_deref(),
         ) {
             Ok(receipt) => to_json_or_error(receipt),
             Err(error) => serde_json::json!({"error": error}),
@@ -1267,13 +1228,35 @@ pub(crate) fn report_progress(
     pty_id: Option<&str>,
     acp_session_id: Option<&str>,
 ) -> Result<crate::progress::ProgressReceipt, String> {
-    let submitted = crate::progress::submit_progress_report(
+    report_progress_with_origin(
+        state,
+        workspace_path,
+        input,
+        (agent_name, agent_type),
+        pty_id,
+        acp_session_id,
+        None,
+    )
+}
+
+/// `agent` is the reporting agent's display name and type.
+fn report_progress_with_origin(
+    state: &Arc<AppState>,
+    workspace_path: Option<&str>,
+    input: crate::progress::ProgressReportInput,
+    (agent_name, agent_type): (Option<String>, Option<&str>),
+    pty_id: Option<&str>,
+    acp_session_id: Option<&str>,
+    author: Option<&str>,
+) -> Result<crate::progress::ProgressReceipt, String> {
+    let submitted = crate::progress::submit_progress_report_with_origin(
         state.as_ref(),
         workspace_path,
         input,
         agent_name,
         agent_type,
         pty_id,
+        author,
     )?;
     let blocked_question = (submitted.kind == crate::progress::ProgressKind::Blocked)
         .then(|| (submitted.pty_id.clone(), submitted.text.clone()));
@@ -1322,85 +1305,7 @@ pub(crate) fn report_progress(
     Ok(receipt)
 }
 
-/// Announce a committed entry on both transports and hand back its receipt.
-/// Shared by the reporting tool and `intent:` capture: one entry, one push,
-/// whichever half of the journal wrote it.
-pub(crate) fn emit_progress_entry(
-    state: &AppState,
-    entry: crate::progress::ProgressEntry,
-) -> crate::progress::ProgressReceipt {
-    emit_progress_entry_with_acp(state, entry, None)
-}
-
-fn emit_progress_entry_with_acp(
-    state: &AppState,
-    entry: crate::progress::ProgressEntry,
-    acp_session_id: Option<&str>,
-) -> crate::progress::ProgressReceipt {
-    let receipt = crate::progress::ProgressReceipt { id: entry.id };
-    let mut payload = serde_json::json!({ "entry": &entry });
-    if let Some(session_id) = acp_session_id {
-        payload["acpSessionId"] = serde_json::json!(session_id);
-    }
-    let repo_path = entry.project.clone();
-    // There is no bus→window forwarder: producers dual-emit (AGENTS.md).
-    #[cfg(feature = "desktop")]
-    if let Some(app) = state.app_handle.read().as_ref() {
-        let _ = app.emit(
-            "progress-recorded",
-            serde_json::json!({"repo_path": &repo_path, "payload": &payload}),
-        );
-    }
-    let _ = state
-        .event_bus
-        .send(crate::state::AppEvent::ProgressRecorded { repo_path, payload });
-    // A terminal that reports done or hands work off has moved on from any
-    // question it raised with `blocked`. The accumulator clears only that
-    // source; a later `blocked` re-arms by replacing the question text.
-    if matches!(
-        entry.kind,
-        crate::progress::ProgressKind::Done | crate::progress::ProgressKind::Delegated
-    ) && let Some(session_id) = entry.pty_id.as_deref()
-        && state.session_maps.sessions.contains_key(session_id)
-    {
-        state.emit_pty_event(crate::state::AppEvent::PtyParsed {
-            session_id: session_id.to_string(),
-            parsed: serde_json::json!({"type": "progress-superseded"}).into(),
-        });
-    }
-    receipt
-}
-
-/// Journal a spawn or a send as a hand-off between two terminals, for the
-/// Progress Flow view.
-///
-/// Silent on every skip, like `intent:` capture: collection is off, the sender
-/// is in no registered project, or the sender is not a terminal. `from_peer` is
-/// a peer identity and is walked back to the PTY it runs in.
-pub(crate) fn journal_hand_off(
-    state: &AppState,
-    kind: crate::progress::ProgressKind,
-    from_peer: &str,
-    to_pty: &str,
-    to_name: Option<&str>,
-    text: &str,
-) {
-    let Some(from_pty) = state.live_pty_for_peer(from_peer) else {
-        return;
-    };
-    match crate::progress::record_hand_off(state, kind, &from_pty, to_pty, to_name, text) {
-        Ok(entry) => {
-            emit_progress_entry(state, entry);
-        }
-        Err(error) => tracing::debug!(
-            source = "progress",
-            from = %from_pty,
-            to = %to_pty,
-            error = %error,
-            "hand-off not recorded in the Progress journal"
-        ),
-    }
-}
+use crate::progress::emit_progress_entry_with_acp;
 
 /// How many HTML tab ids one TUIC session may keep registered for auto-close.
 ///
@@ -1410,117 +1315,124 @@ pub(crate) fn journal_hand_off(
 /// is dropped, which costs at worst one orphaned tab the user can close by hand.
 pub(super) const SESSION_HTML_TAB_LIMIT: usize = 64;
 
+#[cfg(test)]
 pub(super) fn handle_ui(
     state: &Arc<AppState>,
     args: &serde_json::Value,
     mcp_session_id: Option<&str>,
 ) -> serde_json::Value {
-    let action = match require_action(args, "ui", UI_ACTIONS) {
-        Ok(a) => a,
-        Err(e) => return e,
-    };
-    match action {
-        "tab" => {
-            let id = match args["id"].as_str() {
-                Some(v) => v.to_string(),
-                None => return serde_json::json!({"error": "Action 'tab' requires 'id'"}),
-            };
-            let title = match args["title"].as_str() {
-                Some(v) => v.to_string(),
-                None => return serde_json::json!({"error": "Action 'tab' requires 'title'"}),
-            };
-            let html_arg = args["html"].as_str().map(|s| s.to_string());
-            let url_arg = args["url"].as_str().map(|s| s.to_string());
-            if url_arg.as_deref().is_some_and(|url| {
-                url::Url::parse(url).is_ok_and(|url| {
-                    url.scheme() == "tuic" && !matches!(url.host_str(), Some("open" | "edit"))
-                })
-            }) {
-                return serde_json::json!({"error": "ui tab cannot open tuic deep links. To register a directory, use repo action=add with path."});
-            }
-            let html = match (&html_arg, &url_arg) {
-                (Some(h), None) => h.clone(),
-                (None, Some(_)) => String::new(), // URL mode — html is empty, frontend uses url
-                (Some(_), Some(_)) => {
-                    return serde_json::json!({"error": "Provide either 'html' or 'url', not both"});
-                }
-                (None, None) => {
-                    return serde_json::json!({"error": "Action 'tab' requires 'html' or 'url'"});
-                }
-            };
-            // Guard: if a tuic session_id is provided and it already has a terminal,
-            // decline to create an HTML tab (agent should use the terminal instead).
-            if let Some(sid) = args["session_id"].as_str()
-                && (state.grid.vt_log_buffers.contains_key(sid)
-                    || state.session_maps.sessions.contains_key(sid))
-            {
-                return serde_json::json!({
-                    "ok": false,
-                    "warning": format!("Session '{}' already has an active terminal. Use the terminal tab instead of creating an HTML tab.", sid)
-                });
-            }
-            let pinned = args["pinned"].as_bool().unwrap_or(false);
-            let focus = args["focus"].as_bool().unwrap_or(false);
-            // Resolve origin repo for the calling MCP session so the tab lands
-            // in the repo where the agent is actually working, not whichever
-            // repo happens to have focus in the frontend.
-            let caller_tuic = mcp_session_id
-                .and_then(|mcp_sid| state.mcp.to_session.get(mcp_sid).map(|s| s.value().clone()));
-            let origin_repo_path = resolve_mcp_origin_repo_path(state, mcp_session_id);
-            let mut payload = serde_json::json!({
-                "id": id,
-                "title": title,
-                "html": html,
-                "pinned": pinned,
-                "focus": focus,
-            });
-            if let Some(ref u) = url_arg {
-                payload["url"] = serde_json::Value::String(u.clone());
-            }
-            if let Some(ref p) = origin_repo_path {
-                payload["origin_repo_path"] = serde_json::Value::String(p.clone());
-            }
-            // Register this tab under the creator's tuic session so it can be
-            // closed automatically when that session exits.
-            if let Some(ref tuic_session) = caller_tuic {
-                payload["opener_tuic_session"] = serde_json::Value::String(tuic_session.clone());
-                let mut registered = state
-                    .session_maps
-                    .session_html_tabs
-                    .entry(tuic_session.clone())
-                    .or_default();
-                // The id IS the dedup key — this same call updates an existing
-                // tab when the id repeats, so registering it twice would only
-                // grow the close list with a duplicate close of one tab.
-                if !registered.contains(&id) {
-                    if registered.len() >= SESSION_HTML_TAB_LIMIT {
-                        registered.remove(0);
-                    }
-                    registered.push(id.clone());
-                }
-            }
-            // Emit to Tauri webview (native mode)
-            #[cfg(feature = "desktop")]
-            if let Some(app) = state.app_handle.read().as_ref() {
-                let _ = app.emit("ui-tab", &payload);
-            }
-            // Emit to SSE clients (browser/mobile)
-            let _ = state.event_bus.send(crate::state::AppEvent::UiTab {
-                id: id.clone(),
-                title,
-                html,
-                url: url_arg,
-                pinned,
-                focus,
-                origin_repo_path,
-                opener_tuic_session: caller_tuic,
-            });
-            serde_json::json!({"ok": true, "id": id})
-        }
-        other => serde_json::json!({"error": format!(
-            "Unknown action '{}' for tool 'ui'. Available: {}", other, UI_ACTIONS
-        )}),
+    match UiAction::deserialize(args) {
+        Ok(action @ UiAction::Tab { .. }) => handle_tab(state, action, mcp_session_id),
+        Err(error) => serde_json::json!({"error": error.to_string()}),
+        _ => serde_json::json!({"error":"Action 'tab' required"}),
     }
+}
+
+fn handle_tab(
+    state: &Arc<AppState>,
+    action: UiAction<'_>,
+    mcp_session_id: Option<&str>,
+) -> serde_json::Value {
+    let UiAction::Tab {
+        id,
+        title,
+        html,
+        url,
+        pinned,
+        focus,
+        session_id,
+    } = action
+    else {
+        unreachable!("dispatched tab action")
+    };
+    let (id, title) = (id.to_owned(), title.to_owned());
+    let html_arg = html.map(str::to_owned);
+    let url_arg = url.map(str::to_owned);
+    if url_arg.as_deref().is_some_and(|url| {
+        url::Url::parse(url).is_ok_and(|url| {
+            url.scheme() == "tuic" && !matches!(url.host_str(), Some("open" | "edit"))
+        })
+    }) {
+        return serde_json::json!({"error": "ui tab cannot open tuic deep links. To register a directory, use repo action=add with path."});
+    }
+    let html = match (&html_arg, &url_arg) {
+        (Some(h), None) => h.clone(),
+        (None, Some(_)) => String::new(), // URL mode — html is empty, frontend uses url
+        (Some(_), Some(_)) => {
+            return serde_json::json!({"error": "Provide either 'html' or 'url', not both"});
+        }
+        (None, None) => {
+            return serde_json::json!({"error": "Action 'tab' requires 'html' or 'url'"});
+        }
+    };
+    // Guard: if a tuic session_id is provided and it already has a terminal,
+    // decline to create an HTML tab (agent should use the terminal instead).
+    if let Some(sid) = session_id
+        && (state.grid.vt_log_buffers.contains_key(sid)
+            || state.session_maps.sessions.contains_key(sid))
+    {
+        return serde_json::json!({
+            "ok": false,
+            "warning": format!("Session '{}' already has an active terminal. Use the terminal tab instead of creating an HTML tab.", sid)
+        });
+    }
+    let pinned = pinned.unwrap_or(false);
+    let focus = focus.unwrap_or(false);
+    // Resolve origin repo for the calling MCP session so the tab lands
+    // in the repo where the agent is actually working, not whichever
+    // repo happens to have focus in the frontend.
+    let caller_tuic = mcp_session_id
+        .and_then(|mcp_sid| state.mcp.to_session.get(mcp_sid).map(|s| s.value().clone()));
+    let origin_repo_path = resolve_mcp_origin_repo_path(state, mcp_session_id);
+    let mut payload = serde_json::json!({
+        "id": id,
+        "title": title,
+        "html": html,
+        "pinned": pinned,
+        "focus": focus,
+    });
+    if let Some(ref u) = url_arg {
+        payload["url"] = serde_json::Value::String(u.clone());
+    }
+    if let Some(ref p) = origin_repo_path {
+        payload["origin_repo_path"] = serde_json::Value::String(p.clone());
+    }
+    // Register this tab under the creator's tuic session so it can be
+    // closed automatically when that session exits.
+    if let Some(ref tuic_session) = caller_tuic {
+        payload["opener_tuic_session"] = serde_json::Value::String(tuic_session.clone());
+        let mut registered = state
+            .session_maps
+            .session_html_tabs
+            .entry(tuic_session.clone())
+            .or_default();
+        // The id IS the dedup key — this same call updates an existing
+        // tab when the id repeats, so registering it twice would only
+        // grow the close list with a duplicate close of one tab.
+        if !registered.contains(&id) {
+            if registered.len() >= SESSION_HTML_TAB_LIMIT {
+                registered.remove(0);
+            }
+            registered.push(id.clone());
+        }
+    }
+    // Emit to Tauri webview (native mode)
+    #[cfg(feature = "desktop")]
+    if let Some(app) = state.app_handle.read().as_ref() {
+        let _ = app.emit("ui-tab", &payload);
+    }
+    // Emit to SSE clients (browser/mobile)
+    let _ = state.event_bus.send(crate::state::AppEvent::UiTab {
+        id: id.clone(),
+        title,
+        html,
+        url: url_arg,
+        pinned,
+        focus,
+        origin_repo_path,
+        opener_tuic_session: caller_tuic,
+    });
+    serde_json::json!({"ok": true, "id": id})
 }
 
 /// Sounds an MCP caller may request by name. `attention` is the callback added for
@@ -1591,74 +1503,58 @@ fn resolve_toast_urgency(urgency: &serde_json::Value) -> Result<String, serde_js
 
 fn handle_ui_toast(
     state: &Arc<AppState>,
-    args: &serde_json::Value,
+    action: UiAction<'_>,
     mcp_session_id: Option<&str>,
 ) -> serde_json::Value {
-    let action = match require_action(args, "ui", UI_ACTIONS) {
-        Ok(a) => a,
+    let UiAction::Toast {
+        title,
+        message,
+        level,
+        sound,
+        urgency,
+    } = action
+    else {
+        unreachable!("dispatched toast action")
+    };
+    let title = title.to_owned();
+    let message = message.map(str::to_owned);
+    let sound = sound.as_ref();
+    let level = level.unwrap_or("info");
+    let level = match level {
+        "info" | "warn" | "error" => level.to_string(),
+        other => {
+            return serde_json::json!({"error": format!(
+                "Invalid level '{}'. Must be: info, warn, error", other
+            )});
+        }
+    };
+    let sound = match resolve_toast_sound(sound.unwrap_or(&serde_json::Value::Null), &level) {
+        Ok(sound) => sound,
         Err(e) => return e,
     };
-    match action {
-        "toast" => {
-            let title = match args["title"].as_str() {
-                Some(t) => t.to_string(),
-                None => return serde_json::json!({"error": "Action 'toast' requires 'title'"}),
-            };
-            let message = args["message"].as_str().map(|s| s.to_string());
-            let level = args["level"].as_str().unwrap_or("info");
-            let level = match level {
-                "info" | "warn" | "error" => level.to_string(),
-                other => {
-                    return serde_json::json!({"error": format!(
-                        "Invalid level '{}'. Must be: info, warn, error", other
-                    )});
-                }
-            };
-            let sound = match resolve_toast_sound(&args["sound"], &level) {
-                Ok(sound) => sound,
-                Err(e) => return e,
-            };
-            let urgency = match resolve_toast_urgency(&args["urgency"]) {
-                Ok(urgency) => urgency,
-                Err(e) => return e,
-            };
-            let origin_repo_path = resolve_mcp_origin_repo_path(state, mcp_session_id);
-            let origin_session_id = resolve_mcp_origin_session(state, mcp_session_id);
-            // Dual-emit. The bus only reaches SSE clients (browser/PWA); the
-            // desktop WebView listens on the Tauri bridge and there is no
-            // bus→window forwarder, so a bus-only send made this tool a no-op on
-            // the very client the user is usually sitting in front of.
-            #[cfg(feature = "desktop")]
-            if let Some(ref app) = *state.app_handle.read() {
-                use tauri::Emitter;
-                let _ = app.emit(
-                    "mcp-toast",
-                    serde_json::json!({
-                        "title": title,
-                        "message": message,
-                        "level": level,
-                        "sound": sound,
-                        "urgency": urgency,
-                        "origin_repo_path": origin_repo_path,
-                        "origin_session_id": origin_session_id,
-                    }),
-                );
-            }
-            let _ = state.event_bus.send(crate::state::AppEvent::McpToast {
-                title,
-                message,
-                level,
-                sound,
-                urgency,
-                origin_repo_path,
-                origin_session_id,
-            });
-            serde_json::json!({"ok": true})
-        }
-        other => serde_json::json!({"error": format!(
-            "Unknown action '{}' for tool 'ui'. Available: {}", other, UI_ACTIONS
-        )}),
-    }
+    let urgency = match resolve_toast_urgency(&serde_json::json!(urgency)) {
+        Ok(urgency) => urgency,
+        Err(e) => return e,
+    };
+    let origin_repo_path = resolve_mcp_origin_repo_path(state, mcp_session_id);
+    let origin_session_id = resolve_mcp_origin_session(state, mcp_session_id);
+    // Dual-emit. The bus only reaches SSE clients (browser/PWA); the
+    // desktop WebView listens on the Tauri bridge and there is no
+    // bus→window forwarder, so a bus-only send made this tool a no-op on
+    // the very client the user is usually sitting in front of.
+    crate::state::notify_user(
+        state,
+        crate::state::AppEvent::McpToast {
+            title,
+            message,
+            level,
+            sound,
+            urgency,
+            origin_repo_path,
+            origin_session_id,
+        },
+    );
+    serde_json::json!({"ok": true})
 }
 
 /// How long a confirmation waits for a human before it gives up.
@@ -1681,12 +1577,30 @@ pub(super) const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::fro
 ///
 /// Authenticated remote callers may ask, like loopback ones: reaching this
 /// handler already proves loopback or authentication.
+#[cfg(test)]
 pub(super) async fn handle_confirm(
     state: &Arc<AppState>,
     args: &serde_json::Value,
     mcp_session_id: Option<&str>,
 ) -> serde_json::Value {
-    if let Some(id) = args["proposalId"].as_str() {
+    confirm(
+        state,
+        args["title"].as_str(),
+        args["message"].as_str(),
+        args["proposalId"].as_str(),
+        mcp_session_id,
+    )
+    .await
+}
+
+async fn confirm(
+    state: &Arc<AppState>,
+    title: Option<&str>,
+    message: Option<&str>,
+    proposal_id: Option<&str>,
+    mcp_session_id: Option<&str>,
+) -> serde_json::Value {
+    if let Some(id) = proposal_id {
         let Some(connection) = mcp_session_id else {
             return serde_json::json!({"error": "settings confirmation requires a server-issued connection"});
         };
@@ -1694,7 +1608,7 @@ pub(super) async fn handle_confirm(
         let caller = crate::settings::policy::Caller::mcp(connection.to_owned(), enabled);
         return super::confirm_settings(state, &caller, id, mcp_session_id).await;
     }
-    ask_confirm(state, args, mcp_session_id, CONFIRM_TIMEOUT).await
+    ask_confirm(state, title, message, mcp_session_id, CONFIRM_TIMEOUT).await
 }
 
 pub(crate) async fn confirm_settings(
@@ -1718,7 +1632,8 @@ pub(crate) async fn confirm_settings(
     };
     let result = ask_confirm(
         state,
-        &serde_json::json!({"title": preview.title, "message": preview.message}),
+        Some(&preview.title),
+        Some(&preview.message),
         mcp_session_id,
         preview.remaining,
     )
@@ -1762,15 +1677,15 @@ impl Drop for ConfirmRequestLease {
 
 async fn ask_confirm(
     state: &Arc<AppState>,
-    args: &serde_json::Value,
+    title: Option<&str>,
+    message: Option<&str>,
     mcp_session_id: Option<&str>,
     timeout: std::time::Duration,
 ) -> serde_json::Value {
-    let title = match args["title"].as_str() {
-        Some(t) => t.to_string(),
-        None => return serde_json::json!({"error": "Action 'confirm' requires 'title'"}),
+    let Some(title) = title.map(str::to_owned) else {
+        return serde_json::json!({"error": "Action 'confirm' requires 'title'"});
     };
-    let message = args["message"].as_str().unwrap_or("").to_string();
+    let message = message.unwrap_or("").to_owned();
     let origin_repo_path = resolve_mcp_origin_repo_path(state, mcp_session_id);
     let origin_session_id = resolve_mcp_origin_session(state, mcp_session_id);
 
@@ -1866,20 +1781,22 @@ pub(super) async fn handle_repo_with_caller(
     is_claude_code: bool,
     mcp_session_id: Option<&str>,
 ) -> serde_json::Value {
-    let action = match require_action(args, "repo", REPO_ACTIONS) {
+    let action = match RepoAction::deserialize(args) {
         Ok(a) => a,
-        Err(e) => return e,
+        Err(_) if matches!(args["action"].as_str(), Some("work_item" | "work_item_act")) => {
+            return serde_json::json!({"error": "Invalid work-item request"});
+        }
+        Err(error) => return serde_json::json!({"error": error.to_string()}),
     };
     match action {
-        "work_item" | "work_item_act" => {
-            super::mcp_work_item::handle(state, args, mcp_session_id).await
+        RepoAction::WorkItem(request) => {
+            super::mcp_work_item::read(state, request, mcp_session_id).await
         }
-        "list" | "active" => handle_repo_listing(state, args),
-        "add" => {
-            let path = match require_path(args, action) {
-                Ok(path) => path,
-                Err(error) => return error,
-            };
+        RepoAction::WorkItemAct(request) => {
+            super::mcp_work_item::write(state, request, mcp_session_id).await
+        }
+        RepoAction::List {} | RepoAction::Active {} => handle_repo_listing(state, action).await,
+        RepoAction::Add { path } => {
             if let Err(error) = validate_mcp_repo_path(&path) {
                 return error;
             }
@@ -1905,61 +1822,53 @@ pub(super) async fn handle_repo_with_caller(
                 register().unwrap_or_else(|error| serde_json::json!({"error":error}))
             }).await
         }
-        "status" => handle_github(state, args).await,
-        "branch_integrations"
-        | "branch_integration"
-        | "worktree_list"
-        | "worktree_lifecycle"
-        | "worktree_create"
-        | "worktree_remove"
-        | "orphan_cleanup_answer"
-        | "branch_delete" => {
-            handle_worktree_with_caller(state, args, is_claude_code, mcp_session_id).await
+        RepoAction::Status { path } => handle_repo_status(state, path.as_deref()),
+        RepoAction::BranchIntegrations { .. }
+        | RepoAction::BranchIntegration { .. }
+        | RepoAction::SafeWorktrees { .. }
+        | RepoAction::WorktreeList { .. }
+        | RepoAction::WorktreeLifecycle { .. }
+        | RepoAction::WorktreeCreate { .. }
+        | RepoAction::WorktreeRemove { .. }
+        | RepoAction::ArchivedList { .. }
+        | RepoAction::ArchivedRemove { .. }
+        | RepoAction::OrphanCleanupAnswer { .. }
+        | RepoAction::BranchDelete { .. } => {
+            handle_worktree_with_caller(state, action, is_claude_code, mcp_session_id).await
         }
-        "get_settings" | "set_settings" => {
-            let path = match require_path(args, action) {
-                Ok(path) => path,
-                Err(error) => return error,
-            };
+        RepoAction::GetSettings { path } => {
+            if let Err(error) = validate_mcp_repo_path(&path) {
+                return error;
+            }
+            run_blocking_handler(move || super::mcp_repo_settings::get(&path)).await
+        }
+        RepoAction::SetSettings { path, settings } => {
             if let Err(error) = validate_mcp_repo_path(&path) {
                 return error;
             }
             let state = Arc::clone(state);
-            let args = args.clone();
-            let is_set = action == "set_settings";
-            run_blocking_handler(move || {
-                if is_set {
-                    super::mcp_repo_settings::set(&state, &args, &path)
-                } else {
-                    super::mcp_repo_settings::get(&path)
-                }
-            })
-            .await
+            run_blocking_handler(move || super::mcp_repo_settings::set(&state, &settings, &path))
+                .await
         }
-        "progress_list" => {
-            let path = match require_path(args, action) {
-                Ok(path) => path,
-                Err(error) => return error,
-            };
+        RepoAction::ProgressList { path, input } => {
             if let Err(error) = validate_mcp_repo_path(&path) {
                 return error;
             }
-            let input = args
-                .get("input")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
+            let input = match input.transpose() {
+                Ok(input) => input.unwrap_or_default(),
+                Err(error) => return serde_json::json!({"error": error}),
+            };
             run_blocking_handler(move || {
-                let result: Result<serde_json::Value, String> = serde_json::from_value(input)
-                    .map_err(|e| format!("progress_invalid_request: {e}"))
-                    .and_then(|v| crate::progress::progress_list(&path, v))
-                    .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()));
+                let result: Result<serde_json::Value, String> =
+                    crate::progress::progress_list(&path, input)
+                        .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()));
                 result.unwrap_or_else(|error| serde_json::json!({"error": error}))
             })
             .await
         }
-        other => serde_json::json!({"error": format!(
-            "Unknown action '{}' for tool 'repo'. Available: {}", other, REPO_ACTIONS
-        )}),
+        RepoAction::Help {} => {
+            serde_json::json!({"error":"Action is handled by the repository catalogue"})
+        }
     }
 }
 
@@ -1970,10 +1879,18 @@ pub(super) async fn handle_ui_unified(
     args: &serde_json::Value,
     mcp_session_id: Option<&str>,
 ) -> serde_json::Value {
-    let action = match require_action(args, "ui", UI_ACTIONS) {
-        Ok(a) => a,
-        Err(e) => return e,
+    let action = match UiAction::deserialize(args) {
+        Ok(action) => action,
+        Err(error) => return serde_json::json!({"error":error.to_string()}),
     };
+    if let Some(design_args) = action.design_args(args) {
+        return super::mcp_transport::handle_design_mode_with_caller(
+            state,
+            &design_args,
+            mcp_session_id,
+        )
+        .await;
+    }
     if state
         .webview_unloaded
         .load(std::sync::atomic::Ordering::Acquire)
@@ -1981,30 +1898,38 @@ pub(super) async fn handle_ui_unified(
         return serde_json::json!({"error":"webview_unloaded"});
     }
     match action {
-        "tab" => handle_ui(state, args, mcp_session_id),
-        "toast" => handle_ui_toast(state, args, mcp_session_id),
-        // Waits for the human, but only on a oneshot — no blocking-pool worker is
-        // held, so a confirmation left unanswered costs a pending task and nothing
-        // else.
-        "confirm" => handle_confirm(state, args, mcp_session_id).await,
-        "screenshot" => handle_screenshot(state, addr, args).await,
-        other => serde_json::json!({"error": format!(
-            "Unknown action '{}' for tool 'ui'. Available: {}", other, UI_ACTIONS
-        )}),
+        UiAction::Tab { .. } => handle_tab(state, action, mcp_session_id),
+        UiAction::Toast { .. } => handle_ui_toast(state, action, mcp_session_id),
+        UiAction::Confirm {
+            title,
+            message,
+            proposal_id,
+        } => confirm(state, title, message, proposal_id, mcp_session_id).await,
+        UiAction::Screenshot { id } => capture_screenshot(state, addr, Some(id)).await,
+        _ => serde_json::json!({"error":"Action is handled by the UI catalogue"}),
     }
 }
 
 /// Capture a screenshot of a plugin panel tab and return it as an MCP image content block.
 /// Desktop-only, loopback-only. Sends a Tauri event to the frontend which captures the
 /// iframe content and responds via the `screenshot_response` command.
+#[cfg(test)]
 pub(super) async fn handle_screenshot(
     state: &Arc<AppState>,
     addr: SocketAddr,
     args: &serde_json::Value,
 ) -> serde_json::Value {
+    capture_screenshot(state, addr, args["id"].as_str()).await
+}
+
+async fn capture_screenshot(
+    state: &Arc<AppState>,
+    addr: SocketAddr,
+    id: Option<&str>,
+) -> serde_json::Value {
     #[cfg(not(feature = "desktop"))]
     {
-        let _ = (state, addr, args);
+        let _ = (state, addr, id);
         serde_json::json!({"error": "Action 'screenshot' requires desktop feature"})
     }
     #[cfg(feature = "desktop")]
@@ -2012,7 +1937,7 @@ pub(super) async fn handle_screenshot(
         if !addr.ip().is_loopback() {
             return serde_json::json!({"error": "Action 'screenshot' is restricted to localhost connections"});
         }
-        let panel_id = match args["id"].as_str() {
+        let panel_id = match id {
             Some(id) => id.to_string(),
             None => {
                 return serde_json::json!({"error": "Action 'screenshot' requires 'id' (the plugin panel ID)"});
@@ -2082,34 +2007,120 @@ pub(super) fn handle_debug_unified(
     state: &Arc<AppState>,
     args: &serde_json::Value,
 ) -> serde_json::Value {
-    let action = match require_action(args, "debug", DEBUG_ACTIONS) {
-        Ok(a) => a,
-        Err(e) => return e,
+    let action = match DebugAction::deserialize(args) {
+        Ok(action) => action,
+        Err(error) => return serde_json::json!({"error": error.to_string()}),
     };
     match action {
-        // The MCP endpoint sits behind the same auth middleware and Host/Origin
-        // boundary as the HTTP routes, so a non-loopback caller reaching this
-        // point is token-authenticated; the private-form guard stays in
-        // `eval_debug_script` (#2658-7301).
-        "frame_workload_dump" => super::log_routes::eval_debug_script(
+        // Both invocations retain the HTTP route's shared WebView evaluation guard.
+        DebugAction::FrameWorkloadDump => super::log_routes::eval_debug_script(
             state,
             "return window.__TUIC__.frameWorkload.dump('mcp-manual')",
         ),
-        "invoke_js" => {
-            let script = match args["script"].as_str() {
-                Some(s) => s,
-                None => return serde_json::json!({"error": "script required (string)"}),
-            };
-            // Shared with the HTTP /debug/invoke_js route (see log_routes::eval_debug_script).
-            super::log_routes::eval_debug_script(state, script)
+        DebugAction::InvokeJs { script } => super::log_routes::eval_debug_script(state, &script),
+        DebugAction::Gateway { reset } => {
+            crate::provider_gateway::stats::report(&state.gateway.gateway, reset.unwrap_or(false))
         }
-        "agent_detection" | "logs" | "sessions" => handle_debug(state, args),
-        "help" => serde_json::json!({
+        DebugAction::AgentDetection { session_id } => {
+            let session_ids: Vec<String> = if let Some(sid) = session_id {
+                vec![sid]
+            } else {
+                state
+                    .session_maps
+                    .sessions
+                    .iter()
+                    .map(|e| e.key().clone())
+                    .collect()
+            };
+            let results: Vec<serde_json::Value> = session_ids.iter().map(|sid| {
+                let entry = match state.session_maps.sessions.get(sid) {
+                    Some(e) => e,
+                    None => return serde_json::json!({ "error": "session not found", "session_id": sid }),
+                };
+                let session = entry.value().lock();
+                #[cfg(not(windows))]
+                {
+                    let raw_fd = session.master.as_raw_fd();
+                    let pgid = session.master.process_group_leader();
+                    let name = pgid.and_then(|p| crate::pty::process_name_from_pid(p as u32));
+                    let classified = name.as_deref().and_then(crate::pty::classify_agent);
+                    serde_json::json!({
+                        "session_id": sid,
+                        "master_raw_fd": raw_fd,
+                        "process_group_leader": pgid,
+                        "process_name": name,
+                        "classified_agent": classified,
+                        "child_pid": session._child.process_id(),
+                    })
+                }
+                #[cfg(windows)]
+                {
+                    let child_pid = session._child.process_id();
+                    let leaf = child_pid.and_then(crate::pty::deepest_descendant_pid);
+                    let name = leaf.and_then(crate::pty::process_name_from_pid);
+                    let classified = name.as_deref().and_then(crate::pty::classify_agent);
+                    serde_json::json!({
+                        "session_id": sid,
+                        "child_pid": child_pid,
+                        "leaf_pid": leaf,
+                        "process_name": name,
+                        "classified_agent": classified,
+                    })
+                }
+            }).collect();
+            serde_json::json!(results)
+        }
+        DebugAction::Logs {
+            level,
+            source,
+            limit,
+        } => {
+            let limit = limit.and_then(|n| usize::try_from(n).ok()).unwrap_or(50);
+            let buf = state.log_buffer.lock();
+            let all = buf.get_entries(0);
+            let filtered: Vec<_> = all
+                .into_iter()
+                .filter(|e| level.as_deref().is_none_or(|l| e.level == l))
+                .filter(|e| source.as_deref().is_none_or(|s| e.source == s))
+                .collect();
+            let start = filtered.len().saturating_sub(limit);
+            serde_json::json!(filtered[start..])
+        }
+        DebugAction::Sessions => {
+            let sessions: Vec<serde_json::Value> = state
+                .session_maps
+                .sessions
+                .iter()
+                .map(|entry| {
+                    let sid = entry.key().clone();
+                    let session = entry.value().lock();
+                    #[cfg(not(windows))]
+                    let pgid = session.master.process_group_leader();
+                    #[cfg(windows)]
+                    let pgid = session._child.process_id();
+                    #[cfg(not(windows))]
+                    let process_name =
+                        pgid.and_then(|p| crate::pty::process_name_from_pid(p as u32));
+                    #[cfg(windows)]
+                    let process_name = pgid.and_then(crate::pty::process_name_from_pid);
+                    serde_json::json!({
+                        "session_id": sid,
+                        "cwd": session.cwd,
+                        "child_pid": session._child.process_id(),
+                        "foreground_pgid": pgid,
+                        "foreground_process": process_name,
+                    })
+                })
+                .collect();
+            serde_json::json!(sessions)
+        }
+        DebugAction::Help => serde_json::json!({
             "actions": {
                 "help": "This guide.",
                 "agent_detection": "Agent detection pipeline diagnostics. Optional session_id (omit for all sessions).",
                 "logs": "App log entries (info/warn/error mirrored from JS). Params: level, source, limit (default 50).",
                 "sessions": "All PTY sessions with pid, cwd, foreground process info.",
+                "gateway": "Provider gateway per-caller counters, recent requests and per-bucket quota state. Optional reset=true starts a new window (buckets stay).",
                 "frame_workload_dump": "Persist enabled frame recorder; async result in eval_js logs. Requires responsive desktop JS.",
                 "invoke_js": "Execute JS in the main WebView (local or authenticated callers). Use `return expr` for output. Result + captured console output logged as source='eval_js'. Read via logs(source='eval_js', limit=1)."
             },
@@ -2136,41 +2147,5 @@ pub(super) fn handle_debug_unified(
                 ]
             }
         }),
-        other => serde_json::json!({"error": format!(
-            "Unknown action '{}' for tool 'debug'. Available: {}", other, DEBUG_ACTIONS
-        )}),
     }
-}
-
-pub(crate) struct DaemonWorkspace {
-    pub path: String,
-    pub id: String,
-}
-
-pub(crate) async fn create_daemon_worktree(
-    state: &Arc<AppState>,
-    project: &str,
-    branch: &str,
-    base_ref: Option<&str>,
-) -> Result<DaemonWorkspace, String> {
-    super::worktree_routes::create_worktree_shared(
-        state,
-        project.into(),
-        branch.into(),
-        base_ref.map(str::to_owned),
-        None,
-        false,
-        None,
-    )
-    .await
-    .map_err(|(_, value)| value.0.to_string())
-    .and_then(|created| {
-        if let Some(error) = created.setup_script_error {
-            return Err(error.to_string());
-        }
-        Ok(DaemonWorkspace {
-            path: created.path,
-            id: created.workspace_id,
-        })
-    })
 }

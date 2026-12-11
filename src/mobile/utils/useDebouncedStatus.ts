@@ -1,28 +1,29 @@
 import { createEffect, createSignal, onCleanup } from "solid-js";
+import { BUSY_HOLD_MS } from "../../utils/terminalVisualState";
 import type { SessionStatus } from "../components/StatusBadge";
 import type { SessionInfo } from "../useSessions";
 import { deriveStatus } from "./deriveStatus";
 
-/** How long "busy" holds after raw status leaves busy.
- * Matches desktop (2s) — SSE push for shell-state makes real-time updates
- * available without waiting for the 3s poll cycle. */
-const BUSY_HOLD_MS = 2000;
-
 /**
  * Wraps deriveStatus with a busy-hold debounce: once a session enters "busy",
  * it stays "busy" for BUSY_HOLD_MS after the raw status leaves "busy".
- * High-priority states (error, rate-limited, question) override the hold.
+ * High-priority states (error, stalled, question) override the hold.
  */
 export function useDebouncedStatus(session: () => SessionInfo): () => SessionStatus {
 	const initial = deriveStatus(session());
 	const [debounced, setDebounced] = createSignal<SessionStatus>(initial);
 	let cooldownTimer: ReturnType<typeof setTimeout> | undefined;
-	let inBusyHold = initial === "busy";
+	let inBusyHold = initial === "busy" && !session().state?.agent_type;
 
 	createEffect(() => {
 		const raw = deriveStatus(session());
 
-		if (raw === "busy") {
+		if (session().state?.agent_type) {
+			if (cooldownTimer != null) clearTimeout(cooldownTimer);
+			cooldownTimer = undefined;
+			inBusyHold = false;
+			setDebounced(raw);
+		} else if (raw === "busy") {
 			if (cooldownTimer != null) {
 				clearTimeout(cooldownTimer);
 				cooldownTimer = undefined;
@@ -31,7 +32,7 @@ export function useDebouncedStatus(session: () => SessionInfo): () => SessionSta
 			setDebounced("busy");
 		} else if (inBusyHold) {
 			// Higher-priority states override the busy hold immediately
-			if (raw === "rate-limited" || raw === "error" || raw === "question") {
+			if (raw === "stalled" || raw === "error" || raw === "question") {
 				if (cooldownTimer != null) {
 					clearTimeout(cooldownTimer);
 					cooldownTimer = undefined;

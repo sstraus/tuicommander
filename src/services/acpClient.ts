@@ -1,3 +1,4 @@
+import type { AcpAnswerSource } from "../types/acp";
 /**
  * Everything the panel does to an ACP connection, in one place.
  *
@@ -27,6 +28,7 @@ import type {
 	AcpSessionConfigOptionValue,
 	AcpSessionId,
 	AcpStreamFrame,
+	AcpSuggestedReply,
 	EgoCompactResponse,
 } from "../types/acp";
 import { randomUuid } from "../utils/randomId";
@@ -58,14 +60,12 @@ export interface AcpListedSession {
 	title?: string | null;
 	updatedAt?: string | null;
 	_meta?: {
-		ego?: {
-			lineage?: {
-				kind?: string;
-				sourceSessionId: string;
-				rootSessionId?: string;
-				atMessageId?: string;
-				sourceDeleted?: boolean;
-			};
+		"it.straus.ego/lineage"?: {
+			kind?: string;
+			sourceSessionId: string;
+			rootSessionId?: string;
+			atMessageId?: string;
+			sourceDeleted?: boolean;
 		};
 		tuicommander?: { lineageDepth?: number; deleted?: boolean };
 	};
@@ -93,17 +93,24 @@ interface Live {
 	spent: number;
 	/** Set by `disconnect`, so the drop its own teardown causes resumes nothing. */
 	abandoned: boolean;
+	/**
+	 * Read from the journal floor rather than the cursor. Set by a gap resync and
+	 * cleared by the first frame: until then the cursor still names an event the
+	 * journal dropped, and resuming from it would only gap again.
+	 */
+	fromFloor: boolean;
 }
 
 export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 	const live = new Map<AcpConnectionId, Live>();
-	/** Sessions whose `session/load` replay has not yet ended, with the connection that carries it. */
+	/** Sessions whose `session/resume` replay has not yet reached `replay_complete`, with the connection that carries it. */
 	const replaying = new Map<AcpSessionId, AcpConnectionId>();
 
 	async function subscribe(connectionId: AcpConnectionId, entry: Live): Promise<void> {
 		const handle = await open({
 			connectionId,
-			afterSequence: acpStore.resumeFrom(connectionId),
+			// 0 asks for everything the journal still holds, which never gaps.
+			afterSequence: entry.fromFloor ? 0 : acpStore.resumeFrom(connectionId),
 			onFrame: (frame) => receive(connectionId, entry, frame),
 			onDropped: () => {
 				void resume(connectionId, entry);
@@ -130,7 +137,15 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 	 * good.
 	 */
 	function receive(connectionId: AcpConnectionId, entry: Live, frame: AcpStreamFrame): void {
+		if (entry.abandoned || live.get(connectionId) !== entry) return;
+		// A reconnect may redeliver journal frames; neither store should project them twice.
+		if (
+			frame.kind === "event" &&
+			(frame.connectionId !== connectionId || frame.sequence <= acpStore.cursor(connectionId))
+		)
+			return;
 		entry.spent = 0;
+		if (frame.kind === "event") entry.fromFloor = false;
 		acpStore.applyFrame(connectionId, frame);
 		acpTranscript.applyFrame(frame);
 		if (
@@ -138,16 +153,75 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 			frame.sessionId &&
 			replaying.get(frame.sessionId) === connectionId &&
 			frame.event.kind === "sessionUpdate" &&
-			frame.event.update.sessionUpdate === "session_info_update"
+			frame.event.update.sessionUpdate === "replay_complete"
 		) {
 			replaying.delete(frame.sessionId);
 			acpTranscript.settleReplayed(frame.sessionId);
 		}
+		// The backend saw the replay fail before its marker: the prefix stays, marked short.
+		if (frame.kind === "event" && frame.sessionId && frame.event.kind === "replayTruncated") {
+			replaying.delete(frame.sessionId);
+			acpTranscript.noteTruncatedReplay(frame.sessionId);
+		}
+		if (frame.kind === "event" && frame.event.kind === "connectionState" && frame.event.state !== "ready") {
+			acpTranscript.stopReasoning(connectionId);
+			// A replay that ends in a failure without its `replay_complete` marker
+			// left the transcript short: say so instead of showing it as whole.
+			for (const [sessionId, owner] of replaying) {
+				if (owner !== connectionId) continue;
+				replaying.delete(sessionId);
+				acpTranscript.noteTruncatedReplay(sessionId);
+			}
+		}
 		if (frame.kind !== "event") {
-			// `gap` and `end` are both terminal and neither is recoverable by
-			// reading again: a gap means the journal no longer holds what the
-			// cursor asks for, an end means there is nothing left to hold.
+			acpTranscript.stopReasoning(connectionId);
+			// `gap` and `end` are both terminal for this subscription: a gap means
+			// the journal no longer holds what the cursor asks for, an end means
+			// there is nothing left to hold.
+			const resyncing = entry.fromFloor;
 			entry.abandoned = true;
+			// A gap on a stream that already reads from the floor has delivered
+			// nothing since the last resync: the journal itself is gone, and only
+			// the manual Recover is left.
+			if (frame.kind === "gap" && frame.code === "stream_gap" && !resyncing) void resync(connectionId, entry);
+		}
+	}
+
+	/**
+	 * Recover a stream that fell behind the journal, without touching the
+	 * process.
+	 *
+	 * The connection is shared by every window, so replacing it (Recover) would
+	 * end their running turns too. Instead this window reloads the host's current
+	 * picture — snapshot and open questions, which carry any turn or question that
+	 * settled in the hole — marks the hole in each conversation it shows, and
+	 * reads on from the oldest event the journal still holds. The gap stays on
+	 * screen, with Recover, if the snapshot cannot be read.
+	 */
+	async function resync(connectionId: AcpConnectionId, lost: Live): Promise<void> {
+		let current: AcpConnectionSnapshot;
+		let pending: AcpPendingInteraction[];
+		try {
+			[current, pending] = await Promise.all([
+				invoke<AcpConnectionSnapshot>("acp_connection_snapshot", { connectionId }),
+				invoke<AcpPendingInteraction[]>("acp_pending_interactions", { connectionId }),
+			]);
+		} catch (error) {
+			appLogger.warn("ai-chat", "could not reload the conversation after a stream gap", { connectionId, error });
+			return;
+		}
+		// Disconnected or adopted again while the snapshot was in flight.
+		if (live.get(connectionId) !== lost) return;
+		acpStore.applySnapshot(current);
+		acpStore.applyInteractions(connectionId, pending);
+		for (const attachment of current.attachments) acpTranscript.noteMissed(attachment.sessionId);
+		const entry: Live = { handle: null, spent: 0, abandoned: false, fromFloor: true };
+		live.set(connectionId, entry);
+		try {
+			await subscribe(connectionId, entry);
+		} catch (error) {
+			appLogger.debug("ai-chat", "reopening the stream after a gap failed", { connectionId, error });
+			void resume(connectionId, entry);
 		}
 	}
 
@@ -157,6 +231,7 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 			appLogger.warn("ai-chat", "stream stopped after repeated failures to resume", { connectionId });
 			entry.abandoned = true;
 			acpStore.markStopped(connectionId);
+			acpTranscript.stopReasoning(connectionId);
 			return;
 		}
 		entry.spent += 1;
@@ -203,7 +278,7 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 		const held = acpStore.connection(connectionId) !== null;
 		acpStore.applySnapshot(snapshot);
 		acpStore.applyInteractions(connectionId, pending);
-		const entry: Live = { handle: null, spent: 0, abandoned: false };
+		const entry: Live = { handle: null, spent: 0, abandoned: false, fromFloor: false };
 		live.set(connectionId, entry);
 		try {
 			await subscribe(connectionId, entry);
@@ -254,6 +329,7 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 		async reconnect(connectionId: AcpConnectionId, root: string): Promise<AcpConnectionSnapshot> {
 			const snapshot = await invoke<AcpConnectionSnapshot>("acp_reconnect", { connectionId, root });
 			if (snapshot.connectionId !== connectionId) {
+				acpTranscript.stopReasoning(connectionId);
 				forget(connectionId);
 				acpStore.forget(connectionId);
 			}
@@ -264,6 +340,7 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 		refresh,
 
 		async disconnect(connectionId: AcpConnectionId): Promise<AcpConnectionSettlement> {
+			acpTranscript.stopReasoning(connectionId);
 			forget(connectionId);
 			try {
 				return await invoke<AcpConnectionSettlement>("acp_disconnect", { connectionId });
@@ -290,15 +367,51 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 
 		/** Attach to a session ego already owns and replay its history. */
 		async loadSession(connectionId: AcpConnectionId, sessionId: AcpSessionId, cwd: string): Promise<void> {
-			// `session/load` replays the whole history as updates. Without this the
+			// Another view may already have attached this conversation; a stale local
+			// miss is not permission to clear its transcript and ask Ego to replay.
+			if (acpStore.attachment(connectionId, sessionId)) return;
+			let before = acpStore.connection(connectionId);
+			if (before?.state === "ready") {
+				for (let attempt = 0; ; attempt++) {
+					const current = await invoke<AcpConnectionSnapshot>("acp_connection_snapshot", { connectionId }).catch(
+						() => null,
+					);
+					const owner = acpStore.connection(connectionId);
+					if (!owner || owner.generation !== before.generation || owner.state !== "ready")
+						throw new Error("The ACP connection changed while loading this conversation.");
+					if (acpStore.attachment(connectionId, sessionId)) return;
+					const valid =
+						current?.connectionId === connectionId &&
+						current.generation === owner.generation &&
+						current.state === "ready";
+					if (!valid && attempt === 0) break;
+					// An absent attachment missed intervening frames. A full refresh can
+					// also change the attachment list without changing the journal bound.
+					if (
+						valid &&
+						owner === before &&
+						current.latestSequence >= Math.max(acpStore.cursor(connectionId), owner.latestSequence)
+					) {
+						const attachment = current.attachments.find((entry) => entry.sessionId === sessionId);
+						if (!attachment) break;
+						acpStore.adoptAttachment(connectionId, attachment);
+						return;
+					}
+					// Keep the transcript intact if neither read establishes whether we own the attachment.
+					if (attempt !== 0) throw new Error("Could not confirm the ACP attachment. Retry opening this conversation.");
+					before = owner;
+				}
+			}
+			// `session/resume` with `replayFrom: start` replays the whole history as updates. Without this the
 			// replay lands under what is already shown and every message doubles —
 			// so the clear has to come first, and a load that is refused has to put
 			// back what it took. The panel stays on this session either way; an
 			// erased conversation under a live session reads as history that is
 			// gone rather than as a request that failed.
+			const goal = acpTranscript.goal(sessionId);
 			const cleared = acpTranscript.clear(sessionId);
-			// ego ends a replay with a `session_info_update` and sends it after
-			// the response, so the frame can beat this call's own return.
+			// ego ends a replay with a `replay_complete` update, which can beat
+			// this call's own return.
 			replaying.set(sessionId, connectionId);
 			try {
 				await invoke("acp_session_load", {
@@ -308,7 +421,10 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 				});
 			} catch (error) {
 				replaying.delete(sessionId);
-				acpTranscript.restore(sessionId, cleared);
+				// Part of the history arrived before the failure: keep that prefix,
+				// which the `replayTruncated` event marks, instead of the old copy.
+				if ((error as { replayTruncated?: unknown } | null)?.replayTruncated !== true)
+					acpTranscript.restore(sessionId, cleared, goal);
 				throw error;
 			}
 			await this.refresh(connectionId);
@@ -317,10 +433,9 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 		/**
 		 * Branch a session at its tip and return the child's id.
 		 *
-		 * The child is attached by this call, so it needs no `session/load`. ego
-		 * replays history on load, not fork, so the parent's visible prefix is copied across:
-		 * the child tab would otherwise open empty on a conversation it carries in
-		 * full. A later load clears before it replays, so the copy cannot double.
+		 * The child arrives attached and with its history: the backend resumes
+		 * it with `replayFrom: start`, and the replay carries what it inherited
+		 * from the parent (`it.straus.ego/inherited`). Nothing is copied here.
 		 */
 		async forkSession(
 			connectionId: AcpConnectionId,
@@ -334,16 +449,6 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 				...(atMessageId ? { atMessageId } : {}),
 				authority: { cwd, additionalDirectories: [] },
 			});
-			const entries = acpTranscript.entries(sessionId);
-			const selected = atMessageId ? entries.findIndex((entry) => entry.messageId === atMessageId) : -1;
-			// ego forks after the completed containing turn, including its later replies
-			// and tools. The next user prompt starts the next turn in live and replayed history.
-			const nextTurn = entries.findIndex((entry, index) => index > selected && entry.kind === "user");
-			const cutoff = atMessageId ? (selected < 0 ? 0 : nextTurn < 0 ? entries.length : nextTurn) : entries.length;
-			acpTranscript.restore(
-				attachment.sessionId,
-				entries.slice(0, cutoff).map((entry) => ({ ...entry, inherited: true })),
-			);
 			await this.refresh(connectionId);
 			return attachment.sessionId;
 		},
@@ -361,6 +466,7 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 
 		async closeSession(connectionId: AcpConnectionId, sessionId: AcpSessionId): Promise<void> {
 			await invoke("acp_session_close", { connectionId, sessionId });
+			acpTranscript.stopReasoning(connectionId, sessionId);
 			await this.refresh(connectionId);
 		},
 
@@ -382,6 +488,10 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 			images: Extract<AcpContentBlock, { type: "image" }>[] = [],
 			viewedRepo: string | null = null,
 			files: { name: string; path: string }[] = [],
+			/** One submission's key; resend it to retry that submission without a second insertion. */
+			idempotencyKey: string | null = null,
+			suggestion?: AcpSuggestedReply,
+			steerTurnId?: string,
 		): Promise<string> {
 			if (images.length && !acpStore.connection(connectionId)?.capabilities?.promptImage) {
 				throw new Error("This agent does not support images.");
@@ -406,19 +516,24 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 					};
 				}),
 			];
-			return invoke<string>("acp_session_prompt", { connectionId, sessionId, prompt, viewedRepo });
+			return invoke<string>("acp_session_prompt", {
+				connectionId,
+				sessionId,
+				prompt,
+				viewedRepo,
+				idempotencyKey,
+				...(suggestion ? { suggestion } : {}),
+				...(steerTurnId ? { steerTurnId } : {}),
+			});
 		},
 
 		async cancel(connectionId: AcpConnectionId, sessionId: AcpSessionId): Promise<void> {
 			await invoke("acp_session_cancel", { connectionId, sessionId });
 		},
 
-		async cancelQueued(connectionId: AcpConnectionId, sessionId: AcpSessionId, turnId: string): Promise<void> {
-			await invoke("acp_queued_prompt_cancel", { connectionId, sessionId, turnId });
-		},
-
-		async recallQueued(connectionId: AcpConnectionId, sessionId: AcpSessionId, turnId: string): Promise<string> {
-			return invoke<string>("acp_queued_prompt_recall", { connectionId, sessionId, turnId });
+		/** ACP v2 `tool_call/cancel`: stop one tool call; the turn goes on. */
+		async cancelToolCall(connectionId: AcpConnectionId, sessionId: AcpSessionId, toolCallId: string): Promise<void> {
+			await invoke("acp_tool_call_cancel", { connectionId, sessionId, toolCallId });
 		},
 
 		/** Answer with one of the option ids the agent published, never another. */
@@ -426,24 +541,36 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 			connectionId: AcpConnectionId,
 			requestId: AcpHostRequestId,
 			optionId: string,
+			source?: AcpAnswerSource,
 		): Promise<void> {
 			await invoke("acp_respond_permission", {
 				connectionId,
 				requestId,
 				outcome: { outcome: "selected", optionId },
+				...(source ? { source } : {}),
 			});
 		},
 
-		async cancelPermission(connectionId: AcpConnectionId, requestId: AcpHostRequestId): Promise<void> {
-			await invoke("acp_respond_permission", { connectionId, requestId, outcome: { outcome: "cancelled" } });
+		async cancelPermission(
+			connectionId: AcpConnectionId,
+			requestId: AcpHostRequestId,
+			source?: AcpAnswerSource,
+		): Promise<void> {
+			await invoke("acp_respond_permission", {
+				connectionId,
+				requestId,
+				outcome: { outcome: "cancelled" },
+				...(source ? { source } : {}),
+			});
 		},
 
 		async answerElicitation(
 			connectionId: AcpConnectionId,
 			requestId: AcpHostRequestId,
 			action: AcpElicitationAction,
+			source?: AcpAnswerSource,
 		): Promise<void> {
-			await invoke("acp_respond_elicitation", { connectionId, requestId, action });
+			await invoke("acp_respond_elicitation", { connectionId, requestId, action, ...(source ? { source } : {}) });
 		},
 
 		/** Set one of the knobs the session published, and take back the new list. */
@@ -469,6 +596,13 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 
 		async resumeTurn(connectionId: AcpConnectionId, sessionId: AcpSessionId) {
 			return invoke("acp_turn_resume", { connectionId, sessionId, requestId: randomUuid() });
+		},
+
+		async retryProvider(connectionId: AcpConnectionId, sessionId: AcpSessionId) {
+			return invoke<{ v: 1; state: "accepted" | "not-waiting" | "rejected" }>("acp_turn_retry_provider", {
+				connectionId,
+				sessionId,
+			});
 		},
 
 		async compact(connectionId: AcpConnectionId, sessionId: AcpSessionId) {

@@ -25,6 +25,8 @@ pub(crate) trait CompletionEffects {
     fn observe(&self, run: &AutomationRun) -> Observation;
     fn stop(&self, run: &AutomationRun) -> Result<(), String>;
     fn publish(&self, run: &AutomationRun);
+    /// Close completed opted-in run sessions whose close waited for their children.
+    fn settle_deferred_closes(&self) {}
 }
 
 /// The runtime has one monitor, and final ledger transitions reject late signals.
@@ -78,6 +80,7 @@ pub(crate) fn reconcile(
         )?;
         effects.publish(&saved);
     }
+    effects.settle_deferred_closes();
     if stop_errors.is_empty() {
         Ok(())
     } else {
@@ -193,7 +196,7 @@ impl CompletionEffects for NativeCompletion<'_> {
         };
         // A binding is ownership, not an arbitrary session selected by an event.
         if self.0.session_maps.sessions.contains_key(session) {
-            crate::mcp_http::managed_launch::stop(self.0, session)?;
+            crate::launch_service::managed::stop(self.0, session)?;
         }
         if let Some(task) = run.task_id.as_deref()
             && self
@@ -226,11 +229,98 @@ impl CompletionEffects for NativeCompletion<'_> {
         if run.status == RunStatus::Completed
             && run.definition.close_on_finish
             && let Some(session) = run.session_id.as_deref()
-            && let Err(error) = crate::mcp_http::managed_launch::close(self.0, session)
         {
-            tracing::warn!(source = "automations", run_id = %run.id, %error, "Completed run session could not close");
+            // A live child still reports to this session: closing now loses its mail.
+            let mut pending = self.0.automation_runtime.pending_closes();
+            if has_live_child(self.0, session) {
+                pending.insert(session.to_owned(), run.id.clone());
+            } else {
+                close_run_session(self.0, session, &run.id);
+            }
         }
     }
+
+    fn settle_deferred_closes(&self) {
+        // Decide and close under the pending-close guard: a line submitted after
+        // completion removes its entry under the same guard, so it can never be
+        // closed by a decision taken before that input was recorded.
+        // DEFERRED (2026-11-23) — a write or a child spawn that starts after the
+        // final check and before close_pty_core still reaches a closing PTY.
+        // Removing that needs a session-lifecycle lock shared by the PTY writer,
+        // child registration and close; the immediate close at completion has had
+        // the same window since #2873-4635.
+        let mut pending = self.0.automation_runtime.pending_closes();
+        pending.retain(|session, run_id| {
+            if !self.0.session_maps.sessions.contains_key(session) {
+                return false;
+            }
+            if has_live_child(self.0, session)
+                || !agent_settled(self.0, session)
+                || has_unread_peer_mail(self.0, session)
+            {
+                return true;
+            }
+            close_run_session(self.0, session, run_id);
+            false
+        });
+    }
+}
+
+fn close_run_session(state: &std::sync::Arc<AppState>, session: &str, run_id: &str) {
+    if let Err(error) = crate::launch_service::managed::close(state, session) {
+        tracing::warn!(source = "automations", %run_id, %error, "Completed run session could not close");
+    }
+}
+
+/// The PTY key and every `$TUIC_SESSION` bound to it: children and mail name
+/// the parent by its peer identity, which differs from the PTY key.
+fn identities(state: &AppState, session: &str) -> Vec<String> {
+    let mut ids = vec![session.to_owned()];
+    ids.extend(
+        state
+            .session_maps
+            .live_pty_by_tuic_session
+            .iter()
+            .filter(|binding| binding.value() == session)
+            .map(|binding| binding.key().clone()),
+    );
+    ids
+}
+
+/// A closed child keeps its `session_parent` entry until its reader publishes
+/// `exited`, so liveness is the PTY, not the parent record.
+fn has_live_child(state: &AppState, session: &str) -> bool {
+    let ids = identities(state, session);
+    state.session_maps.session_parent.iter().any(|entry| {
+        ids.contains(entry.value())
+            && entry.key() != session
+            && state.session_maps.sessions.contains_key(entry.key())
+    })
+}
+
+pub(crate) fn agent_settled(state: &AppState, session: &str) -> bool {
+    state
+        .session_state_with_shell(session)
+        .is_some_and(|snapshot| {
+            matches!(snapshot.agent_state.as_deref(), Some("idle" | "completed"))
+                && !snapshot.background_work
+        })
+}
+
+/// Peer mail the run has not read yet (a child's RESULT). TUIC lifecycle notices
+/// are framed into the terminal and are not a report the run must read.
+fn has_unread_peer_mail(state: &AppState, session: &str) -> bool {
+    identities(state, session).iter().any(|id| {
+        let cursor = state.agent_read_cursor.get(id).map_or(0, |c| *c);
+        state.agent_inbox.get(id).is_some_and(|mail| {
+            mail.iter().any(|message| {
+                message.timestamp > cursor
+                    && !message
+                        .id
+                        .starts_with(crate::state::LIFECYCLE_MSG_ID_PREFIX)
+            })
+        })
+    })
 }
 
 fn emit_run_changed(state: &AppState, run: &AutomationRun, notice: bool) {

@@ -1,6 +1,8 @@
+pub use crate::agy_dialog::parse_agy_dialog;
 pub use crate::ego_question::{
     parse_ego_approval, parse_ego_free_text_question, parse_ego_question,
 };
+use crate::reply_grammar::ReplyGrammar;
 use serde::Serialize;
 
 fn expand_tilde(path: &str) -> String {
@@ -580,7 +582,8 @@ impl OutputParser {
         if !text.contains("rate_limit") && !text.contains("overloaded")
             && !text.contains("RateLimit") && !text.contains("429")
             && !text.contains("RESOURCE_EXHAUSTED") && !text.contains("etry") // Retry/retry
-            && !text.contains("Rate Limit") && !text.contains("per minute")
+            && !text.contains("Rate Limit") && !contains_ignore_ascii_case(text, "per minute")
+            && !text.contains("TPM limit") && !text.contains("RPM limit")
             // Claude Code friendly overload message ("temporarily limiting requests")
             && !text.contains("limiting requests")
         {
@@ -588,14 +591,15 @@ impl OutputParser {
         }
         for pattern in self.rate_limit_patterns {
             // Use captures() uniformly — group 0 is the full match (subsumes find())
-            if let Some(caps) = pattern.regex.captures(text) {
+            // Guard: reject matches that appear inside source code or documentation.
+            // Real API errors appear on their own line (e.g. "Error: rate_limit_error"),
+            // not inside string literals, comments, regex patterns, or test assertions.
+            // A rejected match must not hide a later real one in the same chunk.
+            if let Some(caps) = pattern.regex.captures_iter(text).find(|caps| {
+                let start = caps.get(0).unwrap().start();
+                !line_is_code_or_diff(line_containing_match(text, start))
+            }) {
                 let m: regex::Match<'_> = caps.get(0).unwrap();
-                // Guard: reject matches that appear inside source code or documentation.
-                // Real API errors appear on their own line (e.g. "Error: rate_limit_error"),
-                // not inside string literals, comments, regex patterns, or test assertions.
-                if line_is_code_or_diff(line_containing_match(text, m.start())) {
-                    continue;
-                }
 
                 let retry_after_ms = if pattern.has_retry_capture {
                     caps.get(1)
@@ -811,6 +815,14 @@ fn build_rate_limit_patterns() -> Vec<RateLimitPattern> {
     ]
 }
 
+/// The `(?i)` per-minute patterns accept any casing, so the fast path must too.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 fn rl(
     name: &'static str,
     pattern: &str,
@@ -982,7 +994,13 @@ fn ae(name: &'static str, pattern: &str, error_kind: &'static str) -> ApiErrorPa
     }
 }
 
-/// Parse OSC 9;4 progress sequences: \x1b]9;4;STATE;VALUE\x07
+/// Parse OSC 9;4 progress sequences: \x1b]9;4;STATE[;VALUE]\x07
+///
+/// The value is optional (ConEmu semantics). Agents rely on that: Claude Code
+/// sends `9;4;3;` and `9;4;0;` with an empty value and grok sends `9;4;1;-1`.
+/// An empty or missing value is absent and reads as 0. A negative value on a
+/// normal report (state 1) is indeterminate: grok sends `1;-1` while it works,
+/// and a negative percentage has no other meaning.
 pub fn parse_osc94(text: &str) -> Option<ParsedEvent> {
     // Fast path: check for ESC ] before running regex
     if !text.contains("\x1b]9;4;") {
@@ -990,11 +1008,15 @@ pub fn parse_osc94(text: &str) -> Option<ParsedEvent> {
     }
     lazy_static::lazy_static! {
         static ref OSC94_RE: regex::Regex =
-            regex::Regex::new(r"\x1b\]9;4;(\d);(\d{1,3})(?:\x07|\x1b\\)").unwrap();
+            regex::Regex::new(r"\x1b\]9;4;(\d)(?:;(-?\d{0,3}))?(?:\x07|\x1b\\)").unwrap();
     }
     OSC94_RE.captures_iter(text).last().map(|caps| {
-        let state: u8 = caps[1].parse().unwrap_or(0);
-        let value: u8 = caps[2].parse().unwrap_or(0).min(100);
+        let mut state: u8 = caps[1].parse().unwrap_or(0);
+        let raw = caps.get(2).map_or("", |m| m.as_str());
+        if state == 1 && raw.starts_with('-') {
+            state = 3;
+        }
+        let value = raw.parse::<u8>().unwrap_or(0).min(100);
         ParsedEvent::Progress { state, value }
     })
 }
@@ -1011,23 +1033,36 @@ pub fn parse_osc94(text: &str) -> Option<ParsedEvent> {
 /// permission and approval wording becomes a confident `Question` here.
 ///
 /// The `prompt_text` is the body when present, else the title.
+///
+/// The plain notification form `\x1b]9;TEXT\x07` is the same notification with
+/// no title: Claude Code writes either form for the same message. ConEmu
+/// subcommands (`9;4;…` progress and the other `9;<number>` forms) are not
+/// notifications and are skipped.
 pub fn parse_osc777_notifies(text: &str) -> Vec<ParsedEvent> {
-    // Fast path: skip the regex unless the introducer is present.
-    if !text.contains("\x1b]777;notify;") {
+    // Fast path: skip the regex unless an introducer is present.
+    if !text.contains("\x1b]777;notify;") && !text.contains("\x1b]9;") {
         return Vec::new();
     }
     lazy_static::lazy_static! {
         // Terminated by BEL or ST. Field bodies stop at `;`, BEL or ESC so a
         // truncated sequence at a chunk boundary cannot swallow later output.
         static ref OSC777_RE: regex::Regex =
-            regex::Regex::new(r"\x1b\]777;notify;([^;\x07\x1b]*)(?:;([^\x07\x1b]*))?(?:\x07|\x1b\\)")
+            regex::Regex::new(r"\x1b\](?:777;notify;([^;\x07\x1b]*)(?:;([^\x07\x1b]*))?|9;([^\x07\x1b]*))(?:\x07|\x1b\\)")
                 .unwrap();
+        static ref CONEMU_SUBCOMMAND_RE: regex::Regex =
+            regex::Regex::new(r"^\d+(?:;|$)").unwrap();
     }
     OSC777_RE
         .captures_iter(text)
         .filter_map(|caps| {
-            let title = caps.get(1).map(|m| m.as_str().trim()).unwrap_or_default();
-            let body = caps.get(2).map(|m| m.as_str().trim()).unwrap_or_default();
+            let (title, body) = match caps.get(3) {
+                Some(plain) if CONEMU_SUBCOMMAND_RE.is_match(plain.as_str()) => return None,
+                Some(plain) => ("", plain.as_str().trim()),
+                None => (
+                    caps.get(1).map(|m| m.as_str().trim()).unwrap_or_default(),
+                    caps.get(2).map(|m| m.as_str().trim()).unwrap_or_default(),
+                ),
+            };
             let prompt_text = if body.is_empty() { title } else { body };
             if prompt_text.is_empty() {
                 return None;
@@ -1380,21 +1415,21 @@ fn parse_agent_session_conflict(clean: &str) -> Option<ParsedEvent> {
         return None;
     }
     let try_match = |re: &regex::Regex, kind: &str| -> Option<ParsedEvent> {
-        let m = re.find(clean)?;
         // Guard: reject matches that live inside source code, diff hunks, or
         // markdown fences — this exact file will match its own regex when an
-        // agent pastes it back into a terminal.
-        if line_is_code_or_diff(line_containing_match(clean, m.start())) {
-            return None;
-        }
-        // Reject matches inside markdown fenced code blocks (``` ... ```)
-        let fences_before = clean[..m.start()]
-            .lines()
-            .filter(|l| l.trim().starts_with("```"))
-            .count();
-        if fences_before % 2 == 1 {
-            return None;
-        }
+        // agent pastes it back into a terminal. A rejected match must not hide
+        // a later real one in the same chunk.
+        let m = re.find_iter(clean).find(|m| {
+            if line_is_code_or_diff(line_containing_match(clean, m.start())) {
+                return false;
+            }
+            // Reject matches inside markdown fenced code blocks (``` ... ```)
+            let fences_before = clean[..m.start()]
+                .lines()
+                .filter(|l| l.trim().starts_with("```"))
+                .count();
+            fences_before % 2 == 0
+        })?;
         Some(ParsedEvent::AgentSessionConflict {
             matched_text: m.as_str().to_string(),
             kind: kind.to_string(),
@@ -1605,22 +1640,6 @@ fn parse_plan_file(clean: &str) -> Option<ParsedEvent> {
     None
 }
 
-/// Regex matching any CSI escape sequence (SGR colors, cursor movement, erase,
-/// Bullet glyphs an agent may prefix the first line of an assistant message
-/// with, before a column-0 protocol token (`intent:` / `suggest:`). Ink-hosted
-/// agents (Claude Code) decorate with ● U+25CF / ⏺ U+23FA; Codex uses
-/// • U+2022 / ◦ U+25E6. Single source of truth for the four token anchors below
-/// — they MUST stay in sync, and they drifted once: the Codex bullet was known
-/// to the spinner detector (`CODEX_BULLET_RE`) but not to these token regexes,
-/// so a Codex-emitted `• intent:` / `• suggest:` (first message line) never
-/// parsed. Char-class body only (no surrounding `[ ]`) so callers write `[{…}]`.
-const AGENT_LINE_BULLETS: &str = r"\x{25CF}\x{23FA}\x{2022}\x{25E6}";
-
-/// The same glyph set as [`AGENT_LINE_BULLETS`], for the one anchor that tests
-/// leading characters directly instead of through a regex (`dewrap_suggest_keyword`).
-/// Kept in sync by `agent_line_bullet_chars_match_the_regex_class`.
-const AGENT_LINE_BULLET_CHARS: [char; 4] = ['\u{25CF}', '\u{23FA}', '\u{2022}', '\u{25E6}'];
-
 /// The ack sentence (`TUICommander v1.7.7 is connected.`) and its trailing gap,
 /// allowed between the bullet and an `intent:` token. Char-class-free body so
 /// callers wrap it themselves: `(?:{a})?` to skip it, `({a})?` to keep it.
@@ -1637,7 +1656,7 @@ const ACK_SENTENCE_PREFIX: &str = r"TUICommander[\t ]+v[0-9][^\s]*[\t ]+is[\t ]+
 /// Remove `suggest:` plain-prefix tokens from a rendered row before it is
 /// served to PWA/REST clients. Intent text stays visible for client-side tinting.
 ///
-/// Built from the same [`AGENT_LINE_BULLETS`] and [`ACK_SENTENCE_PREFIX`] the
+/// Built from the shared bullet set and [`ACK_SENTENCE_PREFIX`] the
 /// parser anchors on, because the two had already drifted apart: `state.rs`
 /// carried its own copy knowing only the two Ink bullets, so every Codex
 /// `• suggest: [ … ]` was parsed by TUIC and then shown to the user anyway.
@@ -1651,7 +1670,7 @@ pub fn strip_plain_prefix_tokens(text: &str) -> std::borrow::Cow<'_, str> {
     lazy_static::lazy_static! {
         static ref PLAIN_PREFIX_RE: regex::Regex = regex::Regex::new(&format!(
             r"(?m)^[\t ]*(?:[{b}][\t ]+)?({a})?suggest:[\t ]+.*$",
-            b = AGENT_LINE_BULLETS,
+            b = ReplyGrammar::shared().bullets,
             a = ACK_SENTENCE_PREFIX
         ))
         .unwrap();
@@ -1702,32 +1721,17 @@ pub enum StructuredTokenAnchor {
     Suggest,
 }
 
-/// One marker grammar for backend capture and frontend row styling. Keep the
-/// data file portable between Rust regex and JavaScript RegExp.
-fn intent_anchor_pattern() -> &'static str {
-    lazy_static::lazy_static! {
-        static ref PATTERNS: serde_json::Value =
-            serde_json::from_str(include_str!("intent_marker.json")).expect("intent marker grammar");
-    }
-    PATTERNS["anchor"].as_str().expect("intent anchor")
-}
-
-lazy_static::lazy_static! {
-    static ref INTENT_ANCHOR_RE: regex::Regex =
-        regex::Regex::new(intent_anchor_pattern()).expect("intent anchor regex");
-}
-
 /// Identify a structured token at the start of a logical terminal line.
 /// Keep this shared with the parser grammar so grid filtering accepts exactly
 /// the same optional agent bullets as the authoritative token regexes.
 pub fn structured_token_anchor(clean: &str) -> Option<StructuredTokenAnchor> {
-    if INTENT_ANCHOR_RE.is_match(clean) {
+    if ReplyGrammar::shared().intent_anchor.is_match(clean) {
         return Some(StructuredTokenAnchor::Intent);
     }
     lazy_static::lazy_static! {
         static ref SUGGEST_ANCHOR_RE: regex::Regex = regex::Regex::new(&format!(
             r"^[\t ]*(?:[{b}][\t ]+)?suggest:",
-            b = AGENT_LINE_BULLETS,
+            b = ReplyGrammar::shared().bullets,
         )).unwrap();
     }
     SUGGEST_ANCHOR_RE
@@ -1742,37 +1746,16 @@ pub fn parse_intent(clean: &str, agent_active: bool) -> Option<ParsedEvent> {
     if !agent_active || !clean.contains("intent:") {
         return None;
     }
-    lazy_static::lazy_static! {
-        static ref INTENT_PLAIN_RE: regex::Regex = regex::Regex::new(&format!(
-            r"(?m){}[\t ]+(.+)$", intent_anchor_pattern()
-        )).unwrap();
-    }
-
     // The token is a single logical line, but the agent that wrote it wraps its
     // own output: rejoin the continuation rows before the single-row regex runs.
     let dewrapped = dewrap_intent_continuation(clean);
 
-    let raw_match = INTENT_PLAIN_RE
+    let raw_match = ReplyGrammar::shared()
+        .intent_line
         .captures(dewrapped.as_ref())
         .map(|caps| caps[1].trim().to_string());
 
-    build_intent_event(raw_match, &INTENT_TITLE_RE)
-}
-
-lazy_static::lazy_static! {
-    /// The shared answer boundary recovers a missing marker newline.
-    static ref INTENT_ANSWER_RE: regex::Regex = {
-        let grammar: serde_json::Value =
-            serde_json::from_str(include_str!("intent_marker.json")).expect("intent marker grammar");
-        regex::Regex::new(grammar["answer"].as_str().expect("intent answer grammar")).unwrap()
-    };
-    /// The shared title closure also bounds frontend tinting. Trailing prose
-    /// is not part of the token; earlier parenthesized asides stay in the body.
-    static ref INTENT_TITLE_RE: regex::Regex = {
-        let grammar: serde_json::Value =
-            serde_json::from_str(include_str!("intent_marker.json")).expect("intent marker grammar");
-        regex::Regex::new(grammar["title"].as_str().expect("intent title grammar")).unwrap()
-    };
+    build_intent_event(raw_match, &ReplyGrammar::shared().intent_title)
 }
 
 /// Keep pathological narrow-pane output bounded while allowing long intents.
@@ -1782,7 +1765,7 @@ pub const MAX_INTENT_CANDIDATE_CHARS: usize = 2048;
 /// Rejoin an `intent:` token that the agent hard-wrapped across physical rows.
 ///
 /// `suggest:` is bounded by its closing `]` and gets three dewrap passes;
-/// `intent:` has no terminator at all, so [`INTENT_PLAIN_RE`]'s `$` simply cuts
+/// `intent:` has no terminator at all, so the intent regex's `$` simply cuts
 /// the token at the wrap. The loss is not cosmetic — the `(title)` rides at the
 /// END of the token, so the wrapped case drops precisely the tab title the
 /// event exists to set.
@@ -1859,7 +1842,9 @@ pub fn dewrap_intent_continuation_with_rows<'a>(
 
 /// True when the last group is closed, with no unfinished later title.
 pub fn intent_row_is_complete(row: &str) -> bool {
-    INTENT_TITLE_RE.is_match(intent_before_answer(row.trim_end()))
+    ReplyGrammar::shared()
+        .intent_title
+        .is_match(intent_before_answer(row.trim_end()))
 }
 
 /// True when the row is the wrapped tail of the `intent:` row above it.
@@ -1874,7 +1859,7 @@ fn is_intent_continuation_row(row: &str) -> bool {
         // A blank row ends the paragraph, and with it the token.
         return false;
     };
-    if structured_token_anchor(row).is_some() || AGENT_LINE_BULLET_CHARS.contains(&first) {
+    if structured_token_anchor(row).is_some() || ReplyGrammar::shared().bullets.contains(first) {
         return false;
     }
     // A prompt glyph or box drawing opens chrome, never agent prose.
@@ -1886,11 +1871,15 @@ fn is_intent_continuation_row(row: &str) -> bool {
 
 /// Bound metadata before choosing its title; answer parentheses are prose.
 fn intent_before_answer(raw: &str) -> &str {
-    INTENT_ANSWER_RE
+    ReplyGrammar::shared()
+        .intent_answer
         .captures(raw)
         .and_then(|capture| {
             let prefix = raw[..capture.get(1)?.start()].trim_end();
-            INTENT_TITLE_RE.is_match(prefix).then_some(prefix)
+            ReplyGrammar::shared()
+                .intent_title
+                .is_match(prefix)
+                .then_some(prefix)
         })
         .unwrap_or(raw)
 }
@@ -1927,25 +1916,6 @@ fn build_intent_event(raw_match: Option<String>, title_re: &regex::Regex) -> Opt
     })
 }
 
-lazy_static::lazy_static! {
-    /// Bracketed suggest token, anchored at column 0 (optional leading
-    /// whitespace and a bullet glyph — see AGENT_LINE_BULLETS). Two constraints
-    /// make a false capture impossible:
-    ///   1. the capture excludes `\r`/`\n`, so it matches a single logical row,
-    ///   2. the content contains NO nested `[`/`]`.
-    /// A token wider than the terminal wraps across physical rows; that case is
-    /// rejoined upstream by [`dewrap_suggest_brackets`] (bounded by the closing
-    /// `]`, a small row window, and the same nested-bracket rejection) before
-    /// this regex runs. A mermaid edge (`EP["…"] -->|x|`) or markdown table
-    /// still fails to match — it lacks the column-0 `suggest: [` anchor or
-    /// carries a nested `[`. Capture group 1 is the item list.
-    static ref SUGGEST_RE: regex::Regex = regex::Regex::new(&format!(
-        r"(?m)^[\t ]*(?:[{b}][\t ]+)?suggest:[\t ]*\[([^\[\]\r\n]*)\]",
-        b = AGENT_LINE_BULLETS
-    ))
-    .unwrap();
-}
-
 /// Detect suggested follow-up actions: `suggest: [ A | B | C ]` at column 0.
 /// The whole token lives on one bounded logical line and its bracketed content
 /// holds no nested brackets, so stray pipes/brackets in surrounding output
@@ -1973,7 +1943,7 @@ fn parse_suggest_with_line(clean: &str, agent_active: bool) -> Option<(ParsedEve
     // Pass 3: the bracketed list itself wrapped across physical rows because the
     // token is wider than the terminal (e.g. a ~78-col `suggest: [ … ]` on a
     // 76-col window). Rejoin the newlines inside the latest `[ … ]` so the
-    // single-row SUGGEST_RE can match. Bounded by the closing `]`, a small row
+    // single-row suggestion regex can match. Bounded by the closing `]`, a small row
     // window, and nested-bracket rejection so surrounding output is never
     // absorbed.
     let bracket_cow = dewrap_suggest_brackets(content_cow.as_ref());
@@ -1984,21 +1954,20 @@ fn parse_suggest_with_line(clean: &str, agent_active: bool) -> Option<(ParsedEve
     // A full-screen repaint can include completed turns above the current
     // response. The lowest complete marker is the latest choice list; choosing
     // the first would republish consumed suggestions when Claude redraws history.
-    let caps = SUGGEST_RE.captures_iter(clean).last()?;
-    let items: Vec<String> = caps[1]
-        .split('|')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    // Protocol: 2–4 short actions (spec says exactly 3; the overlay binds number
-    // keys 1–4). Reject anything outside that range.
-    if items.len() < 2 || items.len() > 4 {
-        return None;
-    }
+    let caps = ReplyGrammar::shared()
+        .terminal_suggest
+        .captures_iter(clean)
+        .last()?;
+    let items = ReplyGrammar::suggestion_items(&caps[1])?;
 
     // Canonical, normalized form for callers that need the matched token text.
     let canonical_line = format!("suggest: [ {} ]", items.join(" | "));
-    Some((ParsedEvent::Suggest { items }, canonical_line))
+    Some((
+        ParsedEvent::Suggest {
+            items: items.into_iter().map(str::to_owned).collect(),
+        },
+        canonical_line,
+    ))
 }
 
 /// Rejoin a `suggest:` line when the terminal is so narrow that the keyword
@@ -2026,7 +1995,7 @@ fn dewrap_suggest_content(text: &str) -> std::borrow::Cow<'_, str> {
         // narrowest real Codex shape.
         static ref SUGGEST_TRAILING_RE: regex::Regex = regex::Regex::new(&format!(
             r"(?m)^([\t ]*(?:[{b}][\t ]+)?suggest:[\t ]*)[ \t]*\n",
-            b = AGENT_LINE_BULLETS
+            b = ReplyGrammar::shared().bullets
         ))
         .unwrap();
     }
@@ -2041,10 +2010,10 @@ fn dewrap_suggest_content(text: &str) -> std::borrow::Cow<'_, str> {
 /// Continuation rows a wrapped `suggest: [ … ]` token may span. 4 physical rows
 /// comfortably hold a max-size token (4 items × ≤40 chars + separators +
 /// brackets ≈ 170 cols ≈ 3 wraps at a typical narrow width).
-const MAX_WRAP_ROWS: usize = 4;
+pub(crate) const MAX_WRAP_ROWS: usize = 4;
 
 /// Rejoin a `suggest: [ … ]` token whose bracketed content wrapped across
-/// physical terminal rows. The single-row [`SUGGEST_RE`] cannot match once the
+/// physical terminal rows. The single-row suggestion regex cannot match once the
 /// VT buffer has split the list with `\n` (a token wider than the terminal,
 /// e.g. ~78 cols of items on a 76-col window), so the overlay never fires.
 /// We reconstruct the logical line by collapsing newlines (and the horizontal
@@ -2071,7 +2040,7 @@ fn dewrap_suggest_brackets(text: &str) -> std::borrow::Cow<'_, str> {
         // Column-0 `suggest:` anchor up to and including the opening `[`.
         static ref SUGGEST_OPEN_RE: regex::Regex = regex::Regex::new(&format!(
             r"(?m)^[\t ]*(?:[{b}][\t ]+)?suggest:[\t ]*\[",
-            b = AGENT_LINE_BULLETS
+            b = ReplyGrammar::shared().bullets
         ))
         .unwrap();
         // A newline plus the horizontal whitespace surrounding it.
@@ -2173,7 +2142,7 @@ fn dewrap_suggest_keyword(text: &str) -> std::borrow::Cow<'_, str> {
             let leading = &src[line_start..idx];
             let leading_ok = leading
                 .chars()
-                .all(|c| c == ' ' || c == '\t' || AGENT_LINE_BULLET_CHARS.contains(&c));
+                .all(|c| c == ' ' || c == '\t' || ReplyGrammar::shared().bullets.contains(c));
             if !leading_ok {
                 continue;
             }
@@ -3111,6 +3080,21 @@ mod tests {
         }
     }
 
+    // Catches: the code-context guard judges only the first match of a pattern, so a quoted
+    // error earlier in the same chunk hides the real one that follows it.
+    #[test]
+    fn test_rate_limit_real_error_after_quoted_one_in_same_chunk() {
+        let quoted = "let msg = \"Error: rate_limit_error - please try again\";";
+        assert!(
+            OutputParser::new().parse(quoted).is_empty(),
+            "premise: the quoted line alone is rejected as code"
+        );
+        let events = OutputParser::new().parse(&format!(
+            "{quoted}\nError: rate_limit_error - please try again"
+        ));
+        assert_eq!(events.len(), 1, "real error after a quoted one: {events:?}");
+    }
+
     #[test]
     fn test_rate_limit_with_retry_after() {
         let mut parser = OutputParser::new();
@@ -3204,6 +3188,22 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ParsedEvent::AgentSessionConflict { .. })),
             "source-code context should be rejected: {events:?}"
+        );
+    }
+
+    // Catches: the guard judges only the first match, so a quoted conflict earlier in the
+    // chunk hides the real one that follows it.
+    #[test]
+    fn test_agent_session_conflict_real_after_quoted_one_in_same_chunk() {
+        let mut parser = OutputParser::new();
+        let events = parser.parse(
+            "    let msg = \"Session ID abc12345-0000-0000-0000-000000000000 is already in use\";\nError: Session ID abc12345-0000-0000-0000-000000000000 is already in use.",
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ParsedEvent::AgentSessionConflict { .. })),
+            "{events:?}"
         );
     }
 
@@ -3320,6 +3320,28 @@ mod tests {
                 assert_eq!(*value, 0);
             }
             _ => panic!("Expected Progress event"),
+        }
+    }
+
+    /// The four OSC 9;4 forms recorded from live agents (`.tcap` fixtures):
+    /// Claude Code `3;` and `0;` (claude-2627-permission-accept), grok `1;-1`
+    /// (grok-hook-ask-2624) and ego `2;0` (ego-provider-failed-idle-2317).
+    /// Catches: a value grammar that requires digits, which dropped every
+    /// Claude and grok progress report so their tab never showed it.
+    #[test]
+    fn osc94_progress_accepts_every_captured_agent_form() {
+        for (raw, expected) in [
+            ("\x1b]9;4;3;\x07", (3, 0)),
+            ("\x1b]9;4;0;\x07", (0, 0)),
+            ("\x1b]9;4;1;-1\x07", (3, 0)),
+            ("\x1b]9;4;2;0\x07", (2, 0)),
+        ] {
+            match parse_osc94(raw) {
+                Some(ParsedEvent::Progress { state, value }) => {
+                    assert_eq!((state, value), expected, "{raw:?}")
+                }
+                other => panic!("{raw:?}: expected a progress event, got {other:?}"),
+            }
         }
     }
 
@@ -4372,6 +4394,21 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         assert!(!has_rate_limit(
             &parser.parse("fn handle_rate_limit(retry_after: u64) {")
         ));
+    }
+
+    /// Catches: the fast path drops `TPM limit` / `RPM limit` and mixed-case
+    /// "Per Minute" rows before the `(?i)` patterns can see them (review #103).
+    #[test]
+    fn rate_limit_fast_path_admits_tpm_rpm_and_mixed_case_per_minute() {
+        for line in [
+            "Error: exceeded TPM limit",
+            "Error: exceeded RPM limit",
+            "Error: Tokens Per Minute quota hit, limit reached",
+            "Error: REQUESTS PER MINUTE limit reached",
+        ] {
+            let mut parser = OutputParser::new();
+            assert!(has_rate_limit(&parser.parse(line)), "{line}");
+        }
     }
 
     #[test]
@@ -5882,9 +5919,9 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
     fn test_dewrap_accepts_every_agent_bullet_as_leading() {
         // Same drift as the token regexes had: this leading check knew only the
         // Ink bullets, so a wrapped Codex `• sugg\nest:` stayed broken and the
-        // suggest never parsed. Every glyph in AGENT_LINE_BULLET_CHARS must
+        // suggest never parsed. Every reply bullet must
         // anchor the dewrap.
-        for bullet in super::AGENT_LINE_BULLET_CHARS {
+        for bullet in ['●', '⏺', '•', '◦'] {
             let input = format!("{bullet} sugges\nt: A | B");
             assert_eq!(
                 super::dewrap_suggest_keyword(&input).as_ref(),
@@ -5980,25 +6017,6 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
             input,
             "non-bullet, non-whitespace leading text must not dewrap"
         );
-    }
-
-    #[test]
-    fn agent_line_bullet_chars_match_the_regex_class() {
-        // The char array and the regex char-class body are two spellings of one
-        // glyph set; drift between them is exactly the bug story 458-4d7b fixed.
-        let class = regex::Regex::new(&format!(r"^[{}]$", super::AGENT_LINE_BULLETS)).unwrap();
-        for bullet in super::AGENT_LINE_BULLET_CHARS {
-            assert!(
-                class.is_match(&bullet.to_string()),
-                "{bullet:?} is in AGENT_LINE_BULLET_CHARS but not in AGENT_LINE_BULLETS"
-            );
-        }
-        for other in ['\u{25CB}', '\u{2234}', '-', '*'] {
-            assert!(
-                !class.is_match(&other.to_string()),
-                "{other:?} must not be treated as an agent line bullet"
-            );
-        }
     }
 
     #[test]
@@ -7159,6 +7177,34 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
             parse_osc777_notify("\x1b]777;notify;Claude Code;Claude is waiting for your input\x07")
                 .is_none()
         );
+    }
+
+    /// Claude Code writes the same notification as plain OSC 9 (captured in
+    /// claude-narrow-2093 and claude-imperative-title-2074). Catches: an OSC 9
+    /// notification that is dropped, and ConEmu subcommands (progress, cwd)
+    /// misread as a notification text.
+    #[test]
+    fn plain_osc9_notification_is_classified_like_osc777() {
+        let events = parse_osc777_notifies("\x1b]9;Claude needs your permission\x07");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            ParsedEvent::Question { prompt_text, confident: true }
+                if prompt_text == "Claude needs your permission"
+        ));
+        assert!(parse_osc777_notifies("\x1b]9;Claude is waiting for your input\x07").is_empty());
+        for subcommand in [
+            "\x1b]9;4;3;\x07",
+            "\x1b]9;4;0;\x07",
+            "\x1b]9;4;1;-1\x07",
+            "\x1b]9;4;2;0\x07",
+            "\x1b]9;9;needs your permission\x07",
+        ] {
+            assert!(
+                parse_osc777_notifies(subcommand).is_empty(),
+                "{subcommand:?}"
+            );
+        }
     }
 
     /// ST-terminated form: some terminals/agents close OSC with ESC-backslash
@@ -8487,5 +8533,38 @@ mod provider_recovery_tests {
         ] {
             assert!(parse_provider_recovery(payload).is_some(), "{payload}");
         }
+    }
+}
+
+#[cfg(test)]
+mod reply_marker_conformance {
+    use super::{ParsedEvent, parse_intent, parse_suggest};
+
+    // Catches: the VT parser accepting a different bullet or bracket grammar.
+    #[test]
+    fn shared_reply_marker_conformance() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("reply_marker_cases.json")).unwrap();
+        let mut failures = Vec::new();
+        for case in cases.as_array().unwrap() {
+            let input = case["input"].as_str().unwrap();
+            let intent = match parse_intent(input, true) {
+                Some(ParsedEvent::Intent { text, title }) => {
+                    serde_json::json!({"text": text, "title": title})
+                }
+                _ => serde_json::Value::Null,
+            };
+            let suggestions = match parse_suggest(input, true) {
+                Some(ParsedEvent::Suggest { items }) => serde_json::json!(items),
+                _ => serde_json::json!([]),
+            };
+            if intent != case["intent"] || suggestions != case["suggestions"] {
+                failures.push(format!(
+                    "{}: intent={intent}, suggestions={suggestions}",
+                    case["name"]
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

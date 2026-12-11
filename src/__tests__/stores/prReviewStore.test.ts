@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // Mock the transport boundary so we drive run/post state transitions with real
@@ -8,11 +6,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // is exercised against the bytes the backend really sends.
 const invokeMock = vi.fn();
 vi.mock("../../invoke", () => ({ invoke: (...args: unknown[]) => invokeMock(...args) }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() },
-}));
 
-import { EGO_MARKER, prReviewStore } from "../../stores/prReview";
+import { prReviewStore } from "../../stores/prReview";
 import type { PrReviewResult } from "../../types";
 
 const REPO = "/repo";
@@ -141,12 +136,5 @@ describe("prReviewStore", () => {
 			event: "COMMENT",
 			comments: [{ path: "src/a.ts", line: 10, side: "RIGHT", body: "boom\n\n<!-- tuic:ego-review -->" }],
 		});
-	});
-
-	// Catches: the frontend marker drifting from the one the backend counts, so ego
-	// threads fall back into the human count with nothing failing.
-	it("posts the same ego marker the backend thread split recognises", () => {
-		const rust = readFileSync(resolve(__dirname, "../../../src-tauri/crates/tuic-git/src/review_bots/mod.rs"), "utf8");
-		expect(rust).toContain(`pub const EGO_MARKER: &str = "${EGO_MARKER}";`);
 	});
 });

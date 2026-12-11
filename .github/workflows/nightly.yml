@@ -27,6 +27,8 @@ jobs:
   cleanup:
     timeout-minutes: 10
     permissions:
+      # actions: read lets a rerun read when this run started.
+      actions: read
       contents: write
     runs-on: ubuntu-latest
     outputs:
@@ -61,6 +63,21 @@ jobs:
           # asset-only cleanup. --cleanup-tag=false preserves the nightly tag (and the
           # stable /releases/tag/nightly URL); `|| true` tolerates the first-ever run
           # when no release exists yet.
+          #
+          # A rerun keeps the release that an earlier attempt of THIS run published
+          # (story 3161-17af): jobs that passed have uploaded to it. GitHub reruns this
+          # job on "Re-run all jobs" or when cleanup itself failed; deleting then would
+          # drop the assets of every job that is not rerun. A release published before
+          # the run started belongs to the previous nightly and is still replaced, and a
+          # missing release (cleanup failed between delete and create) is recreated.
+          if [ "$GITHUB_RUN_ATTEMPT" -gt 1 ]; then
+            run_created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+            published=$(gh release view nightly --repo "$GITHUB_REPOSITORY" --json publishedAt --jq .publishedAt 2>/dev/null || true)
+            if [ -n "$published" ] && ! [[ "$published" < "$run_created" ]]; then
+              echo "Attempt $GITHUB_RUN_ATTEMPT: keep the nightly release published at $published by this run"
+              exit 0
+            fi
+          fi
           gh release delete nightly --repo "$GITHUB_REPOSITORY" --cleanup-tag=false --yes || true
           gh release create nightly \
             --repo "$GITHUB_REPOSITORY" \
@@ -71,284 +88,15 @@ jobs:
             --latest=false
 
   build:
-    # Leave 15 minutes outside the macOS build step for setup and post actions.
-    timeout-minutes: ${{ matrix.platform == 'macos-latest' && 105 || 90 }}
     needs: cleanup
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macos-latest
-            args: '--target aarch64-apple-darwin'
-            label: macOS-ARM
-          # --features vulkan: GPU dictation through whisper.cpp's Vulkan backend.
-          # With the loader but no usable Vulkan device whisper.cpp runs on the
-          # CPU; without the loader the binary does not start, so every Linux
-          # package carries or requires libvulkan.so.1, and the Windows
-          # installer adds vulkan-1.dll when System32 has none.
-          - platform: ubuntu-22.04
-            args: '--features vulkan'
-            label: Linux-x64
-          # Native runner: frontend and both sidecars inherit the ARM64 host.
-          - platform: ubuntu-22.04-arm
-            args: '--features vulkan'
-            label: Linux-ARM64
-          - platform: windows-latest
-            args: '--bundles nsis --features vulkan'
-            label: Windows-x64
-
-    runs-on: ${{ matrix.platform }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          # src/plugins.rs embeds the bundled plugins with include_str!, and
-          # they live in the `plugins` submodule. Without this the crate
-          # cannot compile at all.
-          ref: ${{ needs.cleanup.outputs.commit }}
-          submodules: recursive
-
-      - name: Patch nightly version
-        shell: bash
-        run: bash scripts/patch-nightly-version.sh
-
-      - name: Install Linux dependencies
-        if: startsWith(matrix.platform, 'ubuntu-')
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev mold libvulkan-dev rpm rpm2cpio cpio binutils libarchive-tools
-
-      # whisper-rs-sys needs VULKAN_SDK (headers, glslc, the Windows import
-      # library) for the vulkan feature. The stripped-down SDK has no Linux
-      # libvulkan.so; libvulkan-dev above links it.
-      - name: Install Vulkan SDK
-        if: matrix.platform != 'macos-latest' && matrix.label != 'Linux-ARM64'
-        uses: jakoch/install-vulkan-sdk-action@655818d26aa39d663e587b5620dd26519358981f # v1.5.4
-        with:
-          vulkan_version: 1.4.309.0
-          cache: true
-          stripdown: true
-
-      # The SDK action downloads x64 binaries; Ubuntu 22.04 has no glslc package.
-      - name: Configure native ARM64 Vulkan tools
-        if: matrix.label == 'Linux-ARM64'
-        run: |
-          test "$(uname -m)" = aarch64
-          sudo apt-get install -y cmake ninja-build python-is-python3 pkg-config
-          bash scripts/build-linux-arm64-glslc.sh "$RUNNER_TEMP/glslc-source" "$RUNNER_TEMP/glslc"
-          echo "$RUNNER_TEMP/glslc/bin" >> "$GITHUB_PATH"
-          echo "VULKAN_SDK=$RUNNER_TEMP/glslc" >> "$GITHUB_ENV"
-
-      # Keep the Windows build/target dir short (C:/t): whisper.cpp's nested
-      # CMake TryCompile paths can exceed the 260-char MAX_PATH that MSBuild's
-      # FileTracker enforces. tauri-action honours CARGO_TARGET_DIR for artifact
-      # discovery (see tauri-action/src/utils.ts).
-      - name: Short CARGO_TARGET_DIR (Windows)
-        if: matrix.platform == 'windows-latest'
-        shell: bash
-        run: echo "CARGO_TARGET_DIR=C:/t" >> $GITHUB_ENV
-
-      # whisper-rs-sys adds every directory below its CMake build tree as a rustc
-      # -L path. The Visual Studio generator of CMake 4.5 (3.29 does not) makes
-      # Debug, MinSizeRel, RelWithDebInfo and Release folders for each target,
-      # also in the vulkan-shaders-gen sub-build. With --features vulkan, the rustc command
-      # for tuicommander_lib became 35,835 characters, and sccache 0.19 cannot
-      # spawn more than 32,767 on Windows (os error 206). Only Release is built,
-      # so CMake makes only Release folders: 60 fewer -L paths, 28,772 characters.
-      # CMake reads this variable from the environment, so the sub-build gets it too.
-      - name: Build only the Release CMake configuration (Windows)
-        if: matrix.platform == 'windows-latest'
-        shell: bash
-        run: echo "CMAKE_CONFIGURATION_TYPES=Release" >> "$GITHUB_ENV"
-
-      # The windows-latest image (mid windows-2025/2026 migration) ships VS 18
-      # 2026, but the preinstalled CMake is too old to know that generator —
-      # whisper-rs-sys's build fails with "CMake Error: generator: Visual
-      # Studio 18 2026". Install the latest CMake, which recognises it.
-      - name: Upgrade CMake (Windows)
-        if: matrix.platform == 'windows-latest'
-        uses: lukka/get-cmake@latest
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      # webrtc-audio-processing builds the bundled APM (dictation echo
-      # cancellation) with meson and ninja, which no runner image ships. pip
-      # rather than apt/brew/choco so every leg gets the same version: Ubuntu
-      # 22.04 packages meson 0.61, which is older than the abseil wrap expects.
-      # The build also fetches abseil-cpp from github.com while it runs.
-      - name: Install meson and ninja
-        shell: bash
-        run: python -m pip install --upgrade meson ninja
-
-      # The NSIS hook installs this loader only where System32 has none.
-      - name: Fetch Vulkan loader for the installer (Windows)
-        if: matrix.platform == 'windows-latest'
-        shell: bash
-        run: python scripts/fetch-vulkan-loader.py
-
-      - uses: pnpm/action-setup@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: pnpm
-
-      - name: Install Rust ${{ env.RUST_VERSION }}
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.10
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: './src-tauri -> target'
-          cache-directories: ${{ matrix.platform == 'windows-latest' && 'C:/t' || '' }}
-
-      # A restored Windows build cache (C:/t) may hold a CMakeCache.txt from an
-      # older VS generator (e.g. VS 17 2022). When the runner image moves to a
-      # newer VS (18 2026), CMake aborts: "generator does not match the generator
-      # used previously". Drop the stale CMake config so whisper-rs-sys
-      # reconfigures against the current toolchain (sccache still caches the
-      # actual compiles, so the rebuild cost is minimal).
-      - name: Clear stale CMake cache (Windows)
-        if: matrix.platform == 'windows-latest'
-        shell: pwsh
-        run: |
-          if (Test-Path C:/t) {
-            Get-ChildItem -Path C:/t -Recurse -Force -ErrorAction SilentlyContinue |
-              Where-Object { $_.Name -eq 'CMakeCache.txt' -or $_.Name -eq 'CMakeFiles' } |
-              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-          }
-
-      # whisper-rs-sys passes GGML_* env vars to CMake without rerun-if-env-changed,
-      # so cargo keeps a restored ggml build configured with other flags — see the
-      # note in release.yml (#151).
-      - name: Drop cached whisper-rs-sys build
-        shell: bash
-        run: |
-          target="${CARGO_TARGET_DIR:-src-tauri/target}"
-          [ -d "$target" ] || exit 0
-          find "$target/" -maxdepth 4 -type d \( -path '*/build/whisper-rs-sys-*' -o -path '*/.fingerprint/whisper-rs-sys-*' \) \
-            -prune -print -exec rm -rf {} +
-
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Import macOS signing certificate
-        if: startsWith(matrix.platform, 'macos-')
-        env:
-          DEVELOPER_ID_CERT_BASE64: ${{ secrets.DEVELOPER_ID_CERT_BASE64 }}
-          DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
-        run: |
-          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
-          KEYCHAIN_PASSWORD=$(openssl rand -hex 16)
-
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-
-          CERT_PATH=$RUNNER_TEMP/cert.p12
-          echo "$DEVELOPER_ID_CERT_BASE64" | base64 --decode > "$CERT_PATH"
-          security import "$CERT_PATH" \
-            -k "$KEYCHAIN_PATH" \
-            -P "$DEVELOPER_ID_CERT_PASSWORD" \
-            -T /usr/bin/codesign
-          rm -f "$CERT_PATH"
-
-          security set-key-partition-list -S apple-tool:,apple:,codesign: \
-            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
-
-          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep "Developer ID Application:" | head -1 | sed 's/.*"\(.*\)".*/\1/')
-          echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
-          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
-
-      - name: Write Apple API key file for notarization
-        if: startsWith(matrix.platform, 'macos-')
-        env:
-          NOTARIZE_KEY_BASE64: ${{ secrets.NOTARIZE_KEY_BASE64 }}
-          NOTARIZE_KEY_ID: ${{ secrets.NOTARIZE_KEY_ID }}
-        run: |
-          KEY_PATH="$RUNNER_TEMP/AuthKey_${NOTARIZE_KEY_ID}.p8"
-          echo "$NOTARIZE_KEY_BASE64" | base64 --decode > "$KEY_PATH"
-          echo "APPLE_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
-
-      - name: Build Tauri app
-        uses: tauri-apps/tauri-action@v0
-        # Run 40706484667 exhausted 60m with no Cargo cache (863 Rust misses).
-        # Allow 50% more for cold macOS builds; see docs/guides/ci.md.
-        timeout-minutes: ${{ matrix.platform == 'macos-latest' && 90 || 60 }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # sccache
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-          CARGO_INCREMENTAL: "0"
-          CMAKE_C_COMPILER_LAUNCHER: "sccache"
-          CMAKE_CXX_COMPILER_LAUNCHER: "sccache"
-          # mold linker on Linux
-          RUSTFLAGS: ${{ startsWith(matrix.label, 'Linux-') && '-C link-arg=-fuse-ld=mold' || '' }}
-          APPLE_CERTIFICATE: ${{ secrets.DEVELOPER_ID_CERT_BASE64 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
-          APPLE_API_KEY_PATH: ${{ env.APPLE_API_KEY_PATH }}
-          APPLE_API_ISSUER: ${{ secrets.NOTARIZE_ISSUER_ID }}
-          APPLE_API_KEY: ${{ secrets.NOTARIZE_KEY_ID }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # whisper.cpp build flags per platform + -Z7 for sccache MSVC compat
-          # GGML_NATIVE OFF: a fixed CPU baseline, never the runner CPU (#151) — see release.yml.
-          GGML_NATIVE: "OFF"
-          # The NSIS hook fails the build instead of shipping without the loader.
-          TUIC_REQUIRE_VULKAN_LOADER: ${{ matrix.label == 'Windows-x64' && '1' || '' }}
-          CMAKE_C_FLAGS: ${{ matrix.label == 'macOS-ARM' && '-march=armv8.4-a' || matrix.label == 'Linux-ARM64' && '-fPIC -march=armv8-a' || matrix.label == 'Linux-x64' && '-fPIC' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
-          CMAKE_CXX_FLAGS: ${{ matrix.label == 'macOS-ARM' && '-march=armv8.4-a' || matrix.label == 'Linux-ARM64' && '-fPIC -march=armv8-a' || matrix.label == 'Linux-x64' && '-fPIC' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
-        with:
-          tauriScript: pnpm tauri
-          tagName: nightly
-          releaseName: 'TUICommander Nightly'
-          releaseBody: |
-            **Rolling build from `nightly` — always the latest code.**
-
-            Updated by the daily public snapshot. May contain experimental features.
-            For stable releases, see the [latest versioned release](https://github.com/sstraus/tuicommander/releases/latest).
-          releaseDraft: false
-          prerelease: true
-          includeUpdaterJson: true
-          args: ${{ matrix.args }}
-
-      # Proves the shipped ggml has no AVX-512 (zmm) code (#151).
-      - name: Check ggml x86-64 baseline (no AVX-512)
-        if: matrix.label == 'Linux-x64' || matrix.label == 'Windows-x64'
-        shell: bash
-        run: bash scripts/check-ggml-x86-baseline.sh "${CARGO_TARGET_DIR:-src-tauri/target}"
-
-      # The vulkan build imports libvulkan.so.1 and does not start without it.
-      # The .deb/.rpm declare the loader package; the AppImage must carry it.
-      - name: Check AppImage carries the Vulkan loader
-        if: startsWith(matrix.label, 'Linux-')
-        run: bash scripts/check-appimage-vulkan-loader.sh src-tauri/target/release/bundle/appimage
-
-      - name: Verify native Linux desktop packages and publish checksums
-        if: startsWith(matrix.label, 'Linux-')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          bash scripts/check-linux-desktop-packages.sh src-tauri/target/release "${{ matrix.label }}"
-          gh release upload "nightly" src-tauri/target/release/bundle/SHA256SUMS-${{ matrix.label }}.txt --clobber
-
-      - name: Cleanup macOS keychain
-        if: always() && startsWith(matrix.platform, 'macos-')
-        run: |
-          security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
-          rm -f "$APPLE_API_KEY_PATH" 2>/dev/null || true
+      actions: read
+    uses: ./.github/workflows/desktop-packages.yml
+    secrets: inherit
+    with:
+      commit: ${{ needs.cleanup.outputs.commit }}
+      nightly: true
 
   # tuic-remote + tuic-bridge for the four daemon targets, uploaded to the rolling
   # `nightly` release under the same asset names release.yml uses. `needs: cleanup`
@@ -380,6 +128,7 @@ jobs:
           fetch-tags: true
 
       - name: Verify complete desktop updater target selection
+        if: needs.build.result == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -398,6 +147,8 @@ jobs:
           NOTES=$(mktemp .tmp/tuic-tests/nightly-notes.XXXXXX)
           trap 'rm -f "$NOTES"' EXIT
           {
+            # Keep the Markdown code span literal.
+            # shellcheck disable=SC2016
             echo '**Rolling build from `nightly` — always the latest code.**'
             echo ''
             echo 'Updated by the daily public snapshot. May contain experimental features.'
@@ -458,18 +209,3 @@ jobs:
             --title "TUICommander $TAG" \
             --notes "Nightly build from \`nightly\`. Download the latest rolling build from the [nightly release](https://github.com/sstraus/tuicommander/releases/tag/nightly)." \
             --prerelease
-
-  retry-failed:
-    timeout-minutes: 15
-    needs: build
-    if: failure()
-    permissions:
-      actions: write
-    runs-on: ubuntu-latest
-    steps:
-      - name: Retry failed jobs
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "Retrying failed jobs for run ${{ github.run_id }}..."
-          gh run rerun ${{ github.run_id }} --failed --repo "$GITHUB_REPOSITORY"

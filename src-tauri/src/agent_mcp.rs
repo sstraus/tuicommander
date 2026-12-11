@@ -53,7 +53,7 @@ struct McpConfigSpec {
     /// proof that the add-on is installed.
     requires_existing_config: bool,
     /// The MCP server list lives inside the file that also holds every other
-    /// user preference — Zed, Amp and Gemini all keep it in their
+    /// user preference — Zed and Amp keep it in their
     /// `settings.json` rather than a dedicated `mcp.json`.
     ///
     /// Launch-time auto-install never creates or edits these. The edit itself is
@@ -182,14 +182,13 @@ fn get_mcp_config_spec(agent_type: &str) -> Option<McpConfigSpec> {
                 &["amp"],
             )
         }),
-        "gemini" => Some(McpConfigSpec {
-            shared_settings_file: true,
-            ..json(
-                h.join(".gemini/settings.json"),
-                vec!["mcpServers"],
-                &["gemini"],
-            )
-        }),
+        // agy's global MCP file is dedicated (`mcp_config.json`, `mcpServers` map),
+        // per its embedded MCP guide; it is not the settings document.
+        "agy" => Some(json(
+            h.join(".gemini/config/mcp_config.json"),
+            vec!["mcpServers"],
+            &["agy"],
+        )),
         "droid" => Some(json(
             h.join(".factory/mcp.json"),
             vec!["mcpServers"],
@@ -311,7 +310,7 @@ fn get_agent_settings_path(agent_type: &str) -> Option<PathBuf> {
     match agent_type {
         "claude" => Some(h.join(".claude/settings.json")),
         "cursor" => Some(h.join(".cursor")),
-        "gemini" => Some(h.join(".gemini/settings.json")),
+        "agy" => Some(h.join(".gemini/config/config.json")),
         "codex" => Some(codex_config_path()),
         "grok" => Some(h.join(".grok/config.toml")),
         "opencode" => Some(opencode_config_path()),
@@ -437,6 +436,19 @@ pub(crate) fn locate_bridge_binary() -> Option<PathBuf> {
     (resolved.is_absolute() && usable_executable(&resolved)).then_some(resolved)
 }
 
+/// The installed copy of the bundled bridge, for an AI Chat session's stdio
+/// `tuicommander` server: the same content-addressed copy agent configs name,
+/// so it outlives a target cleanup and an app upgrade. `None` when this
+/// machine has no usable bridge.
+pub(crate) fn installed_bridge_for_sessions() -> Option<PathBuf> {
+    let source = locate_bridge_binary()?;
+    install_bridge_binary(&source)
+        .inspect_err(|error| {
+            tracing::warn!(source = "mcp", "{error}: AI Chat gets no stdio MCP server")
+        })
+        .ok()
+}
+
 /// Inspect installed copies without creating files, including when a target
 /// cleanup has removed the adjacent source. Settings reads must stay read-only.
 fn locate_installed_bridge(source: Option<&std::path::Path>) -> Option<PathBuf> {
@@ -462,6 +474,14 @@ fn locate_installed_bridge(source: Option<&std::path::Path>) -> Option<PathBuf> 
         })
         .max_by_key(|(modified, _)| *modified)
         .map(|(_, path)| path)
+}
+
+/// The installed revision agents are pointed at now: the copy of the bundled
+/// bridge, else the newest valid copy. The cleanup job never deletes it.
+pub(crate) fn current_bridge_revision() -> Option<String> {
+    let path = locate_installed_bridge(locate_bridge_binary().as_deref())
+        .or_else(|| locate_installed_bridge(None))?;
+    path.parent()?.file_name()?.to_str().map(str::to_owned)
 }
 
 /// Every published bridge copy, valid or not: the startup exec-probe must reach
@@ -536,9 +556,11 @@ fn copy_verified_bridge(
 /// an identical executable: Windows may have it open in an existing MCP session.
 fn install_bridge_binary(source: &std::path::Path) -> Result<PathBuf, String> {
     use sha2::{Digest, Sha256};
-    // DEFERRED (2026-10-03): retain revisions until every agent config root
-    // (including private/CLAUDE_CONFIG_DIR roots) can be discovered. Pruning an
-    // unknown root's referenced revision would recreate the original ENOENT.
+    // Old revisions are deleted by `db::retention` (story 3106-327c): the
+    // current one is always kept, others once untouched for
+    // `retention.bridge_revision_days`. A config root TUIC does not discover
+    // (a private CLAUDE_CONFIG_DIR) can still name a deleted revision; setting
+    // the days to 0 keeps every revision.
 
     if !usable_executable(source) {
         return Err(format!("Bridge is not executable: {}", source.display()));
@@ -588,18 +610,20 @@ fn bridge_command_from_location(located: Option<PathBuf>) -> String {
     )
 }
 
-/// Read a JSON config file's raw text, returning an empty document when the file
+/// Read a config file's raw text, returning an empty document when the file
 /// doesn't exist.
 ///
 /// Returns `None` when the file exists but cannot be read. Callers MUST NOT
 /// write in that case — an unreadable file is not an empty one.
-fn read_json_text(path: &std::path::Path) -> Option<String> {
-    if !path.exists() {
-        return Some(String::new());
+fn read_config_text(path: &std::path::Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Some(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(e) => {
+            tracing::error!(source = "mcp", path = %path.display(), "Failed to read config: {e}");
+            None
+        }
     }
-    std::fs::read_to_string(path)
-        .inspect_err(|e| tracing::error!(source = "mcp", path = %path.display(), "Failed to read config: {e}"))
-        .ok()
 }
 
 /// Read a JSON config file into a value, for callers that only inspect it.
@@ -611,7 +635,7 @@ fn read_json_text(path: &std::path::Path) -> Option<String> {
 /// document is what replaced a user's entire Zed configuration with our single
 /// entry (issue #115).
 fn read_json_file(path: &std::path::Path) -> Option<serde_json::Value> {
-    let text = read_json_text(path)?;
+    let text = read_config_text(path)?;
     if text.trim().is_empty() {
         return Some(serde_json::json!({}));
     }
@@ -762,7 +786,7 @@ fn write_text_file_if_unchanged(
 
 /// Supported agent types for auto-install
 const SUPPORTED_AGENTS: &[&str] = &[
-    "claude", "cursor", "windsurf", "vscode", "zed", "amp", "gemini", "codex", "grok", "opencode",
+    "claude", "cursor", "windsurf", "vscode", "zed", "amp", "agy", "codex", "grok", "opencode",
     "droid", "goose", "pi",
 ];
 
@@ -820,7 +844,7 @@ fn ensure_agent_mcp_entry(
     bridge_path: &str,
     agent_label: &str,
 ) -> bool {
-    let Some(text) = read_json_text(config_path) else {
+    let Some(text) = read_config_text(config_path) else {
         return false;
     };
     let root = match parse_existing(&text, config_path) {
@@ -946,13 +970,11 @@ fn codex_config_path() -> PathBuf {
 /// [`read_json_file`]: writing an "empty" document back would delete every
 /// setting in the user's `config.toml`.
 fn read_toml_file(path: &std::path::Path) -> Option<toml::Value> {
-    if !path.exists() {
-        return Some(toml::Value::Table(Default::default()));
-    }
-    let content = std::fs::read_to_string(path)
-        .inspect_err(|e| tracing::error!(source = "mcp", path = %path.display(), "Failed to read config: {e}"))
-        .ok()?;
-    toml::from_str(&content)
+    parse_toml(&read_config_text(path)?, path)
+}
+
+fn parse_toml(content: &str, path: &std::path::Path) -> Option<toml::Value> {
+    toml::from_str(content)
         .inspect_err(|e| tracing::error!(source = "mcp", path = %path.display(), "TOML parse error, leaving the file untouched: {e}"))
         .ok()
 }
@@ -1014,7 +1036,26 @@ fn ensure_toml_mcp_entry(
     bridge_path: &str,
     agent_label: &str,
 ) -> bool {
-    let Some(root) = read_toml_file(config_path) else {
+    let Some(original) = read_config_text(config_path) else {
+        return false;
+    };
+    edit_toml_mcp_entry(
+        config_path,
+        &original,
+        forward_session,
+        bridge_path,
+        agent_label,
+    )
+}
+
+fn edit_toml_mcp_entry(
+    config_path: &std::path::Path,
+    original: &str,
+    forward_session: bool,
+    bridge_path: &str,
+    agent_label: &str,
+) -> bool {
+    let Some(root) = parse_toml(original, config_path) else {
         return false;
     };
 
@@ -1071,7 +1112,6 @@ fn ensure_toml_mcp_entry(
         }
     }
 
-    let original = std::fs::read_to_string(config_path).unwrap_or_default();
     let mut document = match original.parse::<toml_edit::DocumentMut>() {
         Ok(document) => document,
         Err(e) => {
@@ -1116,8 +1156,8 @@ fn ensure_toml_mcp_entry(
         entry["env_vars"] = toml_edit::value(env_vars);
     }
     let edited = document.to_string();
-    backup_config_once(config_path, agent_label, &original);
-    match write_text_file_if_unchanged(config_path, Some(&original), &edited) {
+    backup_config_once(config_path, agent_label, original);
+    match write_text_file_if_unchanged(config_path, Some(original), &edited) {
         Ok(()) => {
             tracing::debug!(source = "mcp", agent = %agent_label, path = %config_path.display(), "Config written");
             true
@@ -1918,9 +1958,7 @@ pub(crate) fn install_agent_mcp(
     install_spec(&spec, &bridge_path, &agent_type)?;
 
     // Remove from disabled list so ensure_mcp_configs won't undo this
-    update_disabled_mcp_agents(state.inner(), |list| list.retain(|a| a != &agent_type));
-
-    Ok(())
+    update_disabled_mcp_agents(state.inner(), |list| list.retain(|a| a != &agent_type))
 }
 
 fn install_spec(spec: &McpConfigSpec, bridge_path: &str, agent_label: &str) -> Result<(), String> {
@@ -1990,9 +2028,7 @@ pub(crate) fn remove_agent_mcp(
         if !list.contains(&agent_type) {
             list.push(agent_type.clone());
         }
-    });
-
-    Ok(())
+    })
 }
 
 /// Drop the bridge entry from one target's config, dispatching on its format.
@@ -2011,11 +2047,14 @@ fn remove_spec_entry(spec: &McpConfigSpec, agent_label: &str) -> Result<(), Stri
             if !spec.config_path.exists() {
                 return Ok(());
             }
-            let text = read_json_text(&spec.config_path)
+            let text = read_config_text(&spec.config_path)
                 .ok_or_else(|| format!("Cannot read {}", spec.config_path.display()))?;
             let edited = crate::jsonc_edit::remove_member(&text, &spec.key_path, TUIC_MCP_KEY)
                 .map_err(|e| format!("{e} in {} — not modified", spec.config_path.display()))?;
-            commit_json_edit(&spec.config_path, agent_label, &text, &edited);
+            // `commit_json_edit` is also false for "nothing to change", which is success here.
+            if edited != text && !commit_json_edit(&spec.config_path, agent_label, &text, &edited) {
+                return Err(format!("Cannot write {}", spec.config_path.display()));
+            }
             Ok(())
         }
     }
@@ -2067,13 +2106,15 @@ pub(crate) fn remove_all_mcp_integrations(
     }
 
     let disable: Vec<String> = removed.clone();
-    update_disabled_mcp_agents(state.inner(), |list| {
+    if let Err(e) = update_disabled_mcp_agents(state.inner(), |list| {
         for agent in disable {
             if !list.contains(&agent) {
                 list.push(agent);
             }
         }
-    });
+    }) {
+        failures.push(format!("disabled agents list: {e}"));
+    }
 
     if failures.is_empty() {
         Ok(removed)
@@ -2095,15 +2136,15 @@ pub(crate) fn remove_all_mcp_integrations(
 fn update_disabled_mcp_agents(
     state: &std::sync::Arc<crate::state::AppState>,
     mutator: impl FnOnce(&mut Vec<String>),
-) {
+) -> Result<(), String> {
     let result = crate::config::commit_config_change(state, |current| {
         let mut next = current.clone();
         mutator(&mut next.disabled_mcp_agents);
         Ok(next)
     });
-    if let Err(e) = result {
+    result.map(|_| ()).inspect_err(|e| {
         tracing::error!(source = "mcp", "Failed to save disabled_mcp_agents: {e}");
-    }
+    })
 }
 
 /// Get the path to an agent's own configuration file
@@ -2498,6 +2539,62 @@ mod tests {
         assert!(root["amp"]["mcpServers"][TUIC_MCP_KEY].is_object());
     }
 
+    // Catches: a failed config write reported as a successful removal while the entry stays.
+    #[cfg(unix)]
+    #[test]
+    fn remove_fails_when_the_json_config_cannot_be_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            format!(r#"{{"mcpServers": {{"{TUIC_MCP_KEY}": {{"command": "x"}}}}}}"#),
+        )
+        .unwrap();
+        // The write goes through a temp file beside the target, so a read-only directory refuses it.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = remove_spec_entry(&spec_at(config_path.clone()), "test");
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err(), "the entry is still in the file");
+        assert!(
+            std::fs::read_to_string(&config_path)
+                .unwrap()
+                .contains(TUIC_MCP_KEY)
+        );
+    }
+
+    // Catches: removing an entry that is already absent being reported as a failure.
+    #[test]
+    fn remove_of_an_absent_json_entry_is_ok() {
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"mcpServers": {"other": {"command": "x"}}}"#,
+        )
+        .unwrap();
+
+        remove_spec_entry(&spec_at(config_path), "test").unwrap();
+    }
+
+    // Catches: a disabled_mcp_agents save failure only logged, so the UI reports a change that
+    // reverts on restart.
+    #[cfg(unix)]
+    #[test]
+    fn update_disabled_mcp_agents_reports_a_failed_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_guard, dir) = with_temp_config_dir();
+        let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = update_disabled_mcp_agents(&state, |list| list.push("claude".into()));
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+    }
+
     #[test]
     fn remove_from_nonexistent_file_is_ok() {
         // Removing from a file that doesn't exist should succeed (no-op)
@@ -2533,7 +2630,7 @@ mod tests {
             ("vscode", McpFormat::Json),
             ("zed", McpFormat::Json),
             ("amp", McpFormat::Json),
-            ("gemini", McpFormat::Json),
+            ("agy", McpFormat::Json),
             ("droid", McpFormat::Json),
             ("pi", McpFormat::Json),
             ("opencode", McpFormat::OpenCode),
@@ -2787,6 +2884,7 @@ mod tests {
     /// Otherwise a `put_config` PUT carrying a stale snapshot silently reverts.
     #[test]
     fn update_disabled_mcp_agents_mutates_in_memory_state() {
+        let (_guard, _dir) = with_temp_config_dir();
         let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
         assert!(
             state.config.read().disabled_mcp_agents.is_empty(),
@@ -2798,7 +2896,8 @@ mod tests {
             if !list.contains(&"claude".to_string()) {
                 list.push("claude".to_string());
             }
-        });
+        })
+        .expect("adding the agent should save");
 
         assert!(
             state
@@ -2811,7 +2910,8 @@ mod tests {
         );
 
         // Simulate install_agent_mcp's branch: remove the agent.
-        update_disabled_mcp_agents(&state, |list| list.retain(|a| a != "claude"));
+        update_disabled_mcp_agents(&state, |list| list.retain(|a| a != "claude"))
+            .expect("removing the agent should save");
 
         assert!(
             !state
@@ -2837,7 +2937,7 @@ mod tests {
         }
 
         // Agents NOT in disabled list should proceed
-        for agent in &["cursor", "vscode", "zed", "amp", "gemini", "codex"] {
+        for agent in &["cursor", "vscode", "zed", "amp", "agy", "codex"] {
             assert!(
                 !disabled.iter().any(|d| d == agent),
                 "{agent} should NOT be in disabled list",
@@ -2930,6 +3030,27 @@ mod tests {
                 .unwrap(),
             "/new/path",
         );
+    }
+
+    // Catches: a bridge edit calculated from the old snapshot overwriting a newer save.
+    #[test]
+    fn toml_bridge_edit_rejects_a_save_after_snapshot() {
+        let _config = with_temp_config_dir();
+        let scratch = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let path = scratch.path().join("config.toml");
+        std::fs::write(&path, "model = 'before'\n").unwrap();
+        let snapshot = read_config_text(&path).unwrap();
+        let saved = "model = 'new'\n[mcp_servers.tuicommander]\ncommand = '/usr/bin/bridge'\nenv_vars = ['TUIC_SESSION']\n";
+        std::fs::write(&path, saved).unwrap();
+
+        assert!(!edit_toml_mcp_entry(
+            &path,
+            &snapshot,
+            true,
+            "/usr/bin/bridge",
+            "codex"
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
     }
 
     #[test]
@@ -4634,7 +4755,7 @@ mod tests {
 
     #[test]
     fn a_shared_settings_file_is_not_written_at_launch() {
-        // Zed, Amp and Gemini keep their MCP list inside the settings document
+        // Zed and Amp keep their MCP list inside the settings document
         // that holds every other user preference. Being on the machine is not
         // consent to edit it.
         let dir = TempDir::new().unwrap();
@@ -4671,12 +4792,12 @@ mod tests {
     }
 
     #[test]
-    fn zed_amp_and_gemini_are_the_shared_settings_targets() {
-        for agent in ["zed", "amp", "gemini"] {
+    fn zed_and_amp_are_the_shared_settings_targets() {
+        for agent in ["zed", "amp"] {
             let spec = get_mcp_config_spec(agent).expect("supported");
             assert!(spec.shared_settings_file, "{agent} shares a settings file");
         }
-        for agent in ["cursor", "vscode", "windsurf", "droid", "claude"] {
+        for agent in ["cursor", "vscode", "windsurf", "droid", "claude", "agy"] {
             let spec = get_mcp_config_spec(agent).expect("supported");
             assert!(
                 !spec.shared_settings_file,
@@ -5246,7 +5367,7 @@ mod tests {
             Some(&source),
             [
                 ("claude", spec_at(bad.clone())),
-                ("gemini", spec_at(good.clone())),
+                ("agy", spec_at(good.clone())),
             ],
         );
         assert_eq!(std::fs::read(&bad).unwrap(), b"{malformed");

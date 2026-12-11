@@ -23,6 +23,9 @@ delivery id and workflow revision do not mint another event. A crash between
 intent and run linking retries the exact retained request and publication.
 Explicit replay requires authenticated owner authority for the same project,
 uses the retained snapshot/start request and deduplicates its explicit replay id.
+Without `generation`, replay uses the latest generation retained for the resource,
+so an operator can run a binding on one issue by hand with only `binding_id`,
+`resource` (`github:<owner>/<repo>/issue/<n>`) and `replay_id`.
 
 One execution per binding/resource remains active. A newer relevant generation
 cancels the superseded graph frame, retains original effects for reconciliation,
@@ -129,11 +132,22 @@ a fork runs a review model and a verification model in parallel; a condition
 checks `passed`; a failed verification asks the operator through
 `inbox.approval@1`, with the verification `summary` as the question details; `github/pull_request.review@1` publishes one review.
 
-The review operation reads the PR again and returns `stale` without a write when
-the head, base or state changed. It posts with `commit_id` set to the captured
+The review operation reads the PR again from GitHub (`PrApi::read_current`; the
+gateway cache never answers this read) and returns `stale` without a write when
+the head, base or state changed. For a same-repository PR, it also reads the
+published head ref without the gateway cache. If the ref is ahead of the PR
+view, the operation returns `stale` without a write. If the ref cannot be read,
+the review fails before publication. This check requires Contents read access
+for a private repository with a fine-grained token. Fork PRs still use the PR
+view. The snapshot operation uses the current PR read, so a run admitted on a
+new head sees that head. It posts with `commit_id` set to the captured
 head and reads the review back. The body carries a `tuic-effect` marker with the
 effect digest; reconciliation looks up that marker and never posts again. A
-complete review list without the marker is a definite failure. The project
+complete review list without the marker is a definite failure. A 4xx answer to the
+review POST (validation 422, such as a change request on the account's own PR,
+or permission 403) is a definite failure with GitHub's reason: no review
+exists, so the run ends without reconciliation. A timeout, a lost reply or a
+5xx after the POST stays uncertain. The project
 path selects the account and repository through the existing PR client; a
 workflow repository that differs from the project repository fails before any
 request. The review asks no extra question: the graph decides when the operator

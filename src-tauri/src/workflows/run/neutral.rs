@@ -1,5 +1,6 @@
 //! Neutral run persistence in the existing owner's ledger. Creation grants no rights.
 
+use super::NativeCaller;
 use super::runtime::RuntimeOwner;
 use super::store::{RunStore, now_ms};
 use crate::workflows::WorkflowStore;
@@ -12,26 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const CONTRACT_VERSION: u32 = 1;
 
-pub(super) fn prepare_db(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS neutral_workflow_runs (
-            id TEXT PRIMARY KEY, project TEXT NOT NULL, request_id TEXT NOT NULL,
-            request_hash TEXT NOT NULL, contract_version INTEGER NOT NULL,
-            UNIQUE(project,request_id)
-        );
-        CREATE TABLE IF NOT EXISTS neutral_workflow_events (
-            run_id TEXT NOT NULL REFERENCES neutral_workflow_runs(id),
-            sequence INTEGER NOT NULL CHECK(sequence > 0), command_id TEXT NOT NULL,
-            event_json TEXT NOT NULL, sha256 TEXT NOT NULL,
-            PRIMARY KEY(run_id,sequence), UNIQUE(run_id,command_id)
-        );
-        CREATE TABLE IF NOT EXISTS neutral_effect_resources (
-            resource TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES neutral_workflow_runs(id),
-            effect_id TEXT NOT NULL
-        );",
-    )
-    .map_err(|e| format!("prepare neutral run schema: {e}"))
-}
+/// Control-flow quota; `:` is not valid in a catalog handler name.
+pub(super) const LOOP_ITERATION_QUOTA: &str = "loop:iteration";
 
 /// Generic limits do not encode story creation, review or compiler policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -40,6 +23,9 @@ pub(crate) struct NeutralLimits {
     pub max_activations: u32,
     pub max_concurrency: u32,
     pub max_duration_ms: u64,
+    // Omit empty quotas to preserve the digests of existing starts and events.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub effect_quotas: BTreeMap<String, u32>,
 }
 
 impl NeutralLimits {
@@ -54,6 +40,11 @@ impl NeutralLimits {
                 "neutral limits require positive bounded duration and concurrency <= activations"
                     .into(),
             );
+        }
+        if self.effect_quotas.keys().any(|kind| {
+            kind != LOOP_ITERATION_QUOTA && !crate::workflows::catalog::valid_name(kind)
+        }) {
+            return Err("neutral effect quotas require handler names or loop:iteration".into());
         }
         Ok(())
     }
@@ -114,6 +105,9 @@ impl RetainedClosure {
 pub(crate) struct NeutralRun {
     pub contract_version: u32,
     pub id: String,
+    // Private delivery metadata, not part of the replay event or inspection JSON.
+    #[serde(skip)]
+    pub initiating_session: Option<String>,
     pub request: NeutralStartRequest,
     pub closure: RetainedClosure,
     pub inputs: BTreeMap<String, Value>,
@@ -194,6 +188,17 @@ impl RuntimeOwner {
         catalog: &WorkflowCatalog,
         handlers: &BTreeSet<HandlerRef>,
     ) -> Result<NeutralRun, String> {
+        self.start_neutral_for_caller(workflows, request, catalog, handlers, None)
+    }
+
+    pub(super) fn start_neutral_for_caller(
+        &self,
+        workflows: &WorkflowStore,
+        request: &NeutralStartRequest,
+        catalog: &WorkflowCatalog,
+        handlers: &BTreeSet<HandlerRef>,
+        caller: Option<&NativeCaller>,
+    ) -> Result<NeutralRun, String> {
         if request.request_id.trim().is_empty() {
             return Err("neutral start requires a request identity".into());
         }
@@ -211,6 +216,10 @@ impl RuntimeOwner {
         let run = NeutralRun {
             contract_version: CONTRACT_VERSION,
             id: uuid::Uuid::new_v4().to_string(),
+            initiating_session: match caller {
+                Some(NativeCaller::Agent(session)) => Some(session.clone()),
+                Some(NativeCaller::Owner) | None => None,
+            },
             request: request.clone(),
             closure,
             inputs,
@@ -237,8 +246,9 @@ impl RuntimeOwner {
             return Ok(existing);
         }
         tx.execute(
-            "INSERT INTO neutral_workflow_runs(id,project,request_id,request_hash,contract_version) VALUES (?1,?2,?3,?4,?5)",
-            params![run.id, request.publication.project, request.request_id, request_hash, CONTRACT_VERSION],
+            "INSERT INTO neutral_workflow_runs(id,project,request_id,request_hash,contract_version,initiating_session)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![run.id, request.publication.project, request.request_id, request_hash, CONTRACT_VERSION, run.initiating_session],
         ).map_err(|e| format!("save neutral run: {e}"))?;
         let document =
             serde_json::to_string(&event).map_err(|e| format!("encode neutral event: {e}"))?;
@@ -246,6 +256,7 @@ impl RuntimeOwner {
             "INSERT INTO neutral_workflow_events(run_id,sequence,command_id,event_json,sha256) VALUES (?1,1,?2,?3,?4)",
             params![run.id, event.command_id, document, content_digest(&event)?],
         ).map_err(|e| format!("save neutral start event: {e}"))?;
+        super::neutral_summaries::record_start(&tx, &run, event.at_ms)?;
         tx.commit()
             .map_err(|e| format!("commit neutral start: {e}"))?;
         self.publish_neutral_cursor(&run.request.publication.project, &run.id, 1);
@@ -314,10 +325,33 @@ fn start_receipt(
 }
 
 pub(super) fn read_run(conn: &Connection, id: &str) -> Result<NeutralRun, String> {
-    let (project, request_id, request_hash, version): (String, String, String, u32) = conn.query_row(
-        "SELECT project,request_id,request_hash,contract_version FROM neutral_workflow_runs WHERE id=?1",
-        [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ).map_err(|e| format!("read neutral run identity: {e}"))?;
+    let (project, request_id, request_hash, version, initiating_session): (
+        String,
+        String,
+        String,
+        u32,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT project,request_id,request_hash,contract_version,initiating_session
+         FROM neutral_workflow_runs WHERE id=?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => {
+                crate::workflows::neutral_api::refusal::RUN_NOT_FOUND.to_owned()
+            }
+            e => format!("read neutral run identity: {e}"),
+        })?;
     if version != CONTRACT_VERSION {
         return Err("unsupported neutral run contract".into());
     }
@@ -338,7 +372,7 @@ pub(super) fn read_run(conn: &Connection, id: &str) -> Result<NeutralRun, String
     {
         return Err("neutral start event identity or content mismatch".into());
     }
-    let NeutralEventKind::Started { run } = event.kind else {
+    let NeutralEventKind::Started { mut run } = event.kind else {
         return Err("neutral first event is not a start".into());
     };
     if run.contract_version != CONTRACT_VERSION
@@ -349,5 +383,6 @@ pub(super) fn read_run(conn: &Connection, id: &str) -> Result<NeutralRun, String
     {
         return Err("neutral run identity or request mismatch".into());
     }
+    run.initiating_session = initiating_session;
     Ok(*run)
 }

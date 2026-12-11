@@ -37,8 +37,8 @@ vi.mock("../../transport", () => ({
 
 // Mock settings store — default to "stable" channel
 const mockSettingsState = { updateChannel: "stable" as string, deferUpdateRelaunch: true };
-// Terminal sessions as the updater sees them: id -> debounced busy / awaiting-input flags
-const mockTerminals = new Map<string, { busy: boolean; awaitingInput: "question" | "error" | null }>();
+// Terminal sessions as the updater sees them: id -> debounced busy and backend activity
+const mockTerminals = new Map<string, { busy: boolean; sessionActivity: "busy" | "idle" | "question" }>();
 let mockAppVersion = "0.0.1";
 vi.mock("../../stores/settings", () => ({
 	settingsStore: { state: mockSettingsState },
@@ -706,8 +706,8 @@ describe("updaterStore", () => {
 		}
 
 		it("does not relaunch while a session is busy and reports how many", async () => {
-			mockTerminals.set("a", { busy: true, awaitingInput: null });
-			mockTerminals.set("b", { busy: false, awaitingInput: null });
+			mockTerminals.set("a", { busy: true, sessionActivity: "busy" });
+			mockTerminals.set("b", { busy: false, sessionActivity: "idle" });
 			await testInScopeAsync(async () => {
 				await install();
 				expect(mockRelaunch).not.toHaveBeenCalled();
@@ -718,7 +718,7 @@ describe("updaterStore", () => {
 		});
 
 		it("counts a session awaiting input as busy", async () => {
-			mockTerminals.set("a", { busy: false, awaitingInput: "question" });
+			mockTerminals.set("a", { busy: false, sessionActivity: "question" });
 			await testInScopeAsync(async () => {
 				await install();
 				expect(mockRelaunch).not.toHaveBeenCalled();
@@ -727,8 +727,8 @@ describe("updaterStore", () => {
 		});
 
 		it("relaunches once the last busy session goes idle", async () => {
-			mockTerminals.set("a", { busy: true, awaitingInput: null });
-			mockTerminals.set("b", { busy: true, awaitingInput: null });
+			mockTerminals.set("a", { busy: true, sessionActivity: "busy" });
+			mockTerminals.set("b", { busy: true, sessionActivity: "busy" });
 			await testInScopeAsync(async () => {
 				await install();
 				mockTerminals.get("a")!.busy = false;
@@ -742,7 +742,7 @@ describe("updaterStore", () => {
 
 		it("relaunches immediately when the deferral setting is off", async () => {
 			mockSettingsState.deferUpdateRelaunch = false;
-			mockTerminals.set("a", { busy: true, awaitingInput: null });
+			mockTerminals.set("a", { busy: true, sessionActivity: "busy" });
 			await testInScopeAsync(async () => {
 				await install();
 				expect(mockRelaunch).toHaveBeenCalledTimes(1);
@@ -751,7 +751,7 @@ describe("updaterStore", () => {
 		});
 
 		it("relaunches immediately when no session is busy", async () => {
-			mockTerminals.set("a", { busy: false, awaitingInput: null });
+			mockTerminals.set("a", { busy: false, sessionActivity: "idle" });
 			await testInScopeAsync(async () => {
 				await install();
 				expect(mockRelaunch).toHaveBeenCalledTimes(1);
@@ -759,7 +759,7 @@ describe("updaterStore", () => {
 		});
 
 		it("restartNow() relaunches despite busy sessions and stops the idle watcher", async () => {
-			mockTerminals.set("a", { busy: true, awaitingInput: null });
+			mockTerminals.set("a", { busy: true, sessionActivity: "busy" });
 			await testInScopeAsync(async () => {
 				await install();
 				await store.restartNow();

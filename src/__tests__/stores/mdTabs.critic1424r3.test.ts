@@ -2,8 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const KEY = "tui-commander-mcp-markdown-reload";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn().mockResolvedValue(undefined) }));
-
 const seed = (ids: string[], active?: string) =>
 	sessionStorage.setItem(
 		KEY,

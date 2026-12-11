@@ -1,12 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { testInScopeAsync } from "../helpers/store";
 
-const mockInvoke = vi.fn().mockResolvedValue(undefined);
-
-vi.mock("@tauri-apps/api/core", () => ({
-	invoke: mockInvoke,
-}));
-
 const REPO = "/repo";
 const WT = "/repo__wt/feat-a";
 
@@ -25,9 +19,7 @@ describe("pruneRemovedWorktree", () => {
 		// Fake timers: the store's debounced save would otherwise leak a pending
 		// timeout past the test.
 		vi.useFakeTimers();
-		mockInvoke.mockReset().mockResolvedValue(undefined);
 		localStorage.clear();
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 
 		store = (await import("../../stores/repositories")).repositoriesStore;
 		store._testSetHydrated(true);

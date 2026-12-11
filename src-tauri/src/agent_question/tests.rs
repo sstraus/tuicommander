@@ -147,10 +147,16 @@ fn codex_chat_projection_gains_no_question_row() {
         .into_iter()
         .flat_map(|line| adapter.absorb(line))
         .collect();
+    // Every tool card is a v2 `tool_call_update` frame; only the completed
+    // command may project, never the still-open question call.
+    let tool_ids: Vec<_> = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "tool_call_update")
+        .map(|u| u["toolCallId"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(tool_ids, ["tool-probe"], "{updates:#?}");
     assert!(
-        !updates.iter().any(
-            |u| u["toolCallId"] == "question-probe" || u["sessionUpdate"] == "tool_call_update"
-        ),
+        !updates.iter().any(|u| u["toolCallId"] == "question-probe"),
         "{updates:#?}"
     );
 }

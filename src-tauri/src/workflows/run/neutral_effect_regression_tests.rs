@@ -23,6 +23,7 @@ fn intent(
         },
         EffectPreparation {
             model_tools: None,
+            hold_resources_for_run: false,
             mutation: true,
             resources: BTreeSet::from(["owned-test-file".into()]),
             approval: deadline.map(|deadline_ms| EffectQuestion {
@@ -49,12 +50,27 @@ fn intent(
 
 async fn finish(owner: &Arc<RuntimeOwner>, id: &str) -> NeutralExecution {
     let notify = Arc::new(Notify::new());
-    for _ in 0..16 {
-        let (snapshot, _) = owner.drive_neutral_turn(id).unwrap();
-        owner.dispatch_neutral(&snapshot, &notify).unwrap();
-        tokio::task::yield_now().await;
-    }
-    owner.store.neutral_execution(id).unwrap()
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let (snapshot, yielded) = owner.drive_neutral_turn(id).unwrap();
+            if snapshot.status != NeutralStatus::Running {
+                return snapshot;
+            }
+            if !yielded {
+                match owner.dispatch_neutral(&snapshot, &notify) {
+                    Ok(true) => {}
+                    // A concurrently committed observation can advance the sequence.
+                    Err(error) if error.contains("sequence changed") => {}
+                    Err(error) => panic!("neutral dispatch failed: {error}"),
+                    // The callback notifies only after recording the observation.
+                    Ok(false) => notify.notified().await,
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("neutral workflow did not settle")
 }
 
 // Catches: an approved effect queued behind a resource outliving its question
@@ -87,18 +103,24 @@ async fn expired_approved_effect_settles_and_later_sibling_runs() {
         at,
     )
     .unwrap();
-    assert!(
-        effect_command_at(
-            &owner,
-            &run,
-            "queued",
-            EffectCommand::Dispatch {
-                key: expired.clone(),
-            },
-            at
-        )
-        .unwrap_err()
-        .contains("resource conflict")
+    let run = effect_command_at(
+        &owner,
+        &run,
+        "queued",
+        EffectCommand::Dispatch {
+            key: expired.clone(),
+        },
+        at,
+    )
+    .unwrap();
+    assert_eq!(
+        run.effect(&expired)
+            .unwrap()
+            .resource_wait
+            .as_ref()
+            .unwrap()
+            .owner_effect,
+        holding.digest
     );
     let run = effect_command_at(
         &owner,

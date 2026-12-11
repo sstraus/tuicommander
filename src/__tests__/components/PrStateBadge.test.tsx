@@ -95,3 +95,25 @@ describe("PrStateBadge compact form", () => {
 		expect(badge.getAttribute("data-tooltip")).toBe("PR #1078 · Conflicts");
 	});
 });
+
+describe("sidebar list and popover share one readiness verdict", () => {
+	// Catches: the list badge and the popover chip deciding readiness separately (two models drifting).
+	it.each([
+		["clear", "APPROVED", "#8 Ready"],
+		["clear", "REVIEW_REQUIRED", "#8 Review"],
+		["clear", "CHANGES_REQUESTED", "#8 Changes Req."],
+		["checking", "APPROVED", "#8 Checking"],
+		["conflicting", "APPROVED", "#8 Conflicts"],
+	] as const)("%s + %s", (conflictState, reviewDecision, expected) => {
+		const { container } = render(() => (
+			<PrStateBadge
+				prNumber={8}
+				state="open"
+				mergeable="MERGEABLE"
+				conflictState={conflictState}
+				reviewDecision={reviewDecision}
+			/>
+		));
+		expect(container.textContent).toBe(expected);
+	});
+});

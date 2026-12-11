@@ -3,6 +3,7 @@ import { paneLayoutStore } from "../stores/paneLayout";
 import { type TerminalData, terminalsStore } from "../stores/terminals";
 import { rpc } from "../transport";
 import { clearShellFamilyCache } from "./sendCommand";
+import { isWorkingActivity } from "./terminalVisualState";
 
 export type SuspendOutcome = { ok: true } | { ok: false; reason: string };
 
@@ -11,14 +12,10 @@ export type SuspendOutcome = { ok: true } | { ok: false; reason: string };
 export function suspendRefusal(term: TerminalData): string | null {
 	if (term.suspended) return "already suspended";
 	if (!term.sessionId) return "no live session";
-	if (term.awaitingInput) return "waiting for input";
+	if (term.sessionActivity === "question" || term.sessionActivity === "error") return "waiting for input";
 	if (term.queuedCommands > 0) return "queued commands pending";
-	if (term.agentType) {
-		if (term.backgroundWork || term.agentState === "working" || term.agentState === "starting") {
-			return "agent working";
-		}
-	} else if (term.shellState === "busy") {
-		return "command running";
+	if (isWorkingActivity(term.sessionActivity)) {
+		return term.agentType ? "agent working" : "command running";
 	}
 	return null;
 }

@@ -204,7 +204,7 @@ async fn moved_head_blocks_merge_queue_and_auto_merge() {
             change_action(&api, json!({}), action, Some("old-sha"), Some("squash"))
                 .await
                 .unwrap_err()
-                .contains("PR head changed")
+                .starts_with("head_changed: ")
         );
     }
     assert!(

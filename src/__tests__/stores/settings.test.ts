@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { settingDescriptor } from "../../services/settingsCatalogue";
 import { testInScope, testInScopeAsync } from "../helpers/store";
 
 const mockInvoke = vi.fn().mockResolvedValue(undefined);
@@ -15,10 +16,6 @@ describe("settingsStore", () => {
 		vi.resetModules();
 		localStorage.clear();
 		mockInvoke.mockReset().mockResolvedValue(undefined);
-
-		vi.doMock("@tauri-apps/api/core", () => ({
-			invoke: mockInvoke,
-		}));
 
 		store = (await import("../../stores/settings")).settingsStore;
 	});
@@ -599,6 +596,25 @@ describe("settingsStore", () => {
 			});
 		});
 
+		// Catches: deleting the legacy IDE choice after the migration write failed.
+		it("keeps the legacy IDE in localStorage when the migration write fails", async () => {
+			localStorage.setItem("tui-commander-default-ide", "cursor");
+			mockInvoke.mockRejectedValueOnce(new Error("load_config failed")); // migration read
+			mockInvoke.mockResolvedValueOnce({
+				shell: null,
+				font_family: "JetBrains Mono",
+				font_size: 14,
+				theme: "tokyo-night",
+				mcp_server_enabled: false,
+				ide: "vscode",
+				default_font_size: 12,
+			});
+			await testInScopeAsync(async () => {
+				await store.hydrate();
+				expect(localStorage.getItem("tui-commander-default-ide")).toBe("cursor");
+			});
+		});
+
 		it("falls back to defaults for invalid values from config", async () => {
 			mockInvoke.mockResolvedValueOnce({
 				shell: null,
@@ -637,6 +653,26 @@ describe("settingsStore", () => {
 				expect(store.state.defaultFontSize).toBe(32);
 				store.setDefaultFontSize(16);
 				expect(store.state.defaultFontSize).toBe(16);
+			});
+		});
+	});
+
+	describe("setting limits come from the Rust schema", () => {
+		// Catches: a hand-written UI clamp that no longer matches the schema range Rust enforces.
+		it.each([
+			["app.default_font_size", "defaultFontSize", (n: number) => store.setDefaultFontSize(n)],
+			["app.font_weight", "fontWeight", (n: number) => store.setFontWeight(n)],
+			["app.standby_timeout_minutes", "standbyTimeoutMinutes", (n: number) => store.setStandbyTimeoutMinutes(n)],
+			["app.max_tab_name_length", "maxTabNameLength", (n: number) => store.setMaxTabNameLength(n)],
+		] as const)("%s stores exactly the schema minimum and maximum at the extremes", (id, key, set) => {
+			const { minimum, maximum } = settingDescriptor(id).schema;
+			expect(minimum).toBeDefined();
+			expect(maximum).toBeDefined();
+			testInScope(() => {
+				set((minimum as number) - 1000);
+				expect(store.state[key]).toBe(minimum);
+				set((maximum as number) + 1000);
+				expect(store.state[key]).toBe(maximum);
 			});
 		});
 	});

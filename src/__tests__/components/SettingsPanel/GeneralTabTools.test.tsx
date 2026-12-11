@@ -14,10 +14,6 @@ vi.mock("../../../invoke", () => ({
 	listen: vi.fn().mockResolvedValue(vi.fn()),
 }));
 
-vi.mock("../../../stores/appLogger", () => ({
-	appLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-}));
-
 vi.mock("../../../transport", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../../../transport")>()),
 	isTauri: mockIsTauri,
@@ -131,8 +127,7 @@ describe("GeneralTab developer tools sections", () => {
 	});
 
 	it("shows the ego section with experimental features off", () => {
-		// ego is general configuration like MDKB: the section does not wait for
-		// the experimental toggle that gates the AI Chat panel.
+		// ego setup remains reachable without an experimental opt-in.
 		const { container } = render(() => <GeneralTab />);
 		expect(headingTexts(container)).toContain("ego");
 	});

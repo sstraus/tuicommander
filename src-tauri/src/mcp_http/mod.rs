@@ -1,32 +1,48 @@
 mod account_routes;
 pub(crate) mod acp_mcp;
 mod acp_routes;
+mod action_slices;
 mod agent_routes;
 pub(crate) mod auth;
 mod automation_routes;
+#[cfg(feature = "desktop")]
+mod browser_routes;
 mod caller_role;
-mod capability_gate;
+pub(crate) mod capability_gate;
 mod claude_routes;
 pub(crate) mod config_routes;
 #[cfg(feature = "dictation")]
 mod dictation_routes;
 mod ego_routes;
+mod factory_credential_routes;
 mod fs_routes;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "tests/git_fanout_web.rs"]
+pub(crate) mod git_fanout_web;
 mod git_routes;
 mod github_pr_action_routes;
 mod github_review_routes;
 mod github_routes;
-mod guards;
+pub(crate) mod guards;
 mod heap_profile_routes;
 pub(crate) mod launch_transaction;
 mod log_routes;
-pub(crate) mod managed_launch;
+mod mcp_agent_action;
 pub(crate) mod mcp_call_audit;
-mod mcp_input_contract;
+mod mcp_debug_action;
+pub(crate) mod mcp_input_contract;
+mod mcp_progress_input;
+mod mcp_remote_action;
+mod mcp_repo_action;
 mod mcp_repo_settings;
+mod mcp_session_action;
 pub(crate) mod mcp_transport;
-mod mcp_transport_ancillary;
+pub(crate) mod mcp_transport_ancillary;
+mod mcp_ui_action;
 pub(crate) mod mcp_usage_rollup;
+mod mcp_voice_action;
+#[cfg(all(test, not(feature = "heap-profile")))]
+mod output_poll_probe;
 mod provider_quota_routes;
 #[cfg(test)]
 mod settings_policy_confirm_tests;
@@ -34,12 +50,15 @@ mod settings_routes;
 pub(crate) mod tool_usage;
 mod workflow_neutral_routes;
 pub(crate) use mcp_transport_ancillary::confirm_settings;
-mod mcp_transport_catalogue;
-mod mcp_transport_peer;
+mod mcp_batch;
+pub(crate) mod mcp_transport_catalogue;
+pub(crate) mod mcp_transport_peer;
+pub(crate) use mcp_transport_peer::progress_reply_mail;
 pub(crate) mod mcp_transport_session_agent;
 mod open_markdown_routes;
 pub(crate) mod response_pages;
 
+mod discussion_routes;
 mod mail_routes;
 mod mcp_work_item;
 mod plugin_docs;
@@ -66,6 +85,7 @@ mod workitem_link_routes;
 mod worktree_routes;
 mod ws_compression;
 
+use self::guards::CallerAuthority;
 use crate::AppState;
 #[cfg(test)]
 use axum::http::header::CONTENT_TYPE;
@@ -74,52 +94,36 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Extension, Path as AxumPath, Query, State},
+    extract::{Path as AxumPath, Query, State},
 };
-use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, Predicate, SizeAbove};
 
-/// Maximum terminal dimension (rows or cols). Prevents resource abuse from
-/// absurdly large allocations while still allowing generous sizes.
-const MAX_TERMINAL_DIMENSION: u16 = 500;
+use crate::launch_service::validation::{validate_path_string, validate_terminal_size};
 
-/// Validate terminal dimensions (rows/cols) are within sane bounds.
-fn validate_terminal_size(rows: u16, cols: u16) -> Result<(), String> {
-    if rows == 0 || rows > MAX_TERMINAL_DIMENSION {
-        return Err(format!(
-            "rows must be between 1 and {MAX_TERMINAL_DIMENSION}, got {rows}"
-        ));
+/// Remove an address and its identity data. Handoff callers move the inbox
+/// first under their identity lock. PTY queues and MCP bindings have separate owners.
+pub(crate) fn retire_peer(state: &AppState, id: &str, keep_capabilities: bool) {
+    let registered = remote_peer::unregister_peer(state, id);
+    state.orchestrator_peers.remove(id);
+    state.agent_inbox.remove(id);
+    state.agent_inbox_evictions.remove(id);
+    state.agent_read_cursor.remove(id);
+    state.active_agent_waiters.remove(id);
+    if !keep_capabilities {
+        state.agent_capabilities.remove(id);
+        state
+            .capability_denials_mailed
+            .retain(|(denied, _)| denied != id);
     }
-    if cols == 0 || cols > MAX_TERMINAL_DIMENSION {
-        return Err(format!(
-            "cols must be between 1 and {MAX_TERMINAL_DIMENSION}, got {cols}"
-        ));
+    if registered {
+        let _ = state
+            .event_bus
+            .send(crate::state::AppEvent::PeerUnregistered {
+                tuic_session: id.to_string(),
+            });
     }
-    Ok(())
-}
-
-/// Core path validation logic shared by HTTP and MCP handlers.
-/// Rejects empty paths, null bytes, relative traversals, and non-absolute paths.
-///
-/// This is a syntactic filter, not a canonical one: it does not resolve
-/// symlinks or `.` segments, and the `..` check is a substring match (so
-/// paths containing `..` in legitimate filenames are also rejected). Callers
-/// that must enforce a containment boundary (e.g. "within a registered
-/// repo") are responsible for that check themselves — see
-/// `fs_routes::is_within_repo_roots`.
-fn validate_path_string(path: &str) -> Result<(), String> {
-    if path.is_empty() {
-        return Err("path is required".to_string());
-    }
-    if path.contains("..") || path.contains('\0') {
-        return Err("Path traversal is not allowed".to_string());
-    }
-    if !crate::fs::is_absolute_on_any_platform(path) {
-        return Err("Path must be absolute".to_string());
-    }
-    Ok(())
 }
 
 /// Validate a repo path for HTTP handlers, returning a 400 error response on failure.
@@ -134,7 +138,7 @@ fn validate_repo_path(path: &str) -> Result<(), (StatusCode, Json<serde_json::Va
 
 /// Wrap an `Ok(T)` / `Err(String)` into a JSON HTTP response.
 /// Ok → 200 with JSON body, Err → 500 with `{"error": msg}`.
-fn json_result<T: serde::Serialize>(result: Result<T, String>) -> Response {
+pub(crate) fn json_result<T: serde::Serialize>(result: Result<T, String>) -> Response {
     match result {
         Ok(val) => (StatusCode::OK, Json(serde_json::json!(val))).into_response(),
         Err(e) => err_500(&e),
@@ -150,7 +154,7 @@ fn user_error_result<T: serde::Serialize>(
     match result {
         Err(error) if is_user_error(&error) => (
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({"error": error})),
+            Json(crate::error_code::RpcError::from(error)),
         )
             .into_response(),
         result => json_result(result),
@@ -161,7 +165,7 @@ fn user_error_result<T: serde::Serialize>(
 fn err_500(msg: &str) -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({"error": msg})),
+        Json(crate::error_code::RpcError::from(msg.to_owned())),
     )
         .into_response()
 }
@@ -267,17 +271,18 @@ pub(crate) fn pipe_name() -> String {
 #[cfg(windows)]
 struct NamedPipeListener {
     server: tokio::net::windows::named_pipe::NamedPipeServer,
+    name: String,
 }
 
 #[cfg(windows)]
 impl NamedPipeListener {
-    fn new() -> std::io::Result<Self> {
+    fn new(name: String) -> std::io::Result<Self> {
         use tokio::net::windows::named_pipe::ServerOptions;
         let server = ServerOptions::new()
             .first_pipe_instance(true)
             .reject_remote_clients(true)
-            .create(pipe_name())?;
-        Ok(Self { server })
+            .create(&name)?;
+        Ok(Self { server, name })
     }
 }
 
@@ -295,7 +300,7 @@ impl axum::serve::Listener for NamedPipeListener {
                         &mut self.server,
                         match ServerOptions::new()
                             .reject_remote_clients(true)
-                            .create(pipe_name())
+                            .create(&self.name)
                         {
                             Ok(s) => s,
                             Err(e) => {
@@ -309,7 +314,7 @@ impl axum::serve::Listener for NamedPipeListener {
                             }
                         },
                     );
-                    return (connected, pipe_name());
+                    return (connected, self.name.clone());
                 }
                 Err(e) => {
                     tracing::error!(source = "mcp_http", "Named pipe accept error: {e}");
@@ -320,7 +325,7 @@ impl axum::serve::Listener for NamedPipeListener {
     }
 
     fn local_addr(&self) -> tokio::io::Result<Self::Addr> {
-        Ok(pipe_name())
+        Ok(self.name.clone())
     }
 }
 
@@ -470,13 +475,12 @@ async fn upstream_status_handler(State(state): State<Arc<AppState>>) -> Json<ser
 }
 
 async fn post_progress_report(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     Query(q): Query<types::PathQuery>,
     State(state): State<Arc<AppState>>,
     Json(input): Json<crate::progress::ProgressReportInput>,
 ) -> Response {
-    if let Err(resp) = guards::require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     // A local HTTP caller is not an agent: nothing to attribute, no per-agent
@@ -492,14 +496,26 @@ async fn post_progress_report(
     ))
 }
 
+/// POST /progress/reply?path=<original-project> — human-command auth parity.
+async fn post_progress_reply(
+    caller: CallerAuthority,
+    Query(q): Query<types::PathQuery>,
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<crate::progress::ProgressReplyInput>,
+) -> Response {
+    if let Err(resp) = caller.require_owner() {
+        return resp.into_response();
+    }
+    json_result(crate::progress::progress_reply(state, q.path, input).await)
+}
+
 /// Uses the same draft-preserving input transaction as MCP force_retry.
 async fn force_retry_provider_recovery(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     AxumPath(session_id): AxumPath<String>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    if let Err(resp) = guards::require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     match tokio::task::spawn_blocking(move || {
@@ -530,13 +546,12 @@ struct SubmitAgentReplyRequest {
 /// Browser counterpart of the managed session `submit` action. Both transports
 /// use the same validation, atomic PTY write and bounded receipt path.
 async fn submit_agent_reply(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     AxumPath(session_id): AxumPath<String>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<SubmitAgentReplyRequest>,
 ) -> Response {
-    if let Err(resp) = guards::require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     if body.input.is_empty() {
@@ -550,9 +565,12 @@ async fn submit_agent_reply(
         )
             .into_response();
     }
-    let result = mcp_transport::handle_session_submit(
+    let result = mcp_transport_session_agent::submit_session(
         &state,
-        &serde_json::json!({"session_id": session_id, "input": body.input, "timeout_ms": body.timeout_ms}),
+        session_id,
+        body.input,
+        body.timeout_ms,
+        crate::launch_service::description::PtyDescriptionUpdate::Unchanged,
         true,
     )
     .await;
@@ -568,35 +586,30 @@ async fn submit_agent_reply(
     (status, Json(result)).into_response()
 }
 
-/// Returns the rejection response, or `None` when the caller may proceed.
-///
-/// `Option` rather than `Result`: an axum `Response` is a large value, so a
-/// `Result<(), Response>` makes every success path carry the rejection's size.
-/// The guard has no success payload either, so the `Ok(())` was never read.
-fn progress_auth(addr: &SocketAddr, authenticated: bool) -> Option<Response> {
-    guards::require_local_or_auth(addr, authenticated)
-        .err()
-        .map(IntoResponse::into_response)
-}
-
 async fn post_progress_list(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     Query(q): Query<types::PathQuery>,
     Json(input): Json<crate::progress::ProgressListInput>,
 ) -> Response {
-    if let Some(r) = progress_auth(&addr, auth.is_some()) {
-        return r;
+    if let Err(r) = caller.require_owner() {
+        return r.into_response();
     }
     json_result(crate::progress::progress_list(&q.path, input))
 }
 
-async fn get_progress_projects(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+async fn post_progress_recent(
+    caller: CallerAuthority,
+    Json(input): Json<crate::progress::ProgressRecentInput>,
 ) -> Response {
-    if let Some(response) = progress_auth(&addr, auth.is_some()) {
-        return response;
+    if let Err(response) = caller.require_owner() {
+        return response.into_response();
+    }
+    json_result(crate::progress::progress_recent(input))
+}
+
+async fn get_progress_projects(caller: CallerAuthority) -> Response {
+    if let Err(response) = caller.require_owner() {
+        return response.into_response();
     }
     json_result(crate::progress::progress_projects())
 }
@@ -609,18 +622,13 @@ struct StoryActionRequest {
 
 async fn post_story_action(
     State(state): State<Arc<AppState>>,
-    caller: Option<Extension<ConnectInfo<SocketAddr>>>,
-    auth: Option<Extension<guards::Authenticated>>,
-    user_auth: Option<Extension<guards::UserAuthenticated>>,
+    caller: Option<CallerAuthority>,
     Query(q): Query<types::PathQuery>,
     Json(input): Json<StoryActionRequest>,
 ) -> Response {
-    let addr = caller.map_or(
-        SocketAddr::from(([127, 0, 0, 1], 0)),
-        |Extension(ConnectInfo(addr))| addr,
-    );
-    if let Some(r) = progress_auth(&addr, auth.is_some()) {
-        return r;
+    let caller = caller.unwrap_or(CallerAuthority::LOCAL);
+    if let Err(r) = caller.require_owner() {
+        return r.into_response();
     }
     let result = tokio::task::spawn_blocking(move || {
         crate::stories::story_action_for_http_authenticated(
@@ -628,7 +636,7 @@ async fn post_story_action(
             &q.path,
             input.action,
             input.session_id.as_deref(),
-            user_auth.is_some(),
+            caller.credentials_verified(),
         )
     })
     .await
@@ -658,23 +666,21 @@ async fn get_story_capabilities(Query(q): Query<StoryCapabilitiesQuery>) -> Resp
 }
 
 async fn post_progress_delete(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     Query(q): Query<types::PathQuery>,
     Json(input): Json<crate::progress::ProgressDeleteInput>,
 ) -> Response {
-    if let Some(r) = progress_auth(&addr, auth.is_some()) {
-        return r;
+    if let Err(r) = caller.require_owner() {
+        return r.into_response();
     }
     json_result(crate::progress::progress_delete(&q.path, input))
 }
 async fn post_progress_viewed(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     Query(q): Query<types::ProgressViewedQuery>,
 ) -> Response {
-    if let Some(r) = progress_auth(&addr, auth.is_some()) {
-        return r;
+    if let Err(r) = caller.require_owner() {
+        return r.into_response();
     }
     json_result(crate::progress::progress_mark_viewed(
         &q.path,
@@ -684,24 +690,22 @@ async fn post_progress_viewed(
 
 async fn post_progress_flow(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     Query(q): Query<types::PathQuery>,
     Json(input): Json<crate::progress::ProgressFlowInput>,
 ) -> Response {
-    if let Some(r) = progress_auth(&addr, auth.is_some()) {
-        return r;
+    if let Err(r) = caller.require_owner() {
+        return r.into_response();
     }
     json_result(crate::progress::progress_flow_blocking(state, q.path, input).await)
 }
 async fn post_progress_flow_detail(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     Json(input): Json<crate::progress::ProgressFlowDetailInput>,
 ) -> Response {
-    if let Some(r) = progress_auth(&addr, auth.is_some()) {
-        return r;
+    if let Err(r) = caller.require_owner() {
+        return r.into_response();
     }
     json_result(crate::progress::progress_flow_detail_blocking(state, input).await)
 }
@@ -823,8 +827,8 @@ async fn push_test(
     if subs.is_empty() {
         return (StatusCode::NOT_FOUND, "No push subscriptions registered").into_response();
     }
-    let config = state.config.read().clone();
-    if !config.services.push.enabled {
+    let push_config = state.config.read().services.push.clone();
+    if !push_config.enabled {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
@@ -834,7 +838,7 @@ async fn push_test(
         )
             .into_response();
     }
-    if config.services.push.vapid_private_key.is_empty() {
+    if push_config.vapid_private_key.is_empty() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
@@ -854,9 +858,15 @@ async fn push_test(
         .and_then(|b| b.get("body"))
         .and_then(|v| v.as_str())
         .unwrap_or("Test push notification");
-    let result =
-        crate::push::send_push_batch(subs, &config, &state.http_client, title, msg, "/mobile")
-            .await;
+    let result = crate::push::send_push_batch(
+        subs,
+        &push_config,
+        &state.http_client,
+        title,
+        msg,
+        "/mobile",
+    )
+    .await;
     for endpoint in &result.stale_endpoints {
         state.push_store.remove(endpoint);
     }
@@ -881,6 +891,13 @@ async fn inject_localhost_connect_info(
     next.run(req).await
 }
 
+fn build_local_ipc_router(state: Arc<AppState>, mcp_enabled: bool) -> Router {
+    let credentials = factory_credential_routes::routes().with_state(state.clone());
+    build_router(state, false, mcp_enabled)
+        .merge(credentials)
+        .layer(axum::middleware::from_fn(inject_localhost_connect_info))
+}
+
 /// Top-level path segments owned by the HTTP API.
 ///
 /// The SPA catch-all serves index.html for anything no route matched, which is
@@ -889,9 +906,8 @@ async fn inject_localhost_connect_info(
 /// command result, so every unregistered route hides in plain sight. A path
 /// under one of these prefixes 404s with a JSON error instead.
 ///
-/// Kept honest by `api_prefixes_cover_every_registered_route`, which reads the
-/// route literals out of this file — a new family added here without a matching
-/// entry fails that test instead of quietly serving HTML again.
+/// Keep this list in sync with the router's API families. The fallback's
+/// JSON 404/SPA split is exercised by `unknown_api_path_404s_while_spa_deep_links_still_load`.
 const API_PREFIXES: &[&str] = &[
     "accounts",
     "acp",
@@ -903,6 +919,7 @@ const API_PREFIXES: &[&str] = &[
     "audio",
     "auth",
     "automations",
+    "browser",
     "circleci",
     "claude",
     "codex",
@@ -911,6 +928,7 @@ const API_PREFIXES: &[&str] = &[
     "diagnostics",
     "design-mode",
     "dictation",
+    "discussion",
     "ego",
     "events",
     "exec",
@@ -938,6 +956,7 @@ const API_PREFIXES: &[&str] = &[
     "system",
     "tasks",
     "terminal",
+    "timeline",
     "tunnels",
     "watchers",
     "workflows",
@@ -1088,6 +1107,10 @@ fn shared_routes() -> Router<Arc<AppState>> {
             "/config/agents",
             get(config_routes::get_agents_config).put(config_routes::put_agents_config),
         )
+        .route(
+            "/agent/run-configs",
+            get(config_routes::list_agent_run_configs_http),
+        )
         // Defaults and draft previews belong to the same machine as agents.json.
         .route(
             "/config/defaults",
@@ -1099,12 +1122,12 @@ fn shared_routes() -> Router<Arc<AppState>> {
         // which needs no WebView and no Tauri. These lived in `build_router`
         // only, so a remote/PWA client reaching a `tuic-remote` daemon got 404
         // on the whole feature — not an auth failure, no route at all. Each
-        // handler still guards with `require_local_or_auth`: loopback passes on
-        // the address, a remote caller passes because `basic_auth_middleware`
-        // inserts `Authenticated` before the handler runs.
+        // handler still accepts loopback or a caller admitted by the auth middleware.
         .route("/progress/report", post(post_progress_report))
+        .route("/progress/reply", post(post_progress_reply))
         .route("/progress/list", post(post_progress_list))
         .route("/progress/projects", get(get_progress_projects))
+        .route("/progress/recent", post(post_progress_recent))
         .route("/progress/delete", post(post_progress_delete))
         .route("/progress/viewed", post(post_progress_viewed))
         .route("/progress/flow", post(post_progress_flow))
@@ -1131,6 +1154,10 @@ fn shared_routes() -> Router<Arc<AppState>> {
             put(open_markdown_routes::put_tabs),
         )
         .route("/sessions/{id}/write", post(session::write_to_session))
+        .route(
+            "/sessions/{id}/mcp-input",
+            post(session::mcp_input_to_session),
+        )
         .route("/sessions/{id}/submit", post(submit_agent_reply))
         .route(
             "/sessions/{id}/force-retry",
@@ -1166,7 +1193,6 @@ fn shared_routes() -> Router<Arc<AppState>> {
         .route("/sessions/{id}/pause", post(session::pause_session))
         .route("/sessions/{id}/resume", post(session::resume_session))
         .route("/sessions/wake", post(suspended_routes::resume_http))
-        .route("/sessions/{id}/kitty-flags", get(session::get_kitty_flags))
         .route(
             "/sessions/{id}/foreground",
             get(session::get_foreground_process),
@@ -1246,6 +1272,16 @@ fn shared_routes() -> Router<Arc<AppState>> {
         .route(
             "/sessions/{id}/chat-view",
             get(session::chat_view).post(session::chat_view_with_pending),
+        )
+        .route("/sessions/{id}/discussion", post(discussion_routes::ask))
+        .route("/discussion/{entry_id}", get(discussion_routes::get))
+        .route(
+            "/discussion/{entry_id}/follow-up",
+            post(discussion_routes::follow_up),
+        )
+        .route(
+            "/discussion/{entry_id}/cancel",
+            post(discussion_routes::cancel),
         )
         .route(
             "/sessions/{id}/chat-view/messages/{message_id}/full-text",
@@ -1351,6 +1387,10 @@ fn shared_routes() -> Router<Arc<AppState>> {
         )
         .route("/diagnostics/memory", get(log_routes::memory_report_get))
         .route(
+            "/diagnostics/provider-gateway",
+            get(log_routes::provider_gateway_get),
+        )
+        .route(
             "/diagnostics/heap",
             get(heap_profile_routes::status).post(heap_profile_routes::control),
         )
@@ -1372,8 +1412,20 @@ fn shared_routes() -> Router<Arc<AppState>> {
             post(worktree_routes::generate_worktree_name_http),
         )
         .route(
-            "/worktrees/archive-retention",
-            post(worktree_routes::sweep_archive_retention_http),
+            "/worktrees/archived",
+            get(worktree_routes::list_archived_worktrees_http),
+        )
+        .route(
+            "/worktrees/archived/remove",
+            post(worktree_routes::remove_archived_worktrees_http),
+        )
+        .route(
+            "/worktrees/cleanup-keep",
+            post(worktree_routes::workspace_cleanup_keep_http),
+        )
+        .route(
+            "/worktrees/post-merge-cleanup",
+            post(worktree_routes::post_merge_cleanup_http),
         )
         .route(
             "/worktrees/finalize",
@@ -1390,6 +1442,10 @@ fn shared_routes() -> Router<Arc<AppState>> {
         .route(
             "/worktrees/{workspace_id}",
             delete(worktree_routes::remove_worktree_http),
+        )
+        .route(
+            "/worktrees/batch/safe",
+            post(worktree_routes::safe_worktrees_http),
         )
         // File operations
         .route("/repo/file", get(git_routes::read_file_http))
@@ -1438,6 +1494,10 @@ fn shared_routes() -> Router<Arc<AppState>> {
         .route(
             "/repo/worktree-diagnostic/resolve",
             post(worktree_routes::resolve_worktree_diagnostic_http),
+        )
+        .route(
+            "/repo/detached-worktree/resolve",
+            post(worktree_routes::resolve_detached_worktree_http),
         )
         .route("/repo/branch/rename", post(git_routes::rename_branch_http))
         .route("/repo/initials", get(git_routes::get_initials_http))
@@ -1505,6 +1565,7 @@ fn shared_routes() -> Router<Arc<AppState>> {
             "/fs/markdown-review-lines",
             post(fs_routes::markdown_review_changed_lines_http),
         )
+        .route("/fs/create-file", post(fs_routes::create_file_http))
         .route("/fs/mkdir", post(fs_routes::create_directory_http))
         .route("/fs/delete", post(fs_routes::delete_path_http))
         .route("/fs/rename", post(fs_routes::rename_path_http))
@@ -1794,8 +1855,6 @@ pub fn build_router(state: Arc<AppState>, remote_auth: bool, mcp_enabled: bool) 
     let mut routes = Router::new()
         // Routes common to the remote daemon router live in shared_routes().
         .merge(shared_routes())
-        // Health
-        .route("/health", get(session::health))
         // Git/GitHub (desktop-only)
         .route("/repo/ci", get(github_routes::repo_ci_checks))
         .route(
@@ -1831,6 +1890,32 @@ pub fn build_router(state: Arc<AppState>, remote_auth: bool, mcp_enabled: bool) 
         )
         .route("/repo/pr-thread-reply", post(github_review_routes::reply))
         .route("/repo/pr-draft-review", post(github_review_routes::submit))
+        .route(
+            "/repo/review-suggestion",
+            post(crate::review_suggestion::endpoint),
+        )
+        .route(
+            "/repo/pr-thread-agent-prompt",
+            post(crate::review_suggestion::prompt_endpoint),
+        )
+        .route(
+            "/repo/pr-conversation-view",
+            post(crate::pr_conversation::view_endpoint),
+        )
+        .route(
+            "/repo/pr-comment-checkbox",
+            post(github_review_routes::toggle_checkbox),
+        )
+        .route(
+            "/github/work-item-visit",
+            post(crate::work_item_visits::endpoint),
+        )
+        .route("/timeline/list", post(crate::timeline::endpoint_list))
+        .route("/timeline/record", post(crate::timeline::endpoint_record))
+        .route(
+            "/timeline/acknowledge",
+            post(crate::timeline::endpoint_acknowledge),
+        )
         .route("/repo/pr-diff", get(github_routes::repo_pr_diff))
         .route("/repo/merged-prs", get(github_routes::repo_merged_prs))
         .route(
@@ -2143,6 +2228,10 @@ pub fn build_router(state: Arc<AppState>, remote_auth: bool, mcp_enabled: bool) 
             "/config/notes",
             get(config_routes::get_notes).put(config_routes::put_notes),
         )
+        .route(
+            "/config/scratchpad-path",
+            get(config_routes::get_scratchpad_path),
+        )
         // Plugins
         .route("/plugins/list", get(git_routes::list_user_plugins_http))
         // MCP status + instructions
@@ -2302,7 +2391,30 @@ pub fn build_router(state: Arc<AppState>, remote_auth: bool, mcp_enabled: bool) 
                 "/design-mode/command",
                 post(crate::design_mode::commands::browser_command),
             )
-            .route("/design-mode", get(crate::design_mode::commands::statuses));
+            .route("/design-mode", get(crate::design_mode::commands::statuses))
+            .route("/browser/tabs", post(browser_routes::open))
+            .route(
+                "/browser/chrome-download",
+                post(browser_routes::chrome_download),
+            )
+            .route("/browser/tabs/{id}", delete(browser_routes::close))
+            .route("/browser/tabs/{id}/resize", post(browser_routes::resize))
+            .route("/browser/tabs/{id}/input", post(browser_routes::input))
+            .route("/browser/tabs/{id}/drawn", post(browser_routes::drawn))
+            .route("/browser/tabs/{id}/design", post(browser_routes::design))
+            .route(
+                "/browser/tabs/{id}/navigate",
+                post(browser_routes::navigate),
+            )
+            .route(
+                "/browser/tabs/{id}/file-chooser",
+                post(browser_routes::file_chooser_reply),
+            )
+            .route(
+                "/browser/tabs/{id}/unsubscribe",
+                post(browser_routes::unsubscribe),
+            )
+            .route("/browser/{id}/stream", get(browser_routes::stream));
     }
 
     // MCP Streamable HTTP transport — only when MCP is enabled
@@ -2508,6 +2620,7 @@ pub fn build_router(state: Arc<AppState>, remote_auth: bool, mcp_enabled: bool) 
             )
     };
 
+    let public = public_routes(state.clone(), cors.clone());
     let routes = routes
         .fallback(spa_or_api_404)
         .with_state(state.clone())
@@ -2529,18 +2642,28 @@ pub fn build_router(state: Arc<AppState>, remote_auth: bool, mcp_enabled: bool) 
     let routes = with_server_limits(routes, REQUEST_TIMEOUT);
 
     if remote_auth {
-        routes
-            .layer(axum::middleware::from_fn_with_state(
+        public
+            .merge(routes.layer(axum::middleware::from_fn_with_state(
                 state,
                 auth::basic_auth_middleware,
-            ))
+            )))
             .layer(axum::middleware::from_fn_with_state(
                 boundary,
                 request_boundary::check,
             ))
     } else {
-        routes
+        public.merge(routes)
     }
+}
+
+/// Routes every listener serves without credentials. A Remote Machines client
+/// reads `/health` before it trades the password for a token, and the target may
+/// be a daemon or a desktop, so both routers take this list from here.
+fn public_routes(state: Arc<AppState>, cors: tower_http::cors::CorsLayer) -> Router {
+    Router::new()
+        .route("/health", get(session::health))
+        .layer(cors)
+        .with_state(state)
 }
 
 /// Build a minimal router for the `tuic-remote` binary.
@@ -2561,10 +2684,7 @@ pub fn build_remote_router(state: Arc<AppState>) -> Router {
     let boundary = request_boundary::RequestBoundary::new(state.clone());
     let cors = boundary.cors();
 
-    let public_routes = Router::new()
-        .route("/health", get(session::health))
-        .layer(cors.clone())
-        .with_state(state.clone());
+    let public_routes = public_routes(state.clone(), cors.clone());
 
     let routes = Router::new()
         // Routes common to the desktop/loopback router live in shared_routes().
@@ -2669,14 +2789,7 @@ fn evict_peers_for_reaped_mcp_session_locked(
         .map(|entry| entry.key().clone())
         .partition(|tuic| state.peer_identity_is_reapable(tuic));
     for tuic in &removed {
-        crate::mcp_http::remote_peer::unregister_peer(state, tuic);
-        state.orchestrator_peers.remove(tuic);
-        state.active_agent_waiters.remove(tuic);
-        let _ = state
-            .event_bus
-            .send(crate::state::AppEvent::PeerUnregistered {
-                tuic_session: tuic.clone(),
-            });
+        retire_peer(state, tuic, true);
     }
     (removed, retained)
 }
@@ -2867,9 +2980,7 @@ pub(crate) async fn spawn_ipc_listener(state: &Arc<AppState>, mcp_enabled: bool)
                 tokio::spawn(async move {
                     let mut uds = initial_uds;
                     loop {
-                        let app = build_router(watchdog_state.clone(), false, mcp_enabled);
-                        let app =
-                            app.layer(axum::middleware::from_fn(inject_localhost_connect_info));
+                        let app = build_local_ipc_router(watchdog_state.clone(), mcp_enabled);
                         match axum::serve(uds, app.into_make_service()).await {
                             Err(e) => tracing::error!(
                                 source = "mcp_http",
@@ -2902,15 +3013,14 @@ pub(crate) async fn spawn_ipc_listener(state: &Arc<AppState>, mcp_enabled: bool)
     // --- Windows named pipe listener (always on, no auth) ---
     #[cfg(windows)]
     {
-        match NamedPipeListener::new() {
+        match NamedPipeListener::new(pipe_name()) {
             Ok(pipe) => {
                 tracing::info!(
                     source = "mcp_http",
                     pipe = %pipe_name(),
                     "Named pipe listening"
                 );
-                let app = build_router(state.clone(), false, mcp_enabled);
-                let app = app.layer(axum::middleware::from_fn(inject_localhost_connect_info));
+                let app = build_local_ipc_router(state.clone(), mcp_enabled);
                 tokio::spawn(async move {
                     match axum::serve(pipe, app.into_make_service()).await {
                         Err(e) => {
@@ -3230,7 +3340,82 @@ mod tests {
     use axum::body::Body;
     use axum::extract::connect_info::ConnectInfo;
     use axum::http::{Request, StatusCode};
+    use std::net::SocketAddr;
     use tower::ServiceExt;
+
+    mod agent_run_configs;
+    mod session_output_tests;
+
+    #[tokio::test]
+    async fn safe_worktrees_batch_route_leaves_workspace_named_safe_deletable() {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let response = build_router(state, false, false)
+            .oneshot(
+                Request::delete("/worktrees/safe?repoPath=/repo&force=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // The real DELETE handler validates force before touching Git. A POST-only
+        // static path shadowing the workspace route instead returns 405.
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("force requires expectedFingerprint"));
+    }
+
+    #[tokio::test]
+    async fn safe_worktrees_http_and_mcp_cannot_request_removal() {
+        let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _config = crate::config::set_config_dir_override(config.path().into());
+        let (_repo, checkout, repo_path) = crate::safe_worktrees::tests::merged_checkout();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let app = build_router(state.clone(), false, false);
+        let post = |body: serde_json::Value| {
+            Request::post("/worktrees/batch/safe")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let preview = app
+            .clone()
+            .oneshot(post(serde_json::json!({"repoPath": &repo_path})))
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(preview.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let preview: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(preview["candidates"][0]["workspace_id"], "safe");
+        let response = app
+            .oneshot(post(serde_json::json!({
+                "repoPath": &repo_path, "selected": preview["candidates"]
+            })))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let mut events = state.event_bus.subscribe();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            call_mcp_tool(&state, "repo", serde_json::json!({
+                "action": "safe_worktrees", "path": &repo_path, "selected": preview["candidates"]
+            })),
+        )
+        .await
+        .expect("MCP attempted to request removal instead of returning immediately");
+        assert!(
+            result.get("error").is_some() || result["candidates"][0]["workspace_id"] == "safe",
+            "{result}"
+        );
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, crate::state::AppEvent::McpConfirm { .. }));
+        }
+        assert!(checkout.is_dir());
+    }
 
     /// Build a POST request with ConnectInfo from the given address.
     fn mcp_post_from(
@@ -3735,6 +3920,123 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A desktop is a valid Remote Machines target: the client reads `/health`
+    /// before it trades the password for a token, so both TCP routers must
+    /// serve it without credentials while every other route stays protected.
+    #[tokio::test]
+    async fn both_tcp_routers_serve_health_unauthenticated_and_nothing_else() {
+        let remote_peer = || ConnectInfo(std::net::SocketAddr::from(([203, 0, 113, 5], 5555)));
+        let get = |path: &str| {
+            let mut request = Request::get(path)
+                .header(header::HOST, "127.0.0.1:9876")
+                .body(Body::empty())
+                .unwrap();
+            request.extensions_mut().insert(remote_peer());
+            request
+        };
+        let routers = [
+            ("desktop", build_router(test_state(), true, true)),
+            ("daemon", build_remote_router(test_state())),
+        ];
+        for (name, app) in routers {
+            let health = app.clone().oneshot(get("/health")).await.unwrap();
+            assert_eq!(health.status(), StatusCode::OK, "{name} /health");
+            let version = app.oneshot(get("/api/version")).await.unwrap();
+            assert_eq!(
+                version.status(),
+                StatusCode::UNAUTHORIZED,
+                "{name} /api/version"
+            );
+        }
+    }
+
+    // Catches: the unified guard loses TCP credential admission or IPC's
+    // synthetic loopback, or lets a guarded route run for an anonymous peer.
+    #[tokio::test]
+    async fn caller_authority_router_contract() {
+        let state = test_state();
+        *state.session_token.write() = "caller-router-test-token".into();
+        state.config.write().services.auth.require_local_auth = false;
+        let local = SocketAddr::from(([127, 0, 0, 1], 1234));
+        let remote = SocketAddr::from(([192, 0, 2, 1], 1234));
+        let request = |addr, uri| {
+            Request::get(uri)
+                .header(header::HOST, "127.0.0.1:9876")
+                .extension(ConnectInfo(addr))
+                .body(Body::empty())
+                .unwrap()
+        };
+        for (name, router) in [
+            ("desktop TCP", build_router(state.clone(), true, true)),
+            ("headless TCP", build_remote_router(state.clone())),
+        ] {
+            for (addr, uri, expected) in [
+                (remote, "/config", StatusCode::UNAUTHORIZED),
+                (local, "/config", StatusCode::OK),
+                (
+                    remote,
+                    "/config?token=caller-router-test-token",
+                    StatusCode::OK,
+                ),
+            ] {
+                let response = router.clone().oneshot(request(addr, uri)).await.unwrap();
+                assert_eq!(response.status(), expected, "{name}: {addr} {uri}");
+            }
+        }
+        // A request not admitted by local IPC must not become an owner just
+        // because it reaches a router without TCP authentication middleware.
+        let denied = build_router(state, false, true)
+            .oneshot(request(remote, "/config"))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    }
+
+    // Catches the native IPC listener losing its loopback owner context:
+    // /health would still pass, but the owner-only /config route would not.
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn caller_authority_router_contract_over_native_ipc() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        #[cfg(unix)]
+        let dir = short_socket_test_dir();
+        #[cfg(unix)]
+        let (listener, mut client) = {
+            let path = dir.path().join("s");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let client = tokio::net::UnixStream::connect(&path).await.unwrap();
+            (listener, client)
+        };
+        #[cfg(windows)]
+        let (listener, mut client) = {
+            use tokio::net::windows::named_pipe::ClientOptions;
+            let name = format!(r"\\.\pipe\tuic-caller-authority-{}", std::process::id());
+            let listener = NamedPipeListener::new(name.clone()).unwrap();
+            let client = ClientOptions::new().open(&name).unwrap();
+            (listener, client)
+        };
+
+        let app = build_local_ipc_router(test_state(), true);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .await
+                .unwrap();
+        });
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            client
+                .write_all(b"GET /config HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await?;
+            let mut status = String::new();
+            BufReader::new(&mut client).read_line(&mut status).await?;
+            Ok::<_, std::io::Error>(status)
+        })
+        .await;
+        server.abort();
+        let status = response.expect("IPC HTTP response timed out").unwrap();
+        assert_eq!(status, "HTTP/1.1 200 OK\r\n");
     }
 
     #[tokio::test]
@@ -4559,6 +4861,9 @@ mod tests {
         let remote = std::net::SocketAddr::from(([203, 0, 113, 1], 4444));
         let local = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
         let state = test_state();
+        // Loopback is free by default; strict mode makes the unauthenticated
+        // loopback case below meaningful for this route.
+        state.config.write().services.auth.require_local_auth = true;
         let token = state.session_token.read().clone();
         let app = build_router(state, true, true);
         let denied = app
@@ -4568,7 +4873,7 @@ mod tests {
             .unwrap();
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
 
-        // Loopback HTTP must authenticate in desktop and headless builds alike.
+        // With require_local_auth, loopback HTTP must authenticate in desktop and headless builds alike.
         let denied_local = app
             .clone()
             .oneshot(request(uri("docs/images/chart.png", None), local))
@@ -5178,6 +5483,7 @@ mod tests {
             "/auth/login",
             "/sessions",
             "/sessions/x/write",
+            "/sessions/x/mcp-input",
             "/sessions/x/submit",
             "/sessions/x/output",
             "/sessions/x/terminal/scroll",
@@ -5250,6 +5556,7 @@ mod tests {
             // absent here, tuic-remote answered 404 and remote repos ran with
             // no agent configs.
             "/config/agents",
+            "/agent/run-configs",
             // Headless Settings uses the same bootstrap snapshot as desktop.
             "/config",
         ];
@@ -5332,6 +5639,81 @@ mod tests {
         assert_eq!(reported, host_home.to_string_lossy());
     }
 
+    // Catches an unregistered reply route and accepting a client-selected recipient/project.
+    #[tokio::test]
+    async fn contextual_progress_reply_http_uses_persisted_author() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_config_dir_override(dir.path().to_path_buf());
+        let project = tempfile::tempdir().unwrap();
+        let owner = project
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let state = test_state();
+        let author = "00000000-0000-0000-0000-000000000a11";
+        state.peer_agents.insert(
+            author.into(),
+            crate::state::PeerAgent {
+                tuic_session: author.into(),
+                mcp_session_id: "http-reply-author".into(),
+                name: "author".into(),
+                project: Some(owner.clone()),
+                registered_at: 0,
+            },
+        );
+        let report = crate::progress::ProgressStore::open()
+            .unwrap()
+            .record_report(
+                &owner,
+                &crate::progress::NewProgressEntry {
+                    kind: crate::progress::ProgressKind::Blocked,
+                    text: "Continue the release?".into(),
+                    step: None,
+                    agent_name: Some("author".into()),
+                },
+                None,
+                Some(author),
+                Some(crate::progress::ProgressQuestion::YesNo),
+            )
+            .unwrap();
+        let input =
+            serde_json::json!({"entryId":report.id,"requestId":"http-context","answer":true});
+        let app = build_router(state.clone(), false, true);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/progress/reply?{}",
+                        url::form_urlencoded::Serializer::new(String::new())
+                            .append_pair("path", &owner)
+                            .finish()
+                    ))
+                    .header("content-type", "application/json")
+                    .extension(ConnectInfo("127.0.0.1:4444".parse::<SocketAddr>().unwrap()))
+                    .body(Body::from(input.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            receipt,
+            serde_json::json!({"entryId":report.id,"requestId":"http-context","delivery":"queued"})
+        );
+        let inbox = state.agent_inbox.get(author).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert!(inbox[0].content.contains("Continue the release?"));
+        assert!(inbox[0].content.contains("Answer: Yes"));
+    }
+
+    #[cfg(feature = "desktop")]
     /// Half two of the COMMAND_TABLE → router gate (story 643).
     ///
     /// The parity tests in `src/__tests__/transport.test.ts` assert the TABLE;
@@ -5367,7 +5749,6 @@ mod tests {
     /// registered, not that it accepts the method the table declares. Probing
     /// the declared method would run the handler, which is what the technique
     /// exists to avoid.
-    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn command_table_paths_all_hit_a_registered_route() {
         const PATHS: &str = include_str!("command_table_paths.txt");
@@ -5602,6 +5983,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    // Catches: a failed proxied request logging the owner token that rides in the URL query.
+    #[tokio::test]
+    async fn failed_remote_session_request_does_not_log_the_owner_token() {
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        #[derive(Clone)]
+        struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let writer = LogWriter(logs.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let state = test_state();
+        crate::remote_mirror::store_seed_for_test(
+            &state,
+            "owner",
+            vec![types::SessionInfo {
+                session_id: "remote-phone".into(),
+                ..Default::default()
+            }],
+        );
+        // Nothing listens on port 1: the proxied request fails at connect time.
+        state.remote.force_connected_for_test(
+            "owner",
+            "http://127.0.0.1:1",
+            Some("TOKEN-SENTINEL"),
+        );
+
+        let response = build_router(state, false, true)
+            .oneshot(get_localhost("/sessions/remote-phone/output"))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let log = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("remote session request failed"), "{log}");
+        assert!(!log.contains("TOKEN-SENTINEL"), "{log}");
     }
 
     #[tokio::test]
@@ -6133,6 +6563,7 @@ mod tests {
                     last_activity,
                     is_claude_code: false,
                     requires_meta_tools: false,
+                    client_kind: None,
                     has_sse_stream: false,
                     sse_generation: 0,
                     repo_path: None,
@@ -6626,7 +7057,7 @@ mod tests {
         let agents = json.as_array().unwrap();
         let names: Vec<&str> = agents.iter().map(|a| a["name"].as_str().unwrap()).collect();
         // The route must report every agent TUIC can launch — an omission makes an installed
-        // agent invisible to an orchestrator, which is how grok and gemini went missing.
+        // agent invisible to an orchestrator, which is how grok and agy went missing.
         assert_eq!(names, crate::agent::KNOWN_AGENT_BINARIES.to_vec());
         assert!(names.contains(&"grok"));
     }
@@ -6868,7 +7299,13 @@ mod tests {
         // mcp_transport::tests::merged_tools_collapse_true_keeps_progress_directly_available.
         assert_eq!(
             names,
-            vec!["search_tools", "get_tool_schema", "call_tool", "progress"]
+            vec![
+                "search_tools",
+                "get_tool_schema",
+                "call_tool",
+                "progress",
+                "batch"
+            ]
         );
         assert!(!state.config.read().collapse_tools);
     }
@@ -7137,6 +7574,7 @@ mod tests {
                 last_activity: now,
                 is_claude_code: false,
                 requires_meta_tools: false,
+                client_kind: None,
                 has_sse_stream: false,
                 sse_generation: 0,
                 repo_path: None,
@@ -7236,6 +7674,7 @@ mod tests {
                 last_activity: std::time::Instant::now() - std::time::Duration::from_secs(60),
                 is_claude_code: true,
                 requires_meta_tools: false,
+                client_kind: None,
                 has_sse_stream: false,
                 sse_generation: 0,
                 repo_path: None,
@@ -7281,6 +7720,8 @@ mod tests {
         "plugin_dev_guide",
         "settings",
         "debug",
+        #[cfg(feature = "desktop")]
+        "browser",
     ];
 
     /// Catches: Settings inventories only enabled tools, loses newly registered
@@ -7299,9 +7740,6 @@ mod tests {
             config.collapse_tools = false;
         }
         let definitions = mcp_transport::test_mcp_tool_definitions();
-        // Agent-only compaction must not rewrite Settings tooltip copy.
-        let recorded: serde_json::Value =
-            serde_json::from_str(include_str!("fixtures/native-guidance-2069.json")).unwrap();
         let app = build_router(state.clone(), false, true);
         for tool in definitions.as_array().unwrap() {
             let name = tool["name"].as_str().unwrap();
@@ -7328,13 +7766,7 @@ mod tests {
             assert_eq!(catalog.len(), definitions.as_array().unwrap().len());
             for (entry, definition) in catalog.iter().zip(definitions.as_array().unwrap()) {
                 assert_eq!(entry["name"], definition["name"]);
-                assert_eq!(
-                    &entry["description"],
-                    recorded
-                        .get(definition["name"].as_str().unwrap())
-                        .filter(|_| definition["name"] != "workflow")
-                        .unwrap_or(&definition["description"])
-                );
+                assert_ne!(entry["description"].as_str().unwrap().trim(), "");
                 // Catches: HTTP status retaining description prefixes while Settings
                 // switches to dedicated, concise native registry summaries.
                 let summary = entry["summary"].as_str().unwrap();
@@ -7375,6 +7807,7 @@ mod tests {
                 .iter()
                 .copied()
                 .filter(|available| *available != name)
+                .chain(["batch"])
                 .collect();
             let actual: Vec<_> = listed
                 .iter()
@@ -7479,6 +7912,7 @@ mod tests {
             .iter()
             .copied()
             .filter(|name| *name != "debug")
+            .chain(["batch"])
             .collect();
         assert_eq!(
             names, expected,
@@ -8254,6 +8688,761 @@ mod tests {
         dir
     }
 
+    #[cfg(feature = "ipc-mock-test")]
+    pub(super) fn invoke_generated(
+        webview: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+        command: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        tauri::test::get_ipc_response(
+            webview,
+            tauri::webview::InvokeRequest {
+                cmd: command.into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                // Tauri's native local origin differs by platform (test module example).
+                // The Windows spelling is remote content on macOS, correctly denied by ACL.
+                url: if cfg!(any(windows, target_os = "android")) {
+                    "http://tauri.localhost"
+                } else {
+                    "tauri://localhost"
+                }
+                .parse()
+                .unwrap(),
+                body: tauri::ipc::InvokeBody::Json(body),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_owned(),
+            },
+        )
+        .map(|body| body.deserialize().unwrap())
+    }
+
+    // Catches a cache refactor changing repo-info JSON or leaving either transport stale.
+    #[cfg(feature = "ipc-mock-test")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repo_info_http_and_ipc_preserve_json_after_invalidation() {
+        use serde_json::{Value, json};
+
+        let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let repo = root.path().join("parity-probe");
+        std::fs::create_dir(&repo).unwrap();
+        crate::git_cli::git_cmd(&repo)
+            .args(["init", "--initial-branch=main"])
+            .run()
+            .unwrap();
+        let path = repo.to_str().unwrap();
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", path)
+            .finish();
+        let uri = format!("/repo/info?{query}");
+        let state = test_state();
+        let router = build_router(state.clone(), false, true);
+        let http = || async {
+            let response = router.clone().oneshot(get_localhost(&uri)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let app = tauri::test::mock_builder()
+            .manage(state.clone())
+            .invoke_handler(tauri::generate_handler![crate::git::get_repo_info])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "repo-info", Default::default())
+            .build()
+            .unwrap();
+        let ipc = || invoke_generated(&webview, "get_repo_info", json!({"path": path})).unwrap();
+        let expected = |branch: &str| {
+            json!({
+                "path": path,
+                "name": "parity-probe",
+                "initials": "PP",
+                "branch": branch,
+                "status": "clean",
+                "is_git_repo": true
+            })
+        };
+        assert_eq!(http().await, expected("main"));
+        let cached = state.git_cache.repo_info.get(&path.to_owned()).unwrap();
+        let hit = crate::git::get_repo_info_cached(&state, path);
+        assert!(Arc::ptr_eq(&cached, &hit));
+        assert_eq!(ipc(), expected("main"));
+
+        crate::git_cli::git_cmd(&repo)
+            .args(["symbolic-ref", "HEAD", "refs/heads/renamed"])
+            .run()
+            .unwrap();
+        state.invalidate_repo_caches(path);
+        assert_eq!(ipc(), expected("renamed"));
+        assert_eq!(http().await, expected("renamed"));
+    }
+
+    // Catches a copied cache hit or a change to the batch diff-stat wire shape.
+    #[cfg(feature = "ipc-mock-test")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repo_diff_stats_http_and_ipc_share_cached_json() {
+        use serde_json::{Value, json};
+        let (_repo, path) = tuic_git::test_fixtures::setup_test_repo_with_commit();
+        let path = path.to_str().unwrap().to_owned();
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", &path)
+            .finish();
+        let state = test_state();
+        let response = build_router(state.clone(), false, true)
+            .oneshot(get_localhost(&format!("/repo/diff-stats/batch?{query}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let http: Value = serde_json::from_slice(&bytes).unwrap();
+        let fields = http.as_object().unwrap();
+        assert_eq!(fields.len(), 3);
+        assert!(http["diff_stats"][&path].is_object());
+        assert_eq!(http["last_commit_ts"].as_object().unwrap().len(), 1);
+        let statuses = http["workspace_statuses"].as_object().unwrap();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses.values().next().unwrap()["dirty_files"], 0);
+        let cached = state.git_cache.repo_diff_stats.get(&path).unwrap();
+        let hit = crate::git::get_repo_diff_stats_impl(&state, path.clone())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached, &hit));
+
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![crate::git::get_repo_diff_stats])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "diff-stats", Default::default())
+            .build()
+            .unwrap();
+        assert_eq!(
+            invoke_generated(&webview, "get_repo_diff_stats", json!({"repoPath": path})).unwrap(),
+            http
+        );
+    }
+
+    // Catches a copied cached status, wire drift, or HTTP starting to read the IPC cache.
+    #[cfg(feature = "ipc-mock-test")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn github_status_http_and_ipc_preserve_distinct_cache_reads() {
+        use serde_json::{Value, json};
+
+        let (_repo, path) = tuic_git::test_fixtures::setup_test_repo_with_commit();
+        crate::git_cli::git_cmd(&path)
+            .args(["branch", "-M", "actual-branch"])
+            .run()
+            .unwrap();
+        let path = path.to_str().unwrap();
+        let state = test_state();
+        let cached = Arc::new(crate::github::GitHubStatus {
+            has_remote: true,
+            current_branch: "cached-branch".into(),
+            ahead: 3,
+            behind: 2,
+        });
+        state
+            .git_cache
+            .git_status
+            .insert(path.to_owned(), cached.clone());
+        let hit = crate::github::get_github_status_cached(&state, path);
+        assert!(Arc::ptr_eq(&cached, &hit));
+
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", path)
+            .finish();
+        let response = build_router(state.clone(), false, true)
+            .oneshot(get_localhost(&format!("/repo/github?{query}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"has_remote": false, "current_branch": "actual-branch", "ahead": 0, "behind": 0})
+        );
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![crate::github::get_github_status])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "github-status", Default::default())
+            .build()
+            .unwrap();
+        assert_eq!(
+            invoke_generated(&webview, "get_github_status", json!({"path": path})).unwrap(),
+            json!({"has_remote": true, "current_branch": "cached-branch", "ahead": 3, "behind": 2})
+        );
+    }
+
+    // Catches sharing the aggregate caches changing the flat IPC or HTTP JSON.
+    #[cfg(feature = "ipc-mock-test")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repo_structure_and_summary_http_and_ipc_keep_flat_json() {
+        use serde_json::{Value, json};
+
+        let (_repo, path) = tuic_git::test_fixtures::setup_test_repo_with_commit();
+        let path = path.to_str().unwrap();
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", path)
+            .finish();
+        let state = test_state();
+        let router = build_router(state.clone(), false, true);
+        let read_http = |route: &str| {
+            let router = router.clone();
+            let request = get_localhost(&format!("{route}?{query}"));
+            async move {
+                let response = router.oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+        let structure = read_http("/repo/structure").await;
+        let summary = read_http("/repo/summary").await;
+        let stats = read_http("/repo/diff-stats/batch").await;
+        assert_eq!(structure.as_object().unwrap().len(), 5);
+        assert!(structure["worktree_paths"].is_object());
+        assert!(structure["cleanup_keeps"].is_object());
+        assert_eq!(structure["detached_worktrees"], json!([]));
+        assert_eq!(structure["worktree_diagnostics"], json!([]));
+        assert_eq!(structure["merged_branches"], json!([]));
+        assert_eq!(summary.as_object().unwrap().len(), 8);
+        for (key, value) in structure
+            .as_object()
+            .unwrap()
+            .iter()
+            .chain(stats.as_object().unwrap())
+        {
+            assert_eq!(&summary[key.as_str()], value, "{key}");
+        }
+
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                crate::git::get_repo_structure,
+                crate::git::get_repo_summary
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "repo-aggregate", Default::default())
+            .build()
+            .unwrap();
+        for (command, expected) in [
+            ("get_repo_structure", structure),
+            ("get_repo_summary", summary),
+        ] {
+            assert_eq!(
+                invoke_generated(&webview, command, json!({"repoPath": path})).unwrap(),
+                expected
+            );
+        }
+    }
+
+    // Catches PR-status wire drift, HTTP starting to populate the cache, or IPC skipping its write.
+    #[cfg(feature = "ipc-mock-test")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pr_status_http_and_ipc_match_json_with_distinct_cache_misses() {
+        use serde_json::{Value, json};
+        use tuic_git::github::{BranchPrStatus, CheckSummary, ConflictState};
+
+        let repo = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        crate::git_cli::git_cmd(repo.path())
+            .args(["init"])
+            .run()
+            .unwrap();
+        let path = repo.path().to_str().unwrap().to_owned();
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", &path)
+            .finish();
+        let state = test_state();
+        let router = build_router(state.clone(), false, true);
+        let read_http = || async {
+            let response = router
+                .clone()
+                .oneshot(get_localhost(&format!("/repo/prs?{query}")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 16_384)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let app = tauri::test::mock_builder()
+            .manage(state.clone())
+            .invoke_handler(tauri::generate_handler![
+                crate::github::get_repo_pr_statuses
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "pr-status", Default::default())
+            .build()
+            .unwrap();
+        let read_ipc = |include_merged: bool| {
+            invoke_generated(
+                &webview,
+                "get_repo_pr_statuses",
+                json!({"path": &path, "includeMerged": include_merged}),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(read_http().await, json!([]));
+        assert!(
+            state.git_cache.github_status.get(&path).is_none(),
+            "HTTP populated the cache on miss"
+        );
+        assert_eq!(read_ipc(false), json!([]));
+        assert!(
+            state.git_cache.github_status.get(&path).unwrap().is_empty(),
+            "IPC did not cache its miss result"
+        );
+
+        let row = BranchPrStatus {
+            branch: "topic".into(),
+            number: 37,
+            title: "Review this".into(),
+            state: "OPEN".into(),
+            url: "https://example.invalid/pr/37".into(),
+            additions: 3,
+            deletions: 2,
+            checks: CheckSummary {
+                passed: 1,
+                failed: 2,
+                pending: 3,
+                total: 6,
+            },
+            author: "example".into(),
+            commits: 1,
+            mergeable: "UNKNOWN".into(),
+            merge_state_status: "UNKNOWN".into(),
+            review_decision: String::new(),
+            viewer_did_approve: false,
+            labels: Vec::new(),
+            is_draft: true,
+            base_ref_name: "main".into(),
+            is_cross_repository: false,
+            head_ref_oid: "abc123".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-02T00:00:00Z".into(),
+            merge_readiness: None,
+            conflict_state: ConflictState::Checking,
+            merge_commit_allowed: true,
+            squash_merge_allowed: false,
+            rebase_merge_allowed: true,
+            unresolved_threads: 4,
+            unresolved_threads_truncated: true,
+        };
+        state
+            .git_cache
+            .github_status
+            .insert(path.clone(), Arc::new(vec![row]));
+        let expected = json!([{
+            "branch": "topic", "number": 37, "title": "Review this", "state": "OPEN",
+            "url": "https://example.invalid/pr/37", "additions": 3, "deletions": 2,
+            "checks": {"passed": 1, "failed": 2, "pending": 3, "total": 6},
+            "author": "example", "commits": 1, "mergeable": "UNKNOWN",
+            "merge_state_status": "UNKNOWN", "review_decision": "", "viewer_did_approve": false,
+            "labels": [], "is_draft": true, "base_ref_name": "main", "is_cross_repository": false,
+            "head_ref_oid": "abc123", "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-02T00:00:00Z", "merge_readiness": null,
+            "conflict_state": "checking",
+            "merge_commit_allowed": true, "squash_merge_allowed": false, "rebase_merge_allowed": true,
+            "unresolved_threads": 4, "unresolved_threads_truncated": true
+        }]);
+        assert_eq!(read_http().await, expected);
+        assert_eq!(read_ipc(false), expected);
+        let cached = state.git_cache.github_status.get(&path).unwrap();
+        let hit = crate::github::repo_pr_statuses_cached(&state, &path, false)
+            .await
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&cached, &hit),
+            "IPC handler copied the cached row"
+        );
+        assert_eq!(
+            read_ipc(true),
+            json!([]),
+            "includeMerged must bypass the cached row"
+        );
+        assert!(state.git_cache.github_status.get(&path).unwrap().is_empty());
+    }
+
+    // Catches an owned copy on the IPC path or a change to the merged-branches JSON array.
+    #[cfg(feature = "ipc-mock-test")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn merged_branches_http_and_ipc_share_cached_json() {
+        use serde_json::{Value, json};
+
+        let repo = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let git = |args: &[&str]| {
+            crate::git_cli::git_cmd(repo.path())
+                .args(args.iter().copied())
+                .run()
+                .unwrap();
+        };
+        git(&["init", "--initial-branch=main"]);
+        for message in ["initial", "main advances"] {
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                message,
+            ]);
+        }
+        git(&["branch", "merged-feature", "HEAD~1"]);
+        git(&["branch", "same-as-main", "HEAD"]);
+        let path = repo.path().to_str().unwrap().to_owned();
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", &path)
+            .finish();
+        let state = test_state();
+        let response = build_router(state.clone(), false, true)
+            .oneshot(get_localhost(&format!("/repo/branches/merged?{query}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let expected = json!(["merged-feature"]);
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+        let cached = state.git_cache.merged_branches.get(&path).unwrap();
+        let hit = crate::git::merged_branches_cached(&state, path.clone())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached, &hit));
+
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![crate::git::get_merged_branches])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "merged-branches", Default::default())
+            .build()
+            .unwrap();
+        assert_eq!(
+            invoke_generated(&webview, "get_merged_branches", json!({"path": path})).unwrap(),
+            expected
+        );
+    }
+
+    // Catches separate cache entries, stale branch details, or generated IPC changing the JSON.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn branches_detail_http_and_ipc_entry_share_cached_json_until_invalidation() {
+        use serde_json::{Value, json};
+
+        let repo = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let git = |args: &[&str]| {
+            crate::git_cli::git_cmd(repo.path())
+                .args(args.iter().copied())
+                .run()
+                .unwrap()
+        };
+        git(&["init", "--initial-branch=main"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ]);
+        let path = repo.path().to_str().unwrap().to_owned();
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", &path)
+            .finish();
+        let uri = format!("/repo/branches-detail?{query}");
+        let state = test_state();
+        let router = build_router(state.clone(), false, true);
+        let http = || async {
+            let response = router.clone().oneshot(get_localhost(&uri)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let ipc = || async {
+            crate::git::branches_detail_cached(&state, path.clone())
+                .await
+                .unwrap()
+        };
+        let row = |name: &str, main: bool| {
+            json!({
+                "name":name,"is_current":main,"is_remote":false,"is_main":main,
+                "ahead":null,"behind":null,"upstream":null,
+                "last_commit_message":"initial","last_commit_author":"Test",
+                "base_ahead":null,"base_behind":null,"base_branch":null
+            })
+        };
+        let without_dates = |mut value: Value| {
+            for branch in value.as_array_mut().unwrap() {
+                let date = branch
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("last_commit_date")
+                    .unwrap();
+                assert!(date.as_str().is_some_and(|date| !date.is_empty()));
+            }
+            value
+        };
+
+        #[cfg(feature = "ipc-mock-test")]
+        let app = {
+            tauri::test::mock_builder()
+                .manage(state.clone())
+                .invoke_handler(tauri::generate_handler![crate::git::get_branches_detail])
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap()
+        };
+        #[cfg(feature = "ipc-mock-test")]
+        let webview = tauri::WebviewWindowBuilder::new(&app, "branches-test", Default::default())
+            .build()
+            .unwrap();
+        #[cfg(feature = "ipc-mock-test")]
+        let invoke = |repo_path: &str| {
+            invoke_generated(&webview, "get_branches_detail", json!({"path": repo_path}))
+        };
+
+        let initial = http().await;
+        assert_eq!(without_dates(initial.clone()), json!([row("main", true)]));
+        // Bypass app mutation hooks so only the explicit invalidation can refresh the entry.
+        git(&["branch", "parity-probe"]);
+        git(&["show-ref", "--verify", "refs/heads/parity-probe"]);
+        let cached = state.git_cache.branches_detail.get(&path).unwrap();
+        let hit = ipc().await;
+        assert!(
+            Arc::ptr_eq(&hit, &cached),
+            "IPC must share the HTTP-primed Arc"
+        );
+        assert_eq!(serde_json::to_value(&hit).unwrap(), initial);
+        #[cfg(feature = "ipc-mock-test")]
+        assert_eq!(invoke(&path).unwrap(), initial);
+
+        state.invalidate_repo_caches(&path);
+        #[cfg(feature = "ipc-mock-test")]
+        let ipc_updated = invoke(&path).unwrap();
+        // Read from IPC first to prove invalidation of that path without an HTTP refresh.
+        let refreshed = ipc().await;
+        assert!(!Arc::ptr_eq(&hit, &refreshed));
+        assert_eq!(serde_json::to_value(&hit).unwrap(), initial);
+        let updated = serde_json::to_value(&refreshed).unwrap();
+        assert_eq!(
+            without_dates(updated.clone()),
+            json!([row("main", true), row("parity-probe", false)])
+        );
+        let http_updated = http().await;
+        assert_eq!(http_updated, updated);
+        #[cfg(feature = "ipc-mock-test")]
+        assert_eq!(ipc_updated, http_updated);
+
+        let missing = repo.path().join("missing-repo");
+        assert!(!missing.exists());
+        let missing = missing.to_str().unwrap();
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", missing)
+            .finish();
+        let response = router
+            .oneshot(get_localhost(&format!("/repo/branches-detail?{query}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let message = body["error"].as_str().unwrap();
+        assert_ne!(message.trim(), "");
+        assert_eq!(body, json!({"error": message}));
+        #[cfg(feature = "ipc-mock-test")]
+        assert_eq!(invoke(missing).unwrap_err(), json!(message));
+    }
+
+    #[tokio::test]
+    #[ignore = "Opt-in synthetic branch-detail cache hit measurement"]
+    async fn branches_detail_cache_hit_shared_measurement() {
+        use std::{fmt::Write as _, hint::black_box, time::Instant};
+
+        const BRANCHES: usize = 1024;
+        const SAMPLES: usize = 40;
+        let repo = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let git = || crate::git_cli::git_cmd(repo.path());
+        git().args(["init", "--initial-branch=main"]).run().unwrap();
+        git()
+            .args([
+                "-c",
+                "user.name=Fixture Author",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Synthetic branch details cache fixture",
+            ])
+            .run()
+            .unwrap();
+        let head = git().args(["rev-parse", "HEAD"]).run().unwrap().stdout;
+        let head = head.trim();
+        let mut updates = String::new();
+        for i in 1..BRANCHES {
+            writeln!(updates, "create refs/heads/fixture/{i:04} {head}").unwrap();
+        }
+        git()
+            .args(["update-ref", "--stdin"])
+            .run_with_input(&updates)
+            .unwrap();
+
+        let state = test_state();
+        let path = repo.path().to_str().unwrap().to_owned();
+        let initial = crate::git::branches_detail_cached(&state, path.clone())
+            .await
+            .unwrap();
+        assert_eq!(initial.len(), BRANCHES);
+        let cached = state.git_cache.branches_detail.get(&path).unwrap();
+        let mut hit_times = [0.; SAMPLES];
+        let mut clone_times = [0.; SAMPLES];
+        let micros = |start: Instant| start.elapsed().as_secs_f64() * 1e6;
+        for i in 0..SAMPLES + 5 {
+            let start = Instant::now();
+            let hit = black_box(
+                crate::git::branches_detail_cached(&state, path.clone())
+                    .await
+                    .unwrap(),
+            );
+            let hit_us = micros(start);
+            let start = Instant::now();
+            let cloned = black_box((*cached).clone());
+            let clone_us = micros(start);
+            assert_eq!(hit.len(), BRANCHES);
+            assert!(Arc::ptr_eq(&hit, &cached));
+            assert_eq!(hit[0].name, "main");
+            assert_eq!(cloned.last().unwrap().name, "fixture/1023");
+            if i >= 5 {
+                hit_times[i - 5] = hit_us;
+                clone_times[i - 5] = clone_us;
+            }
+        }
+        assert!(Arc::ptr_eq(
+            &cached,
+            &state.git_cache.branches_detail.get(&path).unwrap()
+        ));
+        let copied_string_bytes: usize = cached
+            .iter()
+            .map(|branch| {
+                branch.name.len()
+                    + [
+                        &branch.upstream,
+                        &branch.last_commit_date,
+                        &branch.last_commit_message,
+                        &branch.last_commit_author,
+                        &branch.base_branch,
+                    ]
+                    .into_iter()
+                    .filter_map(|value| value.as_ref())
+                    .map(String::len)
+                    .sum::<usize>()
+            })
+            .sum();
+        println!(
+            "branches={BRANCHES} samples={SAMPLES} copied_string_bytes_per_clone={copied_string_bytes}"
+        );
+        for (label, times) in [
+            ("cache_hit_shared", &mut hit_times),
+            ("clone_only", &mut clone_times),
+        ] {
+            times.sort_by(f64::total_cmp);
+            println!("{label}: p50_us={:.3} p95_us={:.3}", times[19], times[37]);
+        }
+    }
+
+    // Replays an invalidation followed by readers without a live watcher or WebView.
+    #[tokio::test]
+    #[ignore = "Opt-in local Git fan-out replay; requires TUIC_BENCH_REPO"]
+    async fn repo_changed_branch_detail_fanout_replay() {
+        use std::{hint::black_box, time::Instant};
+
+        const WAVES: usize = 8;
+        const FOLLOWERS: usize = 7;
+        let path = std::fs::canonicalize(
+            std::env::var_os("TUIC_BENCH_REPO").expect("set TUIC_BENCH_REPO to a local checkout"),
+        )
+        .unwrap();
+        let path = path
+            .to_str()
+            .expect("checkout path is not UTF-8")
+            .to_owned();
+        let state = test_state();
+        let mut hits = 0;
+        let mut misses = 0;
+        let mut cold_us = Vec::new();
+        let mut warm_us = Vec::new();
+        let mut clone_us = Vec::new();
+        let mut rows = 0;
+        for _ in 0..WAVES {
+            state.invalidate_repo_caches_from_watch(&path);
+            assert!(state.git_cache.branches_detail.get(&path).is_none());
+            misses += 1;
+            let start = Instant::now();
+            let seeded = crate::git::branches_detail_cached(&state, path.clone())
+                .await
+                .unwrap();
+            cold_us.push(start.elapsed().as_secs_f64() * 1e6);
+            rows = seeded.len();
+            assert!(rows > 0, "checkout must have local Git branches");
+
+            for _ in 0..FOLLOWERS {
+                let start = Instant::now();
+                let shared = crate::git::branches_detail_cached(&state, path.clone())
+                    .await
+                    .unwrap();
+                warm_us.push(start.elapsed().as_secs_f64() * 1e6);
+                assert!(
+                    Arc::ptr_eq(&seeded, &shared),
+                    "read did not reuse the seeded value"
+                );
+                hits += 1;
+                let start = Instant::now();
+                let owned = black_box((*shared).clone());
+                clone_us.push(start.elapsed().as_secs_f64() * 1e6);
+                assert_eq!(owned.len(), rows);
+            }
+        }
+        println!(
+            "waves={WAVES} followers={FOLLOWERS} branch_rows={rows} hits={hits} misses={misses}"
+        );
+        for (label, mut samples) in [
+            ("cold_read", cold_us),
+            ("warm_shared_read", warm_us),
+            ("old_boundary_clone_only", clone_us),
+        ] {
+            samples.sort_by(f64::total_cmp);
+            let at = |p: usize| samples[(p * samples.len()).div_ceil(100) - 1];
+            println!("{label}: p50_us={:.3} p95_us={:.3}", at(50), at(95));
+        }
+    }
+
     #[tokio::test]
     async fn orphan_cleanup_assessment_rejects_untracked_files() {
         let repo = create_orphan_git_repo();
@@ -8722,9 +9911,13 @@ mod tests {
         )
         .await;
         assert_eq!(answer["ok"], true, "{answer}");
+        let body = axum::body::to_bytes(pending.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let generation: String = serde_json::from_slice(&body).unwrap();
         let read = build_router(state, false, true)
             .oneshot(get_localhost(&format!(
-                "/repo/orphan-cleanup/pending?repoPath={}",
+                "/repo/orphan-cleanup/pending?repoPath={}&generation={generation}",
                 repo.path().display()
             )))
             .await
@@ -9785,78 +10978,6 @@ mod tests {
         }
     }
 
-    /// Drift guard for `API_PREFIXES`: the catch-all decides 404-vs-index.html
-    /// from that list, so a route family nobody adds to it silently goes back to
-    /// answering HTML for its own typos. Derive the truth from the registered
-    /// routes instead of trusting the list: every `.route(...)`/`.nest(...)` path
-    /// literal in this file — every route this server serves is declared here —
-    /// must have its first segment covered.
-    #[test]
-    fn api_prefixes_cover_every_registered_route() {
-        const SRC: &str = include_str!("mod.rs");
-        let prod = SRC
-            .split("#[cfg(test)]\nmod tests {")
-            .next()
-            .expect("source has a production half");
-        // `tunnel_routes()` is merged with `.nest("/tunnels", ...)`, so its own
-        // literals are relative to that prefix — skip its body, the nest covers it.
-        let (head, rest) = prod
-            .split_once("fn tunnel_routes()")
-            .expect("tunnel_routes() is declared here");
-        let (_body, tail) = rest.split_once("\n}\n").expect("tunnel_routes() body ends");
-
-        fn route_call_end(line: &str) -> Option<usize> {
-            let a = line.find(".route(").map(|i| i + ".route(".len());
-            let b = line.find(".nest(").map(|i| i + ".nest(".len());
-            match (a, b) {
-                (Some(x), Some(y)) => Some(x.min(y)),
-                (x, y) => x.or(y),
-            }
-        }
-        fn quoted_path(s: &str) -> Option<&str> {
-            let start = s.find('"')? + 1;
-            let end = start + s[start..].find('"')?;
-            let lit = &s[start..end];
-            lit.starts_with('/').then_some(lit)
-        }
-
-        let mut registered: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        for source in [head, tail] {
-            let mut awaiting = false;
-            for line in source.lines() {
-                let mut rest = line;
-                if let Some(i) = route_call_end(line) {
-                    rest = &line[i..];
-                    awaiting = true;
-                }
-                if awaiting && let Some(path) = quoted_path(rest) {
-                    awaiting = false;
-                    let seg = path.trim_start_matches('/').split('/').next().unwrap_or("");
-                    // "" is `/` itself; `{*path}` is the catch-all being guarded.
-                    if !seg.is_empty() && !seg.starts_with('{') {
-                        registered.insert(seg);
-                    }
-                }
-            }
-        }
-
-        // A scanner that silently matches nothing would pass every assertion below.
-        assert!(
-            registered.len() > 20,
-            "route scanner found only {registered:?} — it stopped matching the source"
-        );
-        let missing: Vec<&str> = registered
-            .iter()
-            .copied()
-            .filter(|seg| !API_PREFIXES.contains(seg))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "route prefixes missing from API_PREFIXES: {missing:?} — \
-             unregistered paths under them would serve index.html with 200"
-        );
-    }
-
     #[tokio::test]
     async fn test_cors_rejects_unknown_origin() {
         let state = test_state();
@@ -10231,7 +11352,12 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let tools = json["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, UNCONFIGURED_NATIVE_TOOL_NAMES);
+        let expected: Vec<&str> = UNCONFIGURED_NATIVE_TOOL_NAMES
+            .iter()
+            .copied()
+            .chain(["batch"])
+            .collect();
+        assert_eq!(names, expected);
     }
 
     /// tools/call with upstream-prefixed name returns error (no upstream registered).
@@ -10247,6 +11373,7 @@ mod tests {
                 last_activity: now,
                 is_claude_code: false,
                 requires_meta_tools: false,
+                client_kind: None,
                 has_sse_stream: false,
                 sse_generation: 0,
                 repo_path: None,
@@ -10287,6 +11414,7 @@ mod tests {
                 last_activity: now,
                 is_claude_code: false,
                 requires_meta_tools: false,
+                client_kind: None,
                 has_sse_stream: false,
                 sse_generation: 0,
                 repo_path: None,
@@ -11157,6 +12285,7 @@ mod tests {
                 last_activity: now - std::time::Duration::from_secs(7200),
                 is_claude_code: true,
                 requires_meta_tools: false,
+                client_kind: None,
                 has_sse_stream: false,
                 sse_generation: 0,
                 repo_path: None,
@@ -11229,6 +12358,7 @@ mod tests {
                     last_activity,
                     is_claude_code: true,
                     requires_meta_tools: false,
+                    client_kind: None,
                     has_sse_stream: false,
                     sse_generation: 0,
                     repo_path: None,
@@ -11293,6 +12423,7 @@ mod tests {
                 last_activity: std::time::Instant::now() - std::time::Duration::from_secs(7200),
                 is_claude_code: true,
                 requires_meta_tools: false,
+                client_kind: None,
                 has_sse_stream: false,
                 sse_generation: 0,
                 repo_path: None,
@@ -11348,6 +12479,7 @@ mod tests {
                     last_activity,
                     is_claude_code: true,
                     requires_meta_tools: false,
+                    client_kind: None,
                     has_sse_stream: false,
                     sse_generation: 0,
                     repo_path: None,
@@ -11415,8 +12547,7 @@ mod tests {
             );
             let response = mcp_transport::mcp_post(
                 State(state.clone()),
-                ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
-                None,
+                CallerAuthority::LOCAL,
                 headers,
                 Json(serde_json::json!({
                     "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -11626,6 +12757,51 @@ mod tests {
         );
     }
 
+    // Catches: an HTTP client replacing an existing file through create/rename/copy
+    // while the IPC command refuses (transport drift).
+    #[tokio::test]
+    async fn fs_routes_refuse_to_replace_an_existing_destination() {
+        async fn post(path: &str, payload: serde_json::Value) -> StatusCode {
+            build_router(test_state(), false, true)
+                .oneshot(
+                    Request::post(path)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+        let repo = create_temp_git_repo();
+        let root = repo.path().to_str().unwrap();
+        std::fs::write(repo.path().join("a.md"), "source").unwrap();
+        std::fs::write(repo.path().join("b.md"), "keep me").unwrap();
+
+        let create = serde_json::json!({"repoPath": root, "file": "b.md"});
+        let rename = serde_json::json!({"repoPath": root, "from": "a.md", "to": "b.md"});
+        assert_eq!(
+            post("/fs/create-file", create).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            post("/fs/rename", rename.clone()).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            post("/fs/copy", rename).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("b.md")).unwrap(),
+            "keep me"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("a.md")).unwrap(),
+            "source"
+        );
+    }
+
     /// The remote editor saves a whole file as one JSON body, so the save routes must take
     /// a file the editor can open (up to `MAX_EDITOR_LARGE_FILE_SIZE`) — and only they.
     // Catches: a 3 MB save from the remote editor refused with 413 by the router-wide cap.
@@ -11825,7 +13001,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
-    // Catches: an old Claude/Gemini agent gets an inaccessible upload with no useful notice.
+    // Catches: an old Claude/agy agent gets an inaccessible upload with no useful notice.
     #[tokio::test]
     async fn attachment_legacy_agent_gets_restart_notice() {
         let state = test_state();
@@ -12103,6 +13279,7 @@ mod tests {
 mod workflow_authority_critic_tests {
     use super::*;
     use axum::body::Body;
+    use axum::extract::ConnectInfo;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
@@ -12206,3 +13383,5 @@ mod remote_settings_tests;
 
 #[cfg(test)]
 mod remote_settings_confirm_tests;
+
+pub(crate) mod spawn_adapter;

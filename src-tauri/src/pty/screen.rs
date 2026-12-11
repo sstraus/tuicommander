@@ -22,20 +22,47 @@ pub(crate) struct ProcessTreeEntry {
 
 #[derive(Default)]
 struct ProcessSnapshotState {
+    /// Token of the enumeration that produced `current`.
     generation: u64,
+    /// Token of the latest enumeration that started, published or still running.
+    begun: u64,
     pub(super) current: Option<Arc<Vec<ProcessTreeEntry>>>,
 }
 
+/// The latest process snapshot, numbered by when its enumeration STARTED.
+///
+/// A probe armed while an enumeration is in flight must not be satisfied by
+/// that snapshot: it may predate what the probe waits to observe. The probe
+/// boundary is the latest started token, and only a later token passes it.
 #[derive(Default)]
 pub(crate) struct ProcessSnapshotCache {
     state: parking_lot::RwLock<ProcessSnapshotState>,
 }
 
 impl ProcessSnapshotCache {
-    pub(super) fn store(&self, snapshot: Option<Vec<ProcessTreeEntry>>) {
+    /// Number an enumeration that is about to start.
+    pub(super) fn begin_enumeration(&self) -> u64 {
         let mut state = self.state.write();
-        state.generation = state.generation.wrapping_add(1);
+        state.begun = state.begun.wrapping_add(1);
+        state.begun
+    }
+
+    /// Publish the result of the enumeration numbered `token`; an older result
+    /// never replaces a newer one.
+    pub(super) fn publish(&self, token: u64, snapshot: Option<Vec<ProcessTreeEntry>>) {
+        let mut state = self.state.write();
+        if token <= state.generation {
+            return;
+        }
+        state.generation = token;
         state.current = snapshot.map(Arc::new);
+    }
+
+    /// Start and publish in one step, for a snapshot that is already in hand.
+    #[cfg(test)]
+    pub(super) fn store(&self, snapshot: Option<Vec<ProcessTreeEntry>>) {
+        let token = self.begin_enumeration();
+        self.publish(token, snapshot);
     }
 
     pub(super) fn load(&self) -> Option<(u64, Arc<Vec<ProcessTreeEntry>>)> {
@@ -43,8 +70,9 @@ impl ProcessSnapshotCache {
         Some((state.generation, Arc::clone(state.current.as_ref()?)))
     }
 
-    fn generation(&self) -> u64 {
-        self.state.read().generation
+    /// Boundary for arming a probe: the latest enumeration that has started.
+    fn latest_started_token(&self) -> u64 {
+        self.state.read().begun
     }
 }
 
@@ -456,11 +484,22 @@ pub(super) fn explicit_busy_is_a_nested_prompt(state: &AppState, session_id: &st
 }
 
 #[cfg(not(windows))]
+pub(super) fn process_tree_snapshot_command() -> std::process::Command {
+    // macOS comm truncates an absolute executable path before its basename.
+    // ucomm retains short helper names even when argv starts in Application Support.
+    let columns = if cfg!(target_os = "macos") {
+        "pid=,ppid=,etime=,ucomm=,args="
+    } else {
+        "pid=,ppid=,etime=,comm=,args="
+    };
+    let mut command = std::process::Command::new("ps");
+    command.args(["-ww", "-axo", columns]);
+    command
+}
+
+#[cfg(not(windows))]
 pub(crate) fn process_tree_snapshot() -> Option<Vec<ProcessTreeEntry>> {
-    let output = std::process::Command::new("ps")
-        .args(["-ww", "-axo", "pid=,ppid=,etime=,comm=,args="])
-        .output()
-        .ok()?;
+    let output = process_tree_snapshot_command().output().ok()?;
     parse_process_tree_snapshot(
         output.status.success(),
         &String::from_utf8_lossy(&output.stdout),
@@ -723,6 +762,9 @@ pub(super) fn set_background_work_for_epoch_with_hook<F: FnOnce()>(
         }
     }
     drop(silence_state);
+    // The process-snapshot verdict and its probe are snapshot inputs written
+    // off-lane: without this pulse a quiet agent keeps its stale working state.
+    state.touch_session_inputs(session_id);
     if let Some(dispatch) = parent_dispatch {
         dispatch_parent_lifecycle(state, dispatch);
     }
@@ -786,9 +828,15 @@ pub(super) fn foreground_probe(
             ForegroundProbe::Quiet
         };
     }
-    if !session.has_pending_background_probe() {
+    let arming = !session.has_pending_background_probe();
+    if arming {
         session.background_probe_turn_epoch = Some(turn_epoch);
-        session.background_probe_after_generation = Some(state.process_snapshot_cache.generation());
+        session.background_probe_after_generation =
+            Some(state.process_snapshot_cache.latest_started_token());
+    }
+    drop(session);
+    if arming {
+        state.touch_session_inputs(session_id);
     }
     ForegroundProbe::Pending
 }
@@ -799,9 +847,14 @@ pub(super) fn invalidate_background_probe_boundary_locked(state: &AppState, sess
     let Some(mut session) = state.session_maps.session_states.get_mut(session_id) else {
         return;
     };
+    let was_pending = session.has_pending_background_probe();
     session.background_probe_turn_epoch = None;
     session.background_probe_after_generation = None;
     session.background_probe_satisfied_turn_epoch = None;
+    drop(session);
+    if was_pending {
+        state.touch_session_inputs(session_id);
+    }
 }
 
 pub(super) fn arm_explicit_idle_background_probe(
@@ -816,8 +869,11 @@ pub(super) fn arm_explicit_idle_background_probe(
         return;
     }
     session.background_probe_turn_epoch = Some(turn_epoch);
-    session.background_probe_after_generation = Some(state.process_snapshot_cache.generation());
+    session.background_probe_after_generation =
+        Some(state.process_snapshot_cache.latest_started_token());
     session.background_probe_satisfied_turn_epoch = None;
+    drop(session);
+    state.touch_session_inputs(session_id);
 }
 
 pub(super) fn refresh_background_work(state: &AppState, session_id: &str) {
@@ -906,7 +962,8 @@ where
     if !process_snapshot_is_demanded(state) {
         return false;
     }
-    state.process_snapshot_cache.store(enumerate());
+    let token = state.process_snapshot_cache.begin_enumeration();
+    state.process_snapshot_cache.publish(token, enumerate());
     reconcile_process_snapshot_demand(state);
     true
 }
@@ -1048,8 +1105,7 @@ where
     if content_end == 0 {
         return None;
     }
-    let refs: Vec<&str> = rows[..content_end].iter().map(String::as_str).collect();
-    if let Some(prompt) = crate::chrome::find_input_box_prompt_row(&refs)
+    if let Some(prompt) = crate::chrome::find_input_box_prompt_row(&rows[..content_end])
         && is_prompt(&rows[prompt])
     {
         return Some(prompt);
@@ -1070,6 +1126,11 @@ fn is_claude_composer_row(row: &str) -> bool {
             .strip_prefix('\u{276F}')
             .map(str::trim_start)
             .is_some_and(|hint| hint.starts_with("Try \""))
+}
+
+fn is_claude_interrupted_row(row: &str) -> bool {
+    row.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{23BF}')
+        .starts_with("Interrupted \u{b7} What should Claude do instead?")
 }
 
 /// Claude's active status is presence-based because current Claude versions can
@@ -1099,6 +1160,26 @@ pub(super) fn detect_claude_screen_activity(rows: &[String]) -> AgentScreenActiv
     }) {
         return AgentScreenActivity::Working;
     }
+    // Claude renders `⎿ Interrupted · What should Claude do instead?` when Esc
+    // or a rejected permission dialog ends the turn; it fires no Stop hook.
+    // Only the last transcript row above the composer counts: blank rows, the
+    // `─` frame and the finished-turn summary (`✻ Churned for 4s`, a spinner row
+    // that is not working, see above) sit between them. A banner further up is
+    // an earlier turn and must not hide a later one that ended normally.
+    if prompt_idx.is_some()
+        && rows[activity_start..activity_end]
+            .iter()
+            .rev()
+            .find(|row| {
+                let t = row.trim();
+                !t.is_empty()
+                    && !t.chars().all(|c| c == '\u{2500}')
+                    && !crate::chrome::is_spinner_row(row)
+            })
+            .is_some_and(|row| is_claude_interrupted_row(row))
+    {
+        return AgentScreenActivity::Interrupted;
+    }
     if prompt_idx.is_some() {
         AgentScreenActivity::Ready
     } else {
@@ -1120,17 +1201,51 @@ pub(super) fn claude_composer_holds_text(rows: &[String]) -> bool {
     .is_some()
 }
 
-fn gemini_prompt_present(rows: &[String]) -> bool {
-    find_live_prompt_row(rows, 3, |row| {
-        let t = row.trim_start();
-        t == ">" || t.starts_with("> ")
-    })
-    .is_some()
+fn is_agy_rule_row(row: &str) -> bool {
+    let row = row.trim_end();
+    row.chars().count() >= 20 && row.chars().all(|c| c == '\u{2500}')
 }
 
-/// Prompt-based only — see `detect_claude_screen_activity` for the rationale.
-pub(super) fn detect_gemini_screen_activity(rows: &[String]) -> AgentScreenActivity {
-    if gemini_prompt_present(rows) {
+/// The live agy composer: a `>` row with a rule above it and a rule within
+/// four rows below it (a draft can wrap). The echo of a submitted prompt in the
+/// transcript has a rule above it only. Returns the prompt row and the lower rule.
+fn find_agy_composer(rows: &[String], content_end: usize) -> Option<(usize, usize)> {
+    let prompt = crate::chrome::find_input_box_prompt_row(&rows[..content_end])?;
+    let text = rows[prompt].trim_end();
+    if !(text == ">" || text.starts_with("> "))
+        || prompt == 0
+        || !is_agy_rule_row(&rows[prompt - 1])
+    {
+        return None;
+    }
+    let bottom =
+        (prompt + 1..content_end.min(prompt + 5)).find(|&index| is_agy_rule_row(&rows[index]))?;
+    Some((prompt, bottom))
+}
+
+/// Recorded from agy 1.5.10 (`agy-1.5.10-*.tcap`). The composer stays on the
+/// screen while a turn runs, so the prompt alone does not mean ready: the hint
+/// row below the composer reads `esc to cancel` for the whole turn, dialogs
+/// included, and `? for shortcuts` (or nothing, with a draft) when the composer
+/// is ready. The workspace-trust, approval and question pickers draw a `> `
+/// cursor row with no rules around it; that row is not a composer.
+///
+/// agy has a user status-line command. Its rows are not recorded, so the hint
+/// is read from every row below the composer, and from the last three rows when
+/// a dialog replaces the composer.
+pub(super) fn detect_agy_screen_activity(rows: &[String]) -> AgentScreenActivity {
+    let content_end = rows
+        .iter()
+        .rposition(|row| !row.trim().is_empty())
+        .map_or(0, |index| index + 1);
+    let composer = find_agy_composer(rows, content_end);
+    let hint_start = composer.map_or(content_end.saturating_sub(3), |(_, bottom)| bottom + 1);
+    if rows[hint_start..content_end]
+        .iter()
+        .any(|row| row.starts_with("esc to cancel"))
+    {
+        AgentScreenActivity::Working
+    } else if composer.is_some() {
         AgentScreenActivity::Ready
     } else {
         AgentScreenActivity::Unknown
@@ -1473,7 +1588,7 @@ pub(super) fn detect_agent_screen_activity_at(
     match agent_type {
         Some("claude") => detect_claude_screen_activity(rows),
         Some("codex") => detect_codex_screen_activity(rows),
-        Some("gemini") => detect_gemini_screen_activity(rows),
+        Some("agy") => detect_agy_screen_activity(rows),
         Some("grok") => detect_grok_screen_activity(rows),
         Some("pi") => detect_pi_screen_activity(rows),
         Some("opencode") => detect_opencode_screen_activity_at(rows, columns),
@@ -1498,11 +1613,13 @@ pub(crate) fn agent_submission_ack_kind(state: &AppState, session_id: &str) -> &
         .get(session_id)
         .map(|vt| {
             let vt = vt.lock();
-            detect_agent_screen_activity_at(
-                agent_type.as_deref(),
-                &vt.screen_rows(),
-                Some(vt.grid_columns()),
-            )
+            vt.with_screen_rows(|rows| {
+                detect_agent_screen_activity_at(
+                    agent_type.as_deref(),
+                    rows,
+                    Some(vt.grid_columns()),
+                )
+            })
         })
         .unwrap_or(AgentScreenActivity::Unknown);
     match activity {
@@ -1522,8 +1639,8 @@ pub(crate) fn agent_submission_ack_kind(state: &AppState, session_id: &str) -> &
 /// the same failure while fixing opencode and could NOT be verified: none of those three
 /// binaries is installed on this machine, and an adapter written from documentation
 /// instead of a live capture is how grok first shipped green tests over a UI that stayed
-/// stuck BUSY. They are tracked in `to-test.md`; give each one an adapter only after
-/// capturing its real screens. **goose left this list on 2026-09-07** — it was installed,
+/// stuck BUSY. Give each one an adapter only after capturing its real screens.
+/// **goose left this list on 2026-09-07** — it was installed,
 /// captured live at 1.49.0, and now has `detect_goose_screen_activity`.
 ///
 /// **The remaining three cannot be excused instead of adapted, and that is proved rather
@@ -1540,7 +1657,7 @@ pub(crate) fn agent_submission_ack_kind(state: &AppState, session_id: &str) -> &
 pub(crate) fn has_ready_screen_adapter(agent_type: Option<&str>) -> bool {
     matches!(
         agent_type,
-        Some("claude" | "codex" | "gemini" | "grok" | "pi" | "opencode" | "goose" | "ego")
+        Some("claude" | "codex" | "agy" | "grok" | "pi" | "opencode" | "goose" | "ego")
     )
 }
 
@@ -1764,19 +1881,20 @@ pub(super) fn apply_foreground_agent_observation(
         .get(session_id)
         .map(|entry| Arc::clone(entry.value()));
     let mut native_owner = lifecycle.as_ref().map(|silence| silence.lock());
-    let (effective, identity_changed) = {
+    let (effective, identity_changed, blocked_changed) = {
         let mut entry = state.session_maps.session_states.get_mut(session_id)?;
         if generation <= entry.foreground_probe_generation {
             return entry.foreground_probe_result.clone();
         }
         entry.foreground_probe_generation = generation;
+        let blocked_changed = entry.foreground_input_blocked != input_blocked;
         entry.foreground_input_blocked = input_blocked;
         // Non-shell helpers do not prove that the agent exited.
         let effective = detected.clone().or_else(|| {
             if fg_is_shell {
                 None
             } else {
-                entry.agent_type.clone()
+                entry.agent_type.as_deref().map(str::to_owned)
             }
         });
         entry.foreground_probe_result = effective.clone();
@@ -1789,7 +1907,7 @@ pub(super) fn apply_foreground_agent_observation(
             tracing::warn!(session_id, foreground_process = %fg_name, "Unrecognized non-shell foreground process; if this is an agent, Enter uses the safe gap");
         }
         if let Some(agent) = detected.as_ref() {
-            if entry.agent_type.as_ref() != Some(agent) {
+            if entry.agent_type.as_deref() != Some(agent.as_str()) {
                 entry.agent_type_from_run_config = false;
             }
             entry.agent_foreground_observed = true;
@@ -1801,16 +1919,17 @@ pub(super) fn apply_foreground_agent_observation(
         }
         let next = if fg_is_shell {
             if entry.agent_type_from_run_config && !entry.agent_foreground_observed {
-                entry.agent_type.clone()
+                entry.agent_type.as_deref()
             } else {
                 entry.agent_type_from_run_config = false;
                 None
             }
         } else {
-            effective.clone()
+            effective.as_deref()
         };
-        let changed = entry.agent_type != next;
+        let changed = entry.agent_type.as_deref() != next;
         if changed {
+            let next: Option<Arc<str>> = next.map(Arc::from);
             // Initial discovery may follow the first native frame. Only a
             // known identity changing retires its delivered native authority.
             if entry.agent_type.is_some()
@@ -1825,6 +1944,15 @@ pub(super) fn apply_foreground_agent_observation(
             if next.is_none() {
                 entry.agent_intent = None;
                 entry.current_task = None;
+                // Agent-owned state must not outlive the agent: the plain shell
+                // would never enter standby or idle-close, and the next agent in
+                // this PTY would start red (review #101, #102).
+                entry.background_work = false;
+                entry.background_probe_turn_epoch = None;
+                entry.background_probe_after_generation = None;
+                entry.background_probe_satisfied_turn_epoch = None;
+                entry.agent_error = false;
+                entry.last_error = None;
                 // A confirmed shell return ends the agent's question lifetime,
                 // including confident dialogs that screen absence cannot clear.
                 // Queue under the observation lock, through the shared reducer.
@@ -1839,14 +1967,22 @@ pub(super) fn apply_foreground_agent_observation(
                 });
             }
             entry.agent_type = next;
-            entry.hook_instrumented = hook_instrumented_for(
-                &crate::config::load_agents_config(),
-                entry.agent_type.as_deref(),
-            );
+            // Observation needs saved hook settings, not the launch migrations.
+            // Never wait on the config writer with lifecycle and session locks held.
+            entry.hook_instrumented = entry.agent_type.as_deref().is_some_and(|agent| {
+                hook_instrumented_for(&crate::config::read_agents_config(), Some(agent))
+            });
         }
-        (effective, changed)
+        (effective, changed, blocked_changed)
     };
     drop(native_owner);
+    if identity_changed && let Some(agent) = effective.as_deref() {
+        super::startup_dialog::recover_after_identity(state, session_id, agent);
+    }
+    // Identity and the blocked foreground are snapshot inputs written off-lane.
+    if identity_changed || blocked_changed {
+        state.touch_session_inputs(session_id);
+    }
 
     // The screen may already be quiet when the process is discovered. Its
     // cached shell-era verdict is not evidence about the newly known agent.
@@ -1863,21 +1999,31 @@ pub(super) fn apply_foreground_agent_observation(
             {
                 return entry.foreground_probe_result.clone();
             }
-            if entry.agent_type.is_none() && vt.is_alternate_screen() {
+            // The agent that hid the cursor is gone, so its DECTCEM hide no
+            // longer has an owner: a main-screen agent that crashed or exited
+            // without CSI ?25h would leave the shell prompt cursorless.
+            let recovery: &[u8] = if entry.agent_type.is_some() {
+                b""
+            } else if vt.is_alternate_screen() {
+                b"\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[?25h\x1b[0m"
+            } else if !vt.is_cursor_visible() {
+                b"\x1b[?25h"
+            } else {
+                b""
+            };
+            if !recovery.is_empty() {
                 // Display-only recovery: never send these sequences to shell
                 // stdin. This must not depend on a mounted desktop terminal.
                 vt.force_stop_sync_if_buffered();
-                vt.process_local(b"\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[?25h\x1b[0m");
+                vt.process_local(recovery);
                 if let Some(dirty) = state.grid.frame_dirty.get(session_id) {
                     dirty.store(true, Ordering::Relaxed);
                 }
             }
         }
-        let activity = detect_agent_screen_activity_at(
-            effective.as_deref(),
-            &vt.screen_rows(),
-            Some(vt.grid_columns()),
-        );
+        let activity = vt.with_screen_rows(|rows| {
+            detect_agent_screen_activity_at(effective.as_deref(), rows, Some(vt.grid_columns()))
+        });
         let offset = state
             .session_maps
             .output_buffers
@@ -2004,7 +2150,9 @@ fn strip_version_suffix(name: &str) -> &str {
 fn exact_agent_name(process_name: &str) -> Option<&'static str> {
     match process_name {
         "claude" => Some("claude"),
-        "gemini" => Some("gemini"),
+        // `agy` is a wrapper that execs the `antigravity` binary, so the live
+        // process of an agy tab is named `antigravity`.
+        "agy" | "antigravity" => Some("agy"),
         "opencode" => Some("opencode"),
         "codex" => Some("codex"),
         "amp" => Some("amp"),

@@ -12,7 +12,6 @@ import {
 } from "solid-js";
 import { invoke } from "../../invoke";
 import { reportSettingsConflicts, settingsRefresh } from "../../services/settingsRefresh";
-import { pluginStore } from "../../stores/pluginStore";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
 import { Select } from "../ui/Select";
@@ -99,7 +98,7 @@ export const PluginSettingsTab: Component<{ page: PluginSettingsPage }> = (props
 				}
 				scope="Plugin"
 				breadcrumb={`Plugin settings / ${props.page.label}`}
-				source={`Source: ${pluginStore.getPlugin(props.page.id)?.builtIn ? "bundled with TUICommander" : "installed plugin"} · ${props.page.id}`}
+				source={`Source: installed plugin · ${props.page.id}`}
 			/>
 			<SectionCard title="Plugin settings">
 				<Suspense

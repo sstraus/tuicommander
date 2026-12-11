@@ -5,29 +5,62 @@ use super::neutral::{NeutralLimits, NeutralStartRequest};
 use super::neutral_effects::EffectCommand;
 use super::neutral_execution::NeutralExecution;
 use super::neutral_execution_tests::step;
+use super::neutral_runtime::NeutralHost;
 use super::runtime::RuntimeOwner;
 use crate::agent_capabilities::CapabilitySet;
 use crate::state::AppState;
-use crate::workflows::catalog::{ActivityInstance, DescriptorId, ObjectSchema};
+use crate::workflows::catalog::{ActivityInstance, DescriptorId, ObjectSchema, WorkflowCatalog};
 use crate::workflows::data_binding::DataSource;
+use crate::workflows::neutral_admission::NeutralAdmissionService;
 use crate::workflows::neutral_control::{ControlGraph, ControlNode};
-use crate::workflows::neutral_publication::PublicationRef;
+use crate::workflows::neutral_host::NeutralCatalogHost;
+use crate::workflows::neutral_publication::{
+    NeutralDefinition, NeutralPublication, PublicationRef,
+};
 use crate::workflows::{CheckDefinition, WorkflowStore};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
+pub(super) fn publish_native_fixture(
+    store: &WorkflowStore,
+    host: &dyn NeutralCatalogHost,
+    catalog: &WorkflowCatalog,
+    project: &str,
+    id: &str,
+    revision: i64,
+    definition: NeutralDefinition,
+) -> Result<NeutralPublication, String> {
+    let context = host.publication_context(project)?;
+    NeutralAdmissionService {
+        store,
+        catalog,
+        registry: &host.registry(),
+    }
+    .publish(Some(context.as_ref()), project, id, revision, definition)
+}
+
 pub(super) struct Fixture {
-    pub dir: tempfile::TempDir,
     pub state: Arc<AppState>,
     pub host: Arc<NativeHost>,
     pub context: NativeContext,
     pub owner: Arc<RuntimeOwner>,
+    pub dir: crate::test_support::SqliteTestDir,
 }
 impl Fixture {
     pub fn new() -> Self {
-        let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        Self::with_checks(None)
+    }
+
+    pub fn with_repository_check(config: &std::path::Path, argv: &[&str]) -> Self {
+        Self::with_checks(Some((config, argv)))
+    }
+
+    fn with_checks(file_check: Option<(&std::path::Path, &[&str])>) -> Self {
+        let dir = crate::test_support::SqliteTestDir::new(
+            tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap(),
+        );
         let repo = dir.path().join("checkout");
         std::fs::create_dir(&repo).unwrap();
         for args in [
@@ -48,20 +81,37 @@ impl Fixture {
         )
         .unwrap();
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
-        state.agent_capabilities.insert(
-            "trusted".into(),
-            CapabilitySet::from_spawn_arg(&json!(["push"])).unwrap(),
-        );
+        state
+            .agent_capabilities
+            .insert("trusted".into(), CapabilitySet::default());
         let host = NativeHost::install(&state).unwrap();
-        host.install_project_checks(
-            &repo,
-            vec![CheckDefinition {
-                id: "exact-tree".into(),
-                argv: vec!["git".into(), "diff".into(), "--exit-code".into()],
-                timeout_secs: 30,
-            }],
-        )
-        .unwrap();
+        if let Some((config, argv)) = file_check {
+            std::fs::write(
+                config.join("repositories.json"),
+                json!({"repos": {repo.to_string_lossy(): {}}}).to_string(),
+            )
+            .unwrap();
+            std::fs::create_dir(repo.join(".tuic")).unwrap();
+            std::fs::write(repo.join(".git/info/exclude"), "/.tuic/checks.toml\n").unwrap();
+            std::fs::write(
+                repo.join(".tuic/checks.toml"),
+                format!(
+                    "[[check]]\nid = \"exact-tree\"\nargv = {}\ntimeout_secs = 30\n",
+                    json!(argv)
+                ),
+            )
+            .unwrap();
+        } else {
+            host.install_project_checks(
+                &repo,
+                vec![CheckDefinition {
+                    id: "exact-tree".into(),
+                    argv: vec!["git".into(), "diff".into(), "--exit-code".into()],
+                    timeout_secs: 30,
+                }],
+            )
+            .unwrap();
+        }
         let context = NativeContext::capture(
             &state,
             super::NativeCaller::Agent("trusted".into()),
@@ -72,11 +122,11 @@ impl Fixture {
         let owner = RuntimeOwner::acquire(&dir.path().join("runs.sqlite3")).unwrap();
         owner.neutral_host(host.clone());
         Self {
-            dir,
             state,
             host,
             context,
             owner,
+            dir,
         }
     }
     pub fn start(&self, operation: &str, request: Value) -> NeutralExecution {
@@ -88,10 +138,20 @@ impl Fixture {
         request: Value,
         customize: impl FnOnce(&mut crate::workflows::neutral_publication::NeutralDefinition),
     ) -> NeutralExecution {
+        self.start_custom_for_caller(operation, request, None, customize)
+    }
+    pub fn start_custom_for_caller(
+        &self,
+        operation: &str,
+        request: Value,
+        caller: Option<&super::NativeCaller>,
+        customize: impl FnOnce(&mut crate::workflows::neutral_publication::NeutralDefinition),
+    ) -> NeutralExecution {
         self.start_identified(
             operation,
             request,
             uuid::Uuid::new_v4().to_string(),
+            caller,
             customize,
         )
     }
@@ -101,13 +161,20 @@ impl Fixture {
         request: Value,
         receipt: &str,
     ) -> NeutralExecution {
-        self.start_identified(operation, request, format!("trigger:{receipt}"), |_| {})
+        self.start_identified(
+            operation,
+            request,
+            format!("trigger:{receipt}"),
+            None,
+            |_| {},
+        )
     }
     fn start_identified(
         &self,
         operation: &str,
         request: Value,
         request_id: String,
+        caller: Option<&super::NativeCaller>,
         customize: impl FnOnce(&mut crate::workflows::neutral_publication::NeutralDefinition),
     ) -> NeutralExecution {
         let (_dir, _owner, template, _) = super::neutral_execution_tests::fixture(20, false);
@@ -118,7 +185,7 @@ impl Fixture {
             version: 1,
         };
         let descriptor = catalog.get(&id).unwrap();
-        let mut definition = template.publication.definition;
+        let mut definition = template.publication.definition.clone();
         definition.inputs = descriptor.inputs.clone();
         definition.subject = descriptor.subject.clone();
         definition.outputs = ObjectSchema::default();
@@ -173,17 +240,20 @@ impl Fixture {
                 .join(format!("{}.sqlite3", uuid::Uuid::new_v4())),
         )
         .unwrap();
-        let handlers = definition
-            .instances
-            .iter()
-            .map(|instance| catalog.get(&instance.descriptor).unwrap().handler.clone())
-            .collect();
-        let publication = workflows
-            .save_neutral_publication(&project, "native", 0, definition, &catalog, &handlers)
-            .unwrap();
+        let handlers = self.host.registry().available_handlers();
+        let publication = publish_native_fixture(
+            &workflows,
+            self.host.as_ref(),
+            &catalog,
+            &project,
+            "native",
+            0,
+            definition,
+        )
+        .unwrap();
         let run = self
             .owner
-            .start_neutral(
+            .start_neutral_for_caller(
                 &workflows,
                 &NeutralStartRequest {
                     publication: PublicationRef {
@@ -201,10 +271,12 @@ impl Fixture {
                         max_activations: 20,
                         max_concurrency: 1,
                         max_duration_ms: 600_000,
+                        effect_quotas: Default::default(),
                     },
                 },
                 &catalog,
                 &handlers,
+                caller,
             )
             .unwrap();
         self.host

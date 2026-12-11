@@ -20,7 +20,6 @@ impl ScriptAdapter {
                     },
                     stopped: true,
                 },
-                result: None,
                 stderr: String::new(),
             },
         }
@@ -87,6 +86,9 @@ impl ScriptAdapter {
         let argv = invocation.argv();
         let mut command = Command::new(&argv[0]);
         local_environment(&mut command, false);
+        if let Some(socket) = &self.instance_socket {
+            command.env("TUIC_SOCKET", socket);
+        }
         command
             .args(&argv[1..])
             .current_dir(workspace)
@@ -106,13 +108,14 @@ impl ScriptAdapter {
                 .reopen()
                 .map_err(|_| "open script input transport")?,
         );
-        // Only a read-only script can be run again, so only it needs a trace of its group.
+        // Every script leaves a trace of its group: a rerun of a read-only script
+        // and the release of a mutation's resources both need proof it stopped.
         let output = match super::super::check::execute_process_recording(
             command,
             Duration::from_secs(u64::from(policy.timeout_secs)),
             Some((self.runs_db.clone(), owner(effect))),
             false,
-            !policy.mutation,
+            true,
         ) {
             Ok(output) => output,
             Err(super::super::check::ProcessError::NotStarted(reason)) => {
@@ -124,7 +127,6 @@ impl ScriptAdapter {
                         },
                         stopped: true,
                     },
-                    result: None,
                     stderr: String::new(),
                 });
             }
@@ -134,7 +136,6 @@ impl ScriptAdapter {
                         outcome: EffectOutcome::Uncertain { diagnostic },
                         stopped: false,
                     },
-                    result: None,
                     stderr: String::new(),
                 });
             }
@@ -171,16 +172,14 @@ impl ScriptAdapter {
                     artifacts: BTreeMap::new(),
                 },
             };
-            let completed = validate_result(effect, &policy, &result)?;
-            Ok((result, completed))
+            validate_result(effect, &policy, &result)
         })();
         match result {
-            Ok((result, completed)) => Ok(ScriptObservation {
+            Ok(completed) => Ok(ScriptObservation {
                 effect: EffectObservation {
                     outcome: EffectOutcome::Completed { result: completed },
                     stopped: true,
                 },
-                result: Some(result),
                 stderr,
             }),
             Err(reason) => {

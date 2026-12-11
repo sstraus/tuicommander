@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { StoriesDialog } from "../../components/StoriesDialog/StoriesDialog";
 import { invoke } from "../../invoke";
 import { storiesUi } from "../../stores/storiesUi";
+import { HttpRpcError, ipcRpcError } from "../../transport/http";
 import { openFileAction } from "../../utils/filePreview";
 import { handleOpenUrl } from "../../utils/openUrl";
 import { nativeBackendStatusReply } from "../fixtures/nativeBackendStatus";
@@ -12,15 +13,16 @@ vi.mock("../../utils/filePreview", () => ({ openFileAction: vi.fn() }));
 vi.mock("../../utils/openUrl", () => ({ handleOpenUrl: vi.fn() }));
 vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
 vi.mock("../../stores/modalStack", () => ({ registerModal: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), error: vi.fn() } }));
 
 let plan: { id: string; project: string; title: string; source: string; revision: number };
-let failure: string;
+let failure: string | Error;
 const updates = () =>
 	vi
 		.mocked(invoke)
 		.mock.calls.filter(([, args]) => (args as { action?: { action: string } })?.action?.action === "update_plan");
 beforeEach(() => {
+	// This subject exercises an explicitly selected plan, not the project-wide landing view.
+	storiesUi.reveal({ project: "/plan-edit", planId: "plan", storyId: null });
 	plan = { id: "plan", project: "/plan-edit", title: "Original plan", source: "original.md", revision: 7 };
 	failure = "";
 	storiesUi.setVisibility("all");
@@ -41,7 +43,7 @@ beforeEach(() => {
 		if (action.action === "plan_view")
 			return { type: "plan_view", value: { stories: [], state: "draft", wontFixCount: 0, allCancelled: false } };
 		if (action.action === "update_plan") {
-			if (failure) throw new Error(failure);
+			if (failure) throw typeof failure === "string" ? new Error(failure) : failure;
 			plan = { ...plan, ...action.patch, revision: plan.revision + 1 };
 			return { type: "plan", value: { ...plan } };
 		}
@@ -89,12 +91,18 @@ it("catches title-only edits resending an unchanged source and Cancel persisting
 	expect((updates()[0][1] as { action: { patch: object } }).action.patch).not.toHaveProperty("source");
 });
 
-it("catches a stale plan revision discarding the draft or silently rebasing its Save", async () => {
+it.each(["IPC", "HTTP"])("catches a stale plan revision discarding the draft over %s", async (transport) => {
 	const ui = render(() => <StoriesDialog project="/plan-edit" onClose={() => {}} />);
 	fireEvent.click(await ui.findByRole("button", { name: "Edit plan" }));
 	fireEvent.input(ui.getByLabelText("Plan title"), { target: { value: "Keep my draft" } });
 	plan = { ...plan, title: "Concurrent title", revision: 8 };
-	failure = "stale plan revision: expected 7, current 8";
+	const envelope = { error: "The plan moved on; wording is free.", code: "stale_revision" };
+	const refusal =
+		transport === "IPC"
+			? ipcRpcError(envelope)
+			: new HttpRpcError("story_action_command", 422, JSON.stringify(envelope));
+	if (!(refusal instanceof Error)) throw new Error("Expected a normalized RPC error");
+	failure = refusal;
 	fireEvent.click(ui.getByRole("button", { name: "Save" }));
 	expect((await ui.findByRole("alert")).textContent).toContain("Cancel and reopen Edit plan");
 	expect((ui.getByLabelText("Plan title") as HTMLInputElement).value).toBe("Keep my draft");

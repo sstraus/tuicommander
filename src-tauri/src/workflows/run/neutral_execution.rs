@@ -1,20 +1,19 @@
 //! Neutral execution decisions in the existing owner's event ledger.
 // Internal runtime surface; public neutral transport and native adapters follow in later stories.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "004 execution before actor integration")
-)]
 
-use super::neutral::{CONTRACT_VERSION, NeutralEvent, NeutralEventKind, NeutralRun};
-use super::neutral_scopes::{NeutralScope, NeutralScopeFence, ScopeDecision};
+use super::neutral::{
+    CONTRACT_VERSION, LOOP_ITERATION_QUOTA, NeutralEvent, NeutralEventKind, NeutralRun,
+};
+use super::neutral_effects::EffectDecision;
+use super::neutral_scopes::{NeutralScope, NeutralScopeFence, NeutralScopeKind, ScopeDecision};
 use super::runtime::RuntimeOwner;
 use super::store::{RunStore, now_ms};
 use crate::workflows::catalog::{ActivityDescriptor, content_digest};
 use crate::workflows::data_binding::{
-    DataOrigin, DataState, Datum, ResolvedInputs, resolve_bindings,
+    DataOrigin, DataState, Datum, ResolvedInputs, resolve_activity_inputs, workflow_input_data,
 };
 use crate::workflows::neutral_control::ControlNode;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -139,7 +138,7 @@ pub(crate) struct NeutralAttempt {
 pub(crate) struct NeutralExecution {
     pub run: NeutralRun,
     pub effects: super::neutral_effects::Effects,
-    pub publication: crate::workflows::neutral_publication::NeutralPublication,
+    pub publication: std::sync::Arc<crate::workflows::neutral_publication::NeutralPublication>,
     pub inputs: BTreeMap<String, Value>,
     pub subject: Option<BTreeMap<String, Value>>,
     pub execution: String,
@@ -151,6 +150,9 @@ pub(crate) struct NeutralExecution {
     pub node: String,
     pub activation: u32,
     pub activation_count: u32,
+    // Run-wide projection of committed reservations, not part of inspection.
+    #[serde(skip)]
+    effect_reservations: BTreeMap<String, u32>,
     pub active_scope: Option<NeutralScope>,
     pub scope_values: crate::workflows::scope_data::ScopeValues,
     pub attempt: Option<NeutralAttempt>,
@@ -159,13 +161,29 @@ pub(crate) struct NeutralExecution {
     pub outputs: Option<ResolvedInputs>,
 }
 
+#[cfg(test)]
+pub(super) mod measurements {
+    use std::cell::Cell;
+    thread_local! {
+        pub static VISITED: Cell<usize> = const { Cell::new(0) };
+    }
+}
+
+/// Disposable acceleration only. A transaction checks the committed tail before
+/// using this projection; recovery and the public inspection view replay the ledger.
+#[derive(Clone, Debug)]
+pub(super) struct VerifiedProjection {
+    snapshot: NeutralExecution,
+    tail: String,
+}
+
 impl NeutralExecution {
     fn started(run: NeutralRun, at_ms: i64) -> Result<Self, String> {
         let deadline_ms = checked_deadline(at_ms, run.request.limits.max_duration_ms)?;
         let node = run.closure.root.definition.control.entry()?.to_owned();
         Ok(Self {
             effects: BTreeMap::new(),
-            publication: run.closure.root.clone(),
+            publication: std::sync::Arc::new(run.closure.root.clone()),
             inputs: run.inputs.clone(),
             subject: run.subject.clone(),
             execution: "root".into(),
@@ -178,6 +196,7 @@ impl NeutralExecution {
             node,
             activation: 1,
             activation_count: 1,
+            effect_reservations: BTreeMap::new(),
             active_scope: None,
             scope_values: BTreeMap::new(),
             attempt: None,
@@ -188,20 +207,7 @@ impl NeutralExecution {
     }
 
     pub(super) fn workflow_inputs(&self) -> BTreeMap<String, Datum> {
-        self.inputs
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.clone(),
-                    Datum {
-                        state: DataState::Present(value.clone()),
-                        provenance: BTreeSet::from([DataOrigin::WorkflowInput {
-                            field: name.clone(),
-                        }]),
-                    },
-                )
-            })
-            .collect()
+        workflow_input_data(&self.inputs)
     }
 
     pub(super) fn descriptor(&self, activity: usize) -> Result<&ActivityDescriptor, String> {
@@ -240,8 +246,47 @@ impl NeutralExecution {
             {
                 Ok(Some(NeutralDecision::Failure { diagnostic }))
             }
+            Ok(Some(decision)) => {
+                if let Some(kind) = self.reservation_kind(&decision)?
+                    && let Some(limit) = self.run.request.limits.effect_quotas.get(kind)
+                    && self.effect_reservations.get(kind).copied().unwrap_or(0) >= *limit
+                {
+                    return Ok(Some(NeutralDecision::Limit {
+                        reason: format!("neutral effect quota exhausted: {kind}"),
+                    }));
+                }
+                Ok(Some(decision))
+            }
             result => result,
         }
+    }
+
+    fn reservation_kind<'a>(
+        &'a self,
+        decision: &'a NeutralDecision,
+    ) -> Result<Option<&'a str>, String> {
+        if self.run.request.limits.effect_quotas.is_empty() {
+            return Ok(None);
+        }
+        Ok(match decision {
+            NeutralDecision::Effect { decision } => match decision.as_ref() {
+                EffectDecision::Prepare { effect } => {
+                    Some(effect.invocation.descriptor.handler.name.as_str())
+                }
+                _ => None,
+            },
+            NeutralDecision::EnterSubflow { fence } | NeutralDecision::Dispatch { fence } => {
+                let (activity, _) = self.pending_attempt(fence)?;
+                Some(self.descriptor(activity)?.handler.name.as_str())
+            }
+            NeutralDecision::Scope {
+                action: ScopeDecision::Open { scope },
+            } if matches!(scope.kind, NeutralScopeKind::Loop { .. }) => Some(LOOP_ITERATION_QUOTA),
+            NeutralDecision::Scope {
+                action: ScopeDecision::Iterate { .. },
+            } => Some(LOOP_ITERATION_QUOTA),
+            _ => None,
+        })
     }
 
     fn decide_inner(
@@ -360,6 +405,7 @@ impl NeutralExecution {
             ControlNode::Start => Ok(route("next")),
             ControlNode::End { outcome } => {
                 let resolved = self.publication.definition.resolve_outputs(
+                    &self.node,
                     &self.workflow_inputs(),
                     &self.activity_outputs,
                     &self.scope_values,
@@ -435,8 +481,10 @@ impl NeutralExecution {
             let sequence = self.sequence;
             let count = self.activation_count;
             let effects = std::mem::take(&mut self.effects);
+            let effect_reservations = std::mem::take(&mut self.effect_reservations);
             *self = *parent;
             self.effects = effects;
+            self.effect_reservations = effect_reservations;
             self.sequence = sequence;
             self.activation_count = count;
             self.apply(&NeutralDecision::Complete {
@@ -485,7 +533,7 @@ impl NeutralExecution {
         self.attempt_mut(fence)?.dispatched = true;
         let parent = Box::new(self.clone());
         self.execution = format!("{}/{}:{}", self.execution, fence.activation, fence.attempt);
-        self.publication = publication;
+        self.publication = std::sync::Arc::new(publication);
         self.inputs = inputs;
         self.subject = subject;
         self.parent = Some(parent);
@@ -705,57 +753,17 @@ impl NeutralExecution {
         let descriptor = self.descriptor(activity)?;
         let definition = &self.publication.definition;
         let bindings = definition.input_bindings.get(&activity);
-        let resolved = if fence.scope.is_none() && bindings.is_none() {
-            ResolvedInputs {
-                values: descriptor.inputs.resolve(&self.inputs, "neutral inputs")?,
-                provenance: BTreeMap::new(),
-            }
-        } else {
-            let mut schema = descriptor.inputs.clone();
-            for name in scoped.keys() {
-                schema.fields.remove(name);
-            }
-            let empty = BTreeMap::new();
-            let bindings = bindings.unwrap_or(&empty);
-            // A fork may wait for another current branch. Unknown is never a default.
-            if bindings.values().any(|source| {
-                matches!(
-                    source
-                        .resolve(&self.workflow_inputs(), outputs, &self.scope_values)
-                        .state,
-                    DataState::Unknown
-                )
-            }) {
-                if fence.scope.is_some() {
-                    return Ok(None);
-                }
-                return Err("neutral activity input source is unknown".into());
-            }
-            let mut resolved = resolve_bindings(
-                bindings,
-                &self.workflow_inputs(),
-                outputs,
-                &schema,
-                &self.scope_values,
-            )?;
-            for (name, datum) in scoped {
-                match &datum.state {
-                    DataState::Present(value) => {
-                        resolved.values.insert(name.clone(), value.clone());
-                        resolved
-                            .provenance
-                            .insert(name.clone(), datum.provenance.clone());
-                    }
-                    DataState::Absent => {
-                        resolved.values.remove(name);
-                    }
-                    DataState::Unknown => return Err("neutral scoped input is unknown".into()),
-                }
-            }
-            resolved.values = descriptor
-                .inputs
-                .resolve(&resolved.values, "neutral scoped inputs")?;
-            resolved
+        let Some(resolved) = resolve_activity_inputs(
+            &descriptor.inputs,
+            bindings,
+            &self.inputs,
+            scoped,
+            fence.scope.is_some(),
+            outputs,
+            &self.scope_values,
+        )?
+        else {
+            return Ok(None);
         };
         let subject = match &descriptor.subject {
             Some(schema) => schema.resolve(self.subject.as_ref())?,
@@ -818,6 +826,13 @@ impl NeutralExecution {
     }
 
     pub(super) fn apply(&mut self, decision: &NeutralDecision) -> Result<(), String> {
+        let reservation = self
+            .reservation_kind(decision)?
+            .filter(|kind| self.run.request.limits.effect_quotas.contains_key(*kind))
+            .map(str::to_owned);
+        if let Some(kind) = reservation {
+            *self.effect_reservations.entry(kind).or_default() += 1;
+        }
         match decision {
             NeutralDecision::Effect { decision } => self.apply_effect(decision)?,
             NeutralDecision::EnterSubflow { fence } => self.enter_subflow(fence)?,
@@ -944,8 +959,10 @@ impl NeutralExecution {
                     let sequence = self.sequence;
                     let activation_count = self.activation_count;
                     let effects = std::mem::take(&mut self.effects);
+                    let effect_reservations = std::mem::take(&mut self.effect_reservations);
                     *self = *parent;
                     self.effects = effects;
+                    self.effect_reservations = effect_reservations;
                     self.sequence = sequence;
                     self.activation_count = activation_count;
                     return self.apply(&NeutralDecision::Complete {
@@ -1006,25 +1023,70 @@ impl RuntimeOwner {
         if command_id.trim().is_empty() {
             return Err(crate::workflows::neutral_api::refusal::COMMAND_NEEDS_IDENTITY.into());
         }
-        let hash = content_digest(&command)?;
+        let mut command = command;
+        let mut hash = content_digest(&command)?;
+        let mut event_command_id = command_id.to_owned();
         let mut conn = self.store.connect()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("begin neutral execution decision: {e}"))?;
-        let (mut snapshot, events) = replay(&tx, run_id)?;
-        if let Some(event) = events.iter().find(|event| event.command_id == command_id) {
+        let receipt = tx.query_row(
+            "SELECT sequence,event_json FROM neutral_workflow_events WHERE run_id=?1 AND command_id=?2",
+            params![run_id, command_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        ).optional().map_err(|e| format!("read neutral command receipt: {e}"))?;
+        if let Some((sequence, document)) = receipt {
+            let retained = super::neutral::read_run(&tx, run_id)?;
+            let event = super::neutral_effects::storage::decode(&document, &retained)?;
             if event.command_hash != hash {
                 return Err(crate::workflows::neutral_api::refusal::COMMAND_IDENTITY_REUSED.into());
             }
             // Return the original receipt projection, not today's cursor.
-            return replay_until(&tx, run_id, Some(event.sequence)).map(|(snapshot, _)| snapshot);
+            return replay_until(&tx, run_id, Some(sequence)).map(|(snapshot, _)| snapshot);
         }
-        if snapshot.sequence != expected_sequence {
+        let mut snapshot = self.store.neutral_projection(&tx, run_id)?;
+        if snapshot.sequence != expected_sequence
+            && !matches!(command, NeutralExecutionCommand::Cancel)
+        {
             return Err(crate::workflows::neutral_api::refusal::SEQUENCE_CHANGED.into());
         }
-        let Some(decision) = snapshot.decide(&command, at_ms)? else {
+        let Some(mut decision) = snapshot.decide(&command, at_ms)? else {
             return Ok(snapshot);
         };
+        // A new tool intent reserves capacity transactionally. This is live
+        // admission, not replay: older ledgers may have retained excess intents.
+        if let NeutralDecision::Effect { decision } = &decision
+            && let super::neutral_effects::EffectDecision::Prepare { effect } = decision.as_ref()
+            && let Some(call) = &effect.tool
+            && !snapshot.model_tool_capacity(call, true)?
+        {
+            return Err("model tool prepare has no current capacity".into());
+        }
+        if let NeutralDecision::Effect {
+            decision: effect_decision,
+        } = &mut decision
+            && let super::neutral_effects::EffectDecision::Dispatch { key } =
+                effect_decision.as_ref()
+            && let Some(wait) = super::neutral_effects::resource_conflict(&tx, &snapshot, key)?
+        {
+            if snapshot.effect(key)?.resource_wait.as_ref() == Some(&wait) {
+                return Ok(snapshot);
+            }
+            let wait_command = super::neutral_effects::EffectCommand::ResourceWait {
+                key: key.clone(),
+                wait,
+            };
+            **effect_decision = snapshot
+                .decide_effect(&wait_command, at_ms)?
+                .ok_or("resource wait decision absent")?;
+            command = NeutralExecutionCommand::Effect {
+                command: wait_command,
+            };
+            hash = content_digest(&command)?;
+            // A wait is its own event, not a successful dispatch receipt. Keep
+            // the dispatch identity available for the later resource release.
+            event_command_id = format!("{command_id}:resource-wait:{}", snapshot.sequence);
+        }
         if super::correction_generation::fence(&tx, run_id, &decision)? {
             drop(tx);
             drop(conn);
@@ -1037,10 +1099,15 @@ impl RuntimeOwner {
             )?;
             return self.neutral_command_at(run_id, command_id, cancelled.sequence, command, at_ms);
         }
+        let was_running = snapshot.status == NeutralStatus::Running;
         snapshot.apply(&decision)?;
-        if let NeutralDecision::Effect { decision } = &decision {
-            super::neutral_effects::project_resources(&tx, &snapshot, decision)?;
-        }
+        let effect_released = if let NeutralDecision::Effect { decision } = &decision {
+            super::neutral_effects::project_resources(&tx, &snapshot, decision)?
+        } else {
+            false
+        };
+        let released =
+            super::neutral_effects::release_run_holds(&tx, &snapshot)? || effect_released;
         let sequence = snapshot
             .sequence
             .checked_add(1)
@@ -1048,7 +1115,7 @@ impl RuntimeOwner {
         let event = NeutralEvent {
             contract_version: CONTRACT_VERSION,
             sequence,
-            command_id: command_id.into(),
+            command_id: event_command_id.clone(),
             command_hash: hash,
             at_ms,
             kind: NeutralEventKind::Execution {
@@ -1056,26 +1123,95 @@ impl RuntimeOwner {
                 decision: Box::new(decision),
             },
         };
-        let document =
-            serde_json::to_string(&event).map_err(|e| format!("encode neutral decision: {e}"))?;
+        let document = super::neutral_effects::storage::encode(&event, &snapshot)?;
+        // The cached projection no longer replays the ledger per step: prove the compact
+        // encoding decodes to the same event now, not at the next restart.
+        if content_digest(&super::neutral_effects::storage::decode(
+            &document,
+            &snapshot.run,
+        )?)? != content_digest(&event)?
+        {
+            return Err("neutral event encoding does not round-trip; refusing to persist".into());
+        }
         tx.execute("INSERT INTO neutral_workflow_events(run_id,sequence,command_id,event_json,sha256) VALUES (?1,?2,?3,?4,?5)",
-            params![run_id, sequence, command_id, document, content_digest(&event)?])
+            params![run_id, sequence, event_command_id, document, content_digest(&event)?])
             .map_err(|e| format!("save neutral decision: {e}"))?;
+        let escalated = super::neutral_escalation::record(&tx, &snapshot, &event, was_running)?;
+        let mail_pending = record_mail_intent(&tx, &snapshot, &event, was_running, escalated)?;
+        snapshot.sequence = sequence;
+        super::neutral_summaries::record(&tx, &snapshot, at_ms)?;
         tx.commit()
             .map_err(|e| format!("commit neutral decision: {e}"))?;
-        snapshot.sequence = sequence;
+        if snapshot.status != NeutralStatus::Running
+            && snapshot.effects.values().all(|effect| effect.settled())
+            && let Some(state) = self.state.lock().upgrade()
+        {
+            state.workflow_runtime.factory_credentials.settled(run_id);
+        }
+        if mail_pending || escalated {
+            self.neutral_mail_updates.notify_one();
+        }
+        self.store
+            .remember_neutral_projection(&snapshot, content_digest(&event)?);
         self.publish_neutral_cursor(&snapshot.run.request.publication.project, run_id, sequence);
+        if let Some(question) = super::neutral_views::new_question(&event) {
+            self.publish_neutral_question(
+                &snapshot.run.request.publication.project,
+                run_id,
+                question,
+            );
+        }
+        // Notify only after a new durable event. Exact receipts and unchanged
+        // waits do not wake themselves into a retry loop.
+        if released {
+            self.neutral_resource_releases.notify_waiters();
+            self.wake_neutral_actors();
+        } else {
+            self.wake_neutral_actor(run_id);
+        }
         Ok(snapshot)
     }
+}
+
+/// Keep the event and its mail intent atomic; delivery is a separate effect.
+fn record_mail_intent(
+    conn: &Connection,
+    snapshot: &NeutralExecution,
+    event: &NeutralEvent,
+    was_running: bool,
+    escalated: bool,
+) -> Result<bool, String> {
+    if snapshot.run.initiating_session.is_none() || !was_running {
+        return Ok(false);
+    }
+    let kind = if snapshot.status != NeutralStatus::Running {
+        "terminal"
+    } else if escalated {
+        "clarification"
+    } else {
+        return Ok(false);
+    };
+    conn.execute(
+        "INSERT INTO neutral_run_mail_intents(run_id,event_sequence,kind) VALUES (?1,?2,?3)",
+        params![snapshot.run.id, event.sequence, kind],
+    )
+    .map_err(|e| format!("save neutral mail intent: {e}"))?;
+    Ok(true)
 }
 
 impl RunStore {
     /// Startup enumerates identities only. Each actor verifies its own history,
     /// so one corrupt run cannot prevent the shared owner from becoming ready.
+    /// A quiescent run has nothing to recover and is skipped; a run with no
+    /// summary, or a summary not yet known quiescent, is woken.
     pub(super) fn neutral_recovery_run_ids(&self) -> Result<Vec<String>, String> {
         let conn = self.connect()?;
         let mut statement = conn
-            .prepare("SELECT id FROM neutral_workflow_runs ORDER BY id")
+            .prepare(
+                "SELECT r.id FROM neutral_workflow_runs r
+                 LEFT JOIN neutral_run_summaries s ON s.run_id = r.id
+                 WHERE s.run_id IS NULL OR s.quiescent = 0 ORDER BY r.id",
+            )
             .map_err(|e| format!("prepare neutral restart scan: {e}"))?;
         statement
             .query_map([], |row| row.get::<_, String>(0))
@@ -1095,12 +1231,8 @@ impl RunStore {
         }
         let mut conn = self.connect()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let (snapshot, events) = replay(&tx, run_id)?;
-        let events = events
-            .into_iter()
-            .filter(|e| e.sequence > after_sequence)
-            .take(limit)
-            .collect();
+        let snapshot = self.neutral_projection(&tx, run_id)?;
+        let events = event_page(&tx, run_id, after_sequence, limit)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok((snapshot, events))
     }
@@ -1114,17 +1246,112 @@ impl RunStore {
         if after_sequence < 0 || limit == 0 || limit > 500 {
             return Err(crate::workflows::neutral_api::refusal::INVALID_CURSOR.into());
         }
-        let (_, events) = replay(&self.connect()?, run_id)?;
-        Ok(events
-            .into_iter()
-            .filter(|event| event.sequence > after_sequence)
-            .take(limit)
-            .collect())
+        event_page(&self.connect()?, run_id, after_sequence, limit)
     }
 
-    pub(crate) fn neutral_execution(&self, run_id: &str) -> Result<NeutralExecution, String> {
-        replay(&self.connect()?, run_id).map(|(snapshot, _)| snapshot)
+    pub(super) fn neutral_projection(
+        &self,
+        conn: &Connection,
+        run_id: &str,
+    ) -> Result<NeutralExecution, String> {
+        let (sequence, tail): (i64, String) = conn.query_row(
+            "SELECT sequence,sha256 FROM neutral_workflow_events WHERE run_id=?1 ORDER BY sequence DESC LIMIT 1",
+            [run_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(|e| format!("read neutral projection tail: {e}"))?;
+        if let Some(cached) = self.neutral_projections.lock().get(run_id)
+            && cached.snapshot.sequence == sequence
+            && cached.tail == tail
+        {
+            return Ok(cached.snapshot.clone());
+        }
+        let (snapshot, _) = replay(conn, run_id)?;
+        self.remember_neutral_projection(&snapshot, tail);
+        Ok(snapshot)
     }
+
+    fn remember_neutral_projection(&self, snapshot: &NeutralExecution, tail: String) {
+        let mut cache = self.neutral_projections.lock();
+        if snapshot.status != NeutralStatus::Running {
+            cache.remove(&snapshot.run.id);
+            return;
+        }
+        // Bounded and disposable: eviction costs a verified recovery, never a
+        // different decision. Closed runs never occupy the acceleration cache.
+        if cache.len() >= 64 && !cache.contains_key(&snapshot.run.id) {
+            cache.clear();
+        }
+        if cache
+            .get(&snapshot.run.id)
+            .is_some_and(|cached| cached.snapshot.sequence > snapshot.sequence)
+        {
+            return;
+        }
+        cache.insert(
+            snapshot.run.id.clone(),
+            VerifiedProjection {
+                snapshot: snapshot.clone(),
+                tail,
+            },
+        );
+    }
+
+    /// Current snapshot with a committed-tail check; avoids replay on a cache hit.
+    pub(super) fn current_neutral_execution(
+        &self,
+        run_id: &str,
+    ) -> Result<NeutralExecution, String> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let snapshot = self.neutral_projection(&tx, run_id)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(snapshot)
+    }
+
+    /// Explicit integrity audit and recovery entry point, not the actor read path.
+    pub(crate) fn neutral_execution(&self, run_id: &str) -> Result<NeutralExecution, String> {
+        let (snapshot, events) = replay(&self.connect()?, run_id)?;
+        if let Some(tail) = events.last() {
+            self.remember_neutral_projection(&snapshot, content_digest(tail)?);
+        }
+        Ok(snapshot)
+    }
+}
+
+/// Cursor reads verify just the selected immutable events. The public inspection
+/// view performs a separate full audit to reconstruct node history.
+fn event_page(
+    conn: &Connection,
+    run_id: &str,
+    after: i64,
+    limit: usize,
+) -> Result<Vec<NeutralEvent>, String> {
+    let retained = super::neutral::read_run(conn, run_id)?;
+    let mut statement = conn.prepare(
+        "SELECT sequence,command_id,event_json,sha256 FROM neutral_workflow_events WHERE run_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3"
+    ).map_err(|e| format!("prepare neutral event page: {e}"))?;
+    let rows = statement
+        .query_map(params![run_id, after, limit as i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| format!("read neutral event page: {e}"))?;
+    rows.map(|row| {
+        let (sequence, command_id, document, digest) = row.map_err(|e| e.to_string())?;
+        let event = super::neutral_effects::storage::decode(&document, &retained)?;
+        if event.contract_version != CONTRACT_VERSION
+            || event.sequence != sequence
+            || event.command_id != command_id
+            || content_digest(&event)? != digest
+        {
+            return Err("neutral execution event integrity mismatch".into());
+        }
+        Ok(event)
+    })
+    .collect()
 }
 
 fn replay(
@@ -1134,7 +1361,7 @@ fn replay(
     replay_until(conn, run_id, None)
 }
 
-fn replay_until(
+pub(super) fn replay_until(
     conn: &Connection,
     run_id: &str,
     through: Option<i64>,
@@ -1142,7 +1369,7 @@ fn replay_until(
     replay_observed(conn, run_id, through, |_, _| Ok(()))
 }
 
-fn replay_observed(
+pub(super) fn replay_observed(
     conn: &Connection,
     run_id: &str,
     through: Option<i64>,
@@ -1166,11 +1393,12 @@ fn replay_observed(
     for row in rows {
         let (sequence, command_id, document, digest) =
             row.map_err(|e| format!("read neutral execution event: {e}"))?;
+        #[cfg(test)]
+        measurements::VISITED.set(measurements::VISITED.get() + 1);
         if through.is_some_and(|last| sequence > last) {
             break;
         }
-        let event: NeutralEvent = serde_json::from_str(&document)
-            .map_err(|e| format!("decode neutral execution event: {e}"))?;
+        let event = super::neutral_effects::storage::decode(&document, &run)?;
         if event.contract_version != CONTRACT_VERSION
             || event.sequence != sequence
             || event.command_id != command_id
@@ -1190,9 +1418,37 @@ fn replay_observed(
                         .checked_add(1)
                         .ok_or("neutral sequence overflow")?
                     || content_digest(command)? != event.command_hash
-                    || current.decide(command, event.at_ms)?.as_ref() != Some(decision.as_ref())
+                    || !retained_shape(command, decision)
                 {
                     return Err("neutral execution decision or sequence mismatch".into());
+                }
+                // Decisions are immutable facts, not requests to the current
+                // reducer. Applying them validates retained references/fences;
+                // new decisions still pass through today's admission path.
+                if let NeutralExecutionCommand::Effect { command } = command.as_ref() {
+                    use super::neutral_effects::EffectCommand;
+                    match command {
+                        EffectCommand::Prepare { effect } => {
+                            if effect.tool.is_some() {
+                                current.validate_tool_intent(effect)?;
+                            } else {
+                                current.pending_attempt(&effect.key.fence)?;
+                            }
+                        }
+                        EffectCommand::ResourceWait { key, .. }
+                        | EffectCommand::ResolveMutation { key, .. }
+                        | EffectCommand::BindModel { key, .. }
+                        | EffectCommand::ResumeModel { key, .. }
+                        | EffectCommand::Dispatch { key }
+                        | EffectCommand::Observe { key, .. }
+                        | EffectCommand::Question { key, .. }
+                        | EffectCommand::ExpireQuestion { key }
+                        | EffectCommand::Answer { key, .. }
+                        | EffectCommand::AnswerRecorded { key, .. }
+                        | EffectCommand::Cancel { key } => {
+                            current.effect(key)?;
+                        }
+                    }
                 }
                 observe(current, decision)?;
                 current.apply(decision)?;
@@ -1205,6 +1461,56 @@ fn replay_observed(
     snapshot
         .map(|snapshot| (snapshot, events))
         .ok_or_else(|| "neutral execution history is empty".into())
+}
+
+/// Stable command/decision structure, independent of the current routing rule.
+fn retained_shape(command: &NeutralExecutionCommand, decision: &NeutralDecision) -> bool {
+    use super::neutral_effects::{EffectCommand as EC, EffectDecision as ED};
+    use NeutralDecision as D;
+    use NeutralExecutionCommand as C;
+    match (command, decision) {
+        (
+            C::Step,
+            D::Route { .. }
+            | D::Prepare { .. }
+            | D::Scope { .. }
+            | D::ArmWait { .. }
+            | D::Finish { .. }
+            | D::Failure { .. }
+            | D::Expire
+            | D::Limit { .. },
+        ) => true,
+        (C::Cancel, D::Cancel) => true,
+        (C::EnterSubflow { fence: a }, D::EnterSubflow { fence: b })
+        | (C::Dispatch { fence: a }, D::Dispatch { fence: b })
+        | (C::Complete { fence: a, .. } | C::Fail { fence: a, .. }, D::Complete { fence: b, .. }) => {
+            a == b
+        }
+        (C::EnterSubflow { .. } | C::Dispatch { .. }, D::Limit { .. }) => true,
+        (
+            C::Effect {
+                command: EC::Prepare { .. },
+            },
+            D::Limit { .. },
+        ) => true,
+        (C::Effect { command }, D::Effect { decision }) => match (command, decision.as_ref()) {
+            (EC::Prepare { effect: a }, ED::Prepare { effect: b }) => a == b,
+            (EC::ResourceWait { key: a, .. }, ED::ResourceWait { key: b, .. })
+            | (EC::ResolveMutation { key: a, .. }, ED::ResolveMutation { key: b, .. })
+            | (EC::BindModel { key: a, .. }, ED::BindModel { key: b, .. })
+            | (EC::ResumeModel { key: a, .. }, ED::ResumeModel { key: b, .. })
+            | (EC::Dispatch { key: a }, ED::Dispatch { key: b } | ED::Refuse { key: b, .. })
+            | (EC::Observe { key: a, .. }, ED::Observe { key: b, .. })
+            | (EC::Question { key: a, .. }, ED::Question { key: b, .. })
+            | (
+                EC::Answer { key: a, .. } | EC::AnswerRecorded { key: a, .. },
+                ED::Answer { key: b, .. },
+            )
+            | (EC::Cancel { key: a }, ED::Cancel { key: b }) => a == b,
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// The exact parent invocation of a normally returned child, proved by replay.

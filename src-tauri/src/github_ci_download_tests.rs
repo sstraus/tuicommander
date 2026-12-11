@@ -1,5 +1,6 @@
 use super::*;
 use crate::github_account::{GitHubAccount, GitHubHost};
+use crate::provider_gateway::contracts::Origin;
 use mockito::{Matcher, Server};
 
 // Catches: bearer auth leaks to redirected blob storage; GHE uses ambient credentials.
@@ -27,11 +28,13 @@ async fn ghe_log_redirect_strips_authorization_and_retains_only_the_utf8_tail() 
     *state.github.token.write() = Some("ambient-must-not-be-used".into());
     let account = GitHubAccount::ghe_pat(GitHubHost::new("ghe.acme.com").unwrap(), None);
     let api = RepoApi {
+        workflow_run: None,
         state: &state,
         account,
         token: "named-ghe-token".into(),
         owner: "team".into(),
         repo: "project".into(),
+        origin: crate::provider_gateway::contracts::Origin::interactive("test"),
     };
     let mut request = api.text_request("actions/jobs/7/logs").build().unwrap();
     assert_eq!(
@@ -44,12 +47,55 @@ async fn ghe_log_redirect_strips_authorization_and_retains_only_the_utf8_tail() 
         .parse()
         .unwrap();
     let request = reqwest::RequestBuilder::from_parts(state.http_client.clone(), request);
-    let tail = download_text_tail(&state, &api.account, request, 14)
-        .await
-        .unwrap();
+    let tail = download_text_tail(
+        &state,
+        &api.account,
+        Origin::interactive("test"),
+        request,
+        14,
+    )
+    .await
+    .unwrap();
     assert_eq!(tail, "\nlast failure\n");
     redirect.assert_async().await;
     storage.assert_async().await;
+}
+
+// Catches: a CI log kept in the gateway cache, so the second fetch of a running
+// job's log returns the first, stale copy and the raw text stays stored.
+#[tokio::test]
+async fn ci_log_is_fetched_again_and_never_cached() {
+    let mut server = Server::new_async().await;
+    let path = "/repos/team/project/actions/jobs/9/logs";
+    let first = server
+        .mock("GET", path)
+        .with_body("step 1\n")
+        .expect(1)
+        .create_async()
+        .await;
+    let state = crate::state::tests_support::make_test_app_state();
+    let account = GitHubAccount::ghe_pat(GitHubHost::new("ghe.acme.com").unwrap(), None);
+    let url = format!("{}{path}", server.url());
+    let fetch = || {
+        download_text_tail(
+            &state,
+            &account,
+            Origin::interactive("test"),
+            state.http_client.get(&url),
+            64,
+        )
+    };
+    assert_eq!(fetch().await.unwrap(), "step 1\n");
+    first.assert_async().await;
+    first.remove_async().await;
+    let second = server
+        .mock("GET", path)
+        .with_body("step 1\nstep 2\n")
+        .expect(1)
+        .create_async()
+        .await;
+    assert_eq!(fetch().await.unwrap(), "step 1\nstep 2\n");
+    second.assert_async().await;
 }
 
 // Catches: log download buffers the error prefix instead of preserving bounded diagnostics.
@@ -65,7 +111,7 @@ async fn text_download_error_keeps_status_and_sanitized_bounded_tail() {
     let state = crate::state::tests_support::make_test_app_state();
     let account = GitHubAccount::ghe_pat(GitHubHost::new("ghe.acme.com").unwrap(), None);
     let request = state.http_client.get(format!("{}/logs", server.url()));
-    let error = download_text_tail(&state, &account, request, 32)
+    let error = download_text_tail(&state, &account, Origin::interactive("test"), request, 32)
         .await
         .unwrap_err();
     assert!(error.starts_with("GitHub API error (404 Not Found): "));
@@ -85,9 +131,11 @@ async fn rest_json_error(status: usize, headers: &[(&str, &str)], body: &str) ->
     let state = crate::state::tests_support::make_test_app_state();
     let account = GitHubAccount::ghe_pat(GitHubHost::new("ghe.acme.com").unwrap(), None);
     let request = state.http_client.get(format!("{}/x", server.url()));
-    let error = rest_json(&state, &account, request).await.unwrap_err();
+    let error = rest_json(&state, &account, Origin::interactive("test"), request)
+        .await
+        .unwrap_err();
     mock.assert_async().await;
-    error
+    error.into()
 }
 
 // Catches: REST paths keep their own "GitHub API failed" wording, so the same
@@ -116,7 +164,7 @@ async fn rest_errors_use_the_graphql_layer_wording() {
             "GitHub API error (502 Bad Gateway): <html> Bad gateway </html>",
         ),
     ] {
-        assert_eq!(rest_json_error(status, &[], body).await, expected);
+        assert_eq!(Box::pin(rest_json_error(status, &[], body)).await, expected);
     }
 }
 
@@ -124,16 +172,16 @@ async fn rest_errors_use_the_graphql_layer_wording() {
 // "rate-limit:" classification the UI and breaker key on.
 #[tokio::test]
 async fn rest_rate_limits_keep_the_shared_rate_limit_classification() {
-    let limited = rest_json_error(429, &[("retry-after", "30")], "{}").await;
+    let limited = Box::pin(rest_json_error(429, &[("retry-after", "30")], "{}")).await;
     assert!(limited.starts_with("rate-limit:"), "{limited}");
-    let exhausted = rest_json_error(
+    let exhausted = Box::pin(rest_json_error(
         403,
         &[
             ("x-ratelimit-remaining", "0"),
             ("x-ratelimit-reset", "99999999999"),
         ],
         r#"{"message":"API rate limit exceeded"}"#,
-    )
+    ))
     .await;
     assert!(exhausted.starts_with("rate-limit:"), "{exhausted}");
 }

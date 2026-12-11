@@ -58,3 +58,5 @@ Generator mode passed; the same run found an unreachable legacy accepted end in
 the new issue converter. That terminal node is removed. Normal catalog drift
 comparison and the current production-dispatch test run separately; this capture
 is not an effect-execution or live-provider parity claim.
+
+CI-wait contract update (2026-12-09, 3452-18c2): the shared check-gate descriptor now lists `pending` and `failed`; all other capture fields are retained. The change is a descriptor-contract update, not a new provider capture.

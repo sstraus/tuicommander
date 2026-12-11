@@ -53,7 +53,7 @@ describe("trackQuestionReminder", () => {
 
 	it("is cancelled when the pending state turns into an error", () => {
 		store.setAwaitingInput(id, "question", true);
-		store.setAwaitingInput(id, "error", true);
+		store.update(id, { awaitingInput: null, sessionActivity: "error" });
 		vi.advanceTimersByTime(QUESTION_REMINDER_MS * 2);
 		expect(playQuestionReminder).not.toHaveBeenCalled();
 	});

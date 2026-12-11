@@ -152,7 +152,8 @@ pub struct NotificationDelivery {
     pub settled_ms: Option<i64>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, schemars::JsonSchema)]
+#[schemars(inline)]
 pub enum SummaryWindow {
     #[serde(rename = "24h")]
     Day,

@@ -4,7 +4,6 @@
 Dry runs do not build, create directories, read application config, or launch TUIC.
 """
 import argparse
-import hashlib
 import fcntl
 import hashlib
 import json
@@ -58,13 +57,27 @@ def build_runner() -> list[str]:
     return [slot] if slot and Path(slot).is_file() else []
 
 
-def plan(instance: str, port: str, speech_output: bool = False) -> dict:
+def cargo_path_prefix() -> "str | None":
+    """Keep the managed build path when mbx is installed; allow public checkouts without it."""
+    shim_dir = Path.home() / "Library/Application Support/mbx/bin"
+    return str(shim_dir) if (shim_dir / "cargo").exists() or shutil.which("mbx") else None
+
+
+def plan(instance: str, port: str, speech_output: bool = False,
+         ego_executable: str | None = None) -> dict:
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", instance) or instance == "default":
         raise ValueError("instance must be a non-default lowercase DNS label")
     if not port.isascii() or not port.isdecimal() or not 1024 <= int(port) <= 65535 or int(port) == 9876:
         raise ValueError("port must be in 1024..65535 and must not be 9876")
     if speech_output and not instance.startswith("agent-test-"):
         raise ValueError("speech output requires an agent-test-<name> instance")
+    if ego_executable is not None:
+        if instance != "agent-test" and not instance.startswith("agent-test-"):
+            raise ValueError("--ego-executable requires an agent-test instance")
+        launcher = Path(ego_executable).expanduser().resolve()
+        if not launcher.is_file() or not os.access(launcher, os.X_OK):
+            raise ValueError(f"--ego-executable must name an executable file: {launcher}")
+        ego_executable = str(launcher)
     if os.environ.get("CARGO_TARGET_DIR"):
         raise ValueError("unset CARGO_TARGET_DIR; mbx owns the target directory")
     # Short, instance-specific runtime files. The directory takes 8 hex digits
@@ -98,6 +111,7 @@ def plan(instance: str, port: str, speech_output: bool = False) -> dict:
     return {
         "binary": str(executable),
         "config_dir": str(Path.home() / "Library/Application Support/com.tuic.commander/instances" / instance),
+        **({"ego_executable": ego_executable} if ego_executable is not None else {}),
         "listener": f"127.0.0.1:{int(port)} (no port fallback)",
         "socket": str(socket),
         "connect": f"curl --unix-socket '{socket}' http://localhost/health # Agents use this socket; TCP requires Basic auth",
@@ -107,7 +121,7 @@ def plan(instance: str, port: str, speech_output: bool = False) -> dict:
                         **({"_RJEM_MALLOC_CONF": os.environ.get("_RJEM_MALLOC_CONF", "prof:true,prof_active:false")} if os.environ.get("AGENT_TEST_HEAP_PROFILE") == "1" else {})},
         "cargo": cargo,
         "frontend": ["pnpm", "exec", "vite", "build"],
-        "build_environment": {"PATH_prefix": str(Path.home() / "Library/Application Support/mbx/bin"), "TAURI_CONFIG": json.dumps(override)},
+        "build_environment": {"PATH_prefix": cargo_path_prefix(), "TAURI_CONFIG": json.dumps(override)},
         "launch": [str(executable)],
         "disabled": ["global shortcuts", "microphone" if speech_output else "dictation/microphone", "Telegram", "updater", "global MCP install", "global CLI mutations", "global agent hooks", "deep links", "sleep inhibition"],
     }
@@ -143,6 +157,34 @@ def check_reused_build(launch: dict, expected: str) -> dict:
     return hashes
 
 
+def configure_ego(launch: dict) -> None:
+    if "ego_executable" not in launch:
+        return
+    config = Path(launch["config_dir"]) / "config.json"
+    expected = Path.home().resolve().joinpath(*config.relative_to(Path.home()).parts)
+    if config.resolve() != expected:
+        raise ValueError(f"refusing redirected agent-test config path: {config}")
+    try:
+        document = json.loads(config.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        document = {}
+    if not isinstance(document, dict):
+        raise ValueError(f"agent-test config is not a JSON object: {config}")
+    document["ego_executable"] = launch["ego_executable"]
+    config.parent.mkdir(parents=True, exist_ok=True)
+    # Replace atomically, rather than truncating an existing (possibly hard-linked) file.
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=config.parent,
+                                     delete=False) as staged:
+        pending = Path(staged.name)
+        try:
+            json.dump(document, staged, indent=2)
+            staged.write("\n")
+            staged.close()
+            pending.replace(config)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
 def start(launch: dict, reuse_sha256=None) -> int:
     if sys.platform != "darwin":
         raise RuntimeError("agent-test is a macOS desktop target")
@@ -160,12 +202,14 @@ def start(launch: dict, reuse_sha256=None) -> int:
         # rustc can itself embed jemalloc without profiling: diagnostic options
         # belong to the app process, never mbx/rustc or frontend build tools.
         env.pop("_RJEM_MALLOC_CONF", None)
-        env["PATH"] = str(Path.home() / "Library/Application Support/mbx/bin") + os.pathsep + env["PATH"]
-        shim = Path.home() / "Library/Application Support/mbx/bin/cargo"
-        if shutil.which("cargo", path=env["PATH"]) != str(shim):
-            raise RuntimeError("cargo must resolve to the mbx shim")
+        prefix = launch["build_environment"]["PATH_prefix"]
+        if prefix:
+            env["PATH"] = prefix + os.pathsep + env.get("PATH", os.defpath)
+            if shutil.which("cargo", path=env["PATH"]) != str(Path(prefix) / "cargo"):
+                raise RuntimeError("cargo must resolve to the mbx shim")
         if reuse_sha256 is None:
-            subprocess.run(["mbx", "doctor"], env=env, cwd=ROOT, check=True)
+            if prefix:
+                subprocess.run(["mbx", "doctor"], env=env, cwd=ROOT, check=True)
             runner = build_runner()
             subprocess.run([*runner, *launch["frontend"]], env=env, cwd=ROOT, check=True)
             # Embedded assets, separate application identity, no dev server or bundle writes.
@@ -203,6 +247,7 @@ def start(launch: dict, reuse_sha256=None) -> int:
         for key in ("TUIC_SOCKET", "TUIC_DEV_BIN_DIR", "TUIC_MCP_CONFIG_OWNER", "TUIC_CAPTURE_DIR", "TUIC_SESSION", "TUIC_PARENT"):
             env.pop(key, None)
         env.update(launch["environment"])
+        configure_ego(launch)
         fifo = Path(launch["stop_fifo"])
         fifo.unlink(missing_ok=True)
         os.mkfifo(fifo, 0o600)
@@ -242,8 +287,11 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--speech-output", action="store_true", help="enable TTS only; microphone remains disabled")
     parser.add_argument("--reuse-build-sha256", help="restart the existing isolated binary only at this exact digest")
+    parser.add_argument("--ego-executable", help="set the ego launcher in the isolated instance only")
     args = parser.parse_args()
-    launch = plan(args.instance, args.port, args.speech_output)
+    if args.action != "start" and args.ego_executable is not None:
+        parser.error("--ego-executable is only valid for start")
+    launch = plan(args.instance, args.port, args.speech_output, args.ego_executable)
     if args.dry_run:
         print(json.dumps(launch, indent=2))
         return 0

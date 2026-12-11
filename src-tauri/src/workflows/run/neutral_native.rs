@@ -32,21 +32,23 @@ pub(super) fn capture<'a>(
             if descriptor.handler.name != "native.verification.run" {
                 continue;
             }
-            let Some(DataSource::Constant { value }) = publication
+            let source = publication
                 .definition
                 .input_bindings
                 .get(&activity)
-                .and_then(|bindings| bindings.get("request"))
-            else {
-                return Err(
-                    "native verification requires a published constant check request".into(),
-                );
-            };
-            let name = value
-                .get("check")
-                .and_then(|v| v.as_str())
-                .filter(|name| !name.trim().is_empty())
-                .ok_or("published native verification check name unavailable")?;
+                .and_then(|bindings| bindings.get("request"));
+            let name = match source {
+                Some(DataSource::Constant { value }) => {
+                    value.get("check").and_then(serde_json::Value::as_str)
+                }
+                Some(DataSource::Object { fields }) => match fields.get("check") {
+                    Some(DataSource::Constant { value }) => value.as_str(),
+                    _ => None,
+                },
+                _ => None,
+            }
+            .filter(|name| !name.trim().is_empty())
+            .ok_or("native verification requires a published constant check name")?;
             checks.insert(name.to_owned());
         }
     }

@@ -1,4 +1,5 @@
 //! Repo tool access to the same Tasks provider ports used by the views.
+use super::mcp_repo_action::{WorkItemRead, WorkItemWrite};
 use crate::{
     AppState,
     work_items::{
@@ -7,7 +8,6 @@ use crate::{
         provider_bridge::{self, ProviderRequest},
     },
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -15,10 +15,8 @@ const INVALID_REPLY: &str = "Invalid work-item provider response";
 const WRITES_DISABLED: &str =
     "Work-item writes are disabled; enable mcp_work_item_writes to opt in";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Input {
-    action: String,
+    write: bool,
     reference: Option<WorkItemRef>,
     url: Option<String>,
     key: Option<String>,
@@ -171,7 +169,7 @@ async fn execute(
     input: Input,
     caller: Option<&str>,
 ) -> Result<Value, String> {
-    let write = input.action == "work_item_act";
+    let write = input.write;
     if write && !state.config.read().mcp_work_item_writes {
         return Err(WRITES_DISABLED.into());
     }
@@ -239,12 +237,46 @@ async fn execute(
     untrusted(detail)
 }
 
-pub(super) async fn handle(state: &Arc<AppState>, args: &Value, caller: Option<&str>) -> Value {
-    let result = match decode::<Input>(args.clone()) {
-        Ok(input) => execute(state, input, caller).await,
-        Err(_) => Err("Invalid work-item request".into()),
+pub(super) async fn read(
+    state: &Arc<AppState>,
+    request: WorkItemRead,
+    caller: Option<&str>,
+) -> Value {
+    let input = Input {
+        write: false,
+        reference: request.reference,
+        url: request.url,
+        key: request.key,
+        provider_id: request.provider_id,
+        account_id: request.account_id,
+        cursor: request.cursor,
+        limit: request.limit,
+        operation: request.operation,
     };
-    result.unwrap_or_else(|error| json!({"error":error}))
+    execute(state, input, caller)
+        .await
+        .unwrap_or_else(|error| json!({"error":error}))
+}
+
+pub(super) async fn write(
+    state: &Arc<AppState>,
+    request: WorkItemWrite,
+    caller: Option<&str>,
+) -> Value {
+    let input = Input {
+        write: true,
+        reference: request.reference,
+        url: request.url,
+        key: request.key,
+        provider_id: request.provider_id,
+        account_id: request.account_id,
+        cursor: None,
+        limit: None,
+        operation: Some(request.operation),
+    };
+    execute(state, input, caller)
+        .await
+        .unwrap_or_else(|error| json!({"error":error}))
 }
 
 #[cfg(test)]

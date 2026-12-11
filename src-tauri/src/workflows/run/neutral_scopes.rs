@@ -446,30 +446,19 @@ impl NeutralExecution {
             NeutralScopeKind::Loop { iteration, carried } => {
                 let contract = &definition.loops[name];
                 let slot = scope.slots.values().next().ok_or("loop body unavailable")?;
-                let attempt = slot.attempt.as_ref().ok_or("loop body has no attempt")?;
-                if attempt.fence != slot.owner {
-                    return Err("loop attempt owner changed".into());
-                }
-                let result = attempt.result.as_ref().ok_or("loop body is pending")?;
-                if matches!(result, NeutralResult::Failed { .. }) {
-                    let result = crate::workflows::loop_data::LoopResult {
-                        identity: scope.identity.clone(),
-                        iteration: iteration - 1,
-                        fields: carried.clone(),
-                    };
-                    (
-                        "failed".into(),
-                        Some(crate::workflows::scope_data::loop_snapshot(
-                            contract, &result,
-                        )),
-                    )
+                let completed = if slot.skipped.is_some() {
+                    None
                 } else {
-                    let NeutralResult::Completed {
-                        outputs: values, ..
-                    } = result
-                    else {
-                        unreachable!()
-                    };
+                    let attempt = slot.attempt.as_ref().ok_or("loop body has no attempt")?;
+                    if attempt.fence != slot.owner {
+                        return Err("loop attempt owner changed".into());
+                    }
+                    match attempt.result.as_ref().ok_or("loop body is pending")? {
+                        NeutralResult::Failed { .. } => None,
+                        NeutralResult::Completed { outputs, .. } => Some((attempt, outputs)),
+                    }
+                };
+                if let Some((attempt, values)) = completed {
                     let mut outputs = self.activity_outputs.clone();
                     outputs.insert(
                         slot.activity,
@@ -524,6 +513,18 @@ impl NeutralExecution {
                         }
                     };
                     (outcome.into(), Some(values))
+                } else {
+                    let result = crate::workflows::loop_data::LoopResult {
+                        identity: scope.identity.clone(),
+                        iteration: iteration - 1,
+                        fields: carried.clone(),
+                    };
+                    (
+                        "failed".into(),
+                        Some(crate::workflows::scope_data::loop_snapshot(
+                            contract, &result,
+                        )),
+                    )
                 }
             }
         };

@@ -1,5 +1,6 @@
 import { render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { installCanvasTerminalFixture } from "../helpers/canvasTerminalFixture";
 
 const { subscribe, streamError, visibility } = vi.hoisted(() => ({
 	subscribe: vi.fn<() => Promise<void>>(),
@@ -39,10 +40,7 @@ beforeEach(() => {
 	subscribe.mockReset().mockResolvedValue(undefined);
 	vi.spyOn(appLogger, "warn").mockImplementation(() => {});
 	vi.spyOn(appLogger, "error").mockImplementation(() => {});
-	Object.defineProperty(document, "fonts", {
-		configurable: true,
-		value: { load: () => Promise.resolve([]), ready: Promise.resolve() },
-	});
+	installCanvasTerminalFixture({ observers: false });
 	vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
 		clearRect: vi.fn(),
 		setTransform: vi.fn(),

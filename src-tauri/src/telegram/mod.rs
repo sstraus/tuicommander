@@ -21,6 +21,7 @@ mod streaming;
 mod tool;
 mod workflow;
 pub(crate) use native::start;
+pub(crate) use notifications::workflow_notice;
 pub(crate) use tool::{definition as tool_definition, handle as handle_tool};
 pub(crate) use workflow::execute as workflow_execute;
 
@@ -45,6 +46,9 @@ pub(crate) enum Error {
     PrivateFile,
     AlreadyOwned,
     Transport,
+    RequestFailed,
+    ResponseInterrupted,
+    UpstreamFailure(u16),
     Protocol,
     Unauthorized,
     Conflict,
@@ -74,6 +78,11 @@ impl std::fmt::Display for Error {
             Self::PrivateFile => "telegram_private_file_unavailable",
             Self::AlreadyOwned => "telegram_already_owned",
             Self::Transport => "telegram_transport_unavailable",
+            Self::RequestFailed => "telegram_request_failed",
+            Self::ResponseInterrupted => "telegram_response_interrupted",
+            Self::UpstreamFailure(status) => {
+                return write!(f, "telegram_upstream_failure: status {status}");
+            }
             Self::Protocol => "telegram_invalid_response",
             Self::Unauthorized => "telegram_unauthorized",
             Self::Conflict => {
@@ -98,3 +107,6 @@ pub(crate) use notifications::automation_notice;
 
 #[cfg(test)]
 mod streaming_tests;
+
+#[cfg(all(test, unix))]
+pub(crate) use notifications::deliver_workflow_notice_for_test;

@@ -1,10 +1,11 @@
 import { type Component, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js";
 import type { AgentType } from "../../agents";
-import { invoke, listen } from "../../invoke";
+import { invoke } from "../../invoke";
 import { createVisibilityInterval } from "../../mobile/utils/visibilityInterval";
-import { type ChatViewWake, chatViewStore } from "../../stores/chatView";
+import { type ChatViewWake, chatViewStore, chatViewWakeFor } from "../../stores/chatView";
 import { settingsStore } from "../../stores/settings";
 import { HttpRpcError } from "../../transport/http";
+import { projectChatProtocolText } from "../../utils/replyMarkers";
 import { Transcript, type TranscriptSearchRef } from "../AIChatPanel/Transcript";
 import { Button } from "../ui/Button";
 import s from "./TerminalChatView.module.css";
@@ -22,6 +23,8 @@ export const TerminalChatTranscript: Component<{
 	fontSize?: number;
 	mobile?: boolean;
 	subscribeWake?: ChatViewWake;
+	/** Owning remote connection; absent for a local terminal. */
+	connectionId?: string | null;
 	onUnavailable: (reason: string) => void;
 	onAtBottomChange?: (atBottom: boolean) => void;
 	onNewTextBelowChange?: (visible: boolean) => void;
@@ -29,6 +32,8 @@ export const TerminalChatTranscript: Component<{
 	onSearchRef?: (ref: TranscriptSearchRef | undefined) => void;
 	/** Host composer: quote reply and response feedback are drafted into it, never sent. */
 	onQuote?: (text: string) => void;
+	/** Prefill the host composer; never submit or answer a native dialog. */
+	onSuggestion?: (text: string, options?: { draft: boolean }) => void;
 	onOpenFile?: (href: string) => void | Promise<boolean | undefined> | Promise<void>;
 }> = (props) => {
 	// A submission bridges only the gap before existing state/output catches up.
@@ -99,11 +104,7 @@ export const TerminalChatTranscript: Component<{
 	onMount(() => {
 		// Even injected wakes pass through visibility gating: SSE may remain live while hidden.
 		const subscribe: ChatViewWake = (id, _wake) =>
-			props.subscribeWake
-				? props.subscribeWake(id, refresh)
-				: listen<{ session_id: string }>("chat-view-changed", (event) => {
-						if (event.payload.session_id === id) refresh();
-					});
+			props.subscribeWake ? props.subscribeWake(id, refresh) : chatViewWakeFor(props.connectionId)(id, refresh);
 		void chatViewStore.watch(props.sessionId, subscribe).then((dispose) => {
 			if (disposed) {
 				dispose();
@@ -123,6 +124,25 @@ export const TerminalChatTranscript: Component<{
 		props.activityRevision;
 		if (ready && !disposed) void chatViewStore.refreshQueue(props.sessionId).catch(() => {});
 	});
+	const entries = createMemo(() => chatViewStore.entries(props.sessionId));
+	const canSuggest = createMemo(() => {
+		if (!props.onSuggestion || props.awaitingInput || chatViewStore.state.submissions[props.sessionId]) return false;
+		// Transcript selects the latest answer, even after a newer user receipt.
+		// Stop at the receipt; merely parking a FIFO row doesn't start a new turn.
+		const messages = entries();
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const entry = messages[i];
+			if (entry.kind === "user" && entry.queuedCommandId === undefined) return false;
+			if (entry.kind !== "agent" || entry.historical) continue;
+			const projected = projectChatProtocolText(entry.text);
+			if (projected.suggestions.length) return true;
+			if (projected.body.trim()) return false;
+		}
+		return false;
+	});
+	const pickSuggestion = (text: string, options?: { draft: boolean }) => {
+		if (canSuggest()) props.onSuggestion?.(text, options);
+	};
 	return (
 		<div class={s.chatView} data-testid="terminal-chat-view">
 			{actionError() && (
@@ -131,6 +151,7 @@ export const TerminalChatTranscript: Component<{
 				</div>
 			)}
 			<Transcript
+				chatImageConnection={props.connectionId ?? undefined}
 				fontSize={props.fontSize}
 				terminalAgent={props.terminalAgent}
 				mobile={props.mobile}
@@ -140,11 +161,12 @@ export const TerminalChatTranscript: Component<{
 				onSearchRef={props.onSearchRef}
 				onOpenFile={props.onOpenFile}
 				onQuote={props.onQuote}
+				onSuggestion={canSuggest() ? pickSuggestion : undefined}
 				onShowFullText={(id) => void showFullText(id)}
 				onSendPendingNow={!props.awaitingInput ? (id) => void actOnQueued(id, true) : undefined}
 				onCancelPending={(id) => void actOnQueued(id, false)}
 				pendingAction={pendingAction() !== null}
-				entries={() => chatViewStore.entries(props.sessionId)}
+				entries={entries}
 				busy={() => !props.awaitingInput && (props.busy === true || !!chatViewStore.state.submissions[props.sessionId])}
 				busyLabel="Working…"
 				observeToolDuration={false}

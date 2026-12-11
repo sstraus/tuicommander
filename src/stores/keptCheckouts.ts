@@ -1,37 +1,22 @@
-import { createStore, produce } from "solid-js/store";
+import { invoke } from "../invoke";
+import { appLogger } from "./appLogger";
+import { repositoriesStore } from "./repositories";
 
-/** Checkouts the user answered Keep for, in memory only. The sidebar reads this to show Reset Keep. */
-function createKeptCheckoutsStore() {
-	const [kept, setKept] = createStore<Record<string, number>>({});
-	let resetHandler: ((repoPath: string, prNumber: number) => void) | null = null;
-
-	const keyOf = (repoPath: string, branch: string) => `${repoPath}\u0000${branch}`;
-
-	return {
-		isKept: (repoPath: string, branch: string): boolean => keyOf(repoPath, branch) in kept,
-		add(repoPath: string, branch: string, prNumber: number): void {
-			setKept(keyOf(repoPath, branch), prNumber);
-		},
-		remove(repoPath: string, branch: string): void {
-			setKept(produce((m) => delete m[keyOf(repoPath, branch)]));
-		},
-		clear(): void {
-			setKept(
-				produce((m) => {
-					for (const k of Object.keys(m)) delete m[k];
-				}),
-			);
-		},
-		setResetHandler(fn: ((repoPath: string, prNumber: number) => void) | null): void {
-			resetHandler = fn;
-		},
-		/** Reset Keep: the next PR notification for this checkout is processed again. */
-		reset(repoPath: string, branch: string): void {
-			const pr = kept[keyOf(repoPath, branch)];
-			if (pr === undefined) return;
-			resetHandler?.(repoPath, pr);
-		},
-	};
-}
-
-export const keptCheckoutsStore = createKeptCheckoutsStore();
+/** Read-only sidebar projection. The backend owns the fingerprint and expiry. */
+export const keptCheckoutsStore = {
+	isKept(repoPath: string, branch: string): boolean {
+		const id = repositoriesStore.workspaceIdOnBranch(repoPath, branch);
+		return id != null && repositoriesStore.get(repoPath)?.workspaces[id]?.cleanupKept === true;
+	},
+	async reset(repoPath: string, branch: string): Promise<void> {
+		const workspaceId = repositoriesStore.workspaceIdOnBranch(repoPath, branch);
+		if (!workspaceId) return;
+		try {
+			await invoke("workspace_cleanup_keep", { repoPath, workspaceId, kept: false });
+			repositoriesStore.setWorkspace(repoPath, workspaceId, { cleanupKept: false });
+			repositoriesStore.bumpGitRevision(repoPath);
+		} catch (error) {
+			appLogger.error("git", "Could not reset worktree Keep", error);
+		}
+	},
+};

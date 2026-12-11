@@ -25,7 +25,6 @@ describe("branch restore with suspended tabs (critic 1358)", () => {
 		vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
 		vi.resetModules();
 		mockInvoke.mockReset().mockResolvedValue(undefined);
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		createBranchSelectionCoordinator = (await import("../../hooks/git/createBranchSelectionCoordinator"))
 			.createBranchSelectionCoordinator;
 		repositoriesStore = (await import("../../stores/repositories")).repositoriesStore;

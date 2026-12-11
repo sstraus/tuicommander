@@ -137,12 +137,15 @@ fn revision(version: &str) -> i64 {
     let digest = Sha256::digest(version.as_bytes());
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
-    (u64::from_be_bytes(bytes) >> 1) as i64
+    // Revisions are JSON numbers echoed by JavaScript clients. Keep them exact.
+    (u64::from_be_bytes(bytes) >> 11) as i64
 }
 
 fn text(error: AdapterError) -> String {
     match error {
-        AdapterError::Conflict => "stale story revision: the story changed in its backend".into(),
+        AdapterError::Conflict => {
+            crate::error_code::ErrorCode::StaleRevision.coded("the story changed in its backend")
+        }
         other => other.to_string(),
     }
 }
@@ -180,7 +183,7 @@ impl StoryBackend for ExternalStories {
         let plan = plans
             .into_iter()
             .find(|plan| plan.id == id)
-            .ok_or_else(|| format!("plan not found: {id}"))?;
+            .ok_or_else(|| crate::error_code::ErrorCode::NotFound.coded(format!("plan {id}")))?;
         Ok(self.plan(plan))
     }
     fn require_unarchived_plan(&self, id: &str) -> Result<Plan, String> {

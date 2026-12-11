@@ -7,10 +7,10 @@
  */
 export function formatRelativeTime(
 	timestamp: number | null | undefined,
-	options?: { showDateFallback?: boolean },
+	options?: { showDateFallback?: boolean; now?: number },
 ): string {
 	if (!timestamp) return "never";
-	const diff = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+	const diff = Math.max(0, Math.floor(((options?.now ?? Date.now()) - timestamp) / 1000));
 	if (diff < 5) return "just now";
 	if (diff < 60) return `${diff}s ago`;
 	const diffMin = Math.floor(diff / 60);
@@ -22,6 +22,31 @@ export function formatRelativeTime(
 	}
 	const diffDay = Math.floor(diffHr / 24);
 	return `${diffDay}d ago`;
+}
+
+/** Compact age without "ago" for tight spaces (e.g. "5s", "3m", "2d"), from elapsed milliseconds. */
+export function formatElapsedShort(elapsedMs: number): string {
+	if (elapsedMs < 5000) return "just now";
+	if (elapsedMs < 60000) return `${Math.floor(elapsedMs / 1000)}s`;
+	if (elapsedMs < 3600000) return `${Math.floor(elapsedMs / 60000)}m`;
+	if (elapsedMs < 86400000) return `${Math.floor(elapsedMs / 3600000)}h`;
+	return `${Math.floor(elapsedMs / 86400000)}d`;
+}
+
+/**
+ * Compact duration at minute resolution with the two largest non-zero units:
+ * "48m", "15h 56m", "1d 1h". Minutes appear only under one day; under one minute is "<1m".
+ */
+export function formatTimeUntil(ms: number): string {
+	const totalMin = Math.floor(Math.max(0, ms) / 60_000);
+	if (totalMin < 1) return "<1m";
+	if (totalMin < 60) return `${totalMin}m`;
+	const totalHours = Math.floor(totalMin / 60);
+	const [big, small] =
+		totalHours < 24
+			? [`${totalHours}h`, totalMin % 60 ? `${totalMin % 60}m` : ""]
+			: [`${Math.floor(totalHours / 24)}d`, totalHours % 24 ? `${totalHours % 24}h` : ""];
+	return small ? `${big} ${small}` : big;
 }
 
 /** Format a duration in milliseconds as a human-readable string (e.g. "2m 5s"). */

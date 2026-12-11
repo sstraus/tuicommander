@@ -316,3 +316,36 @@ fn tuic_pid_is_not_a_candidate() {
         [] as [serde_json::Value; 0]
     );
 }
+
+// Catches: a failed listener scan (a listener exiting between the lsof and ps
+// reads, or lsof's tracefs warning on Linux) discarding the configured URL.
+#[tokio::test]
+async fn a_failed_listener_scan_keeps_the_configured_url() {
+    let repo = repository();
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(config.path().to_path_buf());
+    let base = crate::config::load_repo_settings();
+    let mut settings = base.clone();
+    settings.repos.insert(
+        repo.path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        crate::config::RepoSettingsEntry {
+            dev_server_url: Some("http://localhost:5173/configured".into()),
+            ..Default::default()
+        },
+    );
+    crate::config::save_repo_settings(base, settings).unwrap();
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    let response = discover_with_source(&state, repo.path(), None, |_| async {
+        Err("lsof: WARNING: can't stat() tracefs file system".to_string())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        response["servers"],
+        json!([{"url":"http://localhost:5173/configured","source":"configured"}])
+    );
+}

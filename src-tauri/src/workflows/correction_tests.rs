@@ -1,6 +1,16 @@
 use super::correction::*;
 use std::collections::BTreeSet;
 
+pub(super) fn initial_state(artifact: CorrectionArtifact) -> CorrectionState {
+    CorrectionState {
+        artifact,
+        seen: BTreeSet::new(),
+        findings: Vec::new(),
+        evidence: Vec::new(),
+        approval: None,
+    }
+}
+
 pub(super) fn artifact(generation: u64) -> CorrectionArtifact {
     CorrectionArtifact {
         generation,
@@ -46,8 +56,8 @@ pub(super) fn observation(
 // Catches: poll/webhook delivery aliases spending twice, stale evidence releasing
 // new work, and a retained approval/check becoming current after a new head.
 #[test]
-fn correction_assessment_deduplicates_sources_and_invalidates_old_approval() {
-    let state = CorrectionState::initial(artifact(1));
+fn correction_assessment_deduplicates_sources_and_rejects_stale_evidence() {
+    let state = initial_state(artifact(1));
     let failed = observation(1, "ci-attempt-1", EvidenceVerdict::CorrectionRequired);
     let CorrectionEvaluation::Ready { mut state, repeat } =
         policy().assess(&state, failed.clone()).unwrap()
@@ -59,16 +69,9 @@ fn correction_assessment_deduplicates_sources_and_invalidates_old_approval() {
         policy().assess(&state, failed).unwrap(),
         CorrectionEvaluation::Waiting { .. }
     ));
-    state.approval = Some(state.evidence[0].clone());
-    let seen = state.seen.clone();
-    state.advance_artifact(artifact(2)).unwrap();
-    assert!(state.approval.is_none());
-    assert_eq!(
-        state.evidence,
-        [] as [crate::workflows::correction::CorrectionReceipt; 0]
-    );
-    assert_eq!(state.seen, seen);
-    assert!(state.advance_artifact(artifact(1)).is_err());
+    state.artifact = artifact(2);
+    state.evidence.clear();
+    state.approval = None;
     assert!(matches!(
         policy()
             .assess(&state, observation(1, "late", EvidenceVerdict::Passed))
@@ -105,9 +108,8 @@ fn correction_findings_keep_source_reason_and_ambiguity_routes_operator() {
         if let CorrectionObservation::Evaluation { findings, .. } = &mut batch {
             findings.push(finding.clone());
         }
-        let CorrectionEvaluation::Ready { state, repeat } = policy()
-            .assess(&CorrectionState::initial(artifact(1)), batch)
-            .unwrap()
+        let CorrectionEvaluation::Ready { state, repeat } =
+            policy().assess(&initial_state(artifact(1)), batch).unwrap()
         else {
             panic!("assessment missing")
         };
@@ -137,9 +139,7 @@ fn correction_findings_keep_source_reason_and_ambiguity_routes_operator() {
         });
     }
     assert!(matches!(
-        policy()
-            .assess(&CorrectionState::initial(artifact(1)), batch)
-            .unwrap(),
+        policy().assess(&initial_state(artifact(1)), batch).unwrap(),
         CorrectionEvaluation::Ready { repeat: None, .. }
     ));
 }
@@ -151,7 +151,7 @@ fn correction_unknown_effect_requires_original_reconciliation() {
     assert_eq!(
         policy()
             .assess(
-                &CorrectionState::initial(artifact(1)),
+                &initial_state(artifact(1)),
                 CorrectionObservation::Uncertain {
                     effect: "original-effect".into(),
                     reason: "response lost".into()

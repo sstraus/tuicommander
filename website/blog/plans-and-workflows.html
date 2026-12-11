@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Plans, stories and a workflow you can draw — TUICommander Blog</title>
+  <meta name="description" content="Plans and Stories gives you a list or Kanban board of the work, a Waiting on you inbox, and a Workflow Designer for drawing how agents deliver a story, with run history you can inspect." />
+
+  <meta property="og:title" content="Plans, stories and a workflow you can draw — TUICommander" />
+  <meta property="og:description" content="Plans and Stories gives you a list or Kanban board of the work, a Waiting on you inbox, and a Workflow Designer for drawing how agents deliver a story, with run history you can inspect." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/plans-and-workflows.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-25">November 25, 2026</time>
+      <h1>Plans, stories and a workflow you can draw</h1>
+      <p class="blog-post-summary">Plans and Stories gives you a list or Kanban board of the work, a Waiting on you inbox, and a Workflow Designer for drawing how agents deliver a story, with run history you can inspect.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>Who decides a story is done?</h2>
+      <p>When several agents work on a project, “done” tends to mean “the agent said so.” You end up with a pile of work in flight and no board that shows which stories are ready, which are being worked on, and which are waiting for a person.</p>
+      <p>TUICommander now has native plans and stories, a board to read them, and a designer to describe how agents should deliver them. This post is about what you can use today.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Plans and Stories, as a list or a board</h2>
+      <p>Open <strong>Plans and Stories</strong> for a project. The Stories bar holds <strong>Status</strong>, <strong>Story type</strong>, <strong>Archived stories</strong> and a <strong>List / Kanban</strong> switch. The board has one column per native status, and an empty status collapses to a narrow rail that stays a drop target. Choose <strong>All plans</strong> to see stories from every non-archived plan together, each row showing its plan title.</p>
+      <p>Filters and the List/Kanban choice are kept for the application session, including when you detach the dialog into its own window. Story types are feature, fix, refactor, chore and task; a story without a type stays untyped, and nothing is inferred from its title.</p>
+      <figure class="blog-figure">
+        <img src="/shots/p-kanban.webp" alt="The Plans and Stories dialog showing stories on a Kanban board with one column per status" width="2000" height="1181" loading="lazy" />
+        <figcaption>The same stories as a Kanban board, one column per status.</figcaption>
+      </figure>
+      <p>The same records are reachable through the desktop app, the HTTP API and the <code>story</code> MCP tool, so an agent and you read one source of truth.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Waiting on you</h2>
+      <p>Above the plans, <strong>Waiting on you</strong> lists the native stories that wait for manual checks and the unanswered workflow questions of the open project. Select an entry to open its story, or the run history of the question’s run, where you answer it.</p>
+      <p>The activity bell notifies each waiting item once, under <strong>WAITING ON YOU</strong>, for every registered local project. The item leaves the bell when the story leaves manual checks or the question is answered. Terminal questions are separate: the terminal’s awaiting badge and the Activity Dashboard report those.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Manual QA is a real state</h2>
+      <p>Some criteria only a person can check. A story can enter <strong>QA</strong>, which has its own Kanban column and a <strong>QA only</strong> status filter. In the story details you check each manual criterion, then select <strong>QA passed</strong> or <strong>QA failed</strong>. A story reaches QA explicitly with <code>submit_qa</code>, which needs at least one manual criterion and no unchecked non-manual ones. If a workflow starts a story whose checks are all manual, the run pauses in QA before it reserves an agent or creates a worktree.</p>
+      <p>Marking a story <code>Done</code> records an approval with who made it. A completed graph run does not approve or merge a story by itself.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>A workflow you can draw</h2>
+      <p>Select a Ready story and choose <strong>Start story workflow</strong>, then pick a published workflow revision. Revisions are immutable, so a run always knows which definition it follows.</p>
+      <p>The <strong>Designer</strong> tab is where those workflows are made. Drafts sit on the left, a node palette (Planner, Implement, Review, Validate, Judge, Gate, Pause, Loop, Notify, Join) on the left below them, the graph in the middle and an inspector on the right. Add a node, connect it to the next one, edit its prompt template, then <strong>Save draft</strong> and <strong>Publish</strong>. <strong>Duplicate draft</strong> starts an independent copy, and <strong>Discard draft</strong> returns to the latest publication. Published revisions and active runs stay unchanged.</p>
+      <figure class="blog-figure">
+        <img src="/shots/p-designer.webp" alt="The Workflow designer with a draft list, a node palette, a graph canvas and a node inspector" width="2000" height="1181" loading="lazy" />
+        <figcaption>The Workflow designer: drafts, node palette, canvas and inspector.</figcaption>
+      </figure>
+      <p>Not every node can be published yet. The Designer refuses new publications that contain Gate nodes or plan-creation and coordinator nodes; keep those graphs as drafts.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Runs you can inspect</h2>
+      <p><strong>Run history</strong> shows each run’s status, story and attempt counts and its ordered events, with <strong>Load more events</strong> for long runs. Graph runs show their node activations, decisions with evidence, repair counts and pause reasons. Use <strong>Pause run</strong> or <strong>Cancel run</strong> while a graph is active. <strong>Incidents and next steps</strong> lists recorded failures, interruptions and unanswered input, and what to do next; it never retries by itself.</p>
+      <p>When a run needs a person, answer the pending input, write an explicit <strong>Resolution</strong> and choose <strong>Resume run</strong>. The backend refuses unresolved effects or invalid recovery targets.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>From an issue to a plan</h2>
+      <p>A built-in <code>github-issue-to-plan</code> template turns an issue text you supply into an implementation and verification plan. It does not fetch or change the GitHub issue: the URL you pass is provenance only. Because the selected model reads the issue text, use text you are allowed to share. The walkthrough is in the <a href="https://tuicommander.com/docs/user-guide/issue-to-plan.html">issue-to-plan guide</a>.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Open Plans and Stories, switch to Kanban, and create one story with a manual criterion. Then read the <a href="https://tuicommander.com/docs/user-guide/native-stories.html">native stories guide</a> for the Designer and run history. For agents that report into the same project, see <a href="/blog/project-progress.html">Project Progress</a>.</p>
+    </div>
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>
