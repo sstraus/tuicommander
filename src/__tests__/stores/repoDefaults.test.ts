@@ -14,10 +14,6 @@ describe("repoDefaultsStore", () => {
 		vi.resetModules();
 		mockInvoke.mockReset().mockResolvedValue(undefined);
 
-		vi.doMock("@tauri-apps/api/core", () => ({
-			invoke: mockInvoke,
-		}));
-
 		store = (await import("../../stores/repoDefaults")).repoDefaultsStore;
 		await store.hydrate();
 		mockInvoke.mockClear();

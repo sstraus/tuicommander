@@ -1,0 +1,78 @@
+.figure {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+}
+
+.figure figcaption, .source, .unavailable {
+  color: var(--fg-muted);
+  font-size: var(--font-xs);
+}
+
+.source {
+  margin-inline-start: 0.6em;
+}
+
+button[data-control-layout="card"].thumbnail {
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  cursor: zoom-in;
+}
+
+.thumbnail:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.thumbnail img {
+  display: block;
+  max-width: 100%;
+  max-height: 360px;
+  margin: 0;
+  object-fit: contain;
+}
+
+.dialog {
+  box-sizing: border-box;
+  width: min(940px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-primary);
+  color: var(--fg-primary);
+  overflow-wrap: anywhere;
+}
+
+.dialog::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+
+.dialog h2 {
+  margin: 0 0 12px;
+  font-size: var(--font-md);
+}
+
+.original {
+  display: block;
+  max-width: 100%;
+  max-height: 66dvh;
+  margin-inline: auto;
+  object-fit: contain;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}

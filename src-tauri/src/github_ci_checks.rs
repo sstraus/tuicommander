@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 use tuic_git::github::{CheckCategory, classify_check_node, dedup_rollup_nodes};
 
 const CHECKS_QUERY: &str = include_str!("../fixtures/github-ci/rollup-query.graphql");
+// Request the response OID for workflow evidence, independently of the
+// supplied query variable. Keep the recorded log-UI query unchanged.
+const GATE_QUERY: &str = include_str!("../fixtures/github-ci/gate-rollup-query.graphql");
 const CONNECTION: &str = "/data/repository/object/statusCheckRollup/contexts";
 const MAX_CHECK_PAGES: usize = 100;
 
@@ -14,8 +17,12 @@ struct CommitChecksApi<'a, A>(&'a A);
 
 impl<A: PrApi> PrApi for CommitChecksApi<'_, A> {
     async fn graphql(&self, query: &str, variables: Value) -> Result<Value, String> {
+        let first = variables["endCursor"].is_null();
         let mut page = self.0.graphql(query, variables).await?;
         if page.pointer("/data/repository/object/statusCheckRollup") == Some(&Value::Null) {
+            if !first {
+                return Err("GitHub check rollup disappeared during pagination".into());
+            }
             page["data"]["repository"]["object"]["statusCheckRollup"] = json!({
                 "contexts": {"nodes": [], "pageInfo": {"hasNextPage": false, "endCursor": null}}
             });
@@ -43,16 +50,38 @@ pub(super) async fn list_failing_checks_with(
     Ok(failing_checks_from_rollup(&Value::Array(nodes)))
 }
 
-/// Every check context of one commit, all pages, deduplicated to the latest run.
-pub(crate) async fn commit_check_nodes(
+/// Every check context of one commit, deduplicated for the log UI.
+async fn commit_check_nodes(
     api: &impl PrApi,
     owner: &str,
     repo: &str,
     head_sha: &str,
 ) -> Result<Vec<Value>, String> {
+    let nodes = read_check_candidates(api, owner, repo, head_sha, false).await?;
+    Ok(dedup_rollup_nodes(&json!({"nodes": nodes})))
+}
+
+/// The gate needs every candidate: display deduplication by bare name can
+/// discard a queued rerun or conflate providers and workflows.
+pub(crate) async fn commit_check_candidates(
+    api: &impl PrApi,
+    owner: &str,
+    repo: &str,
+    head_sha: &str,
+) -> Result<Vec<Value>, String> {
+    read_check_candidates(api, owner, repo, head_sha, true).await
+}
+
+async fn read_check_candidates(
+    api: &impl PrApi,
+    owner: &str,
+    repo: &str,
+    head_sha: &str,
+    verify_oid: bool,
+) -> Result<Vec<Value>, String> {
     let pages = graphql_pages(
         &CommitChecksApi(api),
-        CHECKS_QUERY,
+        if verify_oid { GATE_QUERY } else { CHECKS_QUERY },
         json!({"owner": owner, "name": repo, "oid": head_sha}),
         CONNECTION,
         MAX_CHECK_PAGES,
@@ -60,14 +89,21 @@ pub(crate) async fn commit_check_nodes(
     .await?;
     let mut nodes = Vec::new();
     for page in pages {
+        if verify_oid
+            && page
+                .pointer("/data/repository/object/oid")
+                .and_then(Value::as_str)
+                != Some(head_sha)
+        {
+            return Err("GitHub returned checks without the requested commit OID".into());
+        }
         let page_nodes = page
             .pointer(CONNECTION)
             .and_then(|connection| connection["nodes"].as_array())
             .ok_or("GitHub response is missing check nodes")?;
         nodes.extend(page_nodes.iter().cloned());
     }
-    // Deduplicate after combining pages: a newer rerun can be on a later page.
-    Ok(dedup_rollup_nodes(&json!({"nodes": nodes})))
+    Ok(nodes)
 }
 
 pub(super) fn failing_checks_from_rollup(nodes: &Value) -> Vec<FailingCheck> {

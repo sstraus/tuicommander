@@ -12,6 +12,21 @@
 | Persistence | JSON files via Rust | Platform-specific config directory |
 | Testing | Vitest + SolidJS Testing Library (frontend), `cargo nextest` (backend) | ~5,700 frontend tests (`vitest list`) plus a comparable Rust suite (~4,800 `#[test]`/`#[tokio::test]` attributes under `src-tauri/src`) |
 
+## Managed launch application service
+
+`launch_service` owns managed launch requests, durable launch records, process
+creation, session stop/close effects, and suspension refusal policy. Workflow and
+automation callers use typed requests and receipts. They do not create HTTP
+requests, dispatch MCP actions, or invent loopback addresses. MCP and HTTP
+adapters keep their existing authentication and map the verified caller's owner
+authority into the service. In-process run owners pass explicit internal authority.
+Launch side effects are excluded by launch key. Receipt reads and short
+revision-checked worker updates run on the blocking pool without that lock.
+Per-repository Git allocation guards still prevent workspace collisions across
+different launch keys; setup scripts run after allocation releases its guard.
+The existing peer, capability, and session publication helpers are shared with the
+adapters; their admission rules and event payloads do not change.
+
 ## Hexagonal Architecture
 
 The project follows hexagonal architecture with clear separation between layers:

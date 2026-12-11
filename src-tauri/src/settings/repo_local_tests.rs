@@ -5,6 +5,23 @@ use super::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+// A tracked `.tuic.json` must never be renamed by a read: the repository would
+// show it as deleted (review #16). The invalid bytes stay where the user put them.
+fn assert_invalid_left_in_place(path: &std::path::Path, expected: &str) {
+    assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+    let stem = path.file_stem().unwrap().to_str().unwrap();
+    let quarantined = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(Result::unwrap)
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{stem}.corrupt-"))
+        });
+    assert!(!quarantined);
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     registry: Registry,
@@ -143,7 +160,7 @@ async fn repo_local_corruption_and_invalid_value_leave_disk_unchanged() {
     let path = f.dir.path().join("one/.tuic.json");
     std::fs::write(&path, "{broken").unwrap();
     assert_eq!(f.get("one").await.unwrap_err().code, "store_failed");
-    super::repo_defaults_tests::assert_corrupt_preserved(&path, "{broken");
+    assert_invalid_left_in_place(&path, "{broken");
 }
 
 // Catches: a registered root redirecting local settings into another file through a symlink.
@@ -199,7 +216,7 @@ fn repo_local_export_rejects_corruption_and_preserves_existing_values() {
     let path = root.join(".tuic.json");
     std::fs::write(&path, "{broken").unwrap();
     assert!(crate::config::save_repo_local_config(root.to_str().unwrap().into()).is_err());
-    super::repo_defaults_tests::assert_corrupt_preserved(&path, "{broken");
+    assert_invalid_left_in_place(&path, "{broken");
     std::fs::write(&path, r#"{"base_branch":"team","mcp_upstreams":["docs"]}"#).unwrap();
     crate::config::save_repo_local_config(root.to_str().unwrap().into()).unwrap();
     let disk: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();

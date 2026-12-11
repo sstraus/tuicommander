@@ -167,3 +167,64 @@ fn a_neutral_draft_makes_its_project_use_workflow() {
     let usage = crate::mcp_http::tool_usage::read_usage().unwrap();
     assert!(usage.workflow_projects.contains(project), "{usage:?}");
 }
+
+// Catches: refreshes that publish in completion order instead of observation
+// order, so an older store read overwrites a newer cache and its notice tells
+// clients the catalogue went back.
+#[tokio::test]
+async fn an_older_usage_read_never_overwrites_a_newer_one() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let state = test_state();
+    let old = usage_for("/old/project");
+    let new = usage_for("/new/project");
+    let mut changes = state.mcp.tools_changed.subscribe();
+    let calls = AtomicUsize::new(0);
+    let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let (release, proceed) = std::sync::mpsc::channel();
+    let proceed = std::sync::Mutex::new(proceed);
+    let reader: crate::mcp_http::tool_usage::UsageReader = {
+        let (state, old, new) = (state.clone(), old.clone(), new.clone());
+        Arc::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                entered_tx.send(None).unwrap();
+                proceed
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+                return Ok(old.clone());
+            }
+            let _ = entered_tx.send(Some(*state.mcp.tool_usage.read() == old));
+            Ok(new.clone())
+        })
+    };
+    crate::mcp_http::tool_usage::spawn_updater_with(state.clone(), reader);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), entered.recv())
+            .await
+            .unwrap(),
+        Some(None)
+    );
+    crate::mcp_http::tool_usage::note_definitions_changed();
+    release.send(()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), entered.recv())
+            .await
+            .unwrap(),
+        Some(Some(true)),
+        "the next observation started before its predecessor was published"
+    );
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(10), changes.recv())
+            .await
+            .expect("a catalogue change")
+            .unwrap();
+    }
+    assert_eq!(
+        *state.mcp.tool_usage.read(),
+        new,
+        "an older read was published last"
+    );
+}

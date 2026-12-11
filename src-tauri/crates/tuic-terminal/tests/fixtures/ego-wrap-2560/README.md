@@ -4,4 +4,4 @@ Source: installed ego 0.4.0 in a real TUIC PTY created without explicit dimensio
 
 `answer.txt` is reconstructed from the answer rows in the recorded `ego80-before.bin` styled grid. The decoder omits zero-codepoint wide-cell spacers and trims final row padding. It does not insert row breaks or wrap flags. The regression test feeds this logical text through the real terminal parser and lets that parser create the wraps.
 
-Original recordings and browser capture: `/Users/stefano.straus/Gits/.tmp/ego-wrap-bar/`. See `docs/internals/2026-10-31-ego-wrap-answer-gutter.md` for commands, layer diagnosis, and evidence limits.
+Original recordings and browser captures are retained separately. This fixture contains the reconstructed logical text described above, not the original styled-grid recording.

@@ -1,0 +1,277 @@
+[
+  {
+    "name": "answer ''",
+    "input": "💬 Yes.",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "Yes.",
+    "stripped": "Yes.",
+    "answerPrefix": "",
+    "chatBody": "Yes."
+  },
+  {
+    "name": "answer '● '",
+    "input": "● 💬 Yes.",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "● Yes.",
+    "stripped": "● Yes.",
+    "answerPrefix": "● ",
+    "chatBody": "● Yes."
+  },
+  {
+    "name": "answer '⏺ '",
+    "input": "⏺ 💬 Yes.",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "⏺ Yes.",
+    "stripped": "⏺ Yes.",
+    "answerPrefix": "⏺ ",
+    "chatBody": "⏺ Yes."
+  },
+  {
+    "name": "answer '• '",
+    "input": "• 💬 Yes.",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "• Yes.",
+    "stripped": "• Yes.",
+    "answerPrefix": "• ",
+    "chatBody": "• Yes."
+  },
+  {
+    "name": "answer '◦ '",
+    "input": "◦ 💬 Yes.",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "◦ Yes.",
+    "stripped": "◦ Yes.",
+    "answerPrefix": "◦ ",
+    "chatBody": "◦ Yes."
+  },
+  {
+    "name": "answer '- '",
+    "input": "- 💬 Yes.",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "- Yes.",
+    "stripped": "- Yes.",
+    "answerPrefix": "- ",
+    "chatBody": "- Yes."
+  },
+  {
+    "name": "answer '* '",
+    "input": "* 💬 Yes.",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "* Yes.",
+    "stripped": "* Yes.",
+    "answerPrefix": "* ",
+    "chatBody": "* Yes."
+  },
+  {
+    "name": "answer '+ '",
+    "input": "+ 💬 Yes.",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "+ Yes.",
+    "stripped": "+ Yes.",
+    "answerPrefix": "+ ",
+    "chatBody": "+ Yes."
+  },
+  {
+    "name": "answer '1. '",
+    "input": "1. 💬 Yes.",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "1. Yes.",
+    "stripped": "1. Yes.",
+    "answerPrefix": "1. ",
+    "chatBody": "1. Yes."
+  },
+  {
+    "name": "answer '2) '",
+    "input": "2) 💬 Yes.",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "2) Yes.",
+    "stripped": "2) Yes.",
+    "answerPrefix": "2) ",
+    "chatBody": "2) Yes."
+  },
+  {
+    "name": "answer '◦ 1. '",
+    "input": "◦ 1. 💬 Yes.",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "◦ 1. Yes.",
+    "stripped": "◦ 1. Yes.",
+    "answerPrefix": "◦ 1. ",
+    "chatBody": "◦ 1. Yes."
+  },
+  {
+    "name": "intent ''",
+    "input": "intent: Reading files (Read)",
+    "intent": {
+      "text": "Reading files",
+      "title": "Read"
+    },
+    "suggestions": [],
+    "markerless": "intent: Reading files (Read)",
+    "stripped": "",
+    "chatBody": ""
+  },
+  {
+    "name": "suggest ''",
+    "input": "suggest: [ First | Second ]",
+    "intent": null,
+    "suggestions": [
+      "First",
+      "Second"
+    ],
+    "markerless": "suggest: [ First | Second ]",
+    "stripped": "",
+    "chatBody": ""
+  },
+  {
+    "name": "intent '● '",
+    "input": "● intent: Reading files (Read)",
+    "intent": {
+      "text": "Reading files",
+      "title": "Read"
+    },
+    "suggestions": [],
+    "markerless": "● intent: Reading files (Read)",
+    "stripped": "",
+    "chatBody": ""
+  },
+  {
+    "name": "suggest '● '",
+    "input": "● suggest: [ First | Second ]",
+    "intent": null,
+    "suggestions": [
+      "First",
+      "Second"
+    ],
+    "markerless": "● suggest: [ First | Second ]",
+    "stripped": "",
+    "chatBody": ""
+  },
+  {
+    "name": "intent '⏺ '",
+    "input": "⏺ intent: Reading files (Read)",
+    "intent": {
+      "text": "Reading files",
+      "title": "Read"
+    },
+    "suggestions": [],
+    "markerless": "⏺ intent: Reading files (Read)",
+    "stripped": "",
+    "chatBody": ""
+  },
+  {
+    "name": "suggest '⏺ '",
+    "input": "⏺ suggest: [ First | Second ]",
+    "intent": null,
+    "suggestions": [
+      "First",
+      "Second"
+    ],
+    "markerless": "⏺ suggest: [ First | Second ]",
+    "stripped": "",
+    "chatBody": ""
+  },
+  {
+    "name": "intent '• '",
+    "input": "• intent: Reading files (Read)",
+    "intent": {
+      "text": "Reading files",
+      "title": "Read"
+    },
+    "suggestions": [],
+    "markerless": "• intent: Reading files (Read)",
+    "stripped": "",
+    "chatBody": ""
+  },
+  {
+    "name": "suggest '• '",
+    "input": "• suggest: [ First | Second ]",
+    "intent": null,
+    "suggestions": [
+      "First",
+      "Second"
+    ],
+    "markerless": "• suggest: [ First | Second ]",
+    "stripped": "",
+    "chatBody": ""
+  },
+  {
+    "name": "intent '◦ '",
+    "input": "◦ intent: Reading files (Read)",
+    "intent": {
+      "text": "Reading files",
+      "title": "Read"
+    },
+    "suggestions": [],
+    "markerless": "◦ intent: Reading files (Read)",
+    "stripped": "",
+    "chatBody": ""
+  },
+  {
+    "name": "suggest '◦ '",
+    "input": "◦ suggest: [ First | Second ]",
+    "intent": null,
+    "suggestions": [
+      "First",
+      "Second"
+    ],
+    "markerless": "◦ suggest: [ First | Second ]",
+    "stripped": "",
+    "chatBody": ""
+  },
+  {
+    "name": "literal Plain prose with 💬 inside.",
+    "input": "Plain prose with 💬 inside.",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "Plain prose with 💬 inside.",
+    "stripped": "Plain prose with 💬 inside.",
+    "chatBody": "Plain prose with inside."
+  },
+  {
+    "name": "literal suggest: First | Second",
+    "input": "suggest: First | Second",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "suggest: First | Second",
+    "stripped": "suggest: First | Second",
+    "chatBody": "suggest: First | Second"
+  },
+  {
+    "name": "literal suggest: [ Only ]",
+    "input": "suggest: [ Only ]",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "suggest: [ Only ]",
+    "stripped": "suggest: [ Only ]",
+    "chatBody": "suggest: [ Only ]"
+  },
+  {
+    "name": "literal - intent: Reading files (Read)",
+    "input": "- intent: Reading files (Read)",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "- intent: Reading files (Read)",
+    "stripped": "- intent: Reading files (Read)",
+    "chatBody": "- intent: Reading files (Read)"
+  },
+  {
+    "name": "hollow-bullet answer and literal one-item suggest",
+    "input": "◦ 💬 Yes.\n◦ suggest: [ Only ]",
+    "intent": null,
+    "suggestions": [],
+    "markerless": "◦ Yes.\n◦ suggest: [ Only ]",
+    "stripped": "◦ Yes.\n◦ suggest: [ Only ]",
+    "chatBody": "◦ Yes.\n◦ suggest: [ Only ]"
+  }
+]

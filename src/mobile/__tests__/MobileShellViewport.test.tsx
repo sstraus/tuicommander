@@ -6,7 +6,10 @@ import { cleanup, render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import MobileApp from "../MobileApp";
 
-vi.mock("../../transport", () => ({ rpc: vi.fn(async () => ({ repos: {} })) }));
+vi.mock("../../transport", () => ({
+	rpc: vi.fn(async () => ({ repos: {} })),
+	subscribeEvents: vi.fn(async () => () => {}),
+}));
 vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
 vi.mock("../../stores/appLogger", () => ({ appLogger: { debug: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 vi.mock("../../stores/settings", () => ({
@@ -63,8 +66,9 @@ beforeEach(() => {
 	document.documentElement.removeAttribute("style");
 });
 
-afterEach(() => {
+afterEach(async () => {
 	cleanup();
+	await vi.dynamicImportSettled();
 	Object.defineProperty(window, "visualViewport", { configurable: true, value: undefined });
 	Object.defineProperty(window, "innerHeight", { configurable: true, value: originalInnerHeight });
 });

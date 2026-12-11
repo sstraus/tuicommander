@@ -71,9 +71,6 @@ describe("mcpPopupStore", () => {
 		mockRepoSettingsState.settings = {};
 		mockRepoSettingsState.localConfigs = {};
 
-		vi.doMock("@tauri-apps/api/core", () => ({
-			invoke: mockInvoke,
-		}));
 		vi.doMock("@tauri-apps/api/event", () => ({
 			listen: mockListen,
 		}));
@@ -116,7 +113,8 @@ describe("mcpPopupStore", () => {
 		}
 		await Promise.resolve();
 		expect(mockRemoteRpc).toHaveBeenCalledWith("get_mcp_upstream_status", undefined, "mint");
-		expect(mockInvoke).not.toHaveBeenCalled();
+		// The toast records its own timeline row; no local MCP command may run.
+		expect(mockInvoke.mock.calls.filter(([command]) => command !== "timeline_record")).toEqual([]);
 		expect(store.state.servers).toEqual(MOCK_CONFIG.servers);
 		expect(store.state.status).toEqual(MOCK_STATUS.upstreams);
 		expect(store.state.remoteStatus.mint.upstreams[0].name).toBe("remote-only");

@@ -172,6 +172,10 @@ pub(crate) fn start(state: &Arc<AppState>) {
                                         conflicted = true;
                                         super::runtime::alert(&state, Error::Conflict);
                                     }
+                                } else if let Some(error) = inbound.last_failure() {
+                                    // Transport, 5xx and 429 backoffs were silent: Settings
+                                    // showed "not connected" with no reason (review #139).
+                                    super::settings::status(&paths, false, Some(error), false);
                                 }
                                 tokio::time::sleep(delay).await
                             }
@@ -213,7 +217,7 @@ async fn wait(
             command = receive.recv() => {
                 let Some(command) = command else { return; };
                 let reply = match command {
-                    Command::Automation { .. } => continue,
+                    Command::Automation { .. } | Command::WorkflowNotice { .. } => continue,
                     Command::Workflow { reply, .. } | Command::Tool { reply, .. } | Command::Deliver { reply, .. } | Command::Update { reply, .. } | Command::SetupReply { reply, .. } => reply,
                 };
                 let _ = reply.send(Err(error));

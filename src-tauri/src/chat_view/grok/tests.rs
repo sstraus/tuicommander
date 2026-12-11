@@ -9,10 +9,15 @@ fn run(jsonl: &str) -> (Vec<Value>, GrokAdapter) {
     (updates, adapter)
 }
 
+// Every frame is a v2 `tool_call_update`; the first one of a call carries the title.
 fn of_kind<'a>(updates: &'a [Value], kind: &str) -> Vec<&'a Value> {
     updates
         .iter()
-        .filter(|u| u["sessionUpdate"] == kind)
+        .filter(|u| match kind {
+            "tool_call" => u["sessionUpdate"] == "tool_call_update" && u.get("title").is_some(),
+            "tool_call_update" => u["sessionUpdate"] == kind && u.get("title").is_none(),
+            _ => u["sessionUpdate"] == kind,
+        })
         .collect()
 }
 
@@ -118,7 +123,7 @@ fn grok_compaction_shows_a_notice_card() {
     let (updates, _) = run(line);
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0]["content"]["text"], "Conversation compacted");
-    assert_eq!(updates[0]["_meta"]["ego"]["salience"], "card");
+    assert_eq!(updates[0]["_meta"]["it.straus.ego/salience"], "card");
 }
 
 // Catches: Grok's server-side web search silently missing from the tool list.
@@ -149,7 +154,8 @@ fn grok_secret_bearing_tool_card_and_result_survive_with_redacted_content() {
     });
     let (updates, _) = run(&format!("{call}\n{result}"));
     assert_eq!(updates.len(), 2, "the call and its result must survive");
-    assert_eq!(updates[0]["sessionUpdate"], "tool_call");
+    assert_eq!(updates[0]["sessionUpdate"], "tool_call_update");
+    assert!(updates[0].get("title").is_some());
     assert_eq!(
         updates[0]["title"],
         "run_terminal_command: echo [REDACTED] safe"

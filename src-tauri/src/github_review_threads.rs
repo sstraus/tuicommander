@@ -1,4 +1,5 @@
 //! Review threads on the existing PR diff. The count-only API remains separate.
+use crate::provider_gateway::contracts::Origin;
 use crate::{
     github_pr_api::{PrApi, RepoApi},
     state::AppState,
@@ -6,7 +7,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-const THREAD_FIELDS: &str = "id path line originalLine diffSide isResolved isOutdated comments(first:100) { pageInfo { hasNextPage endCursor } nodes { id databaseId body url author { __typename login } createdAt } }";
+const THREAD_FIELDS: &str = "id path line startLine originalLine diffSide isResolved isOutdated hunk: comments(first:1) { nodes { diffHunk } } comments(first:100) { pageInfo { hasNextPage endCursor } nodes { id databaseId body url author { __typename login } createdAt } }";
 const HEAD_QUERY: &str = "query ReviewedHead($owner:String!,$repo:String!,$number:Int!) { repository(owner:$owner,name:$repo) { pullRequest(number:$number) { headRefOid } } }";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,9 +42,19 @@ fn mark_bot_authors(comments: &mut Value) {
     }
 }
 
-/// Marks the authors and attaches the finding parsed from the first comment:
-/// the comment that opened the thread states the issue; replies discuss it.
+/// Marks the authors, lifts the opening comment's diff hunk to `diffHunk` and
+/// attaches the finding parsed from the first comment: the comment that opened
+/// the thread states the issue; replies discuss it. Only the first comment's
+/// hunk is read, so the payload does not carry one hunk per reply.
 fn enrich_thread(thread: &mut Value) {
+    let hunk = thread["hunk"]["nodes"][0]["diffHunk"].clone();
+    if let Some(fields) = thread.as_object_mut() {
+        fields.remove("hunk");
+        fields.insert(
+            "diffHunk".into(),
+            if hunk.is_string() { hunk } else { Value::Null },
+        );
+    }
     mark_bot_authors(&mut thread["comments"]);
     let finding = tuic_git::review_bots::finding_for(&thread["comments"]["nodes"][0]);
     thread["finding"] = json!(finding);
@@ -186,7 +197,12 @@ pub(crate) async fn get_pr_line_threads_impl(
     after: Option<String>,
     state: &AppState,
 ) -> Result<ReviewThreadsPage, String> {
-    let api = RepoApi::resolve(state, path).await?;
+    let api = RepoApi::resolve(
+        state,
+        path,
+        Origin::interactive("review_threads.get_pr_line_threads_impl"),
+    )
+    .await?;
     read_threads(&api, api.variables(number), after).await
 }
 
@@ -209,7 +225,12 @@ pub(crate) async fn get_pr_thread_comments(
     after: Option<String>,
     state: tauri::State<'_, std::sync::Arc<AppState>>,
 ) -> Result<Value, String> {
-    let api = RepoApi::resolve(&state, &repo_path).await?;
+    let api = RepoApi::resolve(
+        &state,
+        &repo_path,
+        Origin::interactive("review_threads.get_pr_thread_comments"),
+    )
+    .await?;
     read_comments(&api, &thread_id, after).await
 }
 
@@ -221,7 +242,12 @@ pub(crate) async fn set_pr_thread_resolved(
     resolved: bool,
     state: tauri::State<'_, std::sync::Arc<AppState>>,
 ) -> Result<Value, String> {
-    let api = RepoApi::resolve(&state, &repo_path).await?;
+    let api = RepoApi::resolve(
+        &state,
+        &repo_path,
+        Origin::interactive("review_threads.set_pr_thread_resolved"),
+    )
+    .await?;
     resolve_thread(&api, &thread_id, resolved).await
 }
 
@@ -233,7 +259,12 @@ pub(crate) async fn reply_pr_thread(
     body: String,
     state: tauri::State<'_, std::sync::Arc<AppState>>,
 ) -> Result<Value, String> {
-    let api = RepoApi::resolve(&state, &repo_path).await?;
+    let api = RepoApi::resolve(
+        &state,
+        &repo_path,
+        Origin::interactive("review_threads.reply_pr_thread"),
+    )
+    .await?;
     reply_thread(&api, &thread_id, &body).await
 }
 
@@ -245,7 +276,12 @@ pub(crate) async fn submit_pr_draft_review(
     draft: DraftReview,
     state: tauri::State<'_, std::sync::Arc<AppState>>,
 ) -> Result<crate::github::PostedPrReview, String> {
-    let api = RepoApi::resolve(&state, &repo_path).await?;
+    let api = RepoApi::resolve(
+        &state,
+        &repo_path,
+        Origin::interactive("review_threads.submit_pr_draft_review"),
+    )
+    .await?;
     submit_review(&api, api.variables(pr_number), pr_number, draft).await
 }
 

@@ -19,7 +19,10 @@ export interface ReviewSession {
 	headMoved: Accessor<boolean>;
 	loading: Accessor<boolean>;
 	error: Accessor<string | null>;
-	busyThread: Accessor<string | null>;
+	/** Time of the last successful thread read; null before the first. */
+	readAt: Accessor<number | null>;
+	/** Threads with a mutation in flight. Each thread has its own slot. */
+	busyThreads: Accessor<ReadonlySet<string>>;
 	submitting: Accessor<boolean>;
 	refresh(): Promise<void>;
 	/** The diff was reopened at another head: drop threads, drafts and the move flag, then re-read. */
@@ -50,7 +53,8 @@ export function createReviewSession(
 	const [headMoved, setHeadMoved] = createSignal(false);
 	const [loading, setLoading] = createSignal(false);
 	const [error, setError] = createSignal<string | null>(null);
-	const [busyThread, setBusyThread] = createSignal<string | null>(null);
+	const [readAt, setReadAt] = createSignal<number | null>(null);
+	const [busyThreads, setBusyThreads] = createSignal<ReadonlySet<string>>(new Set());
 	const [submitting, setSubmitting] = createSignal(false);
 	let nextDraft = 0;
 	let generation = 0;
@@ -78,6 +82,7 @@ export function createReviewSession(
 			} while (after);
 			if (started !== generation) return; // reset() superseded this read
 			setThreads(all);
+			setReadAt(Date.now());
 			if (headSha() === null) {
 				setHeadSha(head);
 				onPin?.(head);
@@ -101,9 +106,18 @@ export function createReviewSession(
 		await refresh();
 	}
 
-	/** Run a thread mutation; `busyThread` and `error` describe the outcome. */
+	const setBusy = (threadId: string, busy: boolean) =>
+		setBusyThreads((all) => {
+			const next = new Set(all);
+			if (busy) next.add(threadId);
+			else next.delete(threadId);
+			return next;
+		});
+
+	/** Run a thread mutation; `busyThreads` and `error` describe the outcome. A thread with one in flight refuses another. */
 	async function mutate<T>(threadId: string, run: () => Promise<T>): Promise<T | undefined> {
-		setBusyThread(threadId);
+		if (busyThreads().has(threadId)) return undefined;
+		setBusy(threadId, true);
 		setError(null);
 		try {
 			return await run();
@@ -111,7 +125,7 @@ export function createReviewSession(
 			setError(message(e));
 			return undefined;
 		} finally {
-			setBusyThread(null);
+			setBusy(threadId, false);
 		}
 	}
 
@@ -122,7 +136,8 @@ export function createReviewSession(
 		headMoved,
 		loading,
 		error,
-		busyThread,
+		readAt,
+		busyThreads,
 		submitting,
 		refresh,
 		reset,
@@ -166,6 +181,7 @@ export function createReviewSession(
 		async submit(body, event) {
 			const head = headSha();
 			if (!head || submitting()) return false;
+			const sent = drafts();
 			setSubmitting(true);
 			setError(null);
 			try {
@@ -176,7 +192,7 @@ export function createReviewSession(
 						headSha: head,
 						body,
 						event,
-						comments: drafts().map(({ path, line, side, body: text }) => ({ path, line, side, body: text })),
+						comments: sent.map(({ path, line, side, body: text }) => ({ path, line, side, body: text })),
 					},
 				});
 			} catch (e) {
@@ -188,7 +204,8 @@ export function createReviewSession(
 			} finally {
 				setSubmitting(false);
 			}
-			setDrafts([]);
+			// Drafts added while the request was in flight were never sent: keep them.
+			setDrafts((all) => all.filter((d) => !sent.includes(d)));
 			await refresh();
 			return true;
 		},

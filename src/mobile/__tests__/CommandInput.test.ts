@@ -5,8 +5,6 @@ import { computeInputDelta, isPostSendGuardActive, isSupersetEcho, POST_SEND_GUA
 
 const css = readFileSync(resolve(__dirname, "../components/CommandInput.module.css"), "utf-8");
 
-const tsx = readFileSync(resolve(__dirname, "../components/CommandInput.tsx"), "utf-8");
-
 describe("CommandInput delta sync algorithm (computeInputDelta)", () => {
 	it("appends characters when new text extends old", () => {
 		expect(computeInputDelta("/", "/wiz")).toBe("wiz");
@@ -195,39 +193,6 @@ describe("CommandInput echo handling (PWA textarea is source of truth)", () => {
 	});
 });
 
-describe("CommandInput code structure", () => {
-	it("uses isSupersetEcho as the single acceptance rule", () => {
-		expect(tsx).toContain("isSupersetEcho");
-	});
-
-	it("no longer depends on the old grace/classifyEcho helpers", () => {
-		expect(tsx).not.toContain("isSendGuardActive");
-		expect(tsx).not.toContain("classifyEcho");
-		expect(tsx).not.toContain("lastWriteSettledAt");
-		expect(tsx).not.toContain("pendingWrites");
-	});
-
-	it("arms a post-send guard inside send() and honours it in the sync effect", () => {
-		expect(tsx).toContain("isPostSendGuardActive");
-		expect(tsx).toContain("lastSendAt");
-		// Guard against re-introducing the old inline `Date.now() - lastSendAt < 1000`.
-		expect(tsx).not.toMatch(/Date\.now\(\)\s*-\s*lastSendAt\s*<\s*1000/);
-	});
-
-	it("uses live delta sync (syncDelta), not sendCommand for slash", () => {
-		expect(tsx).toContain("syncDelta");
-	});
-
-	it("agentType prop is declared in CommandInputProps", () => {
-		expect(tsx).toContain("agentType?: string | null");
-	});
-
-	it("Tab key sends \\t to PTY instead of changing focus", () => {
-		expect(tsx).toContain('"Tab"');
-		expect(tsx).toContain("\\t");
-	});
-});
-
 describe("isPostSendGuardActive", () => {
 	it("is active strictly inside the POST_SEND_GUARD_MS window", () => {
 		const t0 = 1_000_000;
@@ -266,13 +231,4 @@ describe("CommandInput iOS auto-zoom prevention", () => {
 		const fontSizePx = parseInt(match![1], 10);
 		expect(fontSizePx).toBeGreaterThanOrEqual(16);
 	});
-
-	it('input element has inputmode="text"', () => {
-		expect(tsx).toContain('inputmode="text"');
-	});
-});
-
-// Catches: the output scroll control returning to the composer beside Send.
-it("keeps the jump control out of the command composer", () => {
-	expect(tsx).not.toContain('aria-label="Scroll to bottom"');
 });

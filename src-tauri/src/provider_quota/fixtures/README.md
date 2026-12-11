@@ -11,8 +11,8 @@ capture. They retain only the fields used by these adapters; account and credit
 amount data were omitted. Source: `ego-ai/tests/fixtures/subscription_quota/`.
 
 The `claude-status-line-stdin.json` body is the status line stdin that Claude
-Code 2.1.318 sent after its first response in the S5 spike on 2026-11-12
-(`docs/backend/quota-source-spikes.md`). Paths, the transcript location and
+Code 2.1.318 sent after its first response in the S5 spike on 2026-11-12.
+Paths, the transcript location and
 the session name were replaced; `rate_limits` is unchanged.
 
 The `grok-billing.json` field names and JSON types were recorded on

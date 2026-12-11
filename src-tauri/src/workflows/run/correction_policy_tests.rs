@@ -128,9 +128,14 @@ async fn policy_assessment_consumes_retained_role_findings_and_real_native_floor
                 .get_mut("start")
                 .unwrap()
                 .insert("next".into(), "role".into());
-            d.control
-                .edges
-                .insert("role".into(), [("complete".into(), "work".into())].into());
+            d.control.edges.insert(
+                "role".into(),
+                [
+                    ("complete".into(), "work".into()),
+                    ("exhausted".into(), "assess".into()),
+                ]
+                .into(),
+            );
         });
         let scenario = f.context.workspace_path().join("scenario.jsonl");
         let steps = std::fs::read_to_string(&scenario)

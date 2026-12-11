@@ -4,7 +4,12 @@ mod browser;
 mod command_channel;
 #[cfg(feature = "desktop")]
 pub(crate) mod commands;
+#[cfg(feature = "desktop")]
+pub(crate) mod embedded;
 pub(crate) mod extension;
+pub(crate) mod extension_chat;
+#[cfg(all(test, unix))]
+mod extension_chat_tests;
 #[cfg(feature = "desktop")]
 mod extension_process;
 #[cfg(feature = "desktop")]
@@ -28,7 +33,7 @@ mod hints;
 pub(crate) mod launcher;
 pub(crate) mod send;
 
-mod captures;
+pub(crate) mod captures;
 #[cfg(feature = "desktop")]
 mod source_cdp;
 

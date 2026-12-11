@@ -266,4 +266,12 @@ The poller consumes private-chat `/start` and six-character hexadecimal setup in
 
 ### Recent activity
 
+Registration confirms inbound ownership. Outbound Bot API failures report
+`telegram_request_failed` when the HTTP request fails before a response is
+available, `telegram_response_interrupted` when TUIC cannot finish reading an
+accepted response body, or `telegram_upstream_failure: status <code>` for a 5xx
+HTTP status or Bot API error code. These diagnostics omit URLs, tokens, message
+text and response bodies. A missing or interrupted response leaves the delivery
+outcome unknown.
+
 The app state owns a process-local 20-entry ring. Inbound native mail, setup replies, callbacks and the serialized outbound path record outcomes there. Settings snapshots return `recent_events` newest first with `id`, `time` (epoch milliseconds), `direction`, `kind`, `outcome` and `preview`. Previews are redacted before truncation to 60 Unicode characters; setup input and unauthorized message text are always replaced with `[redacted]`. Token-shaped text and six-character hexadecimal credentials are also removed from authorized previews. Draft refreshes do not fill the log. Safe errors use the existing Telegram error categories, never network response bodies. The ring is not part of `status.json` or any other persisted state; restart starts empty. Each process shows only its own activity, not a separate polling owner's history.

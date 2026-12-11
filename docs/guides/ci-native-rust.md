@@ -1,0 +1,119 @@
+# Native Rust CI
+
+Layout, caches, sccache and release-candidate selection of `ci.yml`. The overview and the
+other workflows are in [Continuous Integration](ci.md).
+
+## Native Rust jobs
+
+`ci.yml` builds each native OS once and tests it in parallel:
+
+| Job | What it does |
+|---|---|
+| `Rust (Linux-x64)` | Clippy, `cargo nextest`, doctests (one runner, no archive) |
+| `Remote daemon (no-default-features)` | `tuic-remote` check and the headless suite |
+| `Rust (macOS-ARM Clippy)`, `Rust (Windows-x64 Clippy)` | desktop embedding check, Windows library compile check, Clippy |
+| `Rust (macOS-ARM archive)`, `Rust (Windows-x64 archive)` | one `cargo nextest archive` of the whole workspace, the built fixture executables and the real relay, uploaded as an artifact |
+| `Native tests (<OS> <n>/4)` | restores the archive on the same OS and runs `--partition hash:<n>/4`; no toolchain is installed |
+| `Rust (macOS-ARM)`, `Rust (Windows-x64)` | the required check names. Each fails unless every lane and partition passed and all four partitions saw the same suite |
+
+The first partition lists the unpartitioned selection from the extracted archive.
+Each partition uploads the tests it ran in nextest's JUnit format, even when a
+test fails. The result job compares the four reports to the listing by binary ID
+and test name before it checks the lane and partition results. The comparison
+fails on a missing or repeated test, even if the total has not changed. It
+excludes ignored tests and setup scripts. A failed lane or partition still fails
+both `Rust (macOS-ARM)` and `Rust (Windows-x64)` (a job result cannot name one
+matrix leg); the lane and partition jobs say which OS broke.
+
+If a partition is interrupted, rerun only that job: it downloads the original
+archive (retained 7 days) and does not rebuild. If the archive expired, rerun the
+archive lane and its partitions. The partition verifies that the archive was built
+from the same commit. Native archives set `GGML_NATIVE=OFF`, clear only restored
+`whisper-rs-sys` build outputs and fingerprints (the dependency does not track
+changes to that environment variable), and check the Windows ggml libraries
+with `scripts/check-ggml-x86-baseline.sh`. An archive must not inherit the
+producer CPU's instruction set: its partitions can run on different CPUs.
+The runtime dictation backend test remains selected and exercises the real ggml
+registry on each consuming platform.
+
+The fixture setup scripts accept `TUIC_PREBUILT_FIXTURE_DIR`
+and the relay setup accepts `TUIC_RELAY_BIN`, so a partition builds nothing.
+
+Clippy runs with `dictation` (Linux adds `ipc-mock-test`), the tests with
+`dictation,test-fixtures`. Clippy and the test build compile different artifact
+sets (check against test builds) and share only build scripts and proc macros,
+and `test-fixtures` is an empty feature that only gates the two fixture
+binaries, so the feature difference costs no dependency rebuild. Aligning them
+would lint the fixture binaries, which fail `clippy::zombie_processes` today
+(`tests/fixtures/mcp_fixture_server.rs:277` spawns an orphan on purpose); that
+cleanup is a separate change. On Linux both Clippy and the tests enable
+`ipc-mock-test`, which compiles the nine mock-IPC tests that no other lane runs
+(repository HTTP-versus-IPC parity, the native one-shot dispatch, the desktop
+watcher event, the generated settings command). The macOS and Windows lanes do
+not enable it: those tests exercise Rust and Tauri mock-runtime logic that has no
+OS dependency. The release-candidate filter also selects all nine when the tests
+are compiled. Headless coverage stays in the Remote daemon job. Two tests keep a
+generated-IPC half behind `ipc-mock-test`
+(`branches_detail_http_and_ipc_entry_share_cached_json_until_invalidation` and the
+`agent_run_configs` case); their HTTP half always ran, their IPC half now runs on
+Linux only.
+
+## Caches and sccache
+
+Measured on run `47536246755` (green, docs-only change; every job restored no
+useful cache) and the repository cache list on 2026-12-05:
+
+| Job | sccache hits | Note |
+|---|---|---|
+| Linux Rust | 1065 of 3950 requests (32%) | no cache errors |
+| macOS | 2 of 1773 (0.14%) | 5 C/C++ cache errors |
+| macOS Clippy | 11 of 806 (1.6%) | |
+| Windows | 37 of 2362 (1.9%) | linked binaries and proc macros are not cacheable |
+| Remote daemon | 4 of 1777 (0.2%) | |
+
+The GitHub cache quota is 10 GB per repository and was 8.9 GB used (1479
+entries): four target-dir caches of 0.9 to 3 GB, one pair for each branch that ran
+(a pull request and release candidate 8), plus 1491 small sccache objects (1.2
+GB). Caches are scoped to a branch and fall back to the default branch only, and
+`main` held none. Every candidate therefore built cold, saved a copy of the
+target dir that no later candidate could restore, and evicted older entries.
+
+Decisions:
+
+- The compiler store is a sibling of the checkout, at `${{ github.workspace }}-sccache`.
+  The path has no `.` or `..` segments: the cache action rejects those segments
+  when it saves an archive. Keeping the store outside the checkout also keeps
+  it out of repository-inspection tests.
+- Only a default-branch run saves the Rust target caches. Other refs can
+  restore those caches. All native build jobs opt in to `cache-on-failure`;
+  a cache miss builds everything and skips no check or test.
+- The current CI cache layout uses a bounded local sccache store per build lane
+  instead of the earlier GitHub object backend. Keep or remove it per lane
+  after measuring a warm comparable run. Follow the [public verification
+  procedure](ci.md#public-verification-after-the-release-cycle).
+- Run `workflow_dispatch` on `main` after a change to `Cargo.lock` or a runner
+  image bump if the next release should not start cold.
+
+## Release candidates run a platform selection
+
+A push to `release/**` runs `ci.yml` with the Rust selection in
+`src-tauri/.config/nextest-release-filter.txt` (passed as `-E`), and skips Vitest.
+Pull requests, `main` and nightly run the whole suite as before. To measure a
+full-versus-selected control on the same candidate SHA, dispatch `ci.yml` on its
+candidate ref with `full_selection=true`. This runs the full Rust and Vitest
+selection without changing the candidate or publishing packages. The input is
+false by default; ordinary release pushes keep the selected tests.
+
+
+The wave validation on master already ran the full Rust and Vitest suites on the
+same code. A candidate adds only what that run cannot prove: native builds and
+Clippy on macOS and Windows (unchanged, they compile everything), the platform
+dependent tests, a smoke set, and the public snapshot build. The selection is the
+CLI, bridge, IPC, git, core, dictation and test-support crates; the integration
+binaries; the main crate's PTY, shell integration, agent hooks, plugin
+exec and filesystem, tunnels, watchers, config, worktree, remote runtime and native
+desktop modules; and, as the smoke set, `tuic-ansi`, the HTTP auth module and the
+app state. Doctests and the headless suite are not part of it. The archive
+still compiles every test binary, because compilation, not test execution, is
+the time Cargo cannot skip. A new platform dependent module belongs in the filter
+file in the commit that adds it.

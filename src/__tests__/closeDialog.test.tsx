@@ -7,7 +7,6 @@ const { mockInvoke, hydrate } = vi.hoisted(() => ({
 }));
 vi.mock("../invoke", () => ({ invoke: mockInvoke }));
 vi.mock("../stores/settings", () => ({ settingsStore: { hydrate } }));
-vi.mock("../stores/appLogger", () => ({ appLogger: { error: vi.fn() } }));
 
 import { CloseDialog } from "../components/QuitDialog/CloseDialog";
 import { closeDialogStore } from "../stores/closeDialog";

@@ -22,7 +22,9 @@ impl ProfileStore {
                 let entry = entry?;
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) == Some("toml") {
-                    let profile = Self::read_profile(&path)?;
+                    let Some(profile) = Self::read_profile_or_skip(&path) else {
+                        continue;
+                    };
                     profiles.insert(profile.id.clone(), profile);
                 }
             }
@@ -38,7 +40,9 @@ impl ProfileStore {
                     let entry = entry?;
                     let path = entry.path();
                     if path.extension().and_then(|e| e.to_str()) == Some("toml") {
-                        let profile = Self::read_profile(&path)?;
+                        let Some(profile) = Self::read_profile_or_skip(&path) else {
+                            continue;
+                        };
                         profiles.insert(profile.id.clone(), profile);
                     }
                 }
@@ -63,6 +67,7 @@ impl ProfileStore {
     /// Delete a profile by id (checks repo scope first, then global).
     /// Returns true if a file was deleted, false if the id was not found.
     pub fn delete(app_data_dir: &Path, repo_dir: Option<&Path>, id: &str) -> Result<bool> {
+        validate_id(id)?;
         // Check repo scope first.
         if let Some(repo) = repo_dir {
             let path = repo
@@ -94,7 +99,19 @@ impl ProfileStore {
     }
 
     /// Write a profile atomically: write to a temp file in the same directory, then rename.
+    /// One unreadable file must not hide every other profile (review #143).
+    fn read_profile_or_skip(path: &Path) -> Option<TunnelProfile> {
+        match Self::read_profile(path) {
+            Ok(profile) => Some(profile),
+            Err(e) => {
+                tracing::warn!(source = "tunnels", path = ?path, "skipping malformed tunnel profile: {e:#}");
+                None
+            }
+        }
+    }
+
     fn write_profile(dir: &Path, profile: &TunnelProfile) -> Result<()> {
+        validate_id(&profile.id)?;
         std::fs::create_dir_all(dir)
             .with_context(|| format!("creating tunnels directory {:?}", dir))?;
 
@@ -110,6 +127,21 @@ impl ProfileStore {
             .with_context(|| format!("renaming {:?} to {:?}", tmp_path, final_path))?;
 
         Ok(())
+    }
+}
+
+/// An id becomes a file name: refuse anything that could leave the tunnels directory
+/// (review #138). Allowed: letters, digits, `_`, `-` and non-leading `.`.
+fn validate_id(id: &str) -> Result<()> {
+    let ok = !id.is_empty()
+        && !id.starts_with('.')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if ok {
+        Ok(())
+    } else {
+        anyhow::bail!("invalid tunnel profile id {id:?}")
     }
 }
 
@@ -196,6 +228,45 @@ mod tests {
 
         let profiles = ProfileStore::load_all(&app, None).unwrap();
         assert!(profiles.is_empty());
+    }
+
+    /// Catches (review #138): an id from the HTTP delete route being joined into
+    /// the path unchecked, so `../victim` removes `<app data>/victim.toml`.
+    #[test]
+    fn delete_cannot_leave_the_tunnels_directory() {
+        let tmp = TempDir::new().unwrap();
+        let app = app_data(&tmp);
+        let repo = repo_dir(&tmp);
+        ProfileStore::save(&app, &make_profile("keep")).unwrap();
+        let victim = app.join("victim.toml");
+        std::fs::write(&victim, "precious").unwrap();
+        let repo_victim = repo.join(".tuic").join("victim.toml");
+        std::fs::create_dir_all(repo_victim.parent().unwrap()).unwrap();
+        std::fs::write(&repo_victim, "precious").unwrap();
+
+        for id in ["../victim", "..\\victim", "a/../../victim"] {
+            assert!(ProfileStore::delete(&app, Some(&repo), id).is_err(), "{id}");
+        }
+        assert!(victim.exists(), "a file outside tunnels/ was deleted");
+        assert!(
+            repo_victim.exists(),
+            "a file outside .tuic/tunnels/ was deleted"
+        );
+    }
+
+    /// Catches (review #143): one malformed profile file failing list and start
+    /// for every other profile.
+    #[test]
+    fn a_malformed_profile_file_does_not_hide_the_others() {
+        let tmp = TempDir::new().unwrap();
+        let app = app_data(&tmp);
+        let good = make_profile("good");
+        ProfileStore::save(&app, &good).unwrap();
+        std::fs::write(app.join("tunnels").join("broken.toml"), "not = [valid").unwrap();
+
+        let profiles = ProfileStore::load_all(&app, None).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, good.id);
     }
 
     #[test]

@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TUICommander 2.1.4: What needs you now — TUICommander Blog</title>
+  <meta name="description" content="Live agent work moves to the sidebar, the bell keeps history, and AI Chat lets you send a batch of choices. Here’s what shipped in 2.1.4." />
+  <meta property="og:title" content="TUICommander 2.1.4: What needs you now" />
+  <meta property="og:description" content="Live agent work moves to the sidebar, the bell keeps history, and AI Chat lets you send a batch of choices." />
+  <meta property="og:type" content="article" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/tuicommander-2-1-4.html" />
+</head>
+<body>
+  <!-- @include nav -->
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-12-08">December 8, 2026</time>
+      <h1>TUICommander 2.1.4: What needs you now</h1>
+      <p class="blog-post-summary">The sidebar shows what needs your attention. The bell tells you what happened.</p>
+    </header>
+    <div class="blog-section">
+      <h2>One place to see what’s waiting</h2>
+      <p>When agents are spread across repositories, a question you need to answer now and a report from yesterday shouldn’t be in the same list. In 2.1.4 we gave them separate places: the sidebar for live work, the bell for history.</p>
+      <p><strong>Needs you</strong> brings together agent questions, manual checks, workflow requests, pull requests that need action and unread reports. <strong>Active</strong> and <strong>Delivered</strong> show agents still in play and turns that have finished. You can fold each group and still see its counts. To find out how a workflow ended, open the bell. It groups events by day, offers filters and search, and keeps closed-terminal entries for 30 days by default. Its badge now counts app updates, not waiting work.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Choose first, send once</h2>
+      <p>When AI Chat replies with a task list, check the items you want on desktop or phone and use <strong>Send choices</strong> to send them together. Prompts sent during a turn go straight to AI Chat; its old queue is gone. That’s separate from Session Chat, which controls a terminal. The <a href="/blog/ai-chat-update.html">AI Chat deep dive</a> covers attachments, forks and delivery status.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Workflows, terminals and worktrees</h2>
+      <p>Workflow verification steps can run checks declared by the repository in <code>.tuic/checks.toml</code>. Removing a terminal from a split now keeps its session and scrollback instead of starting another shell. The worktree <strong>Keep</strong> setting is shared across views and survives restarts; automatic archiving no longer waits for a client to refresh.</p>
+    </div>
+    <div class="blog-section">
+      <h2>What shipped between 2.1 and this release</h2>
+      <p>2.1.1 brought <a href="/blog/linux-arm64-gpu-dictation.html">Vulkan dictation on Linux and Windows</a>, with CPU fallback. 2.1.2 added Linux ARM64 desktop packages and made AI Chat’s <code>/clear</code> reset agent context without deleting saved history. 2.1.3 was never published separately: its changes, including the <a href="/blog/browser-tab.html">Browser tab</a> and the <a href="/blog/plans-and-workflows.html">workflow graph editor</a>, shipped in 2.1.4.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Before you update</h2>
+      <p>Back up the application data directory before first launch if you need to keep native stories, workflow drafts or history: legacy databases are removed, not migrated. AI Chat requires an agent that supports ACP v2. See the <a href="https://github.com/sstraus/tuicommander/releases/tag/v2.1.4">release notes</a> and the <a href="https://github.com/sstraus/tuicommander/blob/main/CHANGELOG.md">changelog</a> for the rest.</p>
+    </div>
+  </article>
+  <!-- @include footer -->
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

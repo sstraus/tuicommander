@@ -7,6 +7,7 @@ The macOS desktop app supports macOS 12 Monterey or later and requires system We
 - **Node.js 24+** (the repository version is pinned in [`.nvmrc`](https://github.com/sstraus/tuicommander/blob/main/.nvmrc))
 - **Rust** (stable toolchain via rustup)
 - **Tauri CLI** (`cargo install tauri-cli`)
+- **Python 3.11+** as `python3` on `PATH` for `make check`; the Ego settings replay fixtures use `tomllib`.
 - **git** for git features. `gh` (GitHub CLI) is only a release tool; the app does not run it.
 
 > **Windows users:** See the [Windows-specific prerequisites](#windows-prerequisites) section below before proceeding.
@@ -75,7 +76,8 @@ pnpm 11 ignores the legacy `pnpm.auditConfig` field in `package.json`.
 make dev
 ```
 
-Starts the Vite dev server and Tauri app. Frontend files use Vite HMR; Rust changes require restarting the development process.
+Builds the frontend bundle and the backend from the same commit, prints that commit and starts the Tauri app on the bundle (no Vite dev server, no HMR). A later landing on master changes neither the UI nor the backend of the running app; run `make dev` again to update both. For live-reload UI work use `make test` (isolated config instance) or `pnpm dev`.
+AI Chat's ACP state owners are an exception: editing a loaded owner reloads the frontend document so an old subscription cannot share a connection cursor with a new transcript. Ordinary frontend hot updates are unchanged, and this is not a Rust restart.
 On macOS, `make dev` requires Python 3 and passes a [Cargo target runner](https://doc.rust-lang.org/cargo/reference/config.html#targetcfgrunner) to Tauri's `cargo run`. The runner copies the desktop executable and its `tuic-remote`, `tuic-bridge`, and `tuic` siblings into `~/Library/Application Support/com.tuic.commander/dev-bin/` before launch. These are real copies, not links into Cargo or mbx targets. Target cleanup can no longer remove the running desktop executable. The path stays the same across runs; files are replaced, not accumulated, and remain after exit. A second launch at that path is rejected while the runner holds its process lock. `TUIC_DEV_BIN_DIR` overrides the directory for isolated script checks. Direct `pnpm tauri dev` does not use this protection. Linux and Windows keep the normal Cargo launch.
 
 The existing MCP bridge installation still verifies and preserves its own revisions; the dev runner keeps its adjacent source available. The bridge installer runs inside the application, so it cannot protect the desktop executable before launch.
@@ -83,6 +85,8 @@ The existing MCP bridge installation still verifies and preserves its own revisi
 The macOS application firewall uses code signing for initial and tracking decisions ([Apple TN2206](https://developer.apple.com/library/archive/technotes/tn2206/)). Its UI also selects applications by filesystem path ([Apple firewall settings](https://support.apple.com/guide/mac-help/block-connections-to-your-mac-with-a-firewall-mh34041/mac)). Both the executable path and signing identity matter: a stable existing path contains the missing-executable failure, but does not promise unchanged firewall permission after a rebuild changes the signature. Confirm LAN and tailnet access after the next launch; no firewall setting is changed by the runner.
 Vite excludes backend files and repository tooling output such as `.tmp/`, `target/`, `dist/`, coverage, reports, plans, stories, and docs from its watcher. Mutation testing keeps its disposable checkout under `.tmp/`; its HTML files must not reload the live WebView. Changes to this watch configuration require restarting the Vite dev server.
 The watch allowlist and Tauri version are resolved from the directory containing `vite.config.ts`, so starting Vite from another working directory still uses this checkout's inputs.
+
+Vite pre-bundles the lazy editor's CodeMirror dependencies at startup so opening or restoring an editor tab does not trigger late optimization of those packages.
 
 ### macOS application icon
 
@@ -101,6 +105,9 @@ the system `iconutil` command.
 
 ### Isolated agent desktop checks (macOS)
 
+Each named instance and checkout has its own WebView profile identifier. Local storage, including AI Chat tabs and first-reply setup state, does not carry over from another test instance. Use a new `AGENT_TEST_INSTANCE=agent-test-<name>` for a fresh-profile check; do not clear a shared WebView store.
+
+
 Use a linked worktree, not the daily checkout. Inspect the complete plan first:
 
 ```bash
@@ -112,13 +119,15 @@ make agent-test-stop
 
 The dry run does not build, create runtime files, read application configuration,
 or start a desktop process. The launch runs in the foreground. It builds the
-frontend, then uses one Cargo build through the mbx shim for
+frontend, then uses one Cargo build for
 `tuicommander-agent-test`, `tuic-bridge` and `tuic`. A build admission wrapper
 (e.g. the orchestrator's build-slot script) serializes these builds when
 `TUIC_BUILD_SLOT` names an executable one; `scripts/replay-oracle.sh` honours it
 too. When `TUIC_BUILD_FREEZE` names an existing freeze file, the launch refuses to
-build unless that file allows it. `mbx doctor` must
-succeed. Do not set `CARGO_TARGET_DIR`. No Vite server, Tauri watcher, release
+build unless that file allows it. If mbx is installed, the launcher requires its
+Cargo shim and a successful `mbx doctor`; it does not fall back on a broken mbx
+setup. Without mbx, it uses Cargo from `PATH`. The dry run shows the shim
+`PATH_prefix`, or `null` for ordinary Cargo. Do not set `CARGO_TARGET_DIR`. No Vite server, Tauri watcher, release
 bundle, signing operation or installed executable is involved. Embedded frontend
 assets use `tauri/custom-protocol` even though this is a debug build.
 
@@ -301,6 +310,13 @@ native `orderFront` presentation must make this observer fail; source contracts
 alone are not behavioral RED evidence. This native check is intentionally not
 part of the unattended shell/Rust/JS suites.
 
+For AI Chat checks, pass `AGENT_TEST_EGO_EXECUTABLE="$(command -v ego)"` to
+`make agent-test` (the underlying script option is `--ego-executable <path>`).
+Use a fresh `agent-test-<name>` instance. The launcher must be an executable
+file. Startup saves only the executable path in that instance's `config.json`;
+it does not change or copy the daily profile or provision ego credentials. A dry
+run validates and reports the path without writing it.
+
 #### Shared-resource audit
 
 | Resource | Agent-test policy |
@@ -312,7 +328,7 @@ part of the unattended shell/Rust/JS suites.
 | Microphone and dictation | Not compiled by default. With explicit authorization, `AGENT_TEST_SPEECH_OUTPUT=1` and an `agent-test-<name>` instance enable runtime speech output only: effective listening is forced off, microphone permission/capture is refused, and global input ownership stays disabled. Speech output is audible; do not use this option without authorization. |
 | Telegram bot | Supervisor never starts, tool availability is false, and setup changes are rejected. A copied or previously saved bot configuration cannot start polling. |
 | Global CLI | Startup auto-update is skipped. Explicit installation, update and removal are rejected before sidecar resolution or filesystem changes, including elevated helper paths. |
-| Global agent hooks | Hook enable and disable requests are rejected over IPC and HTTP before saving the instance flag or changing shared Claude, Gemini, Grok, Codex or OpenCode files. Read-only hook status remains available. |
+| Global agent hooks | Hook enable and disable requests are rejected over IPC and HTTP before saving the instance flag or changing shared Claude, Antigravity, Grok, Codex or OpenCode files. Read-only hook status remains available. |
 | Global agent MCP configuration | Startup installation cannot claim ownership, even with an inherited owner override; explicit install/remove writes are rejected. |
 | Updater | No native updater plugin, no channel checks and automatic updates default off. The test cannot replace the daily bundle. |
 | Deep links, release single-instance lock and login items | Deep-link plugin is not installed. This debug-only binary never takes the release single-instance lock. Desktop startup has no login-item registration; remote service installation is an explicit operation, not part of this target. |
@@ -334,7 +350,9 @@ simultaneous listeners or global-input isolation have been verified live.
 
 ### Development backend restart warning
 
-`tauri dev --no-watch` keeps the Rust process running while Vite reloads the UI.
+`tauri dev --no-watch` keeps the Rust process running while Vite reloads the UI
+(`make test` and `pnpm dev`; `make dev` serves a built bundle and shows no warning
+because UI and backend come from one commit).
 A short, dismissible warning appears when a Cargo-recorded input is newer than
 its executable, or the backend executable was rebuilt after application entry.
 It shows compact backend/tree identifiers (source SHA plus timestamp token) and
@@ -411,6 +429,14 @@ Test scratch comes from your temp directory, never from `$HOME`:
 | base | `TUIC_TEST_TMP_BASE` (opt-in) → `<host temp>/tuic-tests` |
 | root | an inherited `TUIC_TEST_TMP_ROOT`, used as is and never deleted → `scripts/with-test-tmp.sh`: a fresh `<base>/tuic-run.XXXXXX`, removed on exit; nextest without the wrapper, a bare test binary and the shell tests: the per-checkout `<base>/tuic-co-<checkout hash>` |
 | Unix sockets | `TUIC_TEST_SOCKET_ROOT` → a private, random `<host temp>/t.XXXXXX` per test process (mode 0700, removed when the process exits) → fail; never `/tmp` |
+
+When the host temp dir is too long for the socket mbx binds inside the per-run
+root (default macOS `/private/var/folders/xx/.../T` is 56 bytes; the budget is 51)
+and `mbx` is on `PATH`, `scripts/with-test-tmp.sh` puts the run dir in a short
+private per-user directory, `/tmp/tuic-<uid>` (mode 0700, outside `$HOME` and the
+checkout), instead of failing. It refuses that directory when it is a symlink or
+not owned by you, and fails only when even it does not fit.
+`TUIC_TEST_FALLBACK_PARENT` replaces `/tmp` (the shell test uses it).
 
 `scripts/with-test-tmp.sh`, `src-tauri/scripts/nextest-test-tmp.{sh,ps1}`,
 `scripts/mutants.sh` and the shell tests (all through `scripts/test-tmp-lib.sh`),
@@ -529,8 +555,8 @@ Nothing may be written, created or bound under a hard-coded `/tmp`, `/var/tmp`,
 `/private/tmp` or `/dev/shm`: derive scratch from the caller's temp dir
 (`std::env::temp_dir()`/`tempfile`, `os.tmpdir()`, `"${TMPDIR:-/tmp}"`, the test
 roots above). `make check` runs `scripts/check-no-hardcoded-tmp.mjs`, which fails
-on a write-shaped use of those literals in code or tooling (including the code
-blocks of skill docs such as `tests/terminal-stress/SKILL.md`). Other mentions — a fixture string, a
+on a write-shaped use of those literals in code or tooling, including code
+blocks in checked files. Other mentions — a fixture string, a
 classifier input — are allowed only through its `file::fn` allow-list (each entry
 with a reason) or the shrink-only per-file counts in
 `scripts/hardcoded-tmp-baseline.json`: a count may go down (lower the baseline in
@@ -584,29 +610,6 @@ pnpm test:coverage     # Coverage report
 **Framework:** Vitest + SolidJS Testing Library + happy-dom
 
 **Coverage:** ~80%+
-
-### Chat browser landing gate (macOS)
-
-Run `make check-chat-readability` at landing when Chat prose or answer-list CSS
-changes. This local gate starts an isolated fixture Vite on an OS-assigned port,
-runs the computed-colour, border and list-geometry regressions, then closes Vite
-in a cleanup trap. It does not start Tauri or use a running app. The browser
-harness closes its own named tab and does not close shared Chrome.
-
-Prerequisites: installed frontend dependencies, `agent-browser`, matching Chrome
-for Testing, and the approved `ab-stealth.sh` wrapper: `TUIC_BROWSER_WRAPPER`
-names it, else the first `ab-stealth.sh` on `PATH` (`scripts/browser-wrapper.mjs`;
-the other live browser harnesses resolve it the same way). Set
-`TUIC_CHAT_BROWSER_WRAPPER` to override the wrapper path for this gate only. Evidence defaults to a
-new `.tmp/chat-readability-*` directory in the checkout; set
-`TUIC_CHAT_EVIDENCE_DIR` to retain it elsewhere. Managed agents run this target
-through the shared build slot.
-
-The frontend CI job runs on Ubuntu and cannot use this macOS `.app`/`open` wrapper.
-This is a separate required local landing gate, not part of `make check` or the
-ordinary Vitest run. The direct test retains its explicit opt-in skip when
-`TUIC_CHAT_BROWSER_URL` is absent; the make target always supplies the URL and
-evidence directory, so it runs both regressions without skips.
 
 ### Rust build features
 
@@ -692,8 +695,6 @@ See [Architecture Overview](../architecture/overview.md) for full directory stru
 | `src/hooks/useAppInit.ts` | App initialization |
 | `src/stores/terminals.ts` | Terminal state |
 | `src/stores/repositories.ts` | Repository state |
-| `SPEC.md` | Feature specification |
-| `ideas/index.md` | Feature concepts under evaluation |
 
 ## Configuration
 

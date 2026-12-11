@@ -2,12 +2,6 @@
 //! Exact same-project subflow publications are pinned transitively. External
 //! prompt assets, execution, and authority remain outside this contract.
 
-// DEFERRED (2026-11-10) — contract entry points await the 004-2809 runtime consumer.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "002-eeb6 contract; first consumer 004-2809")
-)]
-
 use super::WorkflowStore;
 use super::catalog::{
     ActivityDescriptor, ActivityInstance, CatalogClosure, HandlerRef, ObjectSchema, ReusableTarget,
@@ -20,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type ResolvedValues = (BTreeMap<String, Value>, Option<BTreeMap<String, Value>>);
 
-pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS neutral_workflow_publications (
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS neutral_workflow_publications (
     project TEXT NOT NULL,
     id TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK(revision > 0),
@@ -69,6 +63,9 @@ pub(crate) struct NeutralDefinition {
     pub loops: BTreeMap<String, super::loop_data::LoopContract>,
     pub forks: BTreeMap<String, super::fork_scope::ForkContract>,
     pub output_bindings: super::data_binding::InputBindings,
+    /// Complete return bindings for selected end node IDs; otherwise use the root bindings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub end_output_bindings: BTreeMap<String, super::data_binding::InputBindings>,
     pub subflows: Vec<PublicationRef>,
 }
 
@@ -82,23 +79,6 @@ pub(crate) struct NeutralPublication {
     pub definition: NeutralDefinition,
     pub pins: CatalogClosure,
     pub subflow_pins: BTreeSet<PublicationPin>,
-}
-
-impl NeutralPublication {
-    /// The root identity plus the stored, verified descendant identities.
-    /// A content hash is not a signature or dispatch authority.
-    pub(crate) fn closure_pins(&self) -> Result<BTreeSet<PublicationPin>, String> {
-        let mut pins = self.subflow_pins.clone();
-        pins.insert(PublicationPin {
-            reference: PublicationRef {
-                project: self.project.clone(),
-                id: self.id.clone(),
-                revision: self.revision,
-            },
-            sha256: content_digest(self)?,
-        });
-        Ok(pins)
-    }
 }
 
 impl NeutralDefinition {
@@ -204,14 +184,37 @@ impl NeutralDefinition {
                 }
             }
         }
-        super::data_binding::validate_bindings(
-            &self.output_bindings,
-            &self.inputs,
-            &outputs,
-            &self.outputs,
-            usize::MAX,
-            &scopes,
-        )?;
+        use super::neutral_control::ControlNode;
+        let validate_return = |bindings| {
+            super::data_binding::validate_bindings(
+                bindings,
+                &self.inputs,
+                &outputs,
+                &self.outputs,
+                usize::MAX,
+                &scopes,
+            )
+        };
+        for id in self.end_output_bindings.keys() {
+            if !matches!(self.control.nodes.get(id), Some(ControlNode::End { .. })) {
+                return Err(format!(
+                    "end output bindings target {id} is not an end node"
+                ));
+            }
+        }
+        // A definition may bind all its returns at ends. Check the root map if
+        // it is explicitly supplied or if any end uses it as the fallback.
+        if !self.output_bindings.is_empty()
+            || self.control.nodes.iter().any(|(id, node)| {
+                matches!(node, ControlNode::End { .. })
+                    && !self.end_output_bindings.contains_key(id)
+            })
+        {
+            validate_return(&self.output_bindings)?;
+        }
+        for (id, bindings) in &self.end_output_bindings {
+            validate_return(bindings).map_err(|e| format!("end output bindings at {id}: {e}"))?;
+        }
         // Unbound, unscoped activities retain the inherited root-field-name
         // identity-input compatibility. Only declared bindings prove explicit mapping.
         let targets: BTreeSet<_> = self
@@ -307,17 +310,25 @@ impl NeutralDefinition {
     /// Provenance remains data; it is not inherited dispatch authority.
     pub(crate) fn resolve_outputs(
         &self,
+        end: &str,
         workflow: &BTreeMap<String, super::data_binding::Datum>,
         outputs: &BTreeMap<usize, BTreeMap<String, super::data_binding::Datum>>,
         scopes: &super::scope_data::ScopeValues,
     ) -> Result<super::data_binding::ResolvedInputs, String> {
-        super::data_binding::resolve_bindings(
-            &self.output_bindings,
-            workflow,
-            outputs,
-            &self.outputs,
-            scopes,
-        )
+        let bindings = self
+            .end_output_bindings
+            .get(end)
+            .unwrap_or(&self.output_bindings);
+        let bindings = bindings
+            .iter()
+            .filter(|(name, source)| {
+                !matches!(source, super::data_binding::DataSource::ActivityOutput { activity, .. }
+                    if !outputs.contains_key(activity)
+                        && self.outputs.fields.get(*name).is_some_and(|field| !field.required))
+            })
+            .map(|(name, source)| (name.clone(), source.clone()))
+            .collect();
+        super::data_binding::resolve_bindings(&bindings, workflow, outputs, &self.outputs, scopes)
     }
 
     /// Validate values without asserting subject freshness or host authority.
@@ -345,28 +356,7 @@ impl NeutralDefinition {
 
 impl WorkflowStore {
     /// Create with expected revision 0; update with the current latest revision.
-    /// Each successful call inserts an immutable new revision. The catalog and
-    /// handler inventory only establish pin consistency, not permission.
-    pub(crate) fn save_neutral_publication(
-        &self,
-        project: &str,
-        id: &str,
-        expected_revision: i64,
-        definition: NeutralDefinition,
-        catalog: &WorkflowCatalog,
-        handlers: &BTreeSet<HandlerRef>,
-    ) -> Result<NeutralPublication, String> {
-        self.save_neutral_publication_checked(
-            project,
-            id,
-            expected_revision,
-            definition,
-            catalog,
-            handlers,
-            |_, _| Ok(()),
-        )
-    }
-
+    /// Each successful call inserts an immutable new revision.
     /// Runs the host service check on the same verified snapshot before insertion.
     #[allow(clippy::too_many_arguments)] // Publication identity, content and validation share one transaction.
     pub(super) fn save_neutral_publication_checked(
@@ -443,16 +433,25 @@ impl WorkflowStore {
                 )
                 .map_err(|e| format!("read publication draft fence: {e}"))?;
             if current != draft.revision {
-                return Err("neutral draft revision changed".into());
+                return Err(super::neutral_api::refusal::DRAFT_REVISION_CHANGED.into());
             }
-            let already_published:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM neutral_workflow_presentation WHERE project=?1 AND id=?2 AND draft_revision=?3)",params![project,id,draft.revision],|r|r.get(0)).map_err(|e|e.to_string())?;
-            if already_published {
-                return Err("neutral draft is unchanged since publication".into());
+            // Publishing an unchanged draft again returns its publication, not a second revision.
+            let published: Option<i64> = tx
+                .query_row(
+                    "SELECT revision FROM neutral_workflow_presentation WHERE project=?1 AND id=?2 AND draft_revision=?3 ORDER BY revision DESC LIMIT 1",
+                    params![project, id, draft.revision],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("read publication of draft: {e}"))?;
+            if let Some(revision) = published {
+                drop(tx);
+                return self.get_neutral_publication(project, id, revision, catalog, handlers);
             }
         }
         let current: i64 = tx.query_row("SELECT COALESCE(MAX(revision),0) FROM neutral_workflow_publications WHERE project=?1 AND id=?2", params![project, id], |row| row.get(0)).map_err(|e| format!("read neutral revision: {e}"))?;
         if current != expected_revision {
-            return Err("stale neutral workflow revision".into());
+            return Err(super::neutral_api::refusal::PUBLICATION_REVISION_STALE.into());
         }
         publication.subflow_pins = derive_subflow_pins(&tx, &publication, catalog, handlers)?;
         let children = read_closure_members(&tx, &publication, catalog, handlers)?;
@@ -581,6 +580,21 @@ fn read_verified(
         ));
     }
     publication.definition.validate_schema()?;
+    for pin in publication.pins.pins() {
+        if let Some(descriptor) = catalog.get(&pin.id)
+            && matches!(
+                descriptor.handler.name.as_str(),
+                "native.agent.worker" | "host.agent.role"
+            )
+            && catalog.pin(&pin.id)?.sha256 != pin.sha256
+        {
+            return Err(super::neutral_api::refusal::descriptor_republish_required(
+                &publication.id,
+                publication.revision,
+                &pin.id,
+            ));
+        }
+    }
     publication
         .pins
         .verify_instances(catalog, &publication.definition.instances, handlers)

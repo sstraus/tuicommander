@@ -3,6 +3,7 @@ use crate::{
     github_pr_actions::{self as actions, PrAction},
     github_pr_api::RepoApi,
     github_review_threads as reviews,
+    provider_gateway::contracts::Origin,
     state::AppState,
     work_items::model::WorkItemRef,
 };
@@ -85,11 +86,13 @@ pub(crate) async fn execute(
         crate::accounts::github_account(&record).ok_or("Selected account is not GitHub")?;
     // Never resolve a local repository or fall back to its default account.
     let api = RepoApi {
+        workflow_run: None,
         state,
         account,
         token,
         owner,
         repo,
+        origin: Origin::visible("plugin_github.dispatch"),
     };
     dispatch(&api, api.variables(number), number, request).await
 }

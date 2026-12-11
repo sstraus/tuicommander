@@ -69,8 +69,7 @@ describe("activePrStatus / mergedPrGrace", () => {
 			base_ref_name: "main",
 			created_at: "2026-01-01T00:00:00Z",
 			updated_at: "2026-01-01T00:00:00Z",
-			merge_state_label: { label: "Ready", css_class: "clean" },
-			review_state_label: null,
+			merge_readiness: "ready",
 		};
 	}
 

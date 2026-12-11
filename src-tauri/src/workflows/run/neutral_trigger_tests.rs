@@ -29,7 +29,7 @@ fn independent_bindings_validate_overlap_and_keep_source_receipts_across_edits()
     let old = f.owner.store.neutral_run(&original).unwrap();
     let publication = f
         .workflows
-        .save_neutral_publication(
+        .publish_test_workflow(
             "/project",
             &first.draft.publication.id,
             1,
@@ -155,6 +155,51 @@ fn replay_requires_project_authority_and_retains_original_start_request() {
     assert_eq!(
         reopened.neutral_run(&first).unwrap().inputs["initial"],
         json!(1347)
+    );
+}
+
+// Catches: a manual replay without a generation failing, or choosing an old
+// generation because "2" sorts after "10" as text.
+#[test]
+fn replay_without_generation_uses_the_latest_retained_generation() {
+    let f = fixture();
+    f.enable(f.draft.clone(), 0);
+    for generation in ["2", "10"] {
+        let mut source = event();
+        source.generation = generation.into();
+        f.admit(source);
+    }
+    let replay = f
+        .owner
+        .replay_trigger(
+            &f.workflows,
+            &f.catalog,
+            &f.handlers,
+            "/project",
+            "binding-a",
+            &event().resource,
+            "",
+            "manual-latest",
+            &ReplayAuthority::authenticated_owner("/project"),
+        )
+        .unwrap();
+    assert_eq!(replay[0].generation, "10");
+    assert!(replay[0].run_id.is_some());
+    assert!(
+        f.owner
+            .replay_trigger(
+                &f.workflows,
+                &f.catalog,
+                &f.handlers,
+                "/project",
+                "binding-a",
+                "github:octo-org/example/issue/9",
+                "",
+                "manual-missing",
+                &ReplayAuthority::authenticated_owner("/project"),
+            )
+            .unwrap_err()
+            .contains("not found")
     );
 }
 

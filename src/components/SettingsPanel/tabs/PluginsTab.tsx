@@ -62,7 +62,7 @@ const PluginRow: Component<{ plugin: PluginState; onClose?: () => void; onOpenSe
 	const dialogs = useConfirmDialog();
 
 	// Check if README.md exists for external plugins (lazy, on first render)
-	if (!props.plugin.builtIn && isTauri()) {
+	if (isTauri()) {
 		invoke<string | null>("get_plugin_readme_path", { id: props.plugin.id })
 			.then((path) => setHasReadme(path !== null))
 			.catch(() => setHasReadme(false));
@@ -87,7 +87,7 @@ const PluginRow: Component<{ plugin: PluginState; onClose?: () => void; onOpenSe
 	};
 
 	const handleUninstall = async () => {
-		if (props.plugin.builtIn || uninstalling()) return;
+		if (uninstalling()) return;
 		const confirmed = await dialogs.confirm({
 			title: "Uninstall plugin?",
 			message: `Uninstall "${props.plugin.manifest?.name ?? props.plugin.id}"?\nThis will remove all plugin files including data.`,
@@ -139,12 +139,8 @@ const PluginRow: Component<{ plugin: PluginState; onClose?: () => void; onOpenSe
 						<span class={ps.badge}>
 							{props.plugin.loaded ? "Loaded" : props.plugin.enabled ? "Not loaded" : "Disabled"}
 						</span>
-						<Show when={props.plugin.builtIn} fallback={<span class={ps.badge}>External</span>}>
-							<span class={ps.badge} data-type="builtin">
-								Built-in
-							</span>
-						</Show>
-						<Show when={!props.plugin.builtIn && !props.plugin.loaded && props.plugin.enabled}>
+						<span class={ps.badge}>External</span>
+						<Show when={!props.plugin.loaded && props.plugin.enabled}>
 							<span class={ps.badge} data-type="error">
 								Error
 							</span>
@@ -222,17 +218,15 @@ const PluginRow: Component<{ plugin: PluginState; onClose?: () => void; onOpenSe
 							>
 								Logs
 							</Button>
-							<Show when={!props.plugin.builtIn}>
-								<Button
-									data-non-setting="Plugin package installation, update or removal workflow"
-									variant="danger"
-									onClick={handleUninstall}
-									disabled={uninstalling()}
-									title="Uninstall plugin"
-								>
-									{uninstalling() ? "..." : "Uninstall"}
-								</Button>
-							</Show>
+							<Button
+								data-non-setting="Plugin package installation, update or removal workflow"
+								variant="danger"
+								onClick={handleUninstall}
+								disabled={uninstalling()}
+								title="Uninstall plugin"
+							>
+								{uninstalling() ? "..." : "Uninstall"}
+							</Button>
 						</details>
 					</div>
 					<Show when={dashboardRegistry.get(props.plugin.id)}>
@@ -356,13 +350,12 @@ const BrowseRow: Component<{ entry: RegistryEntry }> = (props) => {
 // ---------------------------------------------------------------------------
 
 /**
- * Sort plugins for the Installed list: built-in first, then enabled,
- * then alphabetically by display name.
+ * Sort plugins for the Installed list: enabled first, then
+ * alphabetically by display name.
  */
 export function sortPlugins(plugins: readonly PluginState[]): PluginState[] {
 	const name = (p: PluginState) => (p.manifest?.name ?? p.id).toLowerCase();
 	return plugins.toSorted((a, b) => {
-		if (a.builtIn !== b.builtIn) return a.builtIn ? -1 : 1;
 		if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
 		return name(a).localeCompare(name(b));
 	});

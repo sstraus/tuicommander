@@ -25,15 +25,6 @@ vi.mock("../../stores/repositories", () => ({
 	},
 }));
 
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: {
-		info: vi.fn(),
-		warn: vi.fn(),
-		error: vi.fn(),
-		debug: vi.fn(),
-	},
-}));
-
 describe("useAutoFetch", () => {
 	let startAutoFetch: typeof import("../../hooks/useAutoFetch").startAutoFetch;
 	let stopAutoFetch: typeof import("../../hooks/useAutoFetch").stopAutoFetch;
@@ -47,7 +38,6 @@ describe("useAutoFetch", () => {
 		mockBumpRevision.mockReset();
 		mockBumpGitRevision.mockReset();
 
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		vi.doMock("../../stores/repoSettings", () => ({
 			repoSettingsStore: { getEffective: mockGetEffective },
 		}));
@@ -57,9 +47,6 @@ describe("useAutoFetch", () => {
 				bumpRevision: mockBumpRevision,
 				bumpGitRevision: mockBumpGitRevision,
 			},
-		}));
-		vi.doMock("../../stores/appLogger", () => ({
-			appLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 		}));
 
 		const mod = await import("../../hooks/useAutoFetch");

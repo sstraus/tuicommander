@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Zero-config agents: how TUICommander wires itself into your agents — TUICommander Blog</title>
+  <meta name="description" content="TUICommander installs and repairs its MCP bridge in the agents you have, and gives each agent its launch rules through the agent&#x27;s own instruction channel. You do not edit config files by hand." />
+
+  <meta property="og:title" content="Zero-config agents: how TUICommander wires itself into your agents — TUICommander" />
+  <meta property="og:description" content="TUICommander installs and repairs its MCP bridge in the agents you have, and gives each agent its launch rules through the agent&#x27;s own instruction channel. You do not edit config files by hand." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/zero-config-agents.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-05">November 5, 2026</time>
+      <h1>Zero-config agents: how TUICommander wires itself into your agents</h1>
+      <p class="blog-post-summary">TUICommander installs and repairs its MCP bridge in the agents you have, and gives each agent its launch rules through the agent&#x27;s own instruction channel. You do not edit config files by hand.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>Setup that rots</h2>
+      <p>An agent can only use TUICommander's tools if its MCP config points at the bridge. That config lives in a different file for each agent. The path to the bridge can go stale after an app update or a rebuild. And even a connected agent behaves better when it knows the house rules: how to report, when to wait, how to delegate.</p>
+      <p>We did not want you to maintain any of that. This post is about what TUICommander does by itself, and where you can switch it off.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>The MCP bridge installs itself, for agents that exist</h2>
+      <p>TUICommander ships a small bridge, <code>tuic-bridge</code>, that speaks MCP over stdio and forwards to the app. At startup it writes the bridge entry into the config of the agents it finds. Presence has to be proven first: a foreign file in the agent's config directory, or its CLI on <code>PATH</code>. We stopped creating directories like <code>~/.cursor/</code> for tools you never installed, because other software then reported them as installed.</p>
+      <p>The edit is careful. JSON configs are changed by replacing exactly one member and leaving everything else byte for byte, comments and key order included. The original is kept once under <code>mcp-backups/</code>. A file that cannot be parsed is left alone. Your own entry fields, symlinks and permissions stay as they were. Agents that keep MCP in the same file as their other preferences, such as Zed, wait for the button in <strong>Settings &gt; Agents</strong> instead of a launch-time write.</p>
+      <p>The same page has <strong>Remove all MCP integrations</strong>. It lists every client that holds a bridge entry and clears them.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Repair, not just install</h2>
+      <p>The bridge lives in a stable location outside Cargo build directories, so a rebuild no longer deletes the executable that new MCP connections need. At startup the primary instance also repairs stale bridge paths in the default Claude config, an existing <code>~/.claude-private/.claude.json</code>, and profiles selected through <code>CLAUDE_CONFIG_DIR</code> or a run configuration. Only a bare bridge name or a broken absolute path is repaired. Working absolute commands, custom wrappers and HTTP entries are preserved. If a configured bridge path is missing or not executable, the startup log names it.</p>
+      <p>Managed Codex peers get one more fix. Codex filters the environment its MCP servers inherit, so the bridge never saw <code>TUIC_SESSION</code> and the agent's first <code>agent send</code> failed. New and existing Codex entries now whitelist <code>TUIC_SESSION</code>, and the peer registers under its real terminal identity.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Launch rules arrive through the agent's own channel</h2>
+      <p>TUICommander generates a short launch playbook with modules for markers, working with you, waiting and long work, Git and worktrees, process safety, and (for spawned children only) children. Each agent receives it the way that agent supports:</p>
+      <pre><code>Claude Code  --append-system-prompt-file &lt;config-dir&gt;/agent-hooks/instructions-claude.md
+Codex        -c developer_instructions="&lt;text&gt;"
+Grok         --rules=&lt;text&gt;
+OpenCode     OPENCODE_CONFIG_CONTENT={"instructions":["&lt;file&gt;"]}
+Goose        goose session --system=&lt;text&gt;
+pi           --append-system-prompt &lt;file&gt;
+ego          --append-system @&lt;file&gt;</code></pre>
+      <p>Resume launches get the same flag. Headless one-shot forms such as <code>claude -p</code> or <code>codex exec</code> do not. If you pass the flag yourself, TUICommander adds no second one.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Agents you start by hand get it too</h2>
+      <p>You do not have to launch an agent from a TUICommander button. In a TUICommander shell on macOS and Linux, a shim directory (<code>shell-integration/bin</code>) goes first on <code>PATH</code>. The shim adds the flag and runs the next real binary. A typed <code>claude</code>, an alias, or a wrapper script that calls the agent by name all get the instructions. The prompt hook of zsh, bash and fish moves the shim directory back to the front if your startup files prepend something else.</p>
+      <p>The limits are plain. An agent launched by absolute path bypasses the shim, except OpenCode, which uses an environment variable. Typed launches on Windows or WSL bypass injection.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Trust for the agents it starts for you</h2>
+      <p>When one agent spawns another through TUICommander in a new folder, the child would normally stop at a workspace trust question. <strong>Accept workspace trust for managed spawns</strong> (on by default for Claude Code, Codex and ego) answers it for that launch. For Claude Code, TUICommander answers only when the dialog shows the expected question with <strong>No, exit</strong> selected, and it picks <strong>No, disable external imports</strong> on the <code>CLAUDE.md</code> imports question. Any other first-run dialog stays open and is reported to the parent as a wait. Terminals you open yourself always keep the agent's normal trust behavior.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Your controls</h2>
+      <p>Open <strong>Settings &gt; Agents &gt; Launch instructions</strong> to switch modules on or off per agent, add your own text, and preview the result for the selected machine. A global off switch is a ceiling that an agent cannot re-enable. <strong>Turn all launch instructions off</strong> removes modules and your additions. Details are in the <a href="https://tuicommander.com/docs/user-guide/ai-agents.html">AI Agents guide</a>. For what the agents then do with the tools, see <a href="/blog/agent-hooks.html">agent hooks</a> and <a href="/blog/agent-messaging.html">agent messaging</a>.</p>
+    </div>
+
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

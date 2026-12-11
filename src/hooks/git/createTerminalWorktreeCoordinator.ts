@@ -3,6 +3,7 @@ import { appLogger } from "../../stores/appLogger";
 import { placementWorkspaceFor, repositoriesStore, resolveRepoOwner } from "../../stores/repositories";
 import { getDeclaredTerminalWorkspace } from "../../stores/terminalOwnership";
 import { terminalsStore } from "../../stores/terminals";
+import { toastsStore } from "../../stores/toasts";
 import { pathStartsWith } from "../../utils/pathUtils";
 
 interface TerminalWorktreeCoordinatorDeps {
@@ -118,6 +119,15 @@ export function createTerminalWorktreeCoordinator(deps: TerminalWorktreeCoordina
 	const moveTerminalToWorktree = async (terminalId: string, worktreePath: string): Promise<void> => {
 		const terminal = terminalsStore.get(terminalId);
 		if (!terminal?.sessionId) return;
+		// A running agent cannot follow a cd: the text would land in its composer.
+		if (terminal.agentType != null) {
+			toastsStore.add(
+				"Cannot move this terminal",
+				"An agent is running here. Exit the agent first, then move the terminal.",
+				"warn",
+			);
+			return;
+		}
 		const escapedPath = `'${worktreePath.replaceAll("'", "'\\''")}'`;
 		await deps.writePty(terminal.sessionId, `cd ${escapedPath}\n`);
 		appLogger.info("terminal", `[MoveToWorktree] ${terminalId} → cd ${worktreePath}`);

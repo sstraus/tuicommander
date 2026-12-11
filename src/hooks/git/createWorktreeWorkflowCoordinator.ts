@@ -7,11 +7,11 @@ import { repoSettingsStore } from "../../stores/repoSettings";
 import { repositoriesStore } from "../../stores/repositories";
 import { closeWorktreeTerminals, removeWorktreeWorkspace } from "../../stores/terminalOwnership";
 import type { WorkspaceLifecycleStatus } from "../../stores/workspaceIdentity";
-import { effectiveMergeMethod, isMergeHeadChanged, isMergeMethodNotAllowed } from "../../utils/prMerge";
+import { effectiveMergeMethod, isMergeMethodNotAllowed } from "../../utils/prMerge";
 import { reportActionError } from "../../utils/reportActionError";
 import { type AgentSeed, buildAgentSeed } from "./agentSeed";
 import type { PendingCreation } from "./createRepositoryRefreshCoordinator";
-import { bindStartWork, createStartWork } from "./startWork";
+import { bindStartWork, createStartWork, deliverWhenReady } from "./startWork";
 
 interface WorktreeWorkflowCoordinatorDeps {
 	repo: {
@@ -150,7 +150,8 @@ export function createWorktreeWorkflowCoordinator(deps: WorktreeWorkflowCoordina
 				return;
 			}
 
-			await setupNewWorktree(
+			const seed = await buildAgentSeed(result.prompt, repoPath);
+			const termId = await setupNewWorktree(
 				repoPath,
 				{
 					name: result.branch,
@@ -164,8 +165,12 @@ export function createWorktreeWorkflowCoordinator(deps: WorktreeWorkflowCoordina
 					base_repo: repoPath,
 				},
 				result.branch,
-				await buildAgentSeed(result.prompt, repoPath),
+				seed,
 			);
+			if (seed.deferredPrompt !== undefined) {
+				if (termId) void deliverWhenReady(termId, seed.deferredPrompt, true, deps);
+				else deps.setStatusInfo("Conflict assist: no terminal was opened, so the resolution prompt was not delivered");
+			}
 		} catch (err) {
 			appLogger.error("git", `Failed to start conflict assist for PR #${prNumber}`, err);
 			deps.setStatusInfo(`Failed to resolve conflicts for PR #${prNumber}: ${err}`);
@@ -207,21 +212,10 @@ export function createWorktreeWorkflowCoordinator(deps: WorktreeWorkflowCoordina
 				const method = effectiveMergeMethod(pr, preferred);
 				// No head sha means no pin: refuse here instead of falling back to a local merge of unreviewed commits.
 				if (!pr.head_ref_oid?.trim()) {
-					throw new Error("PR head changed: the PR head commit is unknown. Refresh and review before merging.");
+					throw new Error("head_changed: the PR head commit is unknown. Refresh and review before merging.");
 				}
-				try {
-					await deps.repo.mergePrViaGithub(repoPath, pr.number, method, pr.head_ref_oid);
-				} catch (githubErr) {
-					if (isMergeMethodNotAllowed(githubErr) || isMergeHeadChanged(githubErr)) {
-						// Surface 405 (branch protection disallows the method) and head-moved (unreviewed
-						// commits: a local merge would include them too) to the caller
-						throw githubErr;
-					}
-					// Other GitHub API failures — fall back to local git merge
-					appLogger.warn("git", `GitHub API merge failed, falling back to local git merge: ${githubErr}`);
-					await mergeLocalAndFinalize(repoPath, workspaceId, targetBranch, afterMerge);
-					return;
-				}
+				// A failed pinned merge must not become an unpinned local merge, even if the host returns no error code.
+				await deps.repo.mergePrViaGithub(repoPath, pr.number, method, pr.head_ref_oid);
 				// GitHub merge succeeded — close terminals and finalize the worktree locally
 				await closeTerminalsForBranch(repoPath, workspaceId);
 				if (afterMerge === "ask") {

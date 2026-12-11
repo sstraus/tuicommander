@@ -239,7 +239,7 @@ End-to-end verification uses a disposable repository and isolated instance confi
 
 ## Landable slices
 
-Each slice has a truthful capability boundary. A graph may be saved as draft while unsupported, but cannot be published/startable as executable until every node it contains is supported. Do not present half a scheduler as successful delivery. Documentation updates follow [sync matrix](../sync-matrix.md): backend/user guide/API/SPEC/FEATURES/CHANGELOG and runtime event/transport mappings as their contracts change.
+Each slice has a truthful capability boundary. A graph may be saved as draft while unsupported, but cannot be published/startable as executable until every node it contains is supported. Do not present half a scheduler as successful delivery. Keep the workflow documentation, API reference, feature inventory and changelog aligned with changes to the runtime contracts.
 
 | Slice | Deliverable and reuse | Acceptance and focused validation |
 |---|---|---|

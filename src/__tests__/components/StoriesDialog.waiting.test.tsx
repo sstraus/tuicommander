@@ -1,10 +1,11 @@
 import "../fixtures/dialogActivityHydration";
-import { cleanup, fireEvent, render, waitFor, within } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { emitTo } from "@tauri-apps/api/event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { StoriesDialog } from "../../components/StoriesDialog/StoriesDialog";
+import { AgentsSection } from "../../components/Sidebar/AgentsSection";
 import { invoke } from "../../invoke";
 import { storiesPanelAdapter } from "../../panelAdapters/stories";
+import { agentsSection } from "../../stores/agentsSection";
 import { storiesUi } from "../../stores/storiesUi";
 import { uiStore } from "../../stores/ui";
 import { waitingItemsStore } from "../../stores/waitingItems";
@@ -12,7 +13,7 @@ import { nativeBackendStatusReply } from "../fixtures/nativeBackendStatus";
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
 vi.mock("../../stores/modalStack", () => ({ registerModal: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
+
 vi.mock("@tauri-apps/api/event", () => ({ emitTo: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../../hooks/initPanelWindow", () => ({ initPanelWindow: vi.fn().mockResolvedValue(undefined) }));
 const windowListeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
@@ -53,7 +54,13 @@ const item = (overrides: Record<string, unknown>) => ({
 const attention = {
 	items: [
 		item({ id: "story:B1", title: "Story B1", planId: "B", story: { id: "B1", title: "Story B1", status: "qa" } }),
-		item({ id: "story:X", title: "Elsewhere", project: "/other", planId: "X" }),
+		item({
+			id: "story:X1",
+			title: "Foreign story",
+			project: "/other",
+			planId: "X",
+			story: { id: "X1", title: "Foreign story", status: "qa" },
+		}),
 	],
 	health: [],
 	warnings: [],
@@ -76,6 +83,11 @@ beforeEach(() => {
 		if (action.action === "transition_history") return { type: "transitions", value: [] };
 		if (action.action === "list_notes") return { type: "notes", value: [] };
 		if (action.action === "available_transitions") return { type: "available_transitions", value: { moves: [] } };
+		if (action.action === "project_story_view")
+			return {
+				type: "project_story_view",
+				value: { stories, visibleStoryIds: stories.map((story) => story.id), columns: [] },
+			};
 		if (action.action === "plan_view") {
 			const selected = stories.filter((story) => story.planId === action.plan_id);
 			return {
@@ -93,24 +105,11 @@ beforeEach(() => {
 	});
 });
 afterEach(() => {
+	agentsSection._testStopTracking();
 	cleanup();
 	waitingItemsStore._resetForTest();
 	uiStore.clearDetached("stories");
 	uiStore._testCancelPendingSave();
-});
-
-// Catches: Plans and Stories does not show the project's waiting items, shows
-// another project's items, or its entries do not lead to the story.
-it("waiting_section_lists_project_items_and_links_to_their_source", async () => {
-	const ui = render(() => <StoriesDialog project={project} onClose={() => {}} />);
-	const section = await ui.findByRole("region", { name: "Waiting on you" });
-	await within(section).findByRole("button", { name: /Story B1/ });
-	expect(within(section).queryByText("Elsewhere")).toBeNull();
-	expect(ui.queryByText(/Boss/)).toBeNull();
-
-	await ui.findByRole("heading", { name: "Story A1" });
-	fireEvent.click(within(section).getByRole("button", { name: /Story B1/ }));
-	await ui.findByRole("heading", { name: "Story B1" });
 });
 
 // Catches: a bell click while Plans and Stories is detached only focuses the
@@ -136,28 +135,17 @@ it("bell_click_while_detached_lands_on_the_item_without_a_stale_target", async (
 	expect(vi.mocked(invoke)).toHaveBeenCalledWith("story_action_command", expect.objectContaining({ project }));
 });
 
-// Catches: a long waiting list pushing the columns down, or the total hidden
-// because the header scrolled away with the rows.
-it("twelve_waiting_items_keep_the_columns_and_show_the_total_in_a_fixed_header", async () => {
-	const many = Array.from({ length: 12 }, (_, i) =>
-		item({
-			id: `story:M${i}`,
-			title: `Many ${i}`,
-			planId: "A",
-			story: { id: `M${i}`, title: `Many ${i}`, status: "qa" },
-		}),
-	);
-	const base = vi.mocked(invoke).getMockImplementation() as (command: string, args: unknown) => Promise<unknown>;
-	vi.mocked(invoke).mockImplementation(((command: string, args: unknown) =>
-		command === "boss_attention"
-			? Promise.resolve({ items: many, health: [], warnings: [] })
-			: base(command, args)) as never);
-	const ui = render(() => <StoriesDialog project={project} onClose={() => {}} />);
-	const section = await ui.findByRole("region", { name: "Waiting on you" });
-	await within(section).findByRole("button", { name: /Many 11/ });
-	const header = within(section).getByRole("heading", { name: "Waiting on you · 12" });
-	const list = within(section).getByRole("navigation", { name: "Waiting items" });
-	expect(within(list).getAllByRole("button")).toHaveLength(12);
-	expect(list.contains(header)).toBe(false);
-	expect(await ui.findByRole("heading", { name: "Story A1" })).toBeTruthy();
+// Catches: the mounted sidebar waiting row loses its click handler or opens the
+// active project instead of the selected item's owning project and story.
+it("clicking_a_waiting_row_opens_its_owning_project_and_story", async () => {
+	uiStore.clearDetached("stories");
+	storiesUi.open(project);
+	agentsSection.setCollapsed(false);
+	const ui = render(() => <AgentsSection onShowPrDetail={() => {}} />);
+	await ui.findByRole("button", { name: /Story B1/ });
+	const foreign = await ui.findByRole("button", { name: /Foreign story/ });
+	fireEvent.click(foreign);
+	expect(storiesUi.project()).toBe("/other");
+	expect(storiesUi.visible()).toBe(true);
+	expect(storiesUi.takeTarget("/other")).toEqual({ project: "/other", planId: "X", storyId: "X1" });
 });

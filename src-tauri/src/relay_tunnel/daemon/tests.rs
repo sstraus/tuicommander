@@ -74,7 +74,7 @@ impl Relay {
         };
         let mut noise = Handshake::initiator(secret, &binding).unwrap();
         self.to_daemon
-            .send(LinkItem::Record(noise.write().unwrap()))
+            .send(LinkItem::Record(noise.write().unwrap().into()))
             .await
             .unwrap();
         let reply = tokio::time::timeout(Duration::from_millis(1500), from_daemon.recv())
@@ -90,18 +90,24 @@ impl Relay {
                 if epoch.load(Ordering::SeqCst) != mine {
                     continue;
                 }
-                if to_daemon.send(LinkItem::Record(record)).await.is_err() {
+                if to_daemon
+                    .send(LinkItem::Record(record.into()))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
         });
-        Some(mux::start(
-            Role::Initiator,
-            channel,
-            tx,
-            from_daemon,
-            mux_cfg(),
-        ))
+        let (records_tx, records) = mpsc::channel::<Bytes>(64);
+        tokio::spawn(async move {
+            while let Some(record) = from_daemon.recv().await {
+                if records_tx.send(record.into()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Some(mux::start(Role::Initiator, channel, tx, records, mux_cfg()))
     }
 }
 
@@ -156,7 +162,7 @@ async fn attached_desktop_gets_d_and_reaches_only_the_fixed_upstream() {
         .unwrap()
         .unwrap()
     {
-        Inbound::Credential(d) => assert_eq!(d, b"D-token"),
+        Inbound::Credential(d) => assert_eq!(&d[..], b"D-token"),
         Inbound::Stream(_) => panic!("daemon must not open streams"),
     }
     assert_eq!(
@@ -174,7 +180,10 @@ async fn wrong_secret_gets_no_answer_and_no_upstream_connection() {
     let wrong = PairingSecret::generate().unwrap();
     assert!(relay.attach(&bundle, &wrong).await.is_none());
     // Garbage after the failed handshake must not open anything either.
-    let _ = relay.to_daemon.send(LinkItem::Record(vec![1; 64])).await;
+    let _ = relay
+        .to_daemon
+        .send(LinkItem::Record(vec![1; 64].into()))
+        .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
     // The failure does not poison the room for the real desktop.
@@ -234,4 +243,49 @@ async fn unreachable_upstream_refuses_the_stream() {
         .err()
         .unwrap();
     assert_eq!(err, OpenError::Refused(OpenFailure::UpstreamUnreachable));
+}
+
+// Catches (review #71): the reconnect backoff resetting on the WebSocket
+// upgrade, so a relay that upgrades and then closes (revoked bearer, full room)
+// is retried every second for ever while the daemon logs "registered".
+#[tokio::test]
+async fn a_relay_that_upgrades_then_closes_is_retried_with_growing_delays() {
+    use futures_util::StreamExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let accepted = Arc::new(Mutex::new(Vec::<std::time::Instant>::new()));
+    let seen = accepted.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            seen.lock().unwrap().push(std::time::Instant::now());
+            if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                let _ = ws.next().await; // the bearer
+                let _ = ws.close(None).await;
+            }
+        }
+    });
+    let bundle = PairingBundle::generate(&url, RelayBearer::new("R".into()).unwrap()).unwrap();
+    let agent = Arc::new(DaemonAgent {
+        bundle,
+        upstream: "127.0.0.1:1".parse().unwrap(),
+        daemon_token: Zeroizing::new("D".into()),
+        mux: mux_cfg(),
+    });
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let daemon = tokio::spawn(run(agent, async {
+        let _ = stopped.await;
+    }));
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    while accepted.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = stop.send(());
+    let _ = daemon.await;
+    let times = accepted.lock().unwrap().clone();
+    assert!(times.len() >= 3, "only {} connection attempts", times.len());
+    let (first, second) = (times[1] - times[0], times[2] - times[1]);
+    assert!(
+        second > first + Duration::from_millis(500),
+        "the delay did not grow: {first:?} then {second:?}"
+    );
 }

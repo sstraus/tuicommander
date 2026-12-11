@@ -100,13 +100,15 @@ async fn restart_reconciles_original_write_and_delivers_new_model_prompt() {
     let child = owner
         .start_model_tool(call.clone(), BTreeMap::from([("value".into(), json!(30))]))
         .unwrap();
-    tokio::task::yield_now().await;
+    observed(&owner).await;
     let stored = owner.store.neutral_execution(&run.run.id).unwrap();
     assert!(stored.model_recovery_context(&call.parent).is_err());
     let db = owner.store.database_path().to_path_buf();
     drop(writer);
     drop(owner);
-    let reopened = RuntimeOwner::acquire(&db).unwrap();
+    // The observation clears its in-flight tag before dropping its owner reference.
+    // Restart only once the old executor has actually released the database lock.
+    let reopened = RuntimeOwner::acquire_after_shutdown(&db).await.unwrap();
     let writer = FileHost::new(&reopened, file.clone(), Reply::Lost, false);
     // Construct the expected prompt from the persisted, independently checked
     // original result. The fixture must observe it over the real ACP pipe.
@@ -242,7 +244,7 @@ async fn recovery_session_fences_reject_missing_results_and_stale_replacement() 
     owner
         .start_model_tool(call.clone(), BTreeMap::from([("value".into(), json!(30))]))
         .unwrap();
-    tokio::task::yield_now().await;
+    observed(&owner).await;
     let run = owner.store.neutral_execution(&run.run.id).unwrap();
     let digest = crate::workflows::catalog::content_digest(
         &run.model_recovery_context(&call.parent).unwrap(),

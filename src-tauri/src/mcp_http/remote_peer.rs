@@ -32,6 +32,8 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 const LINK_IDLE: Duration = Duration::from_secs(45);
 /// Network give-up budget, separate from native agent wait's own deadline.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(20);
+const DIRECTORY_CONCURRENCY: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct RemoteMail {
@@ -124,10 +126,11 @@ fn remember_forwarded(
 
 /// Every peer retirement uses this path so replay history cannot outlive the
 /// registered recipient. The history lock serializes removal with recording.
-pub(crate) fn unregister_peer(state: &AppState, recipient: &str) {
+pub(crate) fn unregister_peer(state: &AppState, recipient: &str) -> bool {
     let mut history = state.remote_mail.forwarded_history.lock();
-    state.peer_agents.remove(recipient);
+    let removed = state.peer_agents.remove(recipient).is_some();
     history.recipients.remove(recipient);
+    removed
 }
 
 fn host_lock(state: &AppState, id: &str) -> Arc<HostLock> {
@@ -151,6 +154,17 @@ struct Link {
     pending: DashMap<String, oneshot::Sender<Value>>,
     slots: tokio::sync::Semaphore,
     shutdown: tokio::sync::Notify,
+}
+
+struct PendingReply<'a> {
+    link: &'a Link,
+    id: String,
+}
+
+impl Drop for PendingReply<'_> {
+    fn drop(&mut self) {
+        self.link.pending.remove(&self.id);
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -185,6 +199,23 @@ fn error(connection: &str, detail: impl std::fmt::Display) -> Value {
     json!({"error": format!("Remote connection '{connection}': {detail}"), "connection_id": connection})
 }
 
+fn unavailable_detail(runtime_error: Option<&str>) -> &'static str {
+    // Peers can read this on another daemon. Runtime diagnostics may include
+    // URLs or SSH stderr, so use fixed messages for recognized failures.
+    match runtime_error {
+        Some("SSH tunnel stopped: AuthFailed") => {
+            "SSH tunnel authentication failed; check the connection's SSH credentials"
+        }
+        Some(detail)
+            if detail.starts_with("Unreachable: Connection to ")
+                && detail.ends_with(" timed out") =>
+        {
+            "connection timed out; check host reachability"
+        }
+        _ => "connection is unavailable",
+    }
+}
+
 fn valid_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 128
@@ -199,6 +230,19 @@ fn allowed(args: &Value) -> bool {
         args["action"].as_str(),
         Some("register" | "list_peers" | "send" | "inbox" | "wait")
     )
+}
+
+// A directory deadline can drop a call before its own acknowledgement timeout.
+// Retire that request even if the remote never replies.
+struct PendingCall<'a> {
+    link: &'a Link,
+    id: String,
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        self.link.pending.remove(&self.id);
+    }
 }
 
 impl Link {
@@ -218,12 +262,17 @@ impl Link {
         let id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         self.pending.insert(id.clone(), tx);
+        let _pending = PendingCall {
+            link: self,
+            id: id.clone(),
+        };
         let frame = Frame::Call {
             id: id.clone(),
             sender,
             arguments: arguments.clone(),
             message_id,
         };
+        let _pending_reply = PendingReply { link: self, id };
         let budget = if arguments["action"] == "wait" {
             Duration::from_millis(
                 arguments["timeout_ms"]
@@ -248,7 +297,6 @@ impl Link {
                 .map_err(|_| "Remote mail link closed before acknowledgement".to_string())
         })
         .await;
-        self.pending.remove(&id);
         match result {
             Ok(Ok(value)) => value,
             Ok(Err(detail)) => json!({"error": detail}),
@@ -536,10 +584,17 @@ async fn connection(state: &Arc<AppState>, id: &str) -> Result<Arc<Link>, Value>
     {
         return Ok(link.clone());
     }
-    let base = state
-        .remote
-        .base_url(id)
-        .ok_or_else(|| error(id, "connection is unavailable"))?;
+    let base = state.remote.base_url(id).ok_or_else(|| {
+        let status = state
+            .remote
+            .snapshot()
+            .into_iter()
+            .find(|status| status.id == id);
+        error(
+            id,
+            unavailable_detail(status.as_ref().and_then(|status| status.error.as_deref())),
+        )
+    })?;
     let token = state
         .remote
         .token(id)
@@ -641,6 +696,21 @@ fn qualify_rows(value: &mut Value, host: &str) {
 
 /// `sid` is the local caller's MCP session, so its own row is marked
 /// `is_caller`; a daemon asking the hub has no local identity and passes None.
+fn directory_call(
+    state: Arc<AppState>,
+    index: usize,
+    id: String,
+    request: Value,
+) -> futures_util::future::BoxFuture<'static, (usize, Result<Value, Value>)> {
+    Box::pin(async move {
+        let result = match connection(&state, &id).await {
+            Ok(link) => Ok(link.call(None, request).await),
+            Err(detail) => Err(detail),
+        };
+        (index, result)
+    })
+}
+
 async fn directory(state: &Arc<AppState>, mut args: Value, sid: Option<&str>) -> Value {
     // Prefer the same exact/local identity resolver used by native send. Slash
     // is a valid display-name character, not proof of a remote qualifier.
@@ -665,12 +735,6 @@ async fn directory(state: &Arc<AppState>, mut args: Value, sid: Option<&str>) ->
         })
         .map(|(host, recipient)| (host.to_string(), recipient.to_string()))
     {
-        if args["connection_id"]
-            .as_str()
-            .is_some_and(|requested| requested != host)
-        {
-            return json!({"error":"Recipient and connection_id disagree"});
-        }
         args["connection_id"] = json!(host);
         args["to"] = json!(recipient);
     }
@@ -698,26 +762,38 @@ async fn directory(state: &Arc<AppState>, mut args: Value, sid: Option<&str>) ->
     if args.get("connection_id").is_some() {
         peers.clear();
     }
-    for id in ids {
-        let link = match connection(state, &id).await {
-            Ok(link) => link,
-            Err(detail) => {
+    let request = json!({"action":"list_peers", "path":args.get("path"),
+        "compact":args.get("compact"), "to":args.get("to")});
+    let mut replies = vec![None; ids.len()];
+    let mut calls = futures_util::stream::iter(ids.clone().into_iter().enumerate().map({
+        let state = state.clone();
+        move |(index, id)| directory_call(state.clone(), index, id, request.clone())
+    }))
+    .buffer_unordered(DIRECTORY_CONCURRENCY);
+    let _ = tokio::time::timeout(DIRECTORY_TIMEOUT, async {
+        while let Some((index, result)) = calls.next().await {
+            replies[index] = Some(result);
+        }
+    })
+    .await;
+    drop(calls);
+    for (id, reply) in ids.iter().zip(replies) {
+        let mut remote = match reply {
+            Some(Ok(remote)) => remote,
+            Some(Err(detail)) => {
                 failures.push(detail);
                 continue;
             }
+            None => {
+                failures.push(error(id, "peer directory deadline elapsed"));
+                continue;
+            }
         };
-        let mut remote = link
-            .call(
-                None,
-                json!({"action":"list_peers", "path":args.get("path"),
-                    "compact":args.get("compact"), "to":args.get("to")}),
-            )
-            .await;
-        qualify_rows(&mut remote, &id);
+        qualify_rows(&mut remote, id);
         if let Some(rows) = remote["peers"].as_array() {
             peers.extend(rows.iter().cloned());
         } else if remote["error"] != "Recipient not found" {
-            failures.push(error(&id, remote));
+            failures.push(error(id, remote));
         }
     }
     if args.get("connection_id").is_some() && !failures.is_empty() {
@@ -924,7 +1000,7 @@ pub(super) async fn dispatch(
         && let Some(id) = result["message_id"].as_str()
         && let Some((peer, prepared)) = prepared
     {
-        state.agent_reports.commit(&peer, id, prepared);
+        state.agent_reports.commit(state, &peer, id, prepared);
         crate::boss_attention::changed(state);
     }
     Some(result)
@@ -1098,6 +1174,27 @@ mod tests {
     use super::super::tests::test_state;
     use super::*;
 
+    // A caller dropped while waiting for an acknowledgement must not leave a reply slot on a live link.
+    #[tokio::test]
+    async fn cancelled_mail_call_does_not_leave_a_pending_reply() {
+        let (outbound, mut frames) = mpsc::channel(1);
+        let link = Link {
+            outbound,
+            pending: DashMap::new(),
+            slots: tokio::sync::Semaphore::new(1),
+            shutdown: tokio::sync::Notify::new(),
+        };
+        let mut call = Box::pin(link.call(None, json!({"action": "send"})));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        let Frame::Call { id, .. } = serde_json::from_str(&frames.try_recv().unwrap()).unwrap()
+        else {
+            panic!("expected a remote mail call");
+        };
+        assert!(link.pending.contains_key(&id));
+        drop(call);
+        assert!(!link.pending.contains_key(&id));
+    }
+
     async fn peer(state: &Arc<AppState>, name: &str) -> (String, String) {
         let sid = uuid::Uuid::new_v4().to_string();
         let result = super::super::mcp_transport::local_peer_call(
@@ -1127,6 +1224,154 @@ mod tests {
             .await
             .unwrap();
         })
+    }
+
+    // Catches: hanging peers multiply the directory time or hide healthy results.
+    #[tokio::test]
+    async fn directory_deadline_retains_reachable_peers() {
+        let hub = test_state();
+        let (sid, _) = peer(&hub, "requester").await;
+        let spoke = test_state();
+        let (_, reachable) = peer(&spoke, "reachable").await;
+        let healthy = daemon(&hub, "healthy", spoke).await;
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for (id, listener) in [("stall-a", &first), ("stall-b", &second)] {
+            hub.remote.force_connected_for_test(
+                id,
+                &format!("http://{}", listener.local_addr().unwrap()),
+                Some("fixture"),
+            );
+        }
+        let start = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            directory(&hub, json!({"action":"list_peers"}), Some(&sid)),
+        )
+        .await
+        .expect("directory must not wait 20 seconds per host");
+        healthy.abort();
+        let failures = result["connection_errors"].as_array().unwrap();
+        assert_eq!(failures.len(), 2, "{result}");
+        for id in ["stall-a", "stall-b"] {
+            assert!(
+                failures
+                    .iter()
+                    .any(|failure| failure["connection_id"] == id),
+                "{result}"
+            );
+        }
+        assert!(
+            result["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["address"] == format!("healthy/{reachable}")),
+            "{result}"
+        );
+        eprintln!("Directory with two stalled peers: {:?}", start.elapsed());
+    }
+
+    // Catches: SSH credential rejection is flattened or raw SSH stderr is
+    // exposed to directory callers on another daemon.
+    #[test]
+    fn unavailable_detail_distinguishes_ssh_auth_without_echoing_runtime_text() {
+        assert_eq!(
+            unavailable_detail(Some("SSH tunnel stopped: AuthFailed")),
+            "SSH tunnel authentication failed; check the connection's SSH credentials"
+        );
+        assert_eq!(
+            unavailable_detail(Some("SSH tunnel stopped: Unknown(\"secret diagnostic\")")),
+            "connection is unavailable"
+        );
+    }
+
+    // Catches: a failed runtime route turns every timeout into a generic
+    // unavailable error or discards reachable peers from the directory.
+    #[tokio::test]
+    async fn directory_reports_connection_timeout_and_keeps_reachable_peers() {
+        use crate::remote_connection::{RemoteConnection, RemoteConnectionStore};
+
+        let hub = test_state();
+        let (sid, local) = peer(&hub, "local peer").await;
+        let spoke = test_state();
+        let (_, remote) = peer(&spoke, "remote peer").await;
+        let daemon = daemon(&hub, "healthy", spoke).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled = RemoteConnection::new_direct(
+            "stalled",
+            format!("http://{}", listener.local_addr().unwrap()),
+            "owner",
+        );
+        let id = stalled.id.clone();
+        RemoteConnectionStore::save(&hub.data_dir, &[stalled]).unwrap();
+        let mut events = hub.event_bus.subscribe();
+        crate::remote_runtime::autoconnect_all(&hub);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let crate::state::AppEvent::RemoteConnectionStatusChanged { payload } =
+                    events.recv().await.unwrap()
+                    && payload["id"] == id
+                    && payload["retry_after_secs"].is_number()
+                {
+                    assert!(
+                        payload["error"].as_str().unwrap().ends_with(" timed out"),
+                        "{payload}"
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("stalled listener should time out and schedule a retry");
+
+        let scoped = dispatch(
+            &hub,
+            &json!({"action":"list_peers","connection_id":id}),
+            Some(&sid),
+        )
+        .await
+        .unwrap();
+        let listed = dispatch(&hub, &json!({"action":"list_peers"}), Some(&sid))
+            .await
+            .unwrap();
+        let unknown = dispatch(
+            &hub,
+            &json!({"action":"list_peers","connection_id":"offline"}),
+            Some(&sid),
+        )
+        .await
+        .unwrap();
+        crate::remote_runtime::teardown(&hub, &id);
+        daemon.abort();
+        drop(listener);
+
+        let peers = listed["peers"].as_array().unwrap();
+        assert!(
+            peers
+                .iter()
+                .any(|row| row["address"] == format!("local/{local}"))
+        );
+        assert!(
+            peers
+                .iter()
+                .any(|row| row["address"] == format!("healthy/{remote}"))
+        );
+        assert_eq!(
+            listed["connection_errors"],
+            json!([{
+                "connection_id": id,
+                "error": format!("Remote connection '{id}': connection timed out; check host reachability"),
+            }])
+        );
+        assert_eq!(scoped, listed["connection_errors"][0]);
+        assert_eq!(
+            unknown,
+            json!({
+                "connection_id": "offline",
+                "error": "Remote connection 'offline': connection is unavailable",
+            })
+        );
     }
 
     // Catches: /mcp/peer bypasses authentication on loopback or grants arbitrary

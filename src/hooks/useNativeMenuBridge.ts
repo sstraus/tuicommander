@@ -21,6 +21,7 @@ import type { useSplitPanes } from "./useSplitPanes";
 import type { useTerminalLifecycle } from "./useTerminalLifecycle";
 
 interface NativeMenuBridgeOptions {
+	reviewSafeWorktrees: () => void;
 	shortcutHandlers: ShortcutHandlers;
 	terminalLifecycle: ReturnType<typeof useTerminalLifecycle>;
 	gitOps: ReturnType<typeof useGitOperations>;
@@ -177,6 +178,9 @@ export function dispatchNativeMenuAction(action: string, options: NativeMenuBrid
 		}
 		case "branches":
 			uiStore.isDetached("git") ? togglePanel("git") : uiStore.toggleGitPanelOnTab("branches");
+			break;
+		case "remove-merged-worktrees":
+			options.reviewSafeWorktrees();
 			break;
 		case "worktree-manager":
 			shortcutHandlers.toggleWorktreeManager();

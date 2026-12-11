@@ -3,12 +3,6 @@
 //! Capability names are requirements, not grants. This module performs no
 //! authority checks and does not execute handlers.
 
-// DEFERRED (2026-11-10) — contract entry points await the 004-2809 runtime consumer.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "002-eeb6 contract; first consumer 004-2809")
-)]
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -34,7 +28,7 @@ impl DescriptorId {
 }
 
 // Separators used in diagnostics are excluded; names are never normalized.
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
@@ -193,6 +187,20 @@ pub struct FieldSchema {
     pub default: Option<Value>,
 }
 
+impl FieldSchema {
+    pub(super) fn resolve<'a>(
+        &'a self,
+        supplied: Option<&'a Value>,
+    ) -> Result<Option<&'a Value>, &'static str> {
+        match supplied.or(self.default.as_ref()) {
+            Some(value) if self.value_type.matches(value) => Ok(Some(value)),
+            Some(_) => Err("wrong type"),
+            None if self.required => Err("required field missing"),
+            None => Ok(None),
+        }
+    }
+}
+
 /// A deliberately shallow object schema; nested values remain opaque.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -235,16 +243,11 @@ impl ObjectSchema {
         }
         let mut resolved = BTreeMap::new();
         for (name, field) in &self.fields {
-            let value = values.get(name).or(field.default.as_ref());
-            match value {
-                Some(value) if field.value_type.matches(value) => {
-                    resolved.insert(name.clone(), value.clone());
-                }
-                Some(_) => return Err(format!("{context}.{name}: wrong type")),
-                None if field.required => {
-                    return Err(format!("{context}.{name}: required field missing"));
-                }
-                None => {}
+            if let Some(value) = field
+                .resolve(values.get(name))
+                .map_err(|error| format!("{context}.{name}: {error}"))?
+            {
+                resolved.insert(name.clone(), value.clone());
             }
         }
         Ok(resolved)
@@ -353,18 +356,13 @@ pub struct ActivityInstance {
     pub execution_policy: String,
 }
 
-/// Resolved data only. Its public fields are forgeable; it is not a dispatch permit.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ValidatedInstance {
-    pub descriptor: ActivityDescriptor,
-    pub config: BTreeMap<String, Value>,
-    pub inputs: BTreeMap<String, Value>,
-}
-
 #[derive(Clone, Default)]
 pub struct WorkflowCatalog {
     descriptors: BTreeMap<DescriptorId, ActivityDescriptor>,
 }
+
+/// Existing reusable script invocation cap, also used to bound file capture.
+pub(super) const MAX_REUSABLE_SCRIPT_BYTES: usize = 32_768;
 
 impl WorkflowCatalog {
     pub fn new() -> Self {
@@ -406,7 +404,7 @@ impl WorkflowCatalog {
                     && !program.is_empty()
                     && !script.is_empty()
                     && program.len() <= 32_768
-                    && script.len() <= 32_768
+                    && script.len() <= MAX_REUSABLE_SCRIPT_BYTES
                     && !program.contains('\0')
                     && !script.contains('\0') => {}
                 _ => {
@@ -493,64 +491,6 @@ impl WorkflowCatalog {
             ));
         }
         Ok(descriptor)
-    }
-
-    /// Validate adapter output before a future runtime consumes it. Unknown
-    /// outcomes and missing required fields are protocol failures, not success.
-    pub fn validate_output(
-        &self,
-        pin: &DescriptorPin,
-        handlers: &BTreeSet<HandlerRef>,
-        outcome: &str,
-        values: &BTreeMap<String, Value>,
-    ) -> Result<BTreeMap<String, Value>, String> {
-        let descriptor = self.resolve_pinned(pin, handlers)?;
-        if !descriptor.outcomes.contains(outcome) {
-            return Err(format!("unknown outcome: {outcome}"));
-        }
-        descriptor.outputs.resolve(values, "outputs")
-    }
-
-    /// Validate against the caller's current host handler inventory. This only
-    /// checks availability: the host must separately check current authority.
-    pub fn validate_instance(
-        &self,
-        instance: &ActivityInstance,
-        inputs: &BTreeMap<String, Value>,
-        selected_outcomes: &BTreeSet<String>,
-        available_handlers: &BTreeSet<HandlerRef>,
-    ) -> Result<ValidatedInstance, String> {
-        let descriptor = self.get(&instance.descriptor).ok_or_else(|| {
-            format!(
-                "missing descriptor {}:{}@{}",
-                instance.descriptor.namespace,
-                instance.descriptor.name,
-                instance.descriptor.version
-            )
-        })?;
-        if !available_handlers.contains(&descriptor.handler) {
-            return Err(format!(
-                "handler unavailable: {}@{}",
-                descriptor.handler.name, descriptor.handler.version
-            ));
-        }
-        if !descriptor
-            .execution_policies
-            .contains(&instance.execution_policy)
-        {
-            return Err(format!(
-                "unsupported execution policy: {}",
-                instance.execution_policy
-            ));
-        }
-        if let Some(outcome) = selected_outcomes.difference(&descriptor.outcomes).next() {
-            return Err(format!("unknown outcome: {outcome}"));
-        }
-        Ok(ValidatedInstance {
-            descriptor: descriptor.clone(),
-            config: descriptor.config.resolve(&instance.config, "config")?,
-            inputs: descriptor.inputs.resolve(inputs, "inputs")?,
-        })
     }
 }
 

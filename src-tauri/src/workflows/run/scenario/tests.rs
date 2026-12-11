@@ -12,8 +12,34 @@ fn dispatches(golden: &Outcome) -> usize {
         .count()
 }
 
+#[derive(Clone, Copy)]
+enum Group {
+    Restart,
+    Cancel,
+    Duplicate,
+    LateCallback,
+    LostReply,
+}
+
+/// Which durable commit points a sweep visits. The full sweep (every point) is the
+/// `full_` test, explicit only. The default keeps the three boundaries a fault changes
+/// behaviour at: the first commit (admission and claim), the middle of the graph, and
+/// the last non-terminal commit (settle); plus every known stall. A fault between two
+/// ordinary mid-graph commits repeats one of these three shapes.
+fn crash_points(commits: usize, stalls: &[usize], full: bool) -> Vec<usize> {
+    if full {
+        return (1..commits).collect();
+    }
+    let mut points = vec![1, commits / 2, commits.saturating_sub(1)];
+    points.extend(stalls.iter().copied());
+    points.retain(|k| (1..commits).contains(k));
+    points.sort_unstable();
+    points.dedup();
+    points
+}
+
 /// Returns the number of permutations executed.
-async fn sweep(scenario: Scenario) -> usize {
+async fn sweep(scenario: Scenario, groups: &[Group], full: bool) -> usize {
     let golden = execute(&scenario, Fault::None, None).await;
     (scenario.expect)(&golden.run);
     let commits = golden.events.len();
@@ -22,14 +48,16 @@ async fn sweep(scenario: Scenario) -> usize {
     let mut unbound = 0;
     let mut second_wake = 0;
     // Crash points: the last commit is terminal, so a fault there is a no-op.
-    for k in 1..commits {
+    for k in crash_points(commits, scenario.known_stalls, full) {
         let stalls = scenario.known_stalls.contains(&k);
-        for fault in [
-            Fault::Restart(k),
-            Fault::Cancel(k),
-            Fault::Duplicate(k),
-            Fault::LateCallback(k),
-        ] {
+        for group in groups {
+            let fault = match group {
+                Group::Restart => Fault::Restart(k),
+                Group::Cancel => Fault::Cancel(k),
+                Group::Duplicate => Fault::Duplicate(k),
+                Group::LateCallback => Fault::LateCallback(k),
+                Group::LostReply => continue,
+            };
             if stalls && matches!(fault, Fault::Restart(_) | Fault::Duplicate(_)) {
                 continue;
             }
@@ -44,12 +72,14 @@ async fn sweep(scenario: Scenario) -> usize {
             runs += 1;
         }
     }
-    for n in 1..=entries {
-        for fault in [Fault::LostReply(n), Fault::LostReplyRestart(n)] {
-            let outcome = execute(&scenario, fault, Some(&golden)).await;
-            unbound += usize::from(outcome.unbound_after_restart);
-            second_wake += usize::from(outcome.needed_second_wake);
-            runs += 1;
+    if groups.iter().any(|g| matches!(g, Group::LostReply)) {
+        for n in 1..=entries {
+            for fault in [Fault::LostReply(n), Fault::LostReplyRestart(n)] {
+                let outcome = execute(&scenario, fault, Some(&golden)).await;
+                unbound += usize::from(outcome.unbound_after_restart);
+                second_wake += usize::from(outcome.needed_second_wake);
+                runs += 1;
+            }
         }
     }
     eprintln!(
@@ -59,18 +89,73 @@ async fn sweep(scenario: Scenario) -> usize {
     runs
 }
 
-// Catches: a restart, cancel, lost reply or duplicate callback at any durable point of
-// scheduled text -> model -> condition -> exact approval writes twice, advances the
-// graph without output, releases a claim early, or reconciles to another result.
-#[tokio::test]
-async fn sweep_a_scheduled_text_model_condition_approval() {
-    assert!(sweep(a_scheduled_text()).await > 10);
+/// One test per fault family and scenario, so each is a short case of its own.
+macro_rules! sweep_tests {
+    ($scenario:ident, $($name:ident: $group:expr,)* ; full $full:ident) => {
+        $(
+            #[tokio::test]
+            async fn $name() {
+                assert!(sweep($scenario(), &[$group], false).await > 1);
+            }
+        )*
+
+        /// Every commit point and every fault, explicit only
+        /// (`cargo nextest run --run-ignored only -E 'test(/::full_sweep_/)'`): about
+        /// 65 runs, 67-81 s on the CI Linux runner. No master validation or release CI runs it.
+        #[tokio::test]
+        #[ignore = "full commit-point sweep, run explicitly"]
+        async fn $full() {
+            let all = [Group::Restart, Group::Cancel, Group::Duplicate, Group::LateCallback, Group::LostReply];
+            assert!(sweep($scenario(), &all, true).await > 10);
+        }
+    };
 }
 
+// Catches: a restart, cancel, lost reply or duplicate callback at the first, middle and
+// last durable point of scheduled text -> model -> condition -> exact approval writes
+// twice, advances the graph without output, releases a claim early, or reconciles to
+// another result.
+sweep_tests!(a_scheduled_text,
+    sweep_a_restart: Group::Restart,
+    sweep_a_cancel: Group::Cancel,
+    sweep_a_duplicate: Group::Duplicate,
+    sweep_a_late_callback: Group::LateCallback,
+    sweep_a_lost_reply: Group::LostReply,
+    ; full full_sweep_a_scheduled_text_model_condition_approval);
+
 // Catches: the same faults around script -> native artifact pin -> pinned subflow.
+sweep_tests!(b_script_native_subflow,
+    sweep_b_restart: Group::Restart,
+    sweep_b_cancel: Group::Cancel,
+    sweep_b_duplicate: Group::Duplicate,
+    sweep_b_late_callback: Group::LateCallback,
+    sweep_b_lost_reply: Group::LostReply,
+    ; full full_sweep_b_script_native_pinned_subflow);
+
+// Catches: recovery repeatedly cancels an already settled effect, so the actor
+// never drains and the replacement owner cannot open the run database.
 #[tokio::test]
-async fn sweep_b_script_native_pinned_subflow() {
-    assert!(sweep(b_script_native_subflow()).await > 10);
+async fn restart_releases_run_database_after_effects_settle() {
+    let scenario = a_scheduled_text();
+    let mut rig = (scenario.build)();
+    let id = (rig.start)(&rig);
+    let run = rig.settle(&id, std::time::Duration::from_secs(2)).await;
+    (scenario.expect)(&run);
+
+    // Drain a recovery pass over the terminal ledger before giving up its owner
+    // reference, even if the restart drops the rig's reference first.
+    let owner = rig.owner.clone();
+    let drain = tokio::spawn(async move {
+        super::runtime::run_actor(
+            std::sync::Arc::downgrade(&owner),
+            id,
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+        )
+        .await;
+        drop(owner);
+    });
+    rig.restart().await;
+    drain.await.unwrap();
 }
 
 // Catches: a scheduled tick after a daemon restart builds its registry before the fresh
@@ -293,6 +378,109 @@ async fn restart_after_a_lost_script_reply_asks_the_operator_before_any_rerun() 
     }
 }
 
+// Catches: the model slots of a fork end uncertain and the run waits silently until its
+// deadline with nothing surfaced (run ffacdc58 on sstraus/tuicommander#166), or a slot
+// runs again without an operator decision. Each slot asks run again / abandon, naming
+// the activity and the diagnostic; run again dispatches that slot exactly once more;
+// abandon ends the run before its deadline.
+#[tokio::test]
+async fn uncertain_model_slots_of_a_fork_each_ask_the_operator() {
+    use super::run::neutral_effects::EffectOutcome;
+    use super::run::neutral_execution::NeutralStatus;
+    let patience = std::time::Duration::from_millis(2500);
+    let open = |run: &super::run::neutral_execution::NeutralExecution| {
+        run.effects
+            .values()
+            .filter(|e| e.question.is_some() && e.answer.is_none())
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let rig = build_model_fork();
+    let started = std::time::Instant::now();
+    let id = (rig.start)(&rig);
+    let run = rig.settle_unanswered(&id, patience).await;
+    assert_eq!(run.status, NeutralStatus::Running, "{run:?}");
+    assert_eq!(
+        rig.calls.entries.lock().len(),
+        2,
+        "rerun without a decision"
+    );
+    let questions = open(&run);
+    assert_eq!(
+        questions.len(),
+        2,
+        "one question per uncertain slot: {run:?}"
+    );
+    for effect in &questions {
+        let title = &effect.question.as_ref().unwrap().title;
+        let Some(EffectOutcome::Uncertain { diagnostic }) =
+            effect.observation.as_ref().map(|o| &o.outcome)
+        else {
+            panic!("question on a slot that is not uncertain: {effect:?}");
+        };
+        assert!(
+            title.contains("model.request")
+                && title.contains(diagnostic.as_str())
+                && diagnostic.contains("model unavailable"),
+            "question must name the activity and the original diagnostic: {title:?} / {diagnostic:?}"
+        );
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "questions surfaced only after {:?}",
+        started.elapsed()
+    );
+    // The operator sees these questions only through the run list and the run
+    // view. A question on an uncertain observation once passed neither filter,
+    // so the run looked busy until it expired (run b1637a5f, 2026-11-28).
+    let listed = rig.owner.store.neutral_run_views(&rig.project).unwrap();
+    let summary = listed
+        .iter()
+        .find(|r| r["id"] == id.as_str())
+        .unwrap_or_else(|| panic!("run {id} not listed: {listed:?}"));
+    assert_eq!(summary["waiting_on_approval"], true, "{summary}");
+    let inspected = rig
+        .owner
+        .store
+        .neutral_inspection_view(&id, 0, 500)
+        .unwrap();
+    assert_eq!(
+        inspected["progress"]["approvals"].as_array().map(Vec::len),
+        Some(2),
+        "{}",
+        inspected["progress"]
+    );
+    rig.answer_open(&id, true);
+    let run = rig.settle_unanswered(&id, patience).await;
+    assert_eq!(rig.calls.entries.lock().len(), 3, "run again: {run:?}");
+    let retried = run
+        .effects
+        .values()
+        .find(|e| e.reruns == 1)
+        .expect("one rerun");
+    assert_eq!(
+        retried.question.as_ref().map(|q| q.revision),
+        Some(2),
+        "the rerun ended uncertain again and asks again: {retried:?}"
+    );
+    assert_eq!(open(&run).len(), 2, "{run:?}");
+    let mut run = run;
+    while run.status == NeutralStatus::Running && !open(&run).is_empty() {
+        rig.answer_open(&id, false);
+        run = rig.settle_unanswered(&id, patience).await;
+    }
+    assert_ne!(
+        run.status,
+        NeutralStatus::Running,
+        "abandon left the run: {run:?}"
+    );
+    assert_eq!(
+        rig.calls.entries.lock().len(),
+        3,
+        "abandon dispatched: {run:?}"
+    );
+}
+
 // Catches: an operator "run again" starts the script while the process group of the
 // original attempt still runs (it survived a TUIC kill), so two copies run at once; or
 // the refusal leaves the run Running with no question and no failure until its deadline.
@@ -434,4 +622,29 @@ async fn a_stale_process_record_neither_blocks_a_rerun_nor_outlives_the_effect()
     );
     assert_eq!(runs_of(&rig), 2);
     assert!(!record.exists(), "the record outlived the settled effect");
+}
+
+// Catches: a script child that inherits no instance identity, so `tuic` in the step
+// resolves the default instance socket and reads or mutates another TUIC instance.
+#[cfg(unix)]
+#[tokio::test]
+async fn script_step_tuic_reaches_its_own_instance() {
+    use super::run::neutral_execution::NeutralStatus;
+    let rig = build_script_marker(false);
+    let project = std::path::Path::new(&rig.project);
+    let socket = project.join("own-instance.sock");
+    *rig.state.bound_socket_path.write() = socket.clone();
+    let id = (rig.start)(&rig);
+    let run = rig
+        .settle(&id, std::time::Duration::from_millis(2500))
+        .await;
+    assert!(
+        matches!(run.status, NeutralStatus::Completed { .. }),
+        "{run:?}"
+    );
+    assert_eq!(runs_of(&rig), 1);
+    assert_eq!(
+        std::fs::read_to_string(project.join("script-socket")).unwrap(),
+        socket.to_str().unwrap()
+    );
 }

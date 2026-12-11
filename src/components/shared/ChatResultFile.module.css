@@ -1,0 +1,32 @@
+.card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-block: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  color: var(--fg-muted);
+  font-size: var(--font-xs);
+}
+
+.details {
+  display: grid;
+  flex: 1;
+  gap: 2px;
+  min-width: 5rem;
+  overflow-wrap: anywhere;
+}
+
+.details strong {
+  color: var(--fg-primary);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}

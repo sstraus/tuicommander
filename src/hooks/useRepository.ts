@@ -69,6 +69,11 @@ export interface DetachedWorktree {
 	state: "detached";
 }
 
+export type DetachedWorktreeOutcome =
+	| { outcome: "reattached" }
+	| { outcome: "removed" }
+	| { outcome: "head_not_on_any_ref"; head: string };
+
 /** Read-only inventory entries that cannot safely use a branch workspace identity. */
 export interface WorktreeDiagnostic {
 	path: string;
@@ -166,6 +171,7 @@ export function useRepository() {
 	async function getWorkspaceLifecycle(repoPath: string, workspaceId: string): Promise<WorkspaceLifecycleStatus> {
 		const status = await invoke<{
 			archive_checklist?: WorkspaceLifecycleStatus["archiveChecklist"];
+			cleanup_decision?: WorkspaceLifecycleStatus["cleanupDecision"];
 			dirty_files: number | null;
 			untracked_files?: number | null;
 			live_sessions?: Array<{ session_id: string; name: string }>;
@@ -182,6 +188,7 @@ export function useRepository() {
 		}>("get_workspace_lifecycle", { repoPath, workspaceId });
 		return {
 			archiveChecklist: status.archive_checklist,
+			cleanupDecision: status.cleanup_decision,
 			dirtyFiles: status.dirty_files,
 			untrackedFiles: status.untracked_files,
 			liveSessions: status.live_sessions?.map((session) => ({ sessionId: session.session_id, name: session.name })),
@@ -390,6 +397,8 @@ export function useRepository() {
 		detached_worktrees: DetachedWorktree[];
 		worktree_diagnostics?: WorktreeDiagnostic[];
 		merged_branches: string[];
+		cleanup_keeps?: Record<string, boolean>;
+		archive_refusals?: Record<string, string>;
 	}> {
 		try {
 			return await invoke("get_repo_structure", { repoPath });
@@ -453,30 +462,20 @@ export function useRepository() {
 		await invoke("checkout_remote_branch", { repoPath, branchName });
 	}
 
-	/** Detect linked worktrees in detached HEAD state (branch was deleted). */
-	async function detectOrphanWorktrees(repoPath: string): Promise<string[]> {
-		try {
-			return await invoke<string[]>("detect_orphan_worktrees", { repoPath });
-		} catch (err) {
-			appLogger.error("git", "Failed to detect orphan worktrees", err);
-			return [];
-		}
-	}
-
 	async function assessOrphanCleanup(repoPath: string): Promise<OrphanAssessment[]> {
 		return await invoke("assess_orphan_cleanup", { repoPath });
 	}
 
-	async function beginOrphanCleanup(repoPath: string, paths: string[]): Promise<void> {
-		await invoke("begin_orphan_cleanup", { repoPath, paths });
+	async function beginOrphanCleanup(repoPath: string, paths: string[]): Promise<string> {
+		return await invoke("begin_orphan_cleanup", { repoPath, paths });
 	}
 
-	async function pendingOrphanCleanupAnswer(repoPath: string): Promise<boolean | null> {
-		return await invoke<boolean | null>("pending_orphan_cleanup_answer", { repoPath });
+	async function pendingOrphanCleanupAnswer(repoPath: string, generation: string): Promise<boolean | null> {
+		return await invoke<boolean | null>("pending_orphan_cleanup_answer", { repoPath, generation });
 	}
 
-	async function clearOrphanCleanup(repoPath: string, kept: boolean): Promise<void> {
-		await invoke("clear_orphan_cleanup", { repoPath, kept });
+	async function clearOrphanCleanup(repoPath: string, generation: string, kept: boolean): Promise<void> {
+		await invoke("clear_orphan_cleanup", { repoPath, generation, kept });
 	}
 
 	/** Remove a detached-HEAD worktree by path (no branch to look up). */
@@ -503,6 +502,22 @@ export function useRepository() {
 		action: "repair" | "prune",
 	): Promise<void> {
 		await invoke("resolve_worktree_diagnostic_cmd", { repoPath, worktreePath, action });
+	}
+
+	/** Reattach (branch in place) or remove one detached checkout. Removal of a
+	 *  commit no ref contains returns `head_not_on_any_ref` and removes nothing. */
+	async function resolveDetachedWorktree(
+		repoPath: string,
+		worktreePath: string,
+		action: "reattach" | "remove",
+		options: { branch?: string; allowUnreferencedHead?: boolean } = {},
+	): Promise<DetachedWorktreeOutcome> {
+		return invoke<DetachedWorktreeOutcome>("resolve_detached_worktree_cmd", {
+			repoPath,
+			worktreePath,
+			action,
+			...options,
+		});
 	}
 
 	/** Merge a PR via GitHub REST API. merge_method: "merge" | "squash" | "rebase" */
@@ -563,21 +578,19 @@ export function useRepository() {
 		generateCloneBranchName,
 		listBaseRefOptions,
 		mergeAndArchiveWorktree,
-		sweepArchiveRetention: (repoPath: string) =>
-			invoke<{ deleted: string[]; kept: string[] }>("sweep_archive_retention", { repoPath }),
 		finalizeMergedWorktree,
 		getMergedBranches,
 		getRepoSummary,
 		getRepoStructure,
 		getRepoDiffStats,
 		checkoutRemoteBranch,
-		detectOrphanWorktrees,
 		assessOrphanCleanup,
 		beginOrphanCleanup,
 		pendingOrphanCleanupAnswer,
 		clearOrphanCleanup,
 		removeOrphanWorktree,
 		resolveWorktreeDiagnostic,
+		resolveDetachedWorktree,
 		mergePrViaGithub,
 		listLocalBranches,
 		switchBranch,

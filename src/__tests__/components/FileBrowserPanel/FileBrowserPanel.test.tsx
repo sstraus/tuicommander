@@ -4,6 +4,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
+	readFileSync,
 	realpathSync,
 	renameSync,
 	rmSync,
@@ -51,6 +52,7 @@ const emitEvent = (event: string, payload: unknown) => {
 	for (const handler of [...(listeners.get(event) ?? [])]) handler(payload);
 };
 
+type FileBrowserView = import("../../../components/FileBrowserPanel/FileBrowserPanel").FileBrowserView;
 const { FileBrowserPanel } = await import("../../../components/FileBrowserPanel/FileBrowserPanel");
 const { uiStore } = await import("../../../stores/ui");
 const { mdTabsStore } = await import("../../../stores/mdTabs");
@@ -173,6 +175,62 @@ const clickRow = (container: HTMLElement, name: string) => {
 	fireEvent.click(label.parentElement as HTMLElement);
 };
 
+/**
+ * Touch `dir` until its watch signals. The OS may deliver a change late or drop it
+ * under load: fs.watch returns before FSEvents is armed, and a busy machine loses
+ * events. Fails at `deadlineMs` with what it tried and stops writing, so a lost
+ * notification ends the test and its teardown runs.
+ */
+async function nudgeUntilNotified(dir: string, notified: AbortSignal, deadlineMs = 10_000): Promise<void> {
+	if (notified.aborted) return;
+	const started = Date.now();
+	let nudge = 0;
+	let timer: ReturnType<typeof setInterval> | undefined;
+	let onNotification: (() => void) | undefined;
+	try {
+		await new Promise<void>((resolve, reject) => {
+			onNotification = resolve;
+			notified.addEventListener("abort", onNotification, { once: true });
+			timer = setInterval(() => {
+				if (Date.now() - started >= deadlineMs) {
+					reject(new Error(`No native watch notification for ${dir} after ${nudge} nudges in ${deadlineMs} ms`));
+					return;
+				}
+				try {
+					writeFileSync(join(dir, ".watch-nudge"), String(nudge++));
+				} catch (error) {
+					reject(error);
+				}
+			}, 250);
+		});
+	} finally {
+		clearInterval(timer);
+		if (onNotification) notified.removeEventListener("abort", onNotification);
+	}
+}
+
+describe("nudgeUntilNotified", () => {
+	it("fails at the deadline and stops writing when the watcher stays silent", async () => {
+		// catches: an unbounded retry that writes forever and hides a lost notification.
+		const dir = mkdtempSync(join(realpathSync(tmpdir()), "silent-watch-"));
+		vi.useFakeTimers();
+		try {
+			const rejected = expect(nudgeUntilNotified(dir, new AbortController().signal, 600)).rejects.toThrow(
+				/^No native watch notification for .+ after \d+ nudges in 600 ms$/,
+			);
+			await vi.advanceTimersByTimeAsync(750);
+			await rejected;
+			const written = readFileSync(join(dir, ".watch-nudge"), "utf8");
+			expect(written).toBe("1");
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(readFileSync(join(dir, ".watch-nudge"), "utf8")).toBe(written);
+		} finally {
+			vi.useRealTimers();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("FileBrowserPanel external filesystem refresh", () => {
 	it.each([
 		"non-git root with nested git repo",
@@ -209,19 +267,15 @@ describe("FileBrowserPanel external filesystem refresh", () => {
 				// listing, not this cached subtree, so it would end the wait while the tree
 				// still shows the old children and leave the UI deadline to native timing.
 				await waitFor(() => expect(watchers.has(path)).toBe(true));
-				const notified = new Promise<void>((resolve) => notifications.set(path, resolve));
-				mutate();
-				// The OS may deliver a change late or drop it under load: fs.watch returns
-				// before FSEvents is armed, and a busy machine loses events. Touch the
-				// watched directory until one event arrives. The tree reloads from disk,
-				// which already holds the mutation, so the UI assertions stay meaningful.
-				for (let nudge = 0; ; nudge += 1) {
-					const arrived = await Promise.race([
-						notified.then(() => true),
-						new Promise<boolean>((r) => setTimeout(r, 250, false)),
-					]);
-					if (arrived) break;
-					writeFileSync(join(path, ".watch-nudge"), String(nudge));
+				const notified = new AbortController();
+				notifications.set(path, () => notified.abort());
+				try {
+					mutate();
+					// The tree reloads from disk, which already holds the mutation, so the UI
+					// assertions stay meaningful after a nudge.
+					await nudgeUntilNotified(path, notified.signal);
+				} finally {
+					notifications.delete(path);
 				}
 			};
 			// Real disk and native nonrecursive watches implement the transport boundary.
@@ -415,7 +469,107 @@ describe("FileBrowserPanel external transfer refresh", () => {
 	});
 });
 
+describe("FileBrowserPanel scroll restoration", () => {
+	it.each([false, true])("waits for late rows above the anchor (remount: %s)", async (remount) => {
+		listings.set("/repo|.", [dir("first"), dir("second")]);
+		listings.set("/repo|first", [file("prefix.ts", "first/prefix.ts")]);
+		listings.set("/repo|second", [file("anchor.ts", "second/anchor.ts"), file("tail.ts", "second/tail.ts")]);
+		const [visible, setVisible] = createSignal(true);
+		let view: FileBrowserView | undefined;
+		const mount = () =>
+			render(() => (
+				<FileBrowserPanel
+					visible={visible()}
+					repoPath="/repo"
+					initialView={view}
+					onSaveView={(saved) => {
+						view = saved;
+					}}
+					onClose={() => {}}
+					onFileOpen={() => {}}
+				/>
+			));
+		const measure = (container: HTMLElement) => {
+			const content = container.querySelector<HTMLElement>("[data-browser-row]")!.parentElement!;
+			const rows = () => Array.from(content.querySelectorAll<HTMLElement>("[data-browser-row]"));
+			Object.defineProperties(content, {
+				clientHeight: { value: 24, configurable: true },
+				scrollHeight: { get: () => rows().length * 24, configurable: true },
+			});
+			return { content, rows };
+		};
+		const layout = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+			this: HTMLElement,
+		) {
+			if (!this.matches("[data-browser-row]")) return new DOMRect(0, 0, 100, 24);
+			const content = this.parentElement!;
+			const index = Array.from(content.querySelectorAll("[data-browser-row]")).indexOf(this);
+			return new DOMRect(0, 24 * index - content.scrollTop, 100, 24);
+		});
+		try {
+			const first = mount();
+			clickTreeViewButton(first.container);
+			await first.findByText("first");
+			clickRow(first.container, "first");
+			clickRow(first.container, "second");
+			await first.findByText("anchor.ts");
+			await first.findByText("prefix.ts");
+			const original = measure(first.container).content;
+			original.scrollTop = 77; // fourth row (anchor.ts), 5 pixels clipped
+			fireEvent.scroll(original);
+			setVisible(false);
+			original.scrollTop = 0; // the real WebView clamps when the rows disappear
+			if (remount) first.unmount();
+			let release!: (rows: DirEntry[]) => void;
+			const late = new Promise<DirEntry[]>((resolve) => {
+				release = resolve;
+			});
+			mockInvoke.mockImplementation((cmd, args) =>
+				cmd === "list_directory" && args?.subdir === "first" ? late : defaultInvoke(cmd, args),
+			);
+			setVisible(true);
+			const reopened = remount ? mount() : first;
+			await reopened.findByText("anchor.ts");
+			const { content } = measure(reopened.container);
+			expect(content.scrollTop).toBe(0);
+			release([file("added.ts", "first/added.ts"), file("prefix.ts", "first/prefix.ts")]);
+			await waitFor(() => expect(content.scrollTop).toBe(101));
+		} finally {
+			layout.mockRestore();
+		}
+	});
+});
+
 describe("FileBrowserPanel tree cache", () => {
+	it("restores expanded paths after remount but reads fresh children from disk", async () => {
+		listings.set("/repo|.", [dir("src")]);
+		listings.set("/repo|src", [file("old.ts", "src/old.ts")]);
+		let view: FileBrowserView | undefined;
+		const mount = () =>
+			render(() => (
+				<FileBrowserPanel
+					visible={true}
+					repoPath="/repo"
+					initialView={view}
+					onSaveView={(saved) => {
+						view = saved;
+					}}
+					onClose={() => {}}
+					onFileOpen={() => {}}
+				/>
+			));
+		const first = mount();
+		clickTreeViewButton(first.container);
+		await first.findByText("src");
+		clickRow(first.container, "src");
+		await first.findByText("old.ts");
+		first.unmount();
+		listings.set("/repo|src", [file("new.ts", "src/new.ts")]);
+		const second = mount();
+		await second.findByText("new.ts");
+		expect(second.queryByText("old.ts")).toBeNull();
+	});
+
 	// Catches: remote folder descendants losing the panel's actual repository owner.
 	it("exposes the repository connection on the native file-drop surface", () => {
 		const owner = vi.spyOn(repositoriesStore, "getConnectionId").mockReturnValue("mint");
@@ -764,6 +918,24 @@ describe("FileBrowserPanel create file", () => {
 		fireEvent.click(item);
 	};
 
+	it("duplicates onto the first free copy name instead of replacing an edited copy", async () => {
+		listings.set("/repo|.", [file("a.md"), file("a copy.md")]);
+		const { container, queryByText } = render(() => (
+			<FileBrowserPanel visible={true} repoPath="/repo" onClose={() => {}} onFileOpen={() => {}} />
+		));
+		await waitFor(() => expect(queryByText("a.md")).not.toBeNull());
+		openContextMenuOn(container, "a.md");
+		clickMenuItem("Duplicate");
+
+		await waitFor(() =>
+			expect(mockInvoke).toHaveBeenCalledWith("copy_path", {
+				repoPath: "/repo",
+				from: "a.md",
+				to: "a copy 2.md",
+			}),
+		);
+	});
+
 	it("creates a dotfile from the tree view too", async () => {
 		listings.set("/repo|.", [dir("src"), file("README.md")]);
 		listings.set("/repo|src", [file("main.ts", "src/main.ts")]);
@@ -784,7 +956,7 @@ describe("FileBrowserPanel create file", () => {
 		fireEvent.click(confirm as HTMLButtonElement);
 
 		await waitFor(() =>
-			expect(mockInvoke).toHaveBeenCalledWith("write_file", { repoPath: "/repo", file: "src/.env", content: "" }),
+			expect(mockInvoke).toHaveBeenCalledWith("create_file", { repoPath: "/repo", file: "src/.env" }),
 		);
 		// And the new row must actually appear — creating it invisibly is the bug.
 		listings.set("/repo|src", [file("main.ts", "src/main.ts"), file(".env", "src/.env")]);
@@ -834,7 +1006,7 @@ describe("FileBrowserPanel create file", () => {
 		fireEvent.click(confirm as HTMLButtonElement);
 
 		await waitFor(() =>
-			expect(mockInvoke).toHaveBeenCalledWith("write_file", { repoPath: "/repo", file: "src/notes.txt", content: "" }),
+			expect(mockInvoke).toHaveBeenCalledWith("create_file", { repoPath: "/repo", file: "src/notes.txt" }),
 		);
 	});
 
@@ -857,9 +1029,7 @@ describe("FileBrowserPanel create file", () => {
 		expect(confirm?.disabled).toBe(false);
 		fireEvent.click(confirm as HTMLButtonElement);
 
-		await waitFor(() =>
-			expect(mockInvoke).toHaveBeenCalledWith("write_file", { repoPath: "/repo", file: ".env", content: "" }),
-		);
+		await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("create_file", { repoPath: "/repo", file: ".env" }));
 	});
 });
 

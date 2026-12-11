@@ -1,4 +1,5 @@
 use crate::AppState;
+use crate::launch_service::workspace::{CreateWorktreeOptions, create_worktree_shared};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -7,75 +8,6 @@ use std::sync::Arc;
 
 use super::types::*;
 use super::{err_500, json_result, validate_repo_path};
-
-struct PendingWarmGuard {
-    destination: std::path::PathBuf,
-    token: u64,
-    armed: bool,
-}
-
-impl Drop for PendingWarmGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            crate::worktree::finish_warm(
-                &self.destination,
-                self.token,
-                serde_json::json!({"status": "failed", "reason": "creation request cancelled before warming started"}),
-            );
-        }
-    }
-}
-
-async fn run_setup_then_warm(
-    script: Option<String>,
-    source: std::path::PathBuf,
-    destination: std::path::PathBuf,
-    token: u64,
-    warm: impl FnOnce(&std::path::Path, &std::path::Path) -> crate::cow::WarmingReport + Send + 'static,
-) -> (
-    Option<serde_json::Value>,
-    Option<serde_json::Value>,
-    tokio::task::JoinHandle<()>,
-) {
-    let mut pending_guard = PendingWarmGuard {
-        destination: destination.clone(),
-        token,
-        armed: true,
-    };
-    let mut setup_result = None;
-    let mut setup_error = None;
-    if let Some(script) = script {
-        let cwd = destination.to_string_lossy().into_owned();
-        match tokio::task::spawn_blocking(move || crate::worktree::run_setup_script(script, cwd))
-            .await
-        {
-            Ok(Ok(result)) => setup_result = Some(result),
-            Ok(Err(error)) => setup_error = Some(serde_json::json!(error)),
-            Err(error) => setup_error = Some(serde_json::json!(format!("task panic: {error}"))),
-        }
-    }
-    let task = crate::worktree::spawn_background_warm(source, destination, token, warm);
-    pending_guard.armed = false;
-    (setup_result, setup_error, task)
-}
-
-pub(super) struct CreatedWorktree {
-    pub worktree: crate::state::WorktreeInfo,
-    pub path: String,
-    /// What the caller needs in order to USE this workspace: the dirty policy
-    /// applied, the warm artifacts, and the isolation semantics of the
-    /// mechanism it actually got. The only instruction channel there is
-    /// (#734-ca73) — there is no enforcement layer behind it.
-    pub instructions: serde_json::Value,
-    /// The id the caller must use to address this workspace afterwards — removal,
-    /// dirtiness and finalize all take an id.
-    pub workspace_id: String,
-    pub branch: String,
-    pub base_commit: String,
-    pub creator_session: Option<String>,
-    pub setup_script: Option<serde_json::Value>,
-    pub setup_script_error: Option<serde_json::Value>,
-}
 
 pub(super) async fn list_worktrees_http(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let worktrees: Vec<serde_json::Value> = state
@@ -135,17 +67,29 @@ pub(super) async fn create_worktree_http(
 ) -> impl IntoResponse {
     let created = match create_worktree_shared(
         &state,
-        body.base_repo.clone(),
-        body.branch_name.clone(),
-        body.base_ref.clone(),
-        None,
-        false,
-        None,
+        CreateWorktreeOptions {
+            base_repo: body.base_repo.clone(),
+            branch_name: body.branch_name.clone(),
+            base_ref: body.base_ref.clone(),
+            creator_session: None,
+            spawn_session: false,
+            creator_peer: None,
+            create_branch: body.create_branch.unwrap_or(true),
+        },
     )
     .await
     {
         Ok(created) => created,
-        Err(response) => return response,
+        Err(error) => {
+            return (
+                if error.invalid_path {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
+                Json(serde_json::json!({"error":error.message})),
+            );
+        }
     };
 
     let mut response = serde_json::json!({
@@ -172,138 +116,6 @@ pub(super) async fn create_worktree_http(
     }
 
     (StatusCode::CREATED, Json(response))
-}
-
-pub(super) async fn create_worktree_shared(
-    state: &Arc<AppState>,
-    base_repo: String,
-    branch_name: String,
-    base_ref: Option<String>,
-    creator_session: Option<String>,
-    spawn_session: bool,
-    creator_peer: Option<String>,
-) -> Result<CreatedWorktree, (StatusCode, Json<serde_json::Value>)> {
-    validate_repo_path(&base_repo)?;
-    // Model provides only branch_name and optionally base_ref (start point).
-    // Storage path and strategy come entirely from user config via resolve_worktree_dir_for_repo.
-    let config = crate::worktree::WorktreeConfig {
-        task_name: branch_name.clone(),
-        base_repo: base_repo.clone(),
-        branch: Some(branch_name),
-        create_branch: true, // Always create a new branch — model must not control this
-    };
-    let worktrees_dir = crate::worktree::resolve_worktree_dir_for_repo(
-        std::path::Path::new(&config.base_repo),
-        &state.worktrees_dir,
-    );
-    // `create_workspace` picks the mechanism and degrades rather than failing;
-    // for the worktree path it still goes through the stale-recovery wrapper, so
-    // MCP clients keep healing automatically when an orphaned directory is
-    // sitting where the new one should land. Off-loaded onto spawn_blocking
-    // because a clone or a `git worktree add` can take seconds.
-    let config_bg = config.clone();
-    let worktrees_dir_bg = worktrees_dir.clone();
-    let allocation_state = Arc::clone(state);
-    let creator_for_allocation = creator_peer.clone();
-    let result = match tokio::task::spawn_blocking(move || {
-        let (workspace, recycled) = crate::worktree::allocate_workspace_with_creator(
-            &allocation_state,
-            &worktrees_dir_bg,
-            &config_bg,
-            base_ref.as_deref(),
-            creator_for_allocation.as_deref(),
-        )?;
-        // Read before setup scripts can commit or switch branches. Both transports
-        // report the actual allocation commit, including recycled checkouts.
-        let base_commit = crate::worktree::workspace_base_commit(&workspace.path)?;
-        Ok::<_, String>((workspace, recycled, base_commit))
-    })
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("task panic: {e}")})),
-            ));
-        }
-    };
-    match result {
-        Ok((workspace, recycled, base_commit)) => {
-            let wt_path = workspace.path.to_string_lossy().to_string();
-            let branch_name = workspace.branch.clone();
-            let workspace_id = workspace.workspace_id.clone();
-            let warm_token = crate::worktree::begin_warm(&workspace.path);
-            let mut pending_guard = PendingWarmGuard {
-                destination: workspace.path.clone(),
-                token: warm_token,
-                armed: true,
-            };
-            // Built before the setup script runs: the payload describes what the
-            // workspace ARRIVED with, and a script that installs something does
-            // not change what was already warm.
-            let mut instructions = workspace.instruction_payload_pending();
-            instructions["worktree_rename"] = serde_json::json!(recycled);
-            let reused = recycled.is_some();
-            state.notify_worktree_created(crate::state::WorktreeCreatedPayload {
-                creator_session,
-                spawn_session,
-                repo_path: base_repo.clone(),
-                workspace_id: workspace_id.clone(),
-                branch: branch_name.clone(),
-                worktree_path: wt_path.clone(),
-                kind: workspace.kind,
-            });
-            let warm_source = std::path::PathBuf::from(&base_repo);
-            let warm_destination = workspace.path.clone();
-            let repo_for_script = base_repo.clone();
-            let script = tokio::task::spawn_blocking(move || {
-                crate::config::resolve_effective_setup_script(&repo_for_script)
-            })
-            .await
-            .ok()
-            .flatten();
-            pending_guard.armed = false;
-            let (setup_script, setup_script_error, _warm_task) = run_setup_then_warm(
-                script,
-                warm_source,
-                warm_destination,
-                warm_token,
-                move |source, destination| {
-                    if reused {
-                        crate::cow::WarmingReport::default()
-                    } else {
-                        crate::cow::warm_worktree(source, destination)
-                    }
-                },
-            )
-            .await;
-            Ok(CreatedWorktree {
-                worktree: crate::state::WorktreeInfo {
-                    name: workspace
-                        .path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| branch_name.clone()),
-                    path: workspace.path,
-                    branch: Some(branch_name.clone()),
-                    base_repo: std::path::PathBuf::from(&base_repo),
-                },
-                path: wt_path,
-                instructions,
-                workspace_id,
-                branch: branch_name,
-                base_commit,
-                creator_session: creator_peer,
-                setup_script,
-                setup_script_error,
-            })
-        }
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e})),
-        )),
-    }
 }
 
 pub(super) async fn remove_worktree_http(
@@ -355,6 +167,8 @@ pub(super) async fn remove_worktree_http(
     // The branch comes off the outcome: it was read from the record before the
     // checkout was removed, and nothing can resolve the id afterwards.
     if let Ok(Ok((ref outcome, _))) = result {
+        // Same cleanup as the IPC command, so the label does not outlive its branch.
+        crate::worktree::drop_label_of_deleted_branch(&q.repo_path, outcome);
         state.notify_worktree_removed(crate::state::WorktreeRemovedPayload {
             repo_path: q.repo_path.clone(),
             workspace_id: id_for_event,
@@ -375,6 +189,22 @@ pub(super) async fn remove_worktree_http(
         Ok(Err(e)) => err_500(&e),
         Err(e) => err_500(&format!("task panic: {e}")),
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct SafeWorktreesRequest {
+    repo_path: String,
+}
+
+pub(super) async fn safe_worktrees_http(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SafeWorktreesRequest>,
+) -> Response {
+    if let Err(error) = validate_repo_path(&body.repo_path) {
+        return error.into_response();
+    }
+    json_result(crate::safe_worktrees::run(state, body.repo_path, None).await)
 }
 
 pub(super) async fn detect_orphan_worktrees_http(Query(q): Query<OptionalRepoQuery>) -> Response {
@@ -428,7 +258,7 @@ pub(super) async fn begin_orphan_cleanup_http(
     })
     .await
     {
-        Ok(Ok(())) => Json(serde_json::Value::Null).into_response(),
+        Ok(Ok(generation)) => Json(generation).into_response(),
         Ok(Err(error)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": error})),
@@ -440,23 +270,16 @@ pub(super) async fn begin_orphan_cleanup_http(
 
 pub(super) async fn pending_orphan_cleanup_http(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<OptionalRepoQuery>,
+    Query(q): Query<PendingOrphanCleanupQuery>,
 ) -> Response {
-    let Some(repo_path) = q.repo_path else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "repoPath required"})),
-        )
-            .into_response();
-    };
-    if let Err(error) = validate_repo_path(&repo_path) {
+    if let Err(error) = validate_repo_path(&q.repo_path) {
         return error.into_response();
     }
-    let answer = state
-        .pending_orphan_cleanup
-        .get(&repo_path)
-        .and_then(|entry| entry.answer);
-    Json(answer).into_response()
+    json_result(crate::worktree::pending_orphan_cleanup_answer_internal(
+        &state,
+        &q.repo_path,
+        &q.generation,
+    ))
 }
 
 pub(super) async fn answer_orphan_cleanup_http(
@@ -500,8 +323,19 @@ pub(super) async fn clear_orphan_cleanup_http(
     if let Err(error) = validate_repo_path(&body.repo_path) {
         return error.into_response();
     }
-    crate::worktree::clear_orphan_cleanup_internal(&state, &body.repo_path, body.kept);
-    Json(serde_json::Value::Null).into_response()
+    match tokio::task::spawn_blocking(move || {
+        crate::worktree::clear_orphan_cleanup_internal(
+            &state,
+            &body.repo_path,
+            &body.generation,
+            body.kept,
+        )
+    })
+    .await
+    {
+        Ok(result) => json_result(result),
+        Err(error) => err_500(&error.to_string()),
+    }
 }
 
 pub(super) async fn remove_orphan_worktree_http(
@@ -557,6 +391,38 @@ pub(super) async fn resolve_worktree_diagnostic_http(
         Ok(Ok(())) => {
             state.invalidate_repo_caches(&body.repo_path);
             (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
+        }
+        Ok(Err(error)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": error})),
+        )
+            .into_response(),
+        Err(e) => err_500(&format!("task panic: {e}")),
+    }
+}
+
+pub(super) async fn resolve_detached_worktree_http(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<super::types::ResolveDetachedWorktreeRequest>,
+) -> Response {
+    if let Err(e) = validate_repo_path(&body.repo_path) {
+        return e.into_response();
+    }
+    let repo_path = body.repo_path.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        tuic_git::detached_worktree::resolve_detached_worktree(
+            &body.repo_path,
+            &body.worktree_path,
+            body.action,
+            body.branch.as_deref(),
+            body.allow_unreferenced_head,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(outcome)) => {
+            state.invalidate_repo_caches(&repo_path);
+            (StatusCode::OK, Json(outcome)).into_response()
         }
         Ok(Err(error)) => (
             StatusCode::BAD_REQUEST,
@@ -645,7 +511,7 @@ pub(super) async fn workspace_lifecycle_http(
         return error.into_response();
     }
     let result = tokio::task::spawn_blocking(move || {
-        crate::worktree::inspect_worktree_removal(
+        crate::worktree::workspace_lifecycle_for_client(
             &state,
             std::path::Path::new(&q.repo_path),
             &q.workspace_id,
@@ -658,20 +524,36 @@ pub(super) async fn workspace_lifecycle_http(
     }
 }
 
-pub(super) async fn sweep_archive_retention_http(
+pub(super) async fn list_archived_worktrees_http(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<serde_json::Value>,
+    Query(q): Query<RepoPathQuery>,
 ) -> Response {
-    let Some(repo_path) = body.get("repoPath").and_then(serde_json::Value::as_str) else {
-        return (StatusCode::BAD_REQUEST, "repoPath is required").into_response();
-    };
-    if let Err(error) = validate_repo_path(repo_path) {
+    if let Err(error) = validate_repo_path(&q.repo_path) {
         return error.into_response();
     }
-    let repo_path = repo_path.to_owned();
-    // The IPC wrapper is desktop-gated; both transports offload this shared core.
     match tokio::task::spawn_blocking(move || {
-        crate::worktree::sweep_archive_retention_impl(&state, &repo_path)
+        crate::archived_worktrees::list_archived_worktrees_impl(&state, &q.repo_path)
+    })
+    .await
+    {
+        Ok(result) => json_result(result),
+        Err(error) => err_500(&format!("task panic: {error}")),
+    }
+}
+
+pub(super) async fn remove_archived_worktrees_http(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<RemoveArchivedWorktreesRequest>,
+) -> Response {
+    if let Err(error) = validate_repo_path(&body.repo_path) {
+        return error.into_response();
+    }
+    match tokio::task::spawn_blocking(move || {
+        crate::archived_worktrees::remove_archived_worktrees_impl(
+            &state,
+            &body.repo_path,
+            &body.paths,
+        )
     })
     .await
     {
@@ -1003,12 +885,15 @@ mod warm_tests {
         let create = tokio::spawn(async move {
             create_worktree_shared(
                 &state_for_create,
-                repo_for_create,
-                "pending-setup".into(),
-                None,
-                None,
-                false,
-                Some("creator-before-setup".into()),
+                CreateWorktreeOptions {
+                    base_repo: repo_for_create,
+                    branch_name: "pending-setup".into(),
+                    base_ref: None,
+                    creator_session: None,
+                    spawn_session: false,
+                    creator_peer: Some("creator-before-setup".into()),
+                    create_branch: true,
+                },
             )
             .await
         });
@@ -1028,7 +913,7 @@ mod warm_tests {
         let created = create
             .await
             .unwrap()
-            .unwrap_or_else(|(status, body)| panic!("{status}: {:?}", body.0));
+            .unwrap_or_else(|error| panic!("{}", error.message));
         assert_eq!(created.instructions["warm_artifacts"]["status"], "pending");
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while crate::worktree::warm_status(&created.worktree.path)["status"] == "pending" {
@@ -1042,6 +927,51 @@ mod warm_tests {
             "done"
         );
         crate::worktree::clear_warm(&created.worktree.path);
+    }
+
+    // Catches: HTTP/MCP removal leaving the branch label behind (IPC drops it).
+    #[tokio::test]
+    async fn http_remove_worktree_drops_the_label_of_the_deleted_branch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+        let repo = setup_repo(temp.path());
+        let path = repo.to_string_lossy().into_owned();
+        tuic_git::test_fixtures::worktree_with(&repo, "feat-http-label", true);
+        crate::git_cli::git_cmd(&repo)
+            .args(["merge", "feat-http-label", "--no-edit"])
+            .run()
+            .unwrap();
+        crate::config::save_repo_settings(Default::default(), {
+            let mut map = crate::config::RepoSettingsMap::default();
+            map.repos.insert(
+                path.clone(),
+                crate::config::RepoSettingsEntry {
+                    path: path.clone(),
+                    ..Default::default()
+                },
+            );
+            map
+        })
+        .unwrap();
+        crate::config::set_branch_label(path.clone(), "feat-http-label".into(), Some("L".into()))
+            .unwrap();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let query: RemoveWorktreeQuery = serde_json::from_value(
+            serde_json::json!({"repoPath": path, "deleteBranch": true, "permanentDelete": true}),
+        )
+        .unwrap();
+
+        let response =
+            remove_worktree_http(State(state), Path("feat-http-label".into()), Query(query)).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            crate::config::load_repo_settings().repos[&path]
+                .branch_labels
+                .is_empty(),
+            "label outlived its branch"
+        );
     }
 
     #[cfg(unix)]
@@ -1061,12 +991,15 @@ mod warm_tests {
         let create = tokio::spawn(async move {
             create_worktree_shared(
                 &state_for_create,
-                repo_for_create,
-                "cancelled-setup".into(),
-                None,
-                None,
-                false,
-                None,
+                CreateWorktreeOptions {
+                    base_repo: repo_for_create,
+                    branch_name: "cancelled-setup".into(),
+                    base_ref: None,
+                    creator_session: None,
+                    spawn_session: false,
+                    creator_peer: None,
+                    create_branch: true,
+                },
             )
             .await
         });
@@ -1379,8 +1312,10 @@ mod survivor_tests {
             .unwrap();
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
         let repo_path = repo.to_string_lossy().into_owned();
-        for (decision, expected) in [("keep", false), ("remove", true)] {
-            crate::worktree::begin_orphan_cleanup_internal(
+        // Remove first: a Keep now persists a shared cleanup lease (3282-afeb), so
+        // a later dialog for the same orphan is refused, as asserted below.
+        for (decision, expected) in [("remove", true), ("keep", false)] {
+            let generation = crate::worktree::begin_orphan_cleanup_internal(
                 &state,
                 &repo_path,
                 vec![orphan.to_string_lossy().into_owned()],
@@ -1398,8 +1333,9 @@ mod survivor_tests {
             assert_eq!(json(response).await, serde_json::json!({"ok": true}));
             let pending = pending_orphan_cleanup_http(
                 State(state.clone()),
-                Query(OptionalRepoQuery {
-                    repo_path: Some(repo_path.clone()),
+                Query(PendingOrphanCleanupQuery {
+                    repo_path: repo_path.clone(),
+                    generation: generation.clone(),
                 }),
             )
             .await;
@@ -1408,7 +1344,8 @@ mod survivor_tests {
                 State(state.clone()),
                 Json(ClearOrphanCleanupRequest {
                     repo_path: repo_path.clone(),
-                    kept: false,
+                    generation: generation.clone(),
+                    kept: !expected,
                 }),
             )
             .await;
@@ -1416,12 +1353,136 @@ mod survivor_tests {
             assert_eq!(json(response).await, serde_json::Value::Null);
             let pending = pending_orphan_cleanup_http(
                 State(state.clone()),
-                Query(OptionalRepoQuery {
-                    repo_path: Some(repo_path.clone()),
+                Query(PendingOrphanCleanupQuery {
+                    repo_path: repo_path.clone(),
+                    generation: generation.clone(),
                 }),
             )
             .await;
-            assert_eq!(json(pending).await, serde_json::Value::Null);
+            if expected {
+                assert!(!pending.status().is_success());
+            } else {
+                assert_eq!(json(pending).await, serde_json::json!(false));
+            }
         }
+        assert!(
+            crate::worktree::begin_orphan_cleanup_internal(
+                &state,
+                &repo_path,
+                vec![orphan.to_string_lossy().into_owned()],
+            )
+            .is_err(),
+            "a kept orphan must not open another cleanup dialog"
+        );
+    }
+}
+
+#[cfg(test)]
+mod create_worktree_http_tests {
+    use super::*;
+
+    // Catches: the HTTP route hard-codes create_branch, so checking out an existing branch
+    // that sits away from the requested base fails with "Existing branch ... is at ...".
+    #[tokio::test]
+    async fn create_branch_false_checks_out_an_existing_branch_away_from_the_base_ref() {
+        let temp = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+        let repo = super::warm_tests::setup_repo(temp.path());
+        crate::git_cli::git_cmd(&repo)
+            .args(["branch", "existing"])
+            .run()
+            .unwrap();
+        std::fs::write(repo.join("more.txt"), "more\n").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-m", "second"]] {
+            crate::git_cli::git_cmd(&repo).args(&args).run().unwrap();
+        }
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let body: CreateWorktreeRequest = serde_json::from_value(serde_json::json!({
+            "base_repo": repo.to_string_lossy(),
+            "branch_name": "existing",
+            "base_ref": "HEAD",
+            "create_branch": false,
+        }))
+        .unwrap();
+
+        let response = create_worktree_http(State(state), Json(body))
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    // Catches: an omitted create_branch no longer defaults to creating the branch.
+    #[tokio::test]
+    async fn omitted_create_branch_still_rejects_an_existing_branch_away_from_the_base_ref() {
+        let temp = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+        let repo = super::warm_tests::setup_repo(temp.path());
+        crate::git_cli::git_cmd(&repo)
+            .args(["branch", "existing"])
+            .run()
+            .unwrap();
+        std::fs::write(repo.join("more.txt"), "more\n").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-m", "second"]] {
+            crate::git_cli::git_cmd(&repo).args(&args).run().unwrap();
+        }
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let body: CreateWorktreeRequest = serde_json::from_value(serde_json::json!({
+            "base_repo": repo.to_string_lossy(),
+            "branch_name": "existing",
+            "base_ref": "HEAD",
+        }))
+        .unwrap();
+
+        let response = create_worktree_http(State(state), Json(body))
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}
+
+#[cfg(test)]
+use crate::launch_service::workspace::run_setup_then_warm;
+/// The same typed step runner as desktop; no transport-specific cleanup policy.
+pub(super) async fn post_merge_cleanup_http(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<crate::worktree_policy::CleanupRequest>,
+) -> Response {
+    if let Err(error) = validate_repo_path(&body.repo_path) {
+        return error.into_response();
+    }
+    json_result(crate::worktree_policy::post_merge_cleanup_internal(state, body).await)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CleanupKeepRequest {
+    repo_path: String,
+    workspace_id: String,
+    kept: Option<bool>,
+}
+
+pub(super) async fn workspace_cleanup_keep_http(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<CleanupKeepRequest>,
+) -> Response {
+    if let Err(error) = validate_repo_path(&body.repo_path) {
+        return error.into_response();
+    }
+    match tokio::task::spawn_blocking(move || {
+        crate::worktree_policy::workspace_cleanup_keep_impl(
+            &state,
+            &body.repo_path,
+            &body.workspace_id,
+            body.kept,
+        )
+    })
+    .await
+    {
+        Ok(result) => json_result(result),
+        Err(error) => err_500(&error.to_string()),
     }
 }

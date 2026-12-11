@@ -1,6 +1,7 @@
 import { type Component, createEffect, createSignal, onCleanup, Show } from "solid-js";
 import { t } from "../../i18n";
 import { registerModal } from "../../stores/modalStack";
+import { isImeComposing } from "../../utils/enterKey";
 import d from "../shared/dialog.module.css";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
@@ -83,7 +84,7 @@ export const RenameBranchDialog: Component<RenameBranchDialogProps> = (props) =>
 		registerModal(props.onClose);
 
 		const handleKeydown = (e: KeyboardEvent) => {
-			if (e.key === "Enter" && !isRenaming()) {
+			if (e.key === "Enter" && !isRenaming() && !isImeComposing(e)) {
 				e.preventDefault();
 				handleRename();
 			}

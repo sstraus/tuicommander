@@ -6,9 +6,6 @@ import { makeTerminal } from "../helpers/store";
 const { remind } = vi.hoisted(() => ({ remind: vi.fn().mockResolvedValue(undefined) }));
 
 vi.mock("../../stores/notifications", () => ({ notificationsStore: { playQuestionReminder: remind } }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() },
-}));
 
 const ask = (id: string) => terminalsStore.update(id, { awaitingInput: "question" });
 
@@ -50,7 +47,7 @@ describe("question reminder — critic round 2", () => {
 		trackQuestionReminder(id);
 		ask(id);
 		vi.advanceTimersByTime(30_000);
-		terminalsStore.update(id, { awaitingInput: "error" });
+		terminalsStore.update(id, { awaitingInput: null, sessionActivity: "error" });
 		vi.advanceTimersByTime(QUESTION_REMINDER_MS * 2);
 		expect(remind).not.toHaveBeenCalled();
 	});

@@ -5,6 +5,7 @@ import { initPanelWindow } from "../hooks/initPanelWindow";
 import { guardTauriUnlisten } from "../invoke";
 import { closePanel, type PanelAdapter } from "../panelRouter";
 import { appLogger } from "../stores/appLogger";
+import { remoteConnectionsStore } from "../stores/remoteConnections";
 import { repositoriesStore } from "../stores/repositories";
 import { STORIES_REVEAL_EVENT, type StoriesTarget, storiesUi } from "../stores/storiesUi";
 
@@ -13,7 +14,9 @@ const StoriesDialog = lazy(() =>
 );
 
 const DetachedStories: Component<{ params: URLSearchParams }> = (props) => {
-	const [project, setProject] = createSignal(props.params.get("project"));
+	const owner = props.params.get("connectionId");
+	const [ready, setReady] = createSignal(!owner);
+	storiesUi.open(props.params.get("project"), owner === "" ? null : (owner ?? undefined));
 	storiesUi.restoreControls(Object.fromEntries(props.params));
 	createEffect(() => {
 		// Keep the main WebView's session controls current even when this window closes natively.
@@ -25,12 +28,13 @@ const DetachedStories: Component<{ params: URLSearchParams }> = (props) => {
 	onCleanup(() => unlisten?.());
 	onMount(() => {
 		void initPanelWindow();
+		const connections = remoteConnectionsStore.hydrate();
+		void connections.then(() => setReady(true));
 		// A bell click in the main window lands here: select the target, switching project if needed.
 		Promise.resolve()
 			.then(() =>
 				getCurrentWebviewWindow().listen<StoriesTarget>(STORIES_REVEAL_EVENT, (event) => {
-					storiesUi.reveal(event.payload);
-					setProject(event.payload.project);
+					void connections.then(() => storiesUi.reveal(event.payload));
 				}),
 			)
 			.then((fn) => {
@@ -39,10 +43,15 @@ const DetachedStories: Component<{ params: URLSearchParams }> = (props) => {
 			.catch((error) => appLogger.warn("panel", "Failed to listen for Stories reveal", { error: String(error) }));
 	});
 	return (
-		<Show when={project()} keyed>
-			{(path) => (
+		<Show when={ready() && storiesUi.location()} keyed>
+			{(location) => (
 				<Suspense>
-					<StoriesDialog project={path} mode="detached" onClose={() => void closePanel("stories")} />
+					<StoriesDialog
+						project={location.project}
+						connectionId={location.connectionId}
+						mode="detached"
+						onClose={() => void closePanel("stories")}
+					/>
 				</Suspense>
 			)}
 		</Show>
@@ -57,7 +66,12 @@ export const storiesPanelAdapter: PanelAdapter = {
 		// DEFERRED (2026-10-23) — shared detached-panel prefs retain labels, not params;
 		// restart falls back to the active project, like other repo-scoped panels.
 		const project = storiesUi.project() ?? repositoriesStore.state.activeRepoPath;
-		return { ...(project ? { project } : {}), ...storiesUi.controls() };
+		const connectionId = storiesUi.location()?.connectionId;
+		return {
+			...(project ? { project } : {}),
+			...(connectionId === undefined ? {} : { connectionId: connectionId ?? "" }),
+			...storiesUi.controls(),
+		};
 	},
 	handleAction: (action, data) => {
 		if (action === "controls") storiesUi.restoreControls(data);

@@ -115,9 +115,7 @@ vi.mock("../../stores/repositories", () => ({
 		},
 	},
 }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-}));
+
 vi.mock("../../stores/github", () => ({ githubStore: { setIssueFilter: vi.fn(), setPrHideDrafts: vi.fn() } }));
 vi.mock("../../stores/settings", () => ({ settingsStore: { state: {} } }));
 vi.mock("../../stores/repoDefaults", () => ({ repoDefaultsStore: { state: {} } }));
@@ -125,7 +123,7 @@ vi.mock("../../utils/openUrl", () => ({ handleOpenUrl: vi.fn() }));
 vi.mock("../../components/SettingsPanel/SettingFields", () => ({
 	SettingInput: () => null,
 	SettingSelect: () => null,
-	SettingToggle: () => null,
+	SettingToggle: (props: { settingId: string }) => <span data-setting-id={props.settingId} />,
 }));
 
 async function loadTab() {
@@ -616,5 +614,35 @@ describe("GitHubTab — Projects write consent", () => {
 		const view = render(() => <GitHubTab />);
 		await view.findByText("octocat");
 		expect(view.queryByText(/Projects writes require the project scope/)).toBeNull();
+	});
+});
+
+describe("GitHubTab — gh CLI token source", () => {
+	const ghStatus = (source: string, gh_cli: unknown) =>
+		h.rpc.mockImplementation((cmd, args) =>
+			cmd === "github_auth_status"
+				? Promise.resolve({ authenticated: true, login: "octocat", avatar_url: null, source, scopes: null, gh_cli })
+				: h.defaultRpc(cmd, args),
+		);
+	const toggle = (root: HTMLElement) => root.querySelector('[data-setting-id="app.github_use_gh_cli"]');
+
+	beforeEach(resetState);
+
+	// Catches: the toggle offered when gh has no github.com login, or its reason missing.
+	it("says why gh is unusable instead of offering the toggle", async () => {
+		ghStatus("oauth", { enabled: false, available: false, problem: "gh CLI is not logged in to github.com" });
+		const GitHubTab = await loadTab();
+		const view = render(() => <GitHubTab />);
+		expect(await view.findByText(/gh CLI is not logged in to github.com/)).toBeTruthy();
+		expect(toggle(view.container)).toBeNull();
+	});
+
+	// Catches: a detected gh login not offered, or the active gh source unnamed on the account card.
+	it("offers the toggle when gh is logged in and names the gh source", async () => {
+		ghStatus("gh_cli", { enabled: true, available: true, problem: null });
+		const GitHubTab = await loadTab();
+		const view = render(() => <GitHubTab />);
+		expect(await view.findByText("gh CLI login")).toBeTruthy();
+		expect(toggle(view.container)).not.toBeNull();
 	});
 });

@@ -1,4 +1,7 @@
 import intentMarker from "../../../src-tauri/crates/tuic-terminal/src/intent_marker.json";
+import { AGENT_BULLETS, ANSWER_MARKER_RE, splitIntentAnswer } from "../../utils/replyMarkers";
+
+export { AGENT_BULLETS, ANSWER_MARKER_RE, splitIntentAnswer } from "../../utils/replyMarkers";
 
 /** A snapshot of an xterm buffer row — just the parts the overlay cares about. */
 export interface RowSnapshot {
@@ -8,11 +11,7 @@ export interface RowSnapshot {
 	endColumn?: (offset: number) => number;
 }
 
-/** Re-declared here instead of imported: keeps the helper self-contained and
- *  avoids pulling the full Terminal module into unit tests. Must stay in
- *  sync with the patterns used in Terminal.tsx. */
-/** Agent bullet glyphs: Claude's `●`/`⏺`, Codex's `•`. A new agent's bullet is added here, once. */
-export const AGENT_BULLETS = "●⏺•";
+/** Marker primitives come from the shared logical-line reply grammar. */
 export const SUGGEST_ANCHOR_RE = new RegExp(`^[\\s${AGENT_BULLETS}]*suggest:\\s+\\S`);
 /** Stop condition for the continuation walk: a new `intent:` token at column 0. */
 const INTENT_RE = /^intent:\s+\S/;
@@ -25,28 +24,11 @@ const INTENT_RE = /^intent:\s+\S/;
 export const INTENT_HIGHLIGHT_RE = new RegExp(`${intentMarker.anchor}[\\t ]+`);
 /** Same title boundary as Rust capture; rendering never invents a second delimiter. */
 const INTENT_TITLE_RE = new RegExp(intentMarker.title);
-const INTENT_ANSWER_RE = new RegExp(intentMarker.answer);
-/** Recover a missing newline only after a closed intent title, never at a
- * literal bubble in its description. Shared by terminal and Chat projection. */
-export function splitIntentAnswer(body: string): { intent: string; answerStart?: number } {
-	const answer = INTENT_ANSWER_RE.exec(body);
-	if (!answer) return { intent: body };
-	const answerStart = answer.index + answer[0].length - answer[1].length;
-	const intent = body.slice(0, answerStart).trimEnd();
-	return INTENT_TITLE_RE.test(intent) ? { intent, answerStart } : { intent: body };
-}
 /** Boundary excludes answer text before choosing the final parenthesized title. */
 export function intentTitleEnd(body: string): number | undefined {
 	const title = INTENT_TITLE_RE.exec(splitIntentAnswer(body).intent);
 	return title ? title[1].length + title[2].length + 2 : undefined;
 }
-/**
- * The answer marker an agent prefixes to every sentence that directly answers
- * the user (💬). Matched on row text, which carries no escape sequences — bold,
- * colour and the like live in cell attributes — so styling cannot hide it.
- * Like `intent:`, it may sit behind the agent's own bullet: an agent bullet (see [`AGENT_BULLETS`]).
- */
-export const ANSWER_MARKER_RE = new RegExp(`^[\\s${AGENT_BULLETS}]*(?:[-*+]\\s+|\\d+[.)]\\s+)?💬`);
 /** UTF-16 offset of a live answer marker on one logical line. */
 export function answerMarkerOffset(text: string): number | undefined {
 	if (ANSWER_MARKER_RE.test(text)) return text.indexOf("💬");
@@ -62,6 +44,22 @@ const ANSWER_LIST_RE = new RegExp(`^([\\t ${AGENT_BULLETS}]*)(?:[-*+]\\s+|\\d+[.
 export const OUTPUT_ROW_RE = /^(?:\s*[●⏺]|•)/;
 /** A continuation row of an answer: indented under the agent's bullet. */
 const ANSWER_CONTINUATION_RE = /^ {2,}\S/;
+const TOOL_RECEIPT_RE = /^( *)⎿(?:\s|$)/;
+
+/** A tool receipt and the rows aligned under its result text quote tool stdout. */
+export function toolReceiptEnd(start: number, totalRows: number, getRow: (i: number) => RowSnapshot | null): number {
+	const row = getRow(start);
+	const receipt = row && !row.isWrapped && TOOL_RECEIPT_RE.exec(row.text);
+	if (!receipt) return start;
+	// The branch glyph occupies one cell; two separator cells align the result.
+	const indent = " ".repeat(receipt[1].length + 3);
+	let next = start + 1;
+	for (; next < totalRows; next++) {
+		const continuation = getRow(next);
+		if (!continuation || (!continuation.isWrapped && !continuation.text.startsWith(indent))) break;
+	}
+	return next;
+}
 /** A user prompt row; an indented one still ends the answer. */
 export const PROMPT_ROW_RE = /^\s*[❯›]/;
 /** A fenced code block delimiter. Inside a fence a bullet, marker or prompt glyph is content. */
@@ -76,6 +74,7 @@ const CODEX_FOOTER_RE =
 function isAnswerBoundary(text: string): boolean {
 	return (
 		OUTPUT_ROW_RE.test(text) ||
+		TOOL_RECEIPT_RE.test(text) ||
 		PROMPT_ROW_RE.test(text) ||
 		CODEX_FOOTER_RE.test(text) ||
 		SUGGEST_ANCHOR_RE.test(text) ||
@@ -335,6 +334,13 @@ export function planSuggestOverlay(
 			continue;
 		}
 
+		const receiptEnd = toolReceiptEnd(row, totalRows, getRow);
+		if (receiptEnd > row) {
+			lastAnswerEnd = undefined;
+			row = receiptEnd - 1;
+			continue;
+		}
+
 		if (SUGGEST_ANCHOR_RE.test(text) && isSuggestBlock(row, totalRows, getRow)) {
 			blocks.push({ row, kind: "suggest" });
 			parts.push(`s${row}`);
@@ -448,7 +454,42 @@ export function planSuggestOverlay(
 			}
 		}
 	}
+	addInlineMarkers(totalRows, getRow, firstRow, answerMarkers, parts);
 	return { key: parts.join(","), blocks, answerMarkers };
+}
+
+/** A marker placed after prose on its row: never a line start, still never printed. */
+const INLINE_MARKER_RE = /\S[\t ]+💬/u;
+
+/**
+ * The answer protocol puts 💬 first on its row; an agent that writes it after prose
+ * ("**Result:** 💬 …") still must not show the glyph. The row gets no highlight, only
+ * the glyph omission. Code fences, prompts and tool receipts keep it literal.
+ */
+function addInlineMarkers(
+	totalRows: number,
+	getRow: (i: number) => RowSnapshot | null,
+	firstRow: number,
+	answerMarkers: Set<number>,
+	parts: string[],
+): void {
+	let inFence = false;
+	for (let row = firstRow; row < totalRows; row++) {
+		const snapshot = getRow(row);
+		if (!snapshot) continue;
+		const text = snapshot.text;
+		if (!snapshot.isWrapped && FENCE_RE.test(text)) inFence = !inFence;
+		else if (inFence) continue;
+		else if (!snapshot.isWrapped && PROMPT_ROW_RE.test(text)) row = promptEnd(row, totalRows, getRow) - 1;
+		else {
+			const receiptEnd = toolReceiptEnd(row, totalRows, getRow);
+			if (receiptEnd > row) row = receiptEnd - 1;
+			else if (!answerMarkers.has(row) && INLINE_MARKER_RE.test(text)) {
+				answerMarkers.add(row);
+				parts.push(`m${row}`);
+			}
+		}
+	}
 }
 
 /** Suggest anchors and wrapped tails omitted by the frontend viewport projection.

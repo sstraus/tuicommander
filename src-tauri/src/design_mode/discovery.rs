@@ -259,7 +259,17 @@ where
         servers.push(json!({"url":url,"source":"configured"}));
     }
     {
-        let mut owned = source(&roots).await?;
+        // A configured URL needs no scan. A listener that exits between the lsof
+        // and ps reads, plus lsof's tracefs warning on Linux, fails the scan;
+        // that must not hide the URL the user configured.
+        let mut owned = match source(&roots).await {
+            Ok(owned) => owned,
+            Err(error) if !servers.is_empty() => {
+                tracing::warn!(%error, "Design Mode listener scan failed; using the configured URL");
+                Vec::new()
+            }
+            Err(error) => return Err(error),
+        };
         let scope = session_root(state, session, &roots);
         owned.retain(|row| {
             scope

@@ -2,26 +2,13 @@ use super::*;
 
 pub(super) async fn post_action(
     State(state): State<Arc<AppState>>,
-    caller: Option<Extension<ConnectInfo<SocketAddr>>>,
-    auth: Option<Extension<guards::Authenticated>>,
-    user: Option<Extension<guards::UserAuthenticated>>,
+    caller: Option<CallerAuthority>,
     Query(q): Query<types::PathQuery>,
     Json(action): Json<crate::workflows::neutral_api::model::NeutralAction>,
 ) -> Response {
-    let addr = caller.map_or(
-        SocketAddr::from(([127, 0, 0, 1], 0)),
-        |Extension(ConnectInfo(addr))| addr,
-    );
-    if let Some(response) = progress_auth(&addr, auth.is_some()) {
-        return response;
-    }
-    let authority = guards::CallerAuthority::from_request(addr, user.map(|Extension(user)| user));
-    if matches!(
-        &action,
-        crate::workflows::neutral_api::model::NeutralAction::ReplayTrigger { .. }
-    ) && !authority.is_owner()
-    {
-        return (StatusCode::FORBIDDEN,Json(serde_json::json!({"error":"trigger replay requires authenticated owner authority"}))).into_response();
+    let authority = caller.unwrap_or(CallerAuthority::LOCAL);
+    if let Err(response) = authority.require_owner() {
+        return response.into_response();
     }
     let result = tokio::task::spawn_blocking(move || {
         crate::workflows::neutral_api::neutral_action(
@@ -40,7 +27,7 @@ pub(super) async fn post_action(
 }
 
 /// A caller refusal answers its 4xx; every other failure stays a 500 fault.
-/// The body is the unchanged `{"error": text}` that MCP also returns.
+/// Keep MCP's display error and include its RPC code separately.
 fn neutral_result(
     result: Result<crate::workflows::neutral_api::model::NeutralReply, String>,
 ) -> Response {
@@ -54,7 +41,7 @@ fn neutral_result(
                     Refusal::Invalid => StatusCode::BAD_REQUEST,
                     Refusal::Forbidden => StatusCode::FORBIDDEN,
                 },
-                Json(serde_json::json!({"error": error})),
+                Json(crate::error_code::RpcError::from_refusal(error)),
             )
                 .into_response(),
             None => err_500(&error),
@@ -68,14 +55,16 @@ mod tests {
     use super::*;
     use axum::{
         body::{Body, to_bytes},
+        extract::ConnectInfo,
         http::Request,
     };
+    use std::net::SocketAddr;
     use tower::ServiceExt;
 
-    // Catches: HTTP admission without verified credentials manufactures replay
-    // owner authority, while a genuinely authenticated owner is rejected.
+    // Catches: a remote caller without verified credentials reaches trigger
+    // replay, while a genuinely authenticated remote owner is rejected.
     #[tokio::test]
-    async fn neutral_transport_replay_requires_verified_owner_not_transport_admission() {
+    async fn neutral_transport_replay_requires_verified_owner_for_remote_callers() {
         let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
         let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
         let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
@@ -86,9 +75,13 @@ mod tests {
             request
                 .extensions_mut()
                 .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1234))));
-            request.extensions_mut().insert(guards::Authenticated);
             if verified {
-                request.extensions_mut().insert(guards::UserAuthenticated);
+                request
+                    .extensions_mut()
+                    .insert(CallerAuthority::verified(SocketAddr::from((
+                        [192, 0, 2, 1],
+                        1234,
+                    ))));
             }
             let response = build_router(state.clone(), false, true)
                 .oneshot(request)
@@ -102,7 +95,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(
                     value["error"],
-                    "trigger replay requires authenticated owner authority"
+                    "This endpoint requires loopback access or authentication"
                 );
             } else {
                 assert_ne!(response.status(), StatusCode::FORBIDDEN);
@@ -128,7 +121,6 @@ mod tests {
         request
             .extensions_mut()
             .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1234))));
-        request.extensions_mut().insert(guards::Authenticated);
         let response = build_router(state.clone(), false, true)
             .oneshot(request)
             .await
@@ -163,37 +155,58 @@ mod tests {
                 "unknown draft",
                 serde_json::json!({"action":"get_draft","id":"missing"}),
                 StatusCode::NOT_FOUND,
-                "neutral draft not found in project",
+                "not_found: neutral draft not found in project",
             ),
             (
                 "unknown run",
                 serde_json::json!({"action":"inspect","run_id":"missing","after_sequence":0,"limit":10}),
                 StatusCode::NOT_FOUND,
-                "read neutral run identity: Query returned no rows",
+                "not_found: neutral run not found",
             ),
             (
                 "stale draft revision",
                 serde_json::json!({"action":"update_draft","id":id,"expected_revision":99,"name":"n","definition":definition}),
                 StatusCode::CONFLICT,
-                "neutral draft revision changed or project does not own draft",
+                "conflict: neutral draft revision changed or project does not own draft",
             ),
             (
                 "bad cursor",
                 serde_json::json!({"action":"inspect","run_id":"missing","after_sequence":0,"limit":0}),
                 StatusCode::BAD_REQUEST,
-                "invalid neutral event cursor or limit",
+                "invalid: invalid neutral event cursor or limit",
             ),
             (
                 "empty draft name",
                 serde_json::json!({"action":"create_draft","name":" ","definition":definition}),
                 StatusCode::BAD_REQUEST,
-                "neutral draft requires a bounded nonempty name",
+                "invalid: neutral draft requires a bounded nonempty name",
             ),
         ];
         for (name, body, expected, text) in cases {
             let (status, value) = post_neutral(&state, &path, body).await;
             assert_eq!(status, expected, "{name}: {value}");
             assert_eq!(value["error"], text, "{name}");
+            let code = match expected {
+                StatusCode::NOT_FOUND => "not_found",
+                StatusCode::CONFLICT => "conflict",
+                StatusCode::BAD_REQUEST => "invalid",
+                _ => unreachable!(),
+            };
+            assert_eq!(value["code"], code, "{name}");
         }
+    }
+
+    // Catches: the browser run list action is unmapped or requires an execution host just to read history.
+    #[tokio::test]
+    async fn neutral_transport_lists_project_runs_without_an_installed_host() {
+        let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+        let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let path = project.path().canonicalize().unwrap();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let (status, value) =
+            post_neutral(&state, &path, serde_json::json!({"action":"list_runs"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value, serde_json::json!({"type":"runs","value":[]}));
     }
 }

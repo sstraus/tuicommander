@@ -54,21 +54,49 @@ impl RuntimeOwner {
             }
             // Baseline every resource, including selectors that currently do
             // not auto-admit. Owner replay may explicitly select that snapshot.
-            for event in &events {
-                let request =
-                    trigger_request(workflows, catalog, handlers, project, &binding, event)?;
-                self.store
-                    .baseline_trigger(project, &binding.draft.id, event.clone(), request)?;
+            let baseline = (|| -> Result<(), String> {
+                for event in &events {
+                    let request =
+                        trigger_request(workflows, catalog, handlers, project, &binding, event)?;
+                    self.store.baseline_trigger(
+                        project,
+                        &binding.draft.id,
+                        event.clone(),
+                        request,
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = baseline {
+                tracing::warn!(source="workflows", binding=%binding.draft.id, %error, "Trigger baseline waits; other bindings continue");
+                continue;
             }
             // Readiness is last: a crash while retaining intents fails closed and
             // retries the baseline, never starts a partially captured backlog.
             self.store
                 .complete_trigger_baseline(project, &binding.draft.id, binding.revision)?;
         }
+        // Outbox: only events this project has not yet admitted. The marker is
+        // written after the admission, which is idempotent per receipt, so a
+        // crash in between retries the event and never starts a second run.
+        let pending = self.store.pending_github_events(&repo, kind, project)?;
         let mut admitted = Vec::new();
-        for event in self.store.retained_github_events(&repo, kind, false)? {
-            admitted
-                .extend(self.admit_trigger_locked(workflows, catalog, handlers, project, event)?);
+        for event in &pending {
+            match self.admit_trigger_locked(workflows, catalog, handlers, project, event.clone()) {
+                Ok(receipts) => {
+                    admitted.extend(receipts);
+                    self.store
+                        .mark_github_admitted(project, std::slice::from_ref(event))?;
+                }
+                Err(error) => {
+                    tracing::warn!(source="workflows", project, %error, "Trigger event remains pending; successful binding receipts are retained")
+                }
+            }
+        }
+        // Intents left pending by a failed start are retried every tick, as
+        // before; without a pending event nothing else would flush them.
+        if pending.is_empty() {
+            self.flush_trigger_intents(workflows, catalog, handlers, project, false)?;
         }
         Ok(admitted)
     }
@@ -86,9 +114,6 @@ impl WorkflowRuntime {
         snapshots: Vec<GithubSnapshot>,
     ) -> Result<Vec<TriggerAdmission>, String> {
         let owner = self.neutral_owner()?;
-        let admitted = owner
-            .admit_github_batch(workflows, catalog, handlers, project, repo, kind, snapshots)?;
-        self.wake_trigger_runs(&owner)?;
-        Ok(admitted)
+        owner.admit_github_batch(workflows, catalog, handlers, project, repo, kind, snapshots)
     }
 }

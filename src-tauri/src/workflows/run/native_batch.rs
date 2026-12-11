@@ -57,26 +57,9 @@ pub(super) struct Critic {
 }
 
 fn connect(store: &RunStore) -> Result<Connection, String> {
-    let conn = Connection::open(store.database_path()).map_err(|e| e.to_string())?;
+    let conn = store.connect()?;
     conn.busy_timeout(std::time::Duration::from_secs(30))
         .map_err(|e| e.to_string())?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS native_batch_receipts (
-         run TEXT NOT NULL, effect TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(run,effect));
-         CREATE TABLE IF NOT EXISTS native_batch_cohorts (
-         run TEXT NOT NULL, plan TEXT NOT NULL, cohort TEXT NOT NULL, PRIMARY KEY(run,plan));
-         CREATE TABLE IF NOT EXISTS native_batch_members (
-         run TEXT NOT NULL, plan TEXT NOT NULL, story TEXT NOT NULL, generation INTEGER NOT NULL,
-         admit TEXT, known TEXT, landing TEXT, landed_commit TEXT, batch INTEGER,
-         PRIMARY KEY(run,plan,story,generation), UNIQUE(run,landing));
-         CREATE TABLE IF NOT EXISTS native_batch_pins (
-         run TEXT NOT NULL, plan TEXT NOT NULL, generation INTEGER NOT NULL, members TEXT NOT NULL,
-         commit_id TEXT NOT NULL, tree TEXT NOT NULL, PRIMARY KEY(run,plan,generation));
-         CREATE TABLE IF NOT EXISTS native_batch_verdicts (
-         run TEXT NOT NULL, plan TEXT NOT NULL, generation INTEGER NOT NULL, fix_story TEXT,
-         report TEXT NOT NULL, PRIMARY KEY(run,plan,generation));",
-    )
-    .map_err(|e| e.to_string())?;
     Ok(conn)
 }
 

@@ -33,7 +33,7 @@ pub(super) async fn publish(
     verdict: ReviewVerdict,
 ) -> Result<Value, NativeFailure> {
     let endpoint = format!("pulls/{number}");
-    let head = api.rest("GET", &endpoint, Value::Null).await?;
+    let head = api.read_current(&endpoint).await?;
     if head["head"]["sha"] != commit || head["base"]["sha"] != base || head["state"] != "open" {
         return Err(NativeFailure::Refused(
             "GitHub review head is stale or PR is closed".into(),
@@ -48,17 +48,24 @@ pub(super) async fn publish(
             json!({"commit_id":commit,"body":body,"event":verdict}),
         )
         .await
-        .map_err(NativeFailure::Uncertain)?;
+        .map_err(|error| {
+            // A 4xx refusal created no review; any other failure may have.
+            if crate::github::is_definite_refusal(&error) {
+                NativeFailure::Refused(error)
+            } else {
+                NativeFailure::Uncertain(error)
+            }
+        })?;
     let id = created["id"]
         .as_u64()
         .filter(|id| *id > 0)
         .ok_or_else(|| NativeFailure::Uncertain("GitHub review id missing".into()))?;
     let observed = api
-        .rest("GET", &format!("{endpoint}/reviews/{id}"), Value::Null)
+        .read_current(&format!("{endpoint}/reviews/{id}"))
         .await
         .map_err(NativeFailure::Uncertain)?;
     let head = api
-        .rest("GET", &endpoint, Value::Null)
+        .read_current(&endpoint)
         .await
         .map_err(NativeFailure::Uncertain)?;
     if observed["id"] != id
@@ -125,7 +132,7 @@ pub(super) async fn mark_ready(
         ));
     }
     let observed = api
-        .rest("GET", &format!("pulls/{number}"), Value::Null)
+        .read_current(&format!("pulls/{number}"))
         .await
         .map_err(NativeFailure::Uncertain)?;
     if observed["node_id"] != id
@@ -188,18 +195,14 @@ pub(super) async fn publish_approved(
 }
 
 pub(super) async fn pr(api: &RepoApi<'_>, number: u64, r: &GitHubRequest) -> Result<Value, String> {
-    let v = api
-        .rest("GET", &format!("pulls/{number}"), Value::Null)
-        .await?;
+    let v = api.read_current(&format!("pulls/{number}")).await?;
     if v["head"]["sha"] != r.commit || v["head"]["repo"]["full_name"] != r.repository {
         return Err("GitHub PR head/repository differs from approved artifact".into());
     }
     Ok(v)
 }
 pub(super) async fn branch_head(api: &RepoApi<'_>, branch: &str) -> Result<String, String> {
-    let v = api
-        .rest("GET", &format!("git/ref/heads/{branch}"), Value::Null)
-        .await?;
+    let v = api.read_current(&format!("git/ref/heads/{branch}")).await?;
     v["object"]["sha"]
         .as_str()
         .map(str::to_owned)
@@ -210,13 +213,25 @@ pub(super) fn source_base(
     source: Option<&super::super::neutral_trigger_store::TriggerIntent>,
     observed: &Value,
 ) -> Result<(), NativeFailure> {
-    if let Some(source) = source
-        && source.event.kind == "pull_request"
-        && source.event.values.get("base") != observed.pointer("/base/sha")
-    {
-        return Err(NativeFailure::Refused(
-            "PR base differs from source generation".into(),
-        ));
+    if let Some(source) = source.filter(|source| source.event.kind == "pull_request") {
+        let base_ref = source
+            .event
+            .values
+            .get("base_ref")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                NativeFailure::Refused(
+                    "PR source destination ref is absent; a fresh admission is required".into(),
+                )
+            })?;
+        if source.event.values.get("base") != observed.pointer("/base/sha")
+            || observed.pointer("/base/ref").and_then(Value::as_str) != Some(base_ref)
+        {
+            return Err(NativeFailure::Refused(
+                "PR base ref or commit differs from source generation".into(),
+            ));
+        }
     }
     Ok(())
 }

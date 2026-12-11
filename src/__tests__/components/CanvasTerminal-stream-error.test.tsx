@@ -1,5 +1,6 @@
 import { render, waitFor } from "@solidjs/testing-library";
 import { describe, expect, it, vi } from "vitest";
+import { installCanvasTerminalFixture } from "../helpers/canvasTerminalFixture";
 
 const { subscribe, unsubscribe, eventHandlers } = vi.hoisted(() => ({
 	eventHandlers: new Map<string, (error?: unknown, maxAttempts?: number) => void>(),
@@ -38,10 +39,7 @@ import { toastsStore } from "../../stores/toasts";
 function openTerminal() {
 	vi.clearAllMocks();
 	eventHandlers.clear();
-	Object.defineProperty(document, "fonts", {
-		configurable: true,
-		value: { load: () => Promise.resolve([]), ready: Promise.resolve() },
-	});
+	installCanvasTerminalFixture({ observers: false });
 	vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
 		clearRect: vi.fn(),
 		setTransform: vi.fn(),
@@ -82,7 +80,11 @@ describe("CanvasTerminal stream errors", () => {
 					),
 				).toBe(true),
 			);
-			expect(unsubscribe).toHaveBeenCalled();
+			// Catches: tearing the transport down on a failed first attach, which
+			// cancels the WebSocket reconnect and leaves the tab blank for good.
+			expect(unsubscribe).not.toHaveBeenCalled();
+			eventHandlers.get("recovered")?.();
+			expect(view.container.textContent).not.toContain("Terminal stream failed");
 		} finally {
 			view.unmount();
 			for (const toast of [...toastsStore.toasts]) toastsStore.remove(toast.id);

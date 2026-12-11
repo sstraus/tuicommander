@@ -11,14 +11,6 @@ use tokio::sync::{Notify, mpsc};
 use crate::github::BranchPrStatus;
 use crate::state::{AppEvent, AppState};
 
-#[cfg(test)]
-#[path = "github_volume_measurement_1995.rs"]
-mod volume_measurement_1995;
-
-#[cfg(test)]
-#[path = "github_live_measurement_1995.rs"]
-mod live_measurement_1995;
-
 /// Desktop delivery is optional; the event bus is authoritative on headless daemons.
 fn emit_window<T: Serialize + Clone>(state: &AppState, event: &str, payload: T) {
     #[cfg(feature = "desktop")]
@@ -29,6 +21,85 @@ fn emit_window<T: Serialize + Clone>(state: &AppState, event: &str, payload: T) 
     }
     #[cfg(not(feature = "desktop"))]
     let _ = (state, event, payload);
+}
+
+/// Last successful PR and issue lists per repository.
+///
+/// A client store is empty after a webview reload and fills only from poller
+/// events. This copy lets a (re)subscribing client get its lists back at once,
+/// so a failed poll round leaves the lists as they were instead of blank.
+/// It lives outside the poller task because a client can stop and restart it.
+/// Retention: entries leave when their path leaves the monitored set.
+#[derive(Default)]
+pub(crate) struct LastGoodSnapshots {
+    prs: HashMap<String, Vec<BranchPrStatus>>,
+    issues: HashMap<String, Vec<crate::github::GitHubIssue>>,
+}
+
+impl LastGoodSnapshots {
+    fn retain_paths(&mut self, paths: &[String]) {
+        let retained: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        self.prs.retain(|path, _| retained.contains(path.as_str()));
+        self.issues
+            .retain(|path, _| retained.contains(path.as_str()));
+    }
+}
+
+fn emit_pr_update(state: &AppState, repo_path: String, statuses: Vec<BranchPrStatus>) {
+    emit_window(
+        state,
+        "github-pr-update",
+        PrUpdatePayload {
+            repo_path: repo_path.clone(),
+            statuses: statuses.clone(),
+        },
+    );
+    let _ = state.event_bus.send(AppEvent::GitHubPrUpdate {
+        repo_path,
+        statuses,
+    });
+}
+
+fn emit_issues_update(
+    state: &AppState,
+    repo_path: String,
+    issues: Vec<crate::github::GitHubIssue>,
+) {
+    emit_window(
+        state,
+        "github-issues-update",
+        IssuesUpdatePayload {
+            repo_path: repo_path.clone(),
+            issues: issues.clone(),
+        },
+    );
+    let _ = state
+        .event_bus
+        .send(AppEvent::GitHubIssuesUpdate { repo_path, issues });
+}
+
+/// Send the last successful lists of `paths` to a (re)subscribing client.
+fn replay_last_good(state: &AppState, paths: &[String]) {
+    // Copy out first: no lock is held across an emit.
+    let (prs, issues): (Vec<_>, Vec<_>) = {
+        let last_good = state.github.last_good.read();
+        (
+            paths
+                .iter()
+                .filter_map(|path| Some((path.clone(), last_good.prs.get(path)?.clone())))
+                .collect(),
+            paths
+                .iter()
+                .filter_map(|path| Some((path.clone(), last_good.issues.get(path)?.clone())))
+                .collect(),
+        )
+    };
+    for (repo_path, statuses) in prs {
+        emit_pr_update(state, repo_path, statuses);
+    }
+    for (repo_path, issues) in issues {
+        emit_issues_update(state, repo_path, issues);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -71,6 +142,7 @@ pub(crate) enum PollerCmd {
 
 pub(crate) struct GitHubPoller {
     pub(crate) cmd_tx: mpsc::Sender<PollerCmd>,
+    pub(crate) task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) neutral_intake_paths: Vec<String>,
     /// Successful PR snapshots also identify monitored repositories. Unlike the
     /// query cache, this state lives until a path is removed or this poller stops.
@@ -90,7 +162,7 @@ impl GitHubPoller {
         let (tx, rx) = mpsc::channel(32);
         let stop = Arc::new(Notify::new());
         let previous_prs = Arc::new(parking_lot::RwLock::new(HashMap::new()));
-        tokio::spawn(poll_loop(
+        let task = tokio::spawn(poll_loop(
             state,
             rx,
             Arc::clone(&stop),
@@ -98,10 +170,20 @@ impl GitHubPoller {
         ));
         Self {
             cmd_tx: tx,
+            task: Some(task),
             neutral_intake_paths: Vec::new(),
             stop,
             previous_prs,
         }
+    }
+
+    /// A polled MERGED PR for `branch` whose head is exactly `tip`.
+    pub(crate) fn merged_pr_proves_tip(&self, repo: &str, branch: &str, tip: &str) -> bool {
+        self.previous_prs
+            .read()
+            .get(repo)
+            .and_then(|branches| branches.get(branch))
+            .is_some_and(|pr| pr.state.eq_ignore_ascii_case("MERGED") && pr.head_ref_oid == tip)
     }
 
     pub(crate) fn monitored_repo_count(&self) -> usize {
@@ -114,6 +196,9 @@ type PrevState = HashMap<String, HashMap<String, BranchPrStatus>>;
 
 #[derive(Default)]
 struct PollMutableState {
+    // Reuse the poll's resolved account/repository identities. An SSE hint must
+    // not run another git/config resolution pass before its targeted reread.
+    resolved_repos: Vec<crate::github::PolledRepo>,
     prev: Arc<parking_lot::RwLock<PrevState>>,
     fail_count: u32,
     last_changed: HashMap<String, Instant>,
@@ -170,6 +255,9 @@ async fn poll_loop(
         prev: previous_prs,
         ..Default::default()
     };
+    let mut streams = crate::github::event_subscriptions::Streams::default();
+    let (event_tx, mut event_rx) = mpsc::channel::<Vec<String>>(128);
+    let mut last_reconciled: HashMap<String, Instant> = HashMap::new();
     let mut startup = true;
     let mut poll_cycle: u32 = 0;
     // Pending on-demand poll: set by PollRepo/SetIssueFilter to fire the batch
@@ -182,6 +270,21 @@ async fn poll_loop(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        let pr_event_streams = state.config.read().github_pr_event_streams;
+        let subscription_paths = if visible && pr_event_streams {
+            &client_paths[..]
+        } else {
+            &[]
+        };
+        let repos = ps
+            .resolved_repos
+            .iter()
+            .filter(|repo| subscription_paths.contains(&repo.0))
+            .cloned()
+            .collect();
+        let snapshots = state.github.last_good.read().prs.clone();
+        streams.sync(&state, repos, &snapshots, &event_tx);
+        last_reconciled.retain(|path, _| paths.contains(path));
         // Resolves immediately when pending_poll_at has elapsed; stays pending otherwise.
         let pending_sleep = async {
             match pending_poll_at {
@@ -191,14 +294,35 @@ async fn poll_loop(
         };
 
         tokio::select! {
+            _ = stop.notified() => break,
+            Some(event_paths) = event_rx.recv() => {
+                // A worker can have queued a hint just before opt-out.
+                if !state.config.read().github_pr_event_streams {
+                    continue;
+                }
+                for path in event_paths {
+                    if paths.contains(&path) && !pending_poll_paths.contains(&path) {
+                        pending_poll_paths.push(path);
+                    }
+                }
+                // Stream hints use the same targeted batch path as github_poll_repo.
+                if !pending_poll_paths.is_empty() {
+                    // CI/review changes need not move the PR updated_at timestamp.
+                    // The hint must re-emit the freshly read snapshot as well.
+                    ps.force_resync = true;
+                    let at = tokio::time::Instant::now() + DEBOUNCE_WINDOW;
+                    if pending_poll_at.is_none_or(|existing| at < existing) { pending_poll_at = Some(at); }
+                }
+            }
             _ = pending_sleep => {
                 pending_poll_at = None;
                 let rate_budget = crate::github::min_rate_budget(&state);
                 let batch = if pending_poll_paths.is_empty() { &paths } else { &pending_poll_paths };
-                let finished = poll_batch_or_stop(
+                for path in batch { last_reconciled.insert(path.clone(), Instant::now()); }
+                let finished = Box::pin(poll_batch_or_stop(
                     &stop,
-                    poll_batch(&state, batch, false, &issue_filter, pr_hide_drafts, &mut ps),
-                )
+                    poll_batch(&state, &paths, batch, false, &issue_filter, pr_hide_drafts, &mut ps),
+                ))
                 .await;
                 if !finished {
                     break;
@@ -210,16 +334,34 @@ async fn poll_loop(
             }
             _ = interval.tick() => {
                 let rate_budget = crate::github::min_rate_budget(&state);
-                let batch_paths = if startup {
+                let mut batch_paths = if startup {
                     paths.clone()
                 } else {
                     let hot = state.hot_repo_paths.read();
                     tiered_paths(&paths, &ps.last_changed, poll_cycle, &hot)
                 };
-                let finished = poll_batch_or_stop(
+                // A timer racing the debounce must consume the requested repos,
+                // not clear their hints after polling an unrelated activity tier.
+                for path in &pending_poll_paths {
+                    if !batch_paths.contains(path) { batch_paths.push(path.clone()); }
+                }
+                // Only complete live coverage earns a longer reconciliation
+                // interval. Draft filtering cannot prove all open PRs are covered.
+                {
+                    let snapshots = state.github.last_good.read();
+                    batch_paths.retain(|path| {
+                        let covered = state.config.read().github_pr_event_streams
+                            && ps.fail_count == 0 && !pr_hide_drafts && snapshots.prs.get(path)
+                            .is_some_and(|prs| streams.covered(path, prs));
+                        pending_poll_paths.contains(path) || crate::github::event_subscriptions::reconciliation_due(
+                            covered, last_reconciled.get(path).map(Instant::elapsed))
+                    });
+                }
+                for path in &batch_paths { last_reconciled.insert(path.clone(), Instant::now()); }
+                let finished = Box::pin(poll_batch_or_stop(
                     &stop,
-                    poll_batch(&state, &batch_paths, startup, &issue_filter, pr_hide_drafts, &mut ps),
-                )
+                    poll_batch(&state, &paths, &batch_paths, startup, &issue_filter, pr_hide_drafts, &mut ps),
+                ))
                 .await;
                 if !finished {
                     break;
@@ -259,12 +401,14 @@ async fn poll_loop(
                         client_paths = new_paths;
                         paths = merged_paths(&client_paths, &ps.intake_paths);
                         ps.retain_paths(&paths);
+                        state.github.last_good.write().retain_paths(&paths);
                         pending_poll_paths.retain(|path| paths.contains(path));
                     }
                     Some(PollerCmd::SetNeutralIntakePaths(new_paths)) => {
                         ps.intake_paths = new_paths;
                         paths = merged_paths(&client_paths, &ps.intake_paths);
                         ps.retain_paths(&paths);
+                        state.github.last_good.write().retain_paths(&paths);
                         pending_poll_paths.clear();
                         ps.force_resync = true;
                         pending_poll_at = Some(tokio::time::Instant::now());
@@ -295,6 +439,7 @@ async fn poll_loop(
             }
         }
     }
+    streams.stop().await;
 }
 
 /// Deterministic hash of a path to a u32 — used for jitter offset.
@@ -393,84 +538,76 @@ fn merged_paths(client: &[String], intake: &[String]) -> Vec<String> {
 /// Intake needs every labelled open issue, independent of the client's sidebar filter.
 async fn poll_batch(
     state: &AppState,
-    paths: &[String],
+    monitored: &[String],
+    selected: &[String],
     include_merged: bool,
     issue_filter: &str,
     pr_hide_drafts: bool,
     ps: &mut PollMutableState,
 ) {
-    let (intake, client): (Vec<_>, Vec<_>) = paths
+    let resolved = match crate::github::snapshot_polled_repos(state, monitored).await {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            tracing::warn!(source = "github", %error, "Cannot resolve monitored repositories");
+            return;
+        }
+    };
+    ps.resolved_repos = resolved.clone();
+    crate::github::prune_repo_access_errors(state, &resolved);
+    // Keep the scheduling order: the query associates aliases with this order.
+    let mut by_path: HashMap<_, _> = resolved
+        .into_iter()
+        .map(|repo| (repo.0.clone(), repo))
+        .collect();
+    let (intake, client): (Vec<_>, Vec<_>) = selected
         .iter()
-        .cloned()
-        .partition(|path| ps.intake_paths.contains(path));
-    if intake.is_empty() {
-        poll_filtered_batch(
-            state,
-            &client,
-            include_merged,
-            issue_filter,
-            pr_hide_drafts,
-            ps,
-        )
-        .await;
-        return;
-    }
-    if client.is_empty() {
-        poll_filtered_batch(
-            state,
-            &intake,
-            include_merged,
-            issue_filter,
-            pr_hide_drafts,
-            ps,
-        )
-        .await;
-        return;
-    }
-    // Keep the resync request for both halves of this logical batch.
+        .filter_map(|path| by_path.remove(path))
+        .partition(|repo| ps.intake_paths.contains(&repo.0));
     let force = ps.force_resync;
-    poll_filtered_batch(
-        state,
-        &client,
-        include_merged,
-        issue_filter,
-        pr_hide_drafts,
-        ps,
-    )
-    .await;
-    ps.force_resync |= force;
-    poll_filtered_batch(
-        state,
-        &intake,
-        include_merged,
-        issue_filter,
-        pr_hide_drafts,
-        ps,
-    )
-    .await;
+    if !client.is_empty() {
+        poll_filtered_batch(
+            state,
+            client,
+            include_merged,
+            issue_filter,
+            pr_hide_drafts,
+            false,
+            ps,
+        )
+        .await;
+    }
+    if !intake.is_empty() {
+        // Keep the resync request for both halves of this logical batch.
+        ps.force_resync |= force;
+        poll_filtered_batch(
+            state,
+            intake,
+            include_merged,
+            issue_filter,
+            pr_hide_drafts,
+            true,
+            ps,
+        )
+        .await;
+    }
 }
 
 async fn poll_filtered_batch(
     state: &AppState,
-    paths: &[String],
+    repos: Vec<crate::github::PolledRepo>,
     include_merged: bool,
     issue_filter: &str,
     pr_hide_drafts: bool,
+    intake: bool,
     ps: &mut PollMutableState,
 ) {
-    if paths.is_empty() {
-        return;
-    }
-    // Per-account circuit breakers are checked inside get_all_batch_impl so a
-    // single failing account no longer blocks polling of the others.
-
-    match crate::github::get_all_batch_with_intake_impl(
-        paths,
+    match crate::github::poll_resolved_batch(
+        repos,
         include_merged,
         issue_filter,
         pr_hide_drafts,
         state,
-        paths.iter().any(|path| ps.intake_paths.contains(path)),
+        intake,
     )
     .await
     {
@@ -482,11 +619,12 @@ async fn poll_filtered_batch(
             let force = ps.force_resync;
             ps.force_resync = false;
 
-            for repo_path in result.intake_issues.keys() {
+            for (repo_path, issues) in &result.intake_issues {
                 if let Err(error) = crate::workflows::github_poll::observe(
                     state,
                     repo_path,
                     crate::workflows::github_trigger::GithubResource::Issue,
+                    Some(crate::workflows::github_poll::PolledList::Issues(issues)),
                 )
                 .await
                 {
@@ -498,6 +636,10 @@ async fn poll_filtered_batch(
                     state,
                     repo_path,
                     crate::workflows::github_trigger::GithubResource::PullRequest,
+                    result
+                        .intake_prs
+                        .get(repo_path)
+                        .map(|prs| crate::workflows::github_poll::PolledList::PullRequests(prs)),
                 )
                 .await
                 {
@@ -533,19 +675,14 @@ async fn poll_filtered_batch(
                 let emit = should_emit(ps.last_pr_updated_at.get(&repo_path), &cur_ts, force);
                 ps.last_pr_updated_at.insert(repo_path.clone(), cur_ts);
 
+                state
+                    .github
+                    .last_good
+                    .write()
+                    .prs
+                    .insert(repo_path.clone(), statuses.clone());
                 if emit {
-                    emit_window(
-                        state,
-                        "github-pr-update",
-                        PrUpdatePayload {
-                            repo_path: repo_path.clone(),
-                            statuses: statuses.clone(),
-                        },
-                    );
-                    let _ = state.event_bus.send(AppEvent::GitHubPrUpdate {
-                        repo_path,
-                        statuses,
-                    });
+                    emit_pr_update(state, repo_path, statuses);
                 }
             }
 
@@ -565,18 +702,14 @@ async fn poll_filtered_batch(
                 let emit = should_emit(ps.last_issue_updated_at.get(&repo_path), &cur_ts, force);
                 ps.last_issue_updated_at.insert(repo_path.clone(), cur_ts);
 
+                state
+                    .github
+                    .last_good
+                    .write()
+                    .issues
+                    .insert(repo_path.clone(), issues.clone());
                 if emit {
-                    emit_window(
-                        state,
-                        "github-issues-update",
-                        IssuesUpdatePayload {
-                            repo_path: repo_path.clone(),
-                            issues: issues.clone(),
-                        },
-                    );
-                    let _ = state
-                        .event_bus
-                        .send(AppEvent::GitHubIssuesUpdate { repo_path, issues });
+                    emit_issues_update(state, repo_path, issues);
                 }
             }
         }
@@ -588,6 +721,12 @@ async fn poll_filtered_batch(
             tracing::warn!(source = "github_poller", "poll_all failed: {msg}");
         }
     }
+}
+
+/// The PR page for `number`, from a status URL that may still name the branch's previous PR.
+fn pr_page_url(status_url: &str, number: i32) -> Option<String> {
+    let base = &status_url[..status_url.rfind("/pull/")?];
+    Some(format!("{base}/pull/{number}"))
 }
 
 /// Process PR updates for a single repo. Returns `true` if any PR data changed.
@@ -609,6 +748,10 @@ fn process_repo_update(
                 changed = true;
             }
             for t in transitions {
+                crate::timeline::record_pr_transition(
+                    &t,
+                    pr_page_url(&new_pr.url, new_pr.number).as_deref(),
+                );
                 emit_window(state, "github-transition", &t);
                 let _ = state
                     .event_bus
@@ -719,6 +862,8 @@ pub(crate) fn ensure_polling(
     issue_filter: String,
     pr_hide_drafts: bool,
 ) {
+    // A failed poll round must not leave the subscribing client blank.
+    replay_last_good(state, &paths);
     let mut guard = state.github.poller.lock();
     if let Some(poller) = guard.as_ref() {
         send_poller_config(poller, paths, issue_filter, pr_hide_drafts, true);
@@ -813,6 +958,25 @@ pub(crate) async fn stop_poller(state: &AppState) -> Result<(), String> {
         .ok_or_else(|| "GitHub poller is not running".to_string())?;
     poller.stop.notify_one();
     Ok(())
+}
+
+/// Graceful process shutdown waits for stream closure and subscription DELETEs.
+/// A lost network must not keep the local app alive indefinitely.
+pub(crate) async fn shutdown_event_subscriptions(state: &AppState) {
+    let poller = state.github.poller.lock().take();
+    if let Some(mut poller) = poller {
+        poller.stop.notify_one();
+        if let Some(task) = poller.task.take()
+            && tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .is_err()
+        {
+            tracing::warn!(
+                source = "github",
+                "PR subscription cleanup exceeded shutdown deadline; server expiry remains in effect"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "desktop")]
@@ -985,7 +1149,16 @@ mod tests {
             intake_paths: vec![path.clone()],
             ..Default::default()
         };
-        poll_batch(&fixture.state, &[path], false, filter, false, &mut ps).await;
+        poll_batch(
+            &fixture.state,
+            std::slice::from_ref(&path),
+            std::slice::from_ref(&path),
+            false,
+            filter,
+            false,
+            &mut ps,
+        )
+        .await;
         let request = fixture.requests.try_recv().expect("one shared request");
         let query = request["query"].as_str().unwrap();
         assert!(
@@ -1151,6 +1324,106 @@ mod tests {
         fixture.close().await;
     }
 
+    // Catches: a scheduling subset (on-demand or tiered batch) that defines the
+    // lifecycle of the access diagnostics of repositories outside that batch.
+    #[tokio::test]
+    async fn polling_one_repo_keeps_the_access_error_of_another_monitored_repo() {
+        let mut fixture = crate::github::partial_tests::PollHttpFixture::start(false).await;
+        let scratch = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _config = crate::config::set_config_dir_override(scratch.path().join("config"));
+        let mut paths = Vec::new();
+        // The fixture answers r0 with data and r1 with a real NOT_FOUND error.
+        for name in ["tuicommander", "tuic-2336-nonexistent-fixture"] {
+            let repo = scratch.path().join(name);
+            std::fs::create_dir(&repo).unwrap();
+            let remote = format!("https://github.com/sstraus/{name}.git");
+            for args in [
+                vec!["init", "--quiet"],
+                vec!["remote", "add", "origin", remote.as_str()],
+            ] {
+                let output = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            paths.push(repo.to_string_lossy().into_owned());
+        }
+        let denied = crate::github::cooldown_key(
+            &crate::github::github_com_account(&fixture.state),
+            "sstraus",
+            "tuic-2336-nonexistent-fixture",
+        );
+        let mut events = fixture.state.event_bus.subscribe();
+        ensure_polling(&fixture.state, paths.clone(), "all".into(), false);
+        while !matches!(
+            events.recv().await.unwrap(),
+            AppEvent::GitHubPrUpdate { .. }
+        ) {}
+        assert!(
+            fixture
+                .state
+                .git_cache
+                .github_repo_access_errors
+                .contains_key(&denied),
+            "the startup poll records the real access error of B"
+        );
+        // A tick that wins the race against SetIssueFilter polls with the empty
+        // filter (no issues selection); skip past the configured "all" request.
+        while !fixture.requests.recv().await.unwrap()["query"]
+            .as_str()
+            .unwrap()
+            .contains("issues(")
+        {}
+
+        // The prune runs before the batch request, so the request is the barrier.
+        // A filter switch after PollRepo fires that scoped batch at once and marks
+        // its request: "disabled" drops the issues selection, "all" restores it.
+        send_poller_cmd(&fixture.state, PollerCmd::PollRepo(paths[0].clone())).unwrap();
+        send_poller_cmd(&fixture.state, PollerCmd::SetIssueFilter("disabled".into())).unwrap();
+        while fixture.requests.recv().await.unwrap()["query"]
+            .as_str()
+            .unwrap()
+            .contains("issues(")
+        {}
+        assert!(
+            fixture
+                .state
+                .git_cache
+                .github_repo_access_errors
+                .contains_key(&denied),
+            "an on-demand poll of A deleted the access error of monitored B"
+        );
+
+        send_poller_cmd(
+            &fixture.state,
+            PollerCmd::UpdatePaths(vec![paths[0].clone()]),
+        )
+        .unwrap();
+        send_poller_cmd(&fixture.state, PollerCmd::PollRepo(paths[0].clone())).unwrap();
+        send_poller_cmd(&fixture.state, PollerCmd::SetIssueFilter("all".into())).unwrap();
+        while !fixture.requests.recv().await.unwrap()["query"]
+            .as_str()
+            .unwrap()
+            .contains("issues(")
+        {}
+        assert!(
+            !fixture
+                .state
+                .git_cache
+                .github_repo_access_errors
+                .contains_key(&denied),
+            "the access error of a removed repository stays"
+        );
+        stop_poller(&fixture.state).await.unwrap();
+        fixture.close().await;
+    }
+
     #[tokio::test]
     async fn headless_poller_cold_starts_without_an_app_handle() {
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
@@ -1187,12 +1460,12 @@ mod tests {
             labels: vec![],
             is_draft: false,
             base_ref_name: "main".into(),
+            is_cross_repository: false,
             head_ref_oid: "head".into(),
             created_at: String::new(),
             updated_at: String::new(),
-            merge_state_label: None,
+            merge_readiness: None,
             conflict_state: crate::github::ConflictState::Clear,
-            review_state_label: None,
             merge_commit_allowed: true,
             squash_merge_allowed: true,
             rebase_merge_allowed: true,
@@ -1277,6 +1550,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel(8);
         let stop = Arc::new(tokio::sync::Notify::new());
         *state.github.poller.lock() = Some(GitHubPoller {
+            task: None,
             neutral_intake_paths: Vec::new(),
             cmd_tx,
             previous_prs: Default::default(),
@@ -1310,6 +1584,7 @@ mod tests {
         let state = crate::state::tests_support::make_test_app_state();
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
         *state.github.poller.lock() = Some(GitHubPoller {
+            task: None,
             neutral_intake_paths: Vec::new(),
             cmd_tx,
             previous_prs: Default::default(),
@@ -1462,6 +1737,85 @@ mod tests {
         assert!(should_emit(Some(&prev), &cur, true));
     }
 
+    // Catches: a client that (re)subscribes while GitHub is failing (webview reload
+    // during an outage) staying blank until a poll round succeeds.
+    #[tokio::test]
+    async fn resubscribe_replays_the_last_successful_lists_while_polls_fail() {
+        let scratch = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _config = crate::config::set_config_dir_override(scratch.path().join("config"));
+        std::fs::create_dir_all(scratch.path().join("config")).unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            vec!["init", "--quiet"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/sstraus/tuicommander.git",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let path = repo.to_string_lossy().into_owned();
+        let fixture = crate::github::partial_tests::PollHttpFixture::start(true).await;
+        let state = Arc::clone(&fixture.state);
+        let snapshot = |events: &mut crate::app_event_bus::AppEventReceiver| {
+            let (mut prs, mut issues) = (None, None);
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    AppEvent::GitHubPrUpdate {
+                        repo_path,
+                        statuses,
+                    } if repo_path == path => prs = Some(serde_json::to_value(statuses).unwrap()),
+                    AppEvent::GitHubIssuesUpdate {
+                        repo_path,
+                        issues: list,
+                    } if repo_path == path => issues = Some(serde_json::to_value(list).unwrap()),
+                    _ => {}
+                }
+            }
+            (prs, issues)
+        };
+
+        let mut events = state.event_bus.subscribe();
+        let mut ps = PollMutableState::default();
+        poll_batch(
+            &state,
+            std::slice::from_ref(&path),
+            std::slice::from_ref(&path),
+            false,
+            "all",
+            false,
+            &mut ps,
+        )
+        .await;
+        let delivered = snapshot(&mut events);
+        assert!(
+            delivered.0.is_some() && delivered.1.is_some(),
+            "fixture: the successful round delivers both lists"
+        );
+
+        // GitHub is gone: every later round fails.
+        fixture.close().await;
+        ensure_polling(&state, vec![path.clone()], "all".into(), false);
+        assert_eq!(
+            snapshot(&mut events),
+            delivered,
+            "a subscribing client gets the last successful lists without a poll"
+        );
+        stop_poller(&state).await.unwrap();
+    }
+
     // --- IPC/HTTP parity: shared poller start/config path (story 127-89ec) ----
     // `send_poller_config` is the single command sequence behind both the Tauri
     // `github_start_polling` command and the HTTP `poller_start` route. The HTTP
@@ -1474,6 +1828,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let poller = GitHubPoller {
             cmd_tx: tx,
+            task: None,
             neutral_intake_paths: Vec::new(),
             previous_prs: Default::default(),
             stop: Arc::new(Notify::new()),
@@ -1504,6 +1859,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let poller = GitHubPoller {
             cmd_tx: tx,
+            task: None,
             neutral_intake_paths: Vec::new(),
             previous_prs: Default::default(),
             stop: Arc::new(Notify::new()),

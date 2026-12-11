@@ -28,7 +28,6 @@ and verifies that the parser cutoff remains unchanged. It also combines the
 recorded dialog and recorded ready composer to ensure retained modal text
 cannot disable trimming after dismissal.
 
-Related independent wire evidence is in `docs/evidence/mobile-resume-1971/`.
 The first wire snapshot came from an earlier throwaway PTY with the same
 geometry and own session titles. Its full grid contains the list while its
 log-screen response stops at the Search field.

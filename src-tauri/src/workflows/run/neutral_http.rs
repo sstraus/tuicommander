@@ -1,8 +1,4 @@
 //! Installed HTTP adapter: admission and effects use the existing neutral owner.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "009 HTTP awaits host composition in 008")
-)]
 
 use super::neutral_effects::{EffectObservation, EffectOutcome, EffectPreparation, NeutralEffect};
 use super::neutral_execution::NeutralResult;
@@ -226,6 +222,7 @@ impl NeutralHost for HttpHost {
             },
             approval: mutation.then(|| self.approval.clone()).flatten(),
             model_tools: None,
+            hold_resources_for_run: false,
         })
     }
 

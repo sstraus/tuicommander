@@ -23,6 +23,11 @@ export interface SettingDescriptor {
 export function settingDescriptor(id: SettingId): SettingDescriptor {
 	return settingsCatalogue.fields[id];
 }
+/** Clamp a number to the minimum and maximum the Rust schema declares for the setting. */
+export function clampToSchema(id: SettingId, value: number): number {
+	const { minimum = Number.NEGATIVE_INFINITY, maximum = Number.POSITIVE_INFINITY } = settingDescriptor(id).schema;
+	return Math.max(minimum, Math.min(maximum, value));
+}
 export function settingLabel(id: SettingId | undefined, fallback: string): string {
 	return id ? t(settingDescriptor(id).labelKey, fallback) : fallback;
 }
@@ -45,12 +50,6 @@ export function settingOptions(
 		const encoded = value === null ? "" : String(value);
 		return { value: encoded, label: labels[encoded] ?? (value === null ? "Default" : String(value)) };
 	});
-}
-
-export function settingNumberDefault(id: SettingId): number {
-	const value = settingDescriptor(id).default;
-	if (typeof value !== "number") throw new Error(`Setting ${id} has no numeric default`);
-	return value;
 }
 
 interface CatalogueEditorField {

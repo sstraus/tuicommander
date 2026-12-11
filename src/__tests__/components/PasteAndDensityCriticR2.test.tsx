@@ -7,9 +7,6 @@ import { invoke } from "../../invoke";
 import { savePastedImage } from "../../utils/pastedImage";
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
-}));
 
 afterEach(async () => {
 	cleanup();

@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Drive TUICommander from a script: the tuic CLI (and tmux) — TUICommander Blog</title>
+  <meta name="description" content="The tuic command opens files, manages sessions, spawns agents and calls MCP tools from a shell script. It can also stand in for tmux, and it works as your $EDITOR." />
+
+  <meta property="og:title" content="Drive TUICommander from a script: the tuic CLI (and tmux) — TUICommander" />
+  <meta property="og:description" content="The tuic command opens files, manages sessions, spawns agents and calls MCP tools from a shell script. It can also stand in for tmux, and it works as your $EDITOR." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/tuic-cli.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-12">November 12, 2026</time>
+      <h1>Drive TUICommander from a script: the tuic CLI (and tmux)</h1>
+      <p class="blog-post-summary">The tuic command opens files, manages sessions, spawns agents and calls MCP tools from a shell script. It can also stand in for tmux, and it works as your $EDITOR.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>Scripts need a handle</h2>
+      <p>Everything in TUICommander that you can click, an agent can call through MCP. A shell script could not, until the <code>tuic</code> command grew up. It now covers sessions, agents, mail, worktrees and automations, and it talks to the same backend as the app.</p>
+      <p>Install it from <strong>Settings &gt; General &gt; TUIC CLI &gt; Install TUIC CLI</strong>, or run <code>tuic install-cli</code>. It updates itself when TUICommander starts.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Open things, use it as $EDITOR</h2>
+      <pre><code>tuic file.rs:42:10        # open at line and column
+tuic .                    # add the current directory as a repo
+export EDITOR="tuic open --wait"
+git commit                # the message opens in TUICommander</code></pre>
+      <p><code>tuic &lt;dir&gt;</code> registers the repository permanently. For that reason it refuses a path inside a temporary directory, because the sidebar row would outlive the folder. <code>tuic new &lt;dir&gt;</code> still opens a shell there.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>A tmux-shaped session API</h2>
+      <p>Session commands follow tmux semantics:</p>
+      <pre><code>tuic ls --json
+tuic run -n tests cargo nextest run
+tuic send tests "make test" Enter
+tuic capture tests -n 50
+tuic kill tests</code></pre>
+      <p>Each argument to <code>send</code> is a key name or literal text, matched whole. <code>tuic send build "Enter the room"</code> types the sentence and does not press Return halfway. Key names include <code>Enter</code>, <code>Tab</code>, <code>Escape</code>, <code>Up</code>, <code>PageDown</code> and any <code>C-&lt;letter&gt;</code>. A target can be a PTY id, a stable <code>tuic_session</code>, an alias such as <code>tu-33</code>, a unique id prefix or a unique name. An ambiguous target is rejected, not guessed.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Drop-in for tmux</h2>
+      <p>Tools and scripts that call <code>tmux</code> can run against TUICommander. <code>tuic alias</code> creates a <code>tmux</code> symlink to <code>tuic</code>, and <code>tuic alias --remove</code> takes it away. When invoked as <code>tmux</code>, it translates <code>new-session -s</code>, <code>list-sessions</code>, <code>kill-session</code>, <code>kill-server</code>, <code>send-keys</code>, <code>capture-pane</code>, <code>resize-pane</code>, <code>attach-session</code> and <code>has-session</code> (exit code only).</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Agents, mail and worktrees from the shell</h2>
+      <pre><code>tuic agent spawn claude "review the failing tests" --repo /path/to/repo
+tuic agent wait --timeout-ms 60000 --json
+tuic session wait build --until idle --json
+tuic repo worktree-create /path/to/repo --branch feature/task --spawn-session --json</code></pre>
+      <p>These call the same MCP tools an agent uses. <code>tuic agent send</code> puts a message in a peer's inbox and says which of two things happened: <code>Delivered</code>, or <code>Buffered ... (inbox_only)</code>, meaning nothing will wake the recipient. <code>tuic agent type</code> writes into a terminal instead, with the text and Enter sent as separate writes so a raw-mode agent UI submits it.</p>
+      <p>For anything else there is <code>tuic mcp &lt;tool&gt; '&lt;json&gt;'</code>, which prints the tool's text payload so you can pipe it to <code>jq</code>. <code>tuic automations</code> and <code>tuic workflow</code> take JSON actions in the same way. Outside a TUICommander session the CLI registers an external caller for that one invocation.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Long jobs that call you back</h2>
+      <p>Inside a managed terminal, <code>tuic bg build.log -- make check</code> returns at once and runs the command detached. It writes the log, writes the exit code to <code>build.log.exit</code>, and when the command ends it queues a <code>BG DONE</code> wake for your session. The default deadline is one hour; <code>TUIC_BG_TIMEOUT_SECONDS</code> sets 1 to 86400 seconds. At the deadline the runner stops the process group and records exit code 124.</p>
+      <p>An agent can also write a script that ends with <code>tuic notify &lt;its tuic_session&gt; -</code>. When you run it, the result arrives as mail. <code>tuic notify</code> exits 0 only when the message reached the agent.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Several instances</h2>
+      <p><code>tuic --instance &lt;id&gt; &lt;command&gt;</code> or <code>TUIC_APP_INSTANCE</code> selects a named instance, the same namespace as <code>tuic-remote --instance</code>. A named instance that is not running is not started by the CLI. The default app is.</p>
+      <p>The full reference is the <a href="https://tuicommander.com/docs/user-guide/cli.html">tuic CLI guide</a>.</p>
+    </div>
+
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

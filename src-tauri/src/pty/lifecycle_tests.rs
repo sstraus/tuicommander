@@ -266,7 +266,7 @@ fn test_tool_error_different_line_fires_after_first() {
     s.last_output_at = std::time::Instant::now()
         - SILENCE_TOOL_ERROR_THRESHOLD
         - std::time::Duration::from_millis(100);
-    let _ = s.check_tool_error();
+    let _ = s.check_tool_error(true);
     s.clear_tool_error_on_recovery();
 
     // A different error appears in a later turn — must still fire.
@@ -275,7 +275,7 @@ fn test_tool_error_different_line_fires_after_first() {
         - SILENCE_TOOL_ERROR_THRESHOLD
         - std::time::Duration::from_millis(100);
     assert_eq!(
-        s.check_tool_error(),
+        s.check_tool_error(true),
         Some("Error: Exit code 128".to_string()),
         "distinct error text must not be suppressed by prior surface"
     );
@@ -313,7 +313,10 @@ fn test_tool_error_mark_is_idempotent_while_pending() {
     s.last_output_at = std::time::Instant::now()
         - SILENCE_TOOL_ERROR_THRESHOLD
         - std::time::Duration::from_millis(100);
-    assert_eq!(s.check_tool_error(), Some("Error: Exit code 1".to_string()));
+    assert_eq!(
+        s.check_tool_error(true),
+        Some("Error: Exit code 1".to_string())
+    );
 }
 
 // --- Suggest backend-gating tests ---
@@ -360,7 +363,7 @@ fn test_tool_error_suppressed_while_spinner_active() {
         - SILENCE_TOOL_ERROR_THRESHOLD
         - std::time::Duration::from_millis(100);
     assert!(
-        s.check_tool_error().is_none(),
+        s.check_tool_error(true).is_none(),
         "spinner active means agent still working — no notification"
     );
 }
@@ -1028,7 +1031,7 @@ fn replay_sanitized_agent_trace(agent: &str, steps: &[SanitizedTraceStep]) -> Si
                 let rows = match agent {
                     "codex" => vec!["sanitized final".into(), "› sanitized prompt".into()],
                     "claude" => vec!["sanitized final".into(), "❯".into()],
-                    "gemini" => vec!["> Type your message".into()],
+                    "agy" => vec!["─".repeat(80), ">".into(), "─".repeat(80)],
                     _ => Vec::new(),
                 };
                 if detect_agent_screen_activity(Some(agent), &rows) == AgentScreenActivity::Ready {
@@ -1813,7 +1816,7 @@ fn standby_refuses_session_with_background_work() {
     state.session_maps.session_states.insert(
         session_id.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             background_work: true,
             ..Default::default()
         },
@@ -1830,7 +1833,7 @@ fn standby_refuses_session_with_pending_background_probe() {
     state.session_maps.session_states.insert(
         session_id.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             background_probe_turn_epoch: Some(3),
             turn_epoch: 3,
             ..Default::default()
@@ -1878,7 +1881,7 @@ fn tombstone_transient_cleanup_removes_swarm_maps() {
     state.agent_inbox.entry(sid.to_string()).or_default();
     state.agent_inbox_evictions.insert(sid.to_string(), 2);
 
-    tombstone_transient_cleanup(sid, &state);
+    release_live_state(sid, &state);
 
     // Kept for the reader thread's exited event; removed by mark_session_exited
     // or the tombstone reap (#2788-4bd6).
@@ -1886,7 +1889,7 @@ fn tombstone_transient_cleanup_removes_swarm_maps() {
         state.session_maps.session_parent.contains_key(sid),
         "session_parent must survive until the exited event is published"
     );
-    remove_post_mortem_session_state(sid, &state);
+    reap_tombstone(sid, &state);
     assert!(
         !state.session_maps.session_parent.contains_key(sid),
         "the tombstone reap must remove session_parent"
@@ -2219,7 +2222,7 @@ fn codex_heuristic_idle_is_not_safe_for_injection_or_standby() {
         .session_states
         .get_mut("codex-heuristic")
         .unwrap()
-        .agent_type = Some("codex".to_string());
+        .agent_type = Some("codex".into());
     state
         .session_maps
         .silence_states
@@ -2353,6 +2356,15 @@ fn resize_rejects_zero_dims() {
     assert!(resize_session_core(&state, "s", 24, 0, "test").is_err());
     // A rejected resize must not even create a resize_locks entry.
     assert!(!state.session_maps.resize_locks.contains_key("s"));
+}
+
+/// Catches: a resize for an unknown session (or one racing a close) leaves a
+/// permanent `resize_locks` entry that no teardown reaps (review #106).
+#[test]
+fn resize_of_unknown_session_leaves_no_resize_lock() {
+    let state = crate::state::tests_support::make_test_app_state();
+    assert!(resize_session_core(&state, "ghost", 24, 80, "test").is_err());
+    assert!(!state.session_maps.resize_locks.contains_key("ghost"));
 }
 
 #[test]
@@ -2610,7 +2622,7 @@ fn flush_keeps_pending_while_question_confident() {
         "sess".to_string(),
         crate::state::SessionState {
             spawn_root_role: crate::state::SpawnRootRole::DirectProgram,
-            agent_type: Some("claude".to_string()),
+            agent_type: Some("claude".into()),
             awaiting_input: true,
             question_confident: true,
             ..Default::default()
@@ -2690,7 +2702,7 @@ fn state_change_to_parent_without_managed_pty_stays_inbox_only() {
     push_state_change_to_parent(
         &state,
         "child",
-        serde_json::json!({"type":"state_change","state":"idle","session_id":"child"}),
+        serde_json::json!({"type":"state_change","state":"completed","session_id":"child"}),
     );
     // The wake is dispatched on the injection worker; drain it, or "no terminal
     // input happened" would pass merely by asserting too early.
@@ -2989,7 +3001,7 @@ fn populate_unowned_session_maps(state: &crate::state::AppState, sid: &str) {
         .insert(sid.to_string(), "tc-9".to_string());
 }
 
-/// The swarm/identity maps. `tombstone_transient_cleanup` has always reaped
+/// The swarm/identity maps. the `Exited` teardown has always reaped
 /// these; `cleanup_session` never did, which is the divergence F8 removes.
 fn populate_swarm_session_maps(state: &crate::state::AppState, sid: &str, mcp_sid: &str) {
     state
@@ -3043,6 +3055,56 @@ fn closing_a_session_reaps_the_swarm_maps_too() {
     assert!(!state.agent_inbox_evictions.contains_key(sid));
 }
 
+// Catches: closing a PTY updates the peer roster but leaves SSE subscribers stale.
+#[test]
+fn closing_registered_pty_notifies_peer_unregistered_once() {
+    let state = crate::state::tests_support::make_test_app_state();
+    let sid = "closing-registered-pty";
+    populate_swarm_session_maps(&state, sid, "mcp-closing-registered-pty");
+    let mut events = state.event_bus.subscribe();
+
+    cleanup_session(sid, &state);
+    cleanup_session(sid, &state);
+
+    assert!(!state.peer_agents.contains_key(sid));
+    let mut removed = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let crate::state::AppEvent::PeerUnregistered { tuic_session } = event {
+            removed.push(tuic_session);
+        }
+    }
+    assert_eq!(removed, [sid]);
+}
+
+// Catches teardown removing another live PTY's queue when its key matches
+// an alias of the closing PTY.
+#[test]
+fn closing_pty_preserves_queue_owned_by_another_live_pty() {
+    let scratch = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(scratch.path().into());
+    let state = crate::state::tests_support::make_test_app_state_in(scratch.path());
+    let closing = "closing-pty";
+    let surviving = "surviving-pty";
+    for sid in [closing, surviving] {
+        crate::state::tests_support::insert_dummy_session(&state, sid);
+        agent_session(&state, sid, SHELL_BUSY);
+        let queued = crate::pty::enqueue_user_command(&state, sid, "keep queued", None).unwrap();
+        assert!(queued.accepted && !queued.typed);
+        assert_eq!(queued.queued, 1);
+    }
+    state.bind_live_pty(surviving, closing);
+
+    cleanup_session(closing, &state);
+    let still_live = state.session_maps.sessions.contains_key(surviving);
+    let kept = crate::pty::queued_command_count(&state, surviving);
+    let removed = crate::pty::queued_command_count(&state, closing);
+    cleanup_session(surviving, &state);
+
+    assert!(still_live, "closing one PTY must not close the other");
+    assert_eq!(removed, 0, "the closed PTY's own queue must be removed");
+    assert_eq!(kept, 1, "the other live PTY must keep its queued command");
+}
+
 #[test]
 fn closing_a_session_reaps_the_maps_no_phase_owned() {
     let state = crate::state::tests_support::make_test_app_state();
@@ -3069,7 +3131,7 @@ fn a_tombstone_drops_live_process_state_and_keeps_the_post_mortem_maps() {
     let sid = "tombstone-split";
     populate_unowned_session_maps(&state, sid);
 
-    tombstone_transient_cleanup(sid, &state);
+    release_live_state(sid, &state);
 
     assert!(
         !state.session_maps.slash_mode.contains_key(sid),
@@ -3102,7 +3164,7 @@ fn a_closed_session_drops_its_transcript_question_tail() {
     state.chat_views.seed_question_tail(sid);
     state.chat_views.seed_question_tail("other-session");
 
-    tombstone_transient_cleanup(sid, &state);
+    release_live_state(sid, &state);
 
     assert!(!state.chat_views.has_question_tail(sid));
     assert!(
@@ -3122,8 +3184,8 @@ fn reaping_a_tombstone_leaves_no_session_state_behind() {
     populate_unowned_session_maps(&state, sid);
     populate_swarm_session_maps(&state, sid, "mcp-tombstone-reaped");
 
-    tombstone_transient_cleanup(sid, &state);
-    remove_post_mortem_session_state(sid, &state);
+    release_live_state(sid, &state);
+    reap_tombstone(sid, &state);
 
     assert!(!state.session_maps.term_aliases.contains_key(sid));
     assert!(!state.session_maps.marker_stats.contains_key(sid));
@@ -3131,6 +3193,103 @@ fn reaping_a_tombstone_leaves_no_session_state_behind() {
     assert!(!state.session_maps.last_output_ms.contains_key(sid));
     assert!(!state.session_maps.slash_mode.contains_key(sid));
     assert!(!state.peer_agents.contains_key(sid));
+}
+
+// Catches early loss of diagnostic bytes and a late PTY read recreating a reaped ring.
+#[cfg(unix)]
+#[tokio::test]
+async fn raw_ring_survives_close_but_a_late_read_cannot_restore_it_after_reaping() {
+    use axum::body::{Body, to_bytes};
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    struct GatedReader {
+        ready: tokio::sync::mpsc::UnboundedSender<()>,
+        input: std::sync::mpsc::Receiver<&'static [u8]>,
+    }
+
+    impl std::io::Read for GatedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.ready.send(());
+            let bytes = self.input.recv().unwrap_or_default();
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    let sid = "raw-ring-reap";
+    spawn_short_session(&state, sid);
+    let (input, reader_input) = std::sync::mpsc::channel();
+    let (ready, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    spawn_reader_thread(
+        Box::new(GatedReader {
+            ready,
+            input: reader_input,
+        }),
+        Arc::new(AtomicBool::new(false)),
+        sid.into(),
+        state.clone(),
+        None,
+    );
+    async fn next_read(reads: &mut tokio::sync::mpsc::UnboundedReceiver<()>) -> Option<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), reads.recv())
+            .await
+            .expect("reader did not reach the next read")
+    }
+    assert_eq!(next_read(&mut reads).await, Some(()));
+
+    let router = crate::mcp_http::build_router(state.clone(), false, true);
+    let raw_ring = || {
+        let mut request = Request::get("/sessions/raw-ring-reap/raw-ring")
+            .header("host", "127.0.0.1:9876")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0))));
+        router.clone().oneshot(request)
+    };
+    assert_eq!(
+        raw_ring().await.unwrap().status(),
+        StatusCode::NOT_FOUND,
+        "empty recorder must not appear before its first append"
+    );
+    input.send(b"before close\r\n").unwrap();
+    assert_eq!(next_read(&mut reads).await, Some(()));
+
+    let closing_state = state.clone();
+    tokio::task::spawn_blocking(move || close_pty_core(&closing_state, sid, false))
+        .await
+        .expect("close PTY");
+    let retained = raw_ring().await.unwrap();
+    assert_eq!(retained.status(), StatusCode::OK, "close lost the ring");
+    assert_eq!(
+        to_bytes(retained.into_body(), 64).await.unwrap().as_ref(),
+        b"before close\r\n"
+    );
+
+    let now_ms = 10 * TOMBSTONE_TTL_MS;
+    stamp_aged_tombstone(&state, sid, now_ms);
+    reap_tombstones(&state, &aged_out_tombstones(&state, now_ms));
+    assert_eq!(
+        raw_ring().await.unwrap().status(),
+        StatusCode::NOT_FOUND,
+        "reaper kept the ring"
+    );
+
+    input.send(b"late read\r\n").unwrap();
+    assert_eq!(next_read(&mut reads).await, Some(()));
+    let after_late_read = raw_ring().await.unwrap();
+    let status = after_late_read.status();
+    let bytes = to_bytes(after_late_read.into_body(), 1024).await.unwrap();
+    drop(input); // EOF; also happens if any earlier assertion unwinds.
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "late read restored the ring: {bytes:?}"
+    );
 }
 
 /// Stamp a tombstone that is already older than the TTL.
@@ -3352,7 +3511,7 @@ fn attachment_natural_exit_cleans_files_before_tombstone_expiry() {
         crate::attachments::prepare_session_directory(&state.data_dir, "pty", "live").unwrap();
     std::fs::write(ended.join("fresh.txt"), b"ended").unwrap();
     std::fs::write(live.join("fresh.txt"), b"live").unwrap();
-    tombstone_transient_cleanup("exited", &state);
+    release_live_state("exited", &state);
     assert!(!ended.exists());
     assert_eq!(std::fs::read(live.join("fresh.txt")).unwrap(), b"live");
 }
@@ -3838,4 +3997,215 @@ fn suggest_reopen_preserves_only_undelivered_choices_and_submission_discards_the
         sl.reset_suggest_memory();
         assert!(sl.drain_pending_suggest().is_none());
     }
+}
+
+/// Catches: a session closed while its reader is parked on flow-control pause
+/// keeps the flag set, so the reader never reads EOF and never runs its exit
+/// path (review #34).
+#[test]
+fn close_pty_core_unparks_a_paused_reader() {
+    let state = crate::state::tests_support::make_test_app_state();
+    let sid = "paused-close";
+    crate::state::tests_support::insert_dummy_session(&state, sid);
+    let paused = Arc::clone(&state.session_maps.sessions.get(sid).unwrap().lock().paused);
+    paused.store(true, Ordering::Relaxed);
+    close_pty_core(&state, sid, false);
+    assert!(
+        !paused.load(Ordering::Relaxed),
+        "close must clear the pause"
+    );
+}
+
+/// Catches: a failed spawn leaves the identity binding, hook generation and
+/// attachments directory of a session that never existed (review #108).
+#[test]
+fn failed_spawn_binding_guard_undoes_the_identity_bind() {
+    let state = crate::state::tests_support::make_test_app_state();
+    let mut cmd = CommandBuilder::new("true");
+    let guard = PtyBindingGuard::new(&state, "never-spawned");
+    bind_pty_identity(&state, &mut cmd, "never-spawned", Some("stable-identity"));
+    let dir = state
+        .session_maps
+        .attachment_launch_dirs
+        .get("never-spawned")
+        .map(|d| d.clone())
+        .expect("bind provisions an attachments dir");
+    assert!(dir.exists());
+    drop(guard);
+    assert!(
+        !state
+            .session_maps
+            .live_pty_by_tuic_session
+            .contains_key("stable-identity")
+    );
+    assert!(
+        !state
+            .session_maps
+            .hook_generations
+            .contains_key("never-spawned")
+    );
+    assert!(
+        !state
+            .session_maps
+            .attachment_launch_dirs
+            .contains_key("never-spawned")
+    );
+    assert!(!dir.exists(), "attachments dir leaked");
+
+    // A registered session keeps its binding.
+    let guard = PtyBindingGuard::new(&state, "kept");
+    bind_pty_identity(&state, &mut cmd, "kept", Some("kept-identity"));
+    guard.disarm();
+    assert!(
+        state
+            .session_maps
+            .live_pty_by_tuic_session
+            .contains_key("kept-identity")
+    );
+}
+
+/// Catches: a leaked per-session entry after a hand-ordered sweep changes — a
+/// map that no teardown phase clears, or a phase that drops one. The
+/// destructure has no `..`: a new `SessionMaps` field does not compile until it
+/// is populated here or named with the owner that removes it.
+#[test]
+fn exit_and_reap_leave_no_entry_in_any_session_map() {
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64};
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    let sid = "teardown-every-map";
+    let key = || sid.to_string();
+    let crate::state::SessionMaps {
+        // Removed by the exit owner itself (`mark_session_exited`, `close_pty_core`).
+        sessions: _,
+        attachment_launch_dirs,
+        output_buffers,
+        terminal_replies,
+        input_buffers,
+        input_transactions,
+        // Held only by a live `SteerReservation`, which removes it on drop.
+        steering_sessions: _,
+        last_prompts,
+        pty_descriptions,
+        silence_states,
+        // Removed by the snapshot accumulator on `SessionClosed`.
+        session_states: _,
+        // A queue of events, not keyed by session.
+        session_state_events: _,
+        slash_mode,
+        last_output_ms,
+        last_input_ms,
+        shell_states,
+        terminal_rows,
+        resize_locks,
+        exit_codes,
+        pending_exits,
+        exit_reasons,
+        shell_state_since_ms,
+        session_html_tabs,
+        live_pty_by_tuic_session,
+        hook_inboxes,
+        hook_generations,
+        session_parent,
+        // Keyed by MCP session id; removed when that MCP session ends.
+        messaging_channels: _,
+        pty_event_channels,
+        has_osc133_integration,
+        term_aliases,
+        // Keyed by repository name: an alias prefix outlives every session.
+        term_alias_counters: _,
+        session_visibility,
+        #[cfg(unix)]
+        standby_sessions,
+        marker_stats,
+    } = &state.session_maps;
+
+    attachment_launch_dirs.insert(key(), std::path::PathBuf::from("launch"));
+    output_buffers.insert(key(), crate::state::OutputRingBuffer::new(64).into());
+    terminal_replies.insert(key(), Default::default());
+    input_buffers.insert(
+        key(),
+        crate::input_line_buffer::InputLineBuffer::new().into(),
+    );
+    input_transactions.insert(key(), Default::default());
+    last_prompts.insert(key(), "prompt".into());
+    pty_descriptions.insert(key(), "task".into());
+    silence_states.insert(key(), Arc::new(SilenceState::new().into()));
+    let silence = silence_states.get(sid).unwrap().clone();
+    HookInbox::register(&state, sid, ChunkProcessor::new(None, None), silence);
+    hook_generations.insert(key(), 1);
+    slash_mode.insert(key(), AtomicBool::new(true));
+    last_output_ms.insert(key(), AtomicU64::new(1));
+    last_input_ms.insert(key(), AtomicU64::new(1));
+    shell_states.insert(key(), AtomicU8::new(1));
+    terminal_rows.insert(key(), AtomicU16::new(24));
+    resize_locks.insert(key(), Default::default());
+    exit_codes.insert(key(), 0);
+    exit_reasons.insert(key(), "exited".into());
+    shell_state_since_ms.insert(key(), AtomicU64::new(1));
+    session_html_tabs.insert(key(), Vec::new());
+    live_pty_by_tuic_session.insert("tuic-identity".into(), key());
+    session_parent.insert(key(), "parent-sess".into());
+    pty_event_channels.insert(key(), tokio::sync::broadcast::channel(4).0);
+    has_osc133_integration.insert(key(), ());
+    term_aliases.insert(key(), "tc-1".into());
+    session_visibility.insert(key(), true);
+    #[cfg(unix)]
+    standby_sessions.insert(key(), 1);
+    marker_stats.insert(key(), crate::state::MarkerStats::default());
+
+    mark_session_exited(sid, &state);
+    reap_tombstones(&state, &[key()]);
+
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut held = vec![
+        (
+            "attachment_launch_dirs",
+            attachment_launch_dirs.contains_key(sid),
+        ),
+        ("output_buffers", output_buffers.contains_key(sid)),
+        ("terminal_replies", terminal_replies.contains_key(sid)),
+        ("input_buffers", input_buffers.contains_key(sid)),
+        ("input_transactions", input_transactions.contains_key(sid)),
+        ("last_prompts", last_prompts.contains_key(sid)),
+        ("pty_descriptions", pty_descriptions.contains_key(sid)),
+        ("silence_states", silence_states.contains_key(sid)),
+        ("hook_inboxes", hook_inboxes.contains_key(sid)),
+        ("hook_generations", hook_generations.contains_key(sid)),
+        ("slash_mode", slash_mode.contains_key(sid)),
+        ("last_output_ms", last_output_ms.contains_key(sid)),
+        ("last_input_ms", last_input_ms.contains_key(sid)),
+        ("shell_states", shell_states.contains_key(sid)),
+        ("terminal_rows", terminal_rows.contains_key(sid)),
+        ("resize_locks", resize_locks.contains_key(sid)),
+        ("exit_codes", exit_codes.contains_key(sid)),
+        ("pending_exits", pending_exits.contains(sid)),
+        ("exit_reasons", exit_reasons.contains_key(sid)),
+        (
+            "shell_state_since_ms",
+            shell_state_since_ms.contains_key(sid),
+        ),
+        ("session_html_tabs", session_html_tabs.contains_key(sid)),
+        (
+            "live_pty_by_tuic_session",
+            live_pty_by_tuic_session
+                .iter()
+                .any(|entry| entry.value() == sid),
+        ),
+        ("session_parent", session_parent.contains_key(sid)),
+        ("pty_event_channels", pty_event_channels.contains_key(sid)),
+        (
+            "has_osc133_integration",
+            has_osc133_integration.contains_key(sid),
+        ),
+        ("term_aliases", term_aliases.contains_key(sid)),
+        ("session_visibility", session_visibility.contains_key(sid)),
+        ("marker_stats", marker_stats.contains_key(sid)),
+    ];
+    #[cfg(unix)]
+    held.push(("standby_sessions", standby_sessions.contains_key(sid)));
+    let held: Vec<_> = held
+        .into_iter()
+        .filter_map(|(name, held)| held.then_some(name))
+        .collect();
+    assert!(held.is_empty(), "maps still hold {sid}: {held:?}");
 }

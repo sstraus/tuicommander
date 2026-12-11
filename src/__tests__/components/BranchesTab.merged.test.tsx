@@ -2,18 +2,16 @@ import { render, waitFor } from "@solidjs/testing-library";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { BranchDetail } from "../../components/GitPanel/types";
 
-const h = vi.hoisted(() => ({ invoke: vi.fn(), appLoggerWarn: vi.fn() }));
+const h = vi.hoisted(() => ({ invoke: vi.fn() }));
 
 vi.mock("../../invoke", () => ({ invoke: h.invoke }));
 vi.mock("../../utils/clipboard", () => ({ writeClipboard: vi.fn() }));
 vi.mock("../../utils/openUrl", () => ({ handleOpenUrl: vi.fn() }));
 vi.mock("../../components/SmartButtonStrip/SmartButtonStrip", () => ({ SmartButtonStrip: () => null }));
 vi.mock("../../stores/toasts", () => ({ toastsStore: { add: vi.fn() } }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), info: vi.fn(), warn: h.appLoggerWarn, error: vi.fn() },
-}));
 
 import { BranchesTab } from "../../components/GitPanel/BranchesTab";
+import { appLogger } from "../../stores/appLogger";
 
 function local(name: string): BranchDetail {
 	return {
@@ -38,7 +36,6 @@ describe("BranchesTab merged badges (#2777-1579)", () => {
 	let rejectMerged: (err: Error) => void;
 
 	beforeEach(() => {
-		h.appLoggerWarn.mockReset();
 		h.invoke.mockReset().mockImplementation((cmd: string) => {
 			if (cmd === "get_branches_detail") return Promise.resolve([local("feat-done"), local("feat-open")]);
 			if (cmd === "get_merged_branches")
@@ -80,7 +77,7 @@ describe("BranchesTab merged badges (#2777-1579)", () => {
 		const err = new Error("boom");
 		rejectMerged(err);
 		await waitFor(() =>
-			expect(h.appLoggerWarn).toHaveBeenCalledWith("git", "Failed to determine merged branches", err),
+			expect(vi.mocked(appLogger.warn)).toHaveBeenCalledWith("git", "Failed to determine merged branches", err),
 		);
 		expect(queryByText("feat-open")).not.toBeNull();
 		expect(queryByText("merged")).toBeNull();

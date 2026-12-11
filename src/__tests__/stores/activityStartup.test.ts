@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { appLogger } from "../../stores/appLogger";
 
-const { invoke, error } = vi.hoisted(() => ({ invoke: vi.fn(), error: vi.fn() }));
+const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("../../invoke", () => ({ invoke }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { error, debug: vi.fn() } }));
 
 const item = (id: string) => ({ id, pluginId: "core", sectionId: "messages", title: id, icon: "", dismissible: true });
 
@@ -28,7 +28,7 @@ describe("activity startup persistence", () => {
 		const hydration = store.hydrate();
 		store.addItem(item("live"));
 		await vi.advanceTimersByTimeAsync(300);
-		expect(error).not.toHaveBeenCalled();
+		expect(vi.mocked(appLogger.error)).not.toHaveBeenCalled();
 		expect(invoke.mock.calls.filter(([command]) => command === "save_activity")).toHaveLength(0);
 		store.updateItem("live", { title: "latest" });
 		await vi.advanceTimersByTimeAsync(300);
@@ -50,18 +50,21 @@ describe("activity startup persistence", () => {
 		vi.resetModules();
 		vi.useFakeTimers();
 		const { activityStore: store } = await import("../../stores/activityStore");
-		invoke.mockRejectedValueOnce(new Error("offline"));
+		// Only the activity load answers; other commands (timeline forwarding) must not consume it.
+		invoke.mockImplementation((command) =>
+			command === "load_activity" ? Promise.reject(new Error("offline")) : Promise.resolve(),
+		);
 		store.addItem(item("pending"));
 		await vi.advanceTimersByTimeAsync(300);
 		await store.hydrate();
 		expect(invoke.mock.calls.filter(([command]) => command === "save_activity")).toHaveLength(0);
-		invoke.mockResolvedValueOnce(null).mockResolvedValue(undefined);
+		invoke.mockImplementation(() => Promise.resolve(null));
 		await store.hydrate();
 		await Promise.resolve();
 		const saves = invoke.mock.calls.filter(([command]) => command === "save_activity");
 		expect(saves).toHaveLength(1);
 		expect(saves[0][1]).toEqual({ base: [], items: [expect.objectContaining({ id: "pending" })] });
-		expect(error).not.toHaveBeenCalled();
+		expect(vi.mocked(appLogger.error)).not.toHaveBeenCalled();
 		store._testCancelPendingSave();
 	});
 
@@ -71,7 +74,7 @@ describe("activity startup persistence", () => {
 		vi.useFakeTimers();
 		const { activityStore: store } = await import("../../stores/activityStore");
 		const saved = { ...item("saved"), createdAt: 1 };
-		invoke.mockResolvedValueOnce([saved]).mockResolvedValue(undefined);
+		invoke.mockImplementation((command) => Promise.resolve(command === "load_activity" ? [saved] : undefined));
 		store.addItem(item("live"));
 		await store.hydrate();
 		await vi.advanceTimersByTimeAsync(300);
@@ -79,7 +82,7 @@ describe("activity startup persistence", () => {
 		expect(saves).toHaveLength(1);
 		expect(saves[0][1].base).toEqual([saved]);
 		expect(saves[0][1].items).toHaveLength(2);
-		expect(error).not.toHaveBeenCalled();
+		expect(vi.mocked(appLogger.error)).not.toHaveBeenCalled();
 		store._testCancelPendingSave();
 	});
 });

@@ -41,9 +41,10 @@ beforeEach(async () => {
 	history.replaceState(null, "", "/mobile");
 	await import("../screens/FilesScreen");
 });
-afterEach(() => {
+afterEach(async () => {
 	cleanup();
 	vi.useRealTimers();
+	await vi.dynamicImportSettled();
 });
 
 describe("mobile outage recovery", () => {

@@ -85,10 +85,9 @@ impl Tracker {
             .is_some_and(|s| s.flagged && s.activity == *activity)
     }
 
-    /// A hook post or an accepted report is activity with no terminal output:
-    /// the silence of `pty` starts again at the next sweep. True when this
-    /// ended a flagged stall, which the caller then republishes.
-    pub(crate) fn restart(&mut self, pty: &str) -> bool {
+    /// True when this ended a flagged stall. Private: [`restart_silence`] is
+    /// the only writer, because the change must reach the publisher.
+    fn restart(&mut self, pty: &str) -> bool {
         self.seen.remove(pty).is_some_and(|s| s.flagged)
     }
 
@@ -111,6 +110,29 @@ impl Tracker {
         }
         false
     }
+}
+
+/// A hook post or an accepted report is activity with no terminal output: the
+/// silence of `pty` starts again at the next sweep. Ending a flagged stall
+/// moves the published `stalled`, so the setter pulses the publisher.
+pub(crate) fn restart_silence(state: &AppState, pty: &str) {
+    if state.agent_reports.health.lock().restart(pty) {
+        state.touch_session_inputs(pty);
+    }
+}
+
+/// A stall the sweep has already flagged for the current activity of `pty`.
+#[cfg(test)]
+pub(crate) fn flag_stall_for_test(state: &AppState, pty: &str, epoch: u64) {
+    let activity = activity(state, pty, epoch);
+    state.agent_reports.health.lock().seen.insert(
+        pty.into(),
+        Silence {
+            activity,
+            since: 0,
+            flagged: true,
+        },
+    );
 }
 
 pub(crate) fn configured_delay_ms() -> u64 {
@@ -243,8 +265,9 @@ pub(crate) fn sweep(state: &Arc<AppState>, now: u64, delay: u64) {
             {
                 continue;
             }
-            // Every client renders the stall from the published session state.
-            state.republish_session_state(&pty);
+            // `stalled` is an input written by this sweep: every client renders
+            // it from the published session state.
+            state.touch_session_inputs(&pty);
             // Parent mail and the nudge belong to managed children only.
             if !state.session_maps.session_parent.contains_key(&pty) {
                 continue;
@@ -272,13 +295,15 @@ pub(crate) fn sweep(state: &Arc<AppState>, now: u64, delay: u64) {
     }
 }
 
-/// The real-stop state of one managed child, or `None` while it works, waits on
-/// background work (`agent_state` is then `working`) or has queued input.
+/// The stop state of a managed child. An idle composer with background work
+/// is not a stop, but an explicit dialog or error can still be reported.
+/// Queued input defers all reports.
 fn stop_key(state: &AppState, pty: &str) -> Option<StopKey> {
     let snapshot = state.session_state_with_shell(pty)?;
     let stop = match snapshot.agent_state.as_deref()? {
         "awaiting_input" => "blocked_dialog",
         "error" => "error",
+        "idle" | "completed" if snapshot.background_work => return None,
         "idle" | "completed" => "ended_without_result",
         _ => return None,
     };
@@ -562,6 +587,7 @@ const LAST_TEXT_BYTES: usize = 2048;
 /// The agent's last screen text above its input box, at most 2 KB. The status
 /// line below the input box is user configuration, not agent output.
 fn last_text(state: &AppState, pty: &str) -> String {
+    // Copy the rows so cutoff, joining and clipping run without the VT lock.
     let Some(rows) = state
         .grid
         .vt_log_buffers
@@ -570,8 +596,7 @@ fn last_text(state: &AppState, pty: &str) -> String {
     else {
         return String::new();
     };
-    let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
-    let end = crate::chrome::find_chrome_cutoff(&refs).unwrap_or(rows.len());
+    let end = crate::chrome::find_chrome_cutoff(&rows).unwrap_or(rows.len());
     let text = rows[..end].join("\n");
     let text = text.trim_end();
     let mut start = text.len().saturating_sub(LAST_TEXT_BYTES);

@@ -3,9 +3,12 @@ import { invoke } from "../../invoke";
 import { ChoicePromptOverlay } from "../../mobile/components/ChoicePromptOverlay";
 import { appLogger } from "../../stores/appLogger";
 import { chatViewAvailability, chatViewStore } from "../../stores/chatView";
+import { settingsStore } from "../../stores/settings";
 import { terminalsStore } from "../../stores/terminals";
 import { openFileLinkHere, resolveFileLink } from "../../utils/openFileLink";
 import { sendNativeChoice } from "../../utils/sendNativeChoice";
+import { terminalActivityOf } from "../../utils/terminalActivityOf";
+import { isWorkingActivity } from "../../utils/terminalVisualState";
 import type { TranscriptSearchRef } from "../AIChatPanel/Transcript";
 import { Button, SegmentedControl } from "../ui";
 import { TerminalChatTranscript } from "./TerminalChatTranscript";
@@ -22,6 +25,7 @@ export const TerminalChatView: Component<{
 	terminalId: string;
 	sessionId: string;
 	onSearchRef?: (ref: TranscriptSearchRef | undefined) => void;
+	onRegisterScrollToBottom?: (jump: (() => void) | undefined) => void;
 }> = (props) => {
 	let disposed = false;
 	onCleanup(() => {
@@ -32,7 +36,20 @@ export const TerminalChatView: Component<{
 		term()?.sessionId === props.sessionId &&
 		chatViewAvailability(term()).available &&
 		chatViewStore.unavailableReason(props.sessionId) === null;
-	const prompt = () => (bound() && term()?.awaitingInput === "question" ? term()?.choicePrompt : null);
+	const askingQuestion = () => bound() && term()?.sessionActivity === "question";
+	const prompt = () => (askingQuestion() ? term()?.choicePrompt : null);
+	const canUseSuggestion = () =>
+		settingsStore.state.suggestFollowups && bound() && term()?.viewMode === "chat" && !term()?.lastError;
+	/** Click sends the suggested reply; Alt+click fills the draft to edit it first. */
+	const useSuggestion = (text: string, options?: { draft: boolean }) => {
+		if (!canUseSuggestion()) return;
+		if (options?.draft) term()?.ref?.openComposeWithText(text);
+		// submitCompose already logs and toasts a failure.
+		else
+			term()
+				?.ref?.sendComposeText(text)
+				.catch(() => {});
+	};
 	const signature = createMemo(() =>
 		JSON.stringify([
 			props.sessionId,
@@ -113,17 +130,20 @@ export const TerminalChatView: Component<{
 		<>
 			<TerminalChatTranscript
 				sessionId={props.sessionId}
-				busy={bound() && term()?.shellState === "busy"}
-				awaitingInput={!!term()?.awaitingInput}
+				connectionId={term()?.connectionId}
+				busy={bound() && isWorkingActivity(terminalActivityOf(props.terminalId))}
+				awaitingInput={askingQuestion() || term()?.sessionActivity === "error"}
 				activityRevision={`${term()?.shellStateRevision}:${term()?.lastDataAt}`}
 				fontSize={term()?.fontSize}
 				terminalAgent={terminalsStore.get(props.terminalId)?.agentType ?? undefined}
 				onSearchRef={props.onSearchRef}
+				onRegisterScrollToBottom={props.onRegisterScrollToBottom}
 				onOpenFile={openFile}
 				onQuote={(text) => term()?.ref?.quoteIntoCompose(text)}
+				onSuggestion={canUseSuggestion() ? useSuggestion : undefined}
 				onUnavailable={() => terminalsStore.setViewMode(props.terminalId, "cli")}
 			/>
-			<Show when={bound() && term()?.awaitingInput === "question"}>
+			<Show when={askingQuestion()}>
 				<section class={s.nativeQuestion} aria-label="Native terminal question">
 					<Show
 						when={prompt()}
@@ -154,7 +174,11 @@ export const TerminalChatView: Component<{
 };
 
 /** The CLI | Chat switch of a terminal that runs an agent. */
-export const ViewModeToggle: Component<{ terminalId: string; onWheel?: (e: WheelEvent) => void }> = (props) => {
+export const ViewModeToggle: Component<{
+	terminalId: string;
+	onWheel?: (e: WheelEvent) => void;
+	onOpenSettings?: (tab?: string) => void;
+}> = (props) => {
 	const term = () => terminalsStore.get(props.terminalId);
 	const availability = () => chatViewAvailability(term());
 	const mode = () => term()?.viewMode ?? "cli";
@@ -180,6 +204,16 @@ export const ViewModeToggle: Component<{ terminalId: string; onWheel?: (e: Wheel
 						terminalsStore.setViewMode(props.terminalId, value);
 					}}
 				/>
+				<Show when={term()?.agentType === "codex" && !availability().available && props.onOpenSettings}>
+					<Button
+						size="compact"
+						variant="ghost"
+						title="Install hooks in Settings → Agents, then review /hooks in Codex if requested. No hook or trust setting is changed here."
+						onClick={() => props.onOpenSettings?.("agents")}
+					>
+						Set up Chat
+					</Button>
+				</Show>
 			</div>
 		</Show>
 	);

@@ -80,12 +80,12 @@ const DEFAULTS = {
 };
 
 /** Per-agent override rows: label, the agent whose row carries it, a stored override. */
-const OVERRIDES: Array<[string, "claude" | "gemini", Record<string, unknown>]> = [
+const OVERRIDES: Array<[string, "claude" | "agy", Record<string, unknown>]> = [
 	["Close idle managed child after", "claude", { idle_close_minutes: 0 }],
 	["Native status signals", "claude", { native_status_signals: false }],
-	["Prevent alternate screen", "gemini", { prevent_alt_screen: false }],
+	["Prevent alternate screen", "agy", { prevent_alt_screen: false }],
 	["Accept workspace trust for managed spawns", "claude", { skip_trust_dialog: false }],
-	["Install hooks globally", "gemini", { hook_instrumentation: true }],
+	["Install hooks globally", "agy", { hook_instrumentation: true }],
 	["Track agent intent", "claude", { intent_tab_title: false }],
 	["Collect progress", "claude", { progress_tracking: false }],
 	["Show suggested follow-ups", "claude", { suggest_followups: false }],
@@ -101,7 +101,7 @@ async function setup(agents: Record<string, unknown> = {}) {
 }
 
 /** Render the tab and expand one agent's row, where the per-agent controls live. */
-function renderExpanded(agent: "claude" | "gemini" | "codex" | "ego" = "claude") {
+function renderExpanded(agent: "claude" | "agy" | "codex" | "ego" = "claude") {
 	const result = render(() => <AgentsTab />);
 	const header = [...result.container.querySelectorAll("[role='button']")].find((el) =>
 		el.textContent?.includes(AGENTS[agent].name),
@@ -181,6 +181,33 @@ describe("AgentsTab expert controls", () => {
 		expect(view.queryByRole("group", { name: "New run configuration" })).toBeNull();
 		expect(mockInvoke.mock.calls.filter(([command]) => command === "save_agents_config")).toHaveLength(saves);
 		expect(agentConfigsStore.getRunConfigs("claude").some((config) => config.name === "Canceled draft")).toBe(false);
+	});
+
+	// Catches dropping a multiline draft, failing to load it on edit, or failing to remove it.
+	it("saves and clears a run configuration usage note", async () => {
+		await setup();
+		const view = renderExpanded("claude");
+		fireEvent.click(view.getByRole("button", { name: "Add Configuration..." }));
+		fireEvent.input(view.getByRole("textbox", { name: "Configuration name" }), { target: { value: "Review" } });
+		const note = "Independent review\nCheck edge cases";
+		fireEvent.input(view.getByRole("textbox", { name: "When to use (optional)" }), { target: { value: note } });
+		fireEvent.click(view.getByRole("button", { name: "Save" }));
+		const savedProfiles = () => (agentsConfig as AgentsConfig["agents"]).claude?.run_configs;
+		await waitFor(() => {
+			expect(savedProfiles()?.[0]?.when_to_use).toBe(note);
+			expect(view.queryByRole("group", { name: "New run configuration" })).toBeNull();
+		});
+		fireEvent.click(view.getByTitle("More actions"));
+		fireEvent.click(view.getByRole("button", { name: /^Edit$/ }));
+		const editor = view.getByRole("textbox", { name: "When to use (optional)" });
+		expect(editor).toHaveValue(note);
+		fireEvent.input(editor, { target: { value: "" } });
+		fireEvent.click(view.getByRole("button", { name: "Save" }));
+		await waitFor(() => {
+			const profile = savedProfiles()?.[0];
+			expect(profile?.name).toBe("Review");
+			expect(profile).not.toHaveProperty("when_to_use");
+		});
 	});
 
 	// Catches: installed-action migration losing owner state or calling install when pressed.
@@ -389,7 +416,7 @@ describe("AgentsTab expert controls", () => {
 	it("shows native scrollback prevention for an agent without a CLI flag", async () => {
 		await setup();
 		uiStore.setSettingsExpertMode(true);
-		const { container } = renderExpanded("gemini");
+		const { container } = renderExpanded("agy");
 		await waitFor(() => expect(has(container, "Prevent alternate screen")).toBe(true));
 		const label = [...container.querySelectorAll("label")].find((el) =>
 			el.textContent?.includes("Prevent alternate screen"),
@@ -397,7 +424,7 @@ describe("AgentsTab expert controls", () => {
 		const checkbox = container.querySelector(`#${label?.htmlFor}`) as HTMLInputElement;
 		expect(checkbox.checked).toBe(true);
 		fireEvent.click(checkbox);
-		expect(agentConfigsStore.getPreventAltScreen("gemini")).toBe(false);
+		expect(agentConfigsStore.getPreventAltScreen("agy")).toBe(false);
 	});
 
 	it("keeps managed trust acceptance on by default and saves an explicit opt-out", async () => {

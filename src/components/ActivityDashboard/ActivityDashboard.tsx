@@ -1,22 +1,18 @@
 import { type Component, createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { t } from "../../i18n";
 import { activityDashboardStore } from "../../stores/activityDashboard";
+import { automationsUi } from "../../stores/automations";
 import { globalWorkspaceStore } from "../../stores/globalWorkspace";
 import { registerModal } from "../../stores/modalStack";
-import { rateLimitStore } from "../../stores/ratelimit";
 import { repositoriesStore } from "../../stores/repositories";
 import { terminalsStore } from "../../stores/terminals";
 import { getSessionConnection } from "../../transportRuntime";
-import {
-	effectiveActivityState,
-	isActivityWorking,
-	reconcileActivityOrder,
-	terminalProjectName,
-	terminalStatusLabel,
-} from "../../utils/activitySnapshot";
+import { reconcileActivityOrder, terminalProjectName, terminalStatusLabel } from "../../utils/activitySnapshot";
 import { displayTask } from "../../utils/displayTask";
 import { navigateToTerminal } from "../../utils/navigateToTerminal";
 import { reconcileById } from "../../utils/reconcileById";
 import { getRepoColor } from "../../utils/repoColor";
+import { isWorkingActivity } from "../../utils/terminalVisualState";
 import { formatRelativeTime } from "../../utils/time";
 import { GlobeIcon } from "../GlobeIcon";
 import { Button } from "../ui/Button";
@@ -24,12 +20,14 @@ import { PanelWindowControls } from "../ui/PanelWindowControls";
 import { SubAgentIcon } from "../ui/SubAgentIcon";
 import s from "./ActivityDashboard.module.css";
 import { AgentHealthView } from "./AgentHealthView";
+import { AutomationActivity } from "./AutomationActivity";
 
 export const statusClasses = {
 	rateLimited: s.statusRateLimited,
 	error: s.statusError,
 	waiting: s.statusWaiting,
 	working: s.statusWorking,
+	background: s.statusBackground,
 	idle: s.statusIdle,
 };
 
@@ -86,6 +84,11 @@ export type TerminalRow = {
 	isPromoted: boolean;
 	/** Spawning agent's tab name when this PTY is a sub-agent; null otherwise. */
 	subAgentTag: string | null;
+	lastError?: string | null;
+	canContinue?: boolean;
+	isBackground?: boolean;
+	sessionId?: string | null;
+	connectionId?: string | null;
 };
 
 /** Rows are rendered through a reference-keyed `<For>`, and both producers
@@ -98,6 +101,7 @@ export function reconcileTerminalRows(next: TerminalRow[], prev?: readonly Termi
 interface ActivityDashboardProps {
 	onOpenSession?: (sessionId: string, connectionId: string | null) => void;
 	onSelect?: (id: string) => void;
+	onOpenRun?: (id: string) => void;
 	onPromote?: (id: string) => void;
 	/** When true, renders without overlay — used in detached panel windows. */
 	embedded?: boolean;
@@ -138,22 +142,7 @@ export const ActivityDashboard: Component<ActivityDashboardProps> = (props) => {
 	const buildRow = (id: string): TerminalRow | null => {
 		const term = terminalsStore.get(id);
 		if (!term) return null;
-		const isRL = !!(term.sessionId && rateLimitStore.isRateLimited(term.sessionId));
-		const effectiveState = effectiveActivityState(
-			term.shellState,
-			term.awaitingInput,
-			isRL,
-			term.agentState,
-			term.backgroundWork,
-		);
-		const status = terminalStatusLabel(
-			term.shellState,
-			term.awaitingInput,
-			isRL,
-			statusClasses,
-			term.agentState,
-			term.backgroundWork,
-		);
+		const status = terminalStatusLabel(term.sessionActivity, statusClasses);
 		const repoPath = repositoriesStore.getRepoPathForTerminal(id);
 		return {
 			id,
@@ -162,7 +151,7 @@ export const ActivityDashboard: Component<ActivityDashboardProps> = (props) => {
 			projectColor: repoPath ? getRepoColor(repoPath) : undefined,
 			agent: term.agentType || "shell",
 			status,
-			isWorking: isActivityWorking(effectiveState),
+			isWorking: isWorkingActivity(term.sessionActivity),
 			lastDataAt: terminalsStore.getLastDataAt(id),
 			idleSince: term.idleSince,
 			lastPrompt: term.lastPrompt,
@@ -172,6 +161,11 @@ export const ActivityDashboard: Component<ActivityDashboardProps> = (props) => {
 			isActive: terminalsStore.state.activeId === id,
 			isPromoted: globalWorkspaceStore.isPromoted(id),
 			subAgentTag: terminalsStore.getSubAgentTag(id),
+			lastError: term.lastError,
+			canContinue: Boolean(term.sessionId && !term.suspended && term.shellState !== "exited"),
+			isBackground: term.sessionActivity === "background",
+			sessionId: term.sessionId,
+			connectionId: term.sessionId ? (getSessionConnection(term.sessionId) ?? null) : null,
 		};
 	};
 
@@ -181,16 +175,7 @@ export const ActivityDashboard: Component<ActivityDashboardProps> = (props) => {
 	// no recency re-sort — position is a pure function of (working, spine index).
 	const spine: string[] = [];
 	const orderedIds = createMemo(() => {
-		const isWorking = (id: string): boolean => {
-			const term = terminalsStore.get(id);
-			const isRL = !!(term?.sessionId && rateLimitStore.isRateLimited(term.sessionId));
-			return (
-				!!term &&
-				isActivityWorking(
-					effectiveActivityState(term.shellState, term.awaitingInput, isRL, term.agentState, term.backgroundWork),
-				)
-			);
-		};
+		const isWorking = (id: string) => isWorkingActivity(terminalsStore.get(id)?.sessionActivity);
 		return reconcileActivityOrder(spine, terminalsStore.getAttachedIds(), isWorking);
 	});
 
@@ -217,6 +202,11 @@ export const ActivityDashboard: Component<ActivityDashboardProps> = (props) => {
 
 			<div class={s.list}>
 				<AgentHealthView
+					canOpenSession={(sessionId, connectionId) =>
+						terminals().some(
+							(term) => term.sessionId === sessionId && term.connectionId === connectionId && term.canContinue,
+						)
+					}
 					onOpenSession={(sessionId, connectionId) => {
 						if (props.onOpenSession) {
 							props.onOpenSession(sessionId, connectionId);
@@ -225,6 +215,14 @@ export const ActivityDashboard: Component<ActivityDashboardProps> = (props) => {
 						if ((getSessionConnection(sessionId) ?? null) !== connectionId) return;
 						const id = terminalsStore.findBySessionId(sessionId);
 						if (id) handleRowClick(id);
+					}}
+				/>
+				<AutomationActivity
+					active={Boolean(props.embedded) || isOpen()}
+					onOpenRun={(id) => {
+						if (props.onOpenRun) props.onOpenRun(id);
+						else automationsUi.openRun(id, { connectionId: undefined });
+						if (!props.embedded) activityDashboardStore.close();
 					}}
 				/>
 				<Show when={terminals().length === 0}>
@@ -274,6 +272,32 @@ export const ActivityDashboard: Component<ActivityDashboardProps> = (props) => {
 									<GlobeIcon />
 								</Button>
 							</div>
+							<Show when={term.subAgentTag || term.isBackground}>
+								<div class={s.continueRow}>
+									<span>
+										{term.subAgentTag
+											? t("activity.childOf", "Child of {name}", { name: term.subAgentTag })
+											: t("activity.originUnknown", "Origin unavailable")}
+									</span>
+									<Show
+										when={term.canContinue}
+										fallback={<span>{t("activity.sessionUnavailable", "Session unavailable")}</span>}
+									>
+										<Button
+											size="compact"
+											onClick={(event) => {
+												event.stopPropagation();
+												handleRowClick(term.id);
+											}}
+										>
+											{t("activity.continueHere", "Continue here")}
+										</Button>
+									</Show>
+								</div>
+							</Show>
+							<Show when={term.lastError}>
+								<div class={s.continueRow}>{term.lastError}</div>
+							</Show>
 							<Show when={term.currentTask}>
 								{(task) => (
 									<div class={s.subRow} title={task()}>

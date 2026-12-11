@@ -28,8 +28,12 @@ function BannerItem(props: { session: SessionInfo; onNavigate: (sessionId: strin
 	);
 }
 
+export function waitingSessions(sessions: SessionInfo[]): SessionInfo[] {
+	return sessions.filter((session) => session.state?.awaiting_input);
+}
+
 export function QuestionBanner(props: QuestionBannerProps) {
-	const questioners = () => props.sessions.filter((s) => s.state?.awaiting_input);
+	const questioners = () => waitingSessions(props.sessions);
 
 	return (
 		<Show when={questioners().length > 0}>

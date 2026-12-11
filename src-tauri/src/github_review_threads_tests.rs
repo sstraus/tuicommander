@@ -294,3 +294,17 @@ async fn read_threads_attaches_the_parsed_finding() {
     );
     assert_eq!(page.threads[1]["finding"], Value::Null);
 }
+
+// Catches: the hunk alias leaking to clients as `hunk.nodes[0]`, or a thread
+// without a hunk (file-level comment) carrying an empty string instead of null.
+#[test]
+fn enrich_thread_lifts_the_first_comment_hunk() {
+    let mut with =
+        json!({"hunk":{"nodes":[{"diffHunk":"@@ -1,2 +1,3 @@\n a\n+b"}]},"comments":{"nodes":[]}});
+    enrich_thread(&mut with);
+    assert_eq!(with["diffHunk"], json!("@@ -1,2 +1,3 @@\n a\n+b"));
+    assert!(with.get("hunk").is_none());
+    let mut without = json!({"hunk":{"nodes":[]},"comments":{"nodes":[]}});
+    enrich_thread(&mut without);
+    assert_eq!(without["diffHunk"], Value::Null);
+}

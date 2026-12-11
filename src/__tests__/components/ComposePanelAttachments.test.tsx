@@ -6,7 +6,6 @@ import { dispatchTauriDrop } from "../../hooks/useFileDrop";
 import { invoke } from "../../invoke";
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { error: vi.fn() } }));
 
 beforeEach(() => vi.mocked(invoke).mockReset());
 afterEach(async () => {

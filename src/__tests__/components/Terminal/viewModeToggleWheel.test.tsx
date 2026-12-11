@@ -8,7 +8,6 @@ vi.mock("../../../hooks/usePty", () => ({
 		createSession: vi.fn().mockResolvedValue("sess-wheel"),
 		resize: vi.fn(),
 		close: vi.fn(),
-		getKittyFlags: vi.fn().mockResolvedValue(0),
 	}),
 }));
 vi.mock("../../../transport", async (importOriginal) => ({
@@ -33,6 +32,7 @@ vi.mock("../../../components/Terminal/CanvasTerminal", () => ({
 			focus: () => {},
 			refresh: () => {},
 			resubscribe: async () => {},
+			lostGrid: () => false,
 			getSelectionText: () => "",
 			searchFind: async () => ({ index: -1, count: 0 }),
 			searchNext: () => ({ index: -1, count: 0 }),
@@ -124,7 +124,13 @@ describe("CLI | Chat switch wheel", () => {
 	// Catches: the forwarding swallowing clicks on the switch.
 	it("still switches view on click", async () => {
 		const { id, rendered } = await mountClaudeTerminal();
-		fireEvent.click(rendered.getByText("Chat"));
-		expect(terminalsStore.get(id)?.viewMode).toBe("chat");
+		try {
+			fireEvent.click(rendered.getByText("Chat"));
+			expect(terminalsStore.get(id)?.viewMode).toBe("chat");
+		} finally {
+			rendered.unmount();
+			// Let any animation-frame callback queued by mounting the composer settle.
+			await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+		}
 	});
 });

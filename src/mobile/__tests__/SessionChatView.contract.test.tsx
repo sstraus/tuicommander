@@ -68,9 +68,14 @@ function mount(host: "desktop" | "mobile") {
 			...view,
 			exit: () => terminalsStore.update(id, { agentType: null }),
 			mode: () => terminalsStore.get(id)?.viewMode,
-			busy: (value: boolean) => terminalsStore.update(id, { shellState: value ? "busy" : "idle" }),
+			busy: (value: boolean) =>
+				terminalsStore.update(id, {
+					shellState: value ? "busy" : "idle",
+					sessionActivity: value ? "busy" : "idle",
+				}),
 			awaiting: (value: boolean) =>
 				terminalsStore.update(id, {
+					sessionActivity: value ? "question" : "idle",
 					awaitingInput: value ? "question" : null,
 					questionText: value ? "Approve command?" : null,
 				}),

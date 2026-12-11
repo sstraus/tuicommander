@@ -1,10 +1,10 @@
 //! Durable mail adapters. Identity is the existing MCP binding, never a body field.
 //! The inbound webhook is the one exception: its sender is always `webhook`.
-use std::{convert::Infallible, net::SocketAddr, sync::Arc};
+use std::{convert::Infallible, sync::Arc};
 
 use axum::{
-    Extension, Json,
-    extract::{ConnectInfo, Path, State},
+    Json,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{
         IntoResponse, Response, Sse,
@@ -13,7 +13,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 
-use super::guards::{CallerAuthority, UserAuthenticated};
+use super::guards::CallerAuthority;
 use crate::{AppState, mail_subscriptions};
 
 fn peer(
@@ -21,7 +21,7 @@ fn peer(
     caller: CallerAuthority,
     headers: &HeaderMap,
 ) -> Result<String, (StatusCode, &'static str)> {
-    if !caller.is_owner() {
+    if caller.require_owner().is_err() {
         return Err((
             StatusCode::FORBIDDEN,
             "Inter-agent messaging is restricted to localhost or authenticated connections",
@@ -45,12 +45,10 @@ fn peer(
 
 pub(super) async fn action(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    user: Option<Extension<UserAuthenticated>>,
+    caller: CallerAuthority,
     headers: HeaderMap,
     Json(args): Json<Value>,
 ) -> Response {
-    let caller = CallerAuthority::from_request(addr, user.map(|Extension(marker)| marker));
     let peer = match peer(&state, caller, &headers) {
         Ok(peer) => peer,
         Err(reply) => return reply.into_response(),
@@ -72,12 +70,11 @@ pub(super) async fn action(
 /// peer that `to` names. The route caps the body at the mail size limit.
 pub(super) async fn webhook(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<super::guards::Authenticated>>,
+    caller: CallerAuthority,
     Path(to): Path<String>,
     body: String,
 ) -> Response {
-    if let Err(reply) = super::guards::require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(reply) = caller.require_owner() {
         return reply.into_response();
     }
     let reply = super::mcp_transport_peer::webhook_send(&state, &to, &body).await;
@@ -93,12 +90,10 @@ pub(super) async fn webhook(
 /// Reconnect replays an unacknowledged batch; acknowledging it resumes the stream.
 pub(super) async fn events(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    user: Option<Extension<UserAuthenticated>>,
+    caller: CallerAuthority,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let caller = CallerAuthority::from_request(addr, user.map(|Extension(marker)| marker));
     let peer = match peer(&state, caller, &headers) {
         Ok(peer) => peer,
         Err(reply) => return reply.into_response(),
@@ -137,7 +132,9 @@ pub(super) async fn events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::extract::ConnectInfo;
     use futures_util::StreamExt;
+    use std::net::SocketAddr;
 
     // Catches: HTTP subscription operations use an independent validation path,
     // or the continuous stream returns routine lifecycle traffic as actionable.
@@ -153,8 +150,7 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
         let reply = action(
             State(state.clone()),
-            ConnectInfo(addr),
-            None,
+            CallerAuthority::from(addr),
             headers.clone(),
             Json(json!({"action":"subscribe","subscription_id":"http"})),
         )
@@ -172,8 +168,7 @@ mod tests {
         state.push_agent_inbox("parent", routine.clone());
         let response = events(
             State(state.clone()),
-            ConnectInfo(addr),
-            None,
+            CallerAuthority::from(addr),
             headers.clone(),
             Path("http".into()),
         )
@@ -205,8 +200,7 @@ mod tests {
         .await;
         let response = action(
             State(state.clone()),
-            ConnectInfo(addr),
-            None,
+            CallerAuthority::from(addr),
             headers.clone(),
             Json(json!({"action":"ack","subscription_id":"http","cursor":batch["cursor"]})),
         )
@@ -223,8 +217,7 @@ mod tests {
         );
         let denied = events(
             State(state.clone()),
-            ConnectInfo("192.0.2.1:1234".parse().unwrap()),
-            None,
+            CallerAuthority::from("192.0.2.1:1234".parse::<std::net::SocketAddr>().unwrap()),
             headers.clone(),
             Path("http".into()),
         )
@@ -232,8 +225,7 @@ mod tests {
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
         let denied = events(
             State(state),
-            ConnectInfo(addr),
-            None,
+            CallerAuthority::from(addr),
             HeaderMap::new(),
             Path("http".into()),
         )

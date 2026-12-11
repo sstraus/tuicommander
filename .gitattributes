@@ -1,4 +1,6 @@
 /CHANGELOG.md merge=union
-/to-test.md merge=union
 /src-tauri/src/fixtures/replay_oracle/** linguist-generated
-/to-test/*.md merge=union
+/src/generated/** linguist-generated
+/src-tauri/resources/workflow-scripts/**/*.py text eol=lf
+/src-tauri/tests/fixtures/acp/recordings/*.rec.jsonl linguist-generated
+/src-tauri/tests/fixtures/acp/*.jsonl linguist-generated

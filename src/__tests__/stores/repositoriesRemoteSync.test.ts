@@ -111,7 +111,6 @@ describe("repositoriesStore remote sync", () => {
 			return Promise.resolve(undefined);
 		});
 
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		vi.doMock("@tauri-apps/api/event", () => ({ listen: mockListen, emit: vi.fn() }));
 
 		store = (await import("../../stores/repositories")).repositoriesStore;
@@ -214,6 +213,114 @@ describe("repositoriesStore remote sync", () => {
 			expect(store.get("/other")?.displayName).toBe("Other");
 			expect(mockInvoke.mock.calls.filter(([command]) => command === "load_repositories")).toHaveLength(1);
 			expect(mockInvoke.mock.calls.filter(([command]) => command === "set_hot_repos")).toHaveLength(1);
+		});
+	});
+
+	// Catches: the own-save echo re-adopting every repo whose diffstat drifted. The
+	// baseline holds live stats, disk does not, so whole-record equality never holds
+	// and each drifted record is replaced and its sidebar section re-rendered.
+	it("does not re-adopt a stat-drifted repo when this window's save echoes back", async () => {
+		setDisk({
+			repos: {
+				"/a": repoRecord("/a", "A", { main: branchRecord("main") }),
+				"/b": repoRecord("/b", "B", { main: branchRecord("main") }),
+			},
+			repoOrder: ["/a", "/b"],
+		});
+		/** The backend half of a save: write every `after` of the last delta to disk. */
+		const applyLastSaveToDisk = () => {
+			const repos = { ...disk.repos };
+			for (const entry of lastSavedMutation()!.repos) repos[entry.id] = entry.after as DiskRepo;
+			setDisk({ ...disk, repos });
+		};
+		await testInScopeAsync(async () => {
+			await store.hydrate();
+			await vi.advanceTimersByTimeAsync(0);
+			// Settle the legacy `branches` migration first: its first save rewrites every record.
+			store.setDisplayName("/a", "A0");
+			await vi.advanceTimersByTimeAsync(500);
+			applyLastSaveToDisk();
+			await broadcast();
+			store.updateWorkspaceStats("/b", "main", 42, 7);
+			let runs = 0;
+			const dispose = createRoot((dispose) => {
+				createComputed(() => {
+					void store.state.repositories["/b"];
+					runs++;
+				});
+				return dispose;
+			});
+			try {
+				runs = 0;
+				store.setDisplayName("/a", "Renamed");
+				await vi.advanceTimersByTimeAsync(500);
+				expect(lastSavedMutation()?.repos.map((entry) => entry.id)).toEqual(["/a"]);
+				applyLastSaveToDisk();
+				await broadcast();
+
+				expect(runs, "the echo must not replace /b").toBe(0);
+				expect(store.get("/b")?.workspaces["main"].additions).toBe(42);
+				store.setDisplayName("/a", "Again");
+				await vi.advanceTimersByTimeAsync(500);
+				expect(lastSavedMutation()?.repos.map((entry) => entry.id)).toEqual(["/a"]);
+			} finally {
+				dispose();
+			}
+		});
+	});
+
+	// Catches: the paired repositories-changed/settings-changed of one write landing
+	// in separate ticks and costing two full document reads.
+	it("reads once for a pair of notices that carry the same generation", async () => {
+		await testInScopeAsync(async () => {
+			await store.hydrate();
+			await vi.advanceTimersByTimeAsync(0);
+			mockInvoke.mockClear();
+			setDisk({ repos: { "/other": repoRecord("/other", "Other") }, repoOrder: ["/other"] });
+			listeners.get("repositories-changed")!({ payload: { generation: 5 } });
+			await vi.advanceTimersByTimeAsync(0);
+			listeners.get("settings-changed")!({
+				payload: { section: "repositories_registration", generation: 5, persisted: true, applied: true },
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			expect(store.get("/other")?.displayName).toBe("Other");
+			expect(mockInvoke.mock.calls.filter(([command]) => command === "load_repositories")).toHaveLength(1);
+		});
+	});
+
+	// Catches: this window re-reading the whole document for the echo of its own
+	// write, while a later write by anyone else must still be read.
+	it("skips the read for its own save generation and reads a later one", async () => {
+		let generation = 6;
+		const announce = (value: number) => {
+			listeners.get("repositories-changed")!({ payload: { generation: value } });
+			listeners.get("settings-changed")!({
+				payload: { section: "repositories_registration", generation: value, persisted: true, applied: true },
+			});
+		};
+		await testInScopeAsync(async () => {
+			await store.hydrate();
+			await vi.advanceTimersByTimeAsync(0);
+			mockInvoke.mockImplementation((command: string) => {
+				if (command === "load_repositories") return Promise.resolve(structuredClone(disk));
+				if (command === "save_repositories") {
+					// Desktop order: the events are emitted before the command replies.
+					generation += 1;
+					announce(generation);
+					return Promise.resolve({ generation });
+				}
+				return Promise.resolve(undefined);
+			});
+			mockInvoke.mockClear();
+			store.add({ path: "/mine", displayName: "Mine" });
+			await vi.advanceTimersByTimeAsync(500);
+			expect(mockInvoke.mock.calls.filter(([command]) => command === "load_repositories")).toHaveLength(0);
+
+			setDisk({ repos: { "/other": repoRecord("/other", "Other") }, repoOrder: ["/other"] });
+			announce(generation + 1);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(mockInvoke.mock.calls.filter(([command]) => command === "load_repositories")).toHaveLength(1);
+			expect(store.get("/other")?.displayName).toBe("Other");
 		});
 	});
 
@@ -323,6 +430,32 @@ describe("repositoriesStore remote sync", () => {
 			const repoMutation = lastSavedMutation()?.repos.find((entry) => entry.id === "/repo");
 			expect(repoMutation?.before).toEqual(expect.objectContaining({ displayName: "Original" }));
 			expect(repoMutation?.after).toEqual(expect.objectContaining({ displayName: "Mine" }));
+		});
+	});
+
+	// Catches: the debounced save serializing the order captured when it was armed, writing
+	// another client's reorder back to the previous order.
+	it("does not write back the old order when a remote reorder is adopted before the save fires", async () => {
+		setDisk({
+			repos: { "/a": repoRecord("/a", "A"), "/b": repoRecord("/b", "B") },
+			repoOrder: ["/a", "/b"],
+		});
+
+		await testInScopeAsync(async () => {
+			await store.hydrate();
+
+			store.setDisplayName("/a", "Mine"); // arms the 500 ms save
+			setDisk({
+				repos: { "/a": repoRecord("/a", "A"), "/b": repoRecord("/b", "B") },
+				repoOrder: ["/b", "/a"],
+			});
+			await broadcast();
+			expect(store.state.repoOrder).toEqual(["/b", "/a"]);
+
+			await vi.advanceTimersByTimeAsync(500);
+			const mutation = lastSavedMutation();
+			expect(mutation).not.toBeNull();
+			expect(mutation?.repoOrder, "the other client's reorder must not be reverted").toBeUndefined();
 		});
 	});
 

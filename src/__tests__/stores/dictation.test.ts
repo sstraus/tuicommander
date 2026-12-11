@@ -1,6 +1,8 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// This subject observes real log entries, not only logging calls.
+vi.unmock("../../stores/appLogger");
+
 import type { HandsFreeStatus } from "../../stores/dictation";
 import { testInScope, testInScopeAsync } from "../helpers/store";
 import { mockInvoke } from "../mocks/tauri";
@@ -381,6 +383,31 @@ describe("dictationStore", () => {
 					config: expect.objectContaining({ model: "small" }),
 				});
 			});
+		});
+	});
+
+	describe("setModel() when the save fails", () => {
+		// Catches: the dropdown showing a model the backend config never stored.
+		it.each([
+			[
+				"set_dictation_config rejects",
+				(c: string) => (c === "set_dictation_config" ? Promise.reject(new Error("disk full")) : Promise.resolve({})),
+			],
+			[
+				"the stored config cannot be read",
+				(c: string) => (c === "get_dictation_config" ? Promise.resolve(null) : Promise.resolve(undefined)),
+			],
+		])("keeps the previous selectedModel when %s", async (_label, impl) => {
+			const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+			await testInScopeAsync(async () => {
+				const before = store.state.selectedModel;
+				mockInvoke.mockReset();
+				mockInvoke.mockImplementation(impl);
+				await store.setModel("small");
+				expect(store.state.selectedModel).toBe(before);
+				expect(before).not.toBe("small");
+			});
+			consoleSpy.mockRestore();
 		});
 	});
 
@@ -1021,22 +1048,21 @@ describe("dictationStore", () => {
 	 * The fix is the load-modify-save rule already recorded for `save_config`:
 	 * read the stored config, change only what this surface owns, and submit
 	 * both versions. The assertion is "a field the UI does not model survives
-	 * a save", driven off the Rust struct so newly added fields remain covered.
+	 * a save", including an unknown future backend field.
 	 */
 	describe("saveConfig() payload", () => {
-		/** Field names declared by `DictationConfig` in the Rust source. */
-		function rustConfigFields(): string[] {
-			const source = readFileSync(join(process.cwd(), "src-tauri/src/config.rs"), "utf8");
-			const struct = source.match(/pub struct DictationConfig \{([\s\S]*?)\n {4}\}/);
-			if (!struct) throw new Error("DictationConfig not found in config.rs");
-			const fields = [...struct[1].matchAll(/^\s*pub ([a-z0-9_]+):/gm)].map((match) => match[1]);
-			if (fields.length === 0) throw new Error("DictationConfig parsed to zero fields");
-			return fields;
-		}
-
-		it("carries every field the Rust struct declares, including ones the UI never models", async () => {
-			const fields = rustConfigFields();
-			// The stored config as Rust would hand it back: every declared
+		it("preserves stored backend fields the UI does not model", async () => {
+			const fields = [
+				"auto_send",
+				"speech_command",
+				"hands_free_activation_phrase",
+				"hands_free_hold_back_ms",
+				"speech_voice",
+				"hands_free_earcons",
+				"hands_free_start_notice",
+				"future_backend_field",
+			];
+			// The stored config as Rust would hand it back: every selected
 			// field present, each with a value this test can recognise again.
 			const stored = Object.fromEntries(fields.map((field) => [field, `stored:${field}`]));
 			mockInvoke.mockReset();

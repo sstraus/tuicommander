@@ -6,6 +6,7 @@ const mockGithubStore = vi.hoisted(() => ({
 	getCheckSummary: vi.fn(() => null),
 	getCheckDetails: vi.fn(() => []),
 	loadCheckDetails: vi.fn(() => Promise.resolve()),
+	state: { viewerLogin: null as string | null },
 }));
 const mockRpc = vi.hoisted(() => vi.fn(() => Promise.resolve({ bot: 0, human: 0 })));
 
@@ -31,8 +32,7 @@ const conflicting = {
 	mergeable: "CONFLICTING",
 	conflict_state: "conflicting",
 	merge_state_status: "DIRTY",
-	merge_state_label: { label: "Conflicts", css_class: "conflicting" },
-	review_state_label: null,
+	merge_readiness: "conflicts",
 	is_draft: false,
 	checks: { passed: 0, failed: 0, pending: 0, total: 0 },
 	unresolved_threads: 0,

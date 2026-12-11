@@ -1,4 +1,4 @@
-use super::native_test_support::Fixture;
+use super::native_test_support::{Fixture, publish_native_fixture};
 use super::neutral::{NeutralLimits, NeutralStartRequest};
 use super::neutral_execution::NeutralExecution;
 use super::neutral_execution_tests::step;
@@ -44,7 +44,7 @@ pub(super) fn role_run_custom(
     let handlers = f.host.registry().available_handlers();
     let descriptor = super::native_agent::descriptor(runtime).unwrap();
     let template = f.start("workspace.pin", json!({}));
-    let mut definition = template.publication.definition;
+    let mut definition = template.publication.definition.clone();
     definition.inputs = descriptor.inputs.clone();
     definition.subject = descriptor.subject.clone();
     definition.outputs = descriptor.outputs.clone();
@@ -92,19 +92,32 @@ pub(super) fn role_run_custom(
         .get_mut("work")
         .unwrap()
         .insert("complete".into(), "done".into());
+    definition
+        .control
+        .edges
+        .get_mut("work")
+        .unwrap()
+        .insert("exhausted".into(), "done".into());
     customize(&mut definition);
     let workflows =
         WorkflowStore::open_at(&f.dir.path().join(format!("role-{role}.sqlite3"))).unwrap();
-    let publication = workflows
-        .save_neutral_publication(&project, "role", 0, definition, &catalog, &handlers)
-        .unwrap();
+    let publication = publish_native_fixture(
+        &workflows,
+        f.host.as_ref(),
+        &catalog,
+        &project,
+        "role",
+        0,
+        definition,
+    )
+    .unwrap();
     let (commit, tree) = super::check::clean_artifact(f.context.workspace_path()).unwrap();
     let run = f.owner.start_neutral(&workflows, &NeutralStartRequest {
         publication: PublicationRef { project: project.clone(), id: publication.id, revision: publication.revision },
         request_id: uuid::Uuid::new_v4().to_string(),
         inputs: BTreeMap::from([("source".into(), json!({"origin":"fixture-plan","generation":"generation-7","commit":commit,"tree":tree}))]),
         subject: Some(BTreeMap::from([("workspace".into(), json!({"reference":"workspace","id":project}))])),
-        limits: NeutralLimits { max_activations: 20, max_concurrency: 1, max_duration_ms: 300_000 },
+        limits: NeutralLimits { max_activations: 20, max_concurrency: 1, max_duration_ms: 300_000, effect_quotas: Default::default() },
     }, &catalog, &handlers).unwrap();
     let context =
         NativeContext::capture(&f.state, caller, f.context.workspace_path(), vec![]).unwrap();

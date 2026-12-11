@@ -5,15 +5,9 @@ use super::{RunStore, native_operations::NativeContext, neutral_effects::EffectK
 use rusqlite::{Connection, OptionalExtension, params};
 
 fn connect(store: &RunStore) -> Result<Connection, String> {
-    let conn = Connection::open(store.database_path()).map_err(|e| e.to_string())?;
+    let conn = store.connect()?;
     conn.busy_timeout(std::time::Duration::from_secs(30))
         .map_err(|e| e.to_string())?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS native_policy_checks (
-        run TEXT NOT NULL, scope TEXT NOT NULL, effect TEXT NOT NULL, check_id TEXT NOT NULL,
-        receipt TEXT, PRIMARY KEY(run,effect,check_id));",
-    )
-    .map_err(|e| e.to_string())?;
     Ok(conn)
 }
 

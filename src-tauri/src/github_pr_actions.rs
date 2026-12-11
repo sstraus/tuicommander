@@ -1,4 +1,5 @@
 //! Account-aware merge queue, auto-merge and failed-job actions.
+use crate::error_code::ErrorCode;
 use crate::github_pr_api::PrApi;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -82,7 +83,7 @@ fn reviewed_head<'a>(pr: &Value, expected: Option<&'a str>) -> Result<&'a str, S
         .filter(|s| !s.trim().is_empty())
         .ok_or("Reviewed head SHA is required")?;
     if pr["headRefOid"].as_str() != Some(expected) {
-        return Err("PR head changed: Refresh and review before merging".into());
+        return Err(ErrorCode::HeadChanged.coded("Refresh and review before merging"));
     }
     if pr["state"] != "OPEN" || pr["isDraft"] != false {
         return Err("Only an open, non-draft PR can be merged".into());
@@ -201,7 +202,7 @@ pub(crate) async fn merge_or_enqueue(
         .await
         .map_err(|e| {
             if e.contains("Head branch was modified") {
-                format!("PR head changed: {e}")
+                ErrorCode::HeadChanged.coded(e)
             } else {
                 e
             }

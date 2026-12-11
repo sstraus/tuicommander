@@ -4,12 +4,14 @@ import { appLogger } from "../stores/appLogger";
 import { diffTabsStore } from "../stores/diffTabs";
 import { editorTabsStore } from "../stores/editorTabs";
 import { clearForRepo as clearFocusForRepo } from "../stores/focusRegistry";
+import { globalWorkspaceStore, MANUAL_SCOPE } from "../stores/globalWorkspace";
 import { mdTabsStore } from "../stores/mdTabs";
 import { repoSettingsStore } from "../stores/repoSettings";
 import { repositoriesStore } from "../stores/repositories";
 import { reconcileTerminalOwnership } from "../stores/terminalOwnership";
 import { terminalsStore } from "../stores/terminals";
 import { isTauri, rpc } from "../transport";
+import { getRemoteBaseUrl } from "../transportRuntime";
 import type { RepoInfo } from "../types";
 import { openDialog as open } from "../utils/nativeDialog";
 import { reportActionError } from "../utils/reportActionError";
@@ -101,7 +103,6 @@ export interface GitOperationsDeps {
 			commits_ahead?: number;
 			worktree_dirty?: boolean;
 		}>;
-		sweepArchiveRetention: (repoPath: string) => Promise<{ deleted: string[]; kept: string[] }>;
 		finalizeMergedWorktree: (
 			repoPath: string,
 			workspaceId: string,
@@ -112,11 +113,10 @@ export interface GitOperationsDeps {
 		listLocalBranches: (repoPath: string) => Promise<string[]>;
 		getMergedBranches: (repoPath: string) => Promise<string[]>;
 		checkoutRemoteBranch: (repoPath: string, branchName: string) => Promise<void>;
-		detectOrphanWorktrees: (repoPath: string) => Promise<string[]>;
 		assessOrphanCleanup: (repoPath: string) => Promise<Array<{ path: string; safe: boolean; reason?: string }>>;
-		beginOrphanCleanup: (repoPath: string, paths: string[]) => Promise<void>;
-		pendingOrphanCleanupAnswer: (repoPath: string) => Promise<boolean | null>;
-		clearOrphanCleanup: (repoPath: string, kept: boolean) => Promise<void>;
+		beginOrphanCleanup: (repoPath: string, paths: string[]) => Promise<string>;
+		pendingOrphanCleanupAnswer: (repoPath: string, generation: string) => Promise<boolean | null>;
+		clearOrphanCleanup: (repoPath: string, generation: string, kept: boolean) => Promise<void>;
 		removeOrphanWorktree: (
 			repoPath: string,
 			worktreePath: string,
@@ -152,7 +152,7 @@ export interface GitOperationsDeps {
 			branchName: string,
 			status: import("../stores/workspaceIdentity").WorkspaceLifecycleStatus,
 			deleteBranch: boolean,
-		) => Promise<boolean | "delete" | "archive">;
+		) => Promise<boolean | "delete" | "archive" | "remove_keep_branch">;
 		confirmRemoveLockedWorktree?: (branchName: string, deleteBranch?: boolean) => Promise<boolean>;
 		confirmStashAndSwitch?: (branchName: string) => Promise<boolean>;
 		confirmOrphanCleanup?: (
@@ -384,7 +384,12 @@ export function useGitOperations(deps: GitOperationsDeps) {
 					}
 				}
 			}
-			const orphanTerminals = findOrphanTerminals(terminalsStore.getIds(), branchTerminalMap);
+			// A tab parked in the Global Workspace (no registered repo owned its cwd) is in no
+			// workspace.terminals by design; reconcileTerminalOwnership re-homes it below.
+			const parkedIds = new Set(globalWorkspaceStore.getScopeMembers(MANUAL_SCOPE));
+			const orphanTerminals = findOrphanTerminals(terminalsStore.getIds(), branchTerminalMap).filter(
+				(id) => !(parkedIds.has(id) && terminalsStore.get(id)?.repoPath == null),
+			);
 
 			for (const id of orphanTerminals) {
 				await deps.closeTerminal(id, true);
@@ -442,7 +447,7 @@ export function useGitOperations(deps: GitOperationsDeps) {
 				directory: true,
 				multiple: false,
 				title: "Select Repository Folder",
-				defaultPath: repositoriesStore.getActive()?.path ?? "/",
+				defaultPath: repositoriesStore.getActive()?.path ?? (await invoke<string>("get_home_directory")),
 			});
 			if (!selected) return;
 			path = typeof selected === "string" ? selected : selected[0];
@@ -553,6 +558,7 @@ export function useGitOperations(deps: GitOperationsDeps) {
 		const activeCwd = activeTerminal?.cwd ?? null;
 
 		if (activeCwd) {
+			let cwdMatch: { repoPath: string; branchName: string } | undefined;
 			for (const repoPath of repositoriesStore.getPaths()) {
 				const repo = repositoriesStore.get(repoPath);
 				if (!repo) continue;
@@ -569,8 +575,11 @@ export function useGitOperations(deps: GitOperationsDeps) {
 
 				// Linked worktree: unique worktreePath per branch, unambiguous match
 				const match = Object.values(repo.workspaces).find((b) => b.worktreePath && b.worktreePath === activeCwd);
-				if (match) return { repoPath, branchName: match.branchName };
+				if (match && !cwdMatch && repo.connectionId === (activeTerminal?.connectionId ?? undefined)) {
+					cwdMatch = { repoPath, branchName: match.branchName };
+				}
 			}
+			if (cwdMatch) return cwdMatch;
 		}
 
 		// Fall back to store's active branch (no active terminal or no CWD match)
@@ -667,6 +676,8 @@ export function useGitOperations(deps: GitOperationsDeps) {
 		const repos = repositoriesStore
 			.getOrderedRepos()
 			.filter((r) => r.isGitRepo !== false)
+			// A repo on a disconnected remote cannot answer; asking only logs an error per refresh.
+			.filter((r) => !r.connectionId || getRemoteBaseUrl(r.connectionId) !== undefined)
 			.filter((r) => !scopeRepoPath || r.path === scopeRepoPath);
 		const results: Record<string, string[]> = {};
 		const heads: Record<string, string> = {};

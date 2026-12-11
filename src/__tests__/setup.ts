@@ -1,3 +1,35 @@
+import { afterEach, vi } from "vitest";
+
+// Every logger method this file mocks, so afterEach can clear what a test attached to them.
+const loggerMocks = vi.hoisted((): Array<{ mockReset: () => unknown }> => []);
+
+// Log-observing tests keep an explicit local mock; logger-store tests unmock this seam.
+vi.mock("../stores/appLogger", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../stores/appLogger")>();
+	const method = () => {
+		const fn = vi.fn();
+		loggerMocks.push(fn);
+		return fn;
+	};
+	return {
+		...actual,
+		appLogger: {
+			...actual.appLogger,
+			debug: method(),
+			info: method(),
+			warn: method(),
+			error: method(),
+			diag: { debug: method(), info: method(), warn: method(), error: method() },
+		},
+	};
+});
+
+// restoreAllMocks does not undo mockImplementation on a vi.fn: a spy one test put on the logger
+// (some assert inside it) would otherwise run in every later test of the file.
+afterEach(() => {
+	for (const fn of loggerMocks) fn.mockReset();
+});
+
 // Global test setup: signal to transport.ts/invoke.ts that we're in Tauri mode.
 //
 // `invoke` is stubbed rather than left absent. `isTauri()` only checks that the
@@ -13,9 +45,20 @@
 // replaces the module. Reaching this stub means nothing was mocked, so it must
 // never look like success: resolving would silently feed `undefined` to code
 // expecting data.
+//
+// Event subscriptions are the exception. A dynamic `import("@tauri-apps/api/event")` loads the
+// real module and bypasses the module mock, so a subscription started by one test and finished
+// after it ends must still succeed instead of logging a late failure into a later test.
+(globalThis as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+let callbackIds = 0;
 (globalThis as Record<string, unknown>).__TAURI_INTERNALS__ = {
+	transformCallback: () => ++callbackIds,
 	invoke: (cmd: string) =>
-		Promise.reject(new Error(`unmocked Tauri command "${cmd}" — mock it via src/__tests__/mocks/tauri`)),
+		cmd === "plugin:event|listen"
+			? Promise.resolve(++callbackIds)
+			: cmd === "plugin:event|unlisten"
+				? Promise.resolve()
+				: Promise.reject(new Error(`unmocked Tauri command "${cmd}" — mock it via src/__tests__/mocks/tauri`)),
 };
 
 // happy-dom may ship a Proxy-based localStorage missing .clear(),
@@ -45,6 +88,15 @@ if (typeof localStorage === "undefined" || typeof localStorage.clear !== "functi
 	};
 	Object.defineProperty(globalThis, "localStorage", { value: shim, writable: true, configurable: true });
 }
+
+// The mobile composer saves its draft per session id, and tests reuse ids such
+// as "disposable": one test's typed text must not seed the next test's composer.
+afterEach(() => {
+	for (let i = localStorage.length - 1; i >= 0; i--) {
+		const key = localStorage.key(i);
+		if (key?.startsWith("tuic-mobile-dictation-partial:")) localStorage.removeItem(key);
+	}
+});
 
 // happy-dom's EventSource and WebSocket open REAL TCP connections to the default
 // origin (http://localhost:3000). Browser-mode code paths — invoke.ts ensureSse()

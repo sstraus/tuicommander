@@ -218,13 +218,8 @@ async fn dispatch_persists_clean_workspace_precheck_and_launches_exact_prompt() 
     );
     fixture.dispatcher.dispatch(&id).await.unwrap();
     let saved = fixture.saved(&id);
-    let invocation = saved.workspace.as_deref().and_then(|workspace| {
-        crate::automations::precheck::PRECHECK_INVOCATIONS
-            .get(std::path::Path::new(workspace))
-            .map(|entry| entry.value().clone())
-    });
     let diagnostic = format!(
-        "invocation={invocation:?}; saved workspace={:?}; outcome={:?}",
+        "saved workspace={:?}; outcome={:?}",
         saved.workspace, saved.precheck_outcome
     );
     #[cfg(windows)]

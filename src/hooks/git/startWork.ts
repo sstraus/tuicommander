@@ -15,6 +15,7 @@ import {
 	scopedLaunchCommand,
 } from "../../utils/agentLaunchCommand";
 import { prepareAgentLaunchCommand } from "../../utils/agentSession";
+import { isWorkingActivity } from "../../utils/terminalVisualState";
 import { usePty } from "../usePty";
 import type { AgentSeed } from "./agentSeed";
 import type { PendingCreation } from "./createRepositoryRefreshCoordinator";
@@ -139,11 +140,11 @@ export function waitForAgentComposer(termId: string, timeoutMs = AGENT_COMPOSER_
 				const term = terminalsStore.get(termId);
 				if (!term) return finish(false);
 				if (!term.sessionId || term.pendingInitCommand) return;
-				if (term.shellState === "busy" || term.agentState === "working" || term.agentState === "starting") {
+				if (isWorkingActivity(term.sessionActivity)) {
 					ran = true;
 					return;
 				}
-				if (ran && term.shellState === "idle" && !term.awaitingInput && term.agentState !== "awaiting_input") {
+				if (ran && (term.sessionActivity === "idle" || term.sessionActivity === "completed")) {
 					finish(true);
 				}
 			});
@@ -226,7 +227,12 @@ export function createStartWork(deps: StartWorkDeps) {
 	};
 }
 
-async function deliverWhenReady(termId: string, brief: string, submit: boolean, deps: StartWorkDeps): Promise<void> {
+export async function deliverWhenReady(
+	termId: string,
+	brief: string,
+	submit: boolean,
+	deps: Pick<StartWorkDeps, "setStatusInfo">,
+): Promise<void> {
 	try {
 		const ready = await waitForAgentComposer(termId);
 		// A timeout means a startup dialog may still be open: Enter would answer it, so degrade to a draft.

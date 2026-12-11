@@ -9,7 +9,14 @@ import { uiStore } from "./ui";
 export const STORIES_REVEAL_EVENT = "stories-reveal";
 
 const [visible, setVisible] = createSignal(false);
-const [project, setProject] = createSignal<string | null>(null);
+interface StoriesLocation {
+	project: string;
+	connectionId?: string | null;
+}
+const [location, setLocation] = createSignal<StoriesLocation | null>(null, {
+	equals: (previous, next) => previous?.project === next?.project && previous?.connectionId === next?.connectionId,
+});
+const project = () => location()?.project ?? null;
 
 const VISIBILITY_KEY = "tuic.stories.visibility";
 const VISIBILITIES: readonly string[] = ["all", "open", "closed", "qa"];
@@ -38,20 +45,19 @@ const [storyType, setStoryType] = createSignal<StoryType | "all" | "untyped">("a
 const [view, setView] = createSignal<"list" | "kanban">("list");
 
 /** Where Plans and Stories should land: a plan and optionally one of its stories. */
-export interface StoriesTarget {
-	project: string;
+export interface StoriesTarget extends StoriesLocation {
 	planId: string | null;
 	storyId: string | null;
 }
 const [target, setTarget] = createSignal<StoriesTarget | null>(null);
 
-function open(path: string | null | undefined): void {
+function open(path: string | null | undefined, connectionId?: string | null): void {
 	if (!path) return;
 	if (uiStore.isDetached("stories")) {
 		togglePanel("stories");
 		return;
 	}
-	setProject(path);
+	setLocation({ project: path, connectionId });
 	setVisible(true);
 }
 
@@ -91,6 +97,7 @@ export const storiesUi = {
 	setView,
 	visible,
 	project,
+	location,
 	open,
 	target,
 	/** Open the project and select the target's story. */
@@ -103,13 +110,15 @@ export const storiesUi = {
 			togglePanel("stories");
 			return;
 		}
-		setTarget(next);
-		open(next.project);
+		batch(() => {
+			open(next.project, next.connectionId);
+			setTarget(next);
+		});
 	},
 	/** Consume the pending target when it belongs to this project. */
-	takeTarget(path: string): StoriesTarget | null {
+	takeTarget(path: string, connectionId?: string | null): StoriesTarget | null {
 		const pending = target();
-		if (pending?.project !== path) return null;
+		if (pending?.project !== path || pending.connectionId !== connectionId) return null;
 		setTarget(null);
 		return pending;
 	},

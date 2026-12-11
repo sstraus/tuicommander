@@ -8,10 +8,6 @@ import {
 	openMicrophone,
 } from "../../utils/browserVoice";
 
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
-}));
-
 /** A socket that records what was sent and can be handed messages. */
 class FakeSocket {
 	readyState = 1;

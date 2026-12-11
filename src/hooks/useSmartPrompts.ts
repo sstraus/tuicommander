@@ -509,7 +509,8 @@ export function useSmartPrompts() {
 				appLogger.info("prompts", `"${prompt.name}" output sent to commit message`);
 				break;
 			case "panel":
-				// For now, log the output — a dedicated panel can be added later
+				// DEFERRED (2026-12-08) — the panel target only writes a capped log
+				// entry here; it does not render a result panel.
 				appLogger.info("prompts", `${prompt.name} result:\n${output.slice(0, 2000)}`);
 				break;
 			default:

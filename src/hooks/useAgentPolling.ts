@@ -6,12 +6,18 @@ import { pluginRegistry } from "../plugins/pluginRegistry";
 import { appLogger } from "../stores/appLogger";
 import { type AgentLifecycleState, type ProviderRecovery, type ShellState, terminalsStore } from "../stores/terminals";
 import { isTauri, rpc, subscribeEvents, type Unsubscribe } from "../transport";
+import { toSessionActivity } from "../utils/terminalVisualState";
 
 /** Fallback polling interval — only catches cold starts and edge cases (ms) */
 const POLL_INTERVAL_MS = 30_000;
 const NATIVE_LIFECYCLE_TIMEOUT_MS = 5_000;
 
+/** One completed work cycle: the backend `SessionState.completion` receipt (#3281-3a0d). */
+export type SessionCompletion = { sequence: number; duration_ms: number; muted?: boolean };
+
 type BackendSessionState = {
+	activity?: unknown;
+	completion?: SessionCompletion;
 	provider_recovery?: ProviderRecovery | null;
 	last_error?: string | null;
 	codex_binding?: { session_id: string } | null;
@@ -36,6 +42,28 @@ type SessionLifecycleResponse = {
 	session_id: string;
 	state?: BackendSessionState | null;
 };
+
+type CompletionListener = (termId: string, completion: SessionCompletion) => void;
+const completionListeners = new Set<CompletionListener>();
+/** Last receipt per session and its tab. The tab outlives the PTY id, which a
+ *  process exit clears before the backend publishes the exit receipt. */
+const lastCompletion = new Map<string, { sequence: number; termId: string }>();
+
+/** Called once per new backend completion receipt, never for the baseline. */
+export function onSessionCompletion(listener: CompletionListener): () => void {
+	completionListeners.add(listener);
+	return () => completionListeners.delete(listener);
+}
+
+function noteCompletion(sessionId: string, termId: string | null, completion: SessionCompletion | undefined): void {
+	const previous = lastCompletion.get(sessionId);
+	const target = termId ?? previous?.termId;
+	const sequence = completion?.sequence ?? 0;
+	if (termId) lastCompletion.set(sessionId, { sequence: Math.max(sequence, previous?.sequence ?? 0), termId });
+	else lastCompletion.delete(sessionId);
+	if (!target || !previous || !completion || sequence <= previous.sequence) return;
+	for (const listener of completionListeners) listener(target, completion);
+}
 
 let nextLifecycleRequest = 0;
 let lastAppliedLifecycleRequest = 0;
@@ -84,20 +112,20 @@ function listNativeSessionsWithTimeout(): Promise<SessionLifecycleResponse[]> {
  */
 function applySessionState(termId: string, sessionId: string, state: BackendSessionState | null | undefined): void {
 	const shellState = toShellState(state?.shell_state);
-	const wasAwaiting = terminalsStore.get(termId)?.awaitingInput === "question";
-	const isAwaiting = state?.awaiting_input === true;
+	const wasAwaiting = terminalsStore.get(termId)?.sessionActivity === "question";
+	const activity = toSessionActivity(state?.activity);
+	const isAwaiting = activity === "question";
 	terminalsStore.update(termId, {
 		agentState: toAgentLifecycleState(state?.agent_state),
+		sessionActivity: activity,
 		providerRecovery: state?.provider_recovery ?? null,
 		// SessionState snapshots are complete. Rust omits Option::None fields,
 		// therefore absence retracts context instead of meaning "unchanged".
 		agentIntent: state?.agent_intent ?? null,
 		currentTool: state?.current_tool ?? null,
 		lastPrompt: state?.last_prompt ?? null,
-		// API failure is durable backend state, not a question. Idle snapshots
-		// must not erase the red dot set by the parsed-event consumer.
-		// A refused native turn (agent_state=error) shows the same red state.
-		awaitingInput: state?.last_error || state?.agent_state === "error" ? "error" : isAwaiting ? "question" : null,
+		// Retain question context, never a parallel error/activity decision.
+		awaitingInput: isAwaiting ? "question" : null,
 		lastError: state?.last_error ?? null,
 		awaitingInputConfident: state?.question_confident === true,
 		questionText: isAwaiting ? (state?.question_text ?? null) : null,
@@ -137,6 +165,7 @@ export function applySessionStateEvent(payload: unknown): void {
 	const sessionId = event?.session_id;
 	if (typeof sessionId !== "string") return;
 	const termId = terminalsStore.getTerminalForSession(sessionId);
+	noteCompletion(sessionId, termId, event?.state?.completion);
 	if (!termId) return;
 	applySessionState(termId, sessionId, event?.state);
 }
@@ -215,6 +244,7 @@ async function syncAgentLifecycleStatesOnce(): Promise<void> {
 	for (const session of sessions) {
 		const termId = terminalsStore.getTerminalForSession(session.session_id);
 		if (!termId) continue;
+		noteCompletion(session.session_id, termId, session.state?.completion ?? undefined);
 		const requested = requestedSessions.get(termId);
 		const snapshotIsFresh =
 			requested?.sessionId === session.session_id &&
@@ -339,7 +369,7 @@ export async function detectAgentForTerminal(termId: string, source: DetectionSo
 			}
 
 			// Read the agent's leaf PID so the backend can extract env vars
-			// (CLAUDE_CONFIG_DIR, GEMINI_CLI_HOME, CODEX_HOME, HOME) directly from
+			// (CLAUDE_CONFIG_DIR, CODEX_HOME, HOME) directly from
 			// the process's initial environment — the ground-truth source.
 			let agentPid: number | null = null;
 			if (current.sessionId) {

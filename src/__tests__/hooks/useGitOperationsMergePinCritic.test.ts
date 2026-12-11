@@ -61,14 +61,12 @@ describe("useGitOperations", () => {
 		generateCloneBranchName: vi.fn().mockResolvedValue("feat-auth--bold-nexus-042"),
 		listBaseRefOptions: vi.fn().mockResolvedValue([{ name: "main", kind: "local", is_default: true }]),
 		mergeAndArchiveWorktree: vi.fn().mockResolvedValue({ merged: true, action: "archived", archive_path: null }),
-		sweepArchiveRetention: vi.fn().mockResolvedValue({ deleted: [], kept: [] }),
 		finalizeMergedWorktree: vi.fn().mockResolvedValue({ merged: true, action: "archived", archive_path: null }),
 		listLocalBranches: vi.fn().mockResolvedValue(["main"]),
 		getMergedBranches: vi.fn().mockResolvedValue(["main"]),
 		checkoutRemoteBranch: vi.fn().mockResolvedValue(undefined),
-		detectOrphanWorktrees: vi.fn().mockResolvedValue([]),
 		assessOrphanCleanup: vi.fn(),
-		beginOrphanCleanup: vi.fn().mockResolvedValue(undefined),
+		beginOrphanCleanup: vi.fn().mockResolvedValue("review-1"),
 		pendingOrphanCleanupAnswer: vi.fn().mockResolvedValue(null),
 		clearOrphanCleanup: vi.fn().mockResolvedValue(undefined),
 		removeOrphanWorktree: vi.fn().mockResolvedValue(undefined),
@@ -119,9 +117,7 @@ describe("useGitOperations", () => {
 			throw new Error(`unmocked getInfo(${path})`);
 		});
 		mockRepo.pendingOrphanCleanupAnswer.mockResolvedValue(null);
-		mockRepo.assessOrphanCleanup.mockImplementation(async (repoPath: string) =>
-			(await mockRepo.detectOrphanWorktrees(repoPath)).map((path: string) => ({ path, safe: true })),
-		);
+		mockRepo.assessOrphanCleanup.mockResolvedValue([]);
 		mockPty.canSpawn.mockResolvedValue(true);
 		mockDialogs.confirmRemoveRepo.mockResolvedValue(true);
 		mockDialogs.confirmRemoveWorktree.mockResolvedValue(true);
@@ -180,11 +176,11 @@ describe("useGitOperations", () => {
 		labels: [],
 		is_draft: false,
 		base_ref_name: "main",
+		is_cross_repository: false,
 		head_ref_oid: "abc1234",
 		created_at: "2026-01-01T00:00:00Z",
 		updated_at: "2026-01-02T00:00:00Z",
-		merge_state_label: null,
-		review_state_label: null,
+		merge_readiness: null,
 		merge_commit_allowed: true,
 		squash_merge_allowed: true,
 		rebase_merge_allowed: true,

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub(super) struct HealthResponse {
     pub ok: bool,
     pub uptime_secs: u64,
+    pub workflow_executor: crate::workflows::ExecutorHealth,
     pub session_count: usize,
     pub protocol_version: u32,
     pub build: Option<&'static crate::remote_deploy::assets::BuildIdentity>,
@@ -197,6 +198,21 @@ pub(super) struct ChangelogQuery {
     pub since_tag: Option<String>,
 }
 
+/// `GET /worktrees/archived?repoPath=…`
+#[derive(Deserialize)]
+pub(super) struct RepoPathQuery {
+    #[serde(rename = "repoPath")]
+    pub repo_path: String,
+}
+
+/// `POST /worktrees/archived/remove` — the archived checkouts the user confirmed.
+#[derive(Deserialize)]
+pub(super) struct RemoveArchivedWorktreesRequest {
+    #[serde(rename = "repoPath")]
+    pub repo_path: String,
+    pub paths: Vec<String>,
+}
+
 #[derive(Deserialize)]
 pub(super) struct ConflictAssistRequest {
     #[serde(rename = "repoPath")]
@@ -323,6 +339,8 @@ pub(super) struct CreateWorktreeRequest {
     pub branch_name: String,
     /// Optional start point (commit/branch). Defaults to HEAD when omitted.
     pub base_ref: Option<String>,
+    /// `false` checks out an existing branch instead of creating one. Defaults to `true`.
+    pub create_branch: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -496,6 +514,13 @@ pub(super) struct FsWriteIfUnchangedRequest {
 }
 
 #[derive(Deserialize)]
+pub(super) struct FsFileCreateRequest {
+    #[serde(rename = "repoPath")]
+    pub repo_path: String,
+    pub file: String,
+}
+
+#[derive(Deserialize)]
 pub(super) struct FsDirCreateRequest {
     #[serde(rename = "repoPath")]
     pub repo_path: String,
@@ -626,6 +651,19 @@ pub(super) struct ResolveWorktreeDiagnosticRequest {
 }
 
 #[derive(Deserialize)]
+pub(super) struct ResolveDetachedWorktreeRequest {
+    #[serde(rename = "repoPath")]
+    pub repo_path: String,
+    #[serde(rename = "worktreePath")]
+    pub worktree_path: String,
+    pub action: tuic_git::detached_worktree::DetachedWorktreeAction,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default, rename = "allowUnreferencedHead")]
+    pub allow_unreferenced_head: bool,
+}
+
+#[derive(Deserialize)]
 pub(super) struct RemoveOrphanRequest {
     #[serde(rename = "repoPath")]
     pub repo_path: String,
@@ -654,9 +692,17 @@ pub(super) struct AnswerOrphanCleanupRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PendingOrphanCleanupQuery {
+    pub repo_path: String,
+    pub generation: String,
+}
+
+#[derive(Deserialize)]
 pub(super) struct ClearOrphanCleanupRequest {
     #[serde(rename = "repoPath")]
     pub repo_path: String,
+    pub generation: String,
     /// The dialog ended in Keep; other clients must see that instead of a cleared entry.
     #[serde(default)]
     pub kept: bool,
@@ -1188,6 +1234,7 @@ pub(super) struct GitDeleteLocalBranchRequest {
     pub workspace_id: String,
     #[serde(rename = "keepWorktree")]
     pub keep_worktree: Option<bool>,
+    pub automatic: Option<bool>,
 }
 
 #[derive(Deserialize)]

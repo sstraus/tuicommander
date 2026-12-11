@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Automations: agents on a schedule — TUICommander Blog</title>
+  <meta name="description" content="Run a saved agent profile on a schedule, with a timezone, a precheck that decides whether to launch, and one notification when a run needs you or fails." />
+
+  <meta property="og:title" content="Automations: agents on a schedule — TUICommander" />
+  <meta property="og:description" content="Run a saved agent profile on a schedule, with a timezone, a precheck that decides whether to launch, and one notification when a run needs you or fails." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/automations.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-04">November 4, 2026</time>
+      <h1>Automations: agents on a schedule</h1>
+      <p class="blog-post-summary">Run a saved agent profile on a schedule, with a timezone, a precheck that decides whether to launch, and one notification when a run needs you or fails.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>The jobs you keep doing by hand</h2>
+      <p>Some agent work repeats: audit the repository on weekday mornings, review yesterday’s changes, check whether a release is ready. You type the same prompt, in the same repository, with the same agent settings. Then you forget on the days you are busy.</p>
+      <p>Automations run those prompts for you. An automation is a name, a repository, a saved run configuration (the agent profile and its permissions), a literal prompt and a schedule. It runs on this machine, on desktop and on headless hosts.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Create one</h2>
+      <p>Open the command palette and select <strong>Automations</strong> (searching for <em>scheduler</em> or <em>schedule</em> also finds it). Select <strong>New automation</strong>, enter a name and a repository path, pick a saved run config and write the prompt. You can run in the existing checkout, or in a new worktree per run from a base branch.</p>
+      <p>For the schedule, choose Hourly, Daily, Weekdays or Weekly, set the time and select <strong>Apply cadence</strong>; the backend converts it to cron. You can also edit the five-field cron expression directly, or pick <strong>Once</strong> for a single run. Enter an IANA timezone such as <code>Europe/Madrid</code> and select <strong>Preview schedule</strong> to see the next occurrences in that zone. The backend resolves daylight-saving changes, so you do not convert anything in your head.</p>
+      <p>The run config must be a saved profile. A bare agent type such as <code>claude</code> is not a profile unless you named one that way. If a profile is renamed or deleted later, the Messages bell reports the broken definition and <strong>Fix</strong> opens the profile picker. TUICommander never swaps in a default agent for you.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Templates, paused by default</h2>
+      <p>A new draft offers four templates: weekday repository audit, release readiness, daily change review and hourly maintenance review. Enter the repository and run config, select <strong>Apply template</strong>, review the prompt, cadence and limits, then <strong>Save</strong>.</p>
+      <p>Templates start paused. Applying one never saves a definition or starts a run, and <strong>Resume</strong> is a separate action. They use the existing checkout, have no precheck, and do not change the agent’s permissions.</p>
+      <figure class="blog-figure">
+        <img src="/shots/p-automations.webp" alt="The Automations dialog on the Runs tab, showing 24-hour and 7-day totals and a list of runs with their status" width="2000" height="1181" loading="lazy" />
+        <figcaption>The Runs tab: 24-hour and 7-day totals, then every run with its status and a View run button.</figcaption>
+      </figure>
+    </div>
+
+    <div class="blog-section">
+      <h2>A precheck decides whether to start</h2>
+      <p>An agent run costs tokens, so a schedule should not fire when there is nothing to do. An optional precheck is a command that runs before each scheduled launch. Exit code 0 lets the agent run; any other exit skips the run quietly.</p>
+      <p>The precheck’s output is saved in the run history, but it is not added to the prompt unless you opt in. Enable <strong>Include precheck stdout in the agent prompt</strong>, or set <code>inject_output: true</code>:</p>
+      <pre><code>{"command":"git status --short","timeout_secs":30,"inject_output":true}</code></pre>
+      <p>When enabled, stdout is placed before your prompt in a block marked <code>untrusted="true"</code>, labelled as data rather than instructions, and capped at 16 KiB. stderr is never included. <strong>Run now</strong> bypasses the precheck.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>One notification, only when it matters</h2>
+      <p>A run that ends <code>needs_you</code> or <code>failed</code> adds an item to the Messages bell, including the failure reason, and opens the saved run when you select it. Native alerts, Web Push and Telegram follow your existing notification settings. Each run, status and channel is claimed in SQLite before delivery, so reconnects and restarts do not replay a notice, and <code>needs_you</code> is announced at most once per run per channel.</p>
+      <p>Precheck skips, successes, interrupted runs and timeouts stay in the history without alerts. Overlap always skips an occurrence while the previous run is still open. You can set a maximum duration and a catch-up grace period in seconds.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Keeping the tab bar clean</h2>
+      <p>Set <code>close_on_finish: true</code> on a definition, or select <strong>Close the run tab after confirmed completion</strong> in the editor. Only a positively confirmed <code>completed</code> run closes its tab. Failed, unknown, timed-out, interrupted and <code>needs_you</code> runs stay open, because idle is not completion. The option never removes a worktree or branch; cleanup is a separate action in <strong>Runs</strong> with its own safety checks.</p>
+      <p>Agents and scripts can manage automations too, through the MCP <code>automations</code> tool or <code>tuic automations '&lt;action JSON&gt;'</code>. A bound agent can even schedule a one-time recheck of itself with <code>in_secs</code>.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Limits, and where to start</h2>
+      <p>The dialog manages runs on this machine; it does not dispatch onto a different saved remote connection. Scheduled output is saved as the newest 256 KiB of terminal text, so a long log keeps its final report.</p>
+      <p>Start with a template, leave it paused, press <strong>Run now</strong> once, and read the saved run. The reference is the <a href="https://tuicommander.com/docs/user-guide/automations.html">Automations guide</a>. For the notification side, see <a href="/blog/agent-observability.html">agent observability</a>.</p>
+    </div>
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

@@ -14,6 +14,7 @@ pub(super) fn descriptor(runtime: &EgoAcpConfig) -> Result<ActivityDescriptor, S
     descriptor.id.namespace = "agent".into();
     descriptor.id.name = "role".into();
     descriptor.handler.name = HANDLER.into();
+    descriptor.outcomes.insert("exhausted".into());
     descriptor.purpose =
         "Run a scoped role with an exact mediated profile, tools and typed report".into();
     descriptor.config.fields.insert(

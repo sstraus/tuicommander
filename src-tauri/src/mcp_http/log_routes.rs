@@ -1,11 +1,11 @@
 //! HTTP endpoints for the application log ring buffer.
 
+use super::guards::CallerAuthority;
 use axum::Json;
-use axum::extract::{ConnectInfo, Extension, Query, State};
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::Deserialize;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::AppState;
@@ -111,6 +111,24 @@ pub(crate) async fn memory_report_get(
     Json(crate::memory_report::report(&state))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct GatewayStatsQuery {
+    #[serde(default)]
+    reset: bool,
+}
+
+/// GET /diagnostics/provider-gateway[?reset=true] — per-caller provider traffic
+/// and per-bucket quota state; `reset` starts a new benchmark window.
+pub(crate) async fn provider_gateway_get(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<GatewayStatsQuery>,
+) -> Json<serde_json::Value> {
+    Json(crate::provider_gateway::stats::report(
+        &state.gateway.gateway,
+        q.reset,
+    ))
+}
+
 /// GET /diagnostics/markers — per-session protocol-marker compliance.
 ///
 /// Exists because the only way to ask "are the agents still emitting `intent:`
@@ -204,12 +222,11 @@ pub(crate) struct InvokeJsBody {
 /// result + captured console output are pushed to the ring buffer with
 /// source="eval_js"; read them back via GET /logs?source=eval_js.
 pub(crate) async fn invoke_js_http(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<super::guards::Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(body): Json<InvokeJsBody>,
 ) -> impl IntoResponse {
-    if let Err(resp) = super::guards::require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     Json(eval_debug_script(&state, &body.script)).into_response()
@@ -288,14 +305,13 @@ fn eval_in_main_webview(state: &Arc<AppState>, script: &str) -> serde_json::Valu
 /// Local or token-authenticated callers, like its neighbour: the owner's phone
 /// is the remaining remedy when the desktop window is white (#2658-7301).
 pub(crate) async fn reload_webview_http(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<super::guards::Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    if let Err(resp) = super::guards::require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
-    tracing::info!(source = "webview", caller = %addr, "HTTP WebView reload requested");
+    tracing::info!(source = "webview", caller = %caller.addr(), "HTTP WebView reload requested");
     Json(reload_main_webview(&state)).into_response()
 }
 

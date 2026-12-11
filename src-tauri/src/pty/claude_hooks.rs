@@ -27,11 +27,9 @@ pub(super) struct ClaudeHooks {
     session: Option<String>,
     prompt: Option<String>,
     pending: VecDeque<Tool>,
-    waiting: Option<String>,
-    retired: VecDeque<String>,
+    /// The open question or permission wait, and the finished tool ids.
+    wait: super::native_wait::NativeWait,
     elicitation: bool,
-    /// The normalized payload of the open question wait (`waiting`).
-    card: Option<crate::agent_hook_payload::QuestionCard>,
     /// Base64 pieces of receipts still being written, by hook pid.
     pieces: HashMap<String, String>,
     /// Live tool calls of the current prompt, for the tool readout.
@@ -40,50 +38,36 @@ pub(super) struct ClaudeHooks {
 
 impl ClaudeHooks {
     pub(super) fn awaiting(&self) -> bool {
-        self.waiting.is_some() || self.elicitation
+        self.wait.is_open() || self.elicitation
     }
 
     /// The native tool call id of the open wait, if any.
     pub(super) fn wait_request(&self) -> Option<&str> {
-        self.waiting.as_deref()
+        self.wait.request()
     }
 
-    /// The payload card of the open wait. A card of a settled request is
-    /// never returned, even before `card` itself is replaced.
+    /// The payload card of the open wait; never one of a settled request.
     pub(super) fn wait_card(&self) -> Option<&crate::agent_hook_payload::QuestionCard> {
-        self.card
-            .as_ref()
-            .filter(|card| Some(&card.request_id) == self.waiting.as_ref())
-    }
-
-    fn retire(&mut self, id: String) {
-        if self.retired.len() == 64 {
-            self.retired.pop_front();
-        }
-        self.retired.push_back(id);
+        self.wait.card()
     }
 
     pub(super) fn clear(&mut self) {
         self.pending.clear();
-        self.waiting = None;
-        self.card = None;
+        self.wait.reset();
         self.prompt = None;
-        self.retired.clear();
         self.elicitation = false;
         self.tools.clear();
     }
 
     pub(super) fn resolve_permission_input(&mut self) -> bool {
         let Some(index) = self.pending.iter().position(|tool| {
-            Some(&tool.id) == self.waiting.as_ref()
+            Some(tool.id.as_str()) == self.wait.request()
                 && !matches!(tool.name.as_str(), "AskUserQuestion" | "ExitPlanMode")
         }) else {
             return false;
         };
         let tool = self.pending.remove(index).unwrap();
-        self.waiting = None;
-        self.retire(tool.id);
-        true
+        self.wait.settle(&tool.id)
     }
 
     /// Collect one `<tab>:<hook pid>:<piece>` frame; an empty piece ends a receipt.
@@ -136,7 +120,7 @@ impl ClaudeHooks {
                 let id = receipt.tool_use_id?;
                 if id.is_empty()
                     || id.len() > 256
-                    || self.retired.contains(&id)
+                    || self.wait.is_retired(&id)
                     || self.pending.iter().any(|tool| tool.id == id)
                 {
                     return None;
@@ -152,7 +136,7 @@ impl ClaudeHooks {
                     let index = self
                         .pending
                         .iter()
-                        .position(|tool| Some(&tool.id) != self.waiting.as_ref())?;
+                        .position(|tool| Some(tool.id.as_str()) != self.wait.request())?;
                     self.pending.remove(index);
                 }
                 let name = receipt.tool_name?;
@@ -165,9 +149,7 @@ impl ClaudeHooks {
                     name,
                     input,
                 });
-                if question && !self.awaiting() {
-                    self.waiting = Some(id);
-                    self.card = card;
+                if question && !self.awaiting() && self.wait.open(id, card) {
                     Some("awaiting")
                 } else {
                     None
@@ -188,32 +170,106 @@ impl ClaudeHooks {
                     Some(&tool.name) == receipt.tool_name.as_ref()
                         && Some(&tool.input) == receipt.tool_input.as_ref()
                 })?;
-                self.waiting = Some(tool.id.clone());
-                Some("awaiting")
+                let id = tool.id.clone();
+                self.wait.open(id, None).then_some("awaiting")
             }
             "Notification"
                 if receipt.notification_type.as_deref() == Some("permission_prompt")
                     && !self.awaiting() =>
             {
-                self.waiting = Some(self.pending.back()?.id.clone());
-                Some("awaiting")
+                let id = self.pending.back()?.id.clone();
+                self.wait.open(id, None).then_some("awaiting")
             }
             "PostToolUse" | "PostToolUseFailure" => {
                 let id = receipt.tool_use_id?;
                 self.tools.end(&id);
                 let index = self.pending.iter().position(|tool| tool.id == id)?;
                 self.pending.remove(index);
-                self.retire(id.clone());
-                if self.waiting.as_ref() == Some(&id) {
-                    self.waiting = None;
+                if self.wait.settle(&id) {
                     (!self.awaiting()).then_some("busy")
                 } else {
+                    self.wait.retire(id);
                     None
                 }
             }
             _ => None,
         }
     }
+}
+
+/// A draft in the live composer, not a submitted echo or highlighted option.
+pub(super) fn composer_has_draft(screen: &[String]) -> bool {
+    let Some(prompt) = crate::chrome::find_input_box_prompt_row(screen) else {
+        return false;
+    };
+    prompt > 0
+        && crate::chrome::is_separator_line(&screen[prompt - 1])
+        && screen[prompt]
+            .strip_prefix('❯')
+            .is_some_and(|text| !text.trim().is_empty())
+}
+
+/// Last-row confirmation controls shared by startup text and answer readout.
+/// The boolean marks the footers eligible for managed answers: the shipped
+/// `Esc to cancel` and the external imports footer of Claude 2.1.339
+/// (`Esc to disable`). The added-directory footer (`Esc to exit`) is not.
+pub(super) fn confirmation_footer(screen: &[String]) -> Option<(usize, &'static str, bool)> {
+    let footer = screen.iter().rposition(|row| !row.trim().is_empty())?;
+    let row = screen[footer].trim_end();
+    let text = row.trim_start();
+    if row.len() - text.len() <= 3 && text.starts_with("Enter to confirm · Esc to cancel")
+        || text == "Enter to confirm · Esc to disable"
+    {
+        Some((footer, "claude", true))
+    } else if text == "Enter to confirm · Esc to exit" {
+        Some((footer, "claude", false))
+    } else if matches!(
+        text,
+        "enter continue · esc back · ^c quit"
+            | "enter continue · esc back · ⌃c quit"
+            | "enter confirm · esc skip"
+    ) {
+        Some((footer, "codex", false))
+    } else {
+        None
+    }
+}
+
+/// Restrict release to native answer controls, above any live composer or HUD.
+pub(super) fn has_answer_footer(screen: &[String]) -> bool {
+    if let Some((footer, "claude", _)) = confirmation_footer(screen)
+        && screen[..footer]
+            .iter()
+            .any(|row| super::selected_choice(row).is_some())
+    {
+        return true;
+    }
+    let end = crate::chrome::find_input_box_prompt_row(screen)
+        .filter(|&prompt| prompt > 0 && crate::chrome::is_separator_line(&screen[prompt - 1]))
+        .unwrap_or(screen.len());
+    // 2.1.339 paints both variants below the selected option, before any HUD.
+    // Require that option: a quoted footer alone must not release a live draft.
+    let rows = &screen[..end];
+    let Some(footer) = rows.iter().rposition(|row| {
+        matches!(
+            row.trim(),
+            "↑/↓ to navigate · Enter to select · Esc to cancel" | "Tab to amend · Esc to cancel"
+        )
+    }) else {
+        return crate::output_parser::ink_dialog_footer(rows).is_some()
+            || permission_choices(rows).is_some();
+    };
+    rows[footer.saturating_sub(12)..footer].iter().any(|row| {
+        row.trim_start().strip_prefix('❯').is_some_and(|text| {
+            text.trim_start()
+                .split_once('.')
+                .is_some_and(|(key, label)| {
+                    !key.is_empty()
+                        && key.bytes().all(|byte| byte.is_ascii_digit())
+                        && !label.trim().is_empty()
+                })
+        })
+    })
 }
 
 /// Claude's permission row can wrap the always-allow path. Preserve those rows

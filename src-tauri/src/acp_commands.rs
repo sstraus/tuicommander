@@ -14,7 +14,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1;
+use crate::acp::schema as acp;
 #[cfg(feature = "desktop")]
 use tauri::State;
 
@@ -318,10 +318,10 @@ pub(crate) async fn acp_session_list(
     connection_id: AcpConnectionId,
     cwd: Option<PathBuf>,
     cursor: Option<String>,
-) -> Result<v1::ListSessionsResponse, AcpClientError> {
-    let mut request = v1::ListSessionsRequest::new();
-    request.cwd = cwd;
-    request.cursor = cursor;
+) -> Result<acp::ListSessionsResponse, AcpClientError> {
+    let mut request = acp::ListSessionsRequest::new();
+    request.cwd = cwd.map(Into::into);
+    request.cursor = cursor.map(Into::into);
     state
         .acp
         .list_sessions_for_display(connection_id, request)
@@ -333,7 +333,7 @@ pub(crate) async fn acp_session_list(
 pub(crate) async fn acp_session_load(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
     authority: AcpSessionAuthority,
 ) -> Result<AcpAttachmentSnapshot, AcpClientError> {
     state
@@ -347,7 +347,7 @@ pub(crate) async fn acp_session_load(
 pub(crate) async fn acp_session_resume(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
     authority: AcpSessionAuthority,
 ) -> Result<AcpAttachmentSnapshot, AcpClientError> {
     state
@@ -361,7 +361,7 @@ pub(crate) async fn acp_session_resume(
 pub(crate) async fn acp_session_fork(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
     authority: AcpSessionAuthority,
     at_message_id: Option<String>,
 ) -> Result<AcpAttachmentSnapshot, AcpClientError> {
@@ -373,7 +373,7 @@ pub(crate) async fn acp_session_fork(
 pub(crate) async fn acp_session_delete(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
 ) -> Result<(), AcpClientError> {
     state
         .acp
@@ -386,7 +386,7 @@ pub(crate) async fn acp_session_delete(
 pub(crate) async fn acp_session_close(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
 ) -> Result<(), AcpClientError> {
     state
         .acp
@@ -399,7 +399,7 @@ pub(crate) async fn acp_session_close(
 pub(crate) fn acp_session_set_viewed_repo(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
     viewed_repo: Option<String>,
 ) -> Result<(), AcpClientError> {
     state
@@ -409,16 +409,50 @@ pub(crate) fn acp_session_set_viewed_repo(
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Preserve the flat IPC request fields, including optional steering identity.
 pub(crate) async fn acp_session_prompt(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
-    prompt: Vec<v1::ContentBlock>,
+    session_id: acp::SessionId,
+    prompt: Vec<acp::ContentBlock>,
     viewed_repo: Option<String>,
+    idempotency_key: Option<String>,
+    suggestion: Option<crate::acp::AcpSuggestedReply>,
+    steer_turn_id: Option<AcpTurnId>,
 ) -> Result<AcpTurnId, AcpClientError> {
+    if let Some(turn_id) = steer_turn_id {
+        if suggestion.is_some() {
+            return Err(AcpClientError::invalid_input(
+                "A suggested reply cannot steer a turn",
+            ));
+        }
+        return state
+            .acp
+            .steer_submission(
+                connection_id,
+                session_id,
+                turn_id,
+                prompt,
+                viewed_repo,
+                idempotency_key,
+            )
+            .await;
+    }
+    if let Some(suggestion) = suggestion {
+        return state
+            .acp
+            .choose_suggested_reply(connection_id, session_id, prompt, viewed_repo, suggestion)
+            .await;
+    }
     state
         .acp
-        .prompt_with_context(connection_id, session_id, prompt, viewed_repo)
+        .prompt_submission(
+            connection_id,
+            session_id,
+            prompt,
+            viewed_repo,
+            idempotency_key,
+        )
         .await
 }
 
@@ -427,36 +461,22 @@ pub(crate) async fn acp_session_prompt(
 pub(crate) async fn acp_session_cancel(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
 ) -> Result<(), AcpClientError> {
     state.acp.cancel(connection_id, session_id).await
 }
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub(crate) async fn acp_queued_prompt_cancel(
+pub(crate) async fn acp_tool_call_cancel(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
-    turn_id: AcpTurnId,
+    session_id: acp::SessionId,
+    tool_call_id: String,
 ) -> Result<(), AcpClientError> {
     state
         .acp
-        .cancel_queued(connection_id, session_id, turn_id)
-        .await
-}
-
-#[cfg(feature = "desktop")]
-#[tauri::command]
-pub(crate) async fn acp_queued_prompt_recall(
-    state: State<'_, Arc<AppState>>,
-    connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
-    turn_id: AcpTurnId,
-) -> Result<String, AcpClientError> {
-    state
-        .acp
-        .recall_queued(connection_id, session_id, turn_id)
+        .cancel_tool_call(connection_id, session_id, tool_call_id)
         .await
 }
 
@@ -465,15 +485,15 @@ pub(crate) async fn acp_queued_prompt_recall(
 pub(crate) async fn acp_session_set_config_option(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
-    config_id: v1::SessionConfigId,
-    value: v1::SessionConfigOptionValue,
-) -> Result<Vec<v1::SessionConfigOption>, AcpClientError> {
+    session_id: acp::SessionId,
+    config_id: acp::SessionConfigId,
+    value: acp::SessionConfigOptionValue,
+) -> Result<Vec<acp::SessionConfigOption>, AcpClientError> {
     state
         .acp
         .set_config_option(
             connection_id,
-            v1::SetSessionConfigOptionRequest::new(session_id, config_id, value),
+            acp::SetSessionConfigOptionRequest::new(session_id, config_id, value),
         )
         .await
 }
@@ -483,7 +503,7 @@ pub(crate) async fn acp_session_set_config_option(
 pub(crate) async fn acp_turn_pause(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
     request_id: uuid::Uuid,
 ) -> Result<EgoHoldResponse, AcpClientError> {
     state
@@ -503,7 +523,7 @@ pub(crate) async fn acp_turn_pause(
 pub(crate) async fn acp_turn_resume(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
     request_id: uuid::Uuid,
 ) -> Result<EgoHoldResponse, AcpClientError> {
     state
@@ -520,10 +540,20 @@ pub(crate) async fn acp_turn_resume(
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
+pub(crate) async fn acp_turn_retry_provider(
+    state: State<'_, Arc<AppState>>,
+    connection_id: AcpConnectionId,
+    session_id: acp::SessionId,
+) -> Result<crate::acp::EgoRetryResponse, AcpClientError> {
+    state.acp.retry_provider(connection_id, session_id).await
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
 pub(crate) async fn acp_session_compact(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
     request_id: uuid::Uuid,
 ) -> Result<EgoCompactResponse, AcpClientError> {
     crate::acp_chat::compact(&state, connection_id, session_id, request_id).await
@@ -544,11 +574,17 @@ pub(crate) async fn acp_respond_permission(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
     request_id: AcpHostRequestId,
-    outcome: v1::RequestPermissionOutcome,
+    outcome: acp::RequestPermissionOutcome,
+    source: Option<crate::acp::AcpAnswerSource>,
 ) -> Result<AcpInteractionSettlement, AcpClientError> {
     state
         .acp
-        .respond_permission(connection_id, request_id, outcome)
+        .respond_permission_from(
+            connection_id,
+            request_id,
+            outcome,
+            source.or(Some(crate::acp::AcpAnswerSource::Desktop)),
+        )
         .await
 }
 
@@ -558,11 +594,17 @@ pub(crate) async fn acp_respond_elicitation(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
     request_id: AcpHostRequestId,
-    action: v1::ElicitationAction,
+    action: acp::ElicitationAction,
+    source: Option<crate::acp::AcpAnswerSource>,
 ) -> Result<AcpInteractionSettlement, AcpClientError> {
     state
         .acp
-        .respond_elicitation(connection_id, request_id, action)
+        .respond_elicitation_from(
+            connection_id,
+            request_id,
+            action,
+            source.or(Some(crate::acp::AcpAnswerSource::Desktop)),
+        )
         .await
 }
 
@@ -706,7 +748,7 @@ mod tests {
     /// Catches: native Fill panics when reservation expiry spawns on the IPC
     /// thread without an entered Tokio runtime. Exercise generated dispatch,
     /// not the helper inside a Tokio test or an HTTP handler.
-    #[cfg(feature = "settings-ipc-test")]
+    #[cfg(feature = "ipc-mock-test")]
     #[test]
     fn one_shot_prepare_dispatches_without_a_caller_tokio_runtime() {
         assert!(tokio::runtime::Handle::try_current().is_err());
@@ -782,7 +824,7 @@ mod tests {
 pub(crate) async fn acp_message_action(
     state: State<'_, Arc<AppState>>,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
     request: crate::acp_message_actions::MessageActionRequest,
 ) -> Result<crate::acp_message_actions::MessageActionReceipt, AcpClientError> {
     crate::acp_message_actions::send(&state, connection_id, session_id, request).await

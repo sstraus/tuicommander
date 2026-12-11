@@ -5,7 +5,7 @@ use crate::{
 };
 use parking_lot::Mutex;
 use std::sync::{
-    Arc,
+    Arc, LazyLock,
     atomic::{AtomicBool, Ordering},
 };
 use tauri::{
@@ -69,6 +69,7 @@ pub(crate) fn sync(app: &tauri::AppHandle) {
         }
         if native.tray.lock().take().is_some() {
             app.remove_tray_by_id("main");
+            hidden::forget_tray_status(&state);
         }
         return;
     }
@@ -76,6 +77,7 @@ pub(crate) fn sync(app: &tauri::AppHandle) {
         match build(app) {
             Ok(tray) => {
                 *native.tray.lock() = Some(tray);
+                hidden::forget_tray_status(&state);
             }
             Err(error) => {
                 native.failed.store(true, Ordering::Relaxed);
@@ -108,8 +110,7 @@ fn build(app: &tauri::AppHandle) -> Result<Tray, String> {
         .map_err(|e| e.to_string())?;
     let menu = Menu::with_items(app, &[&show, &status, &quit]).map_err(|e| e.to_string())?;
     let icon = TrayIconBuilder::with_id("main")
-        .icon(image(false)?)
-        .icon_as_template(cfg!(target_os = "macos"))
+        .icon_templated(image(false)?)
         .tooltip("TUICommander")
         .menu(&menu)
         .show_menu_on_left_click(cfg!(target_os = "linux"))
@@ -135,13 +136,8 @@ fn build(app: &tauri::AppHandle) -> Result<Tray, String> {
     Ok(Tray { icon, status })
 }
 
-pub(crate) fn render(app: &tauri::AppHandle, text: &str, attention: bool) {
-    let state = app.state::<Arc<AppState>>();
-    let visible = match state.config.read().background.tray_icon {
-        TrayPreference::Always => true,
-        TrayPreference::BackgroundOnly => hidden::is_hidden(&state),
-        TrayPreference::Never => false,
-    };
+/// Apply a status `hidden::refresh_tray` has already found changed.
+pub(crate) fn render(app: &tauri::AppHandle, text: &str, attention: bool, visible: bool) {
     let native = app.state::<NativeTray>();
     if let Some(tray) = native.tray.lock().as_ref() {
         let result: Result<(), String> = (|| {
@@ -150,7 +146,7 @@ pub(crate) fn render(app: &tauri::AppHandle, text: &str, attention: bool) {
                 .set_tooltip(Some(format!("TUICommander — {text}")))
                 .map_err(|e| e.to_string())?;
             tray.icon
-                .set_icon_with_as_template(Some(image(attention)?), cfg!(target_os = "macos"))
+                .set_icon_templated(Some(image(attention)?))
                 .map_err(|e| e.to_string())?;
             tray.icon.set_visible(visible).map_err(|e| e.to_string())
         })();
@@ -159,13 +155,19 @@ pub(crate) fn render(app: &tauri::AppHandle, text: &str, attention: bool) {
         }
     }
 }
+
+/// The two tray images, decoded once.
 fn image(attention: bool) -> Result<tauri::image::Image<'static>, String> {
-    let bytes: &[u8] = if attention {
-        include_bytes!("../icons/tray-attention.png")
-    } else {
-        include_bytes!("../icons/tray.png")
-    };
-    tauri::image::Image::from_bytes(bytes).map_err(|e| e.to_string())
+    static PLAIN: LazyLock<Result<tauri::image::Image<'static>, String>> = LazyLock::new(|| {
+        tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))
+            .map_err(|e| e.to_string())
+    });
+    static ATTENTION: LazyLock<Result<tauri::image::Image<'static>, String>> =
+        LazyLock::new(|| {
+            tauri::image::Image::from_bytes(include_bytes!("../icons/tray-attention.png"))
+                .map_err(|e| e.to_string())
+        });
+    if attention { &*ATTENTION } else { &*PLAIN }.clone()
 }
 
 pub(crate) fn notify_background(app: &tauri::AppHandle) {

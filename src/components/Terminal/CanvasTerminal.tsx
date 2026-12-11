@@ -2,6 +2,7 @@ import { type Component, createEffect, createSignal, onCleanup, onMount, Show, u
 import { lastMenuActionTime } from "../../menuDedup";
 import { isMacOS, isWindows } from "../../platform";
 import { pluginRegistry } from "../../plugins/pluginRegistry";
+import { uploadAttachment } from "../../services/uploadAttachment";
 import { appLogger } from "../../stores/appLogger";
 import { designModeBrowsers } from "../../stores/designMode";
 import { settingsStore } from "../../stores/settings";
@@ -11,16 +12,18 @@ import { toastsStore } from "../../stores/toasts";
 import { isTauri } from "../../transport";
 import { getSessionConnection } from "../../transportRuntime";
 import { filterMatchesToBlock } from "../../utils/blockSearchFilter";
+import { pasteToPty } from "../../utils/bracketedPaste";
 import { writeClipboard } from "../../utils/clipboard";
-import { formatRelativeTime } from "../../utils/formatRelativeTime";
 import { isHandlerLink } from "../../utils/handlerLink";
 import { ensureKeyboardViewportTracking, keyboardOcclusion } from "../../utils/keyboardViewport";
 import { handleOpenUrl, openConfirmedLink } from "../../utils/openUrl";
-import { isImagePaste } from "../../utils/pastedImage";
+import { isImagePaste, pastedImageFiles } from "../../utils/pastedImage";
 import { isPerfDebug } from "../../utils/perfDebug";
 import { markPerf, noteFrameRequest } from "../../utils/perfTrace";
 import { stripAnswerMarkers } from "../../utils/stripAnswerMarkers";
+import { escapeTerminalPath } from "../../utils/terminalPath";
 import { applyPinchFontDelta } from "../../utils/terminalZoom";
+import { formatElapsedShort } from "../../utils/time";
 import { ContextMenu, createContextMenu } from "../ContextMenu/ContextMenu";
 import { AnswersPanel } from "./AnswersPanel";
 import { type AnswersTurn, newTurnCache, readAnswersHistory, readTurnRows, sameAnswersHistory } from "./answersTurn";
@@ -40,6 +43,7 @@ import {
 	MARKER_LOOKBACK_ROWS,
 	MARKER_PREFIX_BUDGET,
 	type MarkerPlan,
+	markerPromptReadAction,
 	markerPromptStart,
 	type PromptBoundary,
 	readMarkerPromptBoundary,
@@ -110,7 +114,7 @@ import {
 } from "./frameWorkload";
 import { acquireCache, getSharedMetrics, invalidateGlyphCache, releaseCache } from "./glyphCache";
 import { createGridRenderer, type GridRenderer } from "./gridRenderer";
-import { kittySequenceForKey } from "./kittyKeyboard";
+import { modifiedKeySequence } from "./kittyKeyboard";
 import { filePathRegex, fileUrlRegex, matchWebUrls } from "./linkProvider";
 import { buildScrollbarMarksHtml } from "./scrollbarMarks";
 import { trackClickOffset } from "./scrollbarThumb";
@@ -130,6 +134,7 @@ import {
 } from "./terminalInput";
 import { cssColorToRgb, publishTerminalPalette } from "./terminalPalette";
 import { openTerminalPathLink } from "./terminalPathLink";
+import { queueTerminalScroll } from "./terminalScrollQueue";
 import { ViewportProjection } from "./viewportProjection";
 import { latestIntersectionVisibility, retryUntilMeasured, SIZE_RETRY_MAX_FRAMES } from "./visibilityLifecycle";
 
@@ -140,8 +145,10 @@ export interface CanvasTerminalRef {
 	focus: () => void;
 	refresh: () => void;
 	resubscribe: () => Promise<void>;
+	/** True when another instance of this session has taken the grid channel. */
+	lostGrid: () => boolean;
 	getSelectionText: () => string;
-	searchFind: (query: string, blockScope?: boolean) => Promise<{ index: number; count: number }>;
+	searchFind: (query: string, blockScope?: boolean) => Promise<{ index: number; count: number; truncated?: boolean }>;
 	searchNext: () => { index: number; count: number };
 	searchPrev: () => { index: number; count: number };
 	searchClear: () => void;
@@ -152,9 +159,10 @@ export interface CanvasTerminalRef {
 }
 
 export interface CanvasTerminalProps {
+	ownsSessionEvents?: () => boolean;
 	sessionId: string;
 	terminalId: string;
-	onOpenFilePath?: (path: string, line?: number, col?: number) => void;
+	onOpenFilePath?: (path: string, line?: number, col?: number, openingRepoPath?: string) => void;
 	onSearchOpen?: () => void;
 	onSearchClose?: () => void;
 	searchVisible?: boolean;
@@ -319,8 +327,16 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 			const path = link.path.startsWith("file://") ? link.path.slice(7) : link.path;
 			if (!invokeRef) return;
 			const termId = terminalsStore.getTerminalForSession(props.sessionId);
-			const cwd = (termId ? terminalsStore.get(termId)?.cwd : undefined) || "";
-			void openTerminalPathLink(path, cwd, invokeRef, props.onOpenFilePath, link.line, link.col);
+			const terminal = termId ? terminalsStore.get(termId) : undefined;
+			const openingRepoPath = terminal?.repoPath ?? undefined;
+			void openTerminalPathLink(
+				path,
+				terminal?.cwd || "",
+				invokeRef,
+				(absolutePath, line, col) => props.onOpenFilePath?.(absolutePath, line, col, openingRepoPath),
+				link.line,
+				link.col,
+			);
 		}
 	};
 
@@ -377,6 +393,13 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 	const pendingDirtyRows = new Set<number>();
 	// When true, next paint must redraw everything (scroll, resize, clear)
 	let fullRepaintNeeded = true;
+	// When true, rows the marker plan reads above the viewport changed (a landed
+	// lookback chunk or a raced prompt-boundary read): the next paint re-plans
+	// markers instead of trusting the dirty-row prefilter. Pixels are not forced.
+	let markerPlanStale = false;
+	// A repaint requested this cycle with no dirty rows and no `keepPixels` keeps
+	// its historical meaning: redraw the whole grid.
+	let wholeRepaintRequested = false;
 	let hidden = true;
 	let lastHistorySize = -1;
 	let lastHistoryBase = -1;
@@ -423,26 +446,40 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 		invokeRef("resize_pty", { sessionId: props.sessionId, ...mine }).catch(ipcErr("resize_pty"));
 	}
 
+	/** Relative grid scroll, applied after every earlier one of this session. */
+	function scrollGrid(delta: number) {
+		const invoke = invokeRef;
+		if (!invoke) return;
+		const sessionId = props.sessionId;
+		queueTerminalScroll(sessionId, () => invoke("terminal_scroll", { sessionId, delta })).catch(
+			ipcErr("terminal_scroll"),
+		);
+	}
+
 	function writePty(data: string) {
 		reclaimSize();
 		// Typing jumps to the bottom — abandon any in-flight smooth scroll gesture so
 		// its transient transform/cache render doesn't fight the programmatic jump.
 		resetSmoothScroll();
 		if (currentFrame && currentFrame.displayOffset > 0) {
-			invokeRef?.("terminal_scroll", { sessionId: props.sessionId, delta: -currentFrame.displayOffset }).catch(
-				ipcErr("terminal_scroll"),
-			);
+			scrollGrid(-currentFrame.displayOffset);
 		}
 		writePtyNoScroll(data);
 	}
 
-	function scheduleRepaint() {
+	/**
+	 * Paint on the next animation frame. With no dirty rows pending, the paint
+	 * redraws the whole grid, unless every request this cycle passed `keepPixels`:
+	 * then it repaints only the slots whose projection changed (renderer layout diff).
+	 */
+	function scheduleRepaint(keepPixels = false) {
 		// A smooth-scroll gesture owns the base canvas (rendered locally from cache);
 		// don't let backend-frame repaints fight it until the gesture settles.
 		if (scroll.position != null) {
 			scheduleSmoothRender();
 			return;
 		}
+		if (!keepPixels) wholeRepaintRequested = true;
 		if (rafId !== undefined) return;
 		if (hidden) {
 			return;
@@ -462,8 +499,9 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 			}
 			const m = metrics();
 			if (currentFrame && m) {
-				const dirty = pendingDirtyRows.size > 0 ? new Set(pendingDirtyRows) : undefined;
+				const dirty = pendingDirtyRows.size > 0 || !wholeRepaintRequested ? new Set(pendingDirtyRows) : undefined;
 				pendingDirtyRows.clear();
+				wholeRepaintRequested = false;
 				const timing = isFrameTimingEnabled();
 				// "sched": request->rAF-callback delay — scheduling latency / vsync rAF priority.
 				if (timing && mainDirtySince) {
@@ -490,7 +528,7 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 				return;
 			}
 			const scrollDir = delta > 0 ? 1 : -1;
-			invokeRef("terminal_scroll", { sessionId: props.sessionId, delta: scrollDir }).catch(ipcErr("terminal_scroll"));
+			scrollGrid(scrollDir);
 			const edgeRow = scrollDir > 0 ? 0 : (currentFrame.screenRows || lastResizeRows) - 1;
 			const absRow = viewportRowToAbs(
 				Math.min(viewportProjection.backendRow(edgeRow), (currentFrame.screenRows || lastResizeRows) - 1),
@@ -519,13 +557,13 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 	}
 
 	/**
-	 * Measure the pane and apply its geometry to the metrics, both canvases and
+	 * Measure the pane and apply its geometry to the metrics, canvas layers and
 	 * the PTY. Returns false when there was no usable box to measure — the pane
 	 * has not been laid out yet, or is still too small to hold one cell — in
 	 * which case nothing here has run and the measurement is still owed.
 	 */
 	function measureNow(): boolean {
-		if (!ctx) return false;
+		if (hidden || !ctx) return false;
 		const rect = containerRef.getBoundingClientRect();
 		if (rect.width <= 0 || rect.height <= 0) return false;
 
@@ -659,7 +697,7 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 		cancelSizeRetry = undefined;
 		// A hidden pane has no layout box by design. The visibility observer
 		// remeasures on show, so only visible panes need the bounded retry.
-		if (measureNow() || hidden || !containerRef.isConnected) return;
+		if (hidden || !containerRef.isConnected || measureNow()) return;
 		cancelSizeRetry = retryUntilMeasured(measureNow, () => {
 			if (hidden || !containerRef.isConnected) return;
 			appLogger.warn(
@@ -733,7 +771,8 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 
 		updateScrollbar(frame);
 		updateSuggestOverlay(m, markers);
-		if (answersView() !== null) scheduleAnswersRefresh();
+		// answersOnly() too: a first refresh that found no frame left the view null, and only a paint can retry it.
+		if (answersOnly()) scheduleAnswersRefresh();
 	}
 
 	function repaintOverlay(frame: DecodedFrame, m: CellMetrics) {
@@ -826,13 +865,17 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 		const viewportTop = currentFrame.historySize - currentFrame.displayOffset;
 		const screenLines = currentFrame.screenRows || lastResizeRows;
 		const viewportBottom = viewportTop + screenLines;
-		if (match.row >= viewportTop && match.row < viewportBottom) return;
-		const targetOffset = currentFrame.historySize - match.row + Math.floor(screenLines / 2);
-		const clamped = Math.max(0, Math.min(targetOffset, currentFrame.historySize));
-		const delta = clamped - currentFrame.displayOffset;
-		if (delta !== 0) {
-			invokeRef("terminal_scroll", { sessionId: props.sessionId, delta }).catch(ipcErr("terminal_scroll"));
-		}
+		const visible = match.row >= viewportTop && match.row < viewportBottom;
+		if (visible && scroll.position === null && scroll.pendingOffset === null && !scroll.inFlight) return;
+		const targetOffset = visible
+			? currentFrame.displayOffset
+			: currentFrame.historySize - match.row + Math.floor(screenLines / 2);
+		// Explicit search navigation takes ownership from the wheel/cache renderer.
+		// Cancel its queued target too, then use the same latest-wins anchor path:
+		// a relative delta can be applied to a newer backend offset than this frame.
+		resetSmoothScroll(false);
+		scroll.pendingOffset = Math.max(0, Math.min(targetOffset, currentFrame.historySize));
+		scheduleScrollFlush();
 	}
 
 	/** Run `searchQuery` against the backend grid and adopt the result.
@@ -840,17 +883,20 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 	 *  Shared by the `searchFind` ref method and by the frame-driven refresh, so a
 	 *  live TUI redraw re-derives matches through exactly the same path as a fresh
 	 *  find — no second copy of the block-scope / viewport-anchoring rules. */
-	async function runSearchQuery(scrollToActive: boolean): Promise<{ index: number; count: number }> {
+	async function runSearchQuery(
+		scrollToActive: boolean,
+	): Promise<{ index: number; count: number; truncated?: boolean }> {
 		if (!searchQuery || !invokeRef) {
 			search.clear();
 			return { index: -1, count: 0 };
 		}
 		const generation = screenGeneration;
 		const query = searchQuery;
-		let matches = (await invokeRef("terminal_search", {
+		const found = (await invokeRef("terminal_search", {
 			sessionId: props.sessionId,
 			query,
-		})) as { row: number; col_start: number; col_end: number }[];
+		})) as { matches: { row: number; col_start: number; col_end: number }[]; truncated: boolean };
+		let matches = found.matches;
 		// The query can be cleared or replaced while the sweep is in flight, and
 		// neither bumps `screenGeneration`. Cancelling the refresh throttle stops
 		// the timer, not a request already out — so without this the stale answer
@@ -881,7 +927,7 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 		if (scrollToActive && activeMatch) scrollToMatch(activeMatch);
 		fullRepaintNeeded = true;
 		scheduleRepaint();
-		return { index: search.activeIndex, count: matches.length };
+		return { index: search.activeIndex, count: matches.length, truncated: found.truncated };
 	}
 
 	/** Coalesce the re-search: a redrawing TUI emits frames far faster than a
@@ -1002,7 +1048,7 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 			if (vpRow === null) continue;
 			const y = vpRow * m.cellHeight;
 			if (y < lastLabelBottom) continue;
-			const label = formatRelativeTime(Date.now() - block.startedAt);
+			const label = formatElapsedShort(Date.now() - block.startedAt);
 			const tw = octx.measureText(label).width;
 			octx.fillText(label, canvasW - tw - 8, y + m.cellHeight * 0.75);
 			lastLabelBottom = y + m.cellHeight;
@@ -1133,6 +1179,7 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 			getRow,
 			prompts.map((row) => row - base),
 			boundary,
+			{ base, generation },
 		);
 		if (prior !== undefined && plan.promptBoundary)
 			markerPromptEnds.set(prior, { ...plan.promptBoundary, end: plan.promptBoundary.end + base });
@@ -1149,15 +1196,22 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 				).then((result) => {
 					if (!alive || !scroll.isCacheGenerationCurrent(generation)) return;
 					markerPromptReads.delete(start);
-					if (!result) return;
 					// As with scroll-row fetches, a read that raced a history commit is stale.
-					if (scroll.liveEpoch === liveEpoch) {
-						markerPromptEnds.set(start, result);
-						if (!result.resolved && result.end < base + rows + 1) {
-							// Continue in bounded IPC tasks, not one full canvas repaint per prefix chunk.
-							planMarkers(rows, base, getRow);
-							return;
-						}
+					const action = markerPromptReadAction(result, scroll.liveEpoch !== liveEpoch, base + rows + 1);
+					if (action === "drop") return;
+					if (action === "retry") {
+						// Re-plan on the next paint so the read restarts, without forcing pixels:
+						// a forced repaint here looped at IPC rate while output streamed.
+						markerPlanStale = true;
+						if (scroll.position !== null) scheduleSmoothRender();
+						else scheduleRepaint(true);
+						return;
+					}
+					markerPromptEnds.set(start, result!);
+					if (action === "continue") {
+						// Continue in bounded IPC tasks, not one full canvas repaint per prefix chunk.
+						planMarkers(rows, base, getRow);
+						return;
 					}
 					fullRepaintNeeded = true;
 					if (scroll.position !== null) scheduleSmoothRender();
@@ -1170,7 +1224,7 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 
 	/** Marker plan of the live frame; a dirty-row prefilter skips the scan on screens that never had a marker. */
 	function planViewportMarkers(frame: DecodedFrame, dirtyIndices?: Set<number>): MarkerPlan {
-		if (dirtyIndices && !fullRepaintNeeded && lastMarkerPlan.key === "") {
+		if (dirtyIndices && !fullRepaintNeeded && !markerPlanStale && lastMarkerPlan.key === "") {
 			let touchesMarker = false;
 			for (const idx of dirtyIndices) {
 				const row = rowMap.get(idx);
@@ -1191,6 +1245,7 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 		}
 		const base = frame.historyBase + frame.historySize - frame.displayOffset;
 		const wrappedAbove = (i: number) => (i > 0 ? rowMap.get(i - 1) : rowCache.get(base + i - 1))?.wrapped ?? false;
+		markerPlanStale = false;
 		lastMarkerPlan = planMarkers(frame.screenRows || lastResizeRows || 24, base, (i) => {
 			const row = i >= 0 ? rowMap.get(i) : rowCache.get(base + i);
 			return row ? markerSnapshot(row, wrappedAbove(i)) : null;
@@ -1474,6 +1529,7 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 		const liveEpoch = scroll.liveEpoch;
 		// First all-time row that was still a live screen row when the fetch began.
 		const liveFromAbs = currentFrame ? currentFrame.historyBase + currentFrame.historySize : 0;
+		scroll.beginChunkFetch(chunk);
 		try {
 			const res = await invokeRef("terminal_styled_rows", {
 				sessionId: props.sessionId,
@@ -1499,13 +1555,19 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 			if (!scroll.cacheFetchedRows(decoded.rows, liveEpoch, liveFromAbs)) requestedChunks.delete(chunk);
 			if (scroll.position != null) scheduleSmoothRender();
 			else {
-				fullRepaintNeeded = true;
-				scheduleRepaint();
+				// The live paint draws from rowMap, not this cache: a landed chunk can only
+				// change the marker plan (lookback rows above the viewport). Re-plan it and
+				// let the renderer's layout diff repaint the slots whose projection moved;
+				// forcing a full repaint redrew the whole grid on every streaming frame.
+				markerPlanStale = true;
+				scheduleRepaint(true);
 			}
 		} catch (e) {
 			if (!scroll.isCacheGenerationCurrent(cacheGeneration)) return;
 			requestedChunks.delete(chunk);
 			ipcErr("terminal_styled_rows")(e);
+		} finally {
+			scroll.endChunkFetch(chunk);
 		}
 	}
 
@@ -2628,8 +2690,11 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 			transport.onStreamExhausted?.((maxAttempts) => {
 				showStreamError(new Error(`Reconnect failed after ${maxAttempts} attempts`));
 			});
-			await transport.onEvent("bell", () => props.onBell?.());
+			await transport.onEvent("bell", () => {
+				if (props.ownsSessionEvents?.() !== false) props.onBell?.();
+			});
 			await transport.onEvent("cwd", (payload) => {
+				if (props.ownsSessionEvents?.() === false) return;
 				const { cwd } = payload as { cwd: string };
 				terminalsStore.update(props.terminalId, { cwd });
 				// A cd does NOT re-home an owned tab — it stays in the repo it was
@@ -2638,12 +2703,14 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 				props.onCwdChange?.(props.terminalId, cwd);
 			});
 			await transport.onEvent("osc133", (payload) => {
+				if (props.ownsSessionEvents?.() === false) return;
 				const { marker, line, exit_code } = payload as { marker: string; line: number; exit_code: number | null };
 				terminalsStore.handleOsc133(props.terminalId, marker, line, exit_code ?? undefined);
 			});
 			// Lines assembled by the Rust reader, carrying the ids it already
 			// matched. No raw stream is scanned here any more.
 			await transport.onEvent("watcher-lines", (payload) => {
+				if (props.ownsSessionEvents?.() === false) return;
 				const { lines } = payload as { lines: Array<{ text: string; matched_ids: string[] }> };
 				pluginRegistry.handleWatcherLines(props.sessionId, lines);
 			});
@@ -2677,7 +2744,6 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 		// callbacks keep firing. Font loading is exactly the window a repo switch
 		// or a fast tab close lands in.
 		if (!alive) return;
-		remeasure();
 
 		resizeObserver = new ResizeObserver(() => {
 			clearTimeout(resizeDebounce);
@@ -2737,11 +2803,12 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 					recordWorkloadVisibility(props.sessionId, true);
 					transport?.setVisible?.(false);
 					stopBlink();
-					// Shrink to free the backing store while hidden.
-					canvasRef.width = 1;
-					canvasRef.height = 1;
-					overlayCanvasRef.width = 1;
-					overlayCanvasRef.height = 1;
+					resetSmoothScroll(false);
+					// Release every pixel layer; remeasure restores the geometry on show.
+					for (const canvas of [overscanCanvasRef, canvasRef, overlayCanvasRef]) {
+						canvas.width = 1;
+						canvas.height = 1;
+					}
 					// Keep the last viewport rows: remeasure() repaints them on show
 					// while the authoritative frame is in flight. Only the canvas
 					// backing stores need reclaiming, not the viewport-sized row map.
@@ -2886,9 +2953,7 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 				currentFrame.displayOffset > 0
 			) {
 				e.preventDefault();
-				invokeRef?.("terminal_scroll", { sessionId: props.sessionId, delta: -currentFrame.displayOffset }).catch(
-					ipcErr("terminal_scroll"),
-				);
+				scrollGrid(-currentFrame.displayOffset);
 				return;
 			}
 
@@ -3004,7 +3069,7 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 					if (isMacOS() && e.altKey && !leftOptionHeld) {
 						writePty(e.key);
 					} else {
-						const seq = keyToSequence(e);
+						const seq = keyToSequence(e, currentFrame?.appCursorKeys ?? false);
 						if (seq !== null) writePty(seq);
 					}
 				} else if (e.key === "Escape" || e.key === "Backspace" || e.key === "Delete" || e.key === "Tab") {
@@ -3043,11 +3108,7 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 					.readText()
 					.then((text) => {
 						if (text) {
-							if (currentFrame?.bracketedPaste) {
-								writePty(`\x1b[200~${text}\x1b[201~`);
-							} else {
-								writePty(text);
-							}
+							writePty(pasteToPty(text, currentFrame?.bracketedPaste));
 						}
 					})
 					.catch(ipcErr("clipboard_read"));
@@ -3071,9 +3132,22 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 				scheduleRepaint();
 			}
 
+			// Key-encoding modes the program negotiated (Kitty flags, xterm
+			// modifyOtherKeys); modifiedKeySequence applies them below.
+			// DEFERRED (2026-10-31) — ego accepts BusySteer but does not negotiate Kitty yet.
+			// Keep only its Ctrl+Enter exception until ego enables the Reedline protocol guard.
+			const egoCtrlEnter = e.key === "Enter" && e.ctrlKey && terminalsStore.get(props.terminalId)?.agentType === "ego";
+			const keyModes = {
+				kittyFlags: (currentFrame?.keyboardFlags ?? 0) | (egoCtrlEnter ? 1 : 0),
+				modifyOtherKeys: currentFrame?.modifyOtherKeys ?? 0,
+			};
+
 			// Shift+Enter → ESC CR (multi-line for Claude Code, Ink, etc.)
-			// Must run BEFORE Kitty block — CC expects \x1b\r, not CSI 13;2 u
-			if (e.key === "Enter" && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+			// Must run BEFORE Kitty block — CC expects \x1b\r, not CSI 13;2 u.
+			// A program that asked for modifyOtherKeys without Kitty gets the
+			// xterm form it asked for instead.
+			const xtermModifiedKeys = !(keyModes.kittyFlags & 1) && keyModes.modifyOtherKeys > 0;
+			if (e.key === "Enter" && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !xtermModifiedKeys) {
 				e.preventDefault();
 				writePty("\x1b\r");
 				return;
@@ -3098,13 +3172,9 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 				}
 			}
 
-			// Kitty keyboard protocol: encode special keys when flag 1 (disambiguate) is active.
-			const kbFlags = currentFrame?.keyboardFlags ?? 0;
-			// DEFERRED (2026-10-31) — ego accepts BusySteer but does not negotiate Kitty yet.
-			// Keep only its Ctrl+Enter exception until ego enables the Reedline protocol guard.
-			const egoCtrlEnter = e.key === "Enter" && e.ctrlKey && terminalsStore.get(props.terminalId)?.agentType === "ego";
-			if (kbFlags & 1 || egoCtrlEnter) {
-				const seq = kittySequenceForKey(e.key, e.shiftKey, e.altKey, e.ctrlKey, e.metaKey);
+			// Kitty keyboard protocol (flag 1) or xterm modifyOtherKeys: encode modified special keys.
+			{
+				const seq = modifiedKeySequence(e, keyModes);
 				if (seq !== null) {
 					e.preventDefault();
 					writePty(seq);
@@ -3137,8 +3207,8 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 			}
 			if (!e.altKey) leftOptionHeld = false;
 
-			// Default: legacy VT100 encoding
-			const seq = keyToSequence(e);
+			// Default: legacy VT100 encoding (SS3 cursor keys under DECCKM)
+			const seq = keyToSequence(e, currentFrame?.appCursorKeys ?? false);
 			if (seq !== null) {
 				e.preventDefault();
 				e.stopPropagation();
@@ -3156,20 +3226,39 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 			}
 		});
 
+		const pasteRemoteImage = async (image: File) => {
+			const sessionId = props.sessionId;
+			try {
+				const receipt = await uploadAttachment(image, { kind: "pty", id: sessionId });
+				if (receipt.notice) toastsStore.add("Attachment access", receipt.notice, "warn", true);
+				if (props.sessionId !== sessionId) return;
+				const path = escapeTerminalPath(receipt.path);
+				writePty(currentFrame?.bracketedPaste ? `\x1b[200~${path}\x1b[201~` : path);
+			} catch (err) {
+				appLogger.warn("terminal", "Remote image paste failed", { sessionId, error: err });
+				toastsStore.add("Image not pasted", err instanceof Error ? err.message : String(err), "error");
+			}
+		};
+
 		bindings.listen(keyInputRef, "paste", (e: ClipboardEvent) => {
-			if (isImagePaste(e)) {
+			const text = e.clipboardData?.getData("text");
+			// A copied file (a Finder .mov, a PDF) reaches WebKit with no text and no
+			// path. Cmd+V then forwards Ctrl+V as for a screenshot, so the agent reads
+			// the host pasteboard itself instead of the paste vanishing.
+			if (isImagePaste(e) || !text) {
 				e.preventDefault();
+				// Ctrl+V makes the agent read the pasteboard of the machine it runs on.
+				// A remote agent cannot see this machine's pasteboard, so upload the
+				// image to its host and paste the path instead: every agent reads a path.
+				const remoteImage = getSessionConnection(props.sessionId) ? pastedImageFiles(e)[0] : undefined;
+				if (remoteImage) {
+					void pasteRemoteImage(remoteImage);
+					return;
+				}
 				writePty("\x16");
 				return;
 			}
-			const text = e.clipboardData?.getData("text");
-			if (text) {
-				if (currentFrame?.bracketedPaste) {
-					writePty(`\x1b[200~${text}\x1b[201~`);
-				} else {
-					writePty(text);
-				}
-			}
+			writePty(pasteToPty(text, currentFrame?.bracketedPaste));
 			e.preventDefault();
 		});
 
@@ -3404,7 +3493,11 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 				!linkPress.isClaimed() && shouldReportMouseUp(reportedDown, e.button, isPointerInsideRect(e, rect));
 			const owed = reportedDown.delete(e.button);
 			if (hidden && !owed) return;
-			if (currentFrame && currentFrame.mouseMode > 0 && !e.shiftKey) {
+			// Route by how the press was handled, not by Shift now: a release owed to the
+			// app is reported even if Shift is down, and a Shift selection gesture is
+			// finished here even if Shift was let go before the button.
+			if (owed || (currentFrame && currentFrame.mouseMode > 0 && !e.shiftKey && !selection.selecting)) {
+				if (!currentFrame) return;
 				if (!reportUp) return;
 				// canvasToGrid clamps to the grid, so a release outside the canvas
 				// reports the edge cell — what a terminal does for a drag-out.
@@ -3671,10 +3764,9 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 				error: e,
 			});
 			showStreamError(e);
-			// `unsubscribe` already covers this on unmount; drop the session-event
-			// listeners now rather than keeping them alive on a terminal that will
-			// never paint.
-			transport?.unsubscribe();
+			// Keep the transport: a WebSocket transport has already scheduled its own
+			// reconnect, and unsubscribing here would cancel it and leave the tab
+			// blank for good (remote tabs after a reload). Unmount still unsubscribes.
 		}
 
 		props.onRef?.({
@@ -3701,6 +3793,7 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 				awaitingFullFrame = false;
 				await transport?.resubscribe();
 			},
+			lostGrid: () => transport?.lostGrid?.() ?? false,
 			searchFind: async (query: string, blockScope?: boolean) => {
 				if (!query || !invokeRef) {
 					clearSearchState();
@@ -3734,11 +3827,7 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 				scheduleRepaint();
 			},
 			paste: (text: string) => {
-				if (currentFrame?.bracketedPaste) {
-					writePty(`\x1b[200~${text}\x1b[201~`);
-				} else {
-					writePty(text);
-				}
+				writePty(pasteToPty(text, currentFrame?.bracketedPaste));
 			},
 		});
 	});
@@ -3795,7 +3884,9 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 		invalidateGlyphCache();
 		gridRenderer?.invalidateCaches();
 		fullRepaintNeeded = true;
-		remeasure();
+		// remeasure() paints and reads focus and block signals: untracked, so only the
+		// font and theme reads above re-run this effect.
+		untrack(remeasure);
 	});
 
 	async function copySelection() {

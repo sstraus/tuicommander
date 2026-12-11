@@ -241,7 +241,7 @@ async fn automation_contract_regression_missing_actual_profile_refuses_type_defa
         .or_default()
         .agent_type = Some("codex".into());
     let reply = crate::automations::mcp::handle(
-        &json!({"action":"create","definition":minimal()}),
+        api::parse(json!({"action":"create","definition":minimal()})).unwrap(),
         Some("caller".into()),
         state.clone(),
     )

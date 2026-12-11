@@ -43,15 +43,6 @@ vi.mock("../../stores/pluginStore", () => ({
 	},
 }));
 
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: {
-		debug: vi.fn(),
-		info: vi.fn(),
-		warn: vi.fn(),
-		error: vi.fn(),
-	},
-}));
-
 import { invoke, listen } from "../../invoke";
 import { pluginRegistry } from "../../plugins/pluginRegistry";
 import { appLogger } from "../../stores/appLogger";
@@ -354,7 +345,12 @@ it("replays awaiting and agent type when reloading into an open question", async
 		cwd: "/repo",
 		awaitingInput: null,
 	});
-	terminalsStore.update(id, { shellState: "idle", awaitingInput: "question", awaitingInputConfident: true });
+	terminalsStore.update(id, {
+		shellState: "idle",
+		awaitingInput: "question",
+		sessionActivity: "question",
+		awaitingInputConfident: true,
+	});
 	replayActiveAgents(terminalsStore);
 	expect(pluginRegistry.dispatchStructuredEvent).toHaveBeenCalledWith(
 		"shell-state",

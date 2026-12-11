@@ -1,0 +1,287 @@
+{
+	"load_agents_config": {
+		"launch_additions_migrated": true,
+		"hibernate_idle_minutes": 60,
+		"abandoned_shell_hours": 0,
+		"hibernate_scope": "background_only",
+		"agents": {
+			"codex": {
+				"codex_bypass_migrated": true,
+				"run_configs": [
+					{
+						"name": "Codex Default",
+						"command": "codex",
+						"args": [
+							"--dangerously-bypass-approvals-and-sandbox"
+						],
+						"env": {},
+						"is_default": true
+					}
+				],
+				"idle_close_minutes": 15,
+				"auto_retry_on_error": false,
+				"headless_template": null,
+				"launch_instructions_disabled": false
+			}
+		},
+		"launch_instructions_disabled": false
+	},
+	"get_config_defaults": {
+		"app": {
+			"scrollback_reflow_migrated": true,
+			"session_duration_migrated": true,
+			"shell": null,
+			"font_family": "JetBrains Mono",
+			"font_size": 14,
+			"font_weight": 400,
+			"theme": "commander",
+			"mcp_server_enabled": true,
+			"mcp_work_item_writes": false,
+			"plugin_http_destinations": [],
+			"mcp_call_audit_enabled": true,
+			"mcp_usage_rollup_enabled": true,
+			"mcp_port": 3845,
+			"mcp_config_installed": false,
+			"ide": "",
+			"ego_executable": "",
+			"ego_profile": "",
+			"ai_chat_master_prompt": "",
+			"ai_chat_workspace": "",
+			"ai_chat_sessions": {},
+			"ai_chat_peer_ids": {},
+			"ai_chat_launches": {},
+			"ai_chat_message_reactions": {},
+			"default_font_size": 13,
+			"attachment_max_bytes": 26214400,
+			"attachment_retention_days": 7,
+			"retention": {
+				"progress_days": 30,
+				"automation_run_days": 90,
+				"mail_days": 14,
+				"tunnel_audit_days": 30,
+				"mcp_usage_days": 90,
+				"launch_days": 30,
+				"work_item_visit_days": 90,
+				"timeline_days": 30,
+				"instance_days": 3,
+				"session_file_days": 30,
+				"capture_days": 14,
+				"bridge_revision_days": 7
+			},
+			"services": {
+				"server": {
+					"enabled": false,
+					"port": 9876,
+					"ipv6_enabled": false
+				},
+				"auth": {
+					"username": "",
+					"password_hash": "",
+					"session_token_duration_secs": 2592000,
+					"lan_auth_bypass": false,
+					"require_local_auth": false,
+					"auth_rate_limit_max": 5,
+					"auth_rate_limit_window_secs": 300
+				},
+				"tls": {
+					"mode": "off"
+				},
+				"relay": {
+					"enabled": false,
+					"url": "",
+					"session_id": ""
+				},
+				"push": {
+					"enabled": false,
+					"vapid_public_key": "",
+					"vapid_subject": "mailto:noreply@tuicommander.com",
+					"added_providers": []
+				}
+			},
+			"confirm_before_quit": true,
+			"close_behavior": "ask",
+			"background": {
+				"hide_dock_icon": true,
+				"webview_unload_minutes": 10,
+				"tray_icon": "background_only"
+			},
+			"confirm_before_closing_tab": true,
+			"max_tab_name_length": 25,
+			"split_tab_mode": "separate",
+			"tab_ordering_mode": "grouped-by-type",
+			"tab_cycling_all_types": false,
+			"tab_tree_enabled": false,
+			"chat_mute_intermediate_text": true,
+			"auto_show_pr_popover": true,
+			"pr_hide_drafts": false,
+			"pr_hide_conflicting": false,
+			"pr_hide_ci_failing": false,
+			"prevent_sleep_when_busy": false,
+			"auto_update_enabled": true,
+			"auto_update_plugins_enabled": true,
+			"defer_update_relaunch": true,
+			"eager_resume_after_update": true,
+			"language": "en",
+			"disabled_plugin_ids": [],
+			"update_channel": "stable",
+			"beta_channel_migrated": true,
+			"disabled_agents": [],
+			"disabled_mcp_agents": [],
+			"mcp_capabilities": {
+				"denied": [
+					"diagnostics"
+				],
+				"migration_unknown_tools": []
+			},
+			"settings_mcp_enabled": false,
+			"collapse_tools": false,
+			"intent_tab_title": true,
+			"suggest_followups": true,
+			"progress_tracking": true,
+			"copy_on_select": true,
+			"osc52_clipboard": true,
+			"show_last_prompt": true,
+			"bell_style": "visual",
+			"global_hotkey": null,
+			"issue_filter": "assigned",
+			"experimental_features_enabled": false,
+			"scrollback_reflow": true,
+			"cursor_style": "bar",
+			"terminal_renderer": "webgl",
+			"show_block_timestamps": true,
+			"show_scrollbar_marks": true,
+			"block_folding_enabled": true,
+			"index_strategy": "active_and_switch",
+			"index_memory_budget_mb": 256,
+			"standby_timeout_minutes": 5,
+			"custom_launchers": [],
+			"inline_blame_enabled": true,
+			"github_use_gh_cli": true,
+			"github_pr_event_streams": false
+		},
+		"notifications": {
+			"enabled": true,
+			"volume": 0.5,
+			"sounds": {
+				"question": true,
+				"error": true,
+				"completion": true,
+				"warning": true,
+				"info": true,
+				"attention": true
+			},
+			"silence_remote_completions": true,
+			"toasts_in_bell": true,
+			"pr_native_notifications": true
+		},
+		"agent_settings": {
+			"codex_bypass_migrated": false,
+			"run_configs": [],
+			"idle_close_minutes": 15,
+			"auto_retry_on_error": false,
+			"headless_template": null,
+			"launch_instructions_disabled": false
+		},
+		"repo_defaults": {
+			"base_branch": "automatic",
+			"copy_ignored_files": false,
+			"copy_untracked_files": false,
+			"setup_script": "",
+			"run_script": "",
+			"archive_script": "",
+			"worktree_storage": "sibling",
+			"prompt_on_create": true,
+			"delete_branch_on_remove": true,
+			"auto_archive_merged": false,
+			"archive_retention_days": 0,
+			"orphan_cleanup": "ask",
+			"orphan_cleanup_countdown_seconds": 10,
+			"pr_merge_strategy": "squash",
+			"after_merge": "archive",
+			"auto_fetch_interval_minutes": 0,
+			"auto_delete_on_pr_close": "off"
+		},
+		"agents": {
+			"launch_additions_migrated": true,
+			"hibernate_idle_minutes": 60,
+			"abandoned_shell_hours": 0,
+			"hibernate_scope": "background_only",
+			"agents": {
+				"codex": {
+					"codex_bypass_migrated": true,
+					"run_configs": [
+						{
+							"name": "Codex Default",
+							"command": "codex",
+							"args": [
+								"--dangerously-bypass-approvals-and-sandbox"
+							],
+							"env": {},
+							"is_default": true
+						}
+					],
+					"idle_close_minutes": 15,
+					"auto_retry_on_error": false,
+					"headless_template": null,
+					"launch_instructions_disabled": false
+				}
+			},
+			"launch_instructions_disabled": false
+		},
+		"github_accounts": {
+			"accounts": []
+		},
+		"launch_instructions": {
+			"default_text": "",
+			"required_markers": [
+				"intent:",
+				"suggest:",
+				"💬 "
+			],
+			"effective_text": {}
+		}
+	},
+	"load_mcp_upstreams": {
+		"servers": []
+	},
+	"get_mcp_upstream_status": {
+		"upstreams": []
+	},
+	"story_capabilities": {
+		"backend": "native",
+		"operations": {
+			"create_plan": true,
+			"update_plan": true,
+			"archive_plan": true,
+			"create_story": true,
+			"update_story": true,
+			"story_edits": {
+				"title": true,
+				"priority": true,
+				"problem": true,
+				"criteria_add": true,
+				"single_change": false
+			},
+			"archive_story": true,
+			"dependencies": true,
+			"notes": true,
+			"transitions": true
+		}
+	},
+	"acp_workspace_root": "/test-home",
+	"ego_perimeter": {
+		"code": "notConfigured",
+		"message": "no ego executable is configured; set it in Settings before reading ego's configuration",
+		"command": "",
+		"stdout": "",
+		"stderr": "",
+		"exitCode": null
+	},
+	"publish_plugin_keybinding_actions": {
+		"persisted": false,
+		"applied": true,
+		"generation": 1
+	},
+	"automation_list": [],
+	"get_home_directory": "/test-home"
+}

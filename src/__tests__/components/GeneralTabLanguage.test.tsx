@@ -1,9 +1,7 @@
 import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockInvoke, mockListen, locales } = vi.hoisted(() => ({
-	mockInvoke: vi.fn(),
-	mockListen: vi.fn().mockResolvedValue(vi.fn()),
+const { locales } = vi.hoisted(() => ({
 	/** Only `en.json` ships today, so the real list would hide the picker. The
 	 * picker tests offer a second locale with no catalog; `t()` stays real. */
 	locales: ["en", "it"],
@@ -14,18 +12,11 @@ vi.mock("../../i18n", async (importOriginal) => ({
 	AVAILABLE_LOCALES: locales,
 }));
 
-vi.mock("../../invoke", () => ({
-	invoke: mockInvoke,
-	listen: mockListen,
-}));
-
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-}));
-
 import { GeneralTab } from "../../components/SettingsPanel/tabs/GeneralTab";
 import { AVAILABLE_LOCALES, locale, localeName, setLocale, t } from "../../i18n";
 import { settingsStore } from "../../stores/settings";
+import { recordedConfig } from "../fixtures/recordedConfig";
+import { mockInvoke, registerTauriCommand, registerVoidTauriCommands } from "../mocks/tauri";
 
 /** The picker, found through its rendered label so it cannot be confused with
  * the other selects the tab renders (IDE, update channel). */
@@ -60,18 +51,10 @@ function egoProfileInput(container: HTMLElement): HTMLInputElement {
 const Probe = () => <span data-testid="probe">{t("general.label.shell", "UNTRANSLATED FALLBACK")}</span>;
 
 /** Resolve every command the tab's onMount may issue so nothing rejects. */
-function invokeImpl(config: Record<string, unknown> = {}) {
-	return (cmd: string) => {
-		if (cmd === "load_config") return Promise.resolve({ ...config });
-		return Promise.resolve(undefined);
-	};
-}
-
 describe("GeneralTab language picker", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
-		mockInvoke.mockImplementation(invokeImpl());
-		mockListen.mockResolvedValue(vi.fn());
+		registerVoidTauriCommands("save_config");
 	});
 
 	afterEach(() => {
@@ -106,7 +89,7 @@ describe("GeneralTab language picker", () => {
 	});
 
 	it("shows the locale the config was loaded with", async () => {
-		mockInvoke.mockImplementation(invokeImpl({ language: "en" }));
+		registerTauriCommand("load_config", () => recordedConfig({ language: "en" }));
 		await settingsStore.hydrate();
 		const { container } = render(() => <GeneralTab />);
 		expect(languageSelect(container).value).toBe("en");
@@ -116,7 +99,7 @@ describe("GeneralTab language picker", () => {
 		// Start on a locale with no catalog, so every t() renders its fallback.
 		// This is a real state, not a contrivance: config.json keeps whatever
 		// language it was last saved with, including one whose catalog is gone.
-		mockInvoke.mockImplementation(invokeImpl({ language: "zz" }));
+		registerTauriCommand("load_config", () => recordedConfig({ language: "zz" }));
 		await settingsStore.hydrate();
 
 		const { container, getByTestId } = render(() => (
@@ -136,7 +119,7 @@ describe("GeneralTab language picker", () => {
 
 	it("persists the picked locale through the config save", async () => {
 		vi.useFakeTimers();
-		mockInvoke.mockImplementation(invokeImpl({ language: "zz" }));
+		registerTauriCommand("load_config", () => recordedConfig({ language: "zz" }));
 		await settingsStore.hydrate();
 
 		const { container } = render(() => <GeneralTab />);
@@ -155,7 +138,7 @@ describe("GeneralTab language picker", () => {
 
 describe("GeneralTab ego profile", () => {
 	beforeEach(() => {
-		mockInvoke.mockImplementation(invokeImpl());
+		registerVoidTauriCommands("save_config");
 	});
 
 	afterEach(() => {
@@ -183,10 +166,8 @@ function aiChatWorkspaceInput(container: HTMLElement): HTMLInputElement {
 describe("GeneralTab AI Chat workspace", () => {
 	beforeEach(() => {
 		settingsStore.setAiChatWorkspace("");
-		mockInvoke.mockImplementation((cmd: string) => {
-			if (cmd === "get_home_directory") return Promise.resolve("/home/somebody");
-			return Promise.resolve(cmd === "load_config" ? {} : undefined);
-		});
+		registerTauriCommand("get_home_directory", () => "/home/somebody");
+		registerVoidTauriCommands("save_config");
 	});
 
 	afterEach(() => {

@@ -10,7 +10,6 @@ const { mockTerminals } = vi.hoisted(() => ({
 }));
 
 vi.mock("../../actions/actionRegistry", () => ({ getActionEntries: () => [] }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { error: vi.fn(), warn: vi.fn() } }));
 vi.mock("../../stores/commandPalette", () => ({ commandPaletteStore: { openWithQuery: vi.fn() } }));
 vi.mock("../../stores/contextMenuActionsStore", () => ({ contextMenuActionsStore: { getActions: () => [] } }));
 vi.mock("../../stores/pluginStore", () => ({
@@ -50,6 +49,7 @@ describe("Design Mode in the browser-mode command palette", () => {
 				shortcutHandlers: {} as never,
 				gitOps: { getWorktreeTargets: vi.fn(() => []) } as never,
 				splitPanes: { resetLayout: vi.fn() } as never,
+				reviewSafeWorktrees: vi.fn(),
 				executeSmartPrompt: vi.fn().mockResolvedValue(undefined),
 			});
 		});

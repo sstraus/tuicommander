@@ -2,6 +2,30 @@ use super::*;
 use crate::workflows::catalog::{HandlerRef, ReusableTarget};
 
 impl NativeHost {
+    pub(super) fn require_current_outcomes(
+        publication: &NeutralPublication,
+        descriptor: &ActivityDescriptor,
+    ) -> Result<(), String> {
+        let required: &[&str] = match descriptor.handler.name.as_str() {
+            "native.agent.worker" => &["needs_input", "agent_error", "lost"],
+            "host.agent.role" => &["exhausted"],
+            _ => &[],
+        };
+        if required
+            .iter()
+            .any(|outcome| !descriptor.outcomes.contains(*outcome))
+        {
+            return Err(
+                crate::workflows::neutral_api::refusal::descriptor_republish_required(
+                    &publication.id,
+                    publication.revision,
+                    &descriptor.id,
+                ),
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn native(&self, descriptor: &ActivityDescriptor) -> bool {
         self.catalog.get(&descriptor.id) == Some(descriptor)
     }
@@ -44,6 +68,14 @@ impl NativeHost {
         caller: Option<NativeContext>,
         current: bool,
     ) -> Result<native_connectors::ConnectorAdapter, String> {
+        let covered = self
+            .bindings
+            .lock()
+            .get(&invocation.fence.run)
+            .cloned()
+            .map(|bound| bound.context.standing_covered(&bound.store, invocation))
+            .transpose()?
+            .unwrap_or(false);
         native_connectors::ConnectorAdapter::new(
             self.state
                 .upgrade()
@@ -51,7 +83,11 @@ impl NativeHost {
             &invocation.descriptor,
             self.family(invocation, current)?,
             caller,
-            Some(self.question(invocation)?),
+            if covered {
+                None
+            } else {
+                Some(self.question(invocation)?)
+            },
         )
     }
 
@@ -62,10 +98,30 @@ impl NativeHost {
         let bound = self.bindings.lock().get(&invocation.fence.run).cloned();
         let deadline_ms = match bound {
             Some(bound) => {
-                bound
-                    .store
-                    .neutral_execution(&invocation.fence.run)?
-                    .deadline_ms
+                let snapshot = bound.store.neutral_execution(&invocation.fence.run)?;
+                if let Some(question) = snapshot
+                    .effect_for(&invocation.fence)
+                    .and_then(|effect| effect.preparation.approval.as_ref())
+                {
+                    question.deadline_ms
+                } else if invocation.descriptor.handler.name == "host.approval" {
+                    invocation
+                        .instance
+                        .config
+                        .get("timeout_ms")
+                        .and_then(Value::as_u64)
+                        .map(|ms| {
+                            super::super::neutral_execution::checked_deadline(
+                                super::super::store::now_ms(),
+                                ms,
+                            )
+                        })
+                        .transpose()?
+                        .unwrap_or(snapshot.deadline_ms)
+                        .min(snapshot.deadline_ms)
+                } else {
+                    snapshot.deadline_ms
+                }
             }
             None => i64::MAX,
         };
@@ -79,8 +135,29 @@ impl NativeHost {
         })
     }
 
+    /// The socket the IPC server actually bound, including collision fallbacks.
+    /// Recomputing it from config could name another instance's socket.
+    pub(super) fn instance_socket(&self) -> Option<std::path::PathBuf> {
+        #[cfg(unix)]
+        {
+            let state = self.state.upgrade()?;
+            let socket = state.bound_socket_path.read().clone();
+            (!socket.as_os_str().is_empty()).then_some(socket)
+        }
+        #[cfg(not(unix))]
+        None
+    }
+
     pub(super) fn script(
+        &self,
         bound: &NativeBinding,
+    ) -> Result<super::super::neutral_script::ScriptAdapter, String> {
+        Self::script_for(bound, self.instance_socket())
+    }
+
+    pub(super) fn script_for(
+        bound: &NativeBinding,
+        instance_socket: Option<std::path::PathBuf>,
     ) -> Result<super::super::neutral_script::ScriptAdapter, String> {
         let parent = bound
             .store
@@ -90,6 +167,7 @@ impl NativeHost {
         Ok(super::super::neutral_script::ScriptAdapter {
             runs_db: bound.store.database_path().into(),
             input_directory: parent.join("neutral-script-inputs"),
+            instance_socket,
         })
     }
 
@@ -138,7 +216,7 @@ pub(super) fn authoring_invocation(
             attempt: 1,
             scope: None,
         },
-        publication: publication.clone(),
+        publication: publication.clone().into(),
         descriptor: descriptor.clone(),
         instance: instance.clone(),
         inputs: BTreeMap::new(),

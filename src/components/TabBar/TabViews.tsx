@@ -13,6 +13,7 @@ import { keyFor } from "../../utils/hotkey";
 import { markdownDocumentPanelId } from "../../utils/markdownDocumentPanelId";
 import type { LeafRect } from "../../utils/paneTreeGeometry";
 import { getRepoColor } from "../../utils/repoColor";
+import { terminalActivityOf } from "../../utils/terminalActivityOf";
 import { GlobeIcon } from "../GlobeIcon";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
@@ -105,12 +106,18 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 	const terminal = () => terminalsStore.get(props.id);
 	const isActive = () => terminalsStore.state.activeId === props.id;
 	const isDetached = () => terminalsStore.isDetached(props.id);
-	const isBusy = () => terminalsStore.isBusy(props.id);
-	const isStalled = () => terminal()?.stalled === true;
-	const isIdle = () => !isBusy() && terminal()?.shellState === "idle";
+	const activity = () => terminalActivityOf(props.id);
+	const isBusy = () => activity() === "busy";
+	const isStalled = () => activity() === "stalled";
+	const isIdle = () => activity() === "idle";
 	const isExited = () => terminal()?.shellState === "exited";
 	const isUnseen = () => !isActive() && terminal()?.unseen;
-	const awaitingInput = () => terminal()?.awaitingInput;
+	const awaitingInput = () => {
+		const value = activity();
+		return value === "error" || value === "question" ? value : null;
+	};
+	const hasBackground = () => activity() === "background";
+	const showBackground = () => hasBackground() && !terminal()?.providerRecovery;
 	const progress = () => terminal()?.progress;
 	const isPromoted = () => globalWorkspaceStore.isPromoted(props.id);
 	const [hovered, setHovered] = createSignal(false);
@@ -142,7 +149,8 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 		const term = terminal();
 		const handle = term?.alias ?? `Terminal ${props.index + 1}`;
 		const shortcut = props.index < 9 ? ` (${keyFor(`switch-tab-${props.index + 1}`)})` : "";
-		return [nameCut() && term?.name, `${handle}${shortcut}`, term?.lastError].filter(Boolean).join("\n");
+		const background = showBackground() && t("tabBar.backgroundWork", "Background work");
+		return [nameCut() && term?.name, `${handle}${shortcut}`, background, term?.lastError].filter(Boolean).join("\n");
 	};
 
 	return (
@@ -156,8 +164,9 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 					awaitingInput() && AWAITING_CLASSES[awaitingInput()!],
 					!awaitingInput() && !terminal()?.providerRecovery && isBusy() && !isStalled() && s.shellBusy,
 					!awaitingInput() && isStalled() && s.shellStalled,
-					!awaitingInput() && !isBusy() && isUnseen() && s.shellUnseen,
-					!awaitingInput() && isIdle() && !isUnseen() && s.shellIdle,
+					showBackground() && s.shellBackground,
+					!awaitingInput() && !hasBackground() && !isBusy() && isUnseen() && s.shellUnseen,
+					!awaitingInput() && !hasBackground() && isIdle() && !isUnseen() && s.shellIdle,
 					isExited() && s.shellExited,
 					terminal()?.isExternallyCreated && s.remoteTab,
 					terminal()?.standby && s.standby,
@@ -253,10 +262,7 @@ export const TerminalTabView: Component<TerminalTabViewProps> = (props) => {
 					/>
 				</Show>
 				{progress() !== null && progress() !== undefined && (
-					<div
-						class={s.progress}
-						style={{ transform: `scaleX(${progress() === "indeterminate" ? 1 : (progress() as number) / 100})` }}
-					/>
+					<div class={s.progress} style={{ transform: `scaleX(${(progress() ?? 0) / 100})` }} />
 				)}
 				<PanePositionIcon tabId={props.id} rects={props.paneRects} />
 				<Show when={props.showWorkspaceMetadata && isPromoted() && !globalWorkspaceStore.isActive()}>
@@ -466,7 +472,7 @@ export const EditorTabView: Component<Omit<FileTabViewProps, "richIcon">> = (pro
 				onAuxClick={(event) => {
 					if (event.button === 1) {
 						event.preventDefault();
-						props.onClose(props.id, true);
+						props.onClose(props.id);
 					}
 				}}
 				onContextMenu={(event) => props.onContextMenu(event, props.id)}

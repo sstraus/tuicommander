@@ -13,7 +13,6 @@ vi.mock("../../../hooks/usePty", () => ({
 		removeQueuedCommand: pending.remove,
 		resize: vi.fn(),
 		close: vi.fn(),
-		getKittyFlags: vi.fn().mockResolvedValue(0),
 	}),
 }));
 vi.mock("../../../transport", async (importOriginal) => ({
@@ -64,6 +63,7 @@ beforeEach(() => {
 });
 
 beforeAll(async () => {
+	await import("../../../components/ComposePanel/ComposePanel");
 	const { activityStore } = await import("../../../stores/activityStore");
 	await activityStore.hydrate();
 });

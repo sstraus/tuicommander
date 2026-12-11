@@ -17,6 +17,26 @@ pub(crate) use tuic_test_support::{
     print_var_script, replay_file_command, slashed, sleep_script, test_temp_root,
 };
 
+/// Owns an isolated test directory with SQLite databases. Close its idle WAL
+/// holders before TempDir removes the files so repeated fixtures release their FDs.
+pub(crate) struct SqliteTestDir(tempfile::TempDir);
+
+impl SqliteTestDir {
+    pub(crate) fn new(dir: tempfile::TempDir) -> Self {
+        Self(dir)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+impl Drop for SqliteTestDir {
+    fn drop(&mut self) {
+        crate::sqlite_once::release_holders(self.path());
+    }
+}
+
 /// A listening owner that resets every connection instead of serving a protocol.
 pub(crate) struct ResettingTcpPeer {
     listener: std::sync::Arc<tokio::net::TcpListener>,
@@ -80,6 +100,48 @@ async fn resetting_tcp_peer_reserves_its_port_and_resets_connections() {
         };
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
     }
+}
+
+/// Ad-hoc sign a scratch copy of an Apple platform binary: macOS kills a
+/// relocated platform binary unless it is re-signed (verified exit -9).
+#[cfg(target_os = "macos")]
+fn sign_relocated_binary(executable: &std::path::Path) {
+    let signed = std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(executable)
+        .output()
+        .expect("sign relocated binary");
+    assert!(
+        signed.status.success(),
+        "codesign: {}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+}
+
+/// `/bin/<name>` for a child whose environment a test reads back by pid.
+/// macOS 27 hides the environment of Apple platform binaries from
+/// `KERN_PROCARGS2`, so on macOS this is a signed copy, made once per process.
+#[cfg(unix)]
+pub(crate) fn env_readable_system_binary(name: &str) -> std::path::PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        static COPIES: std::sync::LazyLock<
+            parking_lot::Mutex<std::collections::HashMap<String, std::path::PathBuf>>,
+        > = std::sync::LazyLock::new(Default::default);
+        let mut copies = COPIES.lock();
+        if let Some(path) = copies.get(name) {
+            return path.clone();
+        }
+        // Kept for the process lifetime; the test root is removed after the run.
+        let dir = tempfile::tempdir_in(test_temp_root()).unwrap().keep();
+        let executable = dir.join(name);
+        std::fs::copy(std::path::Path::new("/bin").join(name), &executable).unwrap();
+        sign_relocated_binary(&executable);
+        copies.insert(name.to_owned(), executable.clone());
+        executable
+    }
+    #[cfg(not(target_os = "macos"))]
+    std::path::Path::new("/bin").join(name)
 }
 
 /// Scratch dir short enough to bind a Unix socket whatever the checkout path.
@@ -252,7 +314,7 @@ pub(crate) fn agent_session(state: &crate::state::AppState, sid: &str, shell: u8
     state.session_maps.session_states.insert(
         sid.to_string(),
         crate::state::SessionState {
-            agent_type: Some("claude".to_string()),
+            agent_type: Some("claude".into()),
             spawn_root_role: crate::state::SpawnRootRole::DirectProgram,
             ..Default::default()
         },
@@ -520,21 +582,9 @@ impl ForegroundIdentityProbe {
         let scratch = tempfile::tempdir_in(test_temp_root()).unwrap();
         let executable = scratch.path().join(name);
         std::fs::copy("/bin/cat", &executable).unwrap();
-        // macOS kills a relocated Apple platform binary (verified exit -9).
-        // Ad-hoc signing the scratch copy makes it a local identity probe.
+        // Signing the scratch copy makes it a local identity probe.
         #[cfg(target_os = "macos")]
-        {
-            let signed = std::process::Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-"])
-                .arg(&executable)
-                .output()
-                .expect("sign scratch identity probe");
-            assert!(
-                signed.status.success(),
-                "codesign: {}",
-                String::from_utf8_lossy(&signed.stderr)
-            );
-        }
+        sign_relocated_binary(&executable);
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 24,

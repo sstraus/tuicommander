@@ -11,6 +11,7 @@
 .row label { flex: 1; min-width: 80px; }
 .dialog button[data-control-layout="card"].item { box-sizing: border-box; min-height: 36px; display: inline-flex; justify-content: center; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg-tertiary); color: var(--fg-secondary); cursor: pointer; flex-shrink: 0; flex-direction: column; align-items: stretch; text-align: left; gap: 4px; padding: 12px; overflow-wrap: anywhere; }
 .dialog button[data-control-layout="card"].item[aria-pressed="true"] { border-color: var(--accent); background: var(--bg-highlight); }
+.itemGroup { display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
 .itemTitle { min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 600; }
 .item small, .item code, .item time, .item > span:not(.itemTitle) { font-size: var(--font-sm); color: var(--fg-muted); }
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 16px; }

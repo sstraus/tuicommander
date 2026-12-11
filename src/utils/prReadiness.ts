@@ -1,4 +1,4 @@
-import type { BranchPrStatus } from "../types";
+import type { BranchPrStatus, MergeReadiness } from "../types";
 
 /** What the readiness verdict needs from a PR. Every surface (sidebar badge,
  *  PR panel, Ops dashboard) feeds this one shape so they cannot disagree. */
@@ -96,3 +96,34 @@ export function prReadinessOf(pr: BranchPrStatus): PrReadinessKind {
 		unresolvedThreadsTruncated: pr.unresolved_threads_truncated,
 	});
 }
+
+export type PrChipTone =
+	| "clean"
+	| "behind"
+	| "blocked"
+	| "conflicting"
+	| "approved"
+	| "changes-requested"
+	| "review-required";
+
+export interface PrChip {
+	label: string;
+	tone: PrChipTone;
+}
+
+/** The one mapping from the backend's typed merge readiness to a label and tone. */
+export const MERGE_READINESS_CHIPS: Record<MergeReadiness, PrChip> = {
+	conflicts: { label: "Conflicts", tone: "conflicting" },
+	ready: { label: "Ready to merge", tone: "clean" },
+	behind: { label: "Behind base", tone: "behind" },
+	blocked: { label: "Blocked", tone: "blocked" },
+	unstable: { label: "Unstable", tone: "blocked" },
+	draft: { label: "Draft", tone: "behind" },
+};
+
+/** The one mapping from GitHub's review decision to a label and tone. */
+export const REVIEW_DECISION_CHIPS: Record<string, PrChip> = {
+	APPROVED: { label: "Approved", tone: "approved" },
+	CHANGES_REQUESTED: { label: "Changes requested", tone: "changes-requested" },
+	REVIEW_REQUIRED: { label: "Review required", tone: "review-required" },
+};

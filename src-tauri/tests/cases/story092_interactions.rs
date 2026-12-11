@@ -13,29 +13,34 @@
 //! answered exactly once: by the person, by the cancel that took the question
 //! away from them, or immediately when there was no seat to offer.
 
-use agent_client_protocol::schema::v1;
+use tuicommander_lib::acp::schema as acp;
 use tuicommander_lib::acp::{
     AcpClientErrorCode, AcpClientEvent, AcpEventEnvelope, AcpHostRequestId, AcpPendingInteraction,
 };
 
 use crate::acp_support;
 
-use acp_support::{Fixture, authority, chunk, text, until};
+use acp_support::{Fixture, authority, text, until, until_settled};
 
-const SESSION: &str = "01932d5e-0000-7000-8000-0000000000aa";
-const OTHER_SESSION: &str = "01932d5e-0000-7000-8000-0000000000bb";
+/// The session the `turn` recording opened, which the url-mode and trust
+/// scenarios replay.
+const SESSION: &str = "2147511b-3ba7-5ca9-9c7f-00ad6ea8f54e";
+/// A session this connection never opened: the one the `permission`
+/// recording asked about.
+const OTHER_SESSION: &str = "3aaac6e2-c8ff-55b7-ac69-6b7b85044e69";
 
-fn selected(option: &str) -> v1::RequestPermissionOutcome {
-    v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new(
-        v1::PermissionOptionId::new(option),
+fn selected(option: &str) -> acp::RequestPermissionOutcome {
+    acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
+        acp::PermissionOptionId::new(option),
     ))
 }
 
-/// A filled-in form, in the one shape the `elicitation-turn` scenario expects.
-fn accepted(branch: &str) -> v1::ElicitationAction {
-    let mut accept = v1::ElicitationAcceptAction::new();
-    accept.content = Some([("branch".to_owned(), branch.into())].into_iter().collect());
-    v1::ElicitationAction::Accept(accept)
+/// A filled-in trust form, in the one shape the `elicitation-turn` scenario
+/// expects: ego's workspace-trust question answered as the recording did.
+fn accepted(answer: &str) -> acp::ElicitationAction {
+    let mut accept = acp::ElicitationAcceptAction::new();
+    accept.content = Some([("answer".to_owned(), answer.into())].into_iter().collect());
+    acp::ElicitationAction::Accept(accept)
 }
 
 /// The id the agent's question was seated under.
@@ -55,9 +60,9 @@ fn asked(seen: &[AcpEventEnvelope]) -> AcpHostRequestId {
 
 /// A person's answer reaches the agent, and the turn goes on around it.
 ///
-/// The two chunks either side of the question are the point: the client is not
-/// blocked while a person thinks, and what the agent said before it asked is
-/// filed before the asking, not after.
+/// The updates either side of the question are the point: the client is not
+/// blocked while a person thinks, and the tool call the agent reported before
+/// it asked is filed before the asking, not after (recording `permission-allow`).
 #[tokio::test]
 async fn a_permission_is_seated_answered_and_the_answer_reaches_the_agent() {
     let fixture = Fixture::with("permission-turn");
@@ -88,10 +93,13 @@ async fn a_permission_is_seated_answered_and_the_answer_reaches_the_agent() {
     })
     .await;
     let request_id = asked(&asking);
-    assert_eq!(
-        asking.iter().filter_map(chunk).collect::<Vec<_>>(),
-        ["before"],
-        "what the agent said before it asked is filed before the asking"
+    assert!(
+        asking.iter().any(|event| matches!(
+            &event.event,
+            AcpClientEvent::SessionUpdate { update }
+                if matches!(**update, acp::SessionUpdate::ToolCallUpdate(_))
+        )),
+        "the tool call the agent reported before it asked is filed before the asking"
     );
 
     // The question is on the attachment too, so a frontend that was not
@@ -117,12 +125,12 @@ async fn a_permission_is_seated_answered_and_the_answer_reaches_the_agent() {
         panic!("exactly one permission is open: {pending:?}");
     };
     assert_eq!(*listed, request_id);
-    assert_eq!(session_id.0.as_ref(), SESSION);
-    assert_eq!(request.tool_call.tool_call_id.0.as_ref(), "call-1");
+    assert_eq!(*session_id, session.session_id);
+    assert_ne!(request.title, "");
 
     let settlement = fixture
         .manager
-        .respond_permission(connection.connection_id, request_id, selected("allow"))
+        .respond_permission(connection.connection_id, request_id, selected("allow-once"))
         .await
         .expect("the answer is accepted");
     assert_eq!(settlement.request_id, request_id);
@@ -133,15 +141,26 @@ async fn a_permission_is_seated_answered_and_the_answer_reaches_the_agent() {
         matches!(event, AcpClientEvent::TurnSettled { .. })
     })
     .await;
-    // The activity change for the open question (#2637-c6d3) may still be
-    // ahead of the settlement; the settlement is the first thing that is not one.
+    // The activity change for the open question (#2637-c6d3), and the prompt
+    // answer v2 does not order against updates, may still be ahead of the
+    // settlement; the settlement is the first thing that is neither.
     assert!(matches!(
         rest.iter()
             .map(|event| &event.event)
-            .find(|event| !matches!(event, AcpClientEvent::ActivityChanged { .. })),
+            .find(|event| !matches!(
+                event,
+                AcpClientEvent::ActivityChanged { .. } | AcpClientEvent::PromptAccepted { .. }
+            )),
         Some(AcpClientEvent::PermissionSettled { .. })
     ));
-    assert_eq!(rest.iter().filter_map(chunk).collect::<Vec<_>>(), ["after"]);
+    assert!(
+        rest.iter().any(|event| matches!(
+            &event.event,
+            AcpClientEvent::SessionUpdate { update }
+                if matches!(**update, acp::SessionUpdate::AgentMessage(_))
+        )),
+        "the agent's reply after the answer belongs to the same turn: {rest:?}"
+    );
 
     // A settled seat is gone from both places that listed it.
     let snapshot = fixture.manager.snapshot(connection.connection_id).unwrap();
@@ -217,7 +236,7 @@ async fn an_answered_question_leaves_the_attachment_before_the_agent_speaks_agai
 
     fixture
         .manager
-        .respond_permission(connection.connection_id, request_id, selected("allow"))
+        .respond_permission(connection.connection_id, request_id, selected("allow-once"))
         .await
         .expect("the answer is accepted");
 
@@ -275,13 +294,13 @@ async fn an_option_the_agent_never_offered_is_refused_and_the_seat_stays_open() 
         .respond_permission(
             connection.connection_id,
             request_id,
-            selected("allow-always"),
+            selected("allow-everything"),
         )
         .await
         .expect_err("an option that was never offered is not an answer");
     assert_eq!(error.code, AcpClientErrorCode::InvalidInput);
     assert!(
-        error.message.contains("allow-always"),
+        error.message.contains("allow-everything"),
         "the refusal names the option it refused: {error:?}"
     );
 
@@ -297,7 +316,7 @@ async fn an_option_the_agent_never_offered_is_refused_and_the_seat_stays_open() 
     );
     fixture
         .manager
-        .respond_permission(connection.connection_id, request_id, selected("allow"))
+        .respond_permission(connection.connection_id, request_id, selected("allow-once"))
         .await
         .expect("the seat was still there to answer");
 
@@ -309,7 +328,7 @@ async fn an_option_the_agent_never_offered_is_refused_and_the_seat_stays_open() 
     // And answering it twice is not a second answer.
     let error = fixture
         .manager
-        .respond_permission(connection.connection_id, request_id, selected("allow"))
+        .respond_permission(connection.connection_id, request_id, selected("allow-once"))
         .await
         .expect_err("a settled question cannot be answered again");
     assert_eq!(error.code, AcpClientErrorCode::NotFound);
@@ -378,7 +397,7 @@ async fn an_elicitation_in_an_unadvertised_mode_is_declined_rather_than_seated()
     // parse would be declined for having no scope at all, and would prove
     // nothing about the mode this test is named for.
     assert!(
-        matches!(requested.1.mode, v1::ElicitationMode::Url(_)),
+        matches!(requested.1.mode, acp::ElicitationMode::Url(_)),
         "the scenario has to actually deliver a url mode: {:?}",
         requested.1.mode
     );
@@ -394,7 +413,7 @@ async fn an_elicitation_in_an_unadvertised_mode_is_declined_rather_than_seated()
             _ => None,
         })
         .expect("and the answer it got is on the record too");
-    assert!(matches!(settled, v1::ElicitationAction::Cancel));
+    assert!(matches!(settled, acp::ElicitationAction::Cancel));
 
     // Nothing was seated, so no person is being asked and no attachment lists it.
     assert_eq!(
@@ -465,7 +484,7 @@ async fn an_elicitation_action_outside_the_protocol_is_refused_and_the_seat_stay
         .await,
     );
 
-    let invented = v1::ElicitationAction::Other(v1::OtherElicitationAction::new(
+    let invented = acp::ElicitationAction::Other(acp::OtherElicitationAction::new(
         "_tuic/approve",
         Default::default(),
     ));
@@ -492,9 +511,25 @@ async fn an_elicitation_action_outside_the_protocol_is_refused_and_the_seat_stay
     );
     fixture
         .manager
-        .respond_elicitation(connection.connection_id, request_id, accepted("main"))
+        .respond_elicitation_from(
+            connection.connection_id,
+            request_id,
+            accepted("untrusted"),
+            Some(tuicommander_lib::acp::AcpAnswerSource::Phone),
+        )
         .await
         .expect("the seat was still there to answer");
+
+    // A linked receipt must retain the selected option, not just "Accepted".
+    let events = until(&mut stream, |event| {
+        matches!(event, AcpClientEvent::ElicitationSettled { .. })
+    })
+    .await;
+    assert!(events.iter().any(|frame| matches!(
+        &frame.event,
+        AcpClientEvent::ElicitationSettled { request_id: id, receipt: Some(receipt), .. }
+            if *id == request_id && receipt.choice.as_deref() == Some("untrusted")
+    )));
 
     // The scenario asserts the wire answer; a turn that ends proves the agent
     // read the accept and not the invention.
@@ -510,12 +545,178 @@ async fn an_elicitation_action_outside_the_protocol_is_refused_and_the_seat_stay
         .unwrap();
 }
 
+/// The agent takes a permission question back, and the seat closes as cancelled.
+///
+/// `$/cancel_request` names a request this client is still holding for a
+/// person. Nobody here answers it: the withdrawal is the only thing that can
+/// close the seat, so a client that ignores the notification leaves a card on
+/// screen for a question the agent stopped asking, and leaves the agent without
+/// the response the protocol says a cancelled request still gets.
+#[tokio::test]
+async fn a_cancel_request_on_a_pending_permission_closes_the_seat_as_cancelled() {
+    let fixture = Fixture::with("permission-cancel-request");
+    let connection = fixture.connect().await;
+    let session = fixture
+        .manager
+        .new_session(connection.connection_id, authority(fixture.root()))
+        .await
+        .expect("session/new");
+
+    let mut stream = fixture
+        .manager
+        .subscribe(connection.connection_id, 0)
+        .expect("subscribe");
+    fixture
+        .manager
+        .prompt(
+            connection.connection_id,
+            session.session_id.clone(),
+            vec![text("hello")],
+        )
+        .await
+        .expect("session/prompt");
+
+    let seen = until_settled(&mut stream).await;
+    let request_id = asked(&seen);
+    let settled: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match &event.event {
+            AcpClientEvent::PermissionSettled {
+                request_id,
+                outcome,
+                ..
+            } => Some((*request_id, outcome.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(
+            settled.as_slice(),
+            [(settled_id, acp::RequestPermissionOutcome::Cancelled(_))] if *settled_id == request_id
+        ),
+        "the withdrawn question is settled once, as cancelled: {settled:?}"
+    );
+
+    assert!(
+        fixture
+            .manager
+            .pending_interactions(connection.connection_id)
+            .await
+            .expect("pending interactions")
+            .is_empty(),
+        "no card is left for a question the agent withdrew"
+    );
+    let snapshot = fixture.manager.snapshot(connection.connection_id).unwrap();
+    assert_eq!(
+        snapshot.attachments[0].pending_permission_ids,
+        [] as [AcpHostRequestId; 0]
+    );
+
+    fixture
+        .manager
+        .disconnect(connection.connection_id)
+        .await
+        .unwrap();
+}
+
+/// A v2 permission about a tool call shows that call before the question, and
+/// an outcome outside the protocol is refused with the seat left open.
+///
+/// The subject's `toolCall` is a `tool_call_update`: applied as one, the call
+/// is on the stream before the question, so a host draws the call a person is
+/// asked about even when the agent sent no update for it first.
+// catches: the subject's tool call never reaching the transcript (the card
+// asks about a call nobody can see), or an invented outcome forwarded to the
+// agent or closing the seat.
+#[tokio::test]
+async fn a_tool_call_permission_shows_its_call_first_and_refuses_an_undefined_outcome() {
+    let fixture = Fixture::with("permission-subject-tool-call");
+    let connection = fixture.connect().await;
+    let session = fixture
+        .manager
+        .new_session(connection.connection_id, authority(fixture.root()))
+        .await
+        .expect("session/new");
+    let mut stream = fixture
+        .manager
+        .subscribe(connection.connection_id, 0)
+        .expect("subscribe");
+    fixture
+        .manager
+        .prompt(
+            connection.connection_id,
+            session.session_id.clone(),
+            vec![text("write the notes")],
+        )
+        .await
+        .expect("session/prompt");
+
+    let seen = until(&mut stream, |event| {
+        matches!(event, AcpClientEvent::PermissionRequested { .. })
+    })
+    .await;
+    let call = seen
+        .iter()
+        .position(|event| {
+            matches!(&event.event, AcpClientEvent::SessionUpdate { update }
+                if matches!(update.as_ref(), acp::SessionUpdate::ToolCallUpdate(call)
+                    if call.tool_call_id.0.as_ref() == "01a22652-bfd6-7358-8746-3d4e1021019c"
+                        && call.title.value().is_some_and(|title| title.starts_with("exec needs permission"))))
+        })
+        .unwrap_or_else(|| panic!("the subject's tool call was not applied: {seen:?}"));
+    let question = seen
+        .iter()
+        .position(|event| matches!(event.event, AcpClientEvent::PermissionRequested { .. }))
+        .unwrap();
+    assert!(
+        call < question,
+        "the call is shown before the question: {seen:?}"
+    );
+    let request_id = asked(&seen);
+
+    let invented = acp::RequestPermissionOutcome::Other(acp::OtherRequestPermissionOutcome::new(
+        "_tuic/always",
+        Default::default(),
+    ));
+    let error = fixture
+        .manager
+        .respond_permission(connection.connection_id, request_id, invented)
+        .await
+        .expect_err("an outcome the protocol does not define is not an answer");
+    assert_eq!(error.code, AcpClientErrorCode::InvalidInput, "{error:?}");
+    assert_eq!(
+        fixture
+            .manager
+            .pending_interactions(connection.connection_id)
+            .await
+            .expect("pending interactions")
+            .len(),
+        1,
+        "the seat stays open after the refusal"
+    );
+    // The scenario asserts the wire answer is this allow, not the invention.
+    fixture
+        .manager
+        .respond_permission(connection.connection_id, request_id, selected("allow-once"))
+        .await
+        .expect("the seat was still there to answer");
+    until_settled(&mut stream).await;
+
+    fixture
+        .manager
+        .disconnect(connection.connection_id)
+        .await
+        .unwrap();
+}
+
 /// Cancelling a turn answers every question that turn was waiting on.
 ///
-/// ACP requires the `Cancelled` outcome for pending permissions on cancel, and
-/// the same reasoning covers elicitations: a person is not going to answer a
-/// question belonging to a turn that is being abandoned, and an unanswered
-/// request would leave the agent waiting on it forever.
+/// ACP requires the `Cancelled` outcome for pending permissions on cancel: a
+/// person is not going to answer a question belonging to a turn that is being
+/// abandoned, and an unanswered request would leave the agent waiting on it
+/// forever. Recorded from ego 0.4.23 (`permission-cancel`), which withdraws the
+/// question itself after the cancel with `$/cancel_request`; the client has
+/// already answered it, so the withdrawal must not answer it twice.
 #[tokio::test]
 async fn cancelling_a_turn_settles_every_question_it_was_waiting_on() {
     let fixture = Fixture::with("permission-cancel");
@@ -541,31 +742,20 @@ async fn cancelling_a_turn_settles_every_question_it_was_waiting_on() {
         .expect("session/prompt");
 
     let asking = until(&mut stream, |event| {
-        matches!(event, AcpClientEvent::ElicitationRequested { .. })
+        matches!(event, AcpClientEvent::PermissionRequested { .. })
     })
     .await;
-    let mut open = asking.iter().filter_map(|event| match &event.event {
-        AcpClientEvent::PermissionRequested { request_id, .. }
-        | AcpClientEvent::ElicitationRequested { request_id, .. } => Some(*request_id),
-        _ => None,
-    });
-    let permission = open.next().expect("the permission was asked first");
-    let elicitation = open.next().expect("the elicitation was asked second");
-    assert_ne!(permission, elicitation);
+    let permission = asked(&asking);
 
     let snapshot = fixture.manager.snapshot(connection.connection_id).unwrap();
     assert_eq!(
         snapshot.attachments[0].pending_permission_ids,
         vec![permission]
     );
-    assert_eq!(
-        snapshot.attachments[0].pending_elicitation_ids,
-        vec![elicitation]
-    );
 
-    // The scenario reads the two answers before `session/cancel`, so a client
-    // that told the agent to stop while still holding a question would fail
-    // there rather than here.
+    // The scenario reads the answer before `session/cancel`, so a client that
+    // told the agent to stop while still holding a question would fail there
+    // rather than here.
     fixture
         .manager
         .cancel(connection.connection_id, session.session_id.clone())
@@ -582,12 +772,18 @@ async fn cancelling_a_turn_settles_every_question_it_was_waiting_on() {
             AcpClientEvent::PermissionSettled {
                 request_id,
                 outcome,
+                ..
             } => {
-                assert_eq!(*outcome, v1::RequestPermissionOutcome::Cancelled);
+                assert!(matches!(
+                    outcome,
+                    acp::RequestPermissionOutcome::Cancelled(_)
+                ));
                 Some(*request_id)
             }
-            AcpClientEvent::ElicitationSettled { request_id, action } => {
-                assert!(matches!(action, v1::ElicitationAction::Cancel));
+            AcpClientEvent::ElicitationSettled {
+                request_id, action, ..
+            } => {
+                assert!(matches!(action, acp::ElicitationAction::Cancel));
                 Some(*request_id)
             }
             _ => None,
@@ -595,8 +791,8 @@ async fn cancelling_a_turn_settles_every_question_it_was_waiting_on() {
         .collect();
     assert_eq!(
         settlements,
-        vec![permission, elicitation],
-        "the sweep answers in the order the agent asked"
+        vec![permission],
+        "the sweep answers the question once, and the withdrawal adds nothing"
     );
 
     let snapshot = fixture.manager.snapshot(connection.connection_id).unwrap();

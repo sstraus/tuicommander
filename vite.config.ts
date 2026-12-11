@@ -8,6 +8,7 @@ import { visualizer } from "rollup-plugin-visualizer";
 import purgecss from "vite-plugin-purgecss";
 import { Features } from "lightningcss";
 import { backendBuildIdentity } from "./scripts/backend-build-identity.mjs";
+import { acpHmr } from "./scripts/acp-hmr.mjs";
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
@@ -23,6 +24,8 @@ const ignoreNonFrontendFile = (path: string): boolean => {
   // Rust owns this grammar, but frontend imports must invalidate on edits too.
   const intentGrammar = "src-tauri/crates/tuic-terminal/src/intent_marker.json";
   if (file === intentGrammar || intentGrammar.startsWith(`${file}/`)) return false;
+  const submitProfile = "src-tauri/src/pty/agent_submit_profile.json";
+  if (file === submitProfile || submitProfile.startsWith(`${file}/`)) return false;
   if (file === "src" || file.startsWith("src/")) return false;
   if (file === "public" || file.startsWith("public/")) return false;
   if (!file.includes("/") && file.endsWith(".html")) return false;
@@ -100,6 +103,7 @@ export default defineConfig(async ({ command }) => ({
     // mode just type-checks twice — skip it. Speeds up make dev/preview/build.
     ...(command === "serve"
       ? [
+          acpHmr(),
           devServerIdentity(),
           themeSources(),
           checker({
@@ -154,6 +158,12 @@ export default defineConfig(async ({ command }) => ({
       "@codemirror/view",
       "@codemirror/language",
       "@codemirror/language-data",
+      // The lazy editor must not discover these after the WebView has loaded.
+      "@codemirror/autocomplete",
+      "@codemirror/commands",
+      "@codemirror/search",
+      "@replit/codemirror-css-color-picker",
+      "solid-codemirror",
     ],
   },
   build: {

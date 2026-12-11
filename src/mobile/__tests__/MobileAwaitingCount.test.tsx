@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { afterEach, expect, it, vi } from "vitest";
 import MobileApp from "../MobileApp";
 
@@ -12,7 +12,12 @@ vi.mock("../../transport", () => ({
 						session_id: `waiting-${index}`,
 						display_name: `Waiting agent ${index}`,
 						cwd: "/work/project",
-						state: { awaiting_input: true, agent_type: "claude", question_text: `Question ${index}?` },
+						state: {
+							activity: "question",
+							awaiting_input: true,
+							agent_type: "claude",
+							question_text: `Question ${index}?`,
+						},
 					})),
 					{ session_id: "idle", display_name: "Idle agent", cwd: "/work/project", state: { awaiting_input: false } },
 				]
@@ -29,16 +34,23 @@ vi.mock("../useVersionCheck", () => ({
 }));
 vi.mock("../../components/McpConfirmHost/McpConfirmHost", () => ({ McpConfirmHost: () => <div /> }));
 
-afterEach(cleanup);
+afterEach(async () => {
+	cleanup();
+	await vi.dynamicImportSettled();
+});
 
 // Catches: the header badge duplicates the AWAITING tile's total on the real mounted home.
 it("renders exactly one awaiting count for three waiting sessions on mobile home", async () => {
 	history.replaceState(null, "", "/mobile");
 	const view = render(() => <MobileApp />);
-	await waitFor(() => expect(view.getByText("Awaiting")).toBeTruthy());
+	await waitFor(() => expect(view.getByRole("button", { name: /^3\s*Awaiting$/ })).toBeTruthy());
 	expect(view.getAllByText("3", { exact: true })).toHaveLength(1);
 	expect(view.getByText("Working").parentElement?.textContent).toBe("0Working");
 	expect(view.getAllByText("Idle")[0].parentElement?.textContent).toBe("1Idle");
+	const triage = await view.findByRole("button", { name: "Needs you (3)" });
+	expect(triage.getAttribute("aria-expanded")).toBe("false");
+	expect(view.queryByRole("button", { name: /Waiting agent 0.*Question/ })).toBeNull();
+	await fireEvent.click(triage);
 	for (const name of ["Waiting agent 0", "Waiting agent 1", "Waiting agent 2"]) {
 		expect(view.getByRole("button", { name: new RegExp(`${name}.*Question`) })).toBeTruthy();
 	}

@@ -2,6 +2,7 @@ import { type Accessor, batch, type Setter } from "solid-js";
 import { invoke } from "../invoke";
 import { normalizeCombo } from "../keybindingDefaults";
 import { detachPanel, togglePanel } from "../panelRouter";
+import { agentsSection } from "../stores/agentsSection";
 import { appLogger } from "../stores/appLogger";
 import { branchSwitcherStore } from "../stores/branchSwitcher";
 import { commandPaletteStore } from "../stores/commandPalette";
@@ -102,11 +103,13 @@ export function useAppShortcutHandlers(options: AppShortcutHandlerOptions): Shor
 			if (id) navigateToTerminal(id);
 		},
 		jumpWaitingTerminal: () => {
-			const waiting = terminalsStore
-				.getIds()
-				.filter((id) => terminalsStore.get(id)?.awaitingInput != null && !terminalsStore.isDetached(id));
+			// Visit the agent rows from the same list as the pinned section.
+			const waiting = agentsSection
+				.overview()
+				.needsYou.flatMap((item) => (item.type === "agent" || item.type === "report" ? [item.row.agent.id] : []));
 			const next = nextWaitingTerminal(waiting, terminalsStore.state.activeId);
 			if (next) navigateToTerminal(next);
+			else if (agentsSection.overview().needsYou.length) agentsSection.reveal();
 		},
 		clearTerminal: terminalLifecycle.clearTerminal,
 		refreshTerminal: terminalLifecycle.refreshTerminal,
@@ -145,6 +148,8 @@ export function useAppShortcutHandlers(options: AppShortcutHandlerOptions): Shor
 		toggleFileBrowserPanel: uiStore.toggleFileBrowserPanel,
 		requestFileBrowserContentSearch: uiStore.requestFileBrowserContentSearch,
 		toggleOutlinePanel: uiStore.toggleOutlinePanel,
+		// Lazy: the Discussion store pulls in the Progress journal.
+		askSideQuestion: () => void import("../stores/discussion").then((m) => m.discussionStore.requestAsk()),
 		findInTerminal: () => {
 			const diffId = diffTabsStore.state.activeId;
 			if (diffId) {
@@ -233,6 +238,7 @@ export function useAppShortcutHandlers(options: AppShortcutHandlerOptions): Shor
 		},
 		toggleCommandOverview: mdTabsStore.addCommandOverview,
 		openTasks: mdTabsStore.addTasks,
+		openBrowser: () => mdTabsStore.addBrowser("", repositoriesStore.state.activeRepoPath ?? undefined),
 		toggleComposePanel: () => terminalsStore.getActive()?.ref?.toggleCompose(),
 		detachActivityDashboard: () => {
 			if (!isTauri()) return;

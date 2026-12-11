@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { invoke, subscribePty } = vi.hoisted(() => ({ invoke: vi.fn(), subscribePty: vi.fn() }));
 vi.mock("../../invoke", () => ({ invoke, listen: vi.fn(async () => () => {}) }));
-vi.mock("../../transport", () => ({ subscribePty }));
+vi.mock("../../transport", () => ({ subscribePty, subscribeEvents: vi.fn(async () => () => {}) }));
 vi.mock("../useMobileVoice", () => ({ useMobileVoice: () => ({ available: () => false }) }));
 vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() } }));
 

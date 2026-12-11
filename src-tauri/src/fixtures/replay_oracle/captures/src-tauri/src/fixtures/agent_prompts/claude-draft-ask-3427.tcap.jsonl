@@ -1,0 +1,27 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/claude-draft-ask-3427.tcap","agent":"claude","geometry":[37,132]}
+{"record":1,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":2,"event":{"type":"shell-state","state":"busy","agent_type":"claude"}}
+{"record":2,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":7,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":10,"event":{"type":"status-line","task_name":"Roosting","full_line":"· Roosting… (running UserPromptSubmit hook · 0s)","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":11,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":13,"event":{"type":"user-input","content":"","line":11,"_turn_epoch":0}}
+{"record":25,"event":{"type":"intent","text":"Running sleep then asking snack question","title":"Probe snack","_turn_epoch":0}}
+{"record":30,"event":{"type":"agent-block","action":"start","line":9,"_turn_epoch":0}}
+{"record":32,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":75,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":129,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":188,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":230,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":271,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":305,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":322,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":335,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":343,"event":{"type":"question","prompt_text":"","confident":true,"_turn_epoch":0}}
+{"record":343,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":348,"event":{"type":"protocol-question-cleared"}}
+{"record":348,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":348,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":349,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":352,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"ring_len":62711}

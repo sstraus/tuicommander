@@ -1,5 +1,6 @@
-import { type Component, createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { type Component, createEffect, createSignal, For, type JSX, onCleanup, Show } from "solid-js";
 import { registerModal } from "../../stores/modalStack";
+import { isOnActivatableControl } from "../../utils/enterKey";
 import d from "../shared/dialog.module.css";
 import { Button } from "../ui/Button";
 
@@ -8,6 +9,8 @@ export interface ConfirmDialogProps {
 	title: string;
 	message: string;
 	confirmLabel?: string;
+	confirmDisabled?: boolean;
+	children?: JSX.Element;
 	cancelLabel?: string;
 	/** Optional middle button (e.g. "Don't Save"). Rendered only when set. */
 	discardLabel?: string;
@@ -47,6 +50,7 @@ export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
 		props.onClose();
 	};
 	const confirm = () => {
+		if (props.confirmDisabled) return;
 		stopCountdown();
 		props.onConfirm();
 	};
@@ -78,7 +82,7 @@ export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
 		registerModal(close);
 
 		const handleKeydown = (e: KeyboardEvent) => {
-			if (e.key === "Enter") {
+			if (e.key === "Enter" && !isOnActivatableControl(e)) {
 				e.preventDefault();
 				// Enter activates the configured default button. Destructive dialogs
 				// point it at Cancel so an accidental Enter takes the safe path.
@@ -143,6 +147,11 @@ export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
 											<strong>{checklist().can_delete ? "Delete" : "Delete is off"}</strong>:{" "}
 											{checklist().delete_explanation}
 										</div>
+										<Show when={checklist().can_remove_keeping_branch}>
+											<div>
+												<strong>Remove, keep branch</strong>: {checklist().remove_explanation}
+											</div>
+										</Show>
 									</div>
 								</>
 							)}
@@ -160,6 +169,7 @@ export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
 								{props.message}
 							</p>
 						</Show>
+						{props.children}
 					</div>
 					<div class={d.actions}>
 						<Button class={d.cancelBtn} onClick={close}>
@@ -177,7 +187,7 @@ export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
 								{props.discardLabel}
 							</Button>
 						</Show>
-						<Button variant="primary" class={d.primaryBtn} onClick={confirm}>
+						<Button variant="primary" class={d.primaryBtn} disabled={props.confirmDisabled} onClick={confirm}>
 							{props.confirmLabel ?? "OK"}
 							{props.autoConfirmMs && remaining() !== null ? ` (${remaining()})` : ""}
 						</Button>

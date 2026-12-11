@@ -18,7 +18,6 @@ describe("reconcileTerminalOwnership", () => {
 	beforeEach(async () => {
 		vi.resetModules();
 		mockInvoke.mockReset().mockResolvedValue(undefined);
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		reconcile = (await import("../../stores/terminalOwnership")).reconcileTerminalOwnership;
 		reclaimParked = (await import("../../stores/terminalOwnership")).reclaimParkedTerminal;
 		repositoriesStore = (await import("../../stores/repositories")).repositoriesStore;
@@ -87,6 +86,25 @@ describe("reconcileTerminalOwnership", () => {
 
 			addRepoWithBranch("/Gits/gate-os", "trunk");
 			reconcile();
+
+			expect(terminalsStore.get(id)?.repoPath).toBe("/Gits/gate-os");
+			expect(globalWorkspaceStore.getScopeMembers(MANUAL_SCOPE)).not.toContain(id);
+		});
+	});
+
+	// Catches: unpromote addressing the ambient scope (a repo's auto-consolidated one)
+	// while the tab was parked in MANUAL_SCOPE, leaving a re-homed tab promoted there.
+	it("takes a re-homed terminal out of the manual Global Workspace while a repo scope is current", () => {
+		testInScope(() => {
+			addRepoWithBranch("/Gits/alpha", "main");
+			const id = terminalsStore.add(makeTerminal({ cwd: "/Gits/gate-os/src" }));
+			terminalsStore.setRepoPath(id, null);
+			globalWorkspaceStore.promote(id, MANUAL_SCOPE);
+			globalWorkspaceStore.setScope("/Gits/alpha");
+
+			addRepoWithBranch("/Gits/gate-os", "trunk");
+			reconcile();
+			globalWorkspaceStore.setScope(MANUAL_SCOPE);
 
 			expect(terminalsStore.get(id)?.repoPath).toBe("/Gits/gate-os");
 			expect(globalWorkspaceStore.getScopeMembers(MANUAL_SCOPE)).not.toContain(id);

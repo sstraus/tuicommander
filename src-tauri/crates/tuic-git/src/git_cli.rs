@@ -715,6 +715,8 @@ pub fn git_cmd(cwd: &Path) -> GitCmd {
     let mut cmd = Command::new(resolve_cli("git"));
     cmd.current_dir(cwd);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    // Callers match git's English messages ("not fully merged", "already exists"...).
+    cmd.env("LC_ALL", "C");
     cmd.env("PATH", enriched_path());
     // Git for Windows otherwise refuses valid deep worktree and ref paths.
     #[cfg(windows)]
@@ -821,6 +823,17 @@ pub fn build_conflict_assist_prompt(pr_number: i64, base: &str, files: &[String]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn git_cmd_pins_the_c_locale_so_message_matching_survives_a_translated_git() {
+        let cmd = git_cmd(Path::new("."));
+        let lc_all = cmd
+            .cmd
+            .get_envs()
+            .find(|(k, _)| *k == "LC_ALL")
+            .and_then(|(_, v)| v);
+        assert_eq!(lc_all, Some(std::ffi::OsStr::new("C")));
+    }
 
     /// Helper: create a temp dir with `git init`.
     fn setup_test_repo() -> (tempfile::TempDir, PathBuf) {

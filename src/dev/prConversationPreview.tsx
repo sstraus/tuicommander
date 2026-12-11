@@ -4,7 +4,7 @@ import { render } from "solid-js/web";
 import "../global.css";
 import "../styles.css";
 import { urlResolverRegistry } from "../components/CommandPalette/urlPaste";
-import { PrDetailPopover } from "../components/PrDetailPopover/PrDetailPopover";
+import { PrTab } from "../components/GitPanel/PrTab";
 import { TasksShell } from "../components/Tasks/TasksShell";
 import { Button } from "../components/ui/Button";
 import { createInMemoryWorkItemProvider } from "../plugins/testing/inMemoryWorkItemProvider";
@@ -92,7 +92,7 @@ provider.list = async (query, signal) => {
 	return page;
 };
 function Preview() {
-	const [popover, setPopover] = createSignal(true);
+	const [prTab, setPrTab] = createSignal(true);
 	const [loaded, setLoaded] = createSignal(true);
 	const [location, setLocation] = createSignal("No branch selected by Tasks yet");
 	let registration = workItemProviderRegistry.register(provider);
@@ -109,7 +109,7 @@ function Preview() {
 	return (
 		<div class="pr-conversation-fixture">
 			<header>
-				<Button onClick={() => setPopover(true)}>Show PR popover</Button>
+				<Button onClick={() => setPrTab(!prTab())}>Toggle PR tab</Button>
 				<Button
 					onClick={() => {
 						if (loaded()) registration.dispose();
@@ -123,10 +123,12 @@ function Preview() {
 			</header>
 			<main>
 				<TasksShell />
+				<Show when={prTab()}>
+					<aside class="pr-conversation-fixture-tab">
+						<PrTab repoPath={repoPath} fsRoot="/synthetic/worktree" />
+					</aside>
+				</Show>
 			</main>
-			<Show when={popover()}>
-				<PrDetailPopover repoPath={repoPath} branch={branch} anchor="top" onClose={() => setPopover(false)} />
-			</Show>
 		</div>
 	);
 }

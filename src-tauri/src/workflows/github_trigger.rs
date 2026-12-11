@@ -18,6 +18,8 @@ pub(crate) enum GithubAction {
     Reopened,
     Updated,
     Labeled,
+    /// A user started the run by hand; never a polled source event.
+    Manual,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -32,6 +34,8 @@ pub(crate) struct GithubSnapshot {
     pub labels: BTreeSet<String>,
     pub head: Option<String>,
     pub base: Option<String>,
+    /// A branch name is destination identity even when two refs share a commit.
+    pub base_ref: Option<String>,
     /// RFC3339 source update clock orders snapshots; it is not event identity.
     pub updated_at: String,
     /// Absent for polls: the author is not proof of who caused an update.
@@ -56,9 +60,11 @@ impl GithubSnapshot {
             return Err("invalid bounded GitHub snapshot".into());
         }
         if self.kind == GithubResource::PullRequest
-            && (!self.head.as_deref().is_some_and(sha) || !self.base.as_deref().is_some_and(sha))
+            && (!self.head.as_deref().is_some_and(sha)
+                || !self.base.as_deref().is_some_and(sha)
+                || self.base_ref.as_deref().is_none_or(str::is_empty))
         {
-            return Err("PR snapshot requires exact head/base SHAs".into());
+            return Err("PR snapshot requires exact head/base SHAs and destination ref".into());
         }
         Ok(())
     }
@@ -89,6 +95,7 @@ impl GithubSnapshot {
             ("actor", &self.actor),
             ("head", &self.head),
             ("base", &self.base),
+            ("base_ref", &self.base_ref),
         ] {
             if let Some(value) = value {
                 values.insert(name.into(), json!(value));
@@ -125,13 +132,16 @@ pub(crate) fn snapshot_schema(kind: GithubResource) -> ObjectSchema {
         "actor",
         "head",
         "base",
+        "base_ref",
         "title",
         "material_digest",
         "labels",
         "label",
     ]
     .into_iter()
-    .filter(|name| kind == GithubResource::PullRequest || !matches!(*name, "head" | "base"))
+    .filter(|name| {
+        kind == GithubResource::PullRequest || !matches!(*name, "head" | "base" | "base_ref")
+    })
     .map(|name| {
         (
             name.into(),

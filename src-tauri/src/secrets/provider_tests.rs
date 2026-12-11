@@ -142,17 +142,20 @@ async fn op_reference_reaches_only_the_spawned_child_env() {
     let _config = crate::config::set_config_dir_override(config.clone());
     let providers = op(5000);
 
-    let put = |item: &str| {
-        serde_json::json!({
-            "action": "put", "scope": "task-2914", "ttl": 60,
-            "references": [{"name": "API_TOKEN", "op": format!("op://v/i/{item}")}]
-        })
+    let put = |item: &str| provider::ReferencePut {
+        scope: "task-2914".into(),
+        ttl: 60,
+        references: vec![provider::ReferenceEntry {
+            name: "API_TOKEN".into(),
+            op: format!("op://v/i/{item}"),
+            account: None,
+        }],
     };
     // A failed resolve stores no scope and its reply names no value.
-    let failed = run::put_references(&state, &put("locked"), &providers).unwrap_err();
+    let failed = run::put_references(&state, put("locked"), &providers).unwrap_err();
     assert_eq!(failed, ProviderError::Locked.to_string());
     assert!(state.secrets.scope_environment("task-2914").is_err());
-    let stored = run::put_references(&state, &put("ok"), &providers).unwrap();
+    let stored = run::put_references(&state, put("ok"), &providers).unwrap();
     assert_eq!(
         stored,
         serde_json::json!({"names": ["API_TOKEN"], "status": "stored"})

@@ -1,5 +1,16 @@
 # Configuration
 
+## Local HTTP authentication
+
+Loopback HTTP connections (`127.0.0.1` and `::1`) need no credentials by default.
+Set `services.auth.require_local_auth` to `true` to require the existing token,
+session cookie or Basic Auth on local protected routes. The default is `false`,
+including when the field is absent from an existing configuration. The flag is
+read for each request after the updated backend has been loaded. Explicit
+credentials still use normal verification and retain their caller provenance.
+Non-loopback clients still require authentication. Host and Origin checks and
+endpoint-specific access rules are unchanged.
+
 ## Codex global hook trust
 
 The explicit global installer targets `CODEX_HOME/hooks.json` and its sibling
@@ -97,7 +108,9 @@ Manages all application configuration as JSON files in the platform config direc
 | Windows | `%APPDATA%/com.tuic.commander/` |
 
 Legacy paths `{platform_config}/tuicommander/`, `{platform_config}/tui-commander/`
-and `~/.tuicommander/` are auto-migrated on first launch.
+and `~/.tuicommander/` are auto-migrated on first launch. Migration publishes
+`config.json` last, so an incomplete copy falls back to the legacy directory and
+can be retried on the next launch.
 
 `tuic-remote --instance <id>` selects an isolated named namespace at process
 bootstrap. Named files live below the platform path above at
@@ -364,7 +377,7 @@ loaded snapshot and edited config; the queue keeps writes within one WebView in
 order.
 
 **Ordinary saves merge under the cross-process lock; they do not replace the
-document.** IPC `save_config`/`save_app_config`, `PUT /config`, and MCP `config`
+document.** IPC `save_config`, `PUT /config`, and MCP `config`
 with `action: "save"` require `{ "base": <loaded AppConfig>, "config": <edited
 AppConfig> }`. The backend computes that client's changes before taking the
 file lock. `commit_config_save` locks `config.json`, reloads and hydrates the
@@ -380,7 +393,9 @@ while the already-bound listener kept serving, surfacing only at the next boot.
 All three writers also share `server_settings_changed` and rebind the listener
 through `restart_after_server_settings_change` when `services.server.{enabled,port,
 ipv6_enabled}` or `services.auth.{username,password_hash}` move, so the running
-process can never serve a configuration the disk disagrees with.
+process can never serve a configuration the disk disagrees with. Once the HTTP
+save is dispatched, the same blocking worker owns both the commit and its runtime
+effects. A request timeout does not imply the save was rolled back.
 
 `commit_config_change` itself bumps `relay.config_revision` after every write.
 `relay_client::supervise` — spawned at boot whether or not the relay is enabled —
@@ -460,10 +475,12 @@ cleartext copy does not survive on disk.
 | `prevent_sleep_when_busy` | `bool` | `false` | Prevent idle system sleep while backend-owned agent work remains live |
 | `suggest_followups` | `bool` | `true` | Show `suggest:` follow-up actions |
 | `issue_filter` | `Option<String>` | `"assigned"` | GitHub Issues filter: "assigned", "created", "mentioned", "all", "disabled" |
-| `experimental_features_enabled` | `bool` | `false` | Opts in to the AI Chat panel shell and SSH Tunnels. It has no sub-flags: `ai_chat_enabled`, `ai_triage_enabled` and `ai_watchers_enabled` went with the embedded AI engine (#784-0aec). A `config.json` written before that upgrade still carries them and still loads — `AppConfig` has no `deny_unknown_fields`, and `a_config_written_before_the_ai_engine_was_deleted_still_loads` holds that open |
-| `auto_show_pr_popover` | `bool` | `true` | Auto-show PR popover when switching to a branch with a PR |
+| `experimental_features_enabled` | `bool` | `false` | Opts in to SSH Tunnels. AI Chat is available without this switch. It has no sub-flags: `ai_chat_enabled`, `ai_triage_enabled` and `ai_watchers_enabled` went with the embedded AI engine (#784-0aec). A `config.json` written before that upgrade still carries them and still loads — `AppConfig` has no `deny_unknown_fields`, and `a_config_written_before_the_ai_engine_was_deleted_still_loads` holds that open |
+| `auto_show_pr_popover` | `bool` | `true` | Open the git panel PR tab once when switching to a branch with an open PR |
 | `update_channel` | `String` | `"stable"` (`"beta"` in beta builds) | Update channel: "stable", "beta" or "nightly"; legacy stable choices migrate once on beta builds |
 | `inline_blame_enabled` | `bool` | `true` | Show GitLens-style inline git blame on the code editor's active line |
+| `github_pr_event_streams` | `bool` | `false` | Use native GitHub.com PR event streams after GitHub grants preview access. The poller applies changes on its next pass. |
+| `github_use_gh_cli` | `bool` | `true` | Use the gh CLI login (`gh auth token --hostname github.com`) as a github.com token source after `GH_TOKEN`/`GITHUB_TOKEN` and before OAuth |
 | `show_block_timestamps` | `bool` | `true` | Label each command block with its elapsed time while Ctrl+Cmd is held. Frontend-gated (painted by the renderer); stored here for persistence |
 | `show_scrollbar_marks` | `bool` | `true` | Draw command-block marks on the terminal scrollbar. Frontend-gated, toggled from Settings > Terminal |
 | `block_folding_enabled` | `bool` | `true` | Let the `block-fold-toggle` shortcut collapse a command block's output. Frontend-gated. Blocks already folded stay folded when this is off |
@@ -505,16 +522,26 @@ This explains why the idle assertion did not protect that DarkWake interval;
 it does not prove a macOS assertion defect, nor guarantee protection against
 explicit sleep, lid closure or critical power events. The native keepawake
 assertion types are unchanged by this fix.
- Hidden-idle
-backend work can therefore use more energy than an App-Napped process. See the
-[controlled replay and its limits](../../scripts/stall-workload/OCCLUDED-RESULTS.md).
+Background work while the window is hidden can use more energy than when App Nap is active.
 
 Content-index repository events share a 60-second cooldown after a build, an
 incremental update, or a completed unchanged-content validation. A no-op validation
 does not rebuild the search corpus. Snapshot restoration still reconciles disk
 state before publication.
 
-**Commands:** `load_app_config()`, `save_app_config(base, config)`
+A linked worktree does not get its own full content index. The main checkout is
+indexed once; the worktree holds an overlay of only the files whose content can
+differ from what the main index read: `git diff --name-only <main HEAD>` and
+untracked files in the worktree, plus the main checkout's own uncommitted and
+untracked files. Deleted files hide the main index's copy. A query scores both as
+one BM25 corpus with the main index's average document length. Overlays count
+only their own bytes against `index_memory_budget_mb`; evicting or releasing a
+main index also drops its worktrees' overlays. Overlays write no snapshot, and a
+full snapshot left from before for that worktree is deleted. A rebuild of the main
+index refreshes the overlays that depend on it without the cooldown. Details:
+`src-tauri/src/content_index/overlay.rs`.
+
+**Commands:** `load_config()`, `save_config(base, config)`
 
 Settings windows compare their current preferences with their own last successful
 local snapshot before building this pair. Only locally changed fields are applied
@@ -577,7 +604,7 @@ Each target uses the format its tool reads:
 | VS Code | `<user dir>/mcp.json` | JSON `servers` |
 | Zed | `~/.config/zed/settings.json` | JSON `context_servers` |
 | Amp | `~/.config/amp/settings.json` | JSON `amp.mcpServers` |
-| Gemini CLI | `~/.gemini/settings.json` | JSON `mcpServers` |
+| Antigravity CLI | `~/.gemini/config/mcp_config.json` | JSON `mcpServers` |
 | Droid | `~/.factory/mcp.json` | JSON `mcpServers` |
 | opencode | `~/.config/opencode/opencode.json[c]` | JSON `mcp`, `{type:"local", command:[…]}` |
 | Codex | `$CODEX_HOME/config.toml` or `~/.codex/config.toml` | TOML `[mcp_servers]` + `env_vars` allowlist |
@@ -622,9 +649,9 @@ which only the launch pass consults: Settings → Agents installs on demand
 through `ensure_spec_entry` directly, because pressing Install states that the
 target is there — that is an explicit request, not a guess.
 
-**Shared settings files need an explicit install.** Zed, Amp and Gemini keep
+**Shared settings files need an explicit install.** Zed and Amp keep
 their MCP server list inside the `settings.json` that also holds every other
-user preference, not a dedicated `mcp.json`. Those three carry
+user preference, not a dedicated `mcp.json`. Those two carry
 `shared_settings_file: true` and the launch pass never creates or edits them:
 TUICommander being on the machine is not consent to rewrite the user's editor
 configuration. Settings → Agents installs them on request, and once installed
@@ -765,6 +792,7 @@ Rust-generated settings catalogue. Explicit saved widths are not migrated.
 | `detached_panels` | `HashMap<String, String>` | `{}` | Panel id to detached window label |
 | `tasks_view_preferences` | `HashMap<String, String>` | `{}` | JSON-encoded Tasks source per repository and view/query intent per repository/provider/account; saved sort fallback, no result pages |
 | `github_section_collapsed` | `HashMap<String, bool>` | `{}` | Collapsed GitHub sections (`my-prs`, `prs`, `issues`); absent key means the section's own default |
+| `split_widths` | `HashMap<String, u32>` | `{}` | Width in px of resizable list/detail splits (`tasks-detail`, `stories-detail`, `workflow-inspector`); absent key means the split's default |
 
 The eight `*_panel_visible` flags for markdown, file browser, git, outline,
 references, AI chat, AI triage and notes are **mutually exclusive** — the
@@ -904,15 +932,21 @@ once, and each keeps its own `before` baseline. Until this event existed, a save
 told the other clients nothing: their baseline stayed stale until a conflict
 taught them otherwise, which is late — by then the two documents have already
 diverged. Both save paths (`save_repositories` over IPC, `PUT
-/config/repositories` over HTTP) now call `AppState::notify_repositories_changed()`,
-which dual-emits the payload-free `repositories-changed` event to the desktop
-window and onto the `/events` SSE bus.
+/config/repositories` over HTTP) call `save_and_announce_repositories`, and every
+writer of the document calls `AppState::notify_repositories_changed()`. It takes
+one settings generation, dual-emits `repositories-changed {generation}` to the
+desktop window and onto the `/events` SSE bus, publishes the
+`repositories_registration` `settings-changed` notice with the same generation,
+and returns it. Both save paths reply `{ "generation": <n> | null }`
+(`RepositorySaveReply`; `null` when nothing changed), so the writer recognises
+the echo of its own save and skips the read.
 
 It fires **only when the document actually moved**:
 `save_repositories_request` returns `Ok(true)` for a write and `Ok(false)` for a
-delta already applied, so a no-op save does not wake every client. The payload is
-empty by design — a receiver only needs "disk moved, re-read it", and shipping
-the document would copy the whole repository set to everyone on every save.
+delta already applied, so a no-op save does not wake every client. The payload
+holds only the generation by design — a receiver only needs "disk moved, re-read
+it", and shipping the document would copy the whole repository set to everyone on
+every save.
 
 On the receiving side `repositoriesStore` re-reads `repositories.json` and adopts
 a key **only when it has no unsaved intent for it** — when its live value still
@@ -1060,6 +1094,10 @@ struct PromptEntry {
 
 **Commands:** `load_notes()`, `save_notes(base, config)`. Planner `add_idea`, `list_ideas`, and `update_idea` use the same `ConfigFile` strict locked writer. UI saves remove only ids present in their baseline and merge only changed fields of existing records; concurrent additions survive and deleted records are not resurrected. Other top-level fields retain merge-patch semantics. Invalid JSON fails rather than becoming an empty snapshot. Planner additions retain a `source` string and use the owning repository's registered UI key as `repoPath`. Ideas reads and project mutations resolve filesystem-equivalent canonical paths, Windows extended/portable spellings and symlink aliases to that key. `load_notes` normalizes existing row paths in its response without rewriting the file. Paths with no matching registration remain unchanged; global Ideas stay global. Progress and story database project keys do not change. Successful mutation routes dual-emit `ideas-changed`; frontend reloads wait for queued local writes and never save a reload.
 
+### Scratchpad (`scratchpad.md`)
+
+**Type:** plain Markdown, user text. One file shared by every repository. `get_scratchpad_path()` / `GET /config/scratchpad-path` returns its path and creates it empty when missing; the editor tab reads and writes it with the external-file commands. Retention: keep (user data, one file of user-controlled size).
+
 ### Keybindings (`keybindings.json`)
 
 **Wire type:** array of typed `{action: string, key: string | null}` records. Null or an empty key disables an action. Rust validates unique bounded action IDs, bounded keys and modifier syntax. Any stable action string can round-trip, including unloaded plugin actions. Built-in action inventory is checked against `keybindingDefaults.ts`; dynamic choices explicitly report unavailable because plugin actions are frontend-registered and will bind in Step 9 UI parity.
@@ -1080,7 +1118,7 @@ The `ego` entry supports optional `ego_mode` (`plan|default|edits|auto|yolo`) an
 
 `agents.json` stores `launch_instructions: string` as user additions at global and agent level. The composer emits enabled modules, global additions, then agent additions. Empty additions add nothing. `launch_modules` maps stable module IDs (`markers`, `working_with_user`, `waiting`, `git_worktree`, `process_safety`, `children`) to booleans; missing means enabled. Effective flags are global AND per-agent. `launch_instructions_disabled` suppresses modules and additions at either scope. `launch_additions_migrated` records the one-time conversion of legacy replacements: exact marker-default copies are removed, real custom text is retained, and empty replacements become explicit off. Migration runs inside the existing agents-file update lock. Root and child launch files are separate; only child files contain Children. See the user guide, "Launch Instructions". When mdkb is on PATH or in a known install directory (stat-only check, cached per process, reset by `write_files` and by `install_mdkb`/`uninstall_mdkb`), `launch_instructions::MDKB_RULE` is emitted after the modules and before additions.
 
-On Unix, the shared PATH shim consumes `TUIC_CLAUDE_SETTINGS` and adds Claude hook settings before instruction injection. Named commands, `env` prefixes and script wrappers use the same path; absolute-path manual commands bypass it. The variable is removed before agent exec so tool subprocesses do not inherit the implicit hook policy. Explicit settings, bare mode and administrative commands keep precedence.
+On Unix, the shared PATH shim consumes `TUIC_CLAUDE_SETTINGS` and adds Claude hook settings before instruction injection. In a TUIC shell the variable holds one inline settings document: the hooks (when status signals are on) plus `permissions.additionalDirectories` with the session's `attachments/pty-<id>` folder, never `--add-dir` (#3432-19c9). Named commands, `env` prefixes and script wrappers use the same path; absolute-path manual commands bypass it. The variable is removed before agent exec so tool subprocesses do not inherit the implicit hook policy. Explicit settings, bare mode and administrative commands keep precedence.
 
 Each agent entry may contain `native_status_signals: boolean`. For Claude and Codex, an absent value means `true`; `false` disables launch argument injection. `hook_instrumentation` controls only explicit global installation and remains off when absent.
 
@@ -1090,7 +1128,9 @@ Claude, Codex and ego entries may contain `skip_trust_dialog: boolean`. An absen
 
 **Type:** `AgentsConfig`
 
-Per-agent run configurations (custom commands, arguments, model, environment variables).
+Per-agent run configurations store custom commands, arguments, model, environment variables, and optional `when_to_use` text that describes when to select the profile. An older file does not need this field. A profile with no note is saved without the key.
+
+A revision-checked `patch` to the machine `agents` store can `create` the first record at `/agents/<known-agent>/run_configs`. The host initializes missing agent settings in the same transaction; unknown agent types are not initialized.
 
 Loading `agents.json` performs a locked, one-time Codex migration. A missing
 Codex configuration gains an explicit default; an existing direct Codex default
@@ -1108,6 +1148,7 @@ struct AgentRunConfig {
     command: String,
     args: Vec<String>,
     model: Option<String>, // MCP spawn default; the spawn parameter overrides it
+    when_to_use: Option<String>, // optional note for profile discovery
     env: HashMap<String, String>,
     is_default: bool,
 }
@@ -1125,7 +1166,11 @@ struct AgentsConfig {
 }
 ```
 
-**Commands:** `load_agents_config()`, `save_agents_config(base, config)`
+**Commands:** `load_agents_config()`, `save_agents_config(base, config)`,
+`list_agent_run_configs()`
+
+Discovery reads saved profiles and returns the five fields documented by
+[the run config endpoint](../api/http-api.md#list-agent-run-configurations).
 
 The optional `model` field adds `--model <value>` when MCP `agent spawn`
 selects the run config. A model passed on the spawn call overrides it. Existing
@@ -1358,12 +1403,34 @@ also removes the `progress` tool from every agent's tool list; a per-agent off
 answers `progress_tracking_disabled` instead, because the tool index is built
 once and has no session context.
 
-## Native Story Storage (`stories.sqlite3`)
+## Database retention (`retention`)
+
+Days each store keeps a closed or dead record or file; `0` keeps it forever. Open
+records are never deleted. Applied by the cleanup job at startup and every 24
+hours; a change takes effect at the next run. Rules and the table inventory:
+[Persistence](persistence.md).
+
+| Key | Default | Deletes |
+|---|---|---|
+| `retention.progress_days` | 30 | Progress entries, except a blocked entry still newest on its terminal |
+| `retention.automation_run_days` | 90 | Finished automation runs and their deliveries |
+| `retention.mail_days` | 14 | All peer mail of a recipient with no new mail and nothing unacknowledged |
+| `retention.tunnel_audit_days` | 30 | Tunnel audit events |
+| `retention.mcp_usage_days` | 90 | Daily MCP usage rows |
+| `retention.launch_days` | 30 | Managed launch records in stage `created` or `blocked` |
+| `retention.work_item_visit_days` | 90 | Last visits of issue and PR panels (the "new comments" mark) |
+| `retention.timeline_days` | 30 | Bell timeline rows (agent completions, git, PR and plugin events), closed terminals included |
+| `retention.instance_days` | 3 | `instances/*` config directories no running process holds |
+| `retention.session_file_days` | 30 | `agent-capabilities/` and `bg-wakes/` files of sessions no longer live or suspended |
+| `retention.capture_days` | 14 | `captures/` PTY captures and frame workload recordings |
+| `retention.bridge_revision_days` | 7 | `mcp-bridge/` revisions other than the current one |
+
+## Native Story Storage (`tuic.sqlite3`)
 
 **Module:** `src-tauri/src/stories/` (`model.rs`, `store.rs`, `store/records.rs`,
 `store/transitions.rs`)
 
-Native plans and stories use `<config dir>/stories.sqlite3` on the machine that
+Native plans and stories use `<config dir>/tuic.sqlite3` on the machine that
 owns the project. The plan row links a project path to a source document; its
 prose remains in that document. Story rows contain criteria, checked state,
 dependencies, priority, origin, declared file scope, status, revision and an
@@ -1371,9 +1438,8 @@ optional manual session claim. No story database files are written to a
 repository, and there is no import or export path.
 
 Each story action opens one SQLite connection in WAL mode with a five-second busy
-timeout and reuses it for the action's reads and transaction. Schema setup runs
-once at open. New databases are created at SQLite `PRAGMA user_version = 1`.
-Version 0 is upgraded in place because its schema is compatible with version 1;
+timeout and reuses it for the action's reads and transaction. The schema is part
+of the shared `tuic.sqlite3` migration list (see [Persistence](persistence.md));
 a database with a newer version is rejected rather than opened with an unknown
 schema. Mutations use an immediate transaction and an expected story revision.
 Dependency cycles, cross-plan dependencies and concurrent claims are rejected.
@@ -1382,11 +1448,11 @@ stored story statuses rather than stored separately or decoded a second time
 after a story list. A manual claim is released when its
 terminal closes.
 
-## Workflow Definition Storage (`workflows.sqlite3`)
+## Workflow Definition Storage (`tuic.sqlite3`)
 
 **Module:** `src-tauri/src/workflows/` (`definition.rs`, `store.rs`, `api.rs`)
 
-Project-scoped workflow drafts and immutable published revisions use `<config dir>/workflows.sqlite3` on the owning machine. Draft edits use an expected revision. Publication validates graph structure and pinned story-template references in an immediate SQLite transaction. The two built-in templates are seeded atomically once per project. This database holds definitions only; run events and attempts belong to the workflow runtime.
+Project-scoped workflow drafts and immutable published revisions use `<config dir>/tuic.sqlite3` on the owning machine. Draft edits use an expected revision. Publication validates graph structure and pinned story-template references in an immediate SQLite transaction. The two built-in templates are seeded atomically once per project. This database holds definitions only; run events and attempts belong to the workflow runtime.
 
 ## Workflow Run Storage (`workflow_runs.sqlite3`)
 
@@ -1443,9 +1509,7 @@ array on the target only when moving a saved caller record.
 ## Automation Definitions
 
 The Rust definition store (`automations/definitions.rs`) uses the selected
-instance's `automations.json`. This is the storage foundation for the
-[Automations scheduler plan](../../plans/automations-scheduler.md); scheduler
-execution and public commands are not available in this step.
+instance's `automations.json`. See [Automations](../user-guide/automations.md) for scheduling and execution.
 
 The version-1 document contains `version`, `max_concurrent_runs` (default `2`)
 and a `definitions` array (default empty). Missing files return these defaults
@@ -1623,6 +1687,9 @@ with unavailable status in builds without native dictation.
 The checked-in `src/generated/settingsCatalogue.ts` is generated by the
 `settings::catalogue::tests::generated_typescript_matches_native_catalogue` test with
 `TUIC_UPDATE_SETTINGS_CATALOGUE=1`. Without that variable, the test rejects drift.
+The same test writes and checks `src/generated/settingStoreDefaults.ts`: the numeric
+defaults that `src/stores/settings.ts` reads at startup. The store imports that file and
+not the catalogue, because the store is in the initial load graph of the mobile page.
 MCP settings, IPC settings_action and POST /settings/action share these definitions
 and typed owner services. Existing UI-specific configuration routes remain available.
 
@@ -1815,13 +1882,22 @@ An observer that attaches after SIGSTOP wakes the terminal immediately.
 Show restores the desktop visibility flags and wakes only terminals that become
 visible; it does not resume every inactive tab.
 
+### AI Chat MCP transport
+
+AI Chat sessions get `tuicommander` over MCP-over-ACP (ego 0.4.25 and later) or
+over stdio through the installed `tuic-bridge`; no listener is started. The
+`ai_chat_mcp_http` key of story 3236-3918 was removed (Boss decision 2026-12-05,
+story 3341-0099). A `config.json` that still contains it, true or false, loads
+without error, the key is dropped at the next save, and a file that had it `true`
+logs one line saying what serves AI Chat now.
+
 ### MCP work-item writes
 
 `mcp_work_item_writes` in `config.json` defaults to `false`, including when the field is absent in an older file. It permits only the `repo work_item_act` comment and transition operations. Reads need no opt-in. Use the existing configuration save surface to apply it live, or edit the file with the app stopped and restart. Supplying a flag in a work-item request cannot enable writes.
 
 `mcp_call_audit_enabled` in `config.json` gates recording and display of the MCP call audit. Default `true` when built with debug assertions, `false` otherwise, including when the field is absent from an older file. Live: no restart.
 
-`mcp_usage_rollup_enabled` in `config.json` gates the persistent daily MCP usage counts (#2808-5998). Default `true` in every build, including when the field is absent. Live: no restart. Data: `mcp_usage.sqlite3`, 90 days.
+`mcp_usage_rollup_enabled` in `config.json` gates the persistent daily MCP usage counts (#2808-5998). Default `true` in every build, including when the field is absent. Live: no restart. Data: `tuic.sqlite3`, `retention.mcp_usage_days` (90).
 
 ### Background tray and menu-bar icon
 
@@ -1941,7 +2017,7 @@ Legacy desktop and HTTP save adapters for notifications, preferences, repository
 
 ### Managed launch journal
 
-`managed-launches.sqlite` in the app data directory retains managed launch identities and request digests. It does not store prompt or environment bodies. Records remain as idempotency tombstones across process restarts; they do not imply the PTY survived. Use the same `launch_id` to inspect an old launch, never a new key to retry an uncertain creation.
+The `launches` table of `tuic.sqlite3` in the app data directory retains managed launch identities and request digests. It does not store prompt or environment bodies. Records remain as idempotency tombstones across process restarts until `retention.launch_days` after they reach `created` or `blocked`; they do not imply the PTY survived. Use the same `launch_id` to inspect an old launch, never a new key to retry an uncertain creation.
 ## Catalogue-backed Settings controls
 
 Native Settings controls carry stable catalogue IDs. `settingsCatalogue.ts` is generated by the Rust catalogue test, not edited by hand. Shared selects consume Rust enum values; descriptor keys supply label/help lookup. The All settings inspector uses `settings_action` with explicit target, concrete JSON pointer and owner CAS revision. Each edit is one field, not a cross-store save. String arrays use typed rows; credentials and structured records retain domain workflows.
@@ -2019,11 +2095,10 @@ Settings → Agents → Idle agent hibernation (Expert Mode) includes **Close ab
 
 ### Native story ingest ledger
 
-Schema v6 of `stories.sqlite3` adds `story_ingest`, beside the app configuration,
-not in a project. SQLite triggers update an independent revision, update time
-and deletion tombstone in the same transaction as each story write or appended
-note. Migration seeds existing stories and notes without changing their subject
-revisions or documents. Post-commit wakes and a 30-second reconnect sweep feed
+`tuic.sqlite3` holds `story_ingest`, beside the app configuration, not in a
+project. SQLite triggers update an independent revision, update time and
+deletion tombstone in the same transaction as each story write or appended
+note. Post-commit wakes and a 30-second reconnect sweep feed
 mdkb's `external.list`, `external.upsert` and `external.delete` methods through
 `mdkb_client.rs`. Only IDs in this instance's ledger are owned. The projection
 is optional and read-only; neither RPC failures nor daemon absence roll back
@@ -2050,26 +2125,19 @@ The agent silence rule (every agent session; parent mail and nudge for managed P
 
 A project without Wiz markers reports **Plans and stories are stored in
 TUICommander. Create a plan to begin.** This text names no internal tool. For a marked
-project, automatic detection retains native while native plans are open or pinned
-native executions are active. The header explains **Native retained while …**;
-this is not fallback after a failed Wiz connector. Expand backend details to choose
-**Use TUIC native** or **Use automatic selection**. Explicit Wiz cannot replace
-open native work, and selection changes cannot interrupt active executions.
+project, automatic detection selects Wiz even when native plans are unfinished.
+Expand backend details to choose **Use TUIC native** for retained native records
+or **Use automatic selection** to return to the connector.
 Registry scopes resolve local > project > user for the canonical owning project;
 remove duplicate winning-scope installations in the plugin manager if requested.
 Approval binds the displayed installation and entry/version identity. Dependencies
 are not fingerprinted. A changed entry/version between display and click requires
-refresh and a new approval. Active runs pin backend provenance in their existing
-snapshot: adapter identity, canonical approved installation and entry, and the
-approved entry/version generation. The Node runtime path is not part of this
-persistent identity, so a runtime path upgrade alone does not change the backend.
+refresh and a new approval. The Node runtime path is not part of the approval
+identity, so a runtime path upgrade alone does not require new approval.
 Runtime trust checks still reject repository-owned Node executables; the process
 cache restarts when its command or runtime changes.
 
-Active story runs admitted before pins existed resolve by the pre-pin rule: a
-legacy command binding, otherwise native. Overrides cannot be written while a run
-is active, so the current settings still answer it; an unpinned run on a project
-that has a backend override fails closed. Explicit cancellation remains available
-without reading the story backend. TUIC never cancels, restarts or reassigns runs
-automatically. No native or external records are migrated. Discovery overhead has
-not been measured; no cross-call discovery cache is used.
+Do not change backends during an active or paused workflow run. The current neutral
+engine does not pin story backend identity; use the explicit native override before
+continuing an existing native run. No native or external records are migrated.
+Discovery overhead has not been measured; no cross-call discovery cache is used.

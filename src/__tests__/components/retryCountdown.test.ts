@@ -54,6 +54,25 @@ describe("retry countdown lifecycle", () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
+	// Catches: the countdown depending on the exact wording of the provider text.
+	it("counts down from attempt, limit and delay when the provider text is worded differently", () => {
+		const text = mount();
+		feed({
+			kind: "sessionUpdate",
+			update: {
+				...recordedRetry,
+				_meta: {
+					"it.straus.ego/providerRetry": {
+						...recordedRetry._meta["it.straus.ego/providerRetry"],
+						text: "waiting a bit",
+					},
+				},
+			} as AcpSessionUpdate,
+		});
+		vi.advanceTimersByTime(2000);
+		expect(text()).toMatch(/retrying in 10s \(attempt 1\/6\)$/);
+	});
+
 	// Catches: a presentation timer surviving recovery, terminal failure, settlement or panel disposal.
 	it.each(["recovery", "failure", "settlement", "unmount"])("stops the one timer on %s", (ending) => {
 		const text = mount();
@@ -65,7 +84,7 @@ describe("retry countdown lifecycle", () => {
 				kind: "sessionUpdate",
 				update: {
 					sessionUpdate: "session_info_update",
-					_meta: { ego: { providerRetry: null } },
+					_meta: { "it.straus.ego/providerRetry": null },
 				} as AcpSessionUpdate,
 			});
 		else if (ending === "failure") feed({ kind: "turnFailed", message: "Final provider error", state: "idle" });
@@ -84,10 +103,12 @@ describe("retry countdown lifecycle", () => {
 				kind: "sessionUpdate",
 				update: {
 					...recordedRetry,
-					_meta: { ego: { providerRetry: { ...recordedRetry._meta.ego.providerRetry, delayMs } } },
+					_meta: {
+						"it.straus.ego/providerRetry": { ...recordedRetry._meta["it.straus.ego/providerRetry"], delayMs },
+					},
 				} as AcpSessionUpdate,
 			});
-			expect(text()).toBe(recordedRetry._meta.ego.providerRetry.text);
+			expect(text()).toBe(recordedRetry._meta["it.straus.ego/providerRetry"].text);
 			expect(vi.getTimerCount()).toBe(0);
 		},
 	);

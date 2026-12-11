@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { agentsSection } from "../../stores/agentsSection";
 import "../mocks/tauri";
 
 const {
@@ -9,6 +10,7 @@ const {
 	mockGetOrderedRepos,
 	mockReorderRepo,
 	mockTerminalsGet,
+	mockFamilyIds,
 	mockGetSubAgentTag,
 	mockGetCheckSummary,
 	mockGetPrStatus,
@@ -32,6 +34,7 @@ const {
 	mockGetOrderedRepos: vi.fn<() => unknown[]>(() => []),
 	mockReorderRepo: vi.fn(),
 	mockTerminalsGet: vi.fn<(id: string) => unknown>(() => null),
+	mockFamilyIds: vi.fn<() => string[]>(() => []),
 	mockGetSubAgentTag: vi.fn<(id: string) => string | null>(() => null),
 	mockGetCheckSummary: vi.fn<() => unknown>(() => null),
 	mockGetPrStatus: vi.fn<(...args: unknown[]) => unknown>(() => null),
@@ -65,6 +68,8 @@ vi.mock("../../stores/repositories", () => ({
 			staleTempCandidates: [] as Array<{ path: string; displayName: string }>,
 		},
 		getActive: mockGetActive,
+		getRevision: () => 0,
+		workspaceIdOnBranch: vi.fn(() => null),
 		getOrderedRepos: mockGetOrderedRepos,
 		reorderRepo: mockReorderRepo,
 		toggleExpanded: mockToggleExpanded,
@@ -100,15 +105,27 @@ vi.mock("../../stores/repoSettings", () => ({
 	},
 }));
 
-vi.mock("../../stores/terminals", () => ({
-	terminalsStore: {
-		get: mockTerminalsGet,
-		getSubAgentTag: mockGetSubAgentTag,
-		isBusy: vi.fn(() => false),
-		onRemove: vi.fn(() => () => {}),
-		state: { activeId: null as string | null },
-	},
-}));
+vi.mock("../../stores/terminals", async () => {
+	const { buildTerminalFamily } = await import("../../utils/terminalFamily");
+	return {
+		registerBlockFoldingGate: vi.fn(),
+		terminalsStore: {
+			getIds: vi.fn(() => []),
+			get: mockTerminalsGet,
+			family: () =>
+				buildTerminalFamily(
+					mockFamilyIds().flatMap((id) => {
+						const terminal = mockTerminalsGet(id) as Parameters<typeof buildTerminalFamily>[0][number] | null;
+						return terminal ? [terminal] : [];
+					}),
+				),
+			getSubAgentTag: mockGetSubAgentTag,
+			isBusy: vi.fn(() => false),
+			onRemove: vi.fn(() => () => {}),
+			state: { activeId: null as string | null },
+		},
+	};
+});
 
 vi.mock("../../utils/navigateToTerminal", () => ({
 	navigateToTerminal: mockNavigateToTerminal,
@@ -135,13 +152,6 @@ vi.mock("../../stores/userActivity", () => ({
 	userActivityStore: {
 		lastActivityAt: mockLastActivityAt,
 	},
-}));
-
-// Mock PrDetailPopover to avoid cascading store dependencies
-vi.mock("../../components/PrDetailPopover/PrDetailPopover", () => ({
-	PrDetailPopover: (props: { repoPath: string; branch: string; onClose: () => void }) => (
-		<div data-testid="pr-detail-popover" data-branch={props.branch} data-repo={props.repoPath} />
-	),
 }));
 
 import { _resetMergedActivityAccum } from "../../components/Sidebar/RepoSection";
@@ -233,11 +243,14 @@ describe("rich agent rows: nesting and clicks (critic r5)", () => {
 		_resetMergedActivityAccum();
 	});
 	afterEach(() => {
+		agentsSection._testStopTracking();
+		mockFamilyIds.mockReturnValue([]);
 		settingsStore.setTabTreeEnabled(false);
 		progressStore.resetForTests();
 	});
 
 	const withTerms = (terms: ReturnType<typeof term>[]) => {
+		mockFamilyIds.mockReturnValue(terms.map((term) => term.id));
 		mockTerminalsGet.mockImplementation((id: string) => terms.find((x) => x.id === id) ?? null);
 		setRepos({
 			"/r": makeRepo({

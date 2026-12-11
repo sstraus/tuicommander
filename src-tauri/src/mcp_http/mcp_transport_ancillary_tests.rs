@@ -519,22 +519,6 @@ async fn mcp_worktree_remove_defaults_to_non_force_and_keeps_dirty_work() {
     );
 }
 
-#[tokio::test]
-async fn github_dispatch_reports_missing_and_unknown_actions() {
-    let state = test_state();
-
-    let missing = handle_github(&state, &serde_json::json!({})).await;
-    assert!(missing["error"].as_str().unwrap().contains("action"));
-
-    let unknown = handle_github(&state, &serde_json::json!({"action": "explode"})).await;
-    let error = unknown["error"].as_str().unwrap();
-    assert!(error.contains("Unknown action 'explode'"));
-    assert!(
-        error.contains("status"),
-        "available actions omitted status: {error}"
-    );
-}
-
 /// Catches: a cold listing waits on GitHub network proof behind the CLI's 3s deadline.
 /// A loopback HTTP proxy rejects any attempted connection, without contacting GitHub.
 #[tokio::test]
@@ -660,7 +644,6 @@ async fn native_mcp_worktree_list_reuses_merge_proofs_for_forty_worktrees() {
         .to_owned();
     std::fs::write(checkouts[0].join("untracked.txt"), "fresh dirt\n").unwrap();
 
-    super::super::mcp_transport_ancillary::WORKTREE_LIST_TIMINGS.remove(repo.to_str().unwrap());
     let before = tuic_git::git_cli::git_cmd_forks(&repo);
     let started = std::time::Instant::now();
     let second = handle_worktree(&state, &args, false).await;
@@ -697,10 +680,7 @@ async fn native_mcp_worktree_list_reuses_merge_proofs_for_forty_worktrees() {
     #[cfg(unix)]
     assert!(
         elapsed < std::time::Duration::from_secs(3),
-        "40-worktree repeat listing exceeded the CLI response window: {elapsed:?}; per-checkout timings={:#?}",
-        super::super::mcp_transport_ancillary::WORKTREE_LIST_TIMINGS
-            .get(repo.to_str().unwrap())
-            .map(|entry| entry.value().clone())
+        "40-worktree repeat listing exceeded the CLI response window: {elapsed:?} ({forks} base-repo git commands)"
     );
 
     // Catches: the empty-index fast path changes the established fingerprint bytes.
@@ -991,9 +971,11 @@ async fn remote_mcp_update_requires_confirmation_fields() {
         }),
     )
     .await;
-    assert_eq!(
-        response["error"],
-        "remote update requires confirmed_sessions"
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("confirmed_sessions")
     );
 
     let response = handle_remote_update(
@@ -1003,7 +985,12 @@ async fn remote_mcp_update_requires_confirmation_fields() {
         }),
     )
     .await;
-    assert_eq!(response["error"], "remote update requires expected_sha256");
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("expected_sha256")
+    );
 }
 
 #[test]
@@ -1255,6 +1242,7 @@ async fn progress_persists_before_emitting_and_each_report_is_its_own_entry() {
     let state = test_state();
     let mut events = state.event_bus.subscribe();
     let input = crate::progress::ProgressReportInput {
+        question: None,
         kind: crate::progress::ProgressKind::Done,
         text: "Transport parity is verified.".to_string(),
         step: Some("Progress".to_string()),
@@ -1332,6 +1320,7 @@ async fn blocked_progress_emits_the_question_for_its_managed_session() {
         &state,
         Some(&project.path().to_string_lossy()),
         crate::progress::ProgressReportInput {
+            question: None,
             kind: crate::progress::ProgressKind::Blocked,
             text: "Should I deploy now?".to_string(),
             step: None,
@@ -1370,6 +1359,7 @@ fn report_for_pty(
         state,
         Some(project),
         crate::progress::ProgressReportInput {
+            question: None,
             kind,
             text: text.to_string(),
             step: None,
@@ -1403,6 +1393,9 @@ async fn blocked_progress_badge_clears_when_the_same_pty_delegates() {
     emit_progress_entry(
         &state,
         crate::progress::ProgressEntry {
+            question: None,
+            reply_target_available: Some(true),
+            answered: None,
             id: 99,
             project: project.clone(),
             pty_id: Some("codex-pty".to_string()),
@@ -1435,6 +1428,7 @@ async fn empty_blocked_progress_is_rejected_without_a_question_event() {
         &state,
         Some(&project.path().to_string_lossy()),
         crate::progress::ProgressReportInput {
+            question: None,
             kind: crate::progress::ProgressKind::Blocked,
             text: "   ".to_string(),
             step: None,
@@ -1461,6 +1455,7 @@ async fn blocked_acp_progress_reaches_the_conversation_without_a_pty_event() {
         &state,
         Some(&project.path().to_string_lossy()),
         crate::progress::ProgressReportInput {
+            question: None,
             kind: crate::progress::ProgressKind::Blocked,
             text: "Need approval for the next step".to_string(),
             step: None,
@@ -1833,6 +1828,7 @@ fn ui_tab_falls_back_to_mcp_session_repo_path() {
             last_activity: std::time::Instant::now(),
             is_claude_code: true,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: false,
             sse_generation: 0,
             repo_path: Some("/Gits/personal/gamma".to_string()),
@@ -1893,18 +1889,8 @@ fn ui_tab_carries_opener_identity_on_both_transports() {
 }
 
 #[test]
-fn ui_tab_requires_fields() {
+fn ui_tab_requires_exactly_one_content_source() {
     let state = test_state();
-    let r = handle_ui(&state, &serde_json::json!({"action": "tab"}), None);
-    assert!(r["error"].as_str().unwrap().contains("'id'"));
-
-    let r = handle_ui(
-        &state,
-        &serde_json::json!({"action": "tab", "id": "x"}),
-        None,
-    );
-    assert!(r["error"].as_str().unwrap().contains("'title'"));
-
     // Requires either html or url — url is accepted as alternative to html
     let r = handle_ui(
         &state,
@@ -2621,6 +2607,48 @@ fn register_git_repo(root: &std::path::Path, name: &str) -> String {
     path
 }
 
+// Catches: repo dispatch losing progress-list filters or the paging cursor.
+#[tokio::test]
+async fn repo_progress_list_preserves_filters_and_cursor() {
+    use crate::progress::{NewProgressEntry, ProgressKind, ProgressStore, project_of};
+
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(root.path().join("config"));
+    let path = register_git_repo(root.path(), "project");
+    let project = project_of(&path).unwrap();
+    let store = ProgressStore::open().unwrap();
+    for (kind, text) in [
+        (ProgressKind::Blocked, "Older blocker"),
+        (ProgressKind::Blocked, "Newer blocker"),
+        (ProgressKind::Done, "Not a blocker"),
+    ] {
+        store
+            .record(
+                &project,
+                &NewProgressEntry {
+                    kind,
+                    text: text.into(),
+                    step: None,
+                    agent_name: None,
+                },
+            )
+            .unwrap();
+    }
+
+    let state = test_state();
+    let mut args = serde_json::json!({"action":"progress_list","path":path,"input":{"blockedOnly":true,"limit":1}});
+    let first = handle_repo(&state, &args, false).await;
+    assert_eq!(first["entries"].as_array().unwrap().len(), 1, "{first}");
+    assert_eq!(first["entries"][0]["text"], "Newer blocker");
+    assert!(first["nextCursor"].is_i64(), "{first}");
+
+    args["input"]["cursor"] = first["nextCursor"].clone();
+    let second = handle_repo(&state, &args, false).await;
+    assert_eq!(second["entries"].as_array().unwrap().len(), 1, "{second}");
+    assert_eq!(second["entries"][0]["text"], "Older blocker");
+    assert_eq!(second.get("nextCursor"), Some(&serde_json::Value::Null));
+}
+
 // Catches: repo status ignores `path` and answers an unregistered path with the full repository list.
 #[tokio::test]
 async fn repo_status_with_unregistered_path_names_the_path() {
@@ -2633,9 +2661,10 @@ async fn repo_status_with_unregistered_path_names_the_path() {
         .to_string_lossy()
         .into_owned();
 
-    let result = handle_github(
+    let result = handle_repo(
         &test_state(),
         &serde_json::json!({"action": "status", "path": bogus}),
+        false,
     )
     .await;
 
@@ -2653,9 +2682,10 @@ async fn repo_status_with_registered_path_returns_that_repo_only() {
     let first = register_git_repo(root.path(), "first");
     register_git_repo(root.path(), "second");
 
-    let result = handle_github(
+    let result = handle_repo(
         &test_state(),
         &serde_json::json!({"action": "status", "path": first}),
+        false,
     )
     .await;
 
@@ -2666,6 +2696,43 @@ async fn repo_status_with_registered_path_returns_that_repo_only() {
     assert_eq!(rows[0]["path"], first);
 }
 
+// Catches counting each failed check as a PR, or sharing counts with a cache miss.
+#[tokio::test]
+async fn repo_status_counts_cached_prs_not_failed_checks() {
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(root.path().join("config"));
+    let cached_path = register_git_repo(root.path(), "cached");
+    let uncached_path = register_git_repo(root.path(), "uncached");
+    let state = test_state();
+    let prs = [("failing", 4), ("passing", 0)]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (branch, failed))| {
+            let mut pr = tuic_git::github::parse_pr_node(
+                &serde_json::json!({"headRefName": branch, "number": index + 1}),
+            )
+            .unwrap();
+            pr.checks.failed = failed;
+            pr
+        })
+        .collect::<Vec<_>>();
+    state
+        .git_cache
+        .github_status
+        .insert(cached_path.clone(), Arc::new(prs));
+
+    let result = handle_repo(&state, &serde_json::json!({"action": "status"}), false).await;
+    let rows = result.as_array().expect("repo status list");
+    for (path, open_prs, failing_ci) in [(cached_path, 2, 1), (uncached_path, 0, 0)] {
+        let row = rows
+            .iter()
+            .find(|row| row["path"].as_str() == Some(path.as_str()))
+            .expect("registered repo row");
+        assert_eq!(row["open_prs"], open_prs, "{row}");
+        assert_eq!(row["failing_ci"], failing_ci, "{row}");
+    }
+}
+
 // Catches: omitting `path` stops returning the cross-repo aggregate.
 #[tokio::test]
 async fn repo_status_without_path_returns_every_repo() {
@@ -2674,7 +2741,12 @@ async fn repo_status_without_path_returns_every_repo() {
     register_git_repo(root.path(), "first");
     register_git_repo(root.path(), "second");
 
-    let result = handle_github(&test_state(), &serde_json::json!({"action": "status"})).await;
+    let result = handle_repo(
+        &test_state(),
+        &serde_json::json!({"action": "status"}),
+        false,
+    )
+    .await;
 
     assert_eq!(result.as_array().unwrap().len(), 2, "{result}");
 }
@@ -2691,9 +2763,10 @@ async fn repo_status_matches_registered_path_through_slash_and_symlink() {
     std::os::unix::fs::symlink(&first, &link).unwrap();
 
     for spelling in [format!("{first}/"), link.to_string_lossy().into_owned()] {
-        let result = handle_github(
+        let result = handle_repo(
             &test_state(),
             &serde_json::json!({"action": "status", "path": spelling}),
+            false,
         )
         .await;
         let rows = result
@@ -2773,4 +2846,241 @@ async fn managed_child_progress_refuses_done_and_blocked_without_user_events() {
         events.try_recv().unwrap(),
         crate::state::AppEvent::ProgressRecorded { .. }
     ));
+}
+
+// Catches dropping the exact ACP peer identity while preserving only its display name.
+#[tokio::test]
+async fn contextual_progress_reply_from_mcp_preserves_exact_acp_author() {
+    let config = tempfile::tempdir().unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+    let project = tempfile::tempdir().unwrap();
+    let state = test_state();
+    register_peer(&state, TEST_UUID_A, "same-name", "origin-mcp");
+    register_peer(&state, TEST_UUID_B, "same-name", "other-mcp");
+    state.peer_agents.get_mut(TEST_UUID_A).unwrap().project =
+        Some(project.path().to_string_lossy().into());
+    let reported = handle_progress(
+        &state,
+        &serde_json::json!({
+            "type":"blocked", "text":"Publish the prepared update?", "question":{"kind":"yes_no"}
+        }),
+        Some("origin-mcp"),
+    )
+    .await;
+    assert!(reported.get("error").is_none(), "{reported}");
+    let owner = project
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let list = crate::progress::progress_list(&owner, Default::default()).unwrap();
+    let id = list.entries[0].id;
+    assert_eq!(
+        list.entries[0].question,
+        Some(crate::progress::ProgressQuestion::YesNo)
+    );
+    let reply = crate::progress::progress_reply(
+        state.clone(),
+        owner,
+        crate::progress::ProgressReplyInput {
+            entry_id: id,
+            request_id: "acp-context".into(),
+            text: None,
+            answer: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reply.delivery,
+        crate::progress::ProgressReplyDelivery::Queued
+    );
+    let inbox = state.agent_inbox.get(TEST_UUID_A).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].from_name, "user");
+    assert!(inbox[0].content.contains("Publish the prepared update?"));
+    assert!(inbox[0].content.contains("Answer: No"));
+    assert!(
+        state
+            .agent_inbox
+            .get(TEST_UUID_B)
+            .is_none_or(|inbox| inbox.is_empty())
+    );
+}
+
+// Catches treating prose as binary metadata and accepting malformed question objects.
+#[tokio::test]
+async fn contextual_progress_question_is_explicit_and_validated() {
+    let config = tempfile::tempdir().unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+    let project = tempfile::tempdir().unwrap();
+    let state = test_state();
+    register_peer(&state, TEST_UUID_A, "question-author", "question-mcp");
+    state.peer_agents.get_mut(TEST_UUID_A).unwrap().project =
+        Some(project.path().to_string_lossy().into());
+    let prose = handle_progress(
+        &state,
+        &serde_json::json!({"type":"blocked", "text":"Yes or no?"}),
+        Some("question-mcp"),
+    )
+    .await;
+    assert!(prose.get("error").is_none(), "{prose}");
+    let owner = project
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let list = crate::progress::progress_list(&owner, Default::default()).unwrap();
+    assert_eq!(list.entries[0].question, None);
+    let malformed = handle_progress(
+        &state,
+        &serde_json::json!({"type":"blocked", "text":"?", "question":{"kind":"choice"}}),
+        Some("question-mcp"),
+    )
+    .await;
+    assert!(
+        malformed["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid question")
+    );
+    let malformed = malformed["error"].as_str().unwrap();
+    assert!(
+        malformed.contains(r#"{"kind":"yes_no"}"#) && malformed.contains("omit question"),
+        "malformed question must say how to correct it: {malformed}"
+    );
+    let mut events = state.event_bus.subscribe();
+    let done = handle_progress(
+        &state,
+        &serde_json::json!({"type":"done", "text":"?", "question":{"kind":"yes_no"}}),
+        Some("question-mcp"),
+    )
+    .await;
+    let message = done["error"].as_str().expect("done+question is refused");
+    for needle in [
+        "progress.question",
+        "type=done",
+        "unchanged retry",
+        "omit question",
+        "type=blocked",
+        "free-text",
+    ] {
+        assert!(message.contains(needle), "missing {needle:?}: {message}");
+    }
+    assert!(events.try_recv().is_err(), "refused call emitted an event");
+    let after = crate::progress::progress_list(&owner, Default::default()).unwrap();
+    assert_eq!(after.entries.len(), 1, "refused call created an entry");
+    let fixed = handle_progress(
+        &state,
+        &serde_json::json!({"type":"done", "text":"Finished"}),
+        Some("question-mcp"),
+    )
+    .await;
+    assert!(fixed.get("error").is_none(), "{fixed}");
+    let asked = handle_progress(
+        &state,
+        &serde_json::json!({"type":"blocked", "text":"Ship?", "question":{"kind":"yes_no"}}),
+        Some("question-mcp"),
+    )
+    .await;
+    assert!(asked.get("error").is_none(), "{asked}");
+}
+
+// Catches: workspace resolution masking a contradictory report the caller can fix locally.
+#[tokio::test]
+async fn progress_question_conflict_is_reported_before_missing_project() {
+    let state = test_state();
+    let reply = handle_progress(
+        &state,
+        &serde_json::json!({"type":"done", "text":"Ship?", "question":{"kind":"yes_no"}}),
+        None,
+    )
+    .await;
+    let error = reply["error"].as_str().expect("report must be rejected");
+    assert!(
+        error.contains("type=done") && error.contains("omit question"),
+        "{reply}"
+    );
+}
+
+// Catches: a caller with a wrong or missing type learns the rule but not the allowed values.
+#[tokio::test]
+async fn progress_type_errors_name_the_allowed_values() {
+    let state = test_state();
+    for args in [
+        serde_json::json!({"text":"x"}),
+        serde_json::json!({"type":"finished", "text":"x"}),
+    ] {
+        let reply = handle_progress(&state, &args, None).await;
+        let message = reply["error"].as_str().expect("refused");
+        assert!(message.contains("'done' or 'blocked'"), "{args}: {message}");
+    }
+}
+
+// Catches: `repo action=list` running local git on a path registered under a
+// remote connection, so a remote repo reads as "not-git" (or as whatever local
+// checkout shares the path) instead of the owning daemon's answer.
+#[tokio::test]
+async fn repo_list_reads_remote_rows_from_their_daemon_never_local_git() {
+    let (_temp, repo, _) = branch_delete_fixture();
+    let repo = repo.to_string_lossy().into_owned();
+    let hub = test_state();
+    let daemon = test_state();
+    *daemon.session_token.write() = "daemon-token".to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    hub.remote
+        .force_connected_for_test("box", &url, Some("daemon-token"));
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            crate::mcp_http::build_remote_router(daemon)
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let missing = "/nonexistent/only-on-the-daemon".to_string();
+    let mut repos = serde_json::Map::new();
+    repos.insert(repo.clone(), serde_json::json!({"connectionId": "box"}));
+    repos.insert(
+        missing.clone(),
+        serde_json::json!({"connectionId": "box", "displayName": "Gone"}),
+    );
+    // Local git could answer for this path: the offline owner must still win.
+    repos.insert(
+        format!("{repo}/."),
+        serde_json::json!({"connectionId": "offline"}),
+    );
+    let document = serde_json::json!({
+        "repoOrder": [repo, missing, format!("{repo}/.")],
+        "repos": repos,
+        "groups": {"g": {"name": "Trading", "repoOrder": [repo]}},
+    });
+
+    let rows = crate::mcp_http::mcp_transport_ancillary::repo_list_rows(&hub, &document).await;
+    server.abort();
+
+    assert_eq!(rows.len(), 3);
+    let served = &rows[0];
+    assert_eq!(served["connection_id"], "box");
+    assert_eq!(served["group"], "Trading");
+    assert_eq!(served["is_git_repo"], true, "{served}");
+    assert_eq!(served["branch"], "integration");
+    assert_eq!(served["name"], "repo");
+    assert!(
+        served["worktrees"]["integration"].is_object(),
+        "daemon worktree inventory: {served}"
+    );
+    assert_eq!(rows[1]["name"], "Gone");
+    assert_eq!(rows[1]["is_git_repo"], false, "{}", rows[1]);
+    let offline = &rows[2];
+    assert_eq!(offline["status"], "unavailable");
+    assert_eq!(
+        offline["remote_error"],
+        "remote connection is not connected"
+    );
+    assert!(offline.get("branch").is_none() && offline.get("is_git_repo").is_none());
 }

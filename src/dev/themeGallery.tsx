@@ -220,7 +220,7 @@ function seedStores(): void {
 		[
 			"main",
 			"Clean theme: neutral dark look",
-			{ agentType: "claude", shellState: "busy", activity: true, sessionId: "gallery-parent" },
+			{ agentType: "claude", shellState: "busy", sessionId: "gallery-parent" },
 		],
 		[
 			"835-314c Give the progress toast a button",
@@ -259,6 +259,7 @@ function seedStores(): void {
 			title: "Split configuration",
 			mergeable: "CONFLICTING",
 			merge_state_status: "DIRTY",
+			merge_readiness: "conflicts",
 		}),
 		// No local workspace for this branch: a remote-only PR is what makes the
 		// repo header show its GitHub badge (RepoSection ghBadgeCount).

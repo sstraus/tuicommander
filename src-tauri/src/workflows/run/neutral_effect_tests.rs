@@ -83,6 +83,7 @@ impl NeutralHost for FileHost {
             .deadline_ms;
         Ok(EffectPreparation {
             model_tools: None,
+            hold_resources_for_run: false,
             mutation: !diagnosis,
             resources: if diagnosis {
                 BTreeSet::new()
@@ -297,6 +298,41 @@ async fn early_callback_wins_pending_ack_and_exact_results_are_immutable() {
     assert_eq!(finished.outputs.unwrap().values["result"], json!(7));
 }
 
+// Catches: a ledger that hard-codes adapter names. A new adapter gets its recovery
+// behaviour from one row of the recovery table, with no change to the ledger.
+#[tokio::test]
+async fn a_new_adapter_recovery_rule_is_applied_without_ledger_code() {
+    use super::neutral_recovery::{RecoveryRule, Rerun, TEST_ADAPTERS};
+    let (dir, owner, run, at) = fixture(30, false);
+    let run = prepared(&owner, &run, at);
+    let host = FileHost::new(&owner, dir.path().join("owned-write"), Reply::Lost, false);
+    owner.neutral_host(host.clone());
+    let uncertain = dispatch(&owner, &run.run.id).await;
+    let mut effect = uncertain.effect(&only_key(&uncertain)).unwrap().clone();
+    // The effect is a lost, read-only original; only the adapter's rule decides a rerun.
+    effect.preparation.mutation = false;
+    effect.invocation.descriptor.handler.name = "test.new-adapter".into();
+    assert!(
+        !effect.rerun_candidate(),
+        "default rule must refuse a rerun"
+    );
+    TEST_ADAPTERS.with(|rows| {
+        rows.borrow_mut().push((
+            "test.new-adapter".into(),
+            RecoveryRule {
+                rerun: Rerun::ReadOnly,
+                process_stop_provable: false,
+                uncertainty_immutable: false,
+            },
+        ))
+    });
+    assert!(
+        effect.rerun_candidate(),
+        "the table row must enable the rerun"
+    );
+    TEST_ADAPTERS.with(|rows| rows.borrow_mut().clear());
+}
+
 // Catches: restart reissuing a write whose response was lost, releasing its
 // resource on a transport error, or reconstructing a different correlation.
 #[tokio::test]
@@ -359,6 +395,7 @@ fn exact_approval_revision_has_one_committed_winner_and_never_expires_to_yes() {
         invocation,
         EffectPreparation {
             model_tools: None,
+            hold_resources_for_run: false,
             mutation: true,
             resources: BTreeSet::from(["resource".into()]),
             approval: Some(EffectQuestion {
@@ -596,6 +633,20 @@ async fn branch_local_question_and_uncertain_claim_leave_read_only_sibling_runna
             approval,
         );
         owner.neutral_host(host.clone());
+        if !approval {
+            // Wait for the owner's durable observation, which frees the only
+            // execution slot but leaves the uncertain write's claim in place.
+            let uncertain = dispatch(&owner, &run.run.id).await;
+            assert!(matches!(
+                uncertain
+                    .effect(&only_key(&uncertain))
+                    .unwrap()
+                    .observation
+                    .as_ref()
+                    .map(|observation| &observation.outcome),
+                Some(EffectOutcome::Uncertain { .. })
+            ));
+        }
         let notify = Arc::new(Notify::new());
         // Prepare then dispatch/skip each current candidate through the actual
         // owner. No question, uncertainty or claim is hand-set in the snapshot.
@@ -604,14 +655,13 @@ async fn branch_local_question_and_uncertain_claim_leave_read_only_sibling_runna
             if !owner.dispatch_neutral(&snapshot, &notify).unwrap() {
                 break;
             }
-            tokio::task::yield_now().await;
         }
         let snapshot = owner.store.neutral_execution(&run.run.id).unwrap();
         let diagnostic = snapshot
             .effects
             .values()
             .find(|effect| effect.invocation.inputs["value"] == json!(20))
-            .unwrap();
+            .unwrap_or_else(|| panic!("approval={approval}: no diagnosis effect in {snapshot:#?}"));
         assert!(
             diagnostic.dispatched,
             "read-only diagnosis must pass the waiting mutation"
@@ -808,6 +858,9 @@ mod regressions;
 
 #[path = "neutral_effect_orphan_tests.rs"]
 mod orphan_regression;
+
+#[path = "neutral_resource_tests.rs"]
+mod resources;
 
 #[path = "neutral_model_tool_tests.rs"]
 mod model_tools;

@@ -85,19 +85,21 @@ pub fn set_terminal_theme_colors(
     Ok(())
 }
 
-/// The palette colour an OSC 10/11/12 query is asking about.
+/// The palette colour an OSC 10/11/12 or OSC 4 query is asking about.
 ///
-/// `index` arrives as `NamedColor::Foreground + (code - 10)`, so 256/257/258.
-/// Anything else is an `OSC 4;n;?` indexed-palette query, which TUIC does not
-/// track — answering those with a guess would be worse than not answering, since
-/// an indexed query has no fence idiom waiting on it.
-fn palette_color_for_index(index: usize) -> Option<Rgb> {
+/// `index` arrives as `NamedColor::Foreground + (code - 10)`, so 256/257/258,
+/// for OSC 10/11/12, and as `n` for an `OSC 4;n;?` indexed-palette query.
+/// Indexes 0-15 are the theme's ANSI colours, once the theme has published them
+/// to this grid. Every other index stays unanswered: TUIC does not theme them,
+/// and a guess would be worse than silence, since an indexed query has no fence
+/// idiom waiting on it.
+fn palette_color_for_index(index: usize, ansi: Option<&[Rgb; 16]>) -> Option<Rgb> {
     let palette = *PALETTE.read();
     let (r, g, b) = match index {
         i if i == NamedColor::Foreground as usize => palette.foreground,
         i if i == NamedColor::Background as usize => palette.background,
         i if i == NamedColor::Cursor as usize => palette.cursor,
-        _ => return None,
+        i => return ansi.and_then(|colors| colors.get(i).copied()),
     };
     Some(Rgb { r, g, b })
 }
@@ -129,6 +131,11 @@ pub enum TermEvent {
 pub struct TermEventCollector {
     bell: Arc<AtomicBool>,
     events: Arc<Mutex<Vec<TermEvent>>>,
+    /// Theme ANSI colours 0-15 this grid paints with, set by
+    /// [`TerminalGrid::set_ansi_colors`]; `None` until the theme publishes them.
+    /// Shared with the grid because the listener answers OSC 4 queries inline,
+    /// in stream order, and has no access to the `Term` colour table.
+    ansi: Arc<Mutex<Option<[Rgb; 16]>>>,
 }
 
 impl EventListener for TermEventCollector {
@@ -184,6 +191,17 @@ impl EventListener for TermEventCollector {
                     line,
                 });
             }
+            // One state path: a Program Status report becomes the OSC 7770
+            // state marker it is equivalent to, with the same rank and guards.
+            Event::ProgramStatus { report, line } => {
+                if let Some(state) = crate::program_status::root_state(&report) {
+                    self.events.lock().push(TermEvent::Tuic {
+                        verb: "state".to_string(),
+                        payload: state.to_string(),
+                        line,
+                    });
+                }
+            }
             // An unanswered colour query is NOT a no-op, which is why this arm
             // exists instead of falling into the ignore list below.
             //
@@ -199,7 +217,8 @@ impl EventListener for TermEventCollector {
             // Answering is what ends it. Alacritty already built the reply; only
             // the host has to say what colour it painted with.
             Event::ColorRequest(index, format_reply) => {
-                if let Some(color) = palette_color_for_index(index) {
+                let ansi = *self.ansi.lock();
+                if let Some(color) = palette_color_for_index(index, ansi.as_ref()) {
                     self.events
                         .lock()
                         .push(TermEvent::PtyWrite(format_reply(color)));
@@ -252,6 +271,17 @@ pub struct SearchMatch {
     pub row: usize,
     pub col_start: usize,
     pub col_end: usize,
+}
+
+/// Most matches one grid search returns. A one-cell query over a full scrollback
+/// would otherwise build millions of entries under the VT lock.
+pub const SEARCH_MATCH_CAP: usize = 10_000;
+
+/// Result of a grid search: at most [`SEARCH_MATCH_CAP`] matches, and whether more exist.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SearchOutcome {
+    pub matches: Vec<SearchMatch>,
+    pub truncated: bool,
 }
 
 /// A search match with the full line text for workspace search.
@@ -694,6 +724,8 @@ pub struct TerminalGrid {
     last_frame_columns: Option<usize>,
     bell_flag: Arc<AtomicBool>,
     events: Arc<Mutex<Vec<TermEvent>>>,
+    /// The theme ANSI colours the event listener reports for OSC 4 queries.
+    ansi_colors: Arc<Mutex<Option<[Rgb; 16]>>>,
     /// When true, column resizes reflow scrollback history while leaving the
     /// visible screen untouched. Preserves TUI cursor positioning on screen
     /// while keeping scrollback readable across resize cycles.
@@ -747,9 +779,11 @@ impl TerminalGrid {
         };
         let bell_flag = Arc::new(AtomicBool::new(false));
         let events = Arc::new(Mutex::new(Vec::new()));
+        let ansi_colors = Arc::new(Mutex::new(None));
         let listener = TermEventCollector {
             bell: bell_flag.clone(),
             events: events.clone(),
+            ansi: ansi_colors.clone(),
         };
         let term = Term::new(config, &size, listener);
         Self {
@@ -767,6 +801,7 @@ impl TerminalGrid {
             last_frame_columns: None,
             bell_flag,
             events,
+            ansi_colors,
             reflow_history: true,
             reprint_merge_armed_at: None,
             seen_sync_update: false,
@@ -1297,7 +1332,8 @@ impl TerminalGrid {
         self.resize_with_mode(rows, cols, mode);
     }
 
-    pub fn resize_with_mode(&mut self, rows: u16, cols: u16, mode: ReflowMode) {
+    /// Returns viewport rows whose heads came from old scrollback when widening.
+    pub fn resize_with_mode(&mut self, rows: u16, cols: u16, mode: ReflowMode) -> usize {
         self.invalidate_suppressed_screen_prefix();
         let suppressed = std::mem::take(&mut self.suppressed_screen_prefix);
         if mode == ReflowMode::All && suppressed != 0 {
@@ -1401,7 +1437,7 @@ impl TerminalGrid {
         // change. Locate the complete original viewport prefix in its new
         // coordinates; ambiguous or incomplete matches own no history rows.
         let source_logical = self.logical_text_rows(-(pulled_rows as i32), before_lines as i32);
-        self.term.resize_reflow(size, mode);
+        let regrown_rows = self.term.resize_reflow(size, mode);
         if mode == ReflowMode::All && (cols as usize) < before_columns {
             let first = source_logical.iter().position(|row| !row.trim().is_empty());
             if let Some(first) = first
@@ -1466,6 +1502,7 @@ impl TerminalGrid {
         });
         self.prev_rows.clear();
         self.term.mark_fully_damaged();
+        regrown_rows
     }
 
     /// Feed `data`, trying [`Self::merge_reprinted_history_tail`] at the end of
@@ -1853,9 +1890,11 @@ impl TerminalGrid {
     /// Override ANSI colors 0-15 with theme values.
     /// Each entry is `[r, g, b]`. Indices 0-7 = normal, 8-15 = bright.
     pub fn set_ansi_colors(&mut self, colors: &[[u8; 3]; 16]) {
+        let rgb = colors.map(|[r, g, b]| Rgb { r, g, b });
+        *self.ansi_colors.lock() = Some(rgb);
         let term_colors = self.term.colors_mut();
-        for (i, &[r, g, b]) in colors.iter().enumerate() {
-            term_colors[i] = Some(Rgb { r, g, b });
+        for (i, &color) in rgb.iter().enumerate() {
+            term_colors[i] = Some(color);
         }
         self.prev_rows.clear();
         self.term.mark_fully_damaged();
@@ -2256,9 +2295,9 @@ impl TerminalGrid {
     /// Returns matches as (row, col_start, col_end) in absolute coordinates.
     /// The query is auto-escaped for literal substring search unless it contains
     /// regex metacharacters; case-insensitive when all lowercase.
-    pub fn search(&self, query: &str) -> Vec<SearchMatch> {
+    pub fn search(&self, query: &str) -> SearchOutcome {
         if query.is_empty() || query.len() > 1024 {
-            return Vec::new();
+            return SearchOutcome::default();
         }
         let history = self.term.grid().history_size();
         let topmost = self.term.topmost_line();
@@ -2269,7 +2308,7 @@ impl TerminalGrid {
         let end = Point::new(bottommost, last_col);
 
         self.compiled_query(query, |regex| {
-            let mut matches = Vec::new();
+            let mut outcome = SearchOutcome::default();
             let mut origin = start;
 
             while let Some(m) = self.term.regex_search_right(regex, origin, end) {
@@ -2288,7 +2327,11 @@ impl TerminalGrid {
                 } else {
                     last_col.0 + 1
                 };
-                matches.push(SearchMatch {
+                if outcome.matches.len() == SEARCH_MATCH_CAP {
+                    outcome.truncated = true;
+                    break;
+                }
+                outcome.matches.push(SearchMatch {
                     row: abs_row,
                     col_start: m_start.column.0,
                     col_end,
@@ -2303,7 +2346,7 @@ impl TerminalGrid {
                     break;
                 }
             }
-            matches
+            outcome
         })
         .unwrap_or_default()
     }
@@ -2640,7 +2683,7 @@ impl TerminalGrid {
     /// Uses alacritty's built-in damage tracking to identify changed rows.
     /// Wire format (22-byte header):
     /// ```text
-    /// Header: [num_rows: u16] [cursor_row: u16] [cursor_col: u16] [cursor_visible: u8]
+    /// Header: [num_rows: u16] [cursor_row: u16] [cursor_col: u16] [cursor_flags: u8]
     ///         [display_offset: u32] [history_size: u32] [has_selection: u8]
     ///         [keyboard_flags: u8] [frame_flags: u8] [num_lines: u16] [num_cols: u16]
     /// Per row: [row_index: u16] [col_count: u16] ([start_col: u16]) [cells...]
@@ -2658,7 +2701,9 @@ impl TerminalGrid {
     ///        bit4=dim, bit5=inverse, bit6=default_fg, bit7=default_bg
     /// keyboard_flags: bit0=disambiguate_esc_codes, bit1=report_event_types,
     ///                 bit2=report_alternate_keys, bit3=report_all_keys_as_esc,
-    ///                 bit4=report_associated_text, bit5=alternate_screen
+    ///                 bit4=report_associated_text, bit5=alternate_screen,
+    ///                 bits6-7=xterm modifyOtherKeys level (0, 1, 2)
+    /// cursor_flags: bit0=cursor_visible, bit1=application_cursor_keys (DECCKM)
     /// frame_flags: bit0=bell, bits1-2=cursor_shape (0=block,1=underline,2=beam),
     ///              bits3-4=mouse_mode (0=none,1=click,2=drag,3=motion),
     ///              bit5=sgr_mouse, bit6=focus_reporting, bit7=bracketed_paste
@@ -2798,6 +2843,20 @@ impl TerminalGrid {
         if mode.contains(TermMode::ALT_SCREEN) {
             keyboard_flags |= 0x20;
         }
+        // bits 6-7: xterm modifyOtherKeys level (0, 1, 2). Same spare-bit
+        // reasoning as bit 5: an older backend leaves them 0, which is level 0.
+        if mode.contains(TermMode::MODIFY_OTHER_KEYS_ALL) {
+            keyboard_flags |= 2 << 6;
+        } else if mode.contains(TermMode::MODIFY_OTHER_KEYS_EXCEPT_WELL_DEFINED) {
+            keyboard_flags |= 1 << 6;
+        }
+        // cursor byte: bit0 = cursor visible, bit1 = application cursor keys
+        // (DECCKM, `CSI ? 1 h`). The key encoder sends SS3 arrows/Home/End when
+        // bit1 is set.
+        let mut cursor_flags = cursor_visible as u8;
+        if mode.contains(TermMode::APP_CURSOR) {
+            cursor_flags |= 0x02;
+        }
 
         // Header: 26 bytes
         let row_count = rows.len();
@@ -2844,7 +2903,7 @@ impl TerminalGrid {
         buf.extend_from_slice(&(row_count as u16).to_le_bytes());
         buf.extend_from_slice(&(cursor.line.0.max(0) as u16).to_le_bytes());
         buf.extend_from_slice(&(cursor.column.0 as u16).to_le_bytes());
-        buf.push(cursor_visible as u8);
+        buf.push(cursor_flags);
         buf.extend_from_slice(&(display_offset as u32).to_le_bytes());
         buf.extend_from_slice(&(history_size as u32).to_le_bytes());
         buf.push(has_selection as u8);
@@ -2971,10 +3030,9 @@ impl TerminalGrid {
         let history_base = grid.total_scrolled().saturating_sub(history_size);
         let start_rel = start_abs.saturating_sub(history_base);
 
-        let rows: Vec<usize> = (0..count)
-            .map(|i| start_rel + i)
-            .filter(|&rel| rel < total)
-            .collect();
+        // Clamp to the live range: an IPC/HTTP `count` is unbounded and this runs
+        // under the VT lock.
+        let rows: Vec<usize> = (start_rel..start_rel.saturating_add(count).min(total)).collect();
 
         let mut buf = Vec::with_capacity(12 + rows.len() * (6 + num_cols * 11));
         buf.extend_from_slice(&(start_abs as u32).to_le_bytes());
@@ -3384,14 +3442,60 @@ mod tests {
             assert_eq!(replies[1], "\x1b[?6c");
         }
 
-        /// An indexed-palette query has no fence waiting on it, and TUIC does not
-        /// track those colours — a guess would be worse than silence here.
+        fn palette_replies(theme: Option<&[[u8; 3]; 16]>, query: &[u8]) -> Vec<String> {
+            let mut grid = TerminalGrid::new(24, 80, 100);
+            if let Some(colors) = theme {
+                grid.set_ansi_colors(colors);
+            }
+            grid.process(query);
+            grid.drain_events()
+                .into_iter()
+                .filter_map(|e| match e {
+                    TermEvent::PtyWrite(s) => Some(s),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn ansi_theme() -> [[u8; 3]; 16] {
+            let mut colors = [[0u8; 3]; 16];
+            for (i, color) in colors.iter_mut().enumerate() {
+                *color = [0x10 + i as u8, 0x40 + i as u8, 0x80 + i as u8];
+            }
+            colors
+        }
+
+        /// The query opencode sends (opencode-1.18.30-mini-turn.tcap) is answered
+        /// from the theme ANSI colours, in the query's own terminator. Catches: an
+        /// unanswered OSC 4 query, or a reply from the built-in palette instead
+        /// of the theme.
         #[test]
-        fn stays_silent_for_indexed_palette_queries() {
+        fn answers_the_captured_ansi_palette_query_from_the_theme() {
             assert_eq!(
-                replies_to(b"\x1b]4;3;?\x1b\\", palette()),
-                [] as [std::string::String; 0]
+                palette_replies(Some(&ansi_theme()), b"\x1b]4;0;?\x07"),
+                ["\x1b]4;0;rgb:1010/4040/8080\x07"]
             );
+            assert_eq!(
+                palette_replies(Some(&ansi_theme()), b"\x1b]4;15;?\x1b\\"),
+                ["\x1b]4;15;rgb:1f1f/4f4f/8f8f\x1b\\"]
+            );
+        }
+
+        /// TUIC does not theme the indexes above 15 and the theme may not be
+        /// published yet; a guess would be worse than silence. Catches: an
+        /// invented colour for an index or a grid the theme does not define.
+        #[test]
+        fn stays_silent_for_palette_indexes_the_theme_does_not_define() {
+            let none: [String; 0] = [];
+            assert_eq!(
+                palette_replies(Some(&ansi_theme()), b"\x1b]4;16;?\x07"),
+                none
+            );
+            assert_eq!(
+                palette_replies(Some(&ansi_theme()), b"\x1b]4;255;?\x07"),
+                none
+            );
+            assert_eq!(palette_replies(None, b"\x1b]4;3;?\x07"), none);
         }
 
         #[test]
@@ -3406,6 +3510,98 @@ mod tests {
                 replies[0].contains("11;rgb:ffff/ffff/ffff"),
                 "{:?}",
                 replies[0]
+            );
+        }
+    }
+
+    mod program_status {
+        use super::*;
+
+        fn fixture(name: &str) -> Vec<crate::pty_capture::CaptureRecord> {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../src/fixtures/agent_prompts")
+                .join(name);
+            crate::pty_capture::decode(&std::fs::read(path).unwrap())
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.direction == crate::pty_capture::CaptureDirection::Output)
+                .collect()
+        }
+
+        /// Catches: the probe left unanswered, answered after its DA1 fence (the
+        /// program then concludes "unsupported"), or with a terminator the
+        /// program did not send. Bytes recorded from Claude Code and grok.
+        #[test]
+        fn answers_the_captured_support_queries_before_the_fence() {
+            for (capture, terminator) in [
+                ("claude-ask-multiselect-2634.tcap", "\x07"),
+                ("grok-hook-ask-2624.tcap", "\x1b\\"),
+            ] {
+                let records = fixture(capture);
+                let probe = records
+                    .iter()
+                    .find(|r| r.data.windows(7).any(|w| w == b"\x1b]7501;"))
+                    .expect("capture holds the OSC 7501 probe");
+                let mut grid = TerminalGrid::new(24, 80, 100);
+                grid.process(&probe.data);
+                let replies: Vec<String> = grid
+                    .drain_events()
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        TermEvent::PtyWrite(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect();
+                let ours = format!("\x1b]7501;?{terminator}");
+                let at = replies.iter().position(|r| *r == ours);
+                assert!(at.is_some(), "{capture}: no 7501 reply in {replies:?}");
+                if let Some(fence) = replies.iter().position(|r| r == "\x1b[?6c") {
+                    assert!(at < Some(fence), "{capture}: fence answered first");
+                }
+            }
+        }
+
+        /// Catches: BEL-terminated reports dropped, or a root `clear` not ending the turn.
+        /// Recorded live from Claude Code 2.1.322 after TUIC answered its query:
+        /// 7501 idle, working; hook prompt, idle; 7501 done, clear; hook idle.
+        #[test]
+        fn captured_claude_reports_after_a_positive_answer_become_state_markers() {
+            let mut grid = TerminalGrid::new(40, 120, 100);
+            let mut states = Vec::new();
+            for record in fixture("claude-2.1.322-osc7501-reports-3173.tcap") {
+                grid.process(&record.data);
+                states.extend(grid.drain_events().into_iter().filter_map(|e| match e {
+                    TermEvent::Tuic { verb, payload, .. } if verb == "state" => Some(payload),
+                    _ => None,
+                }));
+            }
+            assert_eq!(
+                states,
+                ["idle", "busy", "prompt", "idle", "idle", "idle", "idle"]
+            );
+        }
+
+        /// Catches: Codex reports dropped, mapped to the wrong state, or put
+        /// out of wire order with the TUIC hook markers they interleave with.
+        #[test]
+        fn captured_codex_reports_become_state_markers_in_wire_order() {
+            let mut grid = TerminalGrid::new(41, 128, 100);
+            let mut states = Vec::new();
+            for record in fixture("codex-0.169-stop-hook-continuation-3160.tcap") {
+                grid.process(&record.data);
+                states.extend(grid.drain_events().into_iter().filter_map(|e| match e {
+                    TermEvent::Tuic { verb, payload, .. } if verb == "state" => Some(payload),
+                    _ => None,
+                }));
+            }
+            // 7501 idle, working, idle, working; hook busy, prompt, three Stop
+            // idles; 7501 done; the last hook idle.
+            assert_eq!(
+                states,
+                [
+                    "idle", "busy", "idle", "busy", "busy", "prompt", "idle", "idle", "idle",
+                    "idle", "idle"
+                ]
             );
         }
     }
@@ -4023,38 +4219,69 @@ mod tests {
     mod history_content_survives_a_resize_during_redraw_over_real_captures {
         use super::*;
 
+        /// Captures above this many recorded bytes replay only in the explicit full
+        /// corpus run below: the two 3-4 MB grok hook captures are 60% of the corpus
+        /// bytes and each resize case replays the whole corpus (35-106 s per case on
+        /// the CI Linux runner). A capture with "resize" in its name always stays.
+        /// The viewport cases above still replay every capture without a resize.
+        const QUICK_CAPTURE_BYTES: usize = 70_000;
+
+        fn quick_captures() -> Vec<(String, crate::pty_capture::DecodedCapture)> {
+            fixture_captures()
+                .into_iter()
+                .filter(|(name, capture)| {
+                    name.contains("resize")
+                        || capture.records.iter().map(|r| r.data.len()).sum::<usize>()
+                            <= QUICK_CAPTURE_BYTES
+                })
+                .collect()
+        }
+
+        fn replay_resize(
+            captures: Vec<(String, crate::pty_capture::DecodedCapture)>,
+            height: impl Fn(u16) -> u16,
+            step: impl Fn(usize) -> usize,
+        ) {
+            for (name, capture) in captures {
+                let (rows, cols) = capture.geometry.unwrap_or((50, 200));
+                let at = step(capture.records.len());
+                replay_history_contract(&name, &capture, 10_000, 4, Some((at, height(rows), cols)));
+            }
+        }
+
         macro_rules! resize_case {
-            ($name:ident, $height:expr, $step:expr) => {
+            ($name:ident, $full:ident, $height:expr, $step:expr) => {
                 #[test]
                 fn $name() {
-                    for (name, capture) in fixture_captures() {
-                        let (rows, cols) = capture.geometry.unwrap_or((50, 200));
-                        let new_rows = ($height)(rows);
-                        let at = ($step)(capture.records.len());
-                        replay_history_contract(
-                            &name,
-                            &capture,
-                            10_000,
-                            4,
-                            Some((at, new_rows, cols)),
-                        );
-                    }
+                    replay_resize(quick_captures(), $height, $step);
+                }
+
+                /// Every capture. Explicit only
+                /// (`cargo nextest run --run-ignored only -E 'test(/::full_/)'`); no master
+                /// validation or release CI runs it.
+                #[test]
+                #[ignore = "full corpus resize replay, run explicitly"]
+                fn $full() {
+                    replay_resize(fixture_captures(), $height, $step);
                 }
             };
         }
 
         resize_case!(
             shrink_early,
+            full_shrink_early,
             |rows: u16| rows.saturating_sub(9).max(3),
             |_| 3
         );
         resize_case!(
             shrink_middle,
+            full_shrink_middle,
             |rows: u16| rows.saturating_sub(9).max(3),
             |len| len / 2
         );
-        resize_case!(grow_early, |rows| rows + 6, |_| 3);
-        resize_case!(grow_middle, |rows| rows + 6, |len| len / 2);
+        resize_case!(grow_early, full_grow_early, |rows| rows + 6, |_| 3);
+        resize_case!(grow_middle, full_grow_middle, |rows| rows + 6, |len| len
+            / 2);
     }
 
     /// Catches an oracle treating the startup banner's proven on-screen
@@ -4487,7 +4714,7 @@ mod tests {
 
         let before = grid.regex_compiles();
         for _ in 0..5 {
-            assert_eq!(grid.search("hello").len(), 2);
+            assert_eq!(grid.search("hello").matches.len(), 2);
         }
         assert_eq!(
             grid.regex_compiles() - before,
@@ -4502,10 +4729,10 @@ mod tests {
         let mut grid = TerminalGrid::new(24, 80, 500);
         grid.process(b"alpha beta\r\n");
 
-        assert_eq!(grid.search("alpha").len(), 1);
-        assert_eq!(grid.search("beta").len(), 1);
-        assert_eq!(grid.search("gamma").len(), 0);
-        assert_eq!(grid.search("alpha").len(), 1);
+        assert_eq!(grid.search("alpha").matches.len(), 1);
+        assert_eq!(grid.search("beta").matches.len(), 1);
+        assert_eq!(grid.search("gamma").matches.len(), 0);
+        assert_eq!(grid.search("alpha").matches.len(), 1);
         assert_eq!(
             grid.regex_compiles(),
             4,
@@ -4520,7 +4747,7 @@ mod tests {
         let mut grid = TerminalGrid::new(24, 80, 500);
         grid.process(b"needle here\r\n");
 
-        assert_eq!(grid.search("needle").len(), 1);
+        assert_eq!(grid.search("needle").matches.len(), 1);
         let after_first = grid.regex_compiles();
         assert_eq!(grid.search_buffer("needle").len(), 1);
         assert_eq!(grid.regex_compiles(), after_first);
@@ -5134,7 +5361,7 @@ mod tests {
         let num_rows = u16::from_le_bytes([buf[0], buf[1]]);
         let cursor_row = u16::from_le_bytes([buf[2], buf[3]]);
         let cursor_col = u16::from_le_bytes([buf[4], buf[5]]);
-        let cursor_visible = buf[6] != 0;
+        let cursor_visible = buf[6] & 0x01 != 0;
         (num_rows, cursor_row, cursor_col, cursor_visible)
     }
 
@@ -5329,6 +5556,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Catches: an unclamped `count` iterates (and holds the VT lock) for the
+    /// whole requested range instead of stopping at the grid end (review #105).
+    #[test]
+    fn serialize_styled_range_clamps_a_huge_count() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut grid = TerminalGrid::new(4, 10, 100);
+            grid.process(b"a\r\nb\r\n");
+            let bytes = grid.serialize_styled_range(0, usize::MAX);
+            let _ = tx.send(u16::from_le_bytes([bytes[10], bytes[11]]));
+        });
+        let rows = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("serialize_styled_range must clamp count to the grid");
+        assert_eq!(rows, 4);
     }
 
     /// Catches: width growth hides retained wrap edges from the answer gutter.
@@ -5660,17 +5904,32 @@ mod tests {
     fn search_finds_matches() {
         let mut grid = TerminalGrid::new(5, 40, 0);
         let _ = grid.process(b"hello world\r\nfoo hello bar");
-        let matches = grid.search("hello");
+        let matches = grid.search("hello").matches;
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].col_start, 0);
         assert_eq!(matches[1].col_start, 4);
+    }
+
+    // Catches: a one-cell query over a large scrollback builds an unbounded match list
+    // under the VT lock, and the caller cannot tell the list was cut.
+    #[test]
+    fn search_caps_matches_and_reports_truncation() {
+        let mut grid = TerminalGrid::new(24, 200, 5000);
+        for _ in 0..80 {
+            let _ = grid.process(format!("{}\r\n", "a".repeat(200)).as_bytes());
+        }
+        let outcome = grid.search("a");
+        assert_eq!(outcome.matches.len(), SEARCH_MATCH_CAP);
+        assert!(outcome.truncated);
+        let few = grid.search("b");
+        assert!(few.matches.is_empty() && !few.truncated);
     }
 
     #[test]
     fn search_case_insensitive() {
         let mut grid = TerminalGrid::new(5, 40, 0);
         let _ = grid.process(b"Hello HELLO hElLo");
-        let matches = grid.search("hello");
+        let matches = grid.search("hello").matches;
         assert_eq!(matches.len(), 3);
     }
 
@@ -5679,10 +5938,10 @@ mod tests {
         let mut grid = TerminalGrid::new(2, 20, 0);
         let _ = grid.process("cafe\u{0301}".as_bytes());
 
-        let matches = grid.search("e\u{0301}");
+        let matches = grid.search("e\u{0301}").matches;
         assert_eq!(matches.len(), 1);
         assert_eq!((matches[0].col_start, matches[0].col_end), (3, 4));
-        assert!(grid.search("é").is_empty());
+        assert!(grid.search("é").matches.is_empty());
     }
 
     #[test]
@@ -5701,7 +5960,7 @@ mod tests {
     #[test]
     fn search_empty_query() {
         let grid = TerminalGrid::new(5, 40, 0);
-        let matches = grid.search("");
+        let matches = grid.search("").matches;
         assert!(matches.is_empty());
     }
 
@@ -5709,7 +5968,7 @@ mod tests {
     fn search_regex_pattern() {
         let mut grid = TerminalGrid::new(5, 40, 0);
         let _ = grid.process(b"error: file not found\r\nwarning: deprecated");
-        let matches = grid.search("error|warning");
+        let matches = grid.search("error|warning").matches;
         assert_eq!(matches.len(), 2);
     }
 
@@ -5717,7 +5976,7 @@ mod tests {
     fn search_invalid_regex_returns_empty() {
         let mut grid = TerminalGrid::new(5, 40, 0);
         let _ = grid.process(b"test content");
-        let matches = grid.search("[invalid");
+        let matches = grid.search("[invalid").matches;
         assert!(matches.is_empty());
     }
 
@@ -5730,7 +5989,7 @@ mod tests {
         let mut grid = TerminalGrid::new(5, cols, 0);
         // "abcdefgh" starts at col 6 of row 0 and wraps: "abcd" on row 0, "efgh" on row 1.
         let _ = grid.process(b"......abcdefgh");
-        let matches = grid.search("abcdefgh");
+        let matches = grid.search("abcdefgh").matches;
         assert_eq!(matches.len(), 1, "one logical hit");
         let m = &matches[0];
         assert_eq!(m.col_start, 6);
@@ -5755,7 +6014,7 @@ mod tests {
         let needle = "abcdefghijklmnopqrstuvwxy";
         assert_eq!(needle.len(), 25, "needle must span three 10-column rows");
         let _ = grid.process(needle.as_bytes());
-        let matches = grid.search(needle);
+        let matches = grid.search(needle).matches;
         assert_eq!(matches.len(), 1, "one logical hit");
         assert_eq!(matches[0].col_start, 0);
         assert_eq!(matches[0].col_end, usize::from(cols));
@@ -5766,7 +6025,7 @@ mod tests {
     fn search_keeps_full_span_for_single_row_match() {
         let mut grid = TerminalGrid::new(5, 40, 0);
         let _ = grid.process(b"..hello..");
-        let matches = grid.search("hello");
+        let matches = grid.search("hello").matches;
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].col_start, 2);
         assert_eq!(matches[0].col_end, 7, "exclusive end of 'hello' at col 2");
@@ -5778,7 +6037,7 @@ mod tests {
         let cols = 10;
         let mut grid = TerminalGrid::new(5, cols, 0);
         let _ = grid.process(b".....World");
-        let matches = grid.search("World");
+        let matches = grid.search("World").matches;
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].col_start, 5);
         assert_eq!(matches[0].col_end, usize::from(cols));
@@ -5789,7 +6048,7 @@ mod tests {
         let mut grid = TerminalGrid::new(5, 40, 0);
         let _ = grid.process(b"test content");
         let long_query = "a".repeat(1025);
-        assert!(grid.search(&long_query).is_empty());
+        assert!(grid.search(&long_query).matches.is_empty());
         assert!(grid.search_buffer(&long_query).is_empty());
     }
 
@@ -7616,6 +7875,75 @@ mod tests {
             0x20,
             "alt screen must set keyboard_flags bit5"
         );
+    }
+
+    /// DECCKM must reach the key encoder: with `CSI ? 1 h` in effect an ncurses
+    /// program expects SS3 arrows (`kcuu1=\EOA`), so the frame has to say so.
+    /// Byte 6 bit1 (bit0 stays the cursor visibility).
+    #[test]
+    fn frame_cursor_byte_reports_application_cursor_keys() {
+        const CURSOR_FLAGS_OFFSET: usize = 6;
+        let mut grid = TerminalGrid::new(24, 80, 100);
+
+        let _ = grid.process(b"a");
+        let frame = grid.serialize_dirty_rows();
+        assert_eq!(
+            frame[CURSOR_FLAGS_OFFSET], 0x01,
+            "default: visible, normal cursor keys"
+        );
+
+        let _ = grid.process(b"\x1b[?1hb");
+        let frame = grid.serialize_dirty_rows();
+        assert_eq!(frame[CURSOR_FLAGS_OFFSET], 0x03, "CSI ? 1 h sets bit1");
+
+        // Hidden cursor and DECCKM are independent bits.
+        let _ = grid.process(b"\x1b[?25lc");
+        let frame = grid.serialize_dirty_rows();
+        assert_eq!(frame[CURSOR_FLAGS_OFFSET], 0x02, "hidden cursor keeps bit1");
+
+        let _ = grid.process(b"\x1b[?1l\x1b[?25hd");
+        let frame = grid.serialize_dirty_rows();
+        assert_eq!(frame[CURSOR_FLAGS_OFFSET], 0x01, "CSI ? 1 l clears bit1");
+    }
+
+    /// The modifyOtherKeys level (`CSI > 4 ; Pv m`) rides in keyboard_flags
+    /// bits 6-7. `CSI > 4 m` and RIS reset it; XTQMODKEYS reports it.
+    #[test]
+    fn frame_keyboard_flags_report_modify_other_keys_level() {
+        const KEYBOARD_FLAGS_OFFSET: usize = 16;
+        let mut grid = TerminalGrid::new(24, 80, 100);
+        let level_after = |grid: &mut TerminalGrid, bytes: &[u8]| {
+            let _ = grid.process(bytes);
+            let _ = grid.process(b"x");
+            grid.serialize_dirty_rows()[KEYBOARD_FLAGS_OFFSET] >> 6
+        };
+
+        assert_eq!(level_after(&mut grid, b""), 0, "default level 0");
+        assert_eq!(level_after(&mut grid, b"\x1b[>4;2m"), 2);
+        assert_eq!(level_after(&mut grid, b"\x1b[>4;1m"), 1);
+        assert_eq!(level_after(&mut grid, b"\x1b[>4m"), 0, "CSI > 4 m resets");
+        assert_eq!(level_after(&mut grid, b"\x1b[>4;2m"), 2);
+        assert_eq!(level_after(&mut grid, b"\x1bc"), 0, "RIS resets");
+
+        // Kitty flags (bits 0-4) stay independent of the level.
+        assert_eq!(level_after(&mut grid, b"\x1b[>4;2m\x1b[>5u"), 2);
+        let _ = grid.process(b"y");
+        assert_eq!(
+            grid.serialize_dirty_rows()[KEYBOARD_FLAGS_OFFSET] & 0x1f,
+            0x05
+        );
+
+        let _ = grid.drain_events();
+        let _ = grid.process(b"\x1b[?4m");
+        let replies: Vec<String> = grid
+            .drain_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                TermEvent::PtyWrite(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies, vec!["\x1b[>4;2m".to_string()], "XTQMODKEYS reply");
     }
 
     /// An alt session never inherits the previous one's lines: `swap_alt` resets
