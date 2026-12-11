@@ -35,7 +35,7 @@ pub(super) fn git_output(path: &Path, args: &[&str]) -> Result<String, String> {
             hook();
         }
     });
-    let output = Command::new("git")
+    let output = crate::cli::background_command("git")
         .args(args)
         .current_dir(path)
         .output()
@@ -339,7 +339,7 @@ fn execute_check_owned(
         .argv
         .first()
         .ok_or("workflow check has no executable")?;
-    let mut command = Command::new(executable);
+    let mut command = crate::cli::background_command(executable);
     command
         .args(check.argv.iter().skip(1))
         .current_dir(path)

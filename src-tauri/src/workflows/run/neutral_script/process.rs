@@ -4,7 +4,7 @@ use crate::workflows::command::executor::{execution_path, local_environment, red
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 impl ScriptAdapter {
@@ -85,7 +85,7 @@ impl ScriptAdapter {
             values.insert(name.clone(), value);
         }
         let argv = invocation.argv();
-        let mut command = Command::new(&argv[0]);
+        let mut command = crate::cli::background_command(&argv[0]);
         local_environment(&mut command, false);
         if let Some(socket) = &self.instance_socket {
             command.env("TUIC_SOCKET", socket);

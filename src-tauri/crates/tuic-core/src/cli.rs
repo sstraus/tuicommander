@@ -118,6 +118,16 @@ pub fn apply_no_window(_cmd: &mut std::process::Command) {
     }
 }
 
+/// Create a `std::process::Command` with [`apply_no_window`] already applied.
+///
+/// Use for background `.output()` and piped `.spawn()` calls — never for
+/// interactive processes that need a visible window.
+pub fn background_command<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    apply_no_window(&mut cmd);
+    cmd
+}
+
 /// Expand a leading `~` or `~/` to `$HOME`. `std::process::Command` and
 /// `std::fs` APIs do not invoke a shell, so tilde is treated as a literal
 /// character and the OS returns ENOENT.
@@ -250,5 +260,11 @@ mod tests {
         assert_eq!(expand_tilde("relative/path"), "relative/path");
         assert_eq!(expand_tilde("~other_user/dir"), "~other_user/dir");
         assert_eq!(expand_tilde(""), "");
+    }
+
+    #[test]
+    fn test_background_command_preserves_program() {
+        let cmd = background_command("git");
+        assert_eq!(cmd.get_program(), "git");
     }
 }

@@ -90,9 +90,10 @@ pub(crate) async fn peer_fqdn(host: &str) -> Option<String> {
 /// Find the Tailscale CLI binary path.
 pub(crate) fn find_binary() -> Option<PathBuf> {
     // Try PATH first (works on all platforms if installed properly)
-    if let Ok(output) = std::process::Command::new(if cfg!(windows) { "where" } else { "which" })
-        .arg("tailscale")
-        .output()
+    if let Ok(output) =
+        crate::cli::background_command(if cfg!(windows) { "where" } else { "which" })
+            .arg("tailscale")
+            .output()
         && output.status.success()
     {
         let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -142,7 +143,7 @@ pub(crate) fn detect() -> TailscaleState {
 
 /// Build every Tailscale invocation through the same process boundary.
 fn cli_command(binary: &std::path::Path) -> std::process::Command {
-    let mut command = std::process::Command::new(binary);
+    let mut command = crate::cli::background_command(binary);
     // PATH can name a symlink to the macOS app executable, so its spelling
     // cannot identify CLI mode. Set it for every child, not the parent process.
     command.env("TAILSCALE_BE_CLI", "1");

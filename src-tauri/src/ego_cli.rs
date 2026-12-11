@@ -190,7 +190,7 @@ async fn execute_at(
     args: &[String],
     cwd: Option<&Path>,
 ) -> Result<std::process::Output, EgoCliError> {
-    let mut command = tokio::process::Command::new(program);
+    let mut command = tokio::process::Command::from(crate::cli::background_command(program));
     command.args(args);
     if let Some(cwd) = cwd {
         command.current_dir(cwd).env_remove("EGO_PROFILE");
