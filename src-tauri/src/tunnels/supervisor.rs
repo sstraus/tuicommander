@@ -222,7 +222,7 @@ async fn supervision_loop(
         let env = build_ssh_env(agent_socket.as_deref());
 
         // Build command — skip argv[0] ("ssh") from args since we set the binary separately.
-        let mut cmd = Command::new(&ssh_binary);
+        let mut cmd = Command::from(crate::cli::background_command(&ssh_binary));
         cmd.args(&args[1..])
             .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(std::process::Stdio::null())
@@ -570,12 +570,14 @@ async fn graceful_kill(child: &mut tokio::process::Child) {
         // at shutdown, which is a hang rather than a leak. An `ssh` with a
         // `ProxyCommand` has exactly that shape.
         if let Some(id) = child.id() {
-            let _ = tokio::process::Command::new(crate::fs::system32_exe("taskkill.exe"))
-                .args(["/PID", &id.to_string(), "/T", "/F"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await;
+            let _ = tokio::process::Command::from(crate::cli::background_command(
+                crate::fs::system32_exe("taskkill.exe"),
+            ))
+            .args(["/PID", &id.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
         }
         let _ = child.kill().await;
         let _ = child.wait().await;

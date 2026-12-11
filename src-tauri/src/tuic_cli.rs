@@ -279,7 +279,7 @@ fn resolve_sidecar_path() -> Result<String, String> {
 /// Run `<path> --version` and return its trimmed stdout (e.g. "tuic 1.1.0").
 /// Returns None if the binary can't be executed or exits non-zero.
 fn cli_version(path: &str) -> Option<String> {
-    let output = std::process::Command::new(path)
+    let output = crate::cli::background_command(path)
         .arg("--version")
         .output()
         .ok()?;
