@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Settings → Notifications can play a local WAV or Ogg Vorbis file instead of the built-in tone, chosen per notification type on desktop with a sound picker in each event row. The Test button is now a play button (▶). Volume, output device, the per-type switches and the preview apply as before. A file plays for at most 4 seconds, and a new sound ends one that is still playing; a missing or unreadable file, or one without audio, plays the built-in tone and logs a warning. Browser and mobile clients keep the built-in tones (#169, #170, thanks to @mliebischer).
+
 ## [2.1.5] - 2026-12-10
 
 ### CI

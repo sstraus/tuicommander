@@ -1029,6 +1029,7 @@ button[data-control-layout="row"].searchResult:hover {
 .applicationPage .notificationEventsHeading label { margin: 0; font-size: inherit; font-weight: inherit; color: inherit; }
 .soundControls { display: flex; justify-content: flex-end; align-items: center; gap: 12px; }
 .soundPattern { width: 36px; display: inline-flex; justify-content: center; padding: 4px; border-radius: var(--radius-md); background: var(--bg-tertiary); }
+.soundSelect { text-overflow: ellipsis; }
 
 @media (pointer: coarse) { .infoBadge { width: 44px; height: 44px; } }
 .infoBadge:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

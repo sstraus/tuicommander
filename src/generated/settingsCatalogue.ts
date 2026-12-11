@@ -6009,7 +6009,7 @@ export const settingsCatalogue = {
       "owner": "machine",
       "area": "notifications",
       "group": "audio_device",
-      "order": 8,
+      "order": 14,
       "path": "/audio_device",
       "labelKey": "settings.catalogue.notifications.audio_device.label",
       "helpKey": "settings.catalogue.notifications.audio_device.help",
@@ -6081,7 +6081,7 @@ export const settingsCatalogue = {
       "owner": "machine",
       "area": "notifications",
       "group": "pr_native_notifications",
-      "order": 11,
+      "order": 17,
       "path": "/pr_native_notifications",
       "labelKey": "settings.catalogue.notifications.pr_native_notifications.label",
       "helpKey": "settings.catalogue.notifications.pr_native_notifications.help",
@@ -6113,7 +6113,7 @@ export const settingsCatalogue = {
       "owner": "machine",
       "area": "notifications",
       "group": "silence_remote_completions",
-      "order": 9,
+      "order": 15,
       "path": "/silence_remote_completions",
       "labelKey": "settings.catalogue.notifications.silence_remote_completions.label",
       "helpKey": "settings.catalogue.notifications.silence_remote_completions.help",
@@ -6132,6 +6132,204 @@ export const settingsCatalogue = {
       "sensitivity": "public",
       "apply": "live",
       "effect": "Updates silence remote completions for the current owner.",
+      "operations": [
+        "get",
+        "set",
+        "reset"
+      ],
+      "confirmationClass": "ordinary"
+    },
+    "notifications.sound_files.attention": {
+      "id": "notifications.sound_files.attention",
+      "store": "notifications",
+      "owner": "machine",
+      "area": "notifications",
+      "group": "sound_files",
+      "order": 13,
+      "path": "/sound_files/attention",
+      "labelKey": "settings.catalogue.notifications.sound_files.attention.label",
+      "helpKey": "settings.catalogue.notifications.sound_files.attention.help",
+      "label": "attention",
+      "schema": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "nullable": true,
+      "default": null,
+      "availability": {
+        "status": "available"
+      },
+      "choices": null,
+      "sensitivity": "private",
+      "apply": "live",
+      "effect": "Sets the attention sound file for the current owner.",
+      "operations": [
+        "get",
+        "set",
+        "reset"
+      ],
+      "confirmationClass": "ordinary"
+    },
+    "notifications.sound_files.completion": {
+      "id": "notifications.sound_files.completion",
+      "store": "notifications",
+      "owner": "machine",
+      "area": "notifications",
+      "group": "sound_files",
+      "order": 10,
+      "path": "/sound_files/completion",
+      "labelKey": "settings.catalogue.notifications.sound_files.completion.label",
+      "helpKey": "settings.catalogue.notifications.sound_files.completion.help",
+      "label": "completion",
+      "schema": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "nullable": true,
+      "default": null,
+      "availability": {
+        "status": "available"
+      },
+      "choices": null,
+      "sensitivity": "private",
+      "apply": "live",
+      "effect": "Sets the completion sound file for the current owner.",
+      "operations": [
+        "get",
+        "set",
+        "reset"
+      ],
+      "confirmationClass": "ordinary"
+    },
+    "notifications.sound_files.error": {
+      "id": "notifications.sound_files.error",
+      "store": "notifications",
+      "owner": "machine",
+      "area": "notifications",
+      "group": "sound_files",
+      "order": 9,
+      "path": "/sound_files/error",
+      "labelKey": "settings.catalogue.notifications.sound_files.error.label",
+      "helpKey": "settings.catalogue.notifications.sound_files.error.help",
+      "label": "error",
+      "schema": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "nullable": true,
+      "default": null,
+      "availability": {
+        "status": "available"
+      },
+      "choices": null,
+      "sensitivity": "private",
+      "apply": "live",
+      "effect": "Sets the error sound file for the current owner.",
+      "operations": [
+        "get",
+        "set",
+        "reset"
+      ],
+      "confirmationClass": "ordinary"
+    },
+    "notifications.sound_files.info": {
+      "id": "notifications.sound_files.info",
+      "store": "notifications",
+      "owner": "machine",
+      "area": "notifications",
+      "group": "sound_files",
+      "order": 12,
+      "path": "/sound_files/info",
+      "labelKey": "settings.catalogue.notifications.sound_files.info.label",
+      "helpKey": "settings.catalogue.notifications.sound_files.info.help",
+      "label": "info",
+      "schema": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "nullable": true,
+      "default": null,
+      "availability": {
+        "status": "available"
+      },
+      "choices": null,
+      "sensitivity": "private",
+      "apply": "live",
+      "effect": "Sets the info sound file for the current owner.",
+      "operations": [
+        "get",
+        "set",
+        "reset"
+      ],
+      "confirmationClass": "ordinary"
+    },
+    "notifications.sound_files.question": {
+      "id": "notifications.sound_files.question",
+      "store": "notifications",
+      "owner": "machine",
+      "area": "notifications",
+      "group": "sound_files",
+      "order": 8,
+      "path": "/sound_files/question",
+      "labelKey": "settings.catalogue.notifications.sound_files.question.label",
+      "helpKey": "settings.catalogue.notifications.sound_files.question.help",
+      "label": "question",
+      "schema": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "nullable": true,
+      "default": null,
+      "availability": {
+        "status": "available"
+      },
+      "choices": null,
+      "sensitivity": "private",
+      "apply": "live",
+      "effect": "Sets the question sound file for the current owner.",
+      "operations": [
+        "get",
+        "set",
+        "reset"
+      ],
+      "confirmationClass": "ordinary"
+    },
+    "notifications.sound_files.warning": {
+      "id": "notifications.sound_files.warning",
+      "store": "notifications",
+      "owner": "machine",
+      "area": "notifications",
+      "group": "sound_files",
+      "order": 11,
+      "path": "/sound_files/warning",
+      "labelKey": "settings.catalogue.notifications.sound_files.warning.label",
+      "helpKey": "settings.catalogue.notifications.sound_files.warning.help",
+      "label": "warning",
+      "schema": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "nullable": true,
+      "default": null,
+      "availability": {
+        "status": "available"
+      },
+      "choices": null,
+      "sensitivity": "private",
+      "apply": "live",
+      "effect": "Sets the warning sound file for the current owner.",
       "operations": [
         "get",
         "set",
@@ -6332,7 +6530,7 @@ export const settingsCatalogue = {
       "owner": "machine",
       "area": "notifications",
       "group": "toasts_in_bell",
-      "order": 10,
+      "order": 16,
       "path": "/toasts_in_bell",
       "labelKey": "settings.catalogue.notifications.toasts_in_bell.label",
       "helpKey": "settings.catalogue.notifications.toasts_in_bell.help",

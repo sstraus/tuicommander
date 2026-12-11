@@ -255,6 +255,47 @@ describe("notificationsStore", () => {
 		});
 	});
 
+	describe("setSoundFile()", () => {
+		it("stores the file, hands it to the player and saves it", async () => {
+			await testInScopeAsync(async () => {
+				store.setSoundFile("question", "/sounds/question.ogg");
+				expect(store.state.config.sound_files.question).toBe("/sounds/question.ogg");
+				expect(mockManager.updateConfig).toHaveBeenLastCalledWith({
+					sound_files: { question: "/sounds/question.ogg" },
+				});
+				await vi.waitFor(() =>
+					expect(mockInvoke).toHaveBeenCalledWith(
+						"save_notification_config",
+						expect.objectContaining({
+							config: expect.objectContaining({ sound_files: { question: "/sounds/question.ogg" } }),
+						}),
+					),
+				);
+			});
+		});
+
+		it("null returns that type to the built-in tone and leaves others alone", () => {
+			testInScope(() => {
+				store.setSoundFile("question", "/sounds/question.ogg");
+				store.setSoundFile("error", "/sounds/error.wav");
+				store.setSoundFile("question", null);
+				expect(store.state.config.sound_files.question).toBeNull();
+				expect(store.state.config.sound_files.error).toBe("/sounds/error.wav");
+				expect(mockManager.updateConfig).toHaveBeenLastCalledWith({
+					sound_files: { question: null, error: "/sounds/error.wav" },
+				});
+			});
+		});
+
+		it("reset() drops every sound file", () => {
+			testInScope(() => {
+				store.setSoundFile("completion", "/sounds/done.ogg");
+				store.reset();
+				expect(store.state.config.sound_files).toEqual({});
+			});
+		});
+	});
+
 	describe("isEnabled()", () => {
 		it("returns enabled state", () => {
 			testInScope(() => {

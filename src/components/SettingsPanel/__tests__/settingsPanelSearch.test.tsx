@@ -45,6 +45,7 @@ vi.mock("../../../stores/notifications", () => ({
 				enabled: true,
 				volume: 0.5,
 				sounds: { question: true, error: true, completion: true, warning: true },
+				sound_files: {},
 			},
 		},
 		setEnabled: vi.fn(),

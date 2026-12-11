@@ -49,6 +49,7 @@ describe("NotificationManager", () => {
 				sound: "question",
 				volume: 0.5,
 				device: null,
+				file: null,
 			});
 		});
 
@@ -81,6 +82,7 @@ describe("NotificationManager", () => {
 				sound: "completion",
 				volume: 0.5,
 				device: null,
+				file: null,
 			});
 		});
 
@@ -118,6 +120,7 @@ describe("NotificationManager", () => {
 				sound: "completion",
 				volume: 0.8,
 				device: null,
+				file: null,
 			});
 		});
 
@@ -127,6 +130,59 @@ describe("NotificationManager", () => {
 			await expect(manager.play("question")).resolves.toBeUndefined();
 		});
 
+		it("sends the sound file configured for that type", async () => {
+			manager.updateConfig({ sound_files: { question: "/sounds/question.ogg" } });
+			await manager.play("question");
+			await vi.advanceTimersByTimeAsync(600);
+			await manager.play("completion");
+			expect(mockInvoke).toHaveBeenNthCalledWith(1, "play_notification_sound", {
+				sound: "question",
+				volume: 0.5,
+				device: null,
+				file: "/sounds/question.ogg",
+			});
+			// Types without a file keep the built-in tone.
+			expect(mockInvoke).toHaveBeenNthCalledWith(2, "play_notification_sound", {
+				sound: "completion",
+				volume: 0.5,
+				device: null,
+				file: null,
+			});
+		});
+
+		// Catches: the Settings Test button previewing a different sound, volume or
+		// device than the notification the user will actually hear.
+		it("Test button and real notification send the same request", async () => {
+			manager.updateConfig({
+				volume: 0.7,
+				audio_device: "Desk Speakers",
+				sound_files: { attention: "/sounds/call.wav" },
+			});
+			await manager.play("attention", { force: true });
+			await vi.advanceTimersByTimeAsync(600);
+			await manager.play("attention");
+			expect(mockInvoke).toHaveBeenCalledTimes(2);
+			expect(mockInvoke.mock.calls[0]).toEqual(mockInvoke.mock.calls[1]);
+			expect(mockInvoke.mock.calls[0][1]).toEqual({
+				sound: "attention",
+				volume: 0.7,
+				device: "Desk Speakers",
+				file: "/sounds/call.wav",
+			});
+		});
+
+		it("a cleared sound file plays the built-in tone again", async () => {
+			manager.updateConfig({ sound_files: { info: "/sounds/info.wav" } });
+			manager.updateConfig({ sound_files: { info: null } });
+			await manager.play("info");
+			expect(mockInvoke).toHaveBeenCalledWith("play_notification_sound", {
+				sound: "info",
+				volume: 0.5,
+				device: null,
+				file: null,
+			});
+		});
+
 		it("passes configured volume to Rust", async () => {
 			manager.setVolume(0.8);
 			await manager.play("completion");
@@ -134,6 +190,7 @@ describe("NotificationManager", () => {
 				sound: "completion",
 				volume: 0.8,
 				device: null,
+				file: null,
 			});
 		});
 	});
