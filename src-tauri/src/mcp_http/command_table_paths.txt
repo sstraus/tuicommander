@@ -315,6 +315,8 @@
 /repo/post-pr-review
 /repo/pr-action-state
 /repo/pr-auto-merge
+/repo/pr-comment-checkbox
+/repo/pr-conversation-view
 /repo/pr-diff
 /repo/pr-draft-review
 /repo/pr-line-threads
@@ -324,6 +326,7 @@
 /repo/pr-rerun-failed
 /repo/pr-review
 /repo/pr-review-threads
+/repo/pr-thread-agent-prompt
 /repo/pr-thread-comments
 /repo/pr-thread-reply
 /repo/pr-thread-resolved
@@ -334,6 +337,7 @@
 /repo/remote-url
 /repo/remotes
 /repo/remove-orphan
+/repo/review-suggestion
 /repo/run-git
 /repo/stage
 /repo/stash
@@ -414,6 +418,7 @@
 /tasks/project
 /tasks/start-work-prompt
 /terminal/theme-colors
+/timeline/acknowledge
 /timeline/list
 /timeline/record
 /tunnels/active
@@ -437,6 +442,7 @@
 /worktrees
 /worktrees/archived
 /worktrees/archived/remove
+/worktrees/batch/safe
 /worktrees/cleanup-keep
 /worktrees/dir
 /worktrees/finalize

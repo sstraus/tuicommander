@@ -4,12 +4,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
+#[schemars(inline)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Put {
     pub names: Vec<String>,
+    /// Write-only values in names order (put)
     pub values: Vec<String>,
+    /// Task id (put); agent spawn scope selects these values
     pub scope: String,
+    /// Seconds until new injection is revoked; existing session masks survive until teardown
+    #[schemars(range(min = 1))]
     pub ttl: u64,
 }
 

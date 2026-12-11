@@ -16,6 +16,16 @@
   word-break: break-word;
 }
 
+/* Compact rendered task controls follow the surrounding panel text. */
+[data-markdown-density="compact"] #markdown-content input[type="checkbox"] {
+  /* Form controls default to the UA control font (13.33px); 1em must be the text size. */
+  font-size: inherit;
+  width: 1em;
+  height: 1em;
+  margin: 0 0.4em 0 0;
+  vertical-align: -0.15em;
+}
+
 #markdown-content h1,
 #markdown-content h2,
 #markdown-content h3,

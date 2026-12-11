@@ -79,7 +79,7 @@ describe("mobile history editing", () => {
 			// A repeated history snapshot must still be handled when explicitly
 			// requested after local edits (the transport text itself is unchanged).
 			fireEvent.click(view.getByRole("button", { name: key }));
-			await Promise.resolve();
+			await waitFor(() => expect(writes()).toEqual([sequence, "\x7f\x7f\x7fnew", sequence]));
 			receiveLine!("echo old");
 			expect(composer.value).toBe("echo old");
 		},
@@ -90,7 +90,7 @@ describe("mobile history editing", () => {
 		const composer = view.getByRole("textbox") as HTMLTextAreaElement;
 		fireEvent.input(composer, { target: { value: "echo draft" } });
 		fireEvent.click(view.getByRole("button", { name: "↓" }));
-		await Promise.resolve();
+		await waitFor(() => expect(writes()).toEqual(["echo draft", "\x1b[B"]));
 		receiveLine!("");
 		expect(composer.value).toBe("");
 		fireEvent.input(composer, { target: { value: "pwd" } });

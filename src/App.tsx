@@ -11,6 +11,11 @@ import { PromptOverlay } from "./components/PromptOverlay";
 import type { SettingsContext } from "./components/SettingsPanel";
 import { SETTINGS_SECTION_EGO } from "./components/SettingsPanel/sections";
 import { Sidebar } from "./components/Sidebar";
+import {
+	removeSelectedWorktrees,
+	SafeWorktreesDialog,
+	type SafeWorktreesReport,
+} from "./components/Sidebar/SafeWorktreesDialog";
 import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
 import { TerminalArea } from "./components/TerminalArea";
@@ -109,7 +114,7 @@ import { repositoriesStore } from "./stores/repositories";
 import { settingsStore } from "./stores/settings";
 import { tasksStore } from "./stores/tasks";
 import { terminalsStore } from "./stores/terminals";
-import { TOAST_ACTIVITY_SECTION_ID } from "./stores/toasts";
+import { TOAST_ACTIVITY_SECTION_ID, toastsStore } from "./stores/toasts";
 import { uiStore } from "./stores/ui";
 import { updaterStore } from "./stores/updater";
 import { userActivityStore } from "./stores/userActivity";
@@ -479,6 +484,7 @@ const App: Component = () => {
 
 	const [promptInspectorSessionId, setPromptInspectorSessionId] = createSignal<string | null>(null);
 	const terminalContextMenus = useTerminalContextMenus({
+		contextMenuVisible: contextMenu.visible,
 		openPromptInspector: setPromptInspectorSessionId,
 		agentDetection,
 		gitOps,
@@ -652,7 +658,28 @@ const App: Component = () => {
 		},
 	};
 
+	const [safeWorktreeReview, setSafeWorktreeReview] = createSignal<{
+		repoPath: string;
+		preview: SafeWorktreesReport;
+	}>();
+	const reviewSafeWorktrees = async () => {
+		const repo = repositoriesStore.getActive();
+		if (!isTauri() || !repo || repo.connectionId || repo.isGitRepo === false) {
+			toastsStore.add("Worktree cleanup", "Select a local Git repository first.", "info");
+			return;
+		}
+		const repoPath = repo.path;
+		try {
+			const preview = await invoke<SafeWorktreesReport>("safe_worktrees", { repoPath });
+			if (preview.candidates.length || preview.kept.length) setSafeWorktreeReview({ repoPath, preview });
+			else toastsStore.add("Worktree cleanup", "No merged worktrees to review.", "info");
+		} catch (error) {
+			toastsStore.add("Worktree cleanup failed", String(error), "error");
+		}
+	};
+
 	const actionEntries = useCommandPaletteActions({
+		reviewSafeWorktrees,
 		shortcutHandlers,
 		gitOps,
 		splitPanes,
@@ -685,6 +712,7 @@ const App: Component = () => {
 	useShortcutRegistration(shortcutHandlers);
 
 	useNativeMenuBridge({
+		reviewSafeWorktrees,
 		shortcutHandlers,
 		terminalLifecycle,
 		gitOps,
@@ -708,6 +736,7 @@ const App: Component = () => {
 				<div id="app-body">
 					<main id="main">
 						<TerminalArea
+							onOpenSettings={openSettings}
 							onTerminalFocus={terminalLifecycle.handleTerminalFocus}
 							onCloseTab={terminalLifecycle.closeTerminal}
 							onOpenFilePath={handleOpenFilePath}
@@ -747,7 +776,6 @@ const App: Component = () => {
 					}
 				}}
 				onRun={(shiftKey) => gitOps.handleRunCommand(shiftKey, () => setRunCommandDialogVisible(true))}
-				onReviewPr={gitOps.handleReviewPr}
 				// Toolbar forwards this straight to SmartPromptsDropdown's
 				// "Manage Smart Prompts..." link.
 				onOpenSettings={() => openSettings("smart-prompts")}
@@ -818,7 +846,6 @@ const App: Component = () => {
 					currentBranches={gitOps.currentBranches()}
 					onBackgroundGit={handleBackgroundGit}
 					runningGitOps={runningGitOps()}
-					onReviewPr={gitOps.handleReviewPr}
 				/>
 
 				{/* Main content */}
@@ -847,6 +874,10 @@ const App: Component = () => {
 							onDetachTab={handleDetachTab}
 							onReattachTab={handleReattachTab}
 							onUnsplit={splitPanes.resetLayout}
+							onSplit={(id, direction) => {
+								terminalLifecycle.handleTerminalSelect(id);
+								splitPanes.handleSplit(direction);
+							}}
 							onFocusDetachedTab={handleFocusDetachedTab}
 							getWorktreeTargets={gitOps.getWorktreeTargets}
 							onMoveToWorktree={gitOps.moveTerminalToWorktree}
@@ -855,6 +886,7 @@ const App: Component = () => {
 
 					{/* Terminal container - render ALL terminals so they never unmount (preserves PTY sessions) */}
 					<TerminalArea
+						onOpenSettings={openSettings}
 						onTerminalFocus={terminalLifecycle.handleTerminalFocus}
 						onCloseTab={terminalLifecycle.closeTerminal}
 						onOpenFilePath={handleOpenFilePath}
@@ -868,6 +900,7 @@ const App: Component = () => {
 						{/* Side panels (right panes inside #terminal-container) */}
 						<PanelOrchestrator
 							onOpenSettings={openSettings}
+							onReviewPr={gitOps.handleReviewPr}
 							repoPath={gitOps.currentRepoPath() || null}
 							fsRoot={gitOps.activeWorktreePath() || null}
 							onFileOpen={(fsRoot, filePath, line) => {
@@ -908,7 +941,6 @@ const App: Component = () => {
 							}
 							setStatusInfo(`Renamed branch ${oldName} to ${newName}`);
 						}}
-						onReviewPr={gitOps.handleReviewPr}
 					/>
 				</main>
 			</div>
@@ -926,6 +958,18 @@ const App: Component = () => {
 			<PromptDrawer />
 
 			{/* Browser mode uses the same palette with its HTTP-safe action subset. */}
+			<Show when={safeWorktreeReview()} keyed>
+				{({ repoPath, preview }) => (
+					<SafeWorktreesDialog
+						preview={preview}
+						onClose={() => setSafeWorktreeReview(undefined)}
+						onRemove={(selected) => {
+							setSafeWorktreeReview(undefined);
+							void removeSelectedWorktrees(repoPath, selected);
+						}}
+					/>
+				)}
+			</Show>
 			<CommandPalette actions={actionEntries()} browserMode={!isTauri()} urlActions={paletteUrlActions} />
 
 			{/* Quick branch switcher */}

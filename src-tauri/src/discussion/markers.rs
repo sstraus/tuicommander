@@ -6,14 +6,7 @@
 //! as prose, so they are removed. Fenced and indented code keeps them: an
 //! answer that explains the protocol quotes them on purpose.
 
-lazy_static::lazy_static! {
-    static ref GRAMMAR: serde_json::Value = serde_json::from_str(include_str!(
-        "../../crates/tuic-terminal/src/intent_marker.json"
-    )).expect("reply marker grammar");
-    static ref ANSWER_PREFIX: regex::Regex = regex::Regex::new(
-        GRAMMAR["answerPrefix"].as_str().expect("answer prefix")
-    ).expect("answer prefix regex");
-}
+use tuic_terminal::reply_grammar::ReplyGrammar;
 
 /// The answer text without protocol markers.
 pub(crate) fn strip(text: &str) -> String {
@@ -59,67 +52,33 @@ fn fence_marker(line: &str) -> Option<char> {
         .filter(|c| (*c == '`' || *c == '~') && rest.starts_with(&c.to_string().repeat(3)))
 }
 
-/// A list bullet or a terminal bullet before a marker.
-fn after_bullet(line: &str) -> &str {
-    let line = line.trim_start();
-    let Some(first) = line.chars().next() else {
-        return line;
-    };
-    if GRAMMAR["bullets"]
-        .as_str()
-        .expect("agent bullets")
-        .contains(first)
-    {
-        let rest = &line[first.len_utf8()..];
-        if rest.starts_with([' ', '\t']) {
-            return rest.trim_start();
-        }
-    }
-    line
-}
-
 fn is_ack(line: &str) -> bool {
     line.starts_with("TUICommander v") && line.trim_end().ends_with("is connected.")
 }
 
 fn is_intent(line: &str) -> bool {
-    after_bullet(line)
-        .strip_prefix("intent:")
-        .is_some_and(|rest| rest.starts_with([' ', '\t']))
+    ReplyGrammar::shared().intent_line.is_match(line)
 }
 
 fn is_suggest(line: &str) -> bool {
-    suggest_items(after_bullet(line).trim_end()).is_some()
-}
-
-/// `suggest: [ A | B ]` with two to four items, the whole string.
-fn suggest_items(s: &str) -> Option<usize> {
-    let inner = s
-        .strip_prefix("suggest:")?
-        .trim_start()
-        .strip_prefix('[')?
-        .strip_suffix(']')?;
-    if inner.contains(['[', ']']) {
-        return None;
-    }
-    let count = inner.split('|').filter(|i| !i.trim().is_empty()).count();
-    (2..=4).contains(&count).then_some(count)
+    ReplyGrammar::shared()
+        .suggest_line
+        .captures(line)
+        .is_some_and(|captures| ReplyGrammar::suggestion_items(&captures[1]).is_some())
 }
 
 /// The last line may end with the suggestion on the same row as prose.
 fn strip_trailing_suggest(line: &str) -> &str {
     let trimmed = line.trim_end();
     match trimmed.rfind(" suggest:") {
-        Some(at) if suggest_items(trimmed[at + 1..].trim_end()).is_some() => {
-            trimmed[..at].trim_end()
-        }
+        Some(at) if is_suggest(&trimmed[at + 1..]) => trimmed[..at].trim_end(),
         _ => line,
     }
 }
 
 /// `💬 text` → `text`, keeping a list prefix: `- 💬 text` → `- text`.
 fn strip_answer_marker(line: &str) -> String {
-    let Some(captures) = ANSWER_PREFIX.captures(line) else {
+    let Some(captures) = ReplyGrammar::shared().answer_prefix.captures(line) else {
         return line.to_owned();
     };
     let prefix = captures.get(1).expect("list prefix").as_str();

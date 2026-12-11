@@ -4,18 +4,23 @@ import {
 	buildAgentsOverview,
 	DELIVERED_TTL_MS,
 	type PrInput,
+	type WaitingInput,
 } from "../../components/Sidebar/agentsOverview";
+import { buildTerminalFamily } from "../../utils/terminalFamily";
 
 const NOW = 10_000_000;
 
-function agent(id: string, overrides: Partial<AgentInput> = {}): AgentInput {
+type TestAgent = AgentInput & { sessionId: string; tuicSession: string; parentSession: string | null };
+
+function agent(id: string, overrides: Partial<TestAgent> = {}): TestAgent {
 	return {
 		id,
 		name: id,
 		repoPath: "/repo",
 		repoName: "repo",
 		branch: id,
-		identities: [id, `tuic-${id}`],
+		sessionId: id,
+		tuicSession: `tuic-${id}`,
 		parentSession: null,
 		activity: "busy",
 		intent: null,
@@ -24,6 +29,10 @@ function agent(id: string, overrides: Partial<AgentInput> = {}): AgentInput {
 		deliveredAt: null,
 		...overrides,
 	};
+}
+
+function overviewFor(agents: TestAgent[], prs: PrInput[], waiting: WaitingInput[], now: number) {
+	return buildAgentsOverview(agents, prs, waiting, now, buildTerminalFamily(agents).parentOf);
 }
 
 const pr = (branch: string, number: number): PrInput => ({
@@ -44,7 +53,7 @@ describe("buildAgentsOverview", () => {
 	// Catches: a waiting worker stays inside its coordinator's group in the scrolling
 	// Active block, where a long group can push it out of sight.
 	it("lifts_a_waiting_worker_into_needs_you_and_out_of_its_group", () => {
-		const overview = buildAgentsOverview(
+		const overview = overviewFor(
 			[
 				agent("orc", { activity: "busy" }),
 				agent("w-wait", { parentSession: "tuic-orc", activity: "question" }),
@@ -64,10 +73,10 @@ describe("buildAgentsOverview", () => {
 		expect(overview.counts.activeStates).toEqual({ blocked: 0, working: 2, idle: 0 });
 	});
 
-	// Catches: groups sorted by the coordinator's own state, so a group whose worker is
-	// blocked sinks under a plain working agent; ties must go to the longest wait.
-	it("orders_groups_by_their_most_urgent_member_then_longest_wait", () => {
-		const overview = buildAgentsOverview(
+	// Catches: an error worker left inside Active instead of lifted into Needs you;
+	// the worker must retain its coordinator context and leave its group.
+	it("lifts_error_workers_and_roots_into_needs_you", () => {
+		const overview = overviewFor(
 			[
 				agent("solo-busy", { lastActivityAt: NOW - 600_000 }),
 				agent("orc", { activity: "busy", lastActivityAt: NOW - 1000 }),
@@ -78,13 +87,44 @@ describe("buildAgentsOverview", () => {
 			[],
 			NOW,
 		);
-		expect(ids(overview.active)).toEqual(["orc", "solo-blocked", "solo-busy"]);
+		expect(ids(overview.active)).toEqual(["solo-busy", "orc"]);
+		expect(overview.needsYou.map((item) => item.type === "agent" && item.row.agent.id)).toEqual([
+			"w-blocked",
+			"solo-blocked",
+		]);
+		expect(overview.active[1].children).toEqual([]);
+		expect(overview.active[1].waitingWorkers).toBe(1);
+		expect(overview.needsYou[0]).toMatchObject({ row: { parentName: "orc" } });
+	});
+
+	it("does_not_show_a_coordinator_departing_while_a_worker_is_unfinished", () => {
+		const receipt = { activity: "idle", deliveredAt: NOW - 1000 } as const;
+		const overview = overviewFor(
+			[
+				agent("active-coordinator", receipt),
+				agent("working-worker", { parentSession: "tuic-active-coordinator", activity: "busy" }),
+				agent("waiting-coordinator", { ...receipt, unseen: true }),
+				agent("waiting-worker", { parentSession: "tuic-waiting-coordinator", activity: "question" }),
+				agent("finished-coordinator", receipt),
+				agent("finished-worker", { ...receipt, parentSession: "tuic-finished-coordinator" }),
+				agent("finished-solo", receipt),
+			],
+			[],
+			[],
+			NOW,
+		);
+		expect(overview.active.map((row) => [row.agent.id, row.state])).toEqual([
+			["active-coordinator", "idle"],
+			["waiting-coordinator", "idle"],
+		]);
+		expect(ids(overview.delivered).sort()).toEqual(["finished-coordinator", "finished-solo"]);
+		expect(overview.active[1].waitingWorkers).toBe(1);
 	});
 
 	// Catches: a PR on an agent's branch listed twice (under the agent and in Needs you),
 	// or a finished agent kept in Delivered after its lifetime.
 	it("shows_an_agent_pr_once_and_expires_delivered_rows", () => {
-		const overview = buildAgentsOverview(
+		const overview = overviewFor(
 			[
 				agent("worker", { activity: "busy" }),
 				agent("fresh", { activity: "completed", deliveredAt: NOW - 1000 }),
@@ -125,7 +165,7 @@ describe("buildAgentsOverview", () => {
 			// "solo": one PR keeps today's single row.
 			repoPr("solo", 20, "ci-failed", 300, true),
 		];
-		const items = buildAgentsOverview([], prs, [], NOW).needsYou;
+		const items = overviewFor([], prs, [], NOW).needsYou;
 		expect(
 			items.map((item) =>
 				item.type === "pr-repo"
@@ -143,7 +183,7 @@ describe("buildAgentsOverview", () => {
 			{ reason: "ci-failed", count: 1 },
 		]);
 		expect(busy.oldestAt).toBe(NOW - 700);
-		const overview = buildAgentsOverview([], prs, [], NOW);
+		const overview = overviewFor([], prs, [], NOW);
 		expect(overview.counts).toMatchObject({ needsYou: 7, prs: 7 });
 	});
 });

@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
+
 import { cleanup, fireEvent, render, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { recordedConfig } from "../../__tests__/fixtures/recordedConfig";
 import { aiChatDraft } from "../../components/AIChatPanel/draft";
 import { resetAcpChatBindings } from "../../components/AIChatPanel/useAcpChat";
 import { invoke } from "../../invoke";
@@ -22,14 +24,16 @@ vi.mock("../../services/acpClient", () => ({ acpClient: client }));
 vi.mock("../../transport", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../../transport")>()),
 	isTauri: () => false,
-	rpc: vi.fn(async (command: string) => (command === "load_config" ? { ego_executable: "/tools/ego" } : [])),
+	rpc: vi.fn(async (command: string) =>
+		command === "load_config" ? recordedConfig({ ego_executable: "/tools/ego" }) : [],
+	),
 	subscribeEvents: vi.fn(async () => () => {}),
 }));
 vi.mock("../../invoke", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../../invoke")>()),
 	listen: vi.fn(async () => () => {}),
 	invoke: vi.fn(async (command: string) => {
-		if (command === "load_config") return { ego_executable: "/tools/ego" };
+		if (command === "load_config") return recordedConfig({ ego_executable: "/tools/ego" });
 		if (command === "acp_message_reactions") return {};
 		if (command === "ai_chat_selection") return { workspace: ROOT, sessionId: SESSION };
 		return undefined;
@@ -124,9 +128,10 @@ function acceptPrompt(key: string, turnId: string): void {
 	});
 }
 
-afterEach(() => {
+afterEach(async () => {
 	cleanup();
 	vi.useRealTimers();
+	await vi.dynamicImportSettled();
 	client.prompt.mockReset();
 	client.cancel.mockClear();
 	vi.mocked(invoke).mockClear();

@@ -114,9 +114,9 @@ export interface GitOperationsDeps {
 		getMergedBranches: (repoPath: string) => Promise<string[]>;
 		checkoutRemoteBranch: (repoPath: string, branchName: string) => Promise<void>;
 		assessOrphanCleanup: (repoPath: string) => Promise<Array<{ path: string; safe: boolean; reason?: string }>>;
-		beginOrphanCleanup: (repoPath: string, paths: string[]) => Promise<void>;
-		pendingOrphanCleanupAnswer: (repoPath: string) => Promise<boolean | null>;
-		clearOrphanCleanup: (repoPath: string, kept: boolean) => Promise<void>;
+		beginOrphanCleanup: (repoPath: string, paths: string[]) => Promise<string>;
+		pendingOrphanCleanupAnswer: (repoPath: string, generation: string) => Promise<boolean | null>;
+		clearOrphanCleanup: (repoPath: string, generation: string, kept: boolean) => Promise<void>;
 		removeOrphanWorktree: (
 			repoPath: string,
 			worktreePath: string,
@@ -447,7 +447,7 @@ export function useGitOperations(deps: GitOperationsDeps) {
 				directory: true,
 				multiple: false,
 				title: "Select Repository Folder",
-				defaultPath: repositoriesStore.getActive()?.path ?? "/",
+				defaultPath: repositoriesStore.getActive()?.path ?? (await invoke<string>("get_home_directory")),
 			});
 			if (!selected) return;
 			path = typeof selected === "string" ? selected : selected[0];

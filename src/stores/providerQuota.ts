@@ -34,6 +34,36 @@ export interface QuotaView {
 	until_ms?: number;
 	message?: string;
 }
+export interface QuotaRow {
+	view: QuotaView;
+	active: boolean;
+	/** "Account N" for a named connection, numbered per agent and provider before sorting so it stays stable. */
+	accountNumber?: number;
+}
+
+/**
+ * Percent left in a window, or null once its reset time has passed: the reported
+ * usage then describes a period that is over.
+ */
+export function quotaWindowLeft(window: QuotaWindow, now: number): number | null {
+	const reset = window.resets_at ? Date.parse(window.resets_at) : Number.NaN;
+	if (reset < now) return null;
+	return Math.max(0, Math.min(100, 100 - window.used_percent));
+}
+
+/** Lowest percent left, then soonest reset, over the windows still in their period. */
+function tightest(view: QuotaView, now: number): [number, number] {
+	let best: [number, number] = [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY];
+	for (const window of view.snapshot?.windows ?? []) {
+		const left = quotaWindowLeft(window, now);
+		if (left === null) continue;
+		const parsed = window.resets_at ? Date.parse(window.resets_at) : Number.NaN;
+		const reset = Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+		if (left < best[0] || (left === best[0] && reset < best[1])) best = [left, reset];
+	}
+	return best;
+}
+
 interface BindingChange {
 	session_id: string;
 	key: SubscriptionKey | null;
@@ -49,10 +79,14 @@ let changedViews = new Set<string>();
 let bindingVersions = new Map<string, number>();
 
 export const providerQuotaStore = {
-	overview(sessionId?: string, agent?: string): { view: QuotaView; active: boolean }[] {
+	/**
+	 * One row per account: the in-use account first, then accounts with data by
+	 * their tightest window, then status-only accounts. The sort is stable.
+	 */
+	overview(sessionId?: string, agent?: string, now = Date.now()): QuotaRow[] {
 		const active = sessionId && agent ? this.viewForAgent(sessionId, agent)?.key : null;
 		const activeId = active && keyId(active);
-		const rows = new Map<string, { view: QuotaView; active: boolean }>();
+		const rows = new Map<string, QuotaRow>();
 		for (const view of Object.values(views())) {
 			const id = keyId(view.key);
 			const codex =
@@ -67,7 +101,25 @@ export const providerQuotaStore = {
 					(view.snapshot?.observed_at_ms ?? 0) > (previous.view.snapshot?.observed_at_ms ?? 0));
 			rows.set(group, { view: prefer ? view : previous.view, active: id === activeId || previous?.active === true });
 		}
-		return [...rows.values()];
+		const counts = new Map<string, number>();
+		const numbered = [...rows.values()].map((row) => {
+			const { owner, provider, connection } = row.view.key;
+			if (!connection) return row;
+			const sibling = JSON.stringify([owner, provider]);
+			const accountNumber = (counts.get(sibling) ?? 0) + 1;
+			counts.set(sibling, accountNumber);
+			return { ...row, accountNumber };
+		});
+		const rank = new Map(numbered.map((row) => [row, tightest(row.view, now)]));
+		return numbered.sort((a, b) => {
+			if (a.active !== b.active) return a.active ? -1 : 1;
+			if (!a.view.snapshot !== !b.view.snapshot) return a.view.snapshot ? -1 : 1;
+			const [leftA, resetA] = rank.get(a) ?? [0, 0];
+			const [leftB, resetB] = rank.get(b) ?? [0, 0];
+			if (leftA !== leftB) return leftA < leftB ? -1 : 1;
+			if (resetA !== resetB) return resetA < resetB ? -1 : 1;
+			return 0;
+		});
 	},
 	binding(sessionId: string): SubscriptionKey | null {
 		return bindings()[sessionId] ?? null;

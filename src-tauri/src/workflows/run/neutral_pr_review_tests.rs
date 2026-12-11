@@ -16,7 +16,7 @@ async fn request(f: &Fixture) -> Result<NeutralStartRequest, String> {
         &pull.repository,
         None,
     )?;
-    pr::start_request(
+    let (request, event) = pr::start_intent(
         f.github.as_ref(),
         &f.workflows,
         &f.catalog,
@@ -25,7 +25,11 @@ async fn request(f: &Fixture) -> Result<NeutralStartRequest, String> {
         &binding,
         &pull,
     )
-    .await
+    .await?;
+    Ok(f.owner
+        .store
+        .reserve_trigger(&f.project, &binding.draft.id, event, request, "")?
+        .request)
 }
 
 fn move_head(f: &Fixture, head: char) {
@@ -63,9 +67,74 @@ async fn the_same_head_keeps_the_request_identity_and_a_push_changes_it() {
     f.poll(Some('a'));
     let first = request(&f).await.unwrap();
     assert_eq!(first, request(&f).await.unwrap());
+    assert!(first.request_id.starts_with("trigger:"));
     move_head(&f, 'c');
     let pushed = request(&f).await.unwrap();
     assert_ne!(first.request_id, pushed.request_id);
+}
+
+// Catches a second explicit click after a refused start failing to restore
+// the pending resource slot, or an automatic tick reviving the refused intent.
+#[tokio::test]
+async fn only_a_new_manual_request_requeues_a_refused_review() {
+    let f = fixture();
+    {
+        let mut pr = f.github.state.lock();
+        pr.head = "a".repeat(40);
+        pr.base = "b".repeat(40);
+    }
+    let first = request(&f).await.unwrap();
+    let (_, intent) = f
+        .owner
+        .store
+        .trigger_pending(&f.project)
+        .unwrap()
+        .pop()
+        .unwrap();
+    f.owner.store.supersede_trigger(&intent.receipt).unwrap();
+    f.owner
+        .flush_trigger_intents(&f.workflows, &f.catalog, &f.handlers, &f.project, false)
+        .unwrap();
+    assert!(
+        f.owner
+            .store
+            .trigger_pending(&f.project)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        f.owner
+            .store
+            .neutral_runs_with_request_prefix(&f.project, "trigger:")
+            .unwrap(),
+        Vec::<(String, String)>::new()
+    );
+    assert_eq!(request(&f).await.unwrap(), first);
+    let (_, retried) = f
+        .owner
+        .store
+        .trigger_pending(&f.project)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(retried.receipt, intent.receipt);
+    assert_eq!(retried.admission.disposition, "pending");
+    let run = f
+        .owner
+        .start_neutral(&f.workflows, &retried.request, &f.catalog, &f.handlers)
+        .unwrap();
+    f.owner.store.trigger_started(&retried, &run.id).unwrap();
+    assert_eq!(
+        f.owner.store.trigger_active_runs(&f.project).unwrap(),
+        [run.id]
+    );
+    assert!(
+        f.owner
+            .store
+            .trigger_pending(&f.project)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 // Catches: a project without a PR review binding for the repository starting
@@ -175,7 +244,7 @@ async fn manual_review_start_provenance_preserves_exact_terminal_receipt() {
             Some(NativeCaller::Agent(caller.into())),
         )
     };
-    let request_id_prefix = "pr-review:";
+    let request_id_prefix = "trigger:";
     let runs = || {
         f.owner
             .store
@@ -186,7 +255,7 @@ async fn manual_review_start_provenance_preserves_exact_terminal_receipt() {
     assert_eq!(first.inputs["head"], json!("a".repeat(40)));
     assert_eq!(first.inputs["base"], json!("b".repeat(40)));
     assert!(
-        matches!(start(first.clone(), "unbound"), Err(e) if e == "native caller has no backend capability binding")
+        matches!(start(first.clone(), "unbound"), Err(e) if e == crate::workflows::neutral_api::refusal::NATIVE_CALLER_UNBOUND)
     );
     assert_eq!(runs(), [] as [(String, String); 0]);
     assert_eq!(f.github.review_posts(), [] as [String; 0]);
@@ -229,7 +298,7 @@ async fn manual_review_start_provenance_preserves_exact_terminal_receipt() {
     assert!(matches!(start(exact, "managed"), Err(e) if e == "native caller binding revoked"));
     move_head(&f, 'c');
     assert!(
-        matches!(start(request(&f).await.unwrap(), "unbound"), Err(e) if e == "native caller has no backend capability binding")
+        matches!(start(request(&f).await.unwrap(), "unbound"), Err(e) if e == crate::workflows::neutral_api::refusal::NATIVE_CALLER_UNBOUND)
     );
     assert_eq!(runs().len(), 1);
     assert_eq!(f.github.review_posts(), ["a".repeat(40)]);
@@ -309,18 +378,145 @@ async fn manual_review_start_provenance_types_resolved_mcp_without_capability() 
     assert_eq!(
         reply.expect("local MCP fixture completes"),
         json!({
-            "error": "native caller has no backend capability binding. Ask the project owner to use Review with workflow in the PR details.",
+            "error": "caller_unbound: native caller has no backend capability binding. Ask the project owner to use Review with workflow in the PR details.",
             "code": "pr_review_caller_unbound",
             "effect": "not_started",
             "retryable": false,
         })
     );
+    f.owner
+        .flush_trigger_intents(&f.workflows, &f.catalog, &f.handlers, &f.project, false)
+        .unwrap();
     assert_eq!(
         f.owner
             .store
-            .neutral_runs_with_request_prefix(&f.project, "pr-review:")
+            .neutral_runs_with_request_prefix(&f.project, "trigger:")
             .unwrap(),
         [] as [(String, String); 0]
     );
+    assert!(
+        f.owner
+            .store
+            .trigger_pending(&f.project)
+            .unwrap()
+            .is_empty(),
+        "a refused manual start must not be queued for a later trigger tick"
+    );
+    let conn = f.owner.store.trigger_connection().unwrap();
+    let disposition: String = conn
+        .query_row(
+            "SELECT json_extract(document, '$.admission.disposition') FROM neutral_trigger_intents",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(disposition, "superseded");
     assert_eq!(f.github.review_posts(), [] as [String; 0]);
+}
+
+// Catches: a manual review after a push returning the first manual run. The
+// manual trigger receipt ignores head and base (generation "manual"), so the
+// second start reuses the old intent and reviews a head the PR no longer has.
+#[tokio::test]
+async fn a_manual_review_after_a_push_reserves_the_new_head() {
+    let f = fixture();
+    f.poll(Some('a'));
+    async fn reserve(f: &Fixture) -> super::neutral_trigger_store::TriggerIntent {
+        let pull = pr::parse_url(URL).unwrap();
+        let binding = pr::select(
+            pr::bindings(&f.workflows, &f.project, &pull.repository).unwrap(),
+            &pull.repository,
+            None,
+        )
+        .unwrap();
+        let (request, event) = pr::start_intent(
+            f.github.as_ref(),
+            &f.workflows,
+            &f.catalog,
+            &f.handlers,
+            &f.project,
+            &binding,
+            &pull,
+        )
+        .await
+        .unwrap();
+        f.owner
+            .store
+            .reserve_trigger(&f.project, &binding.draft.id, event, request, "")
+            .unwrap()
+    }
+    move_head(&f, 'b');
+    let first = reserve(&f).await;
+    assert_eq!(first.request.inputs["head"], json!("b".repeat(40)));
+    move_head(&f, 'c');
+    let pushed = reserve(&f).await;
+    assert_eq!(pushed.request.inputs["head"], json!("c".repeat(40)));
+    assert_ne!(first.receipt, pushed.receipt);
+}
+
+// Catches a repeated manual click reusing the old branch's receipt when its
+// destination changes at the same head and base SHA.
+#[tokio::test]
+async fn manual_pr_base_ref_retarget_changes_identity() {
+    let f = fixture();
+    f.poll(Some('a'));
+    let first = request(&f).await.unwrap();
+    assert_eq!(first, request(&f).await.unwrap());
+    f.github.state.lock().base_ref = "release".into();
+    let retargeted = request(&f).await.unwrap();
+    assert_eq!(first.inputs["head"], retargeted.inputs["head"]);
+    assert_eq!(first.inputs["base"], retargeted.inputs["base"]);
+    assert_ne!(first.request_id, retargeted.request_id);
+    assert_eq!(retargeted, request(&f).await.unwrap());
+}
+
+// Catches a current manual request colliding with an old ref-less identity
+// before the store gets to compare its ref-aware deduplication key.
+#[tokio::test]
+async fn manual_pr_base_ref_identity_does_not_reuse_ref_less_receipt() {
+    for base_ref in ["main", "release"] {
+        let f = fixture();
+        {
+            let mut state = f.github.state.lock();
+            state.head = "a".repeat(40);
+            state.base = "b".repeat(40);
+        }
+        let pull = pr::parse_url(URL).unwrap();
+        let binding = pr::select(
+            pr::bindings(&f.workflows, &f.project, &pull.repository).unwrap(),
+            &pull.repository,
+            None,
+        )
+        .unwrap();
+        let (start, mut legacy) = pr::start_intent(
+            f.github.as_ref(),
+            &f.workflows,
+            &f.catalog,
+            &f.handlers,
+            &f.project,
+            &binding,
+            &pull,
+        )
+        .await
+        .unwrap();
+        legacy.generation = format!(
+            "manual:{}:{}",
+            legacy.values["head"].as_str().unwrap(),
+            legacy.values["base"].as_str().unwrap()
+        );
+        legacy.values.remove("base_ref");
+        legacy.schema.fields.remove("base_ref");
+        let old = f
+            .owner
+            .store
+            .reserve_trigger(&f.project, &binding.draft.id, legacy, start, "")
+            .unwrap();
+        f.github.state.lock().base_ref = base_ref.into();
+        let current = request(&f).await.unwrap();
+        assert_ne!(
+            old.request.request_id, current.request_id,
+            "old no-ref identity reused for {base_ref}"
+        );
+        assert_eq!(current, request(&f).await.unwrap());
+    }
 }

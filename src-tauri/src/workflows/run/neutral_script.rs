@@ -117,11 +117,6 @@ fn owner(effect: &NeutralEffect) -> String {
 
 pub(crate) struct ScriptObservation {
     pub effect: EffectObservation,
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the effect outcome carries the outputs")
-    )]
-    pub result: Option<ScriptResult>,
     /// Redacted stderr is diagnostic-only and never parsed as result data.
     pub stderr: String,
 }
@@ -138,7 +133,6 @@ fn failed(effect: &NeutralEffect, diagnostic: String, stopped: bool) -> ScriptOb
             },
             stopped,
         },
-        result: None,
         stderr: String::new(),
     }
 }

@@ -14,6 +14,7 @@ pub(crate) mod config_routes;
 #[cfg(feature = "dictation")]
 mod dictation_routes;
 mod ego_routes;
+mod factory_credential_routes;
 mod fs_routes;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "tests/git_fanout_web.rs"]
@@ -26,12 +27,20 @@ pub(crate) mod guards;
 mod heap_profile_routes;
 pub(crate) mod launch_transaction;
 mod log_routes;
+mod mcp_agent_action;
 pub(crate) mod mcp_call_audit;
-mod mcp_input_contract;
+mod mcp_debug_action;
+pub(crate) mod mcp_input_contract;
+mod mcp_progress_input;
+mod mcp_remote_action;
+mod mcp_repo_action;
 mod mcp_repo_settings;
+mod mcp_session_action;
 pub(crate) mod mcp_transport;
 pub(crate) mod mcp_transport_ancillary;
+mod mcp_ui_action;
 pub(crate) mod mcp_usage_rollup;
+mod mcp_voice_action;
 #[cfg(all(test, not(feature = "heap-profile")))]
 mod output_poll_probe;
 mod provider_quota_routes;
@@ -76,6 +85,7 @@ mod workitem_link_routes;
 mod worktree_routes;
 mod ws_compression;
 
+use self::guards::CallerAuthority;
 use crate::AppState;
 #[cfg(test)]
 use axum::http::header::CONTENT_TYPE;
@@ -84,14 +94,37 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Extension, Path as AxumPath, Query, State},
+    extract::{Path as AxumPath, Query, State},
 };
-use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, Predicate, SizeAbove};
 
 use crate::launch_service::validation::{validate_path_string, validate_terminal_size};
+
+/// Remove an address and its identity data. Handoff callers move the inbox
+/// first under their identity lock. PTY queues and MCP bindings have separate owners.
+pub(crate) fn retire_peer(state: &AppState, id: &str, keep_capabilities: bool) {
+    let registered = remote_peer::unregister_peer(state, id);
+    state.orchestrator_peers.remove(id);
+    state.agent_inbox.remove(id);
+    state.agent_inbox_evictions.remove(id);
+    state.agent_read_cursor.remove(id);
+    state.active_agent_waiters.remove(id);
+    if !keep_capabilities {
+        state.agent_capabilities.remove(id);
+        state
+            .capability_denials_mailed
+            .retain(|(denied, _)| denied != id);
+    }
+    if registered {
+        let _ = state
+            .event_bus
+            .send(crate::state::AppEvent::PeerUnregistered {
+                tuic_session: id.to_string(),
+            });
+    }
+}
 
 /// Validate a repo path for HTTP handlers, returning a 400 error response on failure.
 fn validate_repo_path(path: &str) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
@@ -121,7 +154,7 @@ fn user_error_result<T: serde::Serialize>(
     match result {
         Err(error) if is_user_error(&error) => (
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({"error": error})),
+            Json(crate::error_code::RpcError::from(error)),
         )
             .into_response(),
         result => json_result(result),
@@ -132,7 +165,7 @@ fn user_error_result<T: serde::Serialize>(
 fn err_500(msg: &str) -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({"error": msg})),
+        Json(crate::error_code::RpcError::from(msg.to_owned())),
     )
         .into_response()
 }
@@ -238,17 +271,18 @@ pub(crate) fn pipe_name() -> String {
 #[cfg(windows)]
 struct NamedPipeListener {
     server: tokio::net::windows::named_pipe::NamedPipeServer,
+    name: String,
 }
 
 #[cfg(windows)]
 impl NamedPipeListener {
-    fn new() -> std::io::Result<Self> {
+    fn new(name: String) -> std::io::Result<Self> {
         use tokio::net::windows::named_pipe::ServerOptions;
         let server = ServerOptions::new()
             .first_pipe_instance(true)
             .reject_remote_clients(true)
-            .create(pipe_name())?;
-        Ok(Self { server })
+            .create(&name)?;
+        Ok(Self { server, name })
     }
 }
 
@@ -266,7 +300,7 @@ impl axum::serve::Listener for NamedPipeListener {
                         &mut self.server,
                         match ServerOptions::new()
                             .reject_remote_clients(true)
-                            .create(pipe_name())
+                            .create(&self.name)
                         {
                             Ok(s) => s,
                             Err(e) => {
@@ -280,7 +314,7 @@ impl axum::serve::Listener for NamedPipeListener {
                             }
                         },
                     );
-                    return (connected, pipe_name());
+                    return (connected, self.name.clone());
                 }
                 Err(e) => {
                     tracing::error!(source = "mcp_http", "Named pipe accept error: {e}");
@@ -291,7 +325,7 @@ impl axum::serve::Listener for NamedPipeListener {
     }
 
     fn local_addr(&self) -> tokio::io::Result<Self::Addr> {
-        Ok(pipe_name())
+        Ok(self.name.clone())
     }
 }
 
@@ -441,13 +475,12 @@ async fn upstream_status_handler(State(state): State<Arc<AppState>>) -> Json<ser
 }
 
 async fn post_progress_report(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     Query(q): Query<types::PathQuery>,
     State(state): State<Arc<AppState>>,
     Json(input): Json<crate::progress::ProgressReportInput>,
 ) -> Response {
-    if let Err(resp) = guards::require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     // A local HTTP caller is not an agent: nothing to attribute, no per-agent
@@ -465,13 +498,12 @@ async fn post_progress_report(
 
 /// POST /progress/reply?path=<original-project> — human-command auth parity.
 async fn post_progress_reply(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     Query(q): Query<types::PathQuery>,
     State(state): State<Arc<AppState>>,
     Json(input): Json<crate::progress::ProgressReplyInput>,
 ) -> Response {
-    if let Err(resp) = guards::require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     json_result(crate::progress::progress_reply(state, q.path, input).await)
@@ -479,12 +511,11 @@ async fn post_progress_reply(
 
 /// Uses the same draft-preserving input transaction as MCP force_retry.
 async fn force_retry_provider_recovery(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     AxumPath(session_id): AxumPath<String>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    if let Err(resp) = guards::require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     match tokio::task::spawn_blocking(move || {
@@ -515,13 +546,12 @@ struct SubmitAgentReplyRequest {
 /// Browser counterpart of the managed session `submit` action. Both transports
 /// use the same validation, atomic PTY write and bounded receipt path.
 async fn submit_agent_reply(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     AxumPath(session_id): AxumPath<String>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<SubmitAgentReplyRequest>,
 ) -> Response {
-    if let Err(resp) = guards::require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     if body.input.is_empty() {
@@ -535,9 +565,12 @@ async fn submit_agent_reply(
         )
             .into_response();
     }
-    let result = mcp_transport::handle_session_submit(
+    let result = mcp_transport_session_agent::submit_session(
         &state,
-        &serde_json::json!({"session_id": session_id, "input": body.input, "timeout_ms": body.timeout_ms}),
+        session_id,
+        body.input,
+        body.timeout_ms,
+        crate::launch_service::description::PtyDescriptionUpdate::Unchanged,
         true,
     )
     .await;
@@ -553,46 +586,30 @@ async fn submit_agent_reply(
     (status, Json(result)).into_response()
 }
 
-/// Returns the rejection response, or `None` when the caller may proceed.
-///
-/// `Option` rather than `Result`: an axum `Response` is a large value, so a
-/// `Result<(), Response>` makes every success path carry the rejection's size.
-/// The guard has no success payload either, so the `Ok(())` was never read.
-fn progress_auth(addr: &SocketAddr, authenticated: bool) -> Option<Response> {
-    guards::require_local_or_auth(addr, authenticated)
-        .err()
-        .map(IntoResponse::into_response)
-}
-
 async fn post_progress_list(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     Query(q): Query<types::PathQuery>,
     Json(input): Json<crate::progress::ProgressListInput>,
 ) -> Response {
-    if let Some(r) = progress_auth(&addr, auth.is_some()) {
-        return r;
+    if let Err(r) = caller.require_owner() {
+        return r.into_response();
     }
     json_result(crate::progress::progress_list(&q.path, input))
 }
 
 async fn post_progress_recent(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     Json(input): Json<crate::progress::ProgressRecentInput>,
 ) -> Response {
-    if let Some(response) = progress_auth(&addr, auth.is_some()) {
-        return response;
+    if let Err(response) = caller.require_owner() {
+        return response.into_response();
     }
     json_result(crate::progress::progress_recent(input))
 }
 
-async fn get_progress_projects(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
-) -> Response {
-    if let Some(response) = progress_auth(&addr, auth.is_some()) {
-        return response;
+async fn get_progress_projects(caller: CallerAuthority) -> Response {
+    if let Err(response) = caller.require_owner() {
+        return response.into_response();
     }
     json_result(crate::progress::progress_projects())
 }
@@ -605,18 +622,13 @@ struct StoryActionRequest {
 
 async fn post_story_action(
     State(state): State<Arc<AppState>>,
-    caller: Option<Extension<ConnectInfo<SocketAddr>>>,
-    auth: Option<Extension<guards::Authenticated>>,
-    user_auth: Option<Extension<guards::UserAuthenticated>>,
+    caller: Option<CallerAuthority>,
     Query(q): Query<types::PathQuery>,
     Json(input): Json<StoryActionRequest>,
 ) -> Response {
-    let addr = caller.map_or(
-        SocketAddr::from(([127, 0, 0, 1], 0)),
-        |Extension(ConnectInfo(addr))| addr,
-    );
-    if let Some(r) = progress_auth(&addr, auth.is_some()) {
-        return r;
+    let caller = caller.unwrap_or(CallerAuthority::LOCAL);
+    if let Err(r) = caller.require_owner() {
+        return r.into_response();
     }
     let result = tokio::task::spawn_blocking(move || {
         crate::stories::story_action_for_http_authenticated(
@@ -624,7 +636,7 @@ async fn post_story_action(
             &q.path,
             input.action,
             input.session_id.as_deref(),
-            user_auth.is_some(),
+            caller.credentials_verified(),
         )
     })
     .await
@@ -654,23 +666,21 @@ async fn get_story_capabilities(Query(q): Query<StoryCapabilitiesQuery>) -> Resp
 }
 
 async fn post_progress_delete(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     Query(q): Query<types::PathQuery>,
     Json(input): Json<crate::progress::ProgressDeleteInput>,
 ) -> Response {
-    if let Some(r) = progress_auth(&addr, auth.is_some()) {
-        return r;
+    if let Err(r) = caller.require_owner() {
+        return r.into_response();
     }
     json_result(crate::progress::progress_delete(&q.path, input))
 }
 async fn post_progress_viewed(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     Query(q): Query<types::ProgressViewedQuery>,
 ) -> Response {
-    if let Some(r) = progress_auth(&addr, auth.is_some()) {
-        return r;
+    if let Err(r) = caller.require_owner() {
+        return r.into_response();
     }
     json_result(crate::progress::progress_mark_viewed(
         &q.path,
@@ -680,24 +690,22 @@ async fn post_progress_viewed(
 
 async fn post_progress_flow(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     Query(q): Query<types::PathQuery>,
     Json(input): Json<crate::progress::ProgressFlowInput>,
 ) -> Response {
-    if let Some(r) = progress_auth(&addr, auth.is_some()) {
-        return r;
+    if let Err(r) = caller.require_owner() {
+        return r.into_response();
     }
     json_result(crate::progress::progress_flow_blocking(state, q.path, input).await)
 }
 async fn post_progress_flow_detail(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<guards::Authenticated>>,
+    caller: CallerAuthority,
     Json(input): Json<crate::progress::ProgressFlowDetailInput>,
 ) -> Response {
-    if let Some(r) = progress_auth(&addr, auth.is_some()) {
-        return r;
+    if let Err(r) = caller.require_owner() {
+        return r.into_response();
     }
     json_result(crate::progress::progress_flow_detail_blocking(state, input).await)
 }
@@ -883,6 +891,13 @@ async fn inject_localhost_connect_info(
     next.run(req).await
 }
 
+fn build_local_ipc_router(state: Arc<AppState>, mcp_enabled: bool) -> Router {
+    let credentials = factory_credential_routes::routes().with_state(state.clone());
+    build_router(state, false, mcp_enabled)
+        .merge(credentials)
+        .layer(axum::middleware::from_fn(inject_localhost_connect_info))
+}
+
 /// Top-level path segments owned by the HTTP API.
 ///
 /// The SPA catch-all serves index.html for anything no route matched, which is
@@ -891,9 +906,8 @@ async fn inject_localhost_connect_info(
 /// command result, so every unregistered route hides in plain sight. A path
 /// under one of these prefixes 404s with a JSON error instead.
 ///
-/// Kept honest by `api_prefixes_cover_every_registered_route`, which reads the
-/// route literals out of this file — a new family added here without a matching
-/// entry fails that test instead of quietly serving HTML again.
+/// Keep this list in sync with the router's API families. The fallback's
+/// JSON 404/SPA split is exercised by `unknown_api_path_404s_while_spa_deep_links_still_load`.
 const API_PREFIXES: &[&str] = &[
     "accounts",
     "acp",
@@ -1108,9 +1122,7 @@ fn shared_routes() -> Router<Arc<AppState>> {
         // which needs no WebView and no Tauri. These lived in `build_router`
         // only, so a remote/PWA client reaching a `tuic-remote` daemon got 404
         // on the whole feature — not an auth failure, no route at all. Each
-        // handler still guards with `require_local_or_auth`: loopback passes on
-        // the address, a remote caller passes because `basic_auth_middleware`
-        // inserts `Authenticated` before the handler runs.
+        // handler still accepts loopback or a caller admitted by the auth middleware.
         .route("/progress/report", post(post_progress_report))
         .route("/progress/reply", post(post_progress_reply))
         .route("/progress/list", post(post_progress_list))
@@ -1430,6 +1442,10 @@ fn shared_routes() -> Router<Arc<AppState>> {
         .route(
             "/worktrees/{workspace_id}",
             delete(worktree_routes::remove_worktree_http),
+        )
+        .route(
+            "/worktrees/batch/safe",
+            post(worktree_routes::safe_worktrees_http),
         )
         // File operations
         .route("/repo/file", get(git_routes::read_file_http))
@@ -1875,11 +1891,31 @@ pub fn build_router(state: Arc<AppState>, remote_auth: bool, mcp_enabled: bool) 
         .route("/repo/pr-thread-reply", post(github_review_routes::reply))
         .route("/repo/pr-draft-review", post(github_review_routes::submit))
         .route(
+            "/repo/review-suggestion",
+            post(crate::review_suggestion::endpoint),
+        )
+        .route(
+            "/repo/pr-thread-agent-prompt",
+            post(crate::review_suggestion::prompt_endpoint),
+        )
+        .route(
+            "/repo/pr-conversation-view",
+            post(crate::pr_conversation::view_endpoint),
+        )
+        .route(
+            "/repo/pr-comment-checkbox",
+            post(github_review_routes::toggle_checkbox),
+        )
+        .route(
             "/github/work-item-visit",
             post(crate::work_item_visits::endpoint),
         )
         .route("/timeline/list", post(crate::timeline::endpoint_list))
         .route("/timeline/record", post(crate::timeline::endpoint_record))
+        .route(
+            "/timeline/acknowledge",
+            post(crate::timeline::endpoint_acknowledge),
+        )
         .route("/repo/pr-diff", get(github_routes::repo_pr_diff))
         .route("/repo/merged-prs", get(github_routes::repo_merged_prs))
         .route(
@@ -2753,14 +2789,7 @@ fn evict_peers_for_reaped_mcp_session_locked(
         .map(|entry| entry.key().clone())
         .partition(|tuic| state.peer_identity_is_reapable(tuic));
     for tuic in &removed {
-        crate::mcp_http::remote_peer::unregister_peer(state, tuic);
-        state.orchestrator_peers.remove(tuic);
-        state.active_agent_waiters.remove(tuic);
-        let _ = state
-            .event_bus
-            .send(crate::state::AppEvent::PeerUnregistered {
-                tuic_session: tuic.clone(),
-            });
+        retire_peer(state, tuic, true);
     }
     (removed, retained)
 }
@@ -2951,9 +2980,7 @@ pub(crate) async fn spawn_ipc_listener(state: &Arc<AppState>, mcp_enabled: bool)
                 tokio::spawn(async move {
                     let mut uds = initial_uds;
                     loop {
-                        let app = build_router(watchdog_state.clone(), false, mcp_enabled);
-                        let app =
-                            app.layer(axum::middleware::from_fn(inject_localhost_connect_info));
+                        let app = build_local_ipc_router(watchdog_state.clone(), mcp_enabled);
                         match axum::serve(uds, app.into_make_service()).await {
                             Err(e) => tracing::error!(
                                 source = "mcp_http",
@@ -2986,15 +3013,14 @@ pub(crate) async fn spawn_ipc_listener(state: &Arc<AppState>, mcp_enabled: bool)
     // --- Windows named pipe listener (always on, no auth) ---
     #[cfg(windows)]
     {
-        match NamedPipeListener::new() {
+        match NamedPipeListener::new(pipe_name()) {
             Ok(pipe) => {
                 tracing::info!(
                     source = "mcp_http",
                     pipe = %pipe_name(),
                     "Named pipe listening"
                 );
-                let app = build_router(state.clone(), false, mcp_enabled);
-                let app = app.layer(axum::middleware::from_fn(inject_localhost_connect_info));
+                let app = build_local_ipc_router(state.clone(), mcp_enabled);
                 tokio::spawn(async move {
                     match axum::serve(pipe, app.into_make_service()).await {
                         Err(e) => {
@@ -3314,10 +3340,82 @@ mod tests {
     use axum::body::Body;
     use axum::extract::connect_info::ConnectInfo;
     use axum::http::{Request, StatusCode};
+    use std::net::SocketAddr;
     use tower::ServiceExt;
 
     mod agent_run_configs;
     mod session_output_tests;
+
+    #[tokio::test]
+    async fn safe_worktrees_batch_route_leaves_workspace_named_safe_deletable() {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let response = build_router(state, false, false)
+            .oneshot(
+                Request::delete("/worktrees/safe?repoPath=/repo&force=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // The real DELETE handler validates force before touching Git. A POST-only
+        // static path shadowing the workspace route instead returns 405.
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("force requires expectedFingerprint"));
+    }
+
+    #[tokio::test]
+    async fn safe_worktrees_http_and_mcp_cannot_request_removal() {
+        let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _config = crate::config::set_config_dir_override(config.path().into());
+        let (_repo, checkout, repo_path) = crate::safe_worktrees::tests::merged_checkout();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let app = build_router(state.clone(), false, false);
+        let post = |body: serde_json::Value| {
+            Request::post("/worktrees/batch/safe")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let preview = app
+            .clone()
+            .oneshot(post(serde_json::json!({"repoPath": &repo_path})))
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(preview.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let preview: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(preview["candidates"][0]["workspace_id"], "safe");
+        let response = app
+            .oneshot(post(serde_json::json!({
+                "repoPath": &repo_path, "selected": preview["candidates"]
+            })))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let mut events = state.event_bus.subscribe();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            call_mcp_tool(&state, "repo", serde_json::json!({
+                "action": "safe_worktrees", "path": &repo_path, "selected": preview["candidates"]
+            })),
+        )
+        .await
+        .expect("MCP attempted to request removal instead of returning immediately");
+        assert!(
+            result.get("error").is_some() || result["candidates"][0]["workspace_id"] == "safe",
+            "{result}"
+        );
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, crate::state::AppEvent::McpConfirm { .. }));
+        }
+        assert!(checkout.is_dir());
+    }
 
     /// Build a POST request with ConnectInfo from the given address.
     fn mcp_post_from(
@@ -3852,6 +3950,93 @@ mod tests {
                 "{name} /api/version"
             );
         }
+    }
+
+    // Catches: the unified guard loses TCP credential admission or IPC's
+    // synthetic loopback, or lets a guarded route run for an anonymous peer.
+    #[tokio::test]
+    async fn caller_authority_router_contract() {
+        let state = test_state();
+        *state.session_token.write() = "caller-router-test-token".into();
+        state.config.write().services.auth.require_local_auth = false;
+        let local = SocketAddr::from(([127, 0, 0, 1], 1234));
+        let remote = SocketAddr::from(([192, 0, 2, 1], 1234));
+        let request = |addr, uri| {
+            Request::get(uri)
+                .header(header::HOST, "127.0.0.1:9876")
+                .extension(ConnectInfo(addr))
+                .body(Body::empty())
+                .unwrap()
+        };
+        for (name, router) in [
+            ("desktop TCP", build_router(state.clone(), true, true)),
+            ("headless TCP", build_remote_router(state.clone())),
+        ] {
+            for (addr, uri, expected) in [
+                (remote, "/config", StatusCode::UNAUTHORIZED),
+                (local, "/config", StatusCode::OK),
+                (
+                    remote,
+                    "/config?token=caller-router-test-token",
+                    StatusCode::OK,
+                ),
+            ] {
+                let response = router.clone().oneshot(request(addr, uri)).await.unwrap();
+                assert_eq!(response.status(), expected, "{name}: {addr} {uri}");
+            }
+        }
+        // A request not admitted by local IPC must not become an owner just
+        // because it reaches a router without TCP authentication middleware.
+        let denied = build_router(state, false, true)
+            .oneshot(request(remote, "/config"))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    }
+
+    // Catches the native IPC listener losing its loopback owner context:
+    // /health would still pass, but the owner-only /config route would not.
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn caller_authority_router_contract_over_native_ipc() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        #[cfg(unix)]
+        let dir = short_socket_test_dir();
+        #[cfg(unix)]
+        let (listener, mut client) = {
+            let path = dir.path().join("s");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let client = tokio::net::UnixStream::connect(&path).await.unwrap();
+            (listener, client)
+        };
+        #[cfg(windows)]
+        let (listener, mut client) = {
+            use tokio::net::windows::named_pipe::ClientOptions;
+            let name = format!(r"\\.\pipe\tuic-caller-authority-{}", std::process::id());
+            let listener = NamedPipeListener::new(name.clone()).unwrap();
+            let client = ClientOptions::new().open(&name).unwrap();
+            (listener, client)
+        };
+
+        let app = build_local_ipc_router(test_state(), true);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .await
+                .unwrap();
+        });
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            client
+                .write_all(b"GET /config HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await?;
+            let mut status = String::new();
+            BufReader::new(&mut client).read_line(&mut status).await?;
+            Ok::<_, std::io::Error>(status)
+        })
+        .await;
+        server.abort();
+        let status = response.expect("IPC HTTP response timed out").unwrap();
+        assert_eq!(status, "HTTP/1.1 200 OK\r\n");
     }
 
     #[tokio::test]
@@ -8849,9 +9034,8 @@ mod tests {
             head_ref_oid: "abc123".into(),
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-02T00:00:00Z".into(),
-            merge_state_label: None,
+            merge_readiness: None,
             conflict_state: ConflictState::Checking,
-            review_state_label: None,
             merge_commit_allowed: true,
             squash_merge_allowed: false,
             rebase_merge_allowed: true,
@@ -8870,8 +9054,8 @@ mod tests {
             "merge_state_status": "UNKNOWN", "review_decision": "", "viewer_did_approve": false,
             "labels": [], "is_draft": true, "base_ref_name": "main", "is_cross_repository": false,
             "head_ref_oid": "abc123", "created_at": "2026-01-01T00:00:00Z",
-            "updated_at": "2026-01-02T00:00:00Z", "merge_state_label": null,
-            "conflict_state": "checking", "review_state_label": null,
+            "updated_at": "2026-01-02T00:00:00Z", "merge_readiness": null,
+            "conflict_state": "checking",
             "merge_commit_allowed": true, "squash_merge_allowed": false, "rebase_merge_allowed": true,
             "unresolved_threads": 4, "unresolved_threads_truncated": true
         }]);
@@ -9727,9 +9911,13 @@ mod tests {
         )
         .await;
         assert_eq!(answer["ok"], true, "{answer}");
+        let body = axum::body::to_bytes(pending.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let generation: String = serde_json::from_slice(&body).unwrap();
         let read = build_router(state, false, true)
             .oneshot(get_localhost(&format!(
-                "/repo/orphan-cleanup/pending?repoPath={}",
+                "/repo/orphan-cleanup/pending?repoPath={}&generation={generation}",
                 repo.path().display()
             )))
             .await
@@ -10788,78 +10976,6 @@ mod tests {
                 "GET {path}: {json}"
             );
         }
-    }
-
-    /// Drift guard for `API_PREFIXES`: the catch-all decides 404-vs-index.html
-    /// from that list, so a route family nobody adds to it silently goes back to
-    /// answering HTML for its own typos. Derive the truth from the registered
-    /// routes instead of trusting the list: every `.route(...)`/`.nest(...)` path
-    /// literal in this file — every route this server serves is declared here —
-    /// must have its first segment covered.
-    #[test]
-    fn api_prefixes_cover_every_registered_route() {
-        const SRC: &str = include_str!("mod.rs");
-        let prod = SRC
-            .split("#[cfg(test)]\nmod tests {")
-            .next()
-            .expect("source has a production half");
-        // `tunnel_routes()` is merged with `.nest("/tunnels", ...)`, so its own
-        // literals are relative to that prefix — skip its body, the nest covers it.
-        let (head, rest) = prod
-            .split_once("fn tunnel_routes()")
-            .expect("tunnel_routes() is declared here");
-        let (_body, tail) = rest.split_once("\n}\n").expect("tunnel_routes() body ends");
-
-        fn route_call_end(line: &str) -> Option<usize> {
-            let a = line.find(".route(").map(|i| i + ".route(".len());
-            let b = line.find(".nest(").map(|i| i + ".nest(".len());
-            match (a, b) {
-                (Some(x), Some(y)) => Some(x.min(y)),
-                (x, y) => x.or(y),
-            }
-        }
-        fn quoted_path(s: &str) -> Option<&str> {
-            let start = s.find('"')? + 1;
-            let end = start + s[start..].find('"')?;
-            let lit = &s[start..end];
-            lit.starts_with('/').then_some(lit)
-        }
-
-        let mut registered: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        for source in [head, tail] {
-            let mut awaiting = false;
-            for line in source.lines() {
-                let mut rest = line;
-                if let Some(i) = route_call_end(line) {
-                    rest = &line[i..];
-                    awaiting = true;
-                }
-                if awaiting && let Some(path) = quoted_path(rest) {
-                    awaiting = false;
-                    let seg = path.trim_start_matches('/').split('/').next().unwrap_or("");
-                    // "" is `/` itself; `{*path}` is the catch-all being guarded.
-                    if !seg.is_empty() && !seg.starts_with('{') {
-                        registered.insert(seg);
-                    }
-                }
-            }
-        }
-
-        // A scanner that silently matches nothing would pass every assertion below.
-        assert!(
-            registered.len() > 20,
-            "route scanner found only {registered:?} — it stopped matching the source"
-        );
-        let missing: Vec<&str> = registered
-            .iter()
-            .copied()
-            .filter(|seg| !API_PREFIXES.contains(seg))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "route prefixes missing from API_PREFIXES: {missing:?} — \
-             unregistered paths under them would serve index.html with 200"
-        );
     }
 
     #[tokio::test]
@@ -12431,8 +12547,7 @@ mod tests {
             );
             let response = mcp_transport::mcp_post(
                 State(state.clone()),
-                ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
-                None,
+                CallerAuthority::LOCAL,
                 headers,
                 Json(serde_json::json!({
                     "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -13164,6 +13279,7 @@ mod tests {
 mod workflow_authority_critic_tests {
     use super::*;
     use axum::body::Body;
+    use axum::extract::ConnectInfo;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 

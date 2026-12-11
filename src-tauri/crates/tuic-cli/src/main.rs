@@ -381,7 +381,7 @@ fn main() {
     // non-zero on errors; a hook must never fail its agent (#2632-97ef).
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("agent-state") {
-        std::process::exit(agent_state::run(&args[1..]));
+        std::process::exit(run_agent_state_hook(|| agent_state::run(&args[1..])));
     }
 
     if argv0 == "tmux" {
@@ -417,6 +417,14 @@ fn main() {
         eprintln!("tuic: {e}");
         std::process::exit(1);
     }
+}
+
+fn run_agent_state_hook(dispatch: impl FnOnce() -> i32) -> i32 {
+    #[cfg(windows)]
+    if tuic_ipc::app_instance::select_app_instance_from_env().is_err() {
+        return 0;
+    }
+    dispatch()
 }
 
 fn select_instance(instance: Option<&str>) {
@@ -1809,6 +1817,56 @@ mod tests {
         translate_keys, truncate, without_flag,
     };
     use clap::{CommandFactory, Parser};
+
+    // Catches: early hook dispatch ignoring a named instance or sending to
+    // the default pipe after rejecting an invalid instance. Each row needs
+    // a fresh process because the selected instance is immutable.
+    #[cfg(windows)]
+    #[test]
+    fn windows_agent_state_dispatch_respects_instance() {
+        const ROW: &str = "TUIC_TEST_AGENT_STATE_INSTANCE_ROW";
+        if let Ok(row) = std::env::var(ROW) {
+            let mut pipe = None;
+            let exit = super::run_agent_state_hook(|| {
+                pipe = Some(tuic_ipc::pipe_name(
+                    tuic_ipc::app_instance::current_app_instance(),
+                ));
+                17
+            });
+            let expected = match row.as_str() {
+                "default" => (17, Some(r"\\.\pipe\tuicommander-mcp")),
+                "named" => (17, Some(r"\\.\pipe\tuicommander-mcp-hook-regression")),
+                "invalid" => (0, None),
+                _ => panic!("unexpected test row: {row}"),
+            };
+            assert_eq!((exit, pipe.as_deref()), expected, "{row}");
+            return;
+        }
+        for (row, value) in [
+            ("default", None),
+            ("named", Some("hook-regression")),
+            ("invalid", Some("../bad-instance")),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "tests::windows_agent_state_dispatch_respects_instance",
+                ])
+                .env(ROW, row)
+                .env_remove("TUIC_APP_INSTANCE");
+            if let Some(value) = value {
+                child.env("TUIC_APP_INSTANCE", value);
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{row}: {stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
     // Catches: `tuic open --wait` exiting 0 at once, so `EDITOR="tuic open --wait"` lets
     // `git commit` read the message file before anyone edited it.

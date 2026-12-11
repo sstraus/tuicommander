@@ -198,13 +198,9 @@ fn documented_list_output_feeds_bounded_subflow_aggregate_and_condition() {
         activity: 0,
         field: "items".into(),
     };
-    let api_values = catalog
-        .validate_output(
-            &catalog.pin(&api.id).unwrap(),
-            &handlers,
-            "done",
-            &BTreeMap::from([("items".into(), items)]),
-        )
+    let api_values = api
+        .outputs
+        .resolve(&BTreeMap::from([("items".into(), items)]), "outputs")
         .unwrap();
     let outputs = BTreeMap::from([(
         0,
@@ -239,14 +235,6 @@ fn documented_list_output_feeds_bounded_subflow_aggregate_and_condition() {
         let returned = child
             .definition
             .resolve_outputs("done", &item.inputs, &BTreeMap::new(), &BTreeMap::new())
-            .unwrap();
-        catalog
-            .validate_output(
-                &catalog.pin(&subflow.id).unwrap(),
-                &handlers,
-                "done",
-                &returned.values,
-            )
             .unwrap();
         let fields = returned
             .values

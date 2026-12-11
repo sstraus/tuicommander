@@ -323,7 +323,7 @@ Hold Send with a finger or mouse, then select **Queue** to hold your current age
 - **Question cards** — Single-choice, multiple-choice and free-text cards use the selected theme and open above the terminal key bar, leaving its keys available. Native ego selectors open automatically; use the header question action to hide or reopen them. If a typed reply requires an option selection, the question controls reopen and the draft stays editable. Free-text cards still open on request.
 - **Session detail** — Opening an ego free-text question card preserves your unsent answer. Send submits the complete answer through the guarded human-reply path, whether the card is open or closed; a refused reply keeps the draft. Live output streaming, quick-reply chips (Yes/No/Enter/Ctrl-C), text input. The terminal keybar Ctrl button opens Ctrl+C, Ctrl+B, Ctrl+D and Ctrl+Enter. A choice sends once and closes; tap outside or press Escape to dismiss. Ctrl+C and Ctrl+D use danger colours. Ctrl+Enter is agent-aware: it submits in Claude Code, steers a busy turn in ego, and inserts a newline in Codex, OpenCode, Goose, Grok and pi. Other agents use documented or conservative fallback keys; ordinary Enter remains the submit key.
 - **Files** — Browse a configured repository, view `.md` files as rendered Markdown or other text as plain text, and tap Edit to change and save source files up to 1 MB
-- **Question banner** — Instant notification when any agent needs input, with quick-reply buttons
+- **Needs you** — Tap the count to see session questions, workflow approvals, manual checks and Fabbrica requests. Each row is tappable and shows its project. Open a session question or approval directly. A manual check opens the same story detail as desktop, including its exact acceptance criteria and check/QA actions. Fabbrica requests open their console; outside requests also offer Accept and Decline.
 - **Activity feed** — Chronological event feed grouped by time
 - **Progress** — Select a project with journal entries to read its recent reports
 - **Remote sessions** — Open live output and close a session on its connected owning machine from the same phone page
@@ -332,7 +332,7 @@ Hold Send with a finger or mouse, then select **Queue** to hold your current age
 ### Tips
 
 - Pull down on the sessions list to refresh
-- The question banner appears on all screens — you don't need to be on the sessions tab to respond
+- Needs you is available from the main mobile tabs, not just Sessions. In a terminal, use its existing question controls.
 - Sound notifications can be toggled in the mobile Settings tab
 
 ## SSH Tunnel Management
@@ -891,6 +891,15 @@ give it a separate OS user and HOME rather than sharing those files with another
 owner.
 
 ### Workers that take work only from assignments
+
+Use `--no-workflow-triggers` to prevent enabled local workflow bindings from
+starting runs, while explicit workflow assignments and existing runs continue.
+This switch is separate from the automation scheduler switch below and defaults
+to off. Factory nodes can also select their private lease credential broker with
+`--factory-credentials-socket /run/fabbrica/credential-INSTANCE.sock`; only the
+owning node registers credentials, and desktop accounts are unchanged. See
+[Factory workflow credentials](../backend/workflows.md#ci-wait-and-factory-workers).
+
 
 Start a worker with `--no-automations` when all its work must arrive through
 assigned workflow runs:

@@ -470,6 +470,7 @@ serving a configuration the disk disagrees with. See
 | `DELETE` | `/worktrees` | Remove worktree |
 | `GET` | `/worktrees/paths?path=` | Get linked-worktree paths for a repo, keyed by workspace id and carrying `kind` |
 | `GET` | `/worktrees/lifecycle?repoPath=&workspaceId=` | Fresh dirty/commit/removal-safety verdict for one exact workspace; unknown fails closed |
+| `POST` | `/worktrees/batch/safe` | Preview safe checkouts; bulk removal is desktop-only |
 | `POST` | `/worktrees/run-script` | Run a setup script in a directory; returns exit code and captured output |
 
 ### Dictation and Desktop Integration
@@ -594,9 +595,12 @@ none.
 
 A JSON-RPC 2.0 `notifications/cancelled` message with no `id` receives
 HTTP `202 Accepted` with an empty body. The stdio bridge forwards it to the
-connected local server without writing a response to stdout. This only
-acknowledges the notification: it does not cancel or retry an upstream call,
-and the original request retains its own response.
+connected local server without writing a response to stdout. For a pending
+stdio `maccontrol__do` call, including through `call_tool`, the server matches
+its initialized MCP session and JSON-RPC `requestId`, then forwards cancellation
+with the upstream request ID. The original request reports whether cancellation
+was sent; this does not confirm that all host work stopped or roll back actions.
+Other tools retain their existing handling and deadlines. TUIC never replays the batch.
 
 **Modern (2026-07-28, SEP-2549) — `server/discover`.** One stateless request,
 no `initialize`, no `mcp-session-id` minted or required. The result carries
@@ -778,6 +782,10 @@ Advertised `inputSchema` objects have no root `oneOf`, `anyOf`, or `allOf`:
 Anthropic tool clients reject that shape. Full listing, lazy search, and exact
 schema lookup publish the same flat action enum and properties. Conditional
 requirements are in description text; nested parameter alternatives use `anyOf`.
+The `voice`, `remote`, `debug`, and `workflow` validators and dispatchers each derive
+from their own tagged action enum. `voice speak` requires `text`; `remote update`
+requires `confirmed_sessions` and `expected_sha256`, and `debug invoke_js`
+requires `script` before dispatch.
 The private validator still enforces exclusive alternatives and required fields
 before any effect starts, including grouped workflow actions and agent task handles.
 Static rejection returns a tool error with:
@@ -1333,14 +1341,45 @@ also says the user can turn them off, so their **absence is not** evidence that
 nothing is armed; `action=status` is.
 `the_voice_tool_places_the_notices_the_model_will_receive` pins both sentences.
 
-This table is generated from the same `*_ACTIONS` constants the schemas use, and
-`every_documented_action_constant_matches_schema_and_description` keeps the three
-in step: the constant, the `action` enum in the schema, and a documenting line in
-the tool's own description. It is the gate that closed the gap where `REPO_ACTIONS`
-and the `repo` schema both advertised nine `progress_*` actions that the
-description body never mentioned — invisible to any client reading descriptions
-alone. `debug` is the single exemption: its description points at `action=help`,
-which returns the full usage guide.
+The native `session`, `agent`, `repo`, `ui`, and `browser` validation schemas
+are derived from their Rust action enums. Discovery and validation retain the
+flat field types, including validation of known fields unused by the selected
+action. The private schema checks action-specific requirements before dispatch
+and reports unknown selectors at `/action`. The snapshot compares both views,
+ignoring only equivalent ordering of generated conditional rules.
+Telegram derives its flat field schema from its Rust action enum as well;
+its per-action decoding still runs after caller resolution. Automations derive
+outer action fields from `AutomationAction` and retain the shared wire schemas
+for `definition` and `preset`. Create accepts a draft; update and preview accept
+a saved definition, including the computed `next_run_ms` returned by create.
+The adapter strips that read-only field before decoding the action. The
+`automation_mcp_http_cli_wire_cannot_drift` test exercises the shared transport
+contract; `automations/mcp_tests.rs` checks the saved-definition round trip.
+
+The `secret` schema is derived from `SecretAction` and its payload types. The
+custom decoder preserves the two public forms of `action=put`: literal
+`names`/`values`, or provider `references`.
+Presence of `references` selects that form; a malformed reference request is
+not retried as a literal put. The flat discovery schema still exposes one `put`
+selector.
+
+The `ui design_*` actions translate the action name and pass the original
+options to the Design Mode driver. The test
+`migrated_native_compatibility_design_mode_keeps_embedded_driver_options`
+covers the screenshot and eval options on that wire. The `session` adapter
+resolves `local/id` and remote `connection/id` addresses before local dispatch.
+For remote `input` it strips the address fields and sends the remaining body to
+the owner; `remote_mcp_input_types_text_and_key_into_the_owner_pty` covers that
+forwarding contract.
+
+Use `action=help` for the full guidance where the tool supports it.
+`progress` selects a report kind with `type` in its derived input struct;
+host-written journal kinds are not reportable. `plugin_dev_guide` accepts an
+empty object and has no action selector. Settings uses the owning services'
+derived request union rather than a second MCP-only action enum. The discovery
+meta-tools (`search_tools`, `get_tool_schema`, `call_tool`) and `batch` also have
+no action selector. In particular, `call_tool` and the members of `batch` carry
+arguments for a separately named tool, which validates its own input.
 
 #### Send to the coordinator without discovery
 
@@ -1363,6 +1402,8 @@ of three names for the same terminal: the **PTY id** the server minted, the
 (`tu-1`). `AppState::resolve_session_ref` maps the first two forms onto the live PTY
 id and `AppState::resolve_peer_ref` maps any of them back onto the peer identity that
 owns that terminal, so a model never has to remember which of the three it was handed.
+If a required `session_id` is missing, the error names the accepted address forms
+and points to `session action=list`.
 
 Resolution deliberately **falls through instead of failing**. A reference that matches
 nothing is passed to the action unchanged, because a session whose process has exited
@@ -2525,6 +2566,13 @@ When MCP-only (localhost):
 - No authentication required
 - Localhost binding only
 
+HTTP route guards extract `CallerAuthority` from the connection address and the
+existing authentication middleware. It distinguishes transport admission from
+verified credentials: legacy route guards accept admission or loopback, owner
+checks require verified credentials or loopback, and local publication requires
+loopback itself. Unix sockets and named pipes still supply a loopback address;
+ACP bridge grants and the `/mcp/peer` daemon token remain separate checks.
+
 ## Security Model
 
 - **Default:** Local IPC (Unix socket or Windows named pipe), with filesystem/user access controls and no HTTP credentials. The TCP listener is opt-in.
@@ -2605,6 +2653,9 @@ native MCP cursor, redaction and exited-session contract through `format=mcp` or
 
 Peer discovery includes local and connected remote registries. Use a returned peer
 `address`, or pass `connection_id` with `to`. `local/id` addresses the desktop.
+A directory lookup queries at most eight remote registries at once within one
+20-second remote budget. It returns reachable rows plus `connection_errors` for
+hosts that failed or did not finish in time.
 The desktop opens an authenticated `/mcp/peer` WebSocket to each configured daemon.
 This duplex mail link carries register, list_peers, send, inbox and wait only; process
 creation is excluded. A daemon sends to the desktop or another daemon through the hub.
@@ -2612,7 +2663,8 @@ The authenticated link determines sender provenance. Destination delivery reuses
 inbox and wake handling, preserving the message body in the inbox.
 
 Local mail survives hub loss. Cross-host failure names the connection; uncertain
-acknowledgements must not be retried blindly. Lifecycle mail retains its message identity
+acknowledgements must not be retried blindly. Cancelling a caller releases its local
+reply registration, not a message already handed to the remote link. Lifecycle mail retains its message identity
 in the bounded native outbox until acknowledged. Reconnect retries those notices without
 duplicating an already retained destination message.
 
@@ -3421,7 +3473,7 @@ Workflow `run` input supports read-only `inspect` and the WF15 release `authoriz
 
 ### Attention projection
 
-`GET /agents/attention` exposes the shared Rust snapshot of waiting items and agent health on desktop and headless routers. Native report publication, input submission and relevant story mutations dual-publish `boss-attention-changed`. Workflow changes use the existing workflow event. Remote session-state or attention events reseed authoritative session rows, then publish an origin-stamped attention invalidation; failed refreshes clear cached stages rather than retaining old stages as current.
+`GET /agents/attention` exposes the shared Rust snapshot of waiting items and agent health on desktop and headless routers. Native report publication, input submission and relevant story mutations dual-publish `boss-attention-changed`. Workflow changes use the existing workflow event. Remote session-state or attention events reseed authoritative session rows, then publish an origin-stamped attention invalidation; failed refreshes clear cached stages rather than retaining old stages as current. The connection mirror also refreshes owner-local manual checks on SSE attachment, owner attention and repository invalidations, and lag recovery. It announces changes after storing them and retains last-known checks when the owner cannot provide a complete answer.
 
 ### Portfolio workflow actions
 
@@ -3507,3 +3559,14 @@ Shared peer/task identities, path and terminal-size validation, PTY registration
 and progress publication belong to application modules rather than HTTP adapters.
 Both worktree adapters call `launch_service::workspace` directly and map its
 `WorkspaceError` themselves; MCP does not discard an HTTP wrapper's status.
+
+### Startup dialog lifecycle mail
+
+A managed child waiting at a recognized startup confirmation sends its parent
+an `awaiting_input` `state_change` notice with the existing `prompt`,
+`confident`, and `source` fields plus `dialog_kind`. Supported kinds are
+`workspace_trust`, `additional_directory_trust`, `external_imports`, and `hook_trust`.
+The parent does not need to scrape the terminal to distinguish these dialogs.
+A textless native blocked marker can precede this typed enrichment. No new
+automatic answers are implied by this notification. Selection and wrapping
+changes do not send another typed notice for the same open dialog kind.

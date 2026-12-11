@@ -82,9 +82,11 @@ Terminals are **never unmounted** from the DOM. When you switch branches or tabs
 
 ### CLI / Chat view
 
+A supported transcript can show an explicitly selected image between reply paragraphs. Tap the image or press Enter with it focused to inspect it; Back or Escape returns to the reply. If only an image marker was retained, Chat shows **Image unavailable** and does not guess a file. Switching to CLI leaves the terminal session running as before.
+
 Busy Session Chat sends wait in TUIC’s idle-gate queue on desktop and mobile. Each host-owned Pending prompt has Cancel and, for Claude, Codex and ego, a Send now action. Send now forces the same steering flow for all three: interrupt the current turn with Escape, wait for its ready composer, then submit the selected prompt before queued mail. It does not background a tool or queue text inside the busy CLI. This applies while Stop hooks run too. The tooltip reads **Send now: stop the current request**. A prompt already claimed by another sender is not sent again. A refused action keeps an unwritten prompt queued and reports the error; an uncertain write requires inspection, not an automatic retry. Native CLI receipts from earlier direct sends remain read-only.
 
-Session Chat and its composer belong to their terminal tab. **Go to repo** on a
+Session Chat and its composer belong to their terminal tab. Remote terminal Chat reads from the daemon hosting the session, even when the tab is in the Global Workspace. **Go to repo** on a
 progress toast opens the reporting terminal when it is still open. Otherwise it
 selects a surviving tab in the destination workspace, or clears the terminal area
 when that workspace has none. It does not leave a foreign repository's Chat active.
@@ -134,7 +136,7 @@ Older recorded prompts with a prompt ID also appear when Claude did not record a
 - **Double-click** a tab to rename it (inline editing)
 - Press **Enter** to confirm, **Escape** to cancel
 - Explicit custom names persist through reconnects and are never replaced by agent output
-- Agent labels from the launch menus are base names, not custom names. Agent intent and terminal titles can replace them. An explicit user or MCP rename remains protected.
+- Agent labels from the launch menus are base names, not custom names. The readable name is protected during launch. After the first ready agent state or return to the shell, terminal titles can replace it. Agent intent titles can refine it throughout. An explicit user or MCP rename remains protected.
 - Spawn-assigned agent labels are base names: an `intent: text (Title)` marker may replace them with the current work phase, even when its text wraps across many terminal rows
 - Mobile CLI also keeps complete `intent:` text visible, rejoins terminal soft wraps, and tints every browser-wrapped row with the same theme warning colour.
 - The canvas keeps `intent:` rows visible with a theme-aware warning tint for ego, Claude and Codex. It removes complete `suggest:` marker rows and their continuation rows from the displayed grid. They occupy no selectable line and are excluded from copied text, including selections that cross scrollback. Suggestion chips remain independent of this projection. When blank separators surround the removed block, one separator remains instead of two adjacent blank lines.
@@ -405,6 +407,8 @@ Canceling a Codex approval with Esc clears its question indicator when Codex ret
 
 ### Queueing Follow-up Commands
 
+Closing a reopened session before its unsent draft has loaded does not erase the saved draft.
+
 Compose starts at one line. Newlines and wrapped text grow the editor up to 96px, then the draft scrolls inside it. Clearing the draft or sending it returns the editor to one line.
 
 In Compose, paste an image, drop PNG, JPEG, WebP or GIF files on the editor, or use **Attach images** beside Send to choose several. Drops insert at the pointer; picked files replace the current selection in their chosen order. Each saved image appears as `[image: <path>]`. Other file types and failed saves show an error without inserting a tag.
@@ -517,6 +521,8 @@ returns to the shell prompt. This terminal protocol is separate from ACP retry.
 
 ### Copying marked answers
 
+In desktop and mobile CLI views, a tool result is quoted output, not an assistant answer. A `💬` inside a tool result stays visible and does not draw a green rail.
+
 CLI selection copy and the Answers view omit leading `💬` protocol markers but leave inline emoji literal. Terminal Chat shows its green answer rail for a marker anywhere in an assistant prose line or list item. Chat hides the marker in the reply and omits it from copied assistant messages, while keeping markers in code and Markdown blockquotes.
 
 ### Spaces at terminal wrap points
@@ -554,3 +560,11 @@ their normal arrow-key behavior.
 Right-click a terminal tab or a session row in the sidebar to copy its session ID, process ID or alias when available.
 
 Right-click a terminal tab or a session row in the sidebar and select **Add to Global Workspace**. For an existing member, select **Remove from Global Workspace** instead. This changes workspace membership without closing the terminal.
+
+### Starting and arranging agents
+
+Use **Start agent** on the tab bar. The menu lists agents installed on the host that owns the repository. A successful probe with no installed agents shows no agents. While discovery is pending or unavailable, the agent menu is empty rather than claiming that every binary is missing. During launch, the tab uses its readable agent name; normal terminal titles resume after the first ready agent state or return to the shell.
+
+Right-click a terminal tab for **Split Right** or **Split Down**. Both use the same pane layout as the split shortcuts. Session identifiers, literal-read controls and captures are under **Diagnostics**; ordinary tab actions remain at the top level.
+
+If Codex's **Chat** switch is unavailable, its tooltip explains that Chat needs a verified session binding. **Set up Chat** opens the existing agent settings. Install hooks there and review `/hooks` in Codex if requested; opening settings does not change hook installation or trust.

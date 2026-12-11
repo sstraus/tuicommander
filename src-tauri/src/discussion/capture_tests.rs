@@ -88,6 +88,40 @@ fn the_answer_is_filed_without_protocol_markers() {
     );
 }
 
+// Catches: discarding a single bracketed item as if it were a valid suggestion.
+#[test]
+fn a_single_suggest_item_stays_in_the_stored_answer() {
+    let scratch = tempfile::tempdir_in(tuic_test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(scratch.path().to_path_buf());
+    let journal = ProgressStore::open().unwrap();
+    for (id, marker, expected) in [
+        ("u1", "suggest: [Yes]", "Yes.\nsuggest: [Yes]"),
+        ("u2", "suggest: [Yes | No]", "Yes."),
+    ] {
+        let updates = [
+            user(id, "Continue?"),
+            agent("m1", &format!("💬 Yes.\n{marker}")),
+        ];
+        let exchange = last_exchange(&updates).unwrap();
+        let q = NewQuestion {
+            project: "/p",
+            pty_id: "discussion-pty",
+            agent_name: None,
+            question: &exchange.question,
+        };
+        let (question, _) = store::record_direct(
+            &journal,
+            &q,
+            &exchange.answer,
+            &source_id(q.pty_id, &exchange.message_id),
+        )
+        .unwrap()
+        .unwrap();
+        let stored = store::get(&journal, question.id).unwrap();
+        assert_eq!(stored.turns[0].answer.as_deref(), Some(expected));
+    }
+}
+
 // Catches: a model-change card glued to the answer, or read as "turn still running".
 #[test]
 fn a_notice_card_is_neither_answer_nor_a_running_turn() {

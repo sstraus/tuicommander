@@ -1,15 +1,16 @@
+import { clampToSchema, settingDescriptor } from "../services/settingsCatalogue";
 import { terminalsStore } from "../stores/terminals";
 
 /** Terminal zoom bounds, shared by every path that changes a terminal's font
  *  size — keyboard, native menu, command palette, floating window and pinch.
  *  They were declared three times over; a pinch that clamps differently from a
  *  keypress is a bug waiting to be found by a user, not by a test. */
-export const MIN_FONT_SIZE = 8;
-export const MAX_FONT_SIZE = 32;
+export const MIN_FONT_SIZE = settingDescriptor("app.font_size").schema.minimum as number;
+export const MAX_FONT_SIZE = settingDescriptor("app.font_size").schema.maximum as number;
 export const FONT_STEP = 2;
 
 export function clampFontSize(fontSize: number): number {
-	return Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, fontSize));
+	return clampToSchema("app.font_size", fontSize);
 }
 
 /**

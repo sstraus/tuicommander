@@ -106,6 +106,7 @@ function createOptions() {
 		setRunCommandDialogVisible: vi.fn(),
 		setTaskQueueVisible: vi.fn(),
 		setShowProcessManager: vi.fn(),
+		reviewSafeWorktrees: vi.fn(),
 		setHelpPanelVisible: vi.fn(),
 	};
 }

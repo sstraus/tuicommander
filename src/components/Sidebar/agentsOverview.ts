@@ -12,9 +12,6 @@ export interface AgentInput {
 	repoPath: string | null;
 	repoName: string | null;
 	branch: string | null;
-	/** Identities a child's `parentSession` may name. */
-	identities: string[];
-	parentSession: string | null;
 	activity: SessionActivity | null;
 	intent: string | null;
 	lastActivityAt: number | null;
@@ -115,6 +112,8 @@ export function agentRowState(agent: AgentInput, now: number): AgentRowState {
 	return "idle";
 }
 
+const needsAttention = (row: AgentRow) => row.state === "waiting" || row.state === "blocked";
+
 const waitedSince = (row: AgentRow) => row.agent.lastActivityAt ?? Number.MAX_SAFE_INTEGER;
 
 /** Most urgent first; a tie goes to the longest wait. */
@@ -177,6 +176,7 @@ export function buildAgentsOverview(
 	prs: PrInput[],
 	waiting: WaitingInput[],
 	now: number,
+	parentIdOf: (id: string) => string | undefined,
 ): AgentsOverview {
 	const prsByBranch = new Map<string, PrInput[]>();
 	for (const pr of prs) {
@@ -185,7 +185,6 @@ export function buildAgentsOverview(
 	}
 	const claimed = new Set<string>();
 	const rows = new Map<string, AgentRow>();
-	const owner = new Map<string, string>();
 	for (const agent of agents) {
 		const key = agent.repoPath && agent.branch ? prKey(agent.repoPath, agent.branch) : null;
 		const own = key ? (prsByBranch.get(key) ?? []) : [];
@@ -198,24 +197,21 @@ export function buildAgentsOverview(
 			parentName: null,
 			waitingWorkers: 0,
 		});
-		for (const identity of agent.identities) owner.set(identity, agent.id);
 	}
 
-	// Waiting agents leave the tree for Needs you, so a long group can never scroll them
+	// Question and error agents leave the tree for Needs you, so a long group can never scroll them
 	// out of sight; their workers stay in Active as top-level rows.
-	const waitingAgents = [...rows.values()].filter((row) => row.state === "waiting").sort(compareRows);
-	const parentOf = (row: AgentRow): AgentRow | null => {
-		const parentId = row.agent.parentSession ? owner.get(row.agent.parentSession) : undefined;
-		const parent = parentId && parentId !== row.agent.id ? rows.get(parentId) : undefined;
-		return parent && parent.state !== "waiting" ? parent : null;
+	const waitingAgents = [...rows.values()].filter(needsAttention).sort(compareRows);
+	const coordinatorOf = (row: AgentRow) => rows.get(parentIdOf(row.agent.id) ?? "");
+	const parentOf = (row: AgentRow) => {
+		const parent = coordinatorOf(row);
+		return parent && !needsAttention(parent) ? parent : null;
 	};
-	// One level of nesting: a worker hangs under its coordinator; deeper chains and
-	// cycles stay top level rather than vanish.
+	// One level of nesting in the pinned view: deeper workers stay visible as roots.
 	const roots: AgentRow[] = [];
 	for (const row of rows.values()) {
-		if (row.state === "waiting") {
-			const parentId = row.agent.parentSession ? owner.get(row.agent.parentSession) : undefined;
-			const parent = parentId && parentId !== row.agent.id ? rows.get(parentId) : undefined;
+		if (needsAttention(row)) {
+			const parent = coordinatorOf(row);
 			if (parent) {
 				row.parentName = parent.agent.name;
 				parent.waitingWorkers++;
@@ -232,8 +228,11 @@ export function buildAgentsOverview(
 	const delivered: AgentRow[] = [];
 	for (const row of roots) {
 		row.children.sort(compareRows);
-		if (row.state === "delivered" && row.children.every((child) => child.state === "delivered")) delivered.push(row);
-		else if (row.state === "idle" && row.agent.unseen && row.children.length === 0)
+		// A coordinator's own completion does not mean its group is leaving.
+		const hasUnfinishedWorkers = row.waitingWorkers > 0 || row.children.some((child) => child.state !== "delivered");
+		if (row.state === "delivered" && hasUnfinishedWorkers) row.state = "idle";
+		if (row.state === "delivered") delivered.push(row);
+		else if (row.state === "idle" && row.agent.unseen && row.children.length === 0 && row.waitingWorkers === 0)
 			reports.push({ type: "report", row });
 		else active.push(row);
 	}

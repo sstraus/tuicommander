@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildAnswersTurn } from "../answersTurn";
 import { cachedMarkerSnapshot } from "../canvasTerminalMarkers";
 import type { DecodedRow } from "../canvasTerminalUtils";
 import { rowText, utf16SpanToCellRange } from "../canvasTerminalUtils";
@@ -15,6 +16,7 @@ import {
 	type RowSnapshot,
 } from "../suggestOverlay";
 import recordedCodex from "./fixtures/codex-answer-marker-1720.json";
+import recordedToolResult from "./fixtures/tool-result-answer-marker.json";
 import { metrics, painter } from "./gridPaintTestUtils";
 
 /** Build a `getRow` lookup from a compact string/bool list, with null past end. */
@@ -223,6 +225,18 @@ describe("planSuggestOverlay", () => {
 });
 
 describe("planSuggestOverlay — 💬 answer marker", () => {
+	it("keeps recorded tool-result markers literal and styles the next assistant answer", () => {
+		const snapshots = recordedToolResult.rows.map((text) => ({ text, isWrapped: false }));
+		const { answerMarkers, blocks } = planSuggestOverlay(snapshots.length, (i) => snapshots[i] ?? null);
+		// These are the glyph omissions and green rail rows used by both CLI views.
+		expect([...answerMarkers]).toEqual([4]);
+		expect(blocks).toEqual([{ row: 4, kind: "answer" }]);
+		// AnswersPanel strips the prefix at render time; extraction retains it.
+		expect(buildAnswersTurn(snapshots, false).answers).toEqual([
+			"💬 Direct assistant reply: I ran the command and it printed two lines:",
+		]);
+	});
+
 	it("tints a marker line", () => {
 		const get = rows([
 			["some tool output", false],

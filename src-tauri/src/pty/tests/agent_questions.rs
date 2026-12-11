@@ -2843,3 +2843,628 @@ async fn recorded_grok_enter_approval_awaits_then_resumes() {
         "recorded Enter must answer a real approval and resume the tool"
     );
 }
+
+// Catches a native receipt advertising an unanswerable draft preview, or the
+// deferred badge never becoming actionable or clearing after the recorded keys.
+#[test]
+fn recorded_claude_draft_wait_starts_only_after_stashing() {
+    use crate::pty_capture::CaptureDirection::{Input, Output};
+    for (fixture, owner) in [
+        (
+            "claude-draft-ask-3427.tcap",
+            "273cbb8d-59a6-45a8-9a6e-d881c3fe0174",
+        ),
+        (
+            "claude-draft-permission-3427.tcap",
+            "adffd841-0566-4051-86c0-d5dc0a5660d5",
+        ),
+    ] {
+        let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(fixture)).unwrap();
+        let (rows, cols) = capture.geometry.unwrap();
+        let (state, silence) = chunk_trace_state(owner);
+        set_test_agent(&state, owner, "claude");
+        state
+            .session_maps
+            .session_states
+            .get_mut(owner)
+            .unwrap()
+            .hook_instrumented = true;
+        install_test_grid(&state, owner, rows, cols, 1000);
+        let mut processor = ChunkProcessor::new(None, Some(owner.into()));
+        let mut rx = state.event_bus.subscribe();
+        let mut utf8 = Utf8ReadBuffer::new();
+        let mut escapes = EscapeAwareBuffer::new();
+        let mut stashed = false;
+        let mut answered = false;
+        for record in capture.records {
+            match record.direction {
+                Input => {
+                    let input = std::str::from_utf8(&record.data).unwrap();
+                    if input == "\x13" {
+                        stashed = true;
+                    } else if stashed && input == "\r" && !answered {
+                        assert!(
+                            snapshot(&state, owner).awaiting_input,
+                            "{fixture}: actionable prompt failed to set Input before the answer"
+                        );
+                        answered = true;
+                    }
+                    crate::mcp_http::session::apply_input_bookkeeping(&state, owner, input);
+                }
+                Output => {
+                    let data = escapes.push(utf8.push(&record.data));
+                    processor.process_chunk(&data, &silence, owner, &state);
+                }
+                _ => continue,
+            }
+            while let Ok(event) = rx.try_recv() {
+                crate::state::tests_support::apply_replay_event(&state, &event);
+            }
+            // The permission fixture starts before attachment trust; the real
+            // test begins once the draft was entered during the active turn.
+            if !stashed && record.elapsed_us > 20_000_000 {
+                let session = snapshot(&state, owner);
+                assert!(
+                    !session.awaiting_input
+                        && session.choice_prompt.is_none()
+                        && session.question_card.is_none(),
+                    "{fixture}: draft preview exposed Input at {}us",
+                    record.elapsed_us
+                );
+            }
+        }
+        assert!(answered, "{fixture}: missing the recorded answer");
+        assert!(
+            !snapshot(&state, owner).awaiting_input,
+            "{fixture}: answered wait latched"
+        );
+    }
+}
+
+// Catches: startup controls leave user sessions idle, protocol waits stay unnamed,
+// or the startup owner clears another native request instead of its own wait.
+#[test]
+fn recorded_startup_dialogs_name_waits_and_clear() {
+    use serde_json::json;
+    startup_dialog_survives_late_identity();
+    startup_dialog_requires_native_controls_and_active_identity();
+    codex_startup_cursor_only_chunk_keeps_wait();
+    startup_selection_repaint_sends_one_parent_notice();
+    codex_hook_trust_requires_native_controls_without_managed_answer();
+    #[cfg(target_os = "macos")]
+    recorded_startup_helpers_do_not_keep_ready_agent_working();
+    #[cfg(unix)]
+    managed_added_directory_survives_late_identity();
+    for (name, agent, expected) in [
+        (
+            "claude-startup-3428.tcap",
+            "claude",
+            vec![
+                "workspace_trust",
+                "additional_directory_trust",
+                "external_imports",
+            ],
+        ),
+        ("codex-startup-3428.tcap", "codex", vec!["workspace_trust"]),
+        ("codex-hook-trust-3428.tcap", "codex", vec!["hook_trust"]),
+    ] {
+        let fixture = format!("src-tauri/src/fixtures/agent_prompts/{name}");
+        let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(name)).unwrap();
+        let sid = "replay-oracle";
+        let (state, silence) = chunk_trace_state(sid);
+        state
+            .session_maps
+            .session_parent
+            .insert(sid.into(), "startup-parent".into());
+        state
+            .agent_inbox
+            .entry("startup-parent".into())
+            .or_default();
+        set_test_agent(&state, sid, agent);
+        let (rows, cols) = capture.geometry.unwrap();
+        state
+            .grid
+            .vt_log_buffers
+            .get(sid)
+            .unwrap()
+            .lock()
+            .resize(rows, cols);
+        let mut rx = state.event_bus.subscribe();
+        let mut cp = ChunkProcessor::new(None, None);
+        let mut utf8 = Utf8ReadBuffer::new();
+        let mut escapes = EscapeAwareBuffer::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut trace = vec![json!({"fixture":fixture,"agent":agent,"geometry":[rows,cols]})];
+        for (record_index, record) in capture.records.iter().enumerate() {
+            if record.direction != crate::pty_capture::CaptureDirection::Output {
+                continue;
+            }
+            let data = escapes.push(utf8.push(&record.data));
+            cp.process_chunk(&data, &silence, sid, &state);
+            while let Ok(event) = rx.try_recv() {
+                crate::state::tests_support::apply_replay_event(&state, &event);
+                if let crate::state::AppEvent::PtyParsed { parsed, .. } = event {
+                    if let Some(kind) = parsed["dialog_kind"].as_str() {
+                        seen.insert(kind.to_string());
+                        assert!(
+                            state.session_state_with_shell(sid).unwrap().awaiting_input,
+                            "{name}: {kind} controls did not set Needs you"
+                        );
+                    }
+                    trace.push(json!({"record":record_index,"event":*parsed}));
+                }
+            }
+            let snapshot = state.session_state_with_shell(sid).unwrap();
+            trace.push(json!({"record":record_index,"state": {
+                "shell":state.session_maps.shell_states.get(sid).unwrap().load(std::sync::atomic::Ordering::Acquire),
+                "agent":snapshot.agent_state,"awaiting":snapshot.awaiting_input,
+                "question":snapshot.question_text,"confident":snapshot.question_confident,
+                "last_question":cp.last_question_text,"choice_sig":cp.last_choice_prompt_sig,
+                "fullscreen":cp.terminal_mode.is_fullscreen(),
+            }}));
+        }
+        let mailed: std::collections::BTreeSet<_> = state
+            .agent_inbox
+            .get("startup-parent")
+            .unwrap()
+            .iter()
+            .filter_map(|message| serde_json::from_str::<serde_json::Value>(&message.content).ok())
+            .filter(|notice| notice["state"] == "awaiting_input")
+            .filter_map(|notice| notice["dialog_kind"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            mailed, seen,
+            "{name}: typed wait did not reach the MCP parent inbox"
+        );
+        assert_eq!(
+            seen,
+            expected.into_iter().map(str::to_string).collect(),
+            "{name}: missing startup kind"
+        );
+        assert!(
+            !state.session_state_with_shell(sid).unwrap().awaiting_input,
+            "{name}: ready composer retained startup wait"
+        );
+        trace.push(
+            json!({"ring_len":state.session_maps.output_buffers.get(sid).unwrap().lock().len()}),
+        );
+        crate::replay_oracle::assert_golden(
+            &std::path::Path::new("captures").join(format!("{fixture}.jsonl")),
+            &crate::replay_oracle::state_changes(trace),
+        );
+    }
+}
+
+// Catches: hook trust silently stays idle, is offered a managed answer, or
+// quoted hook prose without native controls raises a startup question.
+fn codex_hook_trust_requires_native_controls_without_managed_answer() {
+    let capture =
+        crate::pty_capture::decode_capture(&agent_prompt_fixture("codex-hook-trust-3428.tcap"))
+            .unwrap();
+    let (rows, cols) = capture.geometry.unwrap();
+    let mut vt = VtLogBuffer::new(rows, cols, 1000);
+    let mut found = false;
+    for record in capture.records {
+        if record.direction != crate::pty_capture::CaptureDirection::Output {
+            continue;
+        }
+        vt.process(&record.data);
+        let screen = vt.screen_rows();
+        let Some(dialog) = read_startup_dialog(Some("codex"), &screen)
+            .filter(|dialog| dialog.kind == Some("hook_trust"))
+        else {
+            continue;
+        };
+        found = true;
+        assert!(dialog.managed_policy(Some("codex"), true).is_none());
+        assert!(dialog.managed_policy(Some("claude"), true).is_none());
+        assert!(read_startup_dialog(None, &screen).is_none());
+        assert!(read_startup_dialog(Some("claude"), &screen).is_none());
+        let footer = screen
+            .iter()
+            .rposition(|row| !row.trim().is_empty())
+            .unwrap();
+        assert!(read_startup_dialog(Some("codex"), &screen[..footer]).is_none());
+        let unselected: Vec<_> = screen.iter().map(|row| row.replace('›', " ")).collect();
+        assert!(read_startup_dialog(Some("codex"), &unselected).is_none());
+    }
+    assert!(
+        found,
+        "capture must contain the selected native hook dialog"
+    );
+}
+
+// Catches: quoted startup prose or a stale dialog above a composer raises Needs you.
+fn startup_dialog_requires_native_controls_and_active_identity() {
+    let capture =
+        crate::pty_capture::decode_capture(&agent_prompt_fixture("codex-startup-3428.tcap"))
+            .unwrap();
+    let (rows, cols) = capture.geometry.unwrap();
+    let mut vt = VtLogBuffer::new(rows, cols, 1000);
+    for record in capture.records {
+        if record.direction == crate::pty_capture::CaptureDirection::Input {
+            break;
+        }
+        if record.direction == crate::pty_capture::CaptureDirection::Output {
+            vt.process(&record.data);
+        }
+    }
+    let screen = vt.screen_rows();
+    assert!(read_startup_dialog(None, &screen).is_none());
+    assert!(read_startup_dialog(Some("claude"), &screen).is_none());
+    let footer = screen
+        .iter()
+        .rposition(|row| !row.trim().is_empty())
+        .unwrap();
+    assert!(read_startup_dialog(Some("codex"), &screen[..footer]).is_none());
+    let mut stale = screen.clone();
+    stale.push("a later terminal row".into());
+    assert!(read_startup_dialog(Some("codex"), &stale).is_none());
+    let unselected: Vec<_> = screen
+        .into_iter()
+        .map(|row| row.replace('›', " "))
+        .collect();
+    assert!(read_startup_dialog(Some("codex"), &unselected).is_none());
+}
+
+// Catches: the static first-run screen predates foreground discovery and never
+// repaints, leaving a textless native wait (or an idle user session) forever.
+fn startup_dialog_survives_late_identity() {
+    let sid = "late-startup-identity";
+    let capture =
+        crate::pty_capture::decode_capture(&agent_prompt_fixture("codex-startup-3428.tcap"))
+            .unwrap();
+    let (state, silence) = chunk_trace_state(sid);
+    let (rows, cols) = capture.geometry.unwrap();
+    state
+        .grid
+        .vt_log_buffers
+        .get(sid)
+        .unwrap()
+        .lock()
+        .resize(rows, cols);
+    let mut cp = ChunkProcessor::new(None, None);
+    let mut rx = state.event_bus.subscribe();
+    let mut utf8 = Utf8ReadBuffer::new();
+    let mut escapes = EscapeAwareBuffer::new();
+    for record in &capture.records {
+        if record.direction == crate::pty_capture::CaptureDirection::Input {
+            break;
+        }
+        if record.direction == crate::pty_capture::CaptureDirection::Output {
+            let data = escapes.push(utf8.push(&record.data));
+            cp.process_chunk(&data, &silence, sid, &state);
+        }
+        while let Ok(event) = rx.try_recv() {
+            crate::state::tests_support::apply_replay_event(&state, &event);
+        }
+    }
+    // No additional bytes arrive between PID discovery and the typed notice.
+    screen::apply_foreground_agent_observation(
+        &state,
+        sid,
+        1,
+        Some("codex".into()),
+        false,
+        false,
+        "codex".into(),
+    );
+    let mut typed = false;
+    while let Ok(event) = rx.try_recv() {
+        if let crate::state::AppEvent::PtyParsed { parsed, .. } = &event {
+            typed |= parsed["dialog_kind"] == "workspace_trust";
+        }
+        crate::state::tests_support::apply_replay_event(&state, &event);
+    }
+    assert!(
+        typed,
+        "foreground discovery must name the already visible trust dialog"
+    );
+    let snapshot = state.session_state_with_shell(sid).unwrap();
+    assert!(snapshot.awaiting_input);
+    assert!(
+        snapshot
+            .question_text
+            .unwrap()
+            .contains("Trust this folder?")
+    );
+    // The first ready repaint must also clear a question recovered outside the
+    // chunk processor; a private processor-only owner would strand this wait.
+    for record in capture
+        .records
+        .iter()
+        .skip_while(|record| record.direction != crate::pty_capture::CaptureDirection::Input)
+    {
+        if record.direction == crate::pty_capture::CaptureDirection::Output {
+            let data = escapes.push(utf8.push(&record.data));
+            cp.process_chunk(&data, &silence, sid, &state);
+            while let Ok(event) = rx.try_recv() {
+                crate::state::tests_support::apply_replay_event(&state, &event);
+            }
+        }
+    }
+    assert!(!state.session_state_with_shell(sid).unwrap().awaiting_input);
+}
+
+// Catches: the managed startup guard hides an unmatched added-directory
+// confirmation when it was already painted before foreground discovery.
+#[cfg(unix)]
+fn managed_added_directory_survives_late_identity() {
+    let sid = "managed-added-directory";
+    let capture =
+        crate::pty_capture::decode_capture(&agent_prompt_fixture("claude-startup-3428.tcap"))
+            .unwrap();
+    let (state, _) = chunk_trace_state(sid);
+    let written = insert_recording_session(&state, sid);
+    state.managed_first_run.insert(
+        sid.into(),
+        crate::state::ManagedFirstRun {
+            answer_trust: true,
+            ..Default::default()
+        },
+    );
+    state
+        .session_maps
+        .session_parent
+        .insert(sid.into(), "managed-startup-parent".into());
+    state
+        .agent_inbox
+        .entry("managed-startup-parent".into())
+        .or_default();
+    let (rows, cols) = capture.geometry.unwrap();
+    let mut found = false;
+    {
+        let grid = state.grid.vt_log_buffers.get(sid).unwrap();
+        let mut grid = grid.lock();
+        grid.resize(rows, cols);
+        for record in capture.records {
+            if record.direction == crate::pty_capture::CaptureDirection::Output {
+                grid.process(&record.data);
+                let rows = grid.screen_rows();
+                if read_startup_dialog(Some("claude"), &rows)
+                    .is_some_and(|dialog| dialog.kind == Some("additional_directory_trust"))
+                {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        found,
+        "recording must contain the native added-directory picker"
+    );
+    let mut rx = state.event_bus.subscribe();
+    screen::apply_foreground_agent_observation(
+        &state,
+        sid,
+        1,
+        Some("claude".into()),
+        false,
+        false,
+        "claude".into(),
+    );
+    while let Ok(event) = rx.try_recv() {
+        crate::state::tests_support::apply_replay_event(&state, &event);
+    }
+    let snapshot = state.session_state_with_shell(sid).unwrap();
+    assert!(snapshot.awaiting_input);
+    assert_eq!(
+        state
+            .session_maps
+            .session_states
+            .get(sid)
+            .unwrap()
+            .startup_dialog
+            .as_ref()
+            .map(|dialog| dialog.kind.as_str()),
+        Some("additional_directory_trust")
+    );
+    assert!(
+        written.lock().unwrap().is_empty(),
+        "recognition must not answer the managed added-directory picker"
+    );
+    assert!(
+        state
+            .agent_inbox
+            .get("managed-startup-parent")
+            .unwrap()
+            .iter()
+            .any(|message| {
+                serde_json::from_str::<serde_json::Value>(&message.content).is_ok_and(|notice| {
+                    notice["state"] == "awaiting_input"
+                        && notice["dialog_kind"] == "additional_directory_trust"
+                })
+            })
+    );
+    close_pty_core(&state, sid, false);
+}
+
+fn codex_startup_replay(sid: &str) -> (Arc<AppState>, Arc<Mutex<SilenceState>>, ChunkProcessor) {
+    let capture =
+        crate::pty_capture::decode_capture(&agent_prompt_fixture("codex-startup-3428.tcap"))
+            .unwrap();
+    let (state, silence) = chunk_trace_state(sid);
+    set_test_agent(&state, sid, "codex");
+    state
+        .session_maps
+        .session_parent
+        .insert(sid.into(), "selection-parent".into());
+    state
+        .agent_inbox
+        .entry("selection-parent".into())
+        .or_default();
+    let (rows, cols) = capture.geometry.unwrap();
+    state
+        .grid
+        .vt_log_buffers
+        .get(sid)
+        .unwrap()
+        .lock()
+        .resize(rows, cols);
+    let mut cp = ChunkProcessor::new(None, None);
+    let mut rx = state.event_bus.subscribe();
+    let mut utf8 = Utf8ReadBuffer::new();
+    let mut escapes = EscapeAwareBuffer::new();
+    for record in capture.records {
+        if record.direction == crate::pty_capture::CaptureDirection::Input {
+            break;
+        }
+        if record.direction == crate::pty_capture::CaptureDirection::Output {
+            let data = escapes.push(utf8.push(&record.data));
+            cp.process_chunk(&data, &silence, sid, &state);
+            while let Ok(event) = rx.try_recv() {
+                crate::state::tests_support::apply_replay_event(&state, &event);
+            }
+        }
+    }
+    assert!(state.session_state_with_shell(sid).unwrap().awaiting_input);
+    (state, silence, cp)
+}
+
+/// Derived variation of the native capture: only the selected answer changes.
+fn codex_startup_second_choice(state: &AppState, sid: &str) -> String {
+    let rows = state
+        .grid
+        .vt_log_buffers
+        .get(sid)
+        .unwrap()
+        .lock()
+        .screen_rows();
+    let mut rows: Vec<_> = rows
+        .into_iter()
+        .map(|row| {
+            if row.contains("1. Trust and continue") {
+                row.replace('›', " ")
+            } else if let Some(column) = row.find("2. Back to Agent Command Center") {
+                format!(
+                    "{}› {}",
+                    " ".repeat(column.saturating_sub(2)),
+                    &row[column..]
+                )
+            } else {
+                row
+            }
+        })
+        .collect();
+    while rows.last().is_some_and(|row| row.trim().is_empty()) {
+        rows.pop();
+    }
+    format!("\x1b[2J\x1b[H{}", rows.join("\r\n"))
+}
+
+// A cursor/title-only chunk must not clear an open Folder access picker
+// whose second selected option resembles the ordinary Codex composer row.
+fn codex_startup_cursor_only_chunk_keeps_wait() {
+    let sid = "startup-cursor-only";
+    let (state, silence, mut cp) = codex_startup_replay(sid);
+    let mut rx = state.event_bus.subscribe();
+    let repaint = codex_startup_second_choice(&state, sid);
+    cp.process_chunk(&repaint, &silence, sid, &state);
+    while let Ok(event) = rx.try_recv() {
+        crate::state::tests_support::apply_replay_event(&state, &event);
+    }
+    let rows = state
+        .grid
+        .vt_log_buffers
+        .get(sid)
+        .unwrap()
+        .lock()
+        .screen_rows();
+    assert!(
+        rows.iter()
+            .any(|row| row.trim() == "› 2. Back to Agent Command Center")
+    );
+    cp.process_chunk("\x1b[1;1H", &silence, sid, &state);
+    while let Ok(event) = rx.try_recv() {
+        if let crate::state::AppEvent::PtyParsed { parsed, .. } = &event {
+            assert_ne!(parsed["type"], "protocol-question-cleared");
+        }
+        crate::state::tests_support::apply_replay_event(&state, &event);
+    }
+    assert!(state.session_state_with_shell(sid).unwrap().awaiting_input);
+}
+
+// Selection and wrapping update the text without mailing another wait;
+// a later empty native report must retain the named dialog and its ownership.
+fn startup_selection_repaint_sends_one_parent_notice() {
+    let sid = "startup-selection-mail";
+    let (state, silence, mut cp) = codex_startup_replay(sid);
+    let mut rx = state.event_bus.subscribe();
+    let repaint = codex_startup_second_choice(&state, sid);
+    let rewrapped = repaint.replace(
+        "permission settings. Folder settings",
+        "permission settings.\r\nFolder settings",
+    );
+    assert_ne!(rewrapped, repaint, "recorded trust prose must be rewrapped");
+    for data in [&repaint, &rewrapped] {
+        cp.process_chunk(data, &silence, sid, &state);
+        while let Ok(event) = rx.try_recv() {
+            crate::state::tests_support::apply_replay_event(&state, &event);
+        }
+    }
+    let before = state.session_state_with_shell(sid).unwrap().question_text;
+    let turn_epoch = state
+        .session_maps
+        .session_states
+        .get(sid)
+        .unwrap()
+        .turn_epoch;
+    crate::state::tests_support::apply_replay_event(&state, &crate::state::AppEvent::PtyParsed {
+        session_id: sid.into(),
+        parsed: serde_json::json!({"type":"question","prompt_text":"","confident":true,"_turn_epoch":turn_epoch}).into(),
+    });
+    assert_eq!(
+        state.session_state_with_shell(sid).unwrap().question_text,
+        before
+    );
+    let count = state
+        .agent_inbox
+        .get("selection-parent")
+        .unwrap()
+        .iter()
+        .filter(|message| {
+            serde_json::from_str::<serde_json::Value>(&message.content).is_ok_and(|notice| {
+                notice["state"] == "awaiting_input" && notice["dialog_kind"] == "workspace_trust"
+            })
+        })
+        .count();
+    assert_eq!(count, 1, "selection repaint must not ask the parent twice");
+}
+
+// Catches: the installed MCP bridge starts after a long startup confirmation,
+// and its spaced argv path plus truncated comm name makes it count as work.
+#[cfg(target_os = "macos")]
+fn recorded_startup_helpers_do_not_keep_ready_agent_working() {
+    let command = screen::process_tree_snapshot_command();
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        vec![
+            std::ffi::OsStr::new("-ww"),
+            std::ffi::OsStr::new("-axo"),
+            std::ffi::OsStr::new("pid=,ppid=,etime=,ucomm=,args="),
+        ]
+    );
+    let text = std::str::from_utf8(&agent_prompt_fixture(
+        "claude-startup-helper-processes-3428.txt",
+    ))
+    .unwrap()
+    .to_string();
+    let processes = screen::parse_process_tree_snapshot(true, &text).unwrap();
+    assert_eq!(processes.len(), 3);
+    assert_eq!(
+        screen::background_work_from_snapshot(63348, "claude", &processes),
+        Some(false)
+    );
+    // A real late build must still count, even beside the same helpers.
+    let with_build = format!("{text}90000 63348 00:01 cargo cargo build\n");
+    let processes = screen::parse_process_tree_snapshot(true, &with_build).unwrap();
+    assert_eq!(
+        screen::background_work_from_snapshot(63348, "claude", &processes),
+        Some(true)
+    );
+}
+
+fn read_startup_dialog(agent: Option<&str>, screen: &[String]) -> Option<startup_dialog::Readout> {
+    first_run_dialog_text(screen).filter(|dialog| dialog.startup(agent).is_some())
+}

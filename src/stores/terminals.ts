@@ -1,4 +1,4 @@
-import { batch, untrack } from "solid-js";
+import { batch, createMemo, createRoot, untrack } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import type { AgentType } from "../agents";
 import type { ChoicePrompt } from "../mobile/useSessions";
@@ -6,7 +6,8 @@ import { rpc } from "../transport";
 import { getRepoConnection, setSessionConnectionLookup } from "../transportRuntime";
 import type { TerminalMatch } from "../types";
 import { isPerfDebug } from "../utils/perfDebug";
-import type { SessionActivity } from "../utils/terminalVisualState";
+import { buildTerminalFamily } from "../utils/terminalFamily";
+import { BUSY_HOLD_MS, type SessionActivity } from "../utils/terminalVisualState";
 import { appLogger } from "./appLogger";
 import { activatePaneExclusively, registerPaneDeactivator, tabOrderingStore } from "./tabManager";
 
@@ -61,6 +62,8 @@ export interface TerminalData {
 	/** The name came from an explicit spawn name. OSC 0/2 titles leave it alone;
 	 *  an `intent:` title and a user rename may still replace it. */
 	nameFromSpawn: boolean;
+	/** Ordinary menu launch title protection, until the first ready state. Never persisted. */
+	launchTitlePending: boolean;
 	cwd: string | null;
 	/**
 	 * The registered repo that owns this terminal, resolved from `cwd`.
@@ -78,11 +81,11 @@ export interface TerminalData {
 	repoPath: string | null;
 	/** Legacy backend placement metadata; never overrides cwd for tab placement or cleanup. */
 	placementPath?: string | null;
-	awaitingInput: AwaitingInputType;
+	/** Question payload presence only; badges and decisions use sessionActivity. */
+	awaitingInput: "question" | null;
 	questionText?: string | null;
 	choicePrompt?: ChoicePrompt | null;
 	awaitingInputConfident: boolean; // High-confidence detection — don't clear on idle→busy
-	activity: boolean;
 	unseen: boolean; // Terminal completed work while user wasn't viewing it
 	progress: number | null; // OSC 9;4 measured progress (0–100), null when inactive
 	shellState: ShellState;
@@ -147,7 +150,6 @@ export interface TerminalData {
 type TerminalCreateData = Omit<
 	TerminalData,
 	| "id"
-	| "activity"
 	| "unseen"
 	| "progress"
 	| "shellState"
@@ -158,6 +160,7 @@ type TerminalCreateData = Omit<
 	| "queuedCommands"
 	| "nameIsCustom"
 	| "nameFromSpawn"
+	| "launchTitlePending"
 	| "agentType"
 	| "agentLaunchCommand"
 	| "agentProvider"
@@ -204,6 +207,7 @@ type TerminalCreateData = Omit<
 	isExternallyCreated?: boolean;
 	nameIsCustom?: boolean;
 	nameFromSpawn?: boolean;
+	launchTitlePending?: boolean;
 	agentType?: AgentType | null;
 	agentSessionId?: string | null;
 	agentLaunchCommand?: string | null;
@@ -276,9 +280,6 @@ interface TerminalsStoreState {
 /** How many recently activated terminals the history keeps. */
 const HISTORY_LIMIT = 10;
 
-/** Debounce hold time: how long isBusy() stays true after shellState goes idle */
-const BUSY_HOLD_MS = 2000;
-
 /** Create the terminals store */
 /** The `blockFoldingEnabled` setting, read through a gate the settings store
  * registers when it is created. Importing the settings store here dragged its
@@ -302,6 +303,8 @@ function createTerminalsStore() {
 		detachedWindows: {},
 		debouncedBusy: {},
 	});
+
+	const family = createRoot(() => createMemo(() => buildTerminalFamily(Object.values(state.terminals))));
 
 	// Reverse map: session_id → terminal_id for O(1) hot-path lookups.
 	// Plain JS (not in SolidJS store) — maintained in sync with sessionId field.
@@ -508,7 +511,6 @@ function createTerminalsStore() {
 			if (data.sessionId) sessionToTerminal.set(data.sessionId, id);
 			setState("terminals", id, {
 				id,
-				activity: false,
 				unseen: false,
 				progress: null,
 				shellState: null,
@@ -518,6 +520,7 @@ function createTerminalsStore() {
 				queuedCommands: 0,
 				nameIsCustom: false,
 				nameFromSpawn: false,
+				launchTitlePending: false,
 				agentType: null,
 				agentLaunchCommand: null,
 				agentProvider: null,
@@ -569,7 +572,6 @@ function createTerminalsStore() {
 			if (data.sessionId) sessionToTerminal.set(data.sessionId, id);
 			setState("terminals", id, {
 				id,
-				activity: false,
 				unseen: false,
 				progress: null,
 				shellState: null,
@@ -579,6 +581,7 @@ function createTerminalsStore() {
 				queuedCommands: 0,
 				nameIsCustom: false,
 				nameFromSpawn: false,
+				launchTitlePending: false,
 				agentType: null,
 				agentLaunchCommand: null,
 				agentProvider: null,
@@ -673,7 +676,6 @@ function createTerminalsStore() {
 					// activatePaneExclusively. Without this, opening a terminal on top of
 					// an active editor/diff/markdown tab left both panes rendered.
 					activatePaneExclusively("terminals");
-					setState("terminals", id, "activity", false);
 					setState("terminals", id, "unseen", false);
 					setState("lastActiveId", id);
 					setState("awayFromCursor", false);
@@ -705,6 +707,20 @@ function createTerminalsStore() {
 				return;
 			}
 			batch(() => {
+				const terminal = state.terminals[id];
+				const pendingCommand = "pendingInitCommand" in data ? data.pendingInitCommand : terminal.pendingInitCommand;
+				if (
+					terminal.launchTitlePending &&
+					(data.shellState === "exited" ||
+						(!pendingCommand &&
+							(data.agentState === "idle" ||
+								data.agentState === "awaiting_input" ||
+								data.agentState === "completed" ||
+								data.agentState === "error" ||
+								(terminal.shellState === "busy" && data.shellState === "idle"))))
+				) {
+					setState("terminals", id, "launchTitlePending", false);
+				}
 				if ("shellState" in data) {
 					const prev = state.terminals[id]?.shellState ?? null;
 					const next = data.shellState ?? null;
@@ -955,15 +971,8 @@ function createTerminalsStore() {
 			setState("terminals", id, "fontSize", fontSize);
 		},
 
-		/** Set terminal awaiting input state.
-		 *
-		 *  A confident question is sticky: it is NOT expired by a timer. An Ink
-		 *  dialog repaints (spinner, cursor) while it waits for an answer, so
-		 *  "the terminal is still producing output" does not mean "the prompt was
-		 *  answered". The answer itself is the signal — `user-input` (Terminal.tsx),
-		 *  which also covers channel/MCP writes because they reach the PTY through
-		 *  the same path — plus process exit and explicit clearAwaitingInput. */
-		setAwaitingInput(id: string, type: AwaitingInputType, confident = false): void {
+		/** Update question context only. Activity and badges remain snapshot-owned. */
+		setAwaitingInput(id: string, type: TerminalData["awaitingInput"], confident = false): void {
 			if (!has(id)) return;
 			batch(() => {
 				setState("terminals", id, "awaitingInput", type);
@@ -982,13 +991,15 @@ function createTerminalsStore() {
 
 		/** Check if any terminal is awaiting input */
 		hasAwaitingInput(): boolean {
-			return Object.values(state.terminals).some((t) => t.awaitingInput !== null);
+			return Object.values(state.terminals).some(
+				(t) => t.sessionActivity === "question" || t.sessionActivity === "error",
+			);
 		},
 
 		/** Get all terminals awaiting input */
 		getAwaitingInputIds(): string[] {
 			return Object.entries(state.terminals)
-				.filter(([_, t]) => t.awaitingInput !== null)
+				.filter(([_, t]) => t.sessionActivity === "question" || t.sessionActivity === "error")
 				.map(([id]) => id);
 		},
 
@@ -1221,6 +1232,7 @@ function createTerminalsStore() {
 
 	return {
 		state,
+		family,
 		...actions,
 		_testCancelPendingTimers(): void {
 			for (const timer of cooldownTimers.values()) clearTimeout(timer);
@@ -1241,10 +1253,9 @@ export const terminalsStore = createTerminalsStore();
 // write, so the visibility RPC for the terminal we're leaving still fires.
 registerPaneDeactivator("terminals", () => terminalsStore.setActive(null));
 
-// A session belongs to the backend that spawned it, which is the one owning its
-// repo. `repoPath` is assigned by ownership reconciliation and can still be null
-// right after a tab opens, so `cwd` — what the tab was opened in — answers until
-// then. Without this, a write or resize on a remote session would land locally.
+// Adopted remote sessions carry their owning connection even outside a repo.
+// For tabs without one, use the repo owner, falling back to cwd while repo
+// ownership reconciliation is pending.
 // `untrack` for the same reason as the repo lookup: this runs inside whichever
 // effect made the call, and reading the terminal would otherwise subscribe that
 // effect to it.
@@ -1252,6 +1263,6 @@ setSessionConnectionLookup((sessionId) =>
 	untrack(() => {
 		const terminalId = terminalsStore.getTerminalForSession(sessionId);
 		const terminal = terminalId ? terminalsStore.get(terminalId) : undefined;
-		return getRepoConnection(terminal?.repoPath ?? terminal?.cwd ?? null);
+		return terminal?.connectionId ?? getRepoConnection(terminal?.repoPath ?? terminal?.cwd ?? null);
 	}),
 );

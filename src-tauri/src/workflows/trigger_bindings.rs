@@ -52,6 +52,12 @@ impl WorkflowStore {
         catalog: &WorkflowCatalog,
         handlers: &BTreeSet<HandlerRef>,
     ) -> Result<NeutralTriggerBinding, String> {
+        if let Some(grant) = &draft.standing_grant {
+            grant.validate()?;
+            if draft.source != TriggerSource::Github {
+                return Err("standing grants require a GitHub binding".into());
+            }
+        }
         match draft.source {
             TriggerSource::Github => {
                 draft.resource_prefix =
@@ -187,6 +193,22 @@ impl WorkflowStore {
         }
         super::scheduled_trigger::validate(draft)?;
         let source_schema = trigger_schema(draft.source, &draft.kind)?;
+        if draft.source == TriggerSource::Gitlab {
+            let prefix = super::gitlab::event::resource_prefix(&draft.resource_prefix)?;
+            let expected = if draft.kind == "merge_request" {
+                "mr"
+            } else {
+                &draft.kind
+            };
+            if prefix
+                .trim_end_matches(':')
+                .split(':')
+                .nth(3)
+                .is_some_and(|kind| kind != expected)
+            {
+                return Err("GitLab resource prefix does not match binding kind".into());
+            }
+        }
         for (field, value) in &draft.filters {
             let schema = source_schema
                 .fields

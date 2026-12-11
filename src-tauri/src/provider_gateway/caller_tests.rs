@@ -49,7 +49,7 @@ fn every_repo_api_construction_names_a_caller() {
             continue;
         }
         let text = std::fs::read_to_string(&file).unwrap();
-        for pattern in ["RepoApi::resolve(", "RepoApi {"] {
+        for pattern in ["RepoApi::resolve(", "RepoApi::workflow(", "RepoApi {"] {
             for (at, _) in text.match_indices(pattern) {
                 seen += 1;
                 let open = at + pattern.len() - 1;

@@ -21,7 +21,6 @@ describe("terminalsStore", () => {
 				expect(id).toBe("term-1");
 				expect(store.get(id)).toBeDefined();
 				expect(store.get(id)!.name).toBe("Test");
-				expect(store.get(id)!.activity).toBe(false);
 				expect(store.get(id)!.progress).toBeNull();
 			});
 		});
@@ -33,6 +32,14 @@ describe("terminalsStore", () => {
 				expect(id1).toBe("term-1");
 				expect(id2).toBe("term-2");
 			});
+		});
+	});
+
+	it("routes an adopted remote PTY outside registered repos to its daemon", async () => {
+		const { resolveOwningConnection } = await import("../../transportRuntime");
+		testInScope(() => {
+			store.add({ ...makeTerminal({ sessionId: "adopted-pty" }), connectionId: "remote-daemon" });
+			expect(resolveOwningConnection({ sessionId: "adopted-pty" })).toBe("remote-daemon");
 		});
 	});
 
@@ -177,15 +184,6 @@ describe("terminalsStore", () => {
 				const id = store.add(makeTerminal());
 				store.setActive(id);
 				expect(store.state.activeId).toBe(id);
-			});
-		});
-
-		it("clears activity indicator when setting active", () => {
-			testInScope(() => {
-				const id = store.add(makeTerminal());
-				store.update(id, { activity: true });
-				store.setActive(id);
-				expect(store.get(id)!.activity).toBe(false);
 			});
 		});
 
@@ -401,7 +399,7 @@ describe("terminalsStore", () => {
 			testInScope(() => {
 				store.add(makeTerminal({ name: "T1" }));
 				const id2 = store.add(makeTerminal({ name: "T2" }));
-				store.setAwaitingInput(id2, "error");
+				store.update(id2, { sessionActivity: "error" });
 				expect(store.hasAwaitingInput()).toBe(true);
 			});
 		});
@@ -464,7 +462,7 @@ describe("terminalsStore", () => {
 			testInScope(() => {
 				const id1 = store.add(makeTerminal({ name: "T1" }));
 				const id2 = store.add(makeTerminal({ name: "T2" }));
-				store.setAwaitingInput(id2, "error");
+				store.update(id2, { sessionActivity: "error" });
 				const ids = store.getAwaitingInputIds();
 				expect(ids).toContain(id2);
 				expect(ids).not.toContain(id1);

@@ -123,8 +123,7 @@ async fn post_fresh_initialize(state: &Arc<AppState>) {
     headers.insert(TUIC_SESSION_HEADER, TEST_UUID_A.parse().unwrap());
     mcp_post(
         State(Arc::clone(state)),
-        ConnectInfo("127.0.0.1:1".parse().unwrap()),
-        None,
+        CallerAuthority::from("127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap()),
         headers,
         Json(serde_json::json!({
             "jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
@@ -308,8 +307,7 @@ async fn prompt_receipt_does_not_hide_served_initialize_without_a_launch_brief()
     headers.insert(TUIC_SESSION_HEADER, TEST_UUID_A.parse().unwrap());
     let response = mcp_post(
         State(Arc::clone(&state)),
-        ConnectInfo("127.0.0.1:1".parse().unwrap()),
-        None,
+        CallerAuthority::from("127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap()),
         headers,
         Json(serde_json::json!({
             "jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
@@ -375,7 +373,7 @@ async fn prompt_receipt_keeps_the_served_initialize_payload_after_settings_chang
         let mut headers = HeaderMap::new();
         headers.insert(TUIC_SESSION_HEADER, TEST_UUID_A.parse().unwrap());
         let response = mcp_post(
-            State(Arc::clone(&state)), ConnectInfo("127.0.0.1:1".parse().unwrap()), None, headers,
+            State(Arc::clone(&state)), CallerAuthority::from("127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap()), headers,
             Json(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
                 "protocolVersion":"2025-06-18","clientInfo":{"name":"tuic-bridge","version":"test"}
             }})),
@@ -1280,8 +1278,7 @@ async fn repeated_fresh_initialize_releases_stale_protocol_sessions() {
     for _ in 0..12 {
         let response = mcp_post(
             State(state.clone()),
-            ConnectInfo(loopback_addr()),
-            None,
+            CallerAuthority::from(loopback_addr()),
             headers.clone(),
             Json(serde_json::json!({
                 "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -1419,7 +1416,7 @@ fn task_get_reports_each_stage_without_blocking() {
     let working = task_call(
         &state,
         "127.0.0.1:1",
-        serde_json::json!({"action": "get", "task_id": id}),
+        serde_json::json!({"action": "task_get", "task_id": id}),
         Some("mcp-a"),
     );
     assert_eq!(working["status"], "working");
@@ -1445,7 +1442,7 @@ fn task_get_reports_each_stage_without_blocking() {
     let done = task_call(
         &state,
         "127.0.0.1:1",
-        serde_json::json!({"action": "get", "task_id": id}),
+        serde_json::json!({"action": "task_get", "task_id": id}),
         Some("mcp-a"),
     );
     assert_eq!(done["status"], "completed");
@@ -1481,7 +1478,7 @@ fn a_handle_survives_the_caller_binding_a_tuic_identity_later() {
     let got = task_call(
         &state,
         "127.0.0.1:1",
-        serde_json::json!({"action": "get", "task_id": id}),
+        serde_json::json!({"action": "task_get", "task_id": id}),
         Some("mcp-late"),
     );
     assert_eq!(
@@ -5647,8 +5644,7 @@ fn ping_from_an_already_bound_bridge_does_not_take_the_identity_lock() {
         let response = rt.block_on(async {
             mcp_post(
                 State(ping_state),
-                ConnectInfo(loopback_addr()),
-                None,
+                CallerAuthority::from(loopback_addr()),
                 headers,
                 Json(serde_json::json!({
                     "jsonrpc": "2.0", "id": 0, "method": "ping"
@@ -6013,8 +6009,7 @@ async fn assert_scrubbed_bridge_ancestry(background: bool, isolated: bool) {
     headers.insert(CLIENT_PID_HEADER, bridge_pid.parse().unwrap());
     mcp_post(
         State(Arc::clone(&state)),
-        ConnectInfo("127.0.0.1:1".parse().unwrap()),
-        None,
+        CallerAuthority::from("127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap()),
         headers,
         Json(serde_json::json!({
             "jsonrpc":"2.0", "id":1, "method":"initialize", "params":{

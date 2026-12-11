@@ -23,3 +23,45 @@
 .submitBar .row { justify-content: flex-start; }
 .pendingCount { color: var(--fg-secondary); }
 .alert { margin: 0 0 8px; color: var(--error); overflow-wrap: anywhere; }
+
+/* Markdown inside a panel follows the panel text, not the full-size viewer
+   (global #markdown-content rules in ui/markdown-content.css). */
+.comment :global(#markdown-content) {
+  padding: 0;
+  font-size: inherit;
+  line-height: 1.45;
+}
+.comment :global(#markdown-content > :first-child) { margin-top: 0; }
+.comment :global(#markdown-content :is(h1, h2, h3)) {
+  font-size: var(--font-md);
+  margin: 10px 0 4px;
+  padding-bottom: 0;
+  border-bottom: 0;
+  line-height: 1.3;
+}
+.comment :global(#markdown-content :is(h4, h5, h6)) {
+  font-size: inherit;
+  margin: 8px 0 2px;
+}
+.comment :global(#markdown-content :is(p, ul, ol, pre, blockquote, table)) { margin-bottom: 6px; }
+.comment :global(#markdown-content :is(ul, ol)) { padding-left: 1.4em; }
+.comment :global(#markdown-content li + li) { margin-top: 2px; }
+.comment :global(#markdown-content li:has(> input[type="checkbox"])) { list-style: none; margin-left: -1.2em; }
+.comment :global(#markdown-content input[type="checkbox"]) {
+  margin: 0 0.4em 0 0;
+  vertical-align: -0.15em;
+}
+.comment :global(#markdown-content pre) { padding: 6px 8px; font-size: var(--font-xs); }
+
+/* Diff hunk excerpt of a thread (PR tab): clipped, scrolls sideways in a narrow column. */
+.hunk { margin: 0 0 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-primary); font-family: var(--font-mono); font-size: var(--font-xs); overflow-x: auto; }
+.hunkRow { display: flex; white-space: pre; min-width: max-content; }
+.hunkAdd { background: color-mix(in srgb, var(--success) 12%, transparent); }
+.hunkDel { background: color-mix(in srgb, var(--error) 12%, transparent); }
+.hunkNo { flex: 0 0 4ch; padding: 0 6px; text-align: right; color: var(--fg-muted); user-select: none; }
+.hunkMark { flex: 0 0 2ch; color: var(--fg-muted); user-select: none; }
+.hunkText { padding-right: 8px; color: var(--fg-primary); }
+button[data-control-layout="row"].hunkToggle { display: block; width: 100%; padding: 2px 8px; border: none; border-top: 1px solid var(--border); background: none; color: var(--fg-muted); font: inherit; font-family: var(--font-ui); text-align: left; cursor: pointer; }
+button[data-control-layout="row"].hunkToggle:hover { color: var(--accent); }
+.threadTools { display: flex; gap: 4px; margin-left: auto; }
+.note { margin: 0 0 8px; color: var(--fg-secondary); overflow-wrap: anywhere; }

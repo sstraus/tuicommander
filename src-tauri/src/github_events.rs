@@ -1,4 +1,11 @@
-//! GitHub.com PR event hints. Poll snapshots remain the only UI/notification truth.
+//! GitHub.com PR event hints use a waitlist-only public preview. Accounts without
+//! access get HTTP 403; opting them in costs one subscription POST per eligible
+//! open PR per attempt without reducing polling. Polling remains the source of
+//! truth for discovery, reconciliation, UI state, and notifications.
+//!
+//! The create response includes `events_url`. The client currently builds the
+//! documented stream path from the subscription ID on the GitHub API host.
+//! Review the preview terms and the stream URL contract in March 2027.
 //! Protocol: https://docs.github.com/en/integrations/how-tos/using-github-event-streams
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{

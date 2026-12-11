@@ -633,6 +633,20 @@ async fn branch_local_question_and_uncertain_claim_leave_read_only_sibling_runna
             approval,
         );
         owner.neutral_host(host.clone());
+        if !approval {
+            // Wait for the owner's durable observation, which frees the only
+            // execution slot but leaves the uncertain write's claim in place.
+            let uncertain = dispatch(&owner, &run.run.id).await;
+            assert!(matches!(
+                uncertain
+                    .effect(&only_key(&uncertain))
+                    .unwrap()
+                    .observation
+                    .as_ref()
+                    .map(|observation| &observation.outcome),
+                Some(EffectOutcome::Uncertain { .. })
+            ));
+        }
         let notify = Arc::new(Notify::new());
         // Prepare then dispatch/skip each current candidate through the actual
         // owner. No question, uncertainty or claim is hand-set in the snapshot.
@@ -641,7 +655,6 @@ async fn branch_local_question_and_uncertain_claim_leave_read_only_sibling_runna
             if !owner.dispatch_neutral(&snapshot, &notify).unwrap() {
                 break;
             }
-            tokio::task::yield_now().await;
         }
         let snapshot = owner.store.neutral_execution(&run.run.id).unwrap();
         let diagnostic = snapshot

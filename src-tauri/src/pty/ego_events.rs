@@ -49,11 +49,13 @@ struct Frame {
 pub(super) enum TurnEdge {
     Started,
     Ended,
+    CompactionEnded,
 }
 
 #[derive(Default)]
 pub(super) struct EgoEvents {
     session: Option<String>,
+    compacting: bool,
     /// The open native modal and the settled modal ids.
     wait: super::native_wait::NativeWait,
     /// The turn of the open modal.
@@ -81,6 +83,10 @@ impl EgoEvents {
     /// A native session is open: its turn frames carry ego's turn lifetime.
     pub(super) fn session_active(&self) -> bool {
         self.session.is_some()
+    }
+
+    pub(super) fn compacting(&self) -> bool {
+        self.compacting
     }
 
     pub(super) fn stop_generation(&self) -> u64 {
@@ -111,6 +117,7 @@ impl EgoEvents {
 
     /// Forget the turn, its children and the last outcome.
     fn end_session(&mut self) {
+        self.compacting = false;
         self.turn = None;
         self.children.clear();
         self.outcome = None;
@@ -169,6 +176,16 @@ impl EgoEvents {
         }
         let mut edge = None;
         match frame.event.as_str() {
+            "compaction_start" if frame.turn.is_none() => {
+                if !std::mem::replace(&mut self.compacting, true) {
+                    edge = Some(TurnEdge::Started);
+                }
+            }
+            "compaction_end" if frame.turn.is_none() => {
+                if std::mem::take(&mut self.compacting) && self.turn.is_none() {
+                    edge = Some(TurnEdge::CompactionEnded);
+                }
+            }
             "turn_start" if frame.turn.is_some() => {
                 self.children.clear();
                 self.outcome = None;

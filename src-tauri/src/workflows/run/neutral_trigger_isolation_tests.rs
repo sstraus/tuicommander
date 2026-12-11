@@ -18,7 +18,7 @@ fn two_bindings(f: &Fixture) {
         .definition;
     let publication = f
         .workflows
-        .save_neutral_publication(
+        .publish_test_workflow(
             "/project",
             &first.draft.publication.id,
             first.draft.publication.revision,

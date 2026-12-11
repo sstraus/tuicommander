@@ -222,7 +222,7 @@ transcript projection settles unfinished calls when their turn ends, so a
 missing final tool update cannot leave an old dot animating.
 AI Chat context-overflow recovery reuses the manual compact action, opens the continuation and resubmits the original prompt once. Progress uses existing informational notices; publication, load and repeated-overflow failures remain visible.
 
-The agent badge opens a read-only quota overview. The overview uses the shared registry and marks the active account without filtering out inactive accounts.
+The agent badge opens a read-only quota overview. The overview uses the shared registry and marks the active account without filtering out inactive accounts. Each row names the agent that holds the credential ("via ego", "via Claude Code"), because one provider can appear under several agents. Each window is one line: label, bar, percent left and time until reset (the absolute reset time is in the tooltip). A window whose reset time has passed shows "—" and a hatched bar instead of the old percentage. `providerQuotaStore.overview()` sorts the rows: the account in use first, then by tightest window (lowest percent left, then soonest reset), then accounts without data, which render as one status line each. Stale accounts show a `Stale · <age>` badge; the last check time is in the tooltip.
 
 The status-bar AI Chat toggle uses the shared `CountBadge` to show pending ACP
 questions while the panel is hidden.
@@ -388,6 +388,8 @@ row identity permits one open tray across repositories; vertical scrolling and
 mouse interactions keep their existing behavior.
 
 Branch rows keep the status icon separate from the always-visible agents disclosure button. Clicking status selects the workspace; the chevron toggles its agents. The rich Merged pill shares the row’s Remove worktree eligibility and opens the same removal workflow without selecting the workspace.
+
+The pinned `AgentsSection` shares an `AgentBlock` across Needs you, Active, and Delivered so each disclosure heading and its rows use the same indentation. The section owns its document resize listeners and removes them on mouse release or component unmount.
 
 The Command Palette uses `revealRepoInSidebar` to expand and scroll to the selected repository. The reveal path uses the same repository filter as the sidebar and clears it only when the filter excludes the target.
 

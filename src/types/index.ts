@@ -120,6 +120,9 @@ export interface PrLabel {
 	background_color: string;
 }
 
+/** Mirrors the Rust `MergeReadiness` enum (tuic-git/src/github.rs). */
+export type MergeReadiness = "conflicts" | "ready" | "behind" | "blocked" | "unstable" | "draft";
+
 export interface BranchPrStatus {
 	branch: string;
 	number: number;
@@ -149,8 +152,8 @@ export interface BranchPrStatus {
 	updated_at: string;
 	/** Pre-computed by the backend so badge and popover cannot disagree. */
 	conflict_state: ConflictState;
-	merge_state_label: { label: string; css_class: string } | null;
-	review_state_label: { label: string; css_class: string } | null;
+	/** Typed merge readiness from the backend; labels and classes live in utils/prReadiness. `null` while GitHub recomputes. */
+	merge_readiness: MergeReadiness | null;
 	merge_commit_allowed: boolean;
 	squash_merge_allowed: boolean;
 	rebase_merge_allowed: boolean;

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { acpTranscript } from "../../stores/acpTranscript";
 import type { AcpClientEvent, AcpStreamFrame } from "../../types/acp";
@@ -35,6 +35,42 @@ function text(body: string) {
 beforeEach(() => {
 	sequence = 0;
 	acpTranscript.reset();
+});
+
+it("does not complete first-reply setup on a stopped partial reply or a silent turn", () => {
+	const key = "tuic-ai-chat-first-reply";
+	localStorage.removeItem(key);
+	const reply = () => update({ sessionUpdate: "agent_message_chunk", content: text("Hello") });
+	const start = () => acpTranscript.applyFrame(frame({ kind: "turnStarted" }));
+	start();
+	acpTranscript.applyFrame(reply());
+	acpTranscript.applyFrame(frame({ kind: "turnSettled", stopReason: "cancelled", usage: null }));
+	expect(localStorage.getItem(key)).toBeNull();
+	start();
+	acpTranscript.applyFrame(frame({ kind: "turnSettled", stopReason: "end_turn", usage: null }));
+	expect(localStorage.getItem(key)).toBeNull();
+	start();
+	acpTranscript.applyFrame(reply());
+	acpTranscript.applyFrame(frame({ kind: "turnSettled", stopReason: "end_turn", usage: null }));
+	expect(localStorage.getItem(key)).toBe("1");
+	localStorage.removeItem(key);
+});
+
+it("completes first-reply setup on a fresh replay only after a committed reply and the replay barrier", async () => {
+	const key = "tuic-ai-chat-first-reply";
+	localStorage.removeItem(key);
+	vi.resetModules();
+	const { acpTranscript } = await import("../../stores/acpTranscript");
+	acpTranscript.applyFrame(update({ sessionUpdate: "agent_message_chunk", content: text("Partial reply") }, OTHER));
+	acpTranscript.applyFrame(update({ sessionUpdate: "replay_complete" }, OTHER));
+	expect(localStorage.getItem(key)).toBeNull();
+	acpTranscript.applyFrame(
+		update({ sessionUpdate: "agent_message", messageId: "saved-reply", content: [text("Saved reply")] }),
+	);
+	expect(localStorage.getItem(key)).toBeNull();
+	acpTranscript.applyFrame(update({ sessionUpdate: "replay_complete" }));
+	expect(localStorage.getItem(key)).toBe("1");
+	localStorage.removeItem(key);
 });
 
 describe("acpTranscript: ACP goals", () => {

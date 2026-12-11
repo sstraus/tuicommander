@@ -88,7 +88,7 @@ export function useAgentDetection() {
 				setDetections(newMap);
 			}
 		} catch {
-			// Version detection is best-effort
+			// Keep the availability result; this failed probe leaves the version unset.
 		}
 	}
 

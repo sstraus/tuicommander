@@ -67,33 +67,12 @@ pub async fn run_precheck(
 
 pub const MAX_STREAM_BYTES: usize = 256 * 1024;
 
-use crate::agent::ScreenProbeTree;
+use crate::process_tree::ProcessTree;
 use parking_lot::Mutex;
 use std::io::Read;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-
-struct OwnedProcess {
-    child: Child,
-    tree: Option<ScreenProbeTree>,
-}
-impl Drop for OwnedProcess {
-    fn drop(&mut self) {
-        if let Some(tree) = self.tree.take() {
-            tree.terminate(self.child.id());
-        }
-        if let Err(error) = self.child.kill() {
-            // Already-exited children are normal; wait still reaps the child.
-            if error.kind() != std::io::ErrorKind::InvalidInput {
-                tracing::debug!(%error, "Precheck child kill returned an error");
-            }
-        }
-        if let Err(error) = self.child.wait() {
-            tracing::warn!(%error, "Failed to reap precheck child");
-        }
-    }
-}
 
 #[derive(Default)]
 struct StreamCapture {
@@ -159,11 +138,6 @@ fn empty_result(termination: Termination, started: Instant) -> PrecheckResult {
     }
 }
 
-#[cfg(test)]
-pub(crate) static PRECHECK_INVOCATIONS: std::sync::LazyLock<
-    dashmap::DashMap<std::path::PathBuf, String>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
 fn execute(workspace: &Path, precheck: &Precheck) -> PrecheckResult {
     let started = Instant::now();
     // Persisted definitions validate these bounds; retain the check at this
@@ -180,43 +154,27 @@ fn execute(workspace: &Path, precheck: &Precheck) -> PrecheckResult {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let tree = match ScreenProbeTree::prepare(&mut command) {
+    let mut tree = match ProcessTree::prepare(&mut command) {
         Ok(tree) => tree,
         Err(error) => return empty_result(Termination::SpawnError(error.to_string()), started),
     };
-    #[cfg(test)]
-    PRECHECK_INVOCATIONS.insert(
-        workspace.to_path_buf(),
-        format!(
-            "argv={:?} {:?}; cwd={:?}",
-            command.get_program(),
-            command.get_args().collect::<Vec<_>>(),
-            command.get_current_dir()
-        ),
-    );
-    let child = match command.spawn() {
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return empty_result(Termination::SpawnError(error.to_string()), started),
     };
-    let mut process = OwnedProcess {
-        child,
-        tree: Some(tree),
-    };
-    if let Err(error) = process
-        .tree
-        .as_ref()
-        .expect("tree just assigned")
-        .assign(&process.child)
-    {
+    if let Err(error) = tree.assign(&child) {
+        drop(tree);
+        let _ = child.kill();
+        let _ = child.wait();
         return empty_result(Termination::SpawnError(error.to_string()), started);
     }
-    let (stdout, out_done) = drain(process.child.stdout.take().expect("stdout piped"));
-    let (stderr, err_done) = drain(process.child.stderr.take().expect("stderr piped"));
+    let (stdout, out_done) = drain(child.stdout.take().expect("stdout piped"));
+    let (stderr, err_done) = drain(child.stderr.take().expect("stderr piped"));
     // Arm the behavior deadline only after process setup has succeeded.
     let executing = Instant::now();
     let budget = Duration::from_secs(precheck.timeout_secs);
     let termination = loop {
-        match process.child.try_wait() {
+        match child.try_wait() {
             Ok(Some(status)) => break Termination::Exited(status.code()),
             Ok(None) if executing.elapsed() >= budget => break Termination::TimedOut,
             Ok(None) => std::thread::sleep(
@@ -226,7 +184,15 @@ fn execute(workspace: &Path, precheck: &Precheck) -> PrecheckResult {
         }
     };
     // Kill only our isolated group/job, including children retaining pipe ends.
-    drop(process);
+    drop(tree);
+    if let Err(error) = child.kill()
+        && error.kind() != std::io::ErrorKind::InvalidInput
+    {
+        tracing::debug!(%error, "Precheck child kill returned an error");
+    }
+    if let Err(error) = child.wait() {
+        tracing::warn!(%error, "Failed to reap precheck child");
+    }
     let mut result = empty_result(termination, started);
     let cleanup = Instant::now();
     for done in [out_done, err_done] {

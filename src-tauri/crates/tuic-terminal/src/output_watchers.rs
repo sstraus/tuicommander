@@ -25,10 +25,11 @@
 //!   watchers keep matching in the WebView, which is told to expect every line
 //!   for as long as one is registered.
 //!
-//! Known accepted divergence: a pattern that *counts* UTF-16 code units of
-//! astral characters (`/^.{2}$/` against an emoji) matches in JavaScript and
-//! not in Rust. Rewriting quantifier semantics is not worth it; the case has
-//! no plausible watcher.
+//! DEFERRED (2026-12-08) — UTF-16 quantifier parity is incomplete: a pattern
+//! that counts code units (`/^.{2}$/` against an emoji, without the `u` flag)
+//! matches in JavaScript but not in Rust. This is an exception to the
+//! no-under-match rule above: the frontend cannot recover a line Rust omits.
+//! Quantifier conversion or routing these patterns to the WebView needs work.
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};

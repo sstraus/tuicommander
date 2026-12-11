@@ -131,10 +131,10 @@ pub(crate) fn select(
     }
 }
 
-/// Reads the pull request now and maps it through the binding. The request id
-/// names the binding revision, head and base: asking again for the same head
-/// returns the run that already reviews it instead of a second review.
-pub(crate) async fn start_request(
+/// Reads the pull request now and maps it through the binding. The manual
+/// generation names its exact head and base; trigger reservation gives manual
+/// and poll admission of that head the same durable request identity.
+pub(crate) async fn start_intent(
     api: &impl PrApi,
     workflows: &WorkflowStore,
     catalog: &WorkflowCatalog,
@@ -142,7 +142,7 @@ pub(crate) async fn start_request(
     project: &str,
     binding: &NeutralTriggerBinding,
     pull: &PullRequestUrl,
-) -> Result<NeutralStartRequest, String> {
+) -> Result<(NeutralStartRequest, TriggerEvent), String> {
     let snapshot = read_snapshot(
         api,
         &pull.repository,
@@ -157,22 +157,20 @@ pub(crate) async fn start_request(
         source: TriggerSource::Github,
         kind: "pull_request".into(),
         resource: snapshot.resource()?,
-        generation: "manual".into(),
+        generation: format!(
+            "manual-v2:{}",
+            crate::workflows::catalog::content_digest(&(
+                &snapshot.head,
+                &snapshot.base,
+                &snapshot.base_ref
+            ))?,
+        ),
         event: "manual".into(),
         delivery_id: None,
         schema: snapshot_schema(GithubResource::PullRequest),
         values: snapshot.values(GithubAction::Manual),
         actor: None,
     };
-    let mut request = trigger_request(workflows, catalog, handlers, project, binding, &event)?;
-    request.request_id = format!(
-        "pr-review:{}@{}:{}#{}:{}:{}",
-        binding.draft.id,
-        binding.revision,
-        pull.repository,
-        pull.number,
-        snapshot.head.unwrap_or_default(),
-        snapshot.base.unwrap_or_default(),
-    );
-    Ok(request)
+    let request = trigger_request(workflows, catalog, handlers, project, binding, &event)?;
+    Ok((request, event))
 }

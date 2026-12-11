@@ -117,13 +117,15 @@ async fn neutral_transport_catalog_publication_preview_keep_native_authority() {
     let discovered = call(&state, &path, json!({"action":"catalog"})).unwrap();
     assert_eq!(discovered["value"]["metanodes"], json!([pinned["value"]]));
 
-    assert!(
+    assert_eq!(
         call(
             &state,
             &path,
             json!({"action":"publish","id":id,"expected_revision":1})
         )
-        .is_err()
+        .unwrap(),
+        pinned,
+        "an unchanged draft returns its existing publication"
     );
     let changed=call(&state,&path,json!({"action":"update_draft","id":id,"expected_revision":1,"name":"operation","definition":definition,"editor":{"labels":{"work":"Writer"}}})).unwrap();
     assert_eq!(
@@ -457,7 +459,7 @@ fn script_source_authoring_pins_exact_versions_after_file_changes() {
     assert!(
         call(&state, path, first.clone())
             .unwrap_err()
-            .starts_with("stale reusable operation version")
+            .starts_with("conflict: stale reusable operation version")
     );
     let mut skipped = first;
     skipped["script"]["id"]["version"] = json!(3);
@@ -465,7 +467,7 @@ fn script_source_authoring_pins_exact_versions_after_file_changes() {
     assert!(
         call(&state, path, skipped)
             .unwrap_err()
-            .starts_with("invalid reusable operation version")
+            .starts_with("invalid: invalid reusable operation version")
     );
     let mut second =
         script_source_request(json!({"type":"text","text":"# independent inline body\n"}));
@@ -576,17 +578,21 @@ async fn script_source_authoring_reports_http_source_and_contract_refusals() {
     );
 }
 
-// Catches: a preview that hand-resolves bound inputs differently from execution:
-// a projection of a missing path takes the target default at run time, so the
-// Designer preview must show that default, not an absent input.
+// Catches a preview that shows missing required inputs as harmless absence or
+// reports different default provenance from the actual execution preparation.
 #[test]
-fn preview_and_execution_give_an_absent_projection_the_same_default() {
-    use crate::workflows::data_binding::{DataOrigin, DataState, Datum, resolve_bindings};
+fn preview_and_execution_agree_on_missing_required_inputs_and_defaults() {
+    use super::super::neutral::{NeutralLimits, NeutralStartRequest};
+    use super::super::neutral_execution::{NeutralExecutionCommand, NeutralStatus};
+    use crate::workflows::neutral_admission::NeutralAdmissionService;
+    use crate::workflows::neutral_host::NeutralCatalogHost;
+    use crate::workflows::neutral_publication::PublicationRef;
     use std::collections::{BTreeMap, BTreeSet};
-    let (_project, source, definition) = source();
+
+    let (dir, source, mut definition) = source();
     let mut descriptor = source.template.descriptor.clone();
     descriptor.inputs.fields.insert(
-        "value".into(),
+        "fallback".into(),
         FieldSchema {
             value_type: ValueType::Integer,
             required: false,
@@ -595,48 +601,164 @@ fn preview_and_execution_give_an_absent_projection_the_same_default() {
     );
     let mut catalog = WorkflowCatalog::new();
     catalog.register(descriptor.clone()).unwrap();
-    let mut definition = json!(definition);
-    definition["inputs"] =
-        json!({"fields":{"payload":{"value_type":"object","required":true,"default":null}}});
-    definition["input_bindings"] = json!({"0":{"value":{"source":"projection",
-        "from":{"source":"workflow_input","field":"payload"},
-        "pointer":"/missing","value_type":"integer"}}});
-    let definition: crate::workflows::neutral_publication::NeutralDefinition =
-        serde_json::from_value(definition).unwrap();
-    let payload = BTreeMap::from([("payload".to_string(), json!({}))]);
-
-    let preview = crate::workflows::neutral_api::validation::preview(
-        source.as_ref(),
-        "/project",
-        definition.clone(),
-        payload.clone(),
-        None,
-        &catalog,
-        &BTreeSet::from([descriptor.handler.clone()]),
-    )
-    .unwrap();
-    assert_eq!(preview["validation"]["valid"], true, "{preview}");
-
-    let workflow = BTreeMap::from([(
-        "payload".to_string(),
-        Datum {
-            state: DataState::Present(json!({})),
-            provenance: BTreeSet::from([DataOrigin::WorkflowInput {
-                field: "payload".into(),
-            }]),
-        },
-    )]);
-    let executed = resolve_bindings(
-        &definition.input_bindings[&0],
-        &workflow,
-        &BTreeMap::new(),
-        &descriptor.inputs,
-        &BTreeMap::new(),
-    )
-    .unwrap();
-    assert_eq!(executed.values["value"], json!(41));
-    assert_eq!(
-        preview["activities"][0]["inputs"]["value"]["state"]["value"], executed.values["value"],
-        "{preview}"
+    let handlers = BTreeSet::from([descriptor.handler]);
+    let workflows =
+        crate::workflows::WorkflowStore::open_at(&dir.path().join("preview-definitions.sqlite3"))
+            .unwrap();
+    let owner = RuntimeOwner::acquire(&dir.path().join("preview-runs.sqlite3")).unwrap();
+    let context = source.publication_context("/project").unwrap();
+    let registry = super::super::neutral_runtime::NeutralHost::registry(source.as_ref());
+    let mut unbound = definition.clone();
+    unbound.input_bindings.get_mut(&0).unwrap().remove("value");
+    let admission = NeutralAdmissionService {
+        store: &workflows,
+        catalog: &catalog,
+        registry: &registry,
+    };
+    assert!(
+        admission
+            .publish(Some(context.as_ref()), "/project", "unbound", 0, unbound)
+            .unwrap_err()
+            .contains("binding.value: required target is unbound")
     );
+    for (index, missing) in [false, true].into_iter().enumerate() {
+        let inputs = if missing {
+            // Legacy identity mapping accepts a workflow schema distinct from the activity's.
+            definition.input_bindings.clear();
+            definition.inputs = ObjectSchema::default();
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([("value".into(), json!(7))])
+        };
+        let preview = crate::workflows::neutral_api::validation::preview(
+            source.as_ref(),
+            "/project",
+            definition.clone(),
+            inputs.clone(),
+            None,
+            &catalog,
+            &handlers,
+        )
+        .unwrap();
+        let activity = &preview["activities"][0];
+        assert_eq!(preview["validation"]["valid"], true, "{preview}");
+        let id = format!("preview-{index}");
+        let published = admission
+            .publish(
+                Some(context.as_ref()),
+                "/project",
+                &id,
+                0,
+                definition.clone(),
+            )
+            .unwrap();
+        let run = owner
+            .start_neutral(
+                &workflows,
+                &NeutralStartRequest {
+                    publication: PublicationRef {
+                        project: "/project".into(),
+                        id: published.id,
+                        revision: published.revision,
+                    },
+                    request_id: id,
+                    inputs,
+                    subject: None,
+                    limits: NeutralLimits {
+                        max_activations: 20,
+                        max_concurrency: 1,
+                        max_duration_ms: 60_000,
+                        effect_quotas: Default::default(),
+                    },
+                },
+                &catalog,
+                &handlers,
+            )
+            .unwrap();
+        let mut execution = owner.store.neutral_execution(&run.id).unwrap();
+        let started_at = execution.deadline_ms - 60_000;
+        for at in [started_at, started_at + 1] {
+            let decision = execution
+                .decide(&NeutralExecutionCommand::Step, at)
+                .unwrap()
+                .unwrap();
+            execution.apply(&decision).unwrap();
+        }
+        if missing {
+            let NeutralStatus::Failed { diagnostic } = execution.status else {
+                panic!("missing required input did not fail")
+            };
+            assert_eq!(diagnostic, "neutral inputs.value: required field missing");
+            assert_eq!(activity["unavailable_reason"], diagnostic);
+            assert!(activity["effect_intent"].is_null());
+        } else {
+            let attempt = execution.attempt.unwrap();
+            assert_eq!(attempt.inputs["fallback"], json!(41));
+            assert_eq!(activity["inputs"]["fallback"]["state"]["value"], json!(41));
+            assert_eq!(
+                activity["inputs"]["fallback"]["provenance"],
+                json!(attempt.provenance["fallback"])
+            );
+            assert!(activity["unavailable_reason"].is_null(), "{activity}");
+        }
+    }
+}
+
+// Catches: publishing an unchanged draft twice failing or minting a second
+// revision, and a publish race returning uncoded text that the transport serves
+// as a 500 fault instead of a 409 conflict.
+#[tokio::test]
+async fn neutral_publish_returns_the_existing_revision_and_codes_races_as_conflicts() {
+    use crate::workflows::neutral_admission::NeutralAdmissionService;
+    use crate::workflows::neutral_api::refusal::{Refusal, classify};
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+    let (project, source, definition) = source();
+    let path = project
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let state = state();
+    state
+        .workflow_runtime
+        .install_neutral_catalog_host(source.clone());
+    let draft = call(&state, &path, json!({"action":"create_draft","name":"twice","definition":definition,"editor":{"labels":{}}})).unwrap();
+    let id = draft["value"]["id"].as_str().unwrap().to_owned();
+    let publish = json!({"action":"publish","id":id,"expected_revision":1});
+    let first = call(&state, &path, publish.clone()).unwrap();
+    assert_eq!(call(&state, &path, publish).unwrap(), first);
+    let second = call(
+        &state,
+        &path,
+        json!({"action":"get_publication","id":id,"revision":2}),
+    )
+    .unwrap_err();
+    assert_eq!(classify(&second), Some(Refusal::NotFound), "{second}");
+
+    // A publisher that read the draft before another client changed it.
+    let store = crate::workflows::WorkflowStore::open().unwrap();
+    let stale = store.get_neutral_draft(&path, &id).unwrap();
+    call(&state, &path, json!({"action":"update_draft","id":id,"expected_revision":1,"name":"twice","definition":definition,"editor":{"labels":{"work":"Writer"}}})).unwrap();
+    let host = state.workflow_runtime.neutral_catalog_host().unwrap();
+    let registry = host.registry();
+    let catalog = store
+        .build_project_catalog(&path, &host.catalog(&path).unwrap(), &registry)
+        .unwrap();
+    let context = host.publication_context(&path).unwrap();
+    let service = NeutralAdmissionService {
+        store: &store,
+        catalog: &catalog,
+        registry: &registry,
+    };
+    let changed = service
+        .publish_draft(Some(context.as_ref()), &stale)
+        .unwrap_err();
+    assert_eq!(classify(&changed), Some(Refusal::Conflict), "{changed}");
+    // A publisher that read the publication revision before another publish.
+    let behind = service
+        .publish(Some(context.as_ref()), &path, &id, 0, definition.clone())
+        .unwrap_err();
+    assert_eq!(classify(&behind), Some(Refusal::Conflict), "{behind}");
 }

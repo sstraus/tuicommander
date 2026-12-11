@@ -2,18 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { repositoriesStore as StoreType } from "../../stores/repositories";
 import { testInScope } from "../helpers/store";
 
-const mockInvoke = vi.fn().mockResolvedValue(undefined);
-
 let store: typeof StoreType;
 
 describe("setWorkspace isMain defaulting", () => {
 	beforeEach(async () => {
 		vi.resetModules();
-		mockInvoke.mockReset().mockResolvedValue(undefined);
-
-		vi.doMock("@tauri-apps/api/core", () => ({
-			invoke: mockInvoke,
-		}));
 
 		store = (await import("../../stores/repositories")).repositoriesStore;
 		store._testSetHydrated(true);
@@ -97,8 +90,6 @@ describe("setWorkspace isMain defaulting", () => {
 describe("setWorkspace ignores fields a partial update leaves undefined", () => {
 	beforeEach(async () => {
 		vi.resetModules();
-		mockInvoke.mockReset().mockResolvedValue(undefined);
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		store = (await import("../../stores/repositories")).repositoriesStore;
 		store._testSetHydrated(true);
 	});

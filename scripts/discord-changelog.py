@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import time
 import urllib.error
 import urllib.request
@@ -60,6 +61,17 @@ def build_messages(changelog: str, tag: str, repo: str) -> list[str]:
     return split_messages(f"# TUICommander {tag}\n<{url}>\n\n{section}")
 
 
+def webhook_url(value: str) -> str:
+    """Normalize clipboard whitespace without logging the secret."""
+    url = value.strip()
+    if not re.fullmatch(r"https://(?:discord\.com|discordapp\.com)/api/webhooks/[0-9]+/[A-Za-z0-9_.-]+", url):
+        raise SystemExit(
+            "Set DISCORD_CHANGELOG_WEBHOOK to the full incoming webhook URL "
+            "(https://discord.com/api/webhooks/<id>/<token>), without quotes."
+        )
+    return url
+
+
 def post(webhook: str, content: str) -> None:
     payload = json.dumps(
         {"content": content, "allowed_mentions": {"parse": []}, "flags": SUPPRESS_EMBEDS}
@@ -92,9 +104,7 @@ def main() -> None:
     if args.dry_run:
         print("\n\n----- message break -----\n\n".join(messages))
         return
-    webhook = os.environ.get("DISCORD_WEBHOOK_URL")
-    if not webhook:
-        raise SystemExit("DISCORD_WEBHOOK_URL is not set")
+    webhook = webhook_url(os.environ.get("DISCORD_WEBHOOK_URL", ""))
     for message in messages:
         post(webhook, message)
         time.sleep(1)  # Stay under the per-webhook burst limit; keep message order.

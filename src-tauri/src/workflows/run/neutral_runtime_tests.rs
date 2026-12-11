@@ -27,6 +27,8 @@ impl HostContext for Context {
 pub(super) struct Host {
     denied: AtomicBool,
     calls: AtomicUsize,
+    panic_on_invoke: AtomicBool,
+    reconciliations: AtomicUsize,
     admitted: parking_lot::Mutex<Vec<BTreeMap<String, Value>>>,
     invalid_result: bool,
     known_failure: bool,
@@ -38,6 +40,8 @@ impl Host {
         Arc::new(Self {
             denied: AtomicBool::new(denied),
             calls: AtomicUsize::new(0),
+            panic_on_invoke: AtomicBool::new(false),
+            reconciliations: AtomicUsize::new(0),
             admitted: Default::default(),
             invalid_result,
             known_failure: false,
@@ -106,6 +110,15 @@ impl NeutralHost for Host {
             },
             self,
         );
+        for name in ["native.story.create", super::native_worker::HANDLER] {
+            registry.handlers.insert(
+                HandlerRef {
+                    name: name.into(),
+                    version: 1,
+                },
+                self,
+            );
+        }
         registry
             .register_reusable_handler(
                 HandlerRef {
@@ -121,6 +134,23 @@ impl NeutralHost for Host {
     fn invoke_effect(&self, effect: NeutralEffect) -> ObservationFuture {
         let invocation = effect.invocation;
         self.calls.fetch_add(1, Ordering::AcqRel);
+        assert!(
+            !self.panic_on_invoke.load(Ordering::Acquire),
+            "fixture panics before returning a future"
+        );
+        self.observation(invocation)
+    }
+    fn reconcile(&self, effect: NeutralEffect) -> ObservationFuture {
+        if self.panic_on_invoke.load(Ordering::Acquire) {
+            self.reconciliations.fetch_add(1, Ordering::AcqRel);
+            self.observation(effect.invocation)
+        } else {
+            Box::pin(async { Err("neutral host cannot reconcile the original effect".into()) })
+        }
+    }
+}
+impl Host {
+    fn observation(&self, invocation: NeutralInvocation) -> ObservationFuture {
         let next = invocation.inputs["value"].as_i64().unwrap() + 1;
         let invalid = self.invalid_result;
         let known_failure = self.known_failure;
@@ -146,6 +176,32 @@ impl NeutralHost for Host {
             })
         })
     }
+}
+
+// Catches a host panic leaving a registered call with no observer to clear it.
+#[tokio::test]
+async fn reconciles_durable_dispatch_after_host_constructor_panics_without_reinvoking() {
+    let (_dir, owner, run, _) = fixture(30, false);
+    let host = Host::new(false, false);
+    host.panic_on_invoke.store(true, Ordering::Release);
+    owner.neutral_host(host.clone());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        super::runtime::run_actor(
+            Arc::downgrade(&owner),
+            run.run.id.clone(),
+            Arc::new(Notify::new()),
+        ),
+    )
+    .await
+    .expect("actor must finish after reconciling its original dispatch");
+    let finished = owner.store.neutral_execution(&run.run.id).unwrap();
+    assert_eq!(
+        finished.outputs.unwrap().values,
+        BTreeMap::from([("result".into(), json!(7))])
+    );
+    assert_eq!(host.calls.load(Ordering::Acquire), 1);
+    assert_eq!(host.reconciliations.load(Ordering::Acquire), 1);
 }
 
 // Catches: the production actor taking legacy story/backend paths for a neutral
@@ -179,10 +235,10 @@ async fn existing_actor_dispatches_resolved_values_and_finishes_without_domain_s
         vec![BTreeMap::from([("value".into(), json!(6))])]
     );
     assert_eq!(host.calls.load(Ordering::Acquire), 1);
-    // Recovery lists identities without inspecting payloads; completed actors
-    // exit after their own replay, rather than gating shared-owner startup.
+    // A completed run with every effect settled has nothing to recover, so
+    // startup does not wake it again.
     assert!(
-        owner
+        !owner
             .store
             .neutral_recovery_run_ids()
             .unwrap()
@@ -304,6 +360,8 @@ async fn subflow_frames_replay_same_owner_and_readmit_typed_child_arguments() {
         let host = Arc::new(Host {
             denied: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
+            panic_on_invoke: AtomicBool::new(false),
+            reconciliations: AtomicUsize::new(0),
             admitted: Default::default(),
             invalid_result: false,
             known_failure: false,
@@ -429,6 +487,42 @@ pub(super) fn subflow_fixture_with_ancestor(
     super::neutral_execution::NeutralExecution,
     i64,
 ) {
+    subflow_fixture_with_limits(
+        collection,
+        depth,
+        failing_fork,
+        uncertain_ancestor,
+        super::neutral::NeutralLimits {
+            max_activations: 100,
+            max_concurrency: 2,
+            max_duration_ms: 60_000,
+            effect_quotas: Default::default(),
+        },
+        Fanout {
+            worker_items: 2,
+            story_items: 0,
+        },
+    )
+}
+
+struct Fanout {
+    worker_items: u32,
+    story_items: u32,
+}
+
+fn subflow_fixture_with_limits(
+    collection: bool,
+    depth: u32,
+    failing_fork: bool,
+    uncertain_ancestor: bool,
+    limits: super::neutral::NeutralLimits,
+    fanout: Fanout,
+) -> (
+    tempfile::TempDir,
+    Arc<super::runtime::RuntimeOwner>,
+    super::neutral_execution::NeutralExecution,
+    i64,
+) {
     use crate::workflows::catalog::{
         DescriptorId, FieldSchema, ObjectSchema, ReusableTarget, ValueType, content_digest,
     };
@@ -438,10 +532,10 @@ pub(super) fn subflow_fixture_with_ancestor(
     use crate::workflows::neutral_publication::{
         NeutralDefinition, PublicationPin, PublicationRef,
     };
-    super::neutral_execution_tests::fixture_with_concurrency(
-        100,
+    let quota_case = !limits.effect_quotas.is_empty();
+    super::neutral_execution_tests::fixture_with_limits(
+        limits,
         false,
-        2,
         |root, catalog, workflows| {
             let mut native = catalog.get(&root.instances[0].descriptor).unwrap().clone();
             if collection {
@@ -457,6 +551,9 @@ pub(super) fn subflow_fixture_with_ancestor(
                         default: None,
                     },
                 );
+                if quota_case {
+                    native.handler.name = super::native_worker::HANDLER.into();
+                }
                 catalog.register(native.clone()).unwrap();
             }
             let instance = ActivityInstance {
@@ -588,7 +685,7 @@ pub(super) fn subflow_fixture_with_ancestor(
             for level in 0..depth {
                 let id = format!("child-{level}");
                 let published = workflows
-                    .save_neutral_publication("/project", &id, 0, child.clone(), catalog, &handlers)
+                    .publish_test_workflow("/project", &id, 0, child.clone(), catalog, &handlers)
                     .unwrap();
                 let mut wrapper = native.clone();
                 wrapper.id = DescriptorId {
@@ -637,14 +734,18 @@ pub(super) fn subflow_fixture_with_ancestor(
                     "items".into(),
                     crate::workflows::collection::ForEach {
                         collection: DataSource::Constant {
-                            value: json!([6, 8]),
+                            value: json!(
+                                (0..fanout.worker_items)
+                                    .map(|i| 6 + 2 * i)
+                                    .collect::<Vec<_>>()
+                            ),
                         },
                         item_type: ValueType::Integer,
                         body: 0,
                         item_input: "value".into(),
                         index_input: "index".into(),
-                        max_items: 2,
-                        max_concurrency: 2,
+                        max_items: fanout.worker_items,
+                        max_concurrency: 2.min(fanout.worker_items),
                         empty: crate::workflows::collection::EmptyPolicy::Complete,
                         failure: crate::workflows::collection::FailurePolicy::Collect,
                     },
@@ -696,6 +797,40 @@ pub(super) fn subflow_fixture_with_ancestor(
                         field: "items".into(),
                     },
                 )]);
+            }
+            if fanout.story_items > 0 {
+                let mut story = native.clone();
+                story.id.name = "story-create".into();
+                story.handler.name = "native.story.create".into();
+                let mut instance = root.instances[0].clone();
+                instance.descriptor = story.id.clone();
+                catalog.register(story).unwrap();
+                let mut scope = root.collections["items"].clone();
+                scope.body = root.instances.len();
+                scope.collection = DataSource::Constant {
+                    value: json!(vec![1; fanout.story_items as usize]),
+                };
+                scope.max_items = fanout.story_items;
+                root.instances.push(instance);
+                root.collections.insert("stories".into(), scope);
+                root.control.nodes.insert(
+                    "stories".into(),
+                    ControlNode::Collection {
+                        scope: "stories".into(),
+                    },
+                );
+                root.control
+                    .edges
+                    .get_mut("start")
+                    .unwrap()
+                    .insert("next".into(), "stories".into());
+                root.control.edges.insert(
+                    "stories".into(),
+                    BTreeMap::from([
+                        ("complete".into(), "body".into()),
+                        ("blocked".into(), "body".into()),
+                    ]),
+                );
             }
             if uncertain_ancestor {
                 root.instances.push(ActivityInstance {
@@ -840,4 +975,287 @@ fn neutral_actor_storage_write_failure_does_not_become_workflow_failure() {
     let (ready, _) = owner.drive_neutral_turn(&run.run.id).unwrap();
     assert_eq!(ready.status, NeutralStatus::Running);
     assert!(ready.attempt.is_some());
+}
+
+#[tokio::test]
+async fn effect_quotas_limit_fanout_across_child_returns_and_keep_kinds_independent() {
+    // The limit 2 case catches checks only on direct effects or reset on child return.
+    // The mixed case catches treating 24 as a generic cap over 100 story effects.
+    for (spawn_limit, story_items, expected_spawns, expected_stories, exhausted) in [
+        (2, 0, 2, 0, super::native_worker::HANDLER),
+        (24, 100, 24, 100, super::native_worker::HANDLER),
+        (24, 101, 0, 100, "native.story.create"),
+    ] {
+        let (_dir, owner, run, _) = subflow_fixture_with_limits(
+            true,
+            1,
+            false,
+            false,
+            super::neutral::NeutralLimits {
+                max_activations: 300,
+                max_concurrency: 2,
+                max_duration_ms: 60_000,
+                effect_quotas: BTreeMap::from([
+                    ("native.story.create".into(), 100),
+                    (super::native_worker::HANDLER.into(), spawn_limit),
+                ]),
+            },
+            Fanout {
+                worker_items: spawn_limit + 1,
+                story_items,
+            },
+        );
+        let host = Host::new(false, false);
+        owner.neutral_host(host.clone());
+        super::runtime::run_actor(
+            Arc::downgrade(&owner),
+            run.run.id.clone(),
+            Arc::new(Notify::new()),
+        )
+        .await;
+        let finished = owner.store.neutral_execution(&run.run.id).unwrap();
+        assert_eq!(
+            finished.status,
+            NeutralStatus::Limited {
+                reason: format!("neutral effect quota exhausted: {exhausted}")
+            }
+        );
+        for (kind, expected) in [
+            ("native.story.create", expected_stories),
+            (super::native_worker::HANDLER, expected_spawns),
+        ] {
+            assert_eq!(
+                finished
+                    .effects
+                    .values()
+                    .filter(|e| e.invocation.descriptor.handler.name == kind)
+                    .count(),
+                expected,
+                "retained reservations for {kind}"
+            );
+        }
+        assert_eq!(
+            host.calls.load(Ordering::Acquire),
+            expected_stories + expected_spawns
+        );
+    }
+}
+
+// Catches: startup waking every run ever recorded, so 10,000 ended runs each
+// spawn an actor that replays its ledger only to stop.
+#[tokio::test]
+async fn startup_wakes_only_runs_that_are_not_quiescent() {
+    let (_dir, owner, run, _) = fixture(30, false);
+    let conn = owner.store.connect().unwrap();
+    // A copy of the running run, never driven: it must still be woken.
+    conn.execute(
+        "INSERT INTO neutral_workflow_runs(id,project,request_id,request_hash,contract_version)
+         SELECT 'live',project,request_id||':live',request_hash,contract_version
+         FROM neutral_workflow_runs WHERE id=?1",
+        [&run.run.id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO neutral_run_summaries(run_id,project,active,sequence,value_json)
+         SELECT 'live',project,active,sequence,value_json FROM neutral_run_summaries WHERE run_id=?1",
+        [&run.run.id],
+    )
+    .unwrap();
+    owner.neutral_host(Host::new(false, false));
+    super::runtime::run_actor(
+        Arc::downgrade(&owner),
+        run.run.id.clone(),
+        Arc::new(Notify::new()),
+    )
+    .await;
+    assert!(matches!(
+        owner.store.neutral_execution(&run.run.id).unwrap().status,
+        NeutralStatus::Completed { .. }
+    ));
+    // 10,000 more ended runs, each with the summary of the completed one.
+    let columns: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('neutral_run_summaries') WHERE name<>'run_id'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let columns = columns.join(",");
+    conn.execute_batch(&format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+         INSERT INTO neutral_workflow_runs(id,project,request_id,request_hash,contract_version)
+         SELECT 'ended-'||i,project,request_id||':'||i,request_hash,contract_version
+         FROM n, neutral_workflow_runs WHERE id='{id}';
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+         INSERT INTO neutral_run_summaries(run_id,{columns})
+         SELECT 'ended-'||i,{columns} FROM n, neutral_run_summaries WHERE run_id='{id}';",
+        id = run.run.id
+    ))
+    .unwrap();
+    assert_eq!(
+        owner.store.neutral_recovery_run_ids().unwrap(),
+        vec!["live".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn v5_upgrade_skips_ended_runs_but_recovers_unreleased_effects() {
+    let (dir, owner, run, _) = fixture(30, false);
+    owner.neutral_host(Host::new(false, false));
+    super::runtime::run_actor(
+        Arc::downgrade(&owner),
+        run.run.id.clone(),
+        Arc::new(Notify::new()),
+    )
+    .await;
+    let snapshot = owner.store.neutral_execution(&run.run.id).unwrap();
+    assert!(matches!(snapshot.status, NeutralStatus::Completed { .. }));
+    assert!(snapshot.effects.values().any(|effect| effect.dispatched));
+    assert!(
+        snapshot
+            .effects
+            .values()
+            .all(|effect| effect.resources_released())
+    );
+
+    let v5_database = |path: &std::path::Path| {
+        let conn = crate::db::open(path).unwrap();
+        for migration in &crate::db::WORKFLOW_RUNS_SCHEMA.migrations[..5] {
+            for sql in *migration {
+                conn.execute_batch(sql).unwrap();
+            }
+        }
+        conn.pragma_update(None, "user_version", 5).unwrap();
+        conn
+    };
+    let path = dir.path().join("v5-upgrade.sqlite3");
+    let old = v5_database(&path);
+    old.execute(
+        "ATTACH DATABASE ?1 AS current_runs",
+        [owner.store.database_path().to_str().unwrap()],
+    )
+    .unwrap();
+    old.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+         INSERT INTO neutral_workflow_runs(id,project,request_id,request_hash,contract_version)
+         SELECT 'ended-'||i,project,request_id||':'||i,request_hash,contract_version
+         FROM n, current_runs.neutral_workflow_runs;
+         INSERT INTO neutral_run_summaries(run_id,project,active,sequence,value_json)
+         SELECT r.id,s.project,s.active,s.sequence,s.value_json
+         FROM neutral_workflow_runs r, current_runs.neutral_run_summaries s;
+         INSERT INTO neutral_workflow_events(run_id,sequence,command_id,event_json,sha256)
+         SELECT r.id,e.sequence,e.command_id,e.event_json,e.sha256
+         FROM neutral_workflow_runs r, current_runs.neutral_workflow_events e;
+         INSERT INTO neutral_workflow_runs(id,project,request_id,request_hash,contract_version)
+         VALUES ('live','p','live','hash',1);
+         INSERT INTO neutral_run_summaries(run_id,project,active,sequence,value_json)
+         VALUES ('live','p',1,1,'{\"status\":{\"type\":\"running\"}}');",
+    )
+    .unwrap();
+    let store = super::store::RunStore::open_at(&path).unwrap();
+    assert_eq!(store.neutral_recovery_run_ids().unwrap(), vec!["live"]);
+
+    // These v5 ledgers differ only at the release boundary. SQL must use the
+    // latest observation, not merely the existence of a completed callback.
+    let boundary_path = dir.path().join("v5-boundaries.sqlite3");
+    let boundary = v5_database(&boundary_path);
+    boundary
+        .execute(
+            "ATTACH DATABASE ?1 AS current_runs",
+            [owner.store.database_path().to_str().unwrap()],
+        )
+        .unwrap();
+    for id in [
+        "pending",
+        "uncertain",
+        "unstopped",
+        "resolved",
+        "latest_pending",
+        "no_summary",
+        "no_observation",
+        "invalid_json",
+        "stale_summary",
+        "no_effects",
+    ] {
+        boundary.execute(
+            "INSERT INTO neutral_workflow_runs(id,project,request_id,request_hash,contract_version)
+             SELECT ?1,project,?1,request_hash,contract_version FROM current_runs.neutral_workflow_runs",
+            [id],
+        ).unwrap();
+        boundary
+            .execute(
+                "INSERT INTO neutral_run_summaries(run_id,project,active,sequence,value_json)
+             SELECT ?1,project,active,sequence,value_json FROM current_runs.neutral_run_summaries",
+                [id],
+            )
+            .unwrap();
+        boundary.execute(
+            "INSERT INTO neutral_workflow_events(run_id,sequence,command_id,event_json,sha256)
+             SELECT ?1,sequence,command_id,event_json,sha256 FROM current_runs.neutral_workflow_events",
+            [id],
+        ).unwrap();
+    }
+    let observation_path = "$.kind.decision.decision.observation";
+    for (id, observation) in [
+        (
+            "pending",
+            json!({"outcome":{"type":"pending","handle":"owned"},"stopped":false}),
+        ),
+        (
+            "uncertain",
+            json!({"outcome":{"type":"uncertain","diagnostic":"lost"},"stopped":true}),
+        ),
+        (
+            "unstopped",
+            json!({"outcome":{"type":"completed","result":{"type":"completed","outcome":"ok","outputs":{}}},"stopped":false}),
+        ),
+        (
+            "resolved",
+            json!({"outcome":{"type":"uncertain","diagnostic":"lost"},"stopped":true}),
+        ),
+    ] {
+        boundary.execute(
+            "UPDATE neutral_workflow_events SET event_json=json_set(event_json,?2,json(?3))
+             WHERE run_id=?1 AND sequence=(SELECT max(sequence) FROM neutral_workflow_events WHERE run_id=?1 AND json_extract(event_json,'$.kind.decision.decision.type')='observe')",
+            rusqlite::params![id, observation_path, observation.to_string()],
+        ).unwrap();
+    }
+    // Synthetic retained decisions exercise the migration only, not ledger replay.
+    boundary.execute_batch(
+        "INSERT INTO neutral_workflow_events(run_id,sequence,command_id,event_json,sha256)
+         SELECT 'resolved',s.sequence+1,'resolve',json_set(e.event_json,
+             '$.kind.decision.decision',json_object('type','resolve_mutation',
+                 'key',json_extract(e.event_json,'$.kind.decision.decision.key'),
+                 'resolution',json('{\"evidence\":\"operator verified\",\"stop_proof\":\"original_process_gone\"}'))),e.sha256
+         FROM neutral_workflow_events e JOIN neutral_run_summaries s USING(run_id)
+         WHERE e.run_id='resolved' AND json_extract(e.event_json,'$.kind.decision.decision.type')='observe' ORDER BY e.sequence DESC LIMIT 1;
+         INSERT INTO neutral_workflow_events(run_id,sequence,command_id,event_json,sha256)
+         SELECT 'latest_pending',s.sequence+1,'late',json_set(e.event_json,
+             '$.kind.decision.decision.observation.outcome',json('{\"type\":\"pending\",\"handle\":\"owned\"}')),
+             e.sha256
+         FROM neutral_workflow_events e JOIN neutral_run_summaries s USING(run_id)
+         WHERE e.run_id='latest_pending' AND json_extract(e.event_json,'$.kind.decision.decision.type')='observe' ORDER BY e.sequence DESC LIMIT 1;
+         UPDATE neutral_run_summaries SET sequence=sequence+1 WHERE run_id IN ('resolved','latest_pending');
+         DELETE FROM neutral_run_summaries WHERE run_id='no_summary';
+         DELETE FROM neutral_workflow_events WHERE run_id='no_observation'
+             AND json_extract(event_json,'$.kind.decision.decision.type')='observe';
+         UPDATE neutral_workflow_events SET event_json='invalid' WHERE run_id='invalid_json';
+         UPDATE neutral_run_summaries SET sequence=sequence-1 WHERE run_id='stale_summary';
+         DELETE FROM neutral_workflow_events WHERE run_id='no_effects'
+             AND json_extract(event_json,'$.kind.decision.type')='effect';",
+    ).unwrap();
+    let boundary_store = super::store::RunStore::open_at(&boundary_path).unwrap();
+    assert_eq!(
+        boundary_store.neutral_recovery_run_ids().unwrap(),
+        vec![
+            "invalid_json",
+            "latest_pending",
+            "no_observation",
+            "no_summary",
+            "pending",
+            "stale_summary",
+            "uncertain",
+            "unstopped",
+        ]
+    );
 }

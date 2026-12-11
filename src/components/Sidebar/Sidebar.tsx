@@ -1,17 +1,8 @@
-import {
-	type Accessor,
-	batch,
-	type Component,
-	createEffect,
-	createMemo,
-	createSignal,
-	For,
-	onCleanup,
-	Show,
-} from "solid-js";
+import { type Accessor, type Component, createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { t } from "../../i18n";
 import { togglePanel } from "../../panelRouter";
 import { githubStore } from "../../stores/github";
+import { prTabStore } from "../../stores/prTab";
 import { remoteConnectionsStore } from "../../stores/remoteConnections";
 import type { RepositoryState } from "../../stores/repositories";
 import { repositoriesStore } from "../../stores/repositories";
@@ -22,7 +13,6 @@ import { SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, uiStore } from "../../stores/ui";
 import { getRepoTextColor } from "../../utils/repoColor";
 import { SidebarDensityContext, sidebarDensity } from "../../utils/sidebarDensity";
 import { ContextMenu, type ContextMenuItem, createContextMenu } from "../ContextMenu";
-import { PrDetailPopover } from "../PrDetailPopover/PrDetailPopover";
 import { PromptDialog } from "../PromptDialog";
 import { ColorPickerDialog } from "../shared/ColorPickerDialog";
 import { Button } from "../ui/Button";
@@ -30,7 +20,6 @@ import { CountBadge } from "../ui/CountBadge";
 import { AgentsSection } from "./AgentsSection";
 import { GlobalWorkspaceEntry } from "./GlobalWorkspaceEntry";
 import { GroupSection } from "./GroupSection";
-import { NeedsYouBanner } from "./NeedsYouBanner";
 import { ParkedReposPopover } from "./ParkedReposPopover";
 import { RepoSection } from "./RepoSection";
 import { clearRepoFilters, repoIsActive, sidebarRepoFilter } from "./repoFilter";
@@ -68,8 +57,6 @@ export interface SidebarProps {
 	onSwitchBranch?: (repoPath: string, branchName: string) => void;
 	switchBranchLists?: Record<string, string[]>;
 	currentBranches?: Record<string, string>;
-	/** Called when user clicks Review in PrDetailPopover — creates terminal and queues command */
-	onReviewPr?: (repoPath: string, branchName: string, command: string) => void;
 }
 
 const DRAG_CLASSES: Record<string, string> = {
@@ -153,10 +140,6 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 		return items;
 	});
 
-	// PR detail popover state
-	const [prDetailTarget, setPrDetailTarget] = createSignal<{ repoPath: string; branch: string } | null>(null);
-	// Tracks whether the popover was opened by a manual badge click (vs auto-show)
-	const [prDetailIsManual, setPrDetailIsManual] = createSignal(false);
 	const [openSwipeRow, setOpenSwipeRow] = createSignal<string | null>(null);
 	const closeSwipeOutside = (e: PointerEvent) => {
 		const row = (e.target as Element).closest?.("[data-swipe-row]");
@@ -174,60 +157,22 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 		const active = repositoriesStore.getActive();
 		return active?.activeWorkspaceId ? JSON.stringify([active.path, active.activeWorkspaceId]) : null;
 	});
-	// A new visit starts only when the selected repo or workspace changes.
-	const activePrVisit = createMemo(() => ({ workspace: activePrWorkspaceKey() }));
-	const [dismissedPrVisit, setDismissedPrVisit] = createSignal<ReturnType<typeof activePrVisit>>();
-
-	const dismissPrDetail = () => {
-		batch(() => {
-			setDismissedPrVisit(activePrVisit());
-			setPrDetailTarget(null);
-			setPrDetailIsManual(false);
-		});
-	};
-
-	// Auto-show PR popover when active branch has PR data.
-	// The decision logic reads reactive signals synchronously (for SolidJS tracking),
-	// but the actual setPrDetailTarget is deferred via queueMicrotask so popover
-	// mounting doesn't happen during the branch-switch reactive flush.
+	// Auto-show: a visit to a branch with an open, non-draft PR opens the git panel PR tab once.
+	// It never takes the place of another open right-side panel.
+	const [shownPrVisit, setShownPrVisit] = createSignal<string | null>(null);
 	createEffect(() => {
 		if (!settingsStore.state.autoShowPrPopover) return;
-		// Don't override manually-triggered popovers (e.g. badge click on non-active repo)
-		if (prDetailIsManual() || dismissedPrVisit() === activePrVisit()) return;
-		let cancelled = false;
-		onCleanup(() => {
-			cancelled = true;
-		});
-		const showLater = (target: ReturnType<typeof prDetailTarget>) => {
-			queueMicrotask(() => {
-				if (!cancelled) setPrDetailTarget(target);
-			});
-		};
+		const visit = activePrWorkspaceKey();
+		if (!visit || visit === shownPrVisit()) return;
 		const active = repositoriesStore.getActive();
-		if (!active?.activeWorkspaceId) {
-			showLater(null);
-			return;
-		}
+		if (!active?.activeWorkspaceId) return;
 		const prStatus = githubStore.getPrStatus(active.path, active.activeWorkspaceId);
 		const prState = prStatus?.state?.toUpperCase();
-		// `!prStatus.is_draft` treats undefined as "not draft", matching the GraphQL
-		// path which always sets the field. If the REST fallback ever ships with
-		// is_draft missing, a draft would auto-open the detail panel — upgrade to
-		// `prStatus.is_draft === false` then.
-		if (prStatus && prState !== "CLOSED" && prState !== "MERGED" && !prStatus.is_draft) {
-			const target = { repoPath: active.path, branch: active.activeWorkspaceId };
-			showLater(target);
-		} else {
-			const current = prDetailTarget();
-			if (!current) return; // nothing to close
-			// Only auto-close if user switched to a different branch. When still on
-			// the same branch (PR just merged/closed), keep the popover alive — user
-			// may be mid-merge or interacting with the cleanup dialog. Destroying the
-			// popover kills cleanupCtx and aborts post-merge operations.
-			if (current.branch !== active.activeWorkspaceId) {
-				showLater(null);
-			}
-		}
+		if (!prStatus || prState === "CLOSED" || prState === "MERGED" || prStatus.is_draft) return;
+		setShownPrVisit(visit);
+		if (uiStore.isDetached("git") || uiStore.isOtherPanelOpen()) return;
+		// Deferred so the panel does not mount during the branch-switch reactive flush.
+		queueMicrotask(() => uiStore.openGitPanelOnTab("pr"));
 	});
 
 	// Sync CSS variable so toolbar-left matches sidebar width
@@ -336,10 +281,7 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 				onRemoveBranch={(branch) => props.onRemoveBranch(repo.path, branch)}
 				onRenameBranch={(branch) => props.onRenameBranch(repo.path, branch)}
 				onCreateBranch={props.onCreateBranch ? (branch) => props.onCreateBranch!(repo.path, branch) : undefined}
-				onShowPrDetail={(branch) => {
-					setPrDetailIsManual(true);
-					setPrDetailTarget({ repoPath: repo.path, branch });
-				}}
+				onShowPrDetail={(branch) => prTabStore.open(repo.path, branch)}
 				onShowChanges={() => (uiStore.isDetached("git") ? togglePanel("git") : uiStore.openGitPanelOnTab("changes"))}
 				buildAgentMenuItems={
 					props.buildAgentMenuItems ? (branch) => props.buildAgentMenuItems!(repo.path, branch) : undefined
@@ -404,13 +346,7 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 				data-density={density()}
 				data-text-step={sidebarTextStep(uiStore.state.sidebarWidth)}
 			>
-				<AgentsSection
-					onShowPrDetail={(repoPath, branch) => {
-						setPrDetailIsManual(true);
-						setPrDetailTarget({ repoPath, branch });
-					}}
-				/>
-				<NeedsYouBanner scroller={() => contentRef} />
+				<AgentsSection onShowPrDetail={(repoPath, branch) => prTabStore.open(repoPath, branch)} />
 				{/* Content */}
 				<div class={s.content} ref={contentRef}>
 					{/* Repo filter status — only rendered while the "active only" filter is
@@ -787,18 +723,6 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 				{/* Stale-temp repair popover (#763-d219) */}
 				<Show when={staleTempPopoverVisible()}>
 					<StaleTempRepairPopover onClose={() => setStaleTempPopoverVisible(false)} />
-				</Show>
-
-				{/* PR detail popover (triggered from PrStateBadge click) */}
-				<Show when={prDetailTarget()}>
-					{(target) => (
-						<PrDetailPopover
-							repoPath={target().repoPath}
-							branch={target().branch}
-							onClose={dismissPrDetail}
-							onReview={props.onReviewPr}
-						/>
-					)}
 				</Show>
 
 				{/* Group rename dialog */}

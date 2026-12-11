@@ -240,6 +240,18 @@ pub(super) async fn execute(
             .all(|check| matches!(check.status, Status::Success))
         {
             "passed"
+        } else if checks
+            .iter()
+            .any(|check| matches!(check.status, Status::Failed))
+        {
+            "failed"
+        } else if checks.iter().all(|check| {
+            matches!(
+                check.status,
+                Status::Success | Status::Queued | Status::Running | Status::Missing
+            )
+        }) {
+            "pending"
         } else {
             "blocked"
         };

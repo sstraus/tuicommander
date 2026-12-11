@@ -305,3 +305,29 @@ async fn headless_notification_refresh_is_unavailable_and_preserves_saved_device
     assert!(reply["choices"]["/audio_device"]["values"].is_null());
     assert_eq!(std::fs::read(&f.file).unwrap(), before);
 }
+
+/// Catches: the legacy delta writer and the registry writer overwriting each other's fields in
+/// `notifications.json` instead of merging into one result.
+#[tokio::test]
+async fn legacy_and_registry_writes_merge_into_one_file() {
+    let f = fixture(Some(json!({"volume": 0.4})));
+    let _guard = crate::config::set_config_dir_override(f._dir.path().to_path_buf());
+
+    let base = crate::config::load_notification_config();
+    let mut desired = base.clone();
+    desired.enabled = !base.enabled;
+    crate::config::save_notification_config(base, desired.clone()).unwrap();
+
+    let revision = get(&f, &["/volume"]).await.revision;
+    set(&f, revision, "/volume", json!(0.25)).await.unwrap();
+
+    let base = crate::config::load_notification_config();
+    let mut again = base.clone();
+    again.toasts_in_bell = !base.toasts_in_bell;
+    crate::config::save_notification_config(base, again.clone()).unwrap();
+
+    let disk = on_disk(&f);
+    assert_eq!(disk["enabled"], json!(desired.enabled));
+    assert_eq!(disk["volume"], json!(0.25));
+    assert_eq!(disk["toasts_in_bell"], json!(again.toasts_in_bell));
+}

@@ -279,7 +279,7 @@ pub(crate) fn push_state_change_to_parent(
     if let Some(dispatch) = enqueue_state_change_to_parent(state, session_id, payload) {
         // The inbox push above already happened on this thread — that is the
         // authoritative copy an `agent wait` can observe. Only the terminal wake
-        // is deferred, because it is the part that sleeps `INJECT_ENTER_GAP`, and
+        // is deferred, because it is the part that sleeps the Ctrl-U gap, and
         // both live producers here are tokio workers (the session-state
         // accumulator and the reader thread's exit path).
         let state = Arc::clone(state);
@@ -876,7 +876,8 @@ fn finish_idle_claim(
 /// mid-turn claim, so if the agent goes idle during a mid-turn voice write, a
 /// queue flush can claim IDLE→BUSY and type its entry in the same few ms. The
 /// writer mutex keeps the bytes unspliced; only the order of the two
-/// submissions can swap. Not worth changing the state machine for now.
+/// submissions can swap. Byte serialization does not guarantee submission
+/// ordering; that remains a separate claim-lifecycle limitation.
 fn claim_composer_for_human_input(state: &AppState, session_id: &str) -> Option<InjectionClaim> {
     let prior_idle_confirmed = state
         .session_maps
@@ -1302,18 +1303,7 @@ fn write_submission_to_pty(
     }
 }
 
-/// Build the text write of an injection: multiline text rides inside a
-/// bracketed paste (ESC[200~ … ESC[201~) so the TUI keeps embedded newlines as
-/// paste content and the trailing CR (sent as a separate write) lands as a real
-/// Enter keypress. Mirrors the frontend `sendCommand.ts` recipe exactly — raw
-/// multiline text merely PREFILLS codex/claude without submitting (verified
-/// live, story 091).
-///
-/// The Ctrl-U that clears pending input is NOT part of it: it goes out
-/// `INJECT_ENTER_GAP` earlier, in its own read. Claude Code (verified live on
-/// v2.1.280) treats a long chunk as a paste, strips a Ctrl-U inside it as an
-/// invisible character and then refuses the Enter — a 584-char submission
-/// stayed unsent even with a 500ms Enter gap.
+/// Multiline text is pasted as one event so embedded newlines are not Enter.
 pub(super) fn injection_payload(text: &str) -> String {
     if text.contains('\n') {
         bracketed_payload(text)
@@ -1324,34 +1314,6 @@ pub(super) fn injection_payload(text: &str) -> String {
 
 fn bracketed_payload(text: &str) -> String {
     format!("\x1b[200~{text}\x1b[201~")
-}
-
-/// Single-line length above which Codex gets a bracketed paste: see
-/// `agent_submit_profile`. Measured: 600 chars submit at a 200ms gap, 1000 do
-/// not; the margin below 600 absorbs a slower machine. Shorter text stays plain
-/// keystrokes, so slash commands and one-key answers keep working.
-const CODEX_PASTE_FRAME_MIN_CHARS: usize = 500;
-
-/// Claude 2.1.311 loses the initial read of long unframed input (1159 bytes
-/// sent, 137 retained in the native #2502 fixture). Use bytes, not characters,
-/// so multibyte dictation is framed before that boundary too. Short dialog
-/// replies stay keystrokes. Mirrors agentInputPayload in sendCommand.ts.
-const CLAUDE_PASTE_FRAME_MIN_BYTES: usize = 500;
-
-fn claude_payload(text: &str) -> String {
-    if text.len() > CLAUDE_PASTE_FRAME_MIN_BYTES {
-        bracketed_payload(text)
-    } else {
-        injection_payload(text)
-    }
-}
-
-fn codex_payload(text: &str) -> String {
-    if text.chars().count() > CODEX_PASTE_FRAME_MIN_CHARS {
-        bracketed_payload(text)
-    } else {
-        injection_payload(text)
-    }
 }
 
 /// Paste into an agent composer without clearing or submitting existing input.
@@ -1370,27 +1332,12 @@ pub(crate) fn prefill_agent_input(
     )
 }
 
-/// Real-time gap inserted between the payload write and the Enter write of an
-/// injection. Ink/raw-mode agents (Codex, Claude Code) only treat the trailing
-/// CR as a submit when it arrives in a SEPARATE `read()` from the text; a
-/// microsecond-apart back-to-back write — even with a flush in between — is
-/// coalesced into one read and the CR is swallowed as part of the typed buffer,
-/// so the message just sits at the prompt unsubmitted (verified live against
-/// Claude Code 2.1.286: plain text + CR with no gap stays in the composer
-/// with "Removed 1 invisible character"; 50ms submits).
-/// 50ms clears the child's read-scheduling latency for every verified agent.
-/// An agent TUICommander cannot identify, or has not verified, keeps a 200ms gap
-/// and the plain payload; Ctrl-U is a control key before those characters.
-///
-/// This comment used to claim the frontend `sendCommand.ts` recipe "gets this
-/// gap for free — its two `writeFn` calls are separate IPC round-trips". It does
-/// NOT: a Tauri IPC round-trip completes well inside the child's read latency,
-/// so both writes land in one `read()` and a clicked suggestion renders as a
-/// newline instead of submitting. `sendCommand.ts` waits 50ms after Ctrl-U
-/// and before non-Codex Enter. Keep both frontend
-/// timing rules in step — separate flushes never guaranteed separate reads.
-pub(super) const INJECT_ENTER_GAP: std::time::Duration = std::time::Duration::from_millis(50);
-const UNVERIFIED_ENTER_GAP: std::time::Duration = std::time::Duration::from_millis(200);
+/// Keep Ctrl-U separate from the paste. Separate flushes alone do not
+/// guarantee separate reads in the agent.
+pub(super) fn injection_clear_gap() -> std::time::Duration {
+    std::time::Duration::from_millis(SUBMIT_TABLE.clear_gap_ms)
+}
+
 // A Codex stop hook delayed Working by four seconds. A live Claude notice took
 // 3.8 seconds to leave its internal queue after Enter. Allow both delayed
 // agents to publish a positive signal before reporting uncertain delivery.
@@ -1424,55 +1371,97 @@ const DELAYED_AGENT_QUEUED_SUBMISSION_CONFIRMATION: std::time::Duration =
 /// hundreds of milliseconds (a 1967-char brief took ~680ms in the real capture
 /// `codex-0.159-long-brief-swallowed-enter.tcap`); an Enter that lands inside
 /// that burst becomes part of the paste and the text stays in the composer.
+/// Codex 0.174.0 also swallowed short plain input at 50ms; it submitted at 200ms.
 /// A fixed gap cannot cover a payload whose ingestion time grows with its
-/// length, so a Codex payload over `CODEX_PASTE_FRAME_MIN_CHARS` (or multiline)
+/// length, so a Codex payload over the scalar limit in the table (or multiline)
 /// is a bracketed paste: Codex takes it as one paste event and the later CR is
 /// an ordinary Enter. Short text stays plain: Codex's approval and choice
 /// overlays act on key presses and ignore a paste event.
 ///
-/// The frontend's `sendCommand.ts` keeps the same table for user-originated
-/// PTY writes.
-#[derive(Clone, Copy)]
+/// The frontend imports this table at bundle time; no request is needed to
+/// frame live input or schedule Enter.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmitTable {
+    clear_gap_ms: u64,
+    fallback: AgentSubmitProfile,
+    rules: Vec<SubmitRule>,
+}
+
+#[derive(serde::Deserialize)]
+struct SubmitRule {
+    agents: Vec<String>,
+    #[serde(flatten)]
+    profile: AgentSubmitProfile,
+}
+
+static SUBMIT_TABLE: std::sync::LazyLock<SubmitTable> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("agent_submit_profile.json"))
+        .expect("bundled agent submit profile")
+});
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct AgentSubmitProfile {
-    pub(super) payload: fn(&str) -> String,
-    pub(super) enter_gap: std::time::Duration,
+    enter_gap_ms: u64,
+    paste: Option<PasteLimit>,
     confirmation: SubmitConfirmation,
 }
 
-#[derive(Clone, Copy)]
+#[derive(serde::Deserialize)]
+struct PasteLimit {
+    unit: PasteUnit,
+    above: usize,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PasteUnit {
+    Scalars,
+    Bytes,
+}
+
+impl AgentSubmitProfile {
+    pub(super) fn payload(&self, text: &str) -> String {
+        if self.paste.as_ref().is_some_and(|paste| match paste.unit {
+            PasteUnit::Scalars => text.chars().nth(paste.above).is_some(),
+            // Claude lost the beginning of a recorded long dictation paste;
+            // use bytes, so multibyte dictation is framed before that boundary.
+            PasteUnit::Bytes => text.len() > paste.above,
+        }) {
+            bracketed_payload(text)
+        } else {
+            injection_payload(text)
+        }
+    }
+
+    pub(super) fn enter_gap(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.enter_gap_ms)
+    }
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 enum SubmitConfirmation {
     WorkingScreen,
     HookOnly,
     LegacyWrite,
 }
 
-pub(super) fn agent_submit_profile(agent_type: Option<&str>) -> AgentSubmitProfile {
-    use SubmitConfirmation::{HookOnly, LegacyWrite, WorkingScreen};
-    let (enter_gap, confirmation) = match agent_type {
-        // Short plain prompts still enter paste suppression: a native 0.174.0
-        // probe swallowed CR at 50 ms and submitted at 200 ms. Keep framing
-        // long input, but do not shorten the gap for the unframed short path.
-        Some("codex" | "ego") => (UNVERIFIED_ENTER_GAP, WorkingScreen),
-        Some("claude" | "opencode" | "goose" | "grok" | "pi") => (INJECT_ENTER_GAP, WorkingScreen),
-        // agy 1.5.10 keeps its composer visible and switches the footer to
-        // `esc to cancel` (`agy-1.5.10-trust-turn.tcap`). The Enter gap is not measured.
-        Some("agy") => (INJECT_ENTER_GAP, WorkingScreen),
-        Some("amp" | "cursor" | "droid") => (INJECT_ENTER_GAP, LegacyWrite),
-        _ => (UNVERIFIED_ENTER_GAP, HookOnly),
-    };
-    AgentSubmitProfile {
-        payload: match agent_type {
-            Some("codex") => codex_payload,
-            Some("claude") => claude_payload,
-            _ => injection_payload,
-        },
-        enter_gap,
-        confirmation,
+pub(super) fn agent_submit_profile(agent_type: Option<&str>) -> &'static AgentSubmitProfile {
+    if let Some(agent) = agent_type
+        && let Some(rule) = SUBMIT_TABLE
+            .rules
+            .iter()
+            .find(|rule| rule.agents.iter().any(|label| label == agent))
+    {
+        return &rule.profile;
     }
+    &SUBMIT_TABLE.fallback
 }
 
 pub(super) fn injection_enter_gap(agent_type: Option<&str>) -> std::time::Duration {
-    agent_submit_profile(agent_type).enter_gap
+    agent_submit_profile(agent_type).enter_gap()
 }
 
 pub(crate) fn sleep_agent_enter_gap(agent_type: Option<&str>) {
@@ -1482,7 +1471,7 @@ pub(crate) fn sleep_agent_enter_gap(agent_type: Option<&str>) {
 /// One piece of injection work, handed off by a caller that must not block.
 type InjectionJob = Box<dyn FnOnce() + Send + 'static>;
 
-/// The thread that pays `INJECT_ENTER_GAP` so tokio workers do not.
+/// The thread that pays the Ctrl-U gap so tokio workers do not.
 ///
 /// Three producers reach injection from a tokio worker — the session-state
 /// accumulator, the per-session silence timer, and the `agent wait` guard's
@@ -1656,7 +1645,7 @@ fn write_command_with_origin(
         .get(session_id)
         .and_then(|session| session.agent_type.clone());
     let profile = agent_submit_profile(agent_type.as_deref());
-    let payload = (profile.payload)(text);
+    let payload = profile.payload(text);
     let writer = match state.pty_writer(session_id) {
         Some(writer) => writer,
         None => {
@@ -1696,7 +1685,7 @@ fn write_command_with_origin(
             0,
         );
     }
-    std::thread::sleep(INJECT_ENTER_GAP);
+    std::thread::sleep(injection_clear_gap());
     if let Err((written, error)) = write_all_with_progress(writer.as_mut(), payload.as_bytes(), 0) {
         return (
             if written == 0 {
@@ -1721,7 +1710,7 @@ fn write_command_with_origin(
     // sequence this guard protects. A caller that must not block therefore does
     // not shorten the gap — it stops being the thread that waits, by handing the
     // whole sequence to `INJECTION_QUEUE`.
-    std::thread::sleep(profile.enter_gap);
+    std::thread::sleep(profile.enter_gap());
 
     // Exclude payload echo already observable before Enter. The async handler
     // checks this boundary only after the complete Enter write returns; movement

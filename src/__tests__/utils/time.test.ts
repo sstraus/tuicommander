@@ -1,5 +1,20 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { formatElapsedShort, formatRelativeTime, relativeTime } from "../../utils/time";
+import { formatElapsedShort, formatRelativeTime, formatTimeUntil, relativeTime } from "../../utils/time";
+
+describe("formatTimeUntil", () => {
+	const min = 60_000;
+	// catches: an off-by-one at the 60-minute and 24-hour unit switches, or minutes kept above one day
+	it("switches units at 60 minutes and 24 hours and keeps the two largest non-zero units", () => {
+		expect(formatTimeUntil(30_000)).toBe("<1m");
+		expect(formatTimeUntil(59 * min + 59_000)).toBe("59m");
+		expect(formatTimeUntil(60 * min)).toBe("1h");
+		expect(formatTimeUntil(15 * 60 * min + 56 * min)).toBe("15h 56m");
+		expect(formatTimeUntil(24 * 60 * min - min)).toBe("23h 59m");
+		expect(formatTimeUntil(24 * 60 * min)).toBe("1d");
+		expect(formatTimeUntil(25 * 60 * min + 29 * min)).toBe("1d 1h");
+		expect(formatTimeUntil(3 * 24 * 60 * min + 23 * 60 * min + 59 * min)).toBe("3d 23h");
+	});
+});
 
 describe("relativeTime", () => {
 	afterEach(() => {

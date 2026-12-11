@@ -84,7 +84,7 @@ async fn live_a_scheduled_text_reaches_a_real_model_condition_and_approval() {
         .config
         .insert("request".into(), serde_json::to_value(request).unwrap());
     definition.outcomes = ["done".into(), "blocked".into()].into();
-    definition.control = serde_json::from_value(json!({"nodes":{"start":{"type":"start"},"work":{"type":"activity","activity":0},"check":{"type":"condition","condition":"verdict"},"approve":{"type":"activity","activity":1},"end":{"type":"end","outcome":"done"},"blocked":{"type":"end","outcome":"blocked"}},"edges":{"start":{"next":"work"},"work":{"complete":"check"},"check":{"true":"approve","false":"blocked","unknown":"blocked"},"approve":{"complete":"end"}}})).unwrap();
+    definition.control = serde_json::from_value(json!({"nodes":{"start":{"type":"start"},"work":{"type":"activity","activity":0},"check":{"type":"condition","condition":"verdict"},"approve":{"type":"activity","activity":1},"end":{"type":"end","outcome":"done"},"blocked":{"type":"end","outcome":"blocked"}},"edges":{"start":{"next":"work"},"work":{"complete":"check"},"check":{"true":"approve","false":"blocked","unknown":"blocked"},"approve":{"complete":"end","declined":"blocked","expired":"blocked"}}})).unwrap();
     definition.conditions = serde_json::from_value(json!({"verdict":{"operator":"compare","comparison":"equal","left":{"source":"activity_output","activity":0,"field":"result"},"right":{"source":"constant","value":{"next":7}}}})).unwrap();
     definition.input_bindings = serde_json::from_value(json!({"0":{"text":{"source":"workflow_input","field":"text"}},"1":{"text":{"source":"workflow_input","field":"text"}}})).unwrap();
     definition.output_bindings = serde_json::from_value(
@@ -106,6 +106,7 @@ async fn live_a_scheduled_text_reaches_a_real_model_condition_and_approval() {
     )
     .unwrap();
     let draft = TriggerBindingDraft {
+        standing_grant: None,
         id: "live-daily-text".into(),
         publication: PublicationRef {
             project: project.clone(),

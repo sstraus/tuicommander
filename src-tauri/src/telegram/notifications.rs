@@ -221,3 +221,70 @@ mod automation_tests {
         session._child.wait().unwrap();
     }
 }
+
+/// Owner and trigger runs have no registered PTY; use the installed bot and its
+/// existing allowlisted destination, just as workflow Telegram activities do.
+pub(crate) fn workflow_notice(
+    store: crate::workflows::RunStore,
+    run: String,
+    sequence: i64,
+    reason: String,
+) {
+    if let Some(sender) = super::runtime::HANDLE.get() {
+        let _ = sender.try_send(super::runtime::Command::WorkflowNotice {
+            store,
+            run,
+            sequence,
+            reason,
+        });
+    }
+}
+
+impl super::runtime::Runtime {
+    pub(super) async fn workflow_notice(
+        &mut self,
+        store: &crate::workflows::RunStore,
+        run: &str,
+        sequence: i64,
+        reason: &str,
+    ) {
+        if !self.enabled() {
+            return;
+        }
+        let Ok(chat) = self.destination() else { return };
+        match store.claim_escalation_notice(run, sequence) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                tracing::warn!(source="workflows", %error, "Cannot claim workflow Telegram notice");
+                return;
+            }
+        }
+        let text = format!(
+            "Workflow {run} needs attention: {reason} (event {sequence}). Inspect the run and use the existing operator API to respond."
+        );
+        if self.outbound.send(chat, &text, None).await.is_ok()
+            && let Err(error) = store.settle_escalation_notice(run, sequence)
+        {
+            tracing::warn!(source="workflows", %error, "Cannot settle workflow Telegram notice");
+        }
+    }
+}
+
+/// Loopback transport fixture for cross-module workflow escalation tests.
+#[cfg(all(test, unix))]
+pub(crate) async fn deliver_workflow_notice_for_test(
+    store: &crate::workflows::RunStore,
+    run: &str,
+    sequence: i64,
+    reason: &str,
+) -> Vec<(String, serde_json::Value)> {
+    let (_dir, paths) = crate::telegram::tests::setup();
+    let server = crate::telegram::tests::FakeServer::start(vec![]).await;
+    let mut runtime = crate::telegram::tests::outbound_tests::runtime(paths, server.address).await;
+    // Trigger runs have no registered agent; the bot's configured destination owns delivery.
+    runtime.clear_registration();
+    runtime.workflow_notice(store, run, sequence, reason).await;
+    runtime.workflow_notice(store, run, sequence, reason).await;
+    server.requests()
+}

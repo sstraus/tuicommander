@@ -12,13 +12,25 @@ fn save(
     id: &str,
     project: &str,
     active: bool,
+    quiescent: bool,
     sequence: i64,
     value: Value,
 ) -> Result<(), String> {
-    conn.execute("INSERT INTO neutral_run_summaries(run_id,project,active,sequence,value_json) VALUES (?1,?2,?3,?4,json_set(?5,'$.started_ms',COALESCE((SELECT json_extract(event_json,'$.at_ms') FROM neutral_workflow_events WHERE run_id=?1 AND sequence=1),json_extract(?5,'$.started_ms'))))
-        ON CONFLICT(run_id) DO UPDATE SET active=excluded.active,sequence=excluded.sequence,value_json=json_set(excluded.value_json,
+    conn.execute("INSERT INTO neutral_run_summaries(run_id,project,active,sequence,value_json,quiescent) VALUES (?1,?2,?3,?4,json_set(?5,'$.started_ms',COALESCE((SELECT json_extract(event_json,'$.at_ms') FROM neutral_workflow_events WHERE run_id=?1 AND sequence=1),json_extract(?5,'$.started_ms'))),?6)
+        ON CONFLICT(run_id) DO UPDATE SET active=excluded.active,quiescent=excluded.quiescent,sequence=excluded.sequence,value_json=json_set(excluded.value_json,
         '$.started_ms',json_extract(neutral_run_summaries.value_json,'$.started_ms')) WHERE excluded.sequence > neutral_run_summaries.sequence",
-        params![id,project,active,sequence,value.to_string()]).map(|_| ()).map_err(|e| e.to_string())
+        params![id,project,active,sequence,value.to_string(),quiescent]).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Ended, and every dispatched effect has settled or been resolved: no actor
+/// has anything left to recover, so startup need not wake the run. Only a new
+/// ledger event can change this, and that event records the summary again.
+fn quiescent(snapshot: &NeutralExecution) -> bool {
+    snapshot.status != NeutralStatus::Running
+        && snapshot
+            .effects
+            .values()
+            .all(|effect| !effect.dispatched || effect.resources_released())
 }
 /// Activity nodes of the run's control graph: the "steps" a bell row counts.
 fn steps_total(run: &NeutralRun) -> usize {
@@ -43,6 +55,7 @@ pub(super) fn record_start(conn: &Connection, run: &NeutralRun, at: i64) -> Resu
         &run.id,
         &run.request.publication.project,
         true,
+        false,
         1,
         json!({"id":run.id,
         "publication":run.request.publication,"name":run.request.publication.id,
@@ -89,6 +102,7 @@ pub(super) fn record(
         &snapshot.run.id,
         &snapshot.run.request.publication.project,
         active,
+        quiescent(snapshot),
         snapshot.sequence,
         json!({
         "id":snapshot.run.id,"publication":snapshot.run.request.publication,"name":snapshot.run.request.publication.id,
@@ -149,6 +163,7 @@ impl RunStore {
                     &conn,
                     &id,
                     project,
+                    false,
                     false,
                     0,
                     json!({"id":id,"publication":{"project":project,"id":"unavailable","revision":0},"name":"Unreadable run",

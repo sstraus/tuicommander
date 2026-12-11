@@ -178,6 +178,7 @@ async fn a_prompt_during_a_turn_is_sent_at_once_and_a_retry_resends_its_key() {
                 AcpClientEvent::PromptAccepted {
                     message_id,
                     idempotency_key,
+                    ..
                 } => Some((event.turn_id, message_id.clone(), idempotency_key.clone())),
                 _ => None,
             })

@@ -79,11 +79,27 @@ async fn reactions_in_one_session_keep_acceptance_and_persistence_order() {
     assert!(poll!(&mut remove).is_pending());
     assert!(receiver.try_recv().is_err(), "remove overtook add");
 
+    let saved_config = || {
+        let bytes = std::fs::read(config.path().join("config.json")).unwrap();
+        serde_json::from_slice::<crate::config::AppConfig>(&bytes).unwrap()
+    };
     add_reply.send(Ok(AcpTurnId::new())).unwrap();
     assert_eq!(add.await.unwrap().reactions["m1"], ["heart"]);
+    assert_eq!(
+        saved_config().ai_chat_message_reactions["a"]["m1"],
+        ["heart"],
+        "accepted add must reach disk before remove is dispatched"
+    );
     assert!(poll!(&mut remove).is_pending());
     next_reaction(&mut receiver, "a")
         .send(Ok(AcpTurnId::new()))
         .unwrap();
     assert!(remove.await.unwrap().reactions.is_empty());
+    assert!(
+        saved_config()
+            .ai_chat_message_reactions
+            .get("a")
+            .is_none_or(|messages| !messages.contains_key("m1")),
+        "accepted remove must not leave the old mark on disk"
+    );
 }

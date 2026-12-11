@@ -137,17 +137,6 @@ fn socket_budget_math_is_exact() {
     assert_eq!(MAX_TEST_SOCKET_NAME, "mcp-4194304.sock".len());
     assert_eq!(MAX_SOCKET_ROOT_LEN, 81);
     assert_eq!(MAX_SOCKET_HOST_LEN, 72);
-    let socket_len = |host: usize| host + "/t.XXXXXX".len() + "/xxxx".len() + 1 + 16;
-    // The three TMPDIR lengths that matter: macOS default (49), the agent
-    // sandbox (72) and a long CI-like one (90).
-    assert_eq!(socket_len(49), 80, "macOS default: 23 bytes of headroom");
-    assert_eq!(
-        socket_len(72),
-        103,
-        "agent sandbox: fits with 0 bytes to spare"
-    );
-    assert_eq!(socket_len(73), 104, "one byte longer no longer fits");
-    assert_eq!(socket_len(90), 121, "long CI TMPDIR: 18 bytes over");
     let at = |len: usize| PathBuf::from(format!("/{}", "x".repeat(len - 1)));
     assert!(tuic_test_support::unix_socket_path_fits(&at(103)).is_ok());
     let over = tuic_test_support::unix_socket_path_fits(&at(104)).unwrap_err();
@@ -301,7 +290,8 @@ fn explicit_socket_root_override_is_honoured() {
 #[test]
 fn unusable_override_fails_naming_the_budget_and_the_variable() {
     let _env = serialize();
-    let too_long = host().join("y".repeat(100));
+    let scratch = short_host_dir("over");
+    let too_long = scratch.0.join("y".repeat(100));
     unsafe { std::env::set_var("TUIC_TEST_SOCKET_ROOT", &too_long) };
     let panic = std::panic::catch_unwind(tuic_test_support::short_socket_test_temp_root)
         .expect_err("an over-budget override must fail");

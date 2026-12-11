@@ -10,15 +10,16 @@ Registrations reset after each test. A void reply is not a default for data read
 
 New component tests use this seam instead of replacing `src/invoke` or
 `src/transport`. This keeps routing and payload handling in the exercised path.
-`node scripts/check-test-mock-level.mjs` rejects new higher-level mock sites;
-`make check` runs it. The checked-in baseline records existing file/module counts,
-not permission to add a different mock in a new file. Remove its entry when a
-subject is migrated. Do not regenerate the baseline to make an added mock pass.
+`pnpm check:source` runs the mock-level guard in both `make check` and frontend
+CI. It scans `src` test files and `__tests__` helpers for mocks of `invoke`,
+`transport`, or local replacements of `@tauri-apps/api/core`. The checked-in
+baseline must match the existing file/module counts. Lower or remove an entry
+when migrating a subject; do not extend the baseline to make a new mock pass.
 Tests whose subject is the transport itself retain their existing boundary.
 
-Recorded real configuration replies are not available in the shared fixture set.
-Do not describe hand-written objects as captured replies. Backend capture and the
-shape-change contract in story 3307-3a21 remain open.
+`load_config` returns a fresh copy of the recorded app defaults before each test
+that uses the native IPC mock. Use `recordedConfig(overrides)` to register a
+variant. The helper rejects overrides for fields missing from the capture.
 
 ## Mounted terminal tests
 

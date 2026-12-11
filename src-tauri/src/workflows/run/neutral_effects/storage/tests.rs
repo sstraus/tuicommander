@@ -179,76 +179,6 @@ fn chain(definition: &mut crate::workflows::neutral_publication::NeutralDefiniti
     definition.control = ControlGraph { nodes, edges };
 }
 
-fn ordinary_step(
-    owner: &crate::workflows::run::runtime::RuntimeOwner,
-    run: &NeutralExecution,
-    at: i64,
-) -> NeutralExecution {
-    let command = match &run.attempt {
-        Some(attempt) if attempt.result.is_none() => Command::Complete {
-            fence: attempt.fence.clone(),
-            outcome: "ok".into(),
-            outputs: BTreeMap::from([("next".into(), json!(7))]),
-        },
-        _ => Command::Step,
-    };
-    assert!(
-        matches!(
-            run.status,
-            super::super::super::neutral_execution::NeutralStatus::Running
-        ),
-        "measurement chain ended at {}",
-        run.sequence
-    );
-    owner
-        .neutral_command_at(
-            &run.run.id,
-            &format!("measure:{}", run.sequence),
-            run.sequence,
-            command,
-            at + run.sequence * 5,
-        )
-        .unwrap()
-}
-
-// Manual measurement (story 3299-dc54): about 100 s in a debug build because every step is a durable
-// commit, so it is ignored. Run: cargo test --lib step_cost_by_history_length -- --ignored --nocapture
-#[test]
-#[ignore = "measurement, about 100 s"]
-fn step_cost_by_history_length_measurement() {
-    // Cost of an ordinary step at a given history length, on a chain long enough to reach 5,000 events.
-    let (_dir, owner, mut run, at) =
-        fixture_with(4_000, false, |definition, _, _| chain(definition, 3_000));
-    let mut window: Vec<(usize, u128, u128)> = Vec::new();
-    for mark in [50, 500, 5_000] {
-        while run.sequence < mark - 10 {
-            run = ordinary_step(&owner, &run, at);
-        }
-        window.clear();
-        while run.sequence < mark {
-            measurements::VISITED.set(0);
-            let started = std::time::Instant::now();
-            run = ordinary_step(&owner, &run, at);
-            window.push((
-                measurements::VISITED.get(),
-                started.elapsed().as_micros(),
-                measurements::LOCK_HOLD_NS.get() / 1_000,
-            ));
-        }
-        let n = window.len() as u128;
-        println!(
-            "STEPS history_events={} steps={} visited_max={} step_us_mean={} step_us_max={} lock_hold_us_mean={} lock_hold_us_max={}",
-            run.sequence,
-            n,
-            window.iter().map(|w| w.0).max().unwrap(),
-            window.iter().map(|w| w.1).sum::<u128>() / n,
-            window.iter().map(|w| w.1).max().unwrap(),
-            window.iter().map(|w| w.2).sum::<u128>() / n,
-            window.iter().map(|w| w.2).max().unwrap(),
-        );
-    }
-}
-
 // Catches prefix replay on a warm step, global effect wakes, publication bodies
 // repeated in preparation rows, repinning on read, and legacy-event rejection.
 #[test]
@@ -290,6 +220,14 @@ fn runtime_projection_and_pinned_preparation_measurements() {
         run.sequence >= 3,
         "fixture advanced only to {}",
         run.sequence
+    );
+    // Positive control: the full integrity audit really does visit this history.
+    measurements::VISITED.set(0);
+    let replayed = owner.store.neutral_execution(&run.run.id).unwrap();
+    assert_eq!(replayed.sequence, run.sequence);
+    assert!(
+        measurements::VISITED.get() > 0,
+        "cold replay did not hit the visit counter"
     );
     // A bounded page must not invoke the reducer on the retained prefix.
     measurements::VISITED.set(0);

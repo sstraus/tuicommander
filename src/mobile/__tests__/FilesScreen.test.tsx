@@ -25,13 +25,15 @@ const linkedTarget = vi.hoisted(() => ({
 	value: { absolute_path: "/repo-one/src/deep/guide.md", is_directory: false },
 }));
 let failSave = false;
+let emptyRepositoryDocument = false;
 let delayedSearch: Promise<Array<{ name: string; path: string; is_dir: boolean; size: number }>> | null = null;
 
 vi.mock("../../transport", () => ({
 	isTauri: () => false,
 	rpc: vi.fn(async (command: string, args?: Record<string, string>) => {
 		calls.push(command);
-		if (command === "load_repositories") return { repos: { "/repo-one": {}, "/repo-two": {} } };
+		if (command === "load_repositories")
+			return emptyRepositoryDocument ? null : { repos: { "/repo-one": {}, "/repo-two": {} } };
 		if (command === "list_directory") {
 			if (args?.subdir === "src")
 				return [
@@ -89,6 +91,7 @@ afterEach(() => {
 	files.set("src/guide.md", "# Guide\n\n**Important** note.\n");
 	calls.length = 0;
 	failSave = false;
+	emptyRepositoryDocument = false;
 	delayedSearch = null;
 	linkedTarget.value = { absolute_path: "/repo-one/src/deep/guide.md", is_directory: false };
 });
@@ -210,6 +213,18 @@ describe("FilesScreen", () => {
 		expect(calls).toContain("resolve_terminal_path");
 		expect(calls).toContain("list_directory");
 		expect(calls).not.toContain("stat_path");
+	});
+	// Catches: the host's null repository document crashes a linked file open.
+	it("opens a linked file when the host has no repository document", async () => {
+		emptyRepositoryDocument = true;
+		linkedTarget.value = { absolute_path: "/repo-one/src/guide.md", is_directory: false };
+		const view = render(() => (
+			<FilesScreen
+				initialRepo={{ cwd: "/repo-one", worktreePath: "/repo-one" }}
+				initialLink={{ candidate: "src/guide.md" }}
+			/>
+		));
+		expect(await view.findByRole("heading", { name: "Guide" })).toBeVisible();
 	});
 	it("refuses a resolved directory outside the allowed workspace", async () => {
 		linkedTarget.value = { absolute_path: "/secret/private", is_directory: true };

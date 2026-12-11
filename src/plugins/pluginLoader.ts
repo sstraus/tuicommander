@@ -384,7 +384,7 @@ export function replayActiveAgents(store: typeof terminalsStore): void {
 			});
 			pluginRegistry.dispatchStructuredEvent(
 				"awaiting",
-				{ awaiting: t.awaitingInput === "question", confident: t.awaitingInputConfident === true },
+				{ awaiting: t.sessionActivity === "question", confident: t.awaitingInputConfident === true },
 				t.sessionId,
 			);
 			if (t.shellState) {

@@ -185,6 +185,15 @@ pub(super) fn created_stories(
     created.into_iter().map(|(_, c)| c).collect()
 }
 
+pub(super) fn created_story_ids(
+    snapshot: &super::neutral_execution::NeutralExecution,
+) -> BTreeSet<String> {
+    created_stories(snapshot)
+        .into_iter()
+        .map(|c| c.id)
+        .collect()
+}
+
 /// A run-time cohort (decision a, 2026-11-12) names only stories this run created:
 /// each member has a settled native.story.create receipt in the bound run. Plan,
 /// source and exact current revision are checked by `Cohort::current`.
@@ -192,10 +201,14 @@ fn created_in_run(context: &NativeContext, cohort: &Cohort) -> Result<(), String
     let (run, store) = context
         .bound_run()
         .ok_or("run-time cohort needs the bound run's creation receipts")?;
-    let created: BTreeSet<String> = created_stories(&store.neutral_execution(run)?)
-        .into_iter()
-        .map(|c| c.id)
-        .collect();
+    let loaded;
+    let created = match context.created_story_ids() {
+        Some(ids) => ids,
+        None => {
+            loaded = created_story_ids(&store.current_neutral_execution(run)?);
+            &loaded
+        }
+    };
     if let Some(foreign) = cohort.stories.iter().find(|s| !created.contains(&s.id)) {
         return Err(format!(
             "run-time cohort member {} was not created by this run",
@@ -223,7 +236,7 @@ pub(super) fn created_cohort(
     request: &CreatedRequest,
 ) -> Result<Cohort, String> {
     context.current(None)?;
-    let stories: Vec<StoryPin> = created_stories(&store.neutral_execution(&key.fence.run)?)
+    let stories: Vec<StoryPin> = created_stories(&store.current_neutral_execution(&key.fence.run)?)
         .into_iter()
         .filter(|c| c.plan == request.plan && c.review == request.review)
         .map(|c| StoryPin {
@@ -245,19 +258,24 @@ pub(super) fn created_cohort(
     Ok(cohort)
 }
 
-/// The created-cohort receipt: the cohort, plus one member item per story for a
-/// ForEach body (which receives only its item): the cohort, the story pin and the
-/// cohort of that one story for its child dispatch.
-pub(super) fn created_receipt(cohort: &Cohort) -> serde_json::Value {
+/// A ForEach member contains its pinned singleton. Version 1 also carries the
+/// whole roster per member for existing published bindings.
+pub(super) fn created_receipt(cohort: &Cohort, version: u32) -> serde_json::Value {
     let members: Vec<_> = cohort
         .stories
         .iter()
         .map(|story| {
             let single = Cohort {
+                plan: cohort.plan.clone(),
+                plan_revision: cohort.plan_revision,
+                source: cohort.source.clone(),
                 stories: vec![story.clone()],
-                ..cohort.clone()
             };
-            serde_json::json!({"cohort": cohort, "story": story, "single": single})
+            if version == 1 {
+                serde_json::json!({"story": story, "single": single, "cohort": cohort})
+            } else {
+                serde_json::json!({"single": single})
+            }
         })
         .collect();
     serde_json::json!({"cohort": cohort, "members": members})

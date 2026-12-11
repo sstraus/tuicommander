@@ -33,7 +33,7 @@ describe("refresh coordinator checkout probe (#1317, critic round 2)", () => {
 			getRepoStructure: vi.fn(async () => ({ worktree_paths: snapshot(), merged_branches: [] })),
 			getRepoDiffStats: vi.fn().mockResolvedValue({ diff_stats: {}, last_commit_ts: {}, workspace_statuses: {} }),
 			assessOrphanCleanup: vi.fn().mockResolvedValue([]),
-			beginOrphanCleanup: vi.fn().mockResolvedValue(undefined),
+			beginOrphanCleanup: vi.fn().mockResolvedValue("review-1"),
 			pendingOrphanCleanupAnswer: vi.fn().mockResolvedValue(null),
 			clearOrphanCleanup: vi.fn().mockResolvedValue(undefined),
 			removeOrphanWorktree: vi.fn().mockResolvedValue(undefined),

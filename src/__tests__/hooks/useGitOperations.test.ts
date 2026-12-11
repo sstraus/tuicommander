@@ -52,6 +52,7 @@ function resetStores() {
 }
 
 function defaultInvoke(cmd: string): Promise<unknown> {
+	if (cmd === "get_home_directory") return Promise.resolve("/test-home");
 	if (cmd === "suspended_session_action") return Promise.resolve({ cmd: "claude --continue", verified: false });
 	if (cmd === "load_agents_config") return Promise.resolve({ agents: {} });
 	if (cmd === "run_git_command") return Promise.resolve({ stdout: "", stderr: "" });
@@ -163,7 +164,7 @@ describe("useGitOperations", () => {
 		getMergedBranches: vi.fn().mockResolvedValue(["main"]),
 		checkoutRemoteBranch: vi.fn().mockResolvedValue(undefined),
 		assessOrphanCleanup: vi.fn(),
-		beginOrphanCleanup: vi.fn().mockResolvedValue(undefined),
+		beginOrphanCleanup: vi.fn().mockResolvedValue("review-1"),
 		pendingOrphanCleanupAnswer: vi.fn().mockResolvedValue(null),
 		clearOrphanCleanup: vi.fn().mockResolvedValue(undefined),
 		removeOrphanWorktree: vi.fn().mockResolvedValue(undefined),
@@ -1693,8 +1694,7 @@ describe("useGitOperations", () => {
 			head_ref_oid: "abc1234",
 			created_at: "2026-01-01T00:00:00Z",
 			updated_at: "2026-01-02T00:00:00Z",
-			merge_state_label: null,
-			review_state_label: null,
+			merge_readiness: null,
 			merge_commit_allowed: true,
 			squash_merge_allowed: true,
 			rebase_merge_allowed: true,
@@ -1724,20 +1724,20 @@ describe("useGitOperations", () => {
 			expect(mockRepo.finalizeMergedWorktree).toHaveBeenCalledWith("/repo", "feature/x", "archive");
 		});
 
-		it("falls back to local git merge when GitHub API fails", async () => {
-			mockRepo.mergePrViaGithub.mockRejectedValueOnce(new Error("no token"));
-			mockRepo.mergeAndArchiveWorktree.mockResolvedValue({ merged: true, action: "archived", archive_path: null });
+		it.each([
+			"PR head changed: new commits were pushed after you reviewed it. Refresh and review before merging.",
+			"GitHub merge failed (405): Pull Request is not mergeable",
+			"no token",
+		])("keeps the worktree and does not fall back after an untagged PR merge failure: %s", async (message) => {
+			mockRepo.mergePrViaGithub.mockRejectedValueOnce(new Error(message));
 
 			await gitOps.handleMergeAndArchive("/repo", "feature/x", "main", "archive");
 
-			expect(mockRepo.mergePrViaGithub).toHaveBeenCalled();
-			expect(mockRepo.mergeAndArchiveWorktree).toHaveBeenCalledWith(
-				"/repo",
-				"feature/x",
-				"feature/x",
-				"main",
-				"archive",
-			);
+			expect(mockRepo.mergePrViaGithub).toHaveBeenCalledWith("/repo", 99, "squash", "abc1234");
+			expect(mockRepo.mergeAndArchiveWorktree).not.toHaveBeenCalled();
+			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
+			expect(repositoriesStore.get("/repo")?.workspaces["feature/x"]).toBeDefined();
+			expect(mockSetStatusInfo).toHaveBeenCalledWith(expect.stringContaining(message));
 		});
 
 		it("sets mergePendingCtx when afterMerge=ask with GitHub PR merge", async () => {
@@ -1780,7 +1780,9 @@ describe("useGitOperations", () => {
 		});
 
 		it("re-throws 405 error instead of silently falling back to local merge", async () => {
-			const err = new Error("GitHub merge failed (405): Merge commits are not allowed on this repository.");
+			const err = new Error(
+				"method_not_allowed: GitHub merge failed (405): Merge commits are not allowed on this repository.",
+			);
 			mockRepo.mergePrViaGithub.mockRejectedValueOnce(err);
 
 			await expect(gitOps.handleMergeAndArchive("/repo", "feature/x", "main", "archive")).rejects.toThrow("405");
@@ -1788,14 +1790,14 @@ describe("useGitOperations", () => {
 			expect(mockRepo.mergeAndArchiveWorktree).not.toHaveBeenCalled();
 		});
 
-		it("does not fall back to a local merge when GitHub says the PR head changed", async () => {
+		it("does not fall back to a local merge when GitHub says the head_changed", async () => {
 			// A local merge would include the unreviewed commits the pin refused.
-			mockRepo.mergePrViaGithub.mockRejectedValueOnce(new Error("PR head changed: refresh and review"));
+			mockRepo.mergePrViaGithub.mockRejectedValueOnce(new Error("head_changed: refresh and review"));
 
 			await gitOps.handleMergeAndArchive("/repo", "feature/x", "main", "archive");
 
 			expect(mockRepo.mergeAndArchiveWorktree).not.toHaveBeenCalled();
-			expect(mockSetStatusInfo).toHaveBeenCalledWith(expect.stringContaining("PR head changed"));
+			expect(mockSetStatusInfo).toHaveBeenCalledWith(expect.stringContaining("head_changed"));
 		});
 	});
 
@@ -3898,6 +3900,14 @@ describe("useGitOperations", () => {
 	});
 
 	describe("handleAddRepo", () => {
+		// Catches: the first native repository picker starts at disk root.
+		it("starts the first repository picker at the host home directory", async () => {
+			for (const path of repositoriesStore.getPaths()) repositoriesStore.remove(path);
+			vi.mocked(open).mockResolvedValue(null);
+			await gitOps.handleAddRepo();
+			expect(open).toHaveBeenLastCalledWith(expect.objectContaining({ defaultPath: "/test-home", directory: true }));
+		});
+
 		it("does nothing when dialog is cancelled", async () => {
 			vi.mocked(open).mockResolvedValue(null);
 
@@ -4557,7 +4567,7 @@ describe("useGitOperations", () => {
 			);
 			expect(mockRepo.removeOrphanWorktree).toHaveBeenCalledWith("/repo", "/wt/detached-1", false, []);
 			expect(mockRepo.beginOrphanCleanup).toHaveBeenCalledWith("/repo", ["/wt/detached-1"]);
-			expect(mockRepo.clearOrphanCleanup).toHaveBeenCalledWith("/repo", false);
+			expect(mockRepo.clearOrphanCleanup).toHaveBeenCalledWith("/repo", "review-1", false);
 			expect(mockSetStatusInfo).toHaveBeenCalledWith("Removed 1 orphaned worktree(s)");
 		});
 
@@ -4589,7 +4599,7 @@ describe("useGitOperations", () => {
 			await refresh;
 			expect(answerOrphanCleanup).toHaveBeenCalledWith("/repo", false);
 			expect(mockRepo.removeOrphanWorktree).not.toHaveBeenCalled();
-			expect(mockRepo.clearOrphanCleanup).toHaveBeenCalledWith("/repo", true);
+			expect(mockRepo.clearOrphanCleanup).toHaveBeenCalledWith("/repo", "review-1", true);
 		});
 
 		// Catches: a UI Keep that never reaches the backend, so another client's countdown for the
@@ -4611,7 +4621,7 @@ describe("useGitOperations", () => {
 
 			await askGitOps.refreshAllBranchStats();
 
-			expect(mockRepo.clearOrphanCleanup).toHaveBeenCalledWith("/repo", true);
+			expect(mockRepo.clearOrphanCleanup).toHaveBeenCalledWith("/repo", "review-1", true);
 			expect(mockRepo.removeOrphanWorktree).not.toHaveBeenCalled();
 		});
 
@@ -5311,16 +5321,20 @@ describe("useGitOperations", () => {
 			expect(mockRepo.removeOrphanWorktree).toHaveBeenCalledTimes(1);
 		});
 
-		// Catches: the tally being lost when the dialog throws between the Auto phase and the review phase.
+		// A failed review must surface a retry hint without losing the completed safe removal or authorizing the live one.
 		it("auto removal then a throwing confirmation dialog still reports the safe removal", async () => {
 			mockRepo.assessOrphanCleanup.mockResolvedValue([{ path: "/wt/safe", safe: true }, live("/wt/live")]);
 			const ops = askOps(async () => {
 				throw new Error("dialog crashed");
 			});
-			const p = ops.refreshAllBranchStats().catch(() => undefined);
+			const p = ops.refreshAllBranchStats();
 			await vi.advanceTimersByTimeAsync(0);
 			await p;
-			expect(orphanStatuses()).toEqual(["Removed 1 orphaned worktree(s)"]);
+			expect(orphanStatuses()).toEqual([
+				"Removed 1 orphaned worktree(s)",
+				"Removed 1 orphaned worktree(s); Orphan cleanup was not confirmed: dialog crashed. Refresh the repository to retry.",
+			]);
+			expect(mockRepo.removeOrphanWorktree).toHaveBeenCalledExactlyOnceWith("/repo", "/wt/safe", true);
 		});
 
 		// Catches: the duplicate-dialog guard return skipping the status of the Auto phase.

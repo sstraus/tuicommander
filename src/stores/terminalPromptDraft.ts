@@ -13,11 +13,6 @@ export async function closeTerminalPromptDraft(session: string): Promise<void> {
 	if (drafts.get(session) === owner) drafts.delete(session);
 }
 
-/** Number of retained owners, including owners whose final save is still pending. */
-export function terminalPromptDraftOwnerCount(): number {
-	return drafts.size;
-}
-
 /** Desktop Compose and mobile share the parked draft for the same PTY session. */
 export function terminalPromptDraft(session: string) {
 	if (!listening) {

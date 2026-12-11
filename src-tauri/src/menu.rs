@@ -196,6 +196,10 @@ pub fn build_menu(app: &App) -> Result<tauri::menu::Menu<Wry>, tauri::Error> {
             "CmdOrCtrl+Shift+W"
         ))
         .item(&item!(
+            "remove-merged-worktrees",
+            "Remove merged worktrees…"
+        ))
+        .item(&item!(
             "quick-branch-switch",
             "Quick Branch Switch",
             "CmdOrCtrl+B"

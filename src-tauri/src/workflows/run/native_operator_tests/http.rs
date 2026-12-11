@@ -90,31 +90,31 @@ async fn operator_http_refusals_keep_text_and_do_not_change_run() {
             "unknown effect answer run",
             missing_effect,
             StatusCode::NOT_FOUND,
-            "native trusted caller/run binding unavailable",
+            "not_found: native trusted caller/run binding unavailable",
         ),
         (
             "unknown operator answer run",
             missing_operator,
             StatusCode::NOT_FOUND,
-            "native trusted caller/run binding unavailable",
+            "not_found: native trusted caller/run binding unavailable",
         ),
         (
             "stale operator sequence",
             stale_sequence,
             StatusCode::CONFLICT,
-            "operator answer differs from exact current wait/sequence/reason",
+            "conflict: operator answer differs from exact current wait/sequence/reason",
         ),
         (
             "invalid operator reason",
             invalid_reason,
             StatusCode::CONFLICT,
-            "operator answer differs from exact current wait/sequence/reason",
+            "conflict: operator answer differs from exact current wait/sequence/reason",
         ),
         (
             "stale operator revision",
             stale_revision,
             StatusCode::CONFLICT,
-            "neutral approval is expired, stale or already answered",
+            "conflict: neutral approval is expired, stale or already answered",
         ),
     ] {
         let (actual, body) = post(&f, &action).await;
@@ -136,7 +136,7 @@ async fn operator_http_refusals_keep_text_and_do_not_change_run() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(
         body["error"],
-        "operator answer differs from exact current wait/sequence/reason"
+        "conflict: operator answer differs from exact current wait/sequence/reason"
     );
     assert_eq!(
         f.owner

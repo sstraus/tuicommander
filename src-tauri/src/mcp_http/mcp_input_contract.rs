@@ -3,232 +3,142 @@ use std::{collections::HashMap, sync::LazyLock};
 
 use serde_json::{Value, json};
 
-use super::mcp_transport_catalogue::*;
+use super::mcp_transport_catalogue::native_validation_tool_definitions;
 
-/// Add the action-dependent requirements that prose alone cannot enforce.
-pub(super) fn complete_schema(tool: &mut Value) {
-    let name = tool["name"].as_str().unwrap_or("").to_owned();
-    let schema = &mut tool["inputSchema"];
-    let actions = match name.as_str() {
-        "session" => Some(SESSION_ACTIONS),
-        "agent" => Some(AGENT_ACTIONS),
-        "workflow" => Some(WORKFLOW_ACTIONS),
-        "repo" => Some(REPO_ACTIONS),
-        "ui" => Some(UI_ACTIONS),
-        "voice" => Some(VOICE_ACTIONS),
-        "debug" => Some(DEBUG_ACTIONS),
-        _ => None,
-    };
-    if let Some(actions) = actions {
-        schema["properties"]["action"]["enum"] = json!(actions.split(", ").collect::<Vec<_>>());
+pub(crate) fn action_schema<T: schemars::JsonSchema>() -> Value {
+    let generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
+    let mut schema =
+        serde_json::to_value(generator.into_root_schema_for::<T>()).expect("native action schema");
+    schema.as_object_mut().unwrap().remove("$schema");
+    schema
+}
+
+/// Preserve legacy `Value::as_u64` semantics. JSON Schema accepts integral
+/// decimal/exponent spellings, but legacy consumers treat these as absent or
+/// let the service reject them; coercion here would change both behaviors.
+pub(crate) fn legacy_optional_u64<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    use serde::Deserialize;
+    Value::deserialize(deserializer).map(|value| value.as_u64())
+}
+
+/// Keep the public type for each field rather than exposing the Rust storage
+/// type. Optional means omittable, not nullable, except for PTY descriptions
+/// and automation time zones, whose wire contracts accept explicit null.
+fn flat_property(name: &str, field: &Value) -> Value {
+    let mut field = field.clone();
+    if !matches!(name, "pty_description" | "timezone")
+        && let Some(types) = field["type"].as_array()
+        && types.len() == 2
+        && types.iter().any(|ty| ty == "null")
+        && let Some(primitive) = types.iter().find(|ty| *ty != "null")
+    {
+        field["type"] = primitive.clone();
     }
-    let mut conditions = Vec::new();
-    let mut required = |actions: &[&str], fields: &[&str]| {
-        conditions.push(json!({
-            "if": {"properties":{"action":{"enum":actions}}, "required":["action"]},
-            "then": {"required":fields}
-        }));
-    };
-    match name.as_str() {
-        "session" => {
-            required(
-                &[
-                    "submit",
-                    "force_retry",
-                    "input",
-                    "output",
-                    "status",
-                    "wait",
-                    "resize",
-                    "rename",
-                    "keep_open",
-                    "suspend",
-                    "close",
-                    "kill",
-                    "pause",
-                    "resume",
-                ],
-                &["session_id"],
-            );
-            required(&["submit"], &["input"]);
-            required(&["rename"], &["name"]);
-            required(&["keep_open"], &["enabled"]);
-            required(&["declare_worktree"], &["worktree_path"]);
-            conditions.push(json!({"if":{"properties":{"action":{"const":"input"}},"required":["action"]},"then":{"anyOf":[{"required":["input"]},{"required":["special_key"]},{"required":["pty_description"]}]}}));
-        }
-        "agent" => {
-            required(&["send"], &["to", "message"]);
-            required(&["task_get", "task_cancel"], &["task_id"]);
-            required(&["subscribe", "ack", "unsubscribe"], &["subscription_id"]);
-            required(&["ack"], &["cursor"]);
-        }
-        "repo" => {
-            required(
-                &[
-                    "add",
-                    "branch_integrations",
-                    "branch_integration",
-                    "worktree_list",
-                    "worktree_lifecycle",
-                    "worktree_create",
-                    "worktree_remove",
-                    "archived_list",
-                    "archived_remove",
-                    "orphan_cleanup_answer",
-                    "branch_delete",
-                    "progress_list",
-                    "get_settings",
-                    "set_settings",
-                ],
-                &["path"],
-            );
-            required(&["set_settings"], &["settings"]);
-            required(
-                &["branch_integration", "worktree_lifecycle", "branch_delete"],
-                &["branch"],
-            );
-            required(&["orphan_cleanup_answer"], &["decision"]);
-            required(&["work_item_act"], &["operation"]);
-            conditions.push(json!({"if":{"properties":{"action":{"const":"worktree_remove"}},"required":["action"]},"then":{"anyOf":[{"required":["branch"]},{"required":["worktree_path"]}]}}));
-        }
-        "ui" => {
-            let design = crate::design_mode::mcp::tool_definition();
-            for field in [
-                "session_id",
-                "repo_path",
-                "browser",
-                "script",
-                "result_offset",
-                "format",
-                "quality",
-                "max_long_edge",
-            ] {
-                schema["properties"][field] = design["inputSchema"]["properties"][field].clone();
+    let object = field.as_object_mut().expect("field schema");
+    if matches!(
+        object.get("format").and_then(Value::as_str),
+        Some("int64" | "uint" | "uint32" | "uint64" | "double")
+    ) {
+        object.remove("format");
+    }
+    // `serde(default)` on a custom optional decoder is omission handling,
+    // not a public `default: null` for a non-nullable wire field.
+    if object.get("default") == Some(&Value::Null) {
+        object.remove("default");
+    }
+    if object.get("additionalProperties") == Some(&Value::Bool(true)) {
+        object.remove("additionalProperties");
+    }
+    field
+}
+
+/// Compile a tagged enum into the original flat MCP dialect. The root owns
+/// every known field's type, even when the selected action doesn't use it.
+/// Only action-local requirements are conditional; their placeholder schemas
+/// must never take part in the root field projection.
+pub(crate) fn flat_action_schema<T: schemars::JsonSchema>(
+    describe_actions: bool,
+    mut properties: Value,
+    deny_unknown: bool,
+) -> Value {
+    let schema = action_schema::<T>();
+    for (name, field) in properties.as_object_mut().expect("shared fields") {
+        *field = flat_property(name, field);
+    }
+    let mut actions = Vec::new();
+    let mut required: Vec<(Value, Vec<Value>)> = Vec::new();
+    let mut alternatives = Vec::new();
+    for variant in schema["oneOf"].as_array().expect("tagged action enum") {
+        let action = variant["properties"]["action"]["const"].clone();
+        actions.push(action.clone());
+        for (name, field) in variant["properties"].as_object().unwrap() {
+            if name != "action" && properties.get(name).is_none() {
+                properties[name] = flat_property(name, field);
             }
-            let tab_url = schema["properties"]["url"]["description"]
-                .as_str()
-                .unwrap_or_default();
-            schema["properties"]["url"]["description"] = json!(format!(
-                "{tab_url} For design_start/design_navigate: absolute HTTP(S) page URL; remote hosts require sidebar host consent."
-            ));
-            required(&["design_start"], &["session_id"]);
-            required(
-                &[
-                    "design_stop",
-                    "design_reload",
-                    "design_navigate",
-                    "design_screenshot",
-                    "design_errors",
-                    "design_eval",
-                ],
-                &["repo_path"],
-            );
-            required(&["design_navigate"], &["url"]);
-            required(&["design_eval"], &["script"]);
-            required(&["tab"], &["id", "title"]);
-            required(&["toast"], &["title"]);
-            required(&["screenshot"], &["id"]);
-            conditions.push(json!({"if":{"properties":{"action":{"const":"tab"}},"required":["action"]},"then":{"oneOf":[{"required":["html"]},{"required":["url"]}]}}));
-            conditions.push(json!({"if":{"properties":{"action":{"const":"confirm"}},"required":["action"]},"then":{"anyOf":[{"required":["title"]},{"required":["proposalId"]}]}}));
         }
-        "browser" => {
-            required(
-                &[
-                    "click",
-                    "fill",
-                    "hover",
-                    "focus",
-                    "check",
-                    "select_option",
-                    "upload",
-                    "text",
-                ],
-                &["ref"],
-            );
-            required(&["navigate", "open"], &["url"]);
-            required(&["select"], &["tab"]);
-            required(&["press"], &["key"]);
-            required(&["type", "insert_text"], &["text"]);
-            required(&["upload"], &["paths"]);
-            required(&["drag"], &["from", "to"]);
-            required(&["mouse"], &["x", "y"]);
-            conditions.push(json!({"if":{"properties":{"action":{"const":"viewport"}},"required":["action"]},"then":{"anyOf":[{"required":["reset"]},{"required":["width","height"]}]}}));
-            conditions.push(json!({"if":{"properties":{"action":{"const":"fill"}},"required":["action"]},"then":{"anyOf":[{"required":["value"]},{"required":["secret"]}]}}));
-            conditions.push(json!({"if":{"properties":{"action":{"const":"eval"}},"required":["action"]},"then":{"anyOf":[{"required":["function"]},{"required":["script"]}]}}));
-            conditions.push(json!({"if":{"properties":{"action":{"const":"wait"}},"required":["action"]},"then":{"anyOf":[{"required":["text"]},{"required":["url"]},{"required":["selector"]},{"required":["load"]}]}}));
+        for field in variant["required"].as_array().into_iter().flatten() {
+            if field == "action" {
+                continue;
+            }
+            if let Some((_, tags)) = required.iter_mut().find(|(name, _)| name == field) {
+                tags.push(action.clone());
+            } else {
+                required.push((field.clone(), vec![action.clone()]));
+            }
         }
-        "voice" => required(&["speak"], &["text"]),
-        "debug" => required(&["invoke_js"], &["script"]),
-        "remote" => required(&["update"], &["confirmed_sessions", "expected_sha256"]),
-        _ => {}
-    }
-    if !conditions.is_empty() {
-        schema["allOf"] = json!(conditions);
-    }
-    if matches!(name.as_str(), "session" | "agent") {
-        for field in ["rows", "cols"] {
-            schema["properties"][field]["minimum"] = json!(1);
-            schema["properties"][field]["maximum"] =
-                json!(crate::launch_service::validation::MAX_TERMINAL_DIMENSION);
+        for keyword in ["anyOf", "oneOf"] {
+            if let Some(clause) = variant.get(keyword) {
+                alternatives.push(json!({
+                    "if": {"properties":{"action":{"const":action}}, "required":["action"]},
+                    "then": {(keyword):clause},
+                }));
+            }
         }
     }
-    if name == "agent" {
-        // Launch has two disjoint forms. Validate both before the journal or PTY
-        // handler runs, and publish the same contract through lazy discovery.
-        let spawn_properties: serde_json::Map<String, Value> = [
-            "prompt",
-            "pty_description",
-            "model",
-            "env",
-            "print_mode",
-            "output_format",
-            "agent_type",
-            "binary_path",
-            "args",
-            "rows",
-            "cols",
-        ]
+    properties["action"] = json!({"type":"string", "enum":actions});
+    if describe_actions {
+        properties["action"]["description"] = json!(format!(
+            "One of: {}",
+            actions
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    // Coalesce fields with the same required-action set (e.g. `send`), while
+    // keeping the validator's repair constraints compact and client-readable.
+    let mut groups: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+    for (field, actions) in required {
+        if let Some((_, fields)) = groups.iter_mut().find(|(tags, _)| tags == &actions) {
+            fields.push(field);
+        } else {
+            groups.push((actions, vec![field]));
+        }
+    }
+    let mut conditions: Vec<_> = groups
         .into_iter()
-        .map(|field| (field.to_owned(), schema["properties"][field].clone()))
+        .map(|(tags, fields)| {
+            json!({
+                "if": {"properties":{"action":{"enum":tags}}, "required":["action"]},
+                "then": {"required":fields},
+            })
+        })
         .collect();
-        schema["properties"]["spawn"]["properties"] = json!(spawn_properties);
-        schema["properties"]["spawn"]["required"] = json!(["prompt"]);
-        schema["properties"]["spawn"]["not"] = json!({"anyOf": [
-            {"required":["action"]}, {"required":["name"]}, {"required":["keep_open"]},
-            {"required":["cwd"]}, {"required":["parent_session_id"]}, {"required":["idempotency_key"]}
-        ]});
-        schema["properties"]["workspace"]["oneOf"] = json!([
-            {"type":"object", "properties":{"existing_path":{"type":"string"}},
-             "required":["existing_path"], "additionalProperties":false},
-            {"type":"object", "properties":{"repo_path":{"type":"string"}, "branch":{"type":"string"}, "base_ref":{"type":["string","null"]}},
-             "required":["repo_path","branch"], "additionalProperties":false}
-        ]);
-        schema["allOf"].as_array_mut().unwrap().push(json!({
-            "if":{"properties":{"action":{"const":"launch"}},"required":["action"]},
-            "then":{"oneOf":[
-                {"properties":{"action":{},"launch_id":{}}, "required":["launch_id"], "additionalProperties":false},
-                {"properties":{"action":{},"idempotency_key":{"pattern":"\\S"},"parent_session_id":{},"name":{"pattern":"^\\S(?:[\\s\\S]*\\S)?$"},"keep_open":{},"workspace":{},"spawn":{}},
-                 "required":["idempotency_key","parent_session_id","name","keep_open","workspace","spawn"], "additionalProperties":false}
-            ]}
-        }));
+    conditions.extend(alternatives);
+    let mut schema = json!({"type":"object", "properties":properties, "required":["action"], "allOf":conditions});
+    if deny_unknown {
+        schema["additionalProperties"] = false.into();
     }
-    if name == "progress" {
-        schema["additionalProperties"] = json!(false);
-        schema["properties"]["text"]["maxLength"] = json!(crate::progress::MAX_TEXT_CHARS);
-        schema["properties"]["text"]["minLength"] = json!(1);
-        schema["properties"]["text"]["pattern"] = json!("\\S");
-        schema["properties"]["step"]["maxLength"] = json!(crate::progress::MAX_STEP_CHARS);
-        schema["properties"]["text"]["description"] = json!(
-            "Outcome, not implementation. At most 500 Unicode scalar values, before trimming; not UTF-8 bytes, UTF-16 units or grapheme clusters."
-        );
-    }
+    schema
 }
 
 /// Anthropic rejects root combinators. Keep the full contract private and publish
 /// the union of action fields, with conditional requirements in description text.
 /// Nested anyOf parameters are supported by the Anthropic JSON Schema API.
-pub(super) fn advertise_schema(tool: &mut Value) {
-    let schema = &mut tool["inputSchema"];
+pub(super) fn project_discovery_schema(schema: &mut Value) {
     let object = schema.as_object_mut().expect("native input schema object");
     if let Some(conditions) = object.remove("allOf") {
         let description = object.entry("description").or_insert(json!(""));
@@ -328,21 +238,18 @@ pub(super) fn advertise_schema(tool: &mut Value) {
         }
     }
     nested_unions(schema);
-    if tool["name"] == "workflow" {
-        // The private schema still validates every typed action before dispatch.
-        tool["inputSchema"]["properties"]["input"] = json!({
-            "type": "object",
-            "description": "Action payload. The server returns typed field errors for invalid input."
-        });
-    }
-    prune_unreferenced_defs(&mut tool["inputSchema"]);
-    if tool["name"]
-        .as_str()
-        .is_some_and(|name| TYPE_NOTES_IN_HELP.contains(&name))
-        && let Some(defs) = tool["inputSchema"]
-            .get_mut("$defs")
-            .and_then(Value::as_object_mut)
-    {
+    prune_unreferenced_defs(schema);
+}
+
+/// The workflow advertises an opaque payload to stay within the discovery
+/// budget. Validation still uses the full derived payload schema.
+pub(super) fn compact_workflow_discovery_schema(schema: &mut Value) {
+    schema["properties"]["input"] = json!({
+        "type": "object",
+        "description": "Action payload. The server returns typed field errors for invalid input."
+    });
+    prune_unreferenced_defs(schema);
+    if let Some(defs) = schema.get_mut("$defs").and_then(Value::as_object_mut) {
         for def in defs.values_mut() {
             walk_type_notes(def, "", &mut |_, _| {}, true);
         }
@@ -555,25 +462,22 @@ pub(super) fn validate(name: &str, args: &Value) -> Option<Value> {
             })
         })
         .collect();
-    if violations.is_empty() {
-        return semantic_violation(name, args);
-    }
-    Some(rejection(name, violations))
+    (!violations.is_empty()).then(|| rejection(name, violations))
 }
 
 /// The JSON schema is one flat object for every action, so a field legal for another action
 /// (`count` on `list`) passes it and only the typed parser rejects it. That is still the caller's
 /// malformed arguments, not a server fault: answer it with the same contract error.
-/// `help` is a catalogue action answered after the role gates, not an automation action.
-fn semantic_violation(name: &str, args: &Value) -> Option<Value> {
-    if name != "automations" || args["action"] == "help" {
-        return None;
-    }
-    let message = crate::automations::api::parse(args.clone()).err()?;
-    Some(rejection(
-        name,
-        vec![json!({"path":"","schema_path":"","constraint":null,"message":message})],
-    ))
+/// Reuse the decoded action after admission instead of parsing again at execution.
+pub(super) fn decode_automation(
+    args: Value,
+) -> Result<crate::automations::api::AutomationAction, Value> {
+    crate::automations::api::parse(args).map_err(|message| {
+        rejection(
+            "automations",
+            vec![json!({"path":"","schema_path":"","constraint":null,"message":message})],
+        )
+    })
 }
 
 /// One repairable sentence per violation. A failed `oneOf`/`anyOf` only says "not valid under any
@@ -780,3 +684,7 @@ mod tests {
 #[cfg(test)]
 #[path = "mcp_input_contract_rejection_tests.rs"]
 mod rejection_tests;
+
+#[cfg(test)]
+#[path = "mcp_input_contract_snapshot_tests.rs"]
+mod snapshot_tests;

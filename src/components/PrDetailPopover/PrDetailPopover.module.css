@@ -1,59 +1,4 @@
-/* PR Detail Popover */
-.popover {
-  position: fixed;
-  bottom: calc(var(--status-height) + 8px);
-  right: 12px;
-  width: 380px;
-  max-width: calc(100vw - 24px);
-  max-height: min(500px, calc(100dvh - var(--toolbar-height, 38px) - var(--status-height, 32px) - 12px));
-  background: var(--bg-secondary);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-bottom-anchor);
-  z-index: 1001;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.popover.anchorTop {
-  bottom: auto;
-  top: calc(var(--toolbar-height, 38px) + 4px);
-}
-
-/* Keep the repo and title visible while the details scroll. */
-.popover > :is(.repo, .header) {
-  flex-shrink: 0;
-}
-
-.body {
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior-y: contain;
-}
-
-.repo {
-  /* top padding clears the popover's radius-xl (8px) rounded corner so the
-     owner/repo line isn't clipped against the top edge */
-  padding: 10px 14px 2px;
-  font-size: var(--font-xs);
-  font-weight: 600;
-  color: var(--accent);
-  background: var(--bg-tertiary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.header {
-  composes: toolbar from "../ui/FormControls.module.css";
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 14px 10px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-tertiary);
-}
+/* Shared PR detail body: git panel PR tab and sidebar PR section. */
 
 /* PR state badge */
 .stateBadge {
@@ -214,30 +159,6 @@
 .readinessBadge.readinessMuted {
   background: rgba(128, 128, 128, 0.15);
   color: var(--fg-secondary);
-}
-
-.title {
-  flex: 1;
-  font-size: var(--font-base);
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.number {
-  color: var(--fg-muted);
-  font-size: var(--font-md);
-  flex-shrink: 0;
-}
-
-.link {
-  cursor: pointer;
-}
-
-.link:hover {
-  color: var(--accent);
-  text-decoration: underline;
 }
 
 .meta {
@@ -527,11 +448,6 @@
 
 .requestForm textarea {
   width: 100%;
-}
-
-.close,
-.mergeBtn {
-  flex-shrink: 0;
 }
 
 /* Inside the next-action row the review buttons join the row itself. */

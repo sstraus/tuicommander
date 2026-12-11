@@ -93,7 +93,19 @@ impl RunStore {
         );
         let started = events.first().map(|e| e.at_ms);
         let updated = events.last().map(|e| e.at_ms);
+        let acp_bindings: Vec<_> = snapshot
+            .effects
+            .values()
+            .filter_map(|effect| {
+                effect.model_session.as_ref().map(|session| {
+                    json!({"effect": effect.key, "connection_id": session.connection,
+                        "session_id": session.session, "generation": session.generation})
+                })
+            })
+            .collect();
         let progress = json!({"node_states": nodes, "waiting_on_approval": !approvals.is_empty(),
+            "acp_bindings": acp_bindings,
+            "escalations": super::neutral_escalation::list(&tx, id)?,
             "name": display_name(&snapshot.run.request.publication.project, &snapshot.run.request.publication.id)?,
             "server_now_ms":now,"approvals":approvals,"resource_waits":resource_waits,"started_ms": started,"updated_ms":updated,
             "publication": WorkflowStore::open()?.neutral_publication_view(snapshot.publication.as_ref().clone())?});

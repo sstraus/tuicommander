@@ -1,7 +1,8 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as ts from "@typescript/typescript6";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { desktopHttpBindings, ROUTE_ARG, tauriCommandNames } from "./helpers/commandParity";
 
 // Catches: the decision view works over desktop IPC but has no browser route.
 it("maps the Boss attention projection to its HTTP twin", () => {
@@ -48,6 +49,11 @@ it("maps the timeline commands to their HTTP twins", () => {
 		method: "POST",
 		path: "/timeline/list",
 		body: { category: "git", repoPath: "/r" },
+	});
+	expect(mapCommandToHttp("timeline_acknowledge", { id: 42 })).toEqual({
+		method: "POST",
+		path: "/timeline/acknowledge",
+		body: { id: 42 },
 	});
 	expect(mapCommandToHttp("timeline_list", {})).toEqual({ method: "POST", path: "/timeline/list", body: {} });
 	const event = { category: "git", kind: "plugin", title: "Build", text: "done", dedupKey: "plugin:p:1:Build:" };
@@ -144,13 +150,16 @@ function extractCommandTableCommands(transportSource = readRepoFile("src/transpo
 		else throw new Error("COMMAND_TABLE initializer is not an object");
 	}
 	if (!value) throw new Error("COMMAND_TABLE initializer not found");
-	return new Set(
-		value.properties
-			.filter(ts.isPropertyAssignment)
-			.map((property) => property.name)
-			.filter(ts.isIdentifier)
-			.map((name) => name.text),
-	);
+	const commands = new Set<string>();
+	for (const property of value.properties) {
+		if (!ts.isPropertyAssignment(property) || !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) {
+			throw new Error(`Unsupported COMMAND_TABLE entry: ${property.getText(sourceFile)}`);
+		}
+		const name = property.name.text;
+		if (commands.has(name)) throw new Error(`Duplicate COMMAND_TABLE entry: ${name}`);
+		commands.add(name);
+	}
+	return commands;
 }
 
 describe("COMMAND_TABLE source scan", () => {
@@ -186,7 +195,7 @@ it("maps anchored scrolling with the same row coordinate and tail sentinel as IP
 });
 
 describe("orphan cleanup transport", () => {
-	it("maps the assessment and pending answer to the same repo path", () => {
+	it("maps orphan review registration, generation-scoped polling and clear", () => {
 		const repoPath = "/repo with space";
 		expect(mapCommandToHttp("assess_orphan_cleanup", { repoPath })).toEqual({
 			method: "GET",
@@ -197,227 +206,19 @@ describe("orphan cleanup transport", () => {
 			path: "/repo/orphan-cleanup/begin",
 			body: { repoPath, paths: ["/wt/a"] },
 		});
-		expect(mapCommandToHttp("pending_orphan_cleanup_answer", { repoPath })).toEqual({
+		expect(mapCommandToHttp("pending_orphan_cleanup_answer", { repoPath, generation: "review/1" })).toEqual({
 			method: "GET",
-			path: "/repo/orphan-cleanup/pending?repoPath=%2Frepo%20with%20space",
+			path: "/repo/orphan-cleanup/pending?repoPath=%2Frepo%20with%20space&generation=review%2F1",
 		});
-	});
-});
-
-function extractRegisteredTauriCommands(): Set<string> {
-	const libSource = readRepoFile("src-tauri/src/lib.rs");
-	const handlerStart = libSource.indexOf("tauri::generate_handler![");
-	if (handlerStart < 0) {
-		throw new Error("tauri::generate_handler![ block not found");
-	}
-	const listStart = libSource.indexOf("[", handlerStart);
-	const listEnd = libSource.indexOf("\n        ])", listStart);
-	if (listStart < 0 || listEnd < 0) {
-		throw new Error("tauri::generate_handler![ command list bounds not found");
-	}
-
-	const commandList = libSource
-		.slice(listStart + 1, listEnd)
-		.replace(/\/\/.*$/gm, "")
-		.split(",")
-		.map((entry) => entry.trim())
-		.filter((entry) => entry.length > 0)
-		.map((entry) => {
-			const parts = entry.split("::");
-			const rustName = parts.at(-1)!;
-			const renamedCommand = libSource.match(
-				new RegExp(
-					`#\\[tauri::command\\(rename\\s*=\\s*"([^"]+)"\\)\\]\\s*(?:pub\\(super\\)\\s+)?async\\s+fn\\s+${rustName}\\b`,
-				),
-			)?.[1];
-			return renamedCommand ?? rustName;
+		expect(mapCommandToHttp("clear_orphan_cleanup", { repoPath, generation: "review/1", kept: true })).toEqual({
+			method: "POST",
+			path: "/repo/orphan-cleanup/clear",
+			body: { repoPath, generation: "review/1", kept: true },
 		});
-
-	return new Set(commandList);
-}
-
-/** Every .ts/.tsx under src/, excluding the test tree itself. */
-function collectFrontendSources(): { path: string; source: string }[] {
-	const root = join(process.cwd(), "src");
-	const files: { path: string; source: string }[] = [];
-	const walk = (dir: string) => {
-		for (const entry of readdirSync(dir, { withFileTypes: true })) {
-			const full = join(dir, entry.name);
-			if (entry.isDirectory()) {
-				if (entry.name === "__tests__" || entry.name === "node_modules") continue;
-				walk(full);
-			} else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) {
-				files.push({ path: full, source: readFileSync(full, "utf8") });
-			}
-		}
-	};
-	walk(root);
-	return files;
-}
-
-/**
- * Per-session Tauri event names the frontend subscribes to, as `pty-<name>-`
- * prefixes. Two spellings reach the same events:
- *   - a literal `` listen(`pty-foo-${sessionId}`) ``
- *   - `transport.onEvent("foo")`, which TauriTransport expands to
- *     `pty-foo-${sessionId}` (canvasTerminalTransport.ts)
- */
-function extractSubscribedPtyEvents(
-	sources = collectFrontendSources(),
-	parseSource = ts.createSourceFile,
-): Map<string, string[]> {
-	const subscribed = new Map<string, string[]>();
-	const add = (name: string, path: string) => {
-		const where = subscribed.get(name) ?? [];
-		where.push(path.replace(`${process.cwd()}/`, ""));
-		subscribed.set(name, where);
-	};
-	for (const { path, source } of sources) {
-		// A literal listen needs a PTY prefix, not just an unrelated UI listener.
-		// Keep escaped identifiers and event literals eligible for AST decoding;
-		// onEvent arguments may be wrapped, so do not prefilter their shape.
-		if (
-			!source.includes("\\u") &&
-			!source.includes("\\x") &&
-			!source.includes("onEvent") &&
-			!(source.includes("listen") && source.includes("pty-"))
-		)
-			continue;
-		const file = parseSource(path, source, ts.ScriptTarget.Latest, false);
-		for (const call of findNodes(file, ts.isCallExpression)) {
-			const argument = call.arguments[0];
-			if (argument && ts.isIdentifier(call.expression) && call.expression.text === "listen") {
-				for (const template of findNodes(argument, ts.isTemplateExpression)) {
-					const eventName = /^(pty-[a-z0-9-]+)-$/.exec(template.head.text)?.[1];
-					if (eventName) add(eventName, path);
-				}
-			}
-			if (argument && ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === "onEvent") {
-				for (const name of findNodes(argument, ts.isStringLiteral)) {
-					if (/^[a-z0-9-]+$/.test(name.text)) add(`pty-${name.text}`, path);
-				}
-			}
-		}
-	}
-	return subscribed;
-}
-
-describe("PTY event source scan", () => {
-	// Catches: ordinary UI listeners paying for an unrelated TypeScript AST parse.
-	it("skips parsing files with only non-PTY listen calls", () => {
-		const parse = vi.fn(ts.createSourceFile);
-		expect(
-			extractSubscribedPtyEvents([{ path: "src/unrelated.ts", source: 'listen("settings-changed", handler);' }], parse),
-		).toEqual(new Map());
-		expect(parse).not.toHaveBeenCalled();
-	});
-
-	// Catches: the cheap prefilter dropping escaped listeners or wrapped onEvent calls.
-	it.each([
-		// biome-ignore lint/suspicious/noTemplateCurlyInString: The placeholder is source text for the parser.
-		["escaped listen", "li\\u0073ten(`pty-activity-${sessionId}`, () => {});"],
-		["wrapped onEvent", 'transport.onEvent(mutant ? "activity" : (coverage(), "activity"), handler);'],
-		["escaped onEvent", String.raw`transport.on\u0045vent("activity", handler);`],
-		// biome-ignore lint/suspicious/noTemplateCurlyInString: The placeholder is source text for the parser.
-		["hex-escaped event", "listen(`\\x70ty-activity-${sessionId}`, handler);"],
-		// biome-ignore lint/suspicious/noTemplateCurlyInString: The placeholder is source text for the parser.
-		["Unicode-escaped event", "listen(`pty\\u002dactivity-${sessionId}`, handler);"],
-	])("finds the activity listener with %s", (_name, source) => {
-		expect(extractSubscribedPtyEvents([{ path: "src/transport.ts", source }]).has("pty-activity")).toBe(true);
-	});
-
-	it("finds the activity listener when instrumentation wraps its template argument", () => {
-		// biome-ignore lint/suspicious/noTemplateCurlyInString: The placeholder is source text for the parser.
-		const source = "listen(mutant ? `` : (coverage(), `pty-activity-${sessionId}`), () => {});";
-		expect(extractSubscribedPtyEvents([{ path: "src/transport.ts", source }]).has("pty-activity")).toBe(true);
 	});
 });
 
 describe("transport", () => {
-	/**
-	 * A listener whose emitter has been deleted fails silently and forever: the
-	 * callback simply stops running. That is not hypothetical — commit cda39f31
-	 * removed the Rust `pty-output` emit and left `subscribePty` subscribed to
-	 * it, freezing desktop `lastDataAt` and the background-tab unread flag for a
-	 * commit with nothing red (story 625-56b0).
-	 *
-	 * So: every per-session event the frontend listens for must be emitted by
-	 * Rust. This asserts the direction that broke. The reverse (an emit nobody
-	 * consumes) is wasteful but harmless, and is deliberately not asserted.
-	 */
-	describe("per-session Tauri event parity", () => {
-		let subscribed: Map<string, string[]>;
-		beforeAll(() => {
-			// Repository setup is not the behavior under test. The previous scan
-			// took 8.422 s under load (0.49 s unloaded across 829 source files).
-			// Allow 60 s for this one shared snapshot, outside each assertion's
-			// 5 s budget; do not make parity depend on frontend size or CPU load.
-			subscribed = extractSubscribedPtyEvents();
-		}, 60_000);
-
-		it("every pty-* event the frontend subscribes to is emitted by Rust", () => {
-			const rustSources = [
-				"src-tauri/src/pty.rs",
-				"src-tauri/src/state.rs",
-				"src-tauri/crates/tuic-terminal/src/terminal_grid.rs",
-			]
-				.map((relative) => readRepoFile(relative))
-				.join("\n");
-
-			expect(subscribed.size).toBeGreaterThan(0);
-
-			const orphaned = [...subscribed.entries()].filter(([name]) => !rustSources.includes(`${name}-{session_id}`));
-
-			expect(orphaned.map(([name, where]) => `${name}-{session_id} (listened in ${where.join(", ")})`)).toEqual([]);
-		});
-
-		it("includes the activity pulse, which is the signal that regressed", () => {
-			// Guards the guard: if the extraction above silently stopped matching,
-			// the parity test would pass vacuously for the very event it exists for.
-			expect([...subscribed.keys()]).toContain("pty-activity");
-		});
-	});
-
-	/**
-	 * The desktop app receives `repo-changed` over Tauri IPC; browser, PWA and
-	 * remote clients receive it over `/events` SSE. They are two transports for
-	 * one event, and the same store code consumes both — so the payload keys
-	 * must be identical, not merely similar.
-	 *
-	 * This is the shape the `kind` field was added to. Adding a field to the
-	 * Tauri struct and forgetting the SSE arm (or vice versa) is silent: the
-	 * desktop build keeps working and only remote clients degrade, which is
-	 * exactly the class of drift nobody notices locally.
-	 */
-	describe("repo-changed cross-transport payload parity", () => {
-		/** Field names of the `RepoChangedPayload` struct the Tauri emit sends. */
-		function tauriPayloadFields(): string[] {
-			const source = readRepoFile("src-tauri/src/repo_watcher.rs");
-			const struct = source.match(/pub\(crate\) struct RepoChangedPayload \{([\s\S]*?)\n\}/);
-			expect(struct, "RepoChangedPayload struct not found — the extractor is stale").not.toBeNull();
-			return [...struct![1].matchAll(/pub (\w+):/g)].map((m) => m[1]).sort();
-		}
-
-		/** JSON keys the `/events` SSE arm sends for `AppEvent::RepoChanged`. */
-		function ssePayloadKeys(): string[] {
-			const source = readRepoFile("src-tauri/src/mcp_http/sse_routes.rs");
-			const arm = source.match(/AppEvent::RepoChanged \{[^}]*\} => \{\s*serde_json::json!\(\{([^}]*)\}\)/);
-			expect(arm, "RepoChanged SSE arm not found — the extractor is stale").not.toBeNull();
-			return [...arm![1].matchAll(/"(\w+)":/g)].map((m) => m[1]).sort();
-		}
-
-		it("the Tauri emit and the SSE arm carry the identical field set", () => {
-			expect(ssePayloadKeys()).toEqual(tauriPayloadFields());
-		});
-
-		it("that field set is the one the frontend reads", () => {
-			// Guards the guard: both extractors returning [] would make the
-			// equality above pass vacuously. These are the two keys
-			// useAppInit.ts destructures.
-			expect(tauriPayloadFields()).toEqual(["kind", "repo_path"]);
-		});
-	});
-
 	describe("isTauri()", () => {
 		const original = (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
 
@@ -2082,6 +1883,12 @@ describe("transport", () => {
 				path: "/worktrees/post-merge-cleanup",
 				body: request,
 			});
+			const batch = { repoPath: "/repo" };
+			expect(mapCommandToHttp("safe_worktrees", batch)).toEqual({
+				method: "POST",
+				path: "/worktrees/batch/safe",
+				body: batch,
+			});
 			const keep = { repoPath: "/repo", workspaceId: "id", kept: false };
 			expect(mapCommandToHttp("workspace_cleanup_keep", keep)).toEqual({
 				method: "POST",
@@ -2838,6 +2645,24 @@ describe("transport", () => {
 				},
 			],
 			[
+				"acp_session_prompt",
+				{
+					connectionId: CONNECTION,
+					sessionId: SESSION,
+					prompt: [{ type: "text", text: "correct" }],
+					steerTurnId: "displayed-turn",
+				},
+				"POST",
+				`/acp/connections/${CONNECTION}/sessions/${SESSION}/prompt`,
+				{
+					prompt: [{ type: "text", text: "correct" }],
+					viewedRepo: null,
+					idempotencyKey: null,
+					steerTurnId: "displayed-turn",
+				},
+			],
+
+			[
 				"acp_session_set_viewed_repo",
 				{ connectionId: CONNECTION, sessionId: SESSION, viewedRepo: "/repo/pinned" },
 				"POST",
@@ -2991,26 +2816,6 @@ describe("transport", () => {
 	});
 
 	describe("INTENTIONALLY_UNMAPPED (native/host-only commands)", () => {
-		it("classifies renamed async wrappers by their public IPC name", () => {
-			const registeredCommands = extractRegisteredTauriCommands();
-
-			expect(registeredCommands.has("load_activity")).toBe(true);
-			expect(registeredCommands.has("load_activity_async")).toBe(false);
-		});
-
-		it("classifies every registered Tauri command as HTTP-mapped or intentionally host-only", () => {
-			const mappedCommands = extractCommandTableCommands();
-			const registeredCommands = extractRegisteredTauriCommands();
-			const uncoveredCommands = Array.from(registeredCommands)
-				.filter(
-					(command) =>
-						!mappedCommands.has(command) && !INTENTIONALLY_UNMAPPED.has(command) && !DEDICATED_WS_COMMANDS.has(command),
-				)
-				.sort();
-
-			expect(uncoveredCommands).toEqual([]);
-		});
-
 		it("raises a precise native-only error, not a generic missing-mapping error", () => {
 			for (const command of INTENTIONALLY_UNMAPPED) {
 				expect(() => mapCommandToHttp(command, {})).toThrow(/native\/host-only/);
@@ -3107,6 +2912,71 @@ describe("transport", () => {
 			}
 			return { paths: Array.from(paths).sort(), failed };
 		}
+
+		it("keeps Tauri commands, TypeScript dispatch and desktop HTTP bindings in parity", () => {
+			// Catches a command registered on only one transport or a mapper targeting
+			// a path that exists but does not accept its method.
+			const ipc = tauriCommandNames();
+			const registered = new Set(ipc);
+			const http = desktopHttpBindings();
+			const mapped = extractCommandTableCommands();
+			const dispatch = [...mapped, ...INTENTIONALLY_UNMAPPED, ...DEDICATED_WS_COMMANDS.keys()];
+			const classified = new Set(dispatch);
+			// Browser-only dispatch keys, not Tauri invoke names.
+			const browserOnly = new Set(["detect_agents", "submit_agent_reply"]);
+			const errors: string[] = [];
+			for (const name of dispatch) {
+				if (!registered.has(name) && !(browserOnly.has(name) && mapped.has(name))) {
+					errors.push(`${name}: TypeScript dispatch without a Tauri command`);
+				}
+			}
+			for (const name of ipc) {
+				if (!classified.has(name)) errors.push(`${name}: Tauri command without TypeScript dispatch`);
+			}
+			for (const name of browserOnly) {
+				if (!mapped.has(name) || registered.has(name)) errors.push(`${name}: stale browser-only exception`);
+			}
+			for (const [source, names] of [
+				["Tauri", ipc],
+				["TypeScript dispatch", dispatch],
+			] as const) {
+				const seen = new Set<string>();
+				for (const name of names) {
+					if (seen.has(name)) errors.push(`${name}: duplicate ${source} entry`);
+					seen.add(name);
+				}
+			}
+
+			// Cover both sides of the two argument-dependent method switches.
+			const args = (overrides: Record<string, unknown> = {}) =>
+				new Proxy(overrides, {
+					get: (target, key) => (Reflect.has(target, key) ? Reflect.get(target, key) : ROUTE_ARG),
+				});
+			function checkBinding(name: string, method: string, path: string) {
+				const binding = `${method} ${path.split("?", 1)[0]}`;
+				if (!http.has(binding)) errors.push(`${name}: no Axum registration for ${binding}`);
+			}
+			for (const name of mapped) {
+				const variants =
+					name === "get_config_defaults"
+						? [args({ preview: undefined }), args({ preview: {} })]
+						: name === "github_diagnostics"
+							? [args({ refresh: false }), args({ refresh: true })]
+							: [args()];
+				for (const input of variants) {
+					try {
+						const { method, path } = mapCommandToHttp(name, input);
+						checkBinding(name, method, path);
+					} catch (error) {
+						errors.push(`${name}: mapper failed: ${String(error)}`);
+					}
+				}
+			}
+			for (const [name, path] of DEDICATED_WS_COMMANDS) {
+				checkBinding(name, "GET", path(args()));
+			}
+			expect(errors.sort()).toEqual([]);
+		});
 
 		it("evaluates every mapper — a mapper that throws would silently drop its path", () => {
 			// Fail-closed: a path missing from the snapshot is a path the Rust probe

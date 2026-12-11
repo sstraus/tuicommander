@@ -336,7 +336,6 @@ pub(crate) fn launch_args_for(
         crate::launch_instructions::args(agent_type, result, config_dir)
     };
     let flag = match agent_type {
-        "claude" => Some("--add-dir"),
         "agy" => Some("--add-dir"),
         "ego" => Some("--read-only-dir"),
         _ => None,
@@ -350,6 +349,9 @@ pub(crate) fn launch_args_for(
         .next()
         .unwrap_or(binary_path);
     let direct_harness = binary_name.strip_suffix(".exe").unwrap_or(binary_name) == agent_type;
+    if agent_type == "claude" && direct_harness {
+        return with_claude_attachment_settings(result, config_dir, attachment_dir);
+    }
     if let Some(flag) = flag.filter(|_| direct_harness) {
         // Ego's run/resume options belong after the subcommand; a root option
         // before it makes the CLI parse the verb as its positional prompt.
@@ -365,6 +367,54 @@ pub(crate) fn launch_args_for(
         );
     }
     result
+}
+
+/// The Claude `--settings` value for a session: TUIC's status hooks when
+/// `hooks`, plus the per-session attachments folder in
+/// `permissions.additionalDirectories`. Claude 2.1.326 and later ask to trust an
+/// `--add-dir` folder at startup and load its CLAUDE.md and commands; a settings
+/// directory grants file access only (3432-19c9). Claude keeps only the last
+/// `--settings` value (2.1.339), so hooks and grant travel in one document.
+pub(crate) fn claude_settings(config_dir: &Path, hooks: bool, attachment_dir: &Path) -> String {
+    let transport = HookTransport::host().filter(|_| hooks);
+    let mut document = transport.map_or_else(
+        || Value::Object(Map::new()),
+        |transport| claude_document(&transport, &config_dir.join("agent-hooks")),
+    );
+    document["permissions"] = serde_json::json!({
+        "additionalDirectories": [attachment_dir.to_string_lossy()],
+    });
+    document.to_string()
+}
+
+/// A managed Claude launch: the hooks file TUIC added becomes one settings
+/// document that also grants the attachments folder. A caller's own
+/// `--settings` or `--bare` owns the settings, so TUIC adds no grant then.
+fn with_claude_attachment_settings(
+    mut args: Vec<String>,
+    config_dir: &Path,
+    attachment_dir: &Path,
+) -> Vec<String> {
+    let hooks = config_dir.join("agent-hooks/claude.json");
+    let hooks = hooks.to_string_lossy();
+    if let Some(index) = args
+        .windows(2)
+        .position(|pair| pair[0] == "--settings" && pair[1] == hooks)
+    {
+        args[index + 1] = claude_settings(config_dir, true, attachment_dir);
+    } else if !args
+        .iter()
+        .any(|arg| arg == "--settings" || arg.starts_with("--settings=") || arg == "--bare")
+    {
+        args.splice(
+            0..0,
+            [
+                "--settings".to_string(),
+                claude_settings(config_dir, false, attachment_dir),
+            ],
+        );
+    }
+    args
 }
 
 /// Workspace trust and the TUICommander MCP server for an ego child that TUIC
@@ -1564,12 +1614,59 @@ mod attachment_grant_tests {
         }
     }
 
-    // Catches: Claude/agy launch without the directory grant, or codex/grok get an unknown flag.
+    // Catches: Claude gets `--add-dir` back, which makes Claude 2.1.326+ stop at a
+    // startup trust dialog and load the folder's CLAUDE.md and commands, or a
+    // settings grant wider than this session's folder (3432-19c9).
+    #[test]
+    fn claude_attachment_grant_is_exactly_the_session_settings_directory() {
+        use serde_json::{Value, json};
+        let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let directory = root.path().join("attachments/pty-granted");
+        let only_grant = json!([directory.to_string_lossy()]);
+        for args in [vec![], vec!["--resume".to_string(), "old".to_string()]] {
+            let args = super::launch_args("claude", "claude", &args, root.path(), &directory);
+            assert!(
+                !args.iter().any(|arg| arg.starts_with("--add-dir")),
+                "{args:?}"
+            );
+            let settings: Vec<&String> = args
+                .windows(2)
+                .filter(|pair| pair[0] == "--settings")
+                .map(|pair| &pair[1])
+                .collect();
+            assert_eq!(settings.len(), 1, "one settings document: {args:?}");
+            let document: Value = serde_json::from_str(settings[0]).expect("inline settings JSON");
+            assert_eq!(document["permissions"]["additionalDirectories"], only_grant);
+        }
+        // Status hooks and the grant share the one document Claude keeps.
+        let document: Value =
+            serde_json::from_str(&super::claude_settings(root.path(), true, &directory)).unwrap();
+        assert_eq!(document["permissions"]["additionalDirectories"], only_grant);
+        assert_eq!(
+            document["hooks"].is_object(),
+            crate::agent_hook::HookTransport::host().is_some()
+        );
+        // A caller's own settings own the launch; TUIC adds nothing to them.
+        let own = super::launch_args(
+            "claude",
+            "claude",
+            &["--settings".into(), "mine.json".into()],
+            root.path(),
+            &directory,
+        );
+        assert!(
+            own.windows(2)
+                .all(|pair| pair[0] != "--settings" || pair[1] == "mine.json")
+                && !own.iter().any(|arg| arg.starts_with("--add-dir")),
+            "{own:?}"
+        );
+    }
+
+    // Catches: agy launches without the directory grant, or codex/grok get an unknown flag.
     #[test]
     fn attachment_launch_grants_only_harnesses_that_need_them() {
         let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
         for (agent, flag) in [
-            ("claude", Some("--add-dir")),
             ("agy", Some("--add-dir")),
             ("codex", None),
             ("grok", None),

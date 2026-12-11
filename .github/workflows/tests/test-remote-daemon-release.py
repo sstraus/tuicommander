@@ -35,11 +35,9 @@ class RemoteDaemonReleaseContracts(unittest.TestCase):
         # Catches: fast Linux builds upload before tauri-action creates the draft.
         source = workflow("release")
         caller = job(source, "remote-daemon")
-        self.assertRegex(caller, r"(?m)^    needs: (?:build|\[build\])$")
+        self.assertIn("needs: draft", caller)
         self.assertIn("uses: ./.github/workflows/remote-daemon.yml", caller)
-        self.assertIn("uses: tauri-apps/tauri-action@v0", job(source, "build"))
-        self.assertIn("releaseDraft: true", job(source, "build"))
-        self.assertIn("needs: [build, remote-daemon]", job(source, "finalize-release"))
+        self.assertIn("needs: [draft, build, remote-daemon]", job(source, "finalize-draft"))
 
     def test_nightly_upload_still_waits_for_release_cleanup(self):
         # Catches: shared daemon workflow changes break nightly release ordering.

@@ -6,7 +6,7 @@ import { type AgentInput, buildAgentsOverview } from "../../components/Sidebar/a
 vi.mock("../../i18n", () => ({ t: (_key: string, fallback: string) => fallback }));
 vi.mock("../../hooks/useWaitingItems", () => ({ revealWaitingItem: vi.fn() }));
 vi.mock("../../stores/githubPanelOpeners", () => ({ githubPanelOpeners: {} }));
-vi.mock("../../stores/needsYou", () => ({ waitingAge: () => "" }));
+vi.mock("../../utils/waitingAge", () => ({ waitingAge: () => "" }));
 vi.mock("../../stores/terminals", () => ({ terminalsStore: { state: { activeId: null } } }));
 vi.mock("../../stores/workflowApprovals", () => ({ workflowApprovals: {} }));
 vi.mock("../../stores/workflowsUi", () => ({ workflowsUi: {} }));
@@ -27,7 +27,7 @@ vi.mock("../../stores/repositories", () => ({
 }));
 vi.mock("../../stores/agentsSection", () => ({
 	agentsSection: {
-		overview: () => buildAgentsOverview(inputs, [], [], 1000),
+		overview: () => buildAgentsOverview(inputs, [], [], 1000, () => undefined),
 		now: () => 1000,
 		revealTick: () => 0,
 		collapsed: () => false,
@@ -42,8 +42,6 @@ const inputs: AgentInput[] = ["/repo", "/worktree", "/group", "/plain", null].ma
 	repoPath,
 	repoName: `repo-${index}`,
 	branch: "main",
-	identities: [],
-	parentSession: null,
 	activity: "busy",
 	intent: null,
 	lastActivityAt: null,

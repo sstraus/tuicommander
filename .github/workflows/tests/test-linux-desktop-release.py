@@ -7,6 +7,9 @@ import tempfile
 from contextlib import redirect_stdout
 import io
 import copy
+import os
+import subprocess
+import textwrap
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -14,16 +17,16 @@ ROOT = Path(__file__).resolve().parents[3]
 class LinuxDesktopRelease(unittest.TestCase):
     def test_arm64_uses_native_runner_and_native_vulkan_tools(self):
         # Catches: Ubuntu 22.04 apt failure or the SDK action's x64 glslc on ARM64.
-        for name in ("release", "nightly"):
+        for name in ("desktop-packages",):
             with self.subTest(workflow=name):
                 source = (ROOT / f".github/workflows/{name}.yml").read_text()
                 self.assertIn("platform: ubuntu-22.04-arm\n            args: '--features vulkan'\n            label: Linux-ARM64", source)
-                self.assertIn("if: startsWith(matrix.platform, 'ubuntu-')", source)
+                self.assertIn("if: ${{ steps.reuse.outputs.restored != 'true' && (startsWith(matrix.platform, 'ubuntu-')) }}", source)
                 dependencies = source.split("- name: Install Linux dependencies", 1)[1].split("\n      - name:", 1)[0]
                 self.assertIn("libvulkan-dev rpm", dependencies)
                 self.assertNotIn(" glslc ", dependencies)
                 native = source.split("- name: Configure native ARM64 Vulkan tools", 1)[1].split("\n      - name:", 1)[0]
-                self.assertIn("if: matrix.label == 'Linux-ARM64'", native)
+                self.assertIn("if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.label == 'Linux-ARM64') }}", native)
                 self.assertIn("bash scripts/build-linux-arm64-glslc.sh", native)
                 self.assertIn("cmake ninja-build python-is-python3", native)
                 self.assertIn('echo "$RUNNER_TEMP/glslc/bin" >> "$GITHUB_PATH"', native)
@@ -33,21 +36,21 @@ class LinuxDesktopRelease(unittest.TestCase):
 
     def test_native_payload_gate_covers_both_linux_architectures(self):
         # Catches: an ARM build reaches publication without ELF/package checks.
-        for name in ("release", "nightly"):
+        for name in ("desktop-packages",):
             with self.subTest(workflow=name):
                 source = (ROOT / f".github/workflows/{name}.yml").read_text()
-                gate = source.split("- name: Verify native Linux desktop packages and publish checksums", 1)[1].split("\n      - ", 1)[0]
-                self.assertIn("if: startsWith(matrix.label, 'Linux-')", gate)
+                gate = source.split("- name: Verify native Linux desktop packages and write checksums", 1)[1].split("\n      - ", 1)[0]
+                self.assertIn("if: ${{ steps.reuse.outputs.restored != 'true' && (startsWith(matrix.label, 'Linux-')) }}", gate)
                 self.assertIn("bash scripts/check-linux-desktop-packages.sh", gate)
-                self.assertIn("SHA256SUMS-${{ matrix.label }}.txt", gate)
-                self.assertIn("if: matrix.label == 'Linux-x64' || matrix.label == 'Windows-x64'", source)
+                self.assertIn("SHA256SUMS-${{ matrix.label }}.txt", source)
+                self.assertIn("if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.label == 'Linux-x64' || matrix.label == 'Windows-x64') }}", source)
                 self.assertIn("label: macOS-ARM", source)
                 self.assertIn("label: Windows-x64", source)
                 self.assertIn("label: Linux-x64", source)
 
     def test_linux_dependencies_supply_rpm_extractor(self):
         # Catches: bsdtar works locally but is missing on a release/nightly runner.
-        for name in ("release", "nightly"):
+        for name in ("desktop-packages",):
             with self.subTest(workflow=name):
                 source = (ROOT / f".github/workflows/{name}.yml").read_text()
                 dependencies = source.split("- name: Install Linux dependencies", 1)[1].split("\n      - name:", 1)[0]
@@ -79,6 +82,63 @@ class LinuxDesktopRelease(unittest.TestCase):
             with self.subTest(check=check):
                 self.assertIn(check, source)
         self.assertNotRegex(source, r'\|\||\bset\s+\+')
+
+
+class CandidatePackageStaging(unittest.TestCase):
+    def test_artifact_lines_stage_exact_payloads_and_preserve_missing_file_errors(self):
+        # Catches: native jq CRLF output makes cp look for a filename ending in CR.
+        source = (ROOT / ".github/workflows/desktop-packages.yml").read_text()
+        step = source.split("- name: Stage newly built candidate packages", 1)[1].split("\n      - ", 1)[0]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        # Exercise the workflow's shell, real jq parsing and real filesystem copies.
+        crlf_jq = "jq() { command jq \"$@\" | awk '{printf \"%s\\r\\n\", $0}'; }\n"
+        for platform, crlf, missing in (
+            ("Windows-x64", True, False),
+            ("macOS-ARM", False, False),
+            ("Linux-x64", False, False),
+            ("Windows-x64", True, True),
+        ):
+            with self.subTest(platform=platform, crlf=crlf, missing=missing), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                package = root / ("TUICommander.app.tar.gz" if platform == "macOS-ARM" else "TUICommander setup.exe")
+                package.write_bytes(b"package bytes")
+                Path(str(package) + ".sig").write_bytes(b"signature bytes")
+                unsigned = root / "second package.zip"
+                unsigned.write_bytes(b"unsigned bytes")
+                artifacts = [str(package), str(unsigned)]
+                if missing:
+                    artifacts.append(str(root / "missing.exe"))
+                checksum = root / f"src-tauri/target/release/bundle/SHA256SUMS-{platform}.txt"
+                if platform.startswith("Linux-"):
+                    checksum.parent.mkdir(parents=True)
+                    checksum.write_bytes(b"checksum bytes")
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", (crlf_jq if crlf else "") + script],
+                    cwd=root, env={**os.environ, "RUNNER_TEMP": tmp, "PLATFORM": platform,
+                                   "ARTIFACT_PATHS": json.dumps(artifacts)},
+                    capture_output=True, text=True, timeout=10,
+                )
+                if missing:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("missing.exe", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    name = "TUICommander_aarch64.app.tar.gz" if platform == "macOS-ARM" else package.name
+                    expected = {name: b"package bytes", name + ".sig": b"signature bytes",
+                                unsigned.name: b"unsigned bytes"}
+                    if platform.startswith("Linux-"):
+                        expected[checksum.name] = b"checksum bytes"
+                    staged = {path.name: path.read_bytes() for path in (root / "candidate-assets").iterdir()}
+                    self.assertEqual(staged, expected)
+                    self.assertEqual(result.stderr, "")
+
+    def test_compile_job_cap_is_local_to_linux_tests(self):
+        # Catches: the exit-143 mitigation leaks to packaging or misses the Tests command.
+        source = (ROOT / ".github/workflows/ci.yml").read_text()
+        linux = source.split("\n  rust:\n", 1)[1].split("\n  check-remote:\n", 1)[0]
+        tests = linux.split("- name: Tests\n", 1)[1].split("\n      - name:", 1)[0]
+        self.assertIn('CARGO_BUILD_JOBS: "1"', tests)
+        self.assertEqual(source.count("CARGO_BUILD_JOBS:"), 1)
 
 
 class LinuxUpdaterSelection(unittest.TestCase):

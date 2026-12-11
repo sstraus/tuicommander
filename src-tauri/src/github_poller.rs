@@ -270,7 +270,12 @@ async fn poll_loop(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        let subscription_paths = if visible { &client_paths[..] } else { &[] };
+        let pr_event_streams = state.config.read().github_pr_event_streams;
+        let subscription_paths = if visible && pr_event_streams {
+            &client_paths[..]
+        } else {
+            &[]
+        };
         let repos = ps
             .resolved_repos
             .iter()
@@ -291,6 +296,10 @@ async fn poll_loop(
         tokio::select! {
             _ = stop.notified() => break,
             Some(event_paths) = event_rx.recv() => {
+                // A worker can have queued a hint just before opt-out.
+                if !state.config.read().github_pr_event_streams {
+                    continue;
+                }
                 for path in event_paths {
                     if paths.contains(&path) && !pending_poll_paths.contains(&path) {
                         pending_poll_paths.push(path);
@@ -341,7 +350,8 @@ async fn poll_loop(
                 {
                     let snapshots = state.github.last_good.read();
                     batch_paths.retain(|path| {
-                        let covered = ps.fail_count == 0 && !pr_hide_drafts && snapshots.prs.get(path)
+                        let covered = state.config.read().github_pr_event_streams
+                            && ps.fail_count == 0 && !pr_hide_drafts && snapshots.prs.get(path)
                             .is_some_and(|prs| streams.covered(path, prs));
                         pending_poll_paths.contains(path) || crate::github::event_subscriptions::reconciliation_due(
                             covered, last_reconciled.get(path).map(Instant::elapsed))
@@ -1454,9 +1464,8 @@ mod tests {
             head_ref_oid: "head".into(),
             created_at: String::new(),
             updated_at: String::new(),
-            merge_state_label: None,
+            merge_readiness: None,
             conflict_state: crate::github::ConflictState::Clear,
-            review_state_label: None,
             merge_commit_allowed: true,
             squash_merge_allowed: true,
             rebase_merge_allowed: true,

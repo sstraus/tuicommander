@@ -242,6 +242,7 @@ Hold to record, release to transcribe and inject text into active terminal.
 | Close Other Tabs | — |
 | Close Tabs to the Right | — |
 | Copy Path | — (diff/editor/markdown file tabs) |
+| Reveal in File Manager | — (diff/editor/markdown file tabs, desktop app) |
 | Rename Tab | (double-click tab name) |
 | Detach to Window | — |
 
@@ -259,7 +260,7 @@ While a context menu is open, pressing a menu item's shortcut chord (modifier + 
 | Middle-click | Tab | Close tab |
 | Drag | Tab | Reorder tabs |
 | Drag | Sidebar right edge | Resize sidebar (300-500px); sidebar text grows 1px at 350, 400 and 450px |
-| Click | PR badge / CI ring | Open PR detail popover |
+| Click | PR badge / CI ring | Open the git panel PR tab |
 | Click | Status bar CWD path | Copy path to clipboard |
 | Click | Status bar panel buttons | Toggle Git/MD/FB/Ideas panels |
 | Drag | Panel left edge | Resize right-side panel (200-800px) |
@@ -351,4 +352,4 @@ Hold `Cmd` alone (`Ctrl` on Windows/Linux) for 450 ms to show shortcut badges on
 
 A connected frontend publishes its registered plugin command IDs for the shared settings owner. Explicit keybinding-choice refresh includes those IDs and built-in actions. Unloading removes the plugin IDs from later refreshes. Before any frontend publication, plugin choices report unavailable rather than an empty successful list. Publication does not change shortcut overrides.
 
-PR comments are also reachable without a shortcut: use **Comments and review threads** in the sidebar PR popover, its unresolved-threads count, or a PR notification. Each route opens that PR in Tasks; an unavailable provider falls back to GitHub.
+PR comments are also reachable without a shortcut: use **Comments and review threads** in the git panel PR tab, its unresolved-threads count, or a PR notification. Each route opens that PR in Tasks; an unavailable provider falls back to GitHub.

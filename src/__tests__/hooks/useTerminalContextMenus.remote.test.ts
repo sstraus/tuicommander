@@ -2,7 +2,7 @@ import { createRoot } from "solid-js";
 import { afterEach, expect, it, vi } from "vitest";
 import { useAgentDetection } from "../../hooks/useAgentDetection";
 import { useTerminalContextMenus } from "../../hooks/useTerminalContextMenus";
-import { invalidateAgentConfigs } from "../../stores/agentConfigs";
+import { agentConfigsStore, invalidateAgentConfigs } from "../../stores/agentConfigs";
 import { setRemoteBaseUrlLookup, setRepoConnectionLookup } from "../../transportRuntime";
 import { mockInvoke } from "../mocks/tauri";
 
@@ -15,12 +15,16 @@ afterEach(() => {
 	setRepoConnectionLookup(() => undefined);
 	mockInvoke.mockReset().mockResolvedValue(undefined);
 	vi.unstubAllGlobals();
+	vi.restoreAllMocks();
 });
 
-it("lists remote-only agents with remote profiles, never desktop agents after a failed remote probe", async () => {
+it("lists remote profiles and omits missing agents, never desktop profiles after a failed remote probe", async () => {
 	setRepoConnectionLookup((path) => (path === "/remote/repo" ? connectionId : undefined));
 	setRemoteBaseUrlLookup((id) => (id === connectionId ? host : undefined));
 	mockInvoke.mockResolvedValue({ claude: { path: "/opt/homebrew/bin/claude", version: null } });
+	vi.spyOn(agentConfigsStore, "getRunConfigs").mockReturnValue([
+		{ name: "Desktop only", command: "desktop-agent", args: [], env: {}, is_default: true },
+	]);
 	let reachable = true;
 	let pendingProbe: Promise<Response> | undefined;
 	const fetchRemote = vi.fn(async (input: string) => {
@@ -50,6 +54,7 @@ it("lists remote-only agents with remote profiles, never desktop agents after a 
 			const agentDetection = useAgentDetection();
 			const launch = vi.fn();
 			const menus = useTerminalContextMenus({
+				contextMenuVisible: () => false,
 				agentDetection,
 				gitOps: { handleAddTerminalToWorkspace: launch },
 			} as unknown as Parameters<typeof useTerminalContextMenus>[0]);
@@ -57,20 +62,25 @@ it("lists remote-only agents with remote profiles, never desktop agents after a 
 			const labels = async (path: string) =>
 				(await menus.buildNewTabAgentMenuItems(path, "main")).map((item) => item.label);
 
-			expect(await labels("/remote/repo")).toEqual(["Codex CLI Server default", "Codex CLI Review"]);
 			const stale = await menus.buildNewTabAgentMenuItems("/remote/repo", "main");
+			expect(stale.map((item) => item.label)).toEqual(["Codex CLI Server default", "Codex CLI Review"]);
+			expect(stale.find((item) => item.agentType === "claude")).toBeUndefined();
+			expect(stale.some((item) => item.configName === "Desktop only")).toBe(false);
+			const staleLaunch = stale.find((item) => item.agentType === "codex" && item.configName === "Review")!;
 			const delayed = Promise.withResolvers<Response>();
 			pendingProbe = delayed.promise;
 			const pending = labels("/remote/repo");
 			invalidateAgentConfigs(connectionId); // Connection lifecycle drops its store even if the URL stays the same.
 			delayed.resolve(Response.json({ codex: { path: "/usr/bin/codex", version: null } }));
 			expect(await pending).toEqual([]);
-			await stale[0].action();
+			await staleLaunch.action();
 			expect(launch).not.toHaveBeenCalled();
 			pendingProbe = undefined;
 			reachable = false;
 			expect(await labels("/remote/repo")).toEqual([]);
-			expect(await labels("/local/repo")).toEqual(["Claude Code"]);
+			const local = await menus.buildNewTabAgentMenuItems("/local/repo", "main");
+			expect(local.filter((item) => !item.disabled).map((item) => item.label)).toEqual(["Claude Code"]);
+			expect(local.find((item) => item.agentType === "codex")).toBeUndefined();
 		} finally {
 			dispose();
 		}

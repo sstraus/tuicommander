@@ -59,6 +59,28 @@ pub(super) fn fixture_with_concurrency(
     NeutralExecution,
     i64,
 ) {
+    fixture_with_limits(
+        NeutralLimits {
+            max_activations,
+            max_concurrency: concurrency,
+            max_duration_ms: 60_000,
+            effect_quotas: Default::default(),
+        },
+        unknown_first,
+        change,
+    )
+}
+
+pub(super) fn fixture_with_limits(
+    limits: NeutralLimits,
+    unknown_first: bool,
+    change: impl FnOnce(&mut NeutralDefinition, &mut WorkflowCatalog, &WorkflowStore),
+) -> (
+    tempfile::TempDir,
+    std::sync::Arc<RuntimeOwner>,
+    NeutralExecution,
+    i64,
+) {
     let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let workflows = WorkflowStore::open_at(&dir.path().join("definitions.sqlite3")).unwrap();
     let descriptor = DescriptorId {
@@ -249,8 +271,18 @@ pub(super) fn fixture_with_concurrency(
             .iter()
             .map(|instance| catalog.get(&instance.descriptor).unwrap().handler.clone()),
     );
+    // A worker used only in child publications is absent from the root instances.
+    if limits
+        .effect_quotas
+        .contains_key(super::native_worker::HANDLER)
+    {
+        handlers.insert(HandlerRef {
+            name: super::native_worker::HANDLER.into(),
+            version: 1,
+        });
+    }
     let publication = workflows
-        .save_neutral_publication("/project", "execution", 0, definition, &catalog, &handlers)
+        .publish_test_workflow("/project", "execution", 0, definition, &catalog, &handlers)
         .unwrap();
     let request = NeutralStartRequest {
         publication: PublicationRef {
@@ -261,11 +293,7 @@ pub(super) fn fixture_with_concurrency(
         request_id: "start".into(),
         inputs: BTreeMap::from([("initial".into(), json!(6))]),
         subject: None,
-        limits: NeutralLimits {
-            max_activations,
-            max_concurrency: concurrency,
-            max_duration_ms: 60_000,
-        },
+        limits,
     };
     let owner = RuntimeOwner::acquire(&dir.path().join("runs.sqlite3")).unwrap();
     let run = owner
@@ -285,6 +313,64 @@ pub(super) fn step(
     owner
         .neutral_command_at(&run.run.id, id, run.sequence, Command::Step, at)
         .unwrap()
+}
+
+// Catches: an optional output from an untaken branch failing the end node,
+// or a required output from that branch being silently omitted.
+#[test]
+fn skipped_activity_output_respects_requiredness() {
+    for required in [false, true] {
+        let (_dir, owner, mut run, at) = fixture_with(20, true, |definition, _, _| {
+            definition.conditions.insert(
+                "is-seven".into(),
+                Condition::Compare {
+                    comparison: Comparison::Equal,
+                    left: DataSource::Constant { value: json!(1) },
+                    right: DataSource::Constant { value: json!(2) },
+                },
+            );
+            definition.outputs.fields.insert(
+                "result".into(),
+                FieldSchema {
+                    value_type: ValueType::Integer,
+                    required,
+                    default: None,
+                },
+            );
+            definition.output_bindings.insert(
+                "result".into(),
+                DataSource::ActivityOutput {
+                    activity: 0,
+                    field: "next".into(),
+                },
+            );
+        });
+        run = step(&owner, &run, "branch-start", at);
+        run = step(&owner, &run, "branch-condition", at + 1);
+        assert_eq!(run.node, "reject");
+        let result = owner.neutral_command_at(
+            &run.run.id,
+            "branch-end",
+            run.sequence,
+            Command::Step,
+            at + 2,
+        );
+        if required {
+            let finished = result.unwrap();
+            assert!(
+                matches!(finished.status, NeutralStatus::Failed { diagnostic } if diagnostic.contains("binding.result"))
+            );
+        } else {
+            let finished = result.unwrap();
+            assert_eq!(
+                finished.status,
+                NeutralStatus::Completed {
+                    outcome: "reject".into()
+                }
+            );
+            assert!(finished.outputs.unwrap().values.is_empty());
+        }
+    }
 }
 
 // Catches: replay repinning definitions, restarting the wait, losing mapped
@@ -572,4 +658,251 @@ fn neutral_execution_serializes_decisions_and_rejects_corrupt_history() {
             .unwrap_err()
             .contains("decision")
     );
+}
+
+// Catches a public inspection incorrectly trusting a warm tail for a corrupt older event.
+#[test]
+fn public_inspection_audits_old_event_even_with_warm_projection() {
+    let (_dir, owner, run, at) = fixture(20, false);
+    let run = step(&owner, &run, "route-start", at);
+    let id = &run.run.id;
+    owner
+        .store
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE neutral_workflow_events SET event_json='{}' WHERE run_id=?1 AND sequence=1",
+            [id],
+        )
+        .unwrap();
+    assert_eq!(
+        owner.store.current_neutral_execution(id).unwrap().sequence,
+        run.sequence
+    );
+    assert!(
+        owner
+            .store
+            .neutral_inspection_view(id, run.sequence, 1)
+            .is_err()
+    );
+}
+
+// Catches: replay re-running a changed route rule, dropping old decode support,
+// or accepting damaged hashes, sequences, command families or missing edges.
+#[test]
+fn replay_applies_prior_route_rule_and_continues_with_integrity_checks() {
+    use super::neutral::{NeutralEvent, NeutralEventKind};
+    use super::neutral_execution::NeutralDecision;
+    let (_dir, owner, run, at) = fixture(20, false);
+    let run = step(&owner, &run, "enter", at);
+    let run = step(&owner, &run, "prepare", at + 1);
+    let run = owner
+        .neutral_command_at(
+            &run.run.id,
+            "result",
+            run.sequence,
+            Command::Complete {
+                fence: run.attempt.as_ref().unwrap().fence.clone(),
+                outcome: "ok".into(),
+                outputs: BTreeMap::from([("next".into(), json!(7))]),
+            },
+            at + 2,
+        )
+        .unwrap();
+    let before = step(&owner, &run, "route-result", at + 3);
+    assert!(
+        matches!(before.decide(&Command::Step, at + 4).unwrap(), Some(NeutralDecision::Route { outcome, .. }) if outcome == "true")
+    );
+    // The v1 event fixture represents the earlier route rule choosing false.
+    // Only its timestamp is bound to this run's start; its decision is untouched.
+    let mut retained: NeutralEvent =
+        serde_json::from_str(include_str!("fixtures/route-rule-v1.json")).unwrap();
+    retained.at_ms = at + 4;
+    assert_eq!(retained.sequence, before.sequence + 1);
+    let conn = owner.store.connect().unwrap();
+    let save = |event: &NeutralEvent| {
+        conn.execute("INSERT OR REPLACE INTO neutral_workflow_events(run_id,sequence,command_id,event_json,sha256) VALUES (?1,?2,?3,?4,?5)",
+            rusqlite::params![run.run.id, event.sequence, event.command_id, serde_json::to_string(event).unwrap(), content_digest(event).unwrap()]).unwrap();
+    };
+    save(&retained);
+    let (recovered, events) = owner.store.neutral_inspection(&run.run.id, 0, 100).unwrap();
+    assert_eq!(recovered.node, "reject");
+    assert_eq!(events.last(), Some(&retained));
+    let finished = step(&owner, &recovered, "continue-after-upgrade", at + 5);
+    assert_eq!(
+        finished.status,
+        NeutralStatus::Completed {
+            outcome: "reject".into()
+        }
+    );
+    assert_eq!(
+        owner.store.neutral_execution(&run.run.id).unwrap(),
+        finished
+    );
+
+    conn.execute(
+        "UPDATE neutral_workflow_events SET sha256='damaged' WHERE run_id=?1 AND sequence=6",
+        [&run.run.id],
+    )
+    .unwrap();
+    assert!(
+        owner
+            .store
+            .neutral_execution(&run.run.id)
+            .unwrap_err()
+            .contains("content mismatch")
+    );
+    save(&retained);
+    let mut invalid = retained.clone();
+    invalid.command_hash = "damaged".into();
+    save(&invalid);
+    assert!(
+        owner
+            .store
+            .neutral_execution(&run.run.id)
+            .unwrap_err()
+            .contains("decision or sequence mismatch")
+    );
+    save(&retained);
+    let mut invalid = retained.clone();
+    if let NeutralEventKind::Execution { decision, .. } = &mut invalid.kind {
+        **decision = NeutralDecision::Cancel;
+    }
+    save(&invalid);
+    assert!(
+        owner
+            .store
+            .neutral_execution(&run.run.id)
+            .unwrap_err()
+            .contains("decision or sequence mismatch")
+    );
+    if let NeutralEventKind::Execution { decision, .. } = &mut invalid.kind {
+        **decision = NeutralDecision::Route {
+            outcome: "missing-edge".into(),
+            provenance: BTreeSet::new(),
+        };
+    }
+    save(&invalid);
+    assert!(
+        owner
+            .store
+            .neutral_execution(&run.run.id)
+            .unwrap_err()
+            .contains("edge unavailable")
+    );
+    save(&retained);
+    conn.execute(
+        "UPDATE neutral_workflow_events SET sequence=99 WHERE run_id=?1 AND sequence=6",
+        [&run.run.id],
+    )
+    .unwrap();
+    assert!(owner.store.neutral_execution(&run.run.id).is_err());
+}
+
+// Catches: post-deadline reconciliation capped by the elapsed run deadline. The
+// observer times out at 0 ms and records Uncertain instead of the reconciler's
+// settled result, so an expired run never releases its effect or workspace.
+#[tokio::test]
+async fn reconcile_after_the_run_deadline_records_the_adapter_result() {
+    use super::neutral_effects::{
+        EffectCommand, EffectObservation, EffectOutcome, EffectPreparation, NeutralEffect,
+    };
+    use super::neutral_execution::NeutralResult;
+    let (_dir, owner, run, _) = fixture_with_limits(
+        NeutralLimits {
+            max_activations: 20,
+            max_concurrency: 1,
+            max_duration_ms: 100,
+            effect_quotas: Default::default(),
+        },
+        false,
+        |_, _, _| {},
+    );
+    let at = run.deadline_ms - 100;
+    let run = step(&owner, &run, "enter", at);
+    let run = step(&owner, &run, "activation", at);
+    let (_, attempt) = run.pending_invocations()[0];
+    let effect = NeutralEffect::prepare(
+        super::neutral_runtime::NeutralInvocation {
+            fence: attempt.fence.clone(),
+            publication: run.publication.clone(),
+            descriptor: run.descriptor(0).unwrap().clone(),
+            instance: run.publication.definition.instances[0].clone(),
+            inputs: attempt.inputs.clone(),
+            subject: attempt.subject.clone(),
+        },
+        EffectPreparation {
+            mutation: false,
+            resources: Default::default(),
+            approval: None,
+            model_tools: None,
+            hold_resources_for_run: false,
+        },
+    )
+    .unwrap();
+    let key = effect.key.clone();
+    let run = owner
+        .neutral_command_at(
+            &run.run.id,
+            "prepare",
+            run.sequence,
+            Command::Effect {
+                command: EffectCommand::Prepare {
+                    effect: Box::new(effect),
+                },
+            },
+            at,
+        )
+        .unwrap();
+    let run = owner
+        .neutral_command_at(
+            &run.run.id,
+            "dispatch",
+            run.sequence,
+            Command::Effect {
+                command: EffectCommand::Dispatch { key: key.clone() },
+            },
+            at,
+        )
+        .unwrap();
+    let expired = owner
+        .neutral_command_at(
+            &run.run.id,
+            "expire",
+            run.sequence,
+            Command::Step,
+            run.deadline_ms,
+        )
+        .unwrap();
+    assert_eq!(expired.status, NeutralStatus::Expired);
+    while super::store::now_ms() <= expired.deadline_ms {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let effect = expired.effect(&key).unwrap().clone();
+    let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    owner.observe_neutral_future(
+        expired.run.id.clone(),
+        &effect,
+        format!("reconcile:{}:{}", effect.reruns, key.digest),
+        Box::pin(async {
+            // A reconciler that needs one network round trip.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Ok(EffectObservation {
+                stopped: true,
+                outcome: EffectOutcome::Completed {
+                    result: NeutralResult::Completed {
+                        outcome: "ok".into(),
+                        outputs: BTreeMap::from([("next".into(), json!(7))]),
+                    },
+                },
+            })
+        }),
+        notify.clone(),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), notify.notified())
+        .await
+        .unwrap();
+    let retained = owner.store.neutral_execution(&expired.run.id).unwrap();
+    let effect = retained.effect(&key).unwrap();
+    assert!(effect.settled(), "{:?}", effect.observation);
 }

@@ -185,3 +185,123 @@ fn unavailable_source_is_pruned_after_seven_days_unless_it_has_pending_work() {
     prune(&projects);
     assert_eq!(rows(), 0, "not pruned at 8 days with nothing pending");
 }
+
+// Catches a failed mapping being acknowledged project-wide, a baseline error
+// starving another binding, and manual PR starts bypassing the poll receipt.
+#[test]
+fn binding_failures_retry_and_manual_heads_share_the_trigger_receipt() {
+    let f = fixture();
+    let a = f.enable(f.draft.clone(), 0);
+    let mut b = f.draft.clone();
+    b.id = "binding-b".into();
+    f.enable(b, 0);
+    let conn = f.workflows.connect().unwrap();
+    let original: String = conn
+        .query_row(
+            "SELECT document FROM neutral_trigger_bindings WHERE id=?1",
+            [&a.draft.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    conn.execute("UPDATE neutral_trigger_bindings SET document=json_set(document,'$.draft.publication.id','missing') WHERE id=?1", [&a.draft.id]).unwrap();
+    tick(&f, "/project", &[1347]);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM neutral_trigger_intents WHERE binding_id='binding-b' AND run_id IS NOT NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM neutral_trigger_intents WHERE binding_id='binding-a' AND run_id IS NOT NULL"
+        ),
+        0
+    );
+    assert_eq!(
+        f.owner
+            .store
+            .trigger_mapping_waits("/project")
+            .unwrap()
+            .len(),
+        1
+    );
+    // The source may advance and replace its current-generation events while a
+    // binding is unavailable. Retry must use the per-binding retained event.
+    f.owner
+        .store
+        .trigger_connection()
+        .unwrap()
+        .execute(
+            "UPDATE neutral_github_sources SET document=json_set(document,'$.events',json('[]'))",
+            [],
+        )
+        .unwrap();
+    conn.execute(
+        "UPDATE neutral_trigger_bindings SET document=?2 WHERE id=?1",
+        rusqlite::params![a.draft.id, original],
+    )
+    .unwrap();
+    tick(&f, "/project", &[1347]);
+    tick(&f, "/project", &[1347]);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM neutral_trigger_intents WHERE run_id IS NOT NULL"
+        ),
+        2
+    );
+
+    let f = fixture();
+    let a = f.enable_without_baseline(f.draft.clone(), 0);
+    let mut b = f.draft.clone();
+    b.id = "binding-b".into();
+    let b = f.enable_without_baseline(b, 0);
+    f.workflows.connect().unwrap().execute("UPDATE neutral_trigger_bindings SET document=json_set(document,'$.draft.publication.id','missing') WHERE id=?1", [&a.draft.id]).unwrap();
+    tick(&f, "/project", &[1347]);
+    assert!(
+        !f.owner
+            .store
+            .trigger_baseline_ready("/project", &a.draft.id, a.revision)
+            .unwrap()
+    );
+    assert!(
+        f.owner
+            .store
+            .trigger_baseline_ready("/project", &b.draft.id, b.revision)
+            .unwrap()
+    );
+
+    let f = fixture();
+    let mut draft = f.draft.clone();
+    draft.kind = "pull_request".into();
+    let binding = f.enable(draft, 0);
+    let event = pr_event("1", 'a');
+    let admitted = f.admit(event.clone());
+    let mut manual = event;
+    manual.generation = "manual".into();
+    manual.event = "manual".into();
+    let request = super::neutral_triggers::trigger_request(
+        &f.workflows,
+        &f.catalog,
+        &f.handlers,
+        "/project",
+        &binding,
+        &manual,
+    )
+    .unwrap();
+    let receipt = f
+        .owner
+        .store
+        .reserve_trigger("/project", &binding.draft.id, manual, request, "")
+        .unwrap();
+    assert_eq!(receipt.admission.run_id, admitted[0].run_id);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM neutral_trigger_intents WHERE run_id IS NOT NULL"
+        ),
+        1
+    );
+}

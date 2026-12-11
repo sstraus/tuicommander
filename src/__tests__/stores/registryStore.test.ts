@@ -15,10 +15,6 @@ describe("registryStore", () => {
 		vi.useFakeTimers();
 		mockInvoke.mockReset().mockResolvedValue([]);
 
-		vi.doMock("@tauri-apps/api/core", () => ({
-			invoke: mockInvoke,
-		}));
-
 		// registryStore uses ../invoke which routes through @tauri-apps/api/core in Tauri mode
 		// setup.ts sets __TAURI_INTERNALS__ so isTauri() returns true
 		store = (await import("../../stores/registryStore")).registryStore;

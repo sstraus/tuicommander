@@ -34,6 +34,7 @@ const basePr: BranchPrStatus = {
 	mergeable: "MERGEABLE",
 	conflict_state: "clear" as const,
 	merge_state_status: "CLEAN",
+	merge_readiness: "ready",
 	review_decision: "APPROVED",
 	viewer_did_approve: false,
 	labels: [],
@@ -43,8 +44,6 @@ const basePr: BranchPrStatus = {
 	head_ref_oid: "abc1234567890",
 	created_at: new Date(Date.now() - 86400000).toISOString(),
 	updated_at: new Date().toISOString(),
-	merge_state_label: { label: "Ready to merge", css_class: "clean" },
-	review_state_label: { label: "Approved", css_class: "approved" },
 	merge_commit_allowed: true,
 	squash_merge_allowed: true,
 	rebase_merge_allowed: true,
@@ -52,54 +51,9 @@ const basePr: BranchPrStatus = {
 	unresolved_threads_truncated: false,
 };
 
-/** Derive merge_state_label from mergeable/merge_state_status when not explicitly set.
- *  CSS classes match Rust classify_merge_state() output. */
-function deriveMergeLabel(pr: BranchPrStatus): { label: string; css_class: string } {
-	if (pr.mergeable === "CONFLICTING") return { label: "Conflicts", css_class: "conflicting" };
-	switch (pr.merge_state_status) {
-		case "CLEAN":
-			return { label: "Ready to merge", css_class: "clean" };
-		case "BEHIND":
-			return { label: "Behind base", css_class: "behind" };
-		case "BLOCKED":
-			return { label: "Blocked", css_class: "blocked" };
-		case "UNSTABLE":
-			return { label: "Unstable", css_class: "blocked" };
-		case "DIRTY":
-			return { label: "Conflicts", css_class: "conflicting" };
-		case "DRAFT":
-			return { label: "Draft", css_class: "behind" };
-		default:
-			return { label: "Ready to merge", css_class: "clean" };
-	}
-}
-
-/** Derive review_state_label from review_decision when not explicitly set.
- *  CSS classes match Rust classify_review_state() output. */
-function deriveReviewLabel(pr: BranchPrStatus): { label: string; css_class: string } {
-	switch (pr.review_decision) {
-		case "APPROVED":
-			return { label: "Approved", css_class: "approved" };
-		case "CHANGES_REQUESTED":
-			return { label: "Changes requested", css_class: "changes-requested" };
-		case "REVIEW_REQUIRED":
-			return { label: "Review required", css_class: "review-required" };
-		default:
-			return { label: "Approved", css_class: "approved" };
-	}
-}
-
-/** Merge a partial override with base PR defaults, using the given branch name.
- *  Auto-derives merge/review labels from state fields when not explicitly set. */
+/** Merge a partial override with base PR defaults, using the given branch name. */
 export function buildPrStatus(branch: string, override?: PrOverride): BranchPrStatus {
 	const merged = { ...basePr, branch, ...override };
-	// Auto-derive labels unless explicitly overridden
-	if (!override?.merge_state_label) {
-		merged.merge_state_label = deriveMergeLabel(merged);
-	}
-	if (!override?.review_state_label) {
-		merged.review_state_label = deriveReviewLabel(merged);
-	}
 	return merged;
 }
 
@@ -121,6 +75,7 @@ export const PRESETS: Record<string, Preset> = {
 			mergeable: "MERGEABLE",
 			conflict_state: "clear" as const,
 			merge_state_status: "CLEAN",
+			merge_readiness: "ready",
 			review_decision: "APPROVED",
 			checks: { passed: 5, failed: 0, pending: 0, total: 5 },
 		},
@@ -133,6 +88,7 @@ export const PRESETS: Record<string, Preset> = {
 			mergeable: "CONFLICTING",
 			conflict_state: "conflicting" as const,
 			merge_state_status: "DIRTY",
+			merge_readiness: "conflicts",
 			review_decision: "CHANGES_REQUESTED",
 			checks: { passed: 3, failed: 1, pending: 0, total: 4 },
 			check_details: [
@@ -152,6 +108,7 @@ export const PRESETS: Record<string, Preset> = {
 			mergeable: "UNKNOWN",
 			conflict_state: "clear" as const,
 			merge_state_status: "DRAFT",
+			merge_readiness: "draft",
 			review_decision: "REVIEW_REQUIRED",
 			checks: { passed: 1, failed: 2, pending: 1, total: 4 },
 			check_details: [
@@ -170,6 +127,7 @@ export const PRESETS: Record<string, Preset> = {
 			mergeable: "MERGEABLE",
 			conflict_state: "clear" as const,
 			merge_state_status: "BEHIND",
+			merge_readiness: "behind",
 			review_decision: "APPROVED",
 			checks: { passed: 5, failed: 0, pending: 0, total: 5 },
 		},
@@ -182,6 +140,7 @@ export const PRESETS: Record<string, Preset> = {
 			mergeable: "UNKNOWN",
 			conflict_state: "clear" as const,
 			merge_state_status: "BLOCKED",
+			merge_readiness: "blocked",
 			review_decision: "REVIEW_REQUIRED",
 			checks: { passed: 2, failed: 0, pending: 3, total: 5 },
 			check_details: [

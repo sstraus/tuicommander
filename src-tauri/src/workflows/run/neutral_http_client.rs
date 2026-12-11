@@ -56,16 +56,18 @@ async fn execute_request(
     let mut bytes = 0usize;
     let pages = contract.pagination.as_ref().map_or(1, |p| p.max_pages);
     for page in 0..pages {
-        let reply = crate::plugin_http::plugin_http_fetch_declared_impl(
-            &state,
-            resolved.url.to_string(),
-            Some(op.method.clone()),
-            Some(resolved.headers.clone().into_iter().collect()),
-            resolved.body.clone(),
-            super::neutral_http::credential(&contract),
-            plugin.clone(),
-            Declared::workflow(!effect.preparation.mutation, "neutral_http.execute"),
-        )
+        let reply = super::neutral_adapter_retry::request(!effect.preparation.mutation, || {
+            crate::plugin_http::plugin_http_fetch_declared_impl(
+                &state,
+                resolved.url.to_string(),
+                Some(op.method.clone()),
+                Some(resolved.headers.clone().into_iter().collect()),
+                resolved.body.clone(),
+                super::neutral_http::credential(&contract),
+                plugin.clone(),
+                Declared::workflow(!effect.preparation.mutation, "neutral_http.execute"),
+            )
+        })
         .await?;
         if reply.status == 202 {
             return Ok(EffectObservation {

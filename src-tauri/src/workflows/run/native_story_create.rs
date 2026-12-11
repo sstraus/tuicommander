@@ -111,19 +111,9 @@ fn reserve(
     key: &EffectKey,
     request: &CreateRequest,
 ) -> Result<(), String> {
-    let mut conn = crate::db::open(ledger.database_path())?;
+    let mut conn = ledger.connect()?;
     conn.busy_timeout(std::time::Duration::from_secs(30))
         .map_err(|e| e.to_string())?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS native_story_proposal_caps (
-        run TEXT NOT NULL, review TEXT NOT NULL, cap INTEGER NOT NULL,
-        PRIMARY KEY(run, review));
-        CREATE TABLE IF NOT EXISTS native_story_proposal_reservations (
-        run TEXT NOT NULL, review TEXT NOT NULL, proposal TEXT NOT NULL,
-        responsible TEXT NOT NULL, payload TEXT NOT NULL, effect TEXT NOT NULL,
-        PRIMARY KEY(run, review, proposal));",
-    )
-    .map_err(|e| e.to_string())?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
@@ -198,7 +188,7 @@ fn reconcile_with(
     let request: CreateRequest =
         serde_json::from_value(effect.invocation.inputs["request"].clone())
             .map_err(|e| e.to_string())?;
-    let conn = crate::db::open(store.database_path())?;
+    let conn = store.connect()?;
     let (responsible, payload, original): (String, String, String) = conn.query_row(
         "SELECT responsible,payload,effect FROM native_story_proposal_reservations WHERE run=?1 AND review=?2 AND proposal=?3",
         params![effect.key.fence.run, request.review, request.proposal],

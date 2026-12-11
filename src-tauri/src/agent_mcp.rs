@@ -610,18 +610,20 @@ fn bridge_command_from_location(located: Option<PathBuf>) -> String {
     )
 }
 
-/// Read a JSON config file's raw text, returning an empty document when the file
+/// Read a config file's raw text, returning an empty document when the file
 /// doesn't exist.
 ///
 /// Returns `None` when the file exists but cannot be read. Callers MUST NOT
 /// write in that case — an unreadable file is not an empty one.
-fn read_json_text(path: &std::path::Path) -> Option<String> {
-    if !path.exists() {
-        return Some(String::new());
+fn read_config_text(path: &std::path::Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Some(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(e) => {
+            tracing::error!(source = "mcp", path = %path.display(), "Failed to read config: {e}");
+            None
+        }
     }
-    std::fs::read_to_string(path)
-        .inspect_err(|e| tracing::error!(source = "mcp", path = %path.display(), "Failed to read config: {e}"))
-        .ok()
 }
 
 /// Read a JSON config file into a value, for callers that only inspect it.
@@ -633,7 +635,7 @@ fn read_json_text(path: &std::path::Path) -> Option<String> {
 /// document is what replaced a user's entire Zed configuration with our single
 /// entry (issue #115).
 fn read_json_file(path: &std::path::Path) -> Option<serde_json::Value> {
-    let text = read_json_text(path)?;
+    let text = read_config_text(path)?;
     if text.trim().is_empty() {
         return Some(serde_json::json!({}));
     }
@@ -842,7 +844,7 @@ fn ensure_agent_mcp_entry(
     bridge_path: &str,
     agent_label: &str,
 ) -> bool {
-    let Some(text) = read_json_text(config_path) else {
+    let Some(text) = read_config_text(config_path) else {
         return false;
     };
     let root = match parse_existing(&text, config_path) {
@@ -968,13 +970,11 @@ fn codex_config_path() -> PathBuf {
 /// [`read_json_file`]: writing an "empty" document back would delete every
 /// setting in the user's `config.toml`.
 fn read_toml_file(path: &std::path::Path) -> Option<toml::Value> {
-    if !path.exists() {
-        return Some(toml::Value::Table(Default::default()));
-    }
-    let content = std::fs::read_to_string(path)
-        .inspect_err(|e| tracing::error!(source = "mcp", path = %path.display(), "Failed to read config: {e}"))
-        .ok()?;
-    toml::from_str(&content)
+    parse_toml(&read_config_text(path)?, path)
+}
+
+fn parse_toml(content: &str, path: &std::path::Path) -> Option<toml::Value> {
+    toml::from_str(content)
         .inspect_err(|e| tracing::error!(source = "mcp", path = %path.display(), "TOML parse error, leaving the file untouched: {e}"))
         .ok()
 }
@@ -1036,7 +1036,26 @@ fn ensure_toml_mcp_entry(
     bridge_path: &str,
     agent_label: &str,
 ) -> bool {
-    let Some(root) = read_toml_file(config_path) else {
+    let Some(original) = read_config_text(config_path) else {
+        return false;
+    };
+    edit_toml_mcp_entry(
+        config_path,
+        &original,
+        forward_session,
+        bridge_path,
+        agent_label,
+    )
+}
+
+fn edit_toml_mcp_entry(
+    config_path: &std::path::Path,
+    original: &str,
+    forward_session: bool,
+    bridge_path: &str,
+    agent_label: &str,
+) -> bool {
+    let Some(root) = parse_toml(original, config_path) else {
         return false;
     };
 
@@ -1093,7 +1112,6 @@ fn ensure_toml_mcp_entry(
         }
     }
 
-    let original = std::fs::read_to_string(config_path).unwrap_or_default();
     let mut document = match original.parse::<toml_edit::DocumentMut>() {
         Ok(document) => document,
         Err(e) => {
@@ -1138,8 +1156,8 @@ fn ensure_toml_mcp_entry(
         entry["env_vars"] = toml_edit::value(env_vars);
     }
     let edited = document.to_string();
-    backup_config_once(config_path, agent_label, &original);
-    match write_text_file_if_unchanged(config_path, Some(&original), &edited) {
+    backup_config_once(config_path, agent_label, original);
+    match write_text_file_if_unchanged(config_path, Some(original), &edited) {
         Ok(()) => {
             tracing::debug!(source = "mcp", agent = %agent_label, path = %config_path.display(), "Config written");
             true
@@ -2029,7 +2047,7 @@ fn remove_spec_entry(spec: &McpConfigSpec, agent_label: &str) -> Result<(), Stri
             if !spec.config_path.exists() {
                 return Ok(());
             }
-            let text = read_json_text(&spec.config_path)
+            let text = read_config_text(&spec.config_path)
                 .ok_or_else(|| format!("Cannot read {}", spec.config_path.display()))?;
             let edited = crate::jsonc_edit::remove_member(&text, &spec.key_path, TUIC_MCP_KEY)
                 .map_err(|e| format!("{e} in {} — not modified", spec.config_path.display()))?;
@@ -3012,6 +3030,27 @@ mod tests {
                 .unwrap(),
             "/new/path",
         );
+    }
+
+    // Catches: a bridge edit calculated from the old snapshot overwriting a newer save.
+    #[test]
+    fn toml_bridge_edit_rejects_a_save_after_snapshot() {
+        let _config = with_temp_config_dir();
+        let scratch = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let path = scratch.path().join("config.toml");
+        std::fs::write(&path, "model = 'before'\n").unwrap();
+        let snapshot = read_config_text(&path).unwrap();
+        let saved = "model = 'new'\n[mcp_servers.tuicommander]\ncommand = '/usr/bin/bridge'\nenv_vars = ['TUIC_SESSION']\n";
+        std::fs::write(&path, saved).unwrap();
+
+        assert!(!edit_toml_mcp_entry(
+            &path,
+            &snapshot,
+            true,
+            "/usr/bin/bridge",
+            "codex"
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
     }
 
     #[test]

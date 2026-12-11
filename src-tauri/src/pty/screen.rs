@@ -484,11 +484,22 @@ pub(super) fn explicit_busy_is_a_nested_prompt(state: &AppState, session_id: &st
 }
 
 #[cfg(not(windows))]
+pub(super) fn process_tree_snapshot_command() -> std::process::Command {
+    // macOS comm truncates an absolute executable path before its basename.
+    // ucomm retains short helper names even when argv starts in Application Support.
+    let columns = if cfg!(target_os = "macos") {
+        "pid=,ppid=,etime=,ucomm=,args="
+    } else {
+        "pid=,ppid=,etime=,comm=,args="
+    };
+    let mut command = std::process::Command::new("ps");
+    command.args(["-ww", "-axo", columns]);
+    command
+}
+
+#[cfg(not(windows))]
 pub(crate) fn process_tree_snapshot() -> Option<Vec<ProcessTreeEntry>> {
-    let output = std::process::Command::new("ps")
-        .args(["-ww", "-axo", "pid=,ppid=,etime=,comm=,args="])
-        .output()
-        .ok()?;
+    let output = process_tree_snapshot_command().output().ok()?;
     parse_process_tree_snapshot(
         output.status.success(),
         &String::from_utf8_lossy(&output.stdout),
@@ -1628,8 +1639,8 @@ pub(crate) fn agent_submission_ack_kind(state: &AppState, session_id: &str) -> &
 /// the same failure while fixing opencode and could NOT be verified: none of those three
 /// binaries is installed on this machine, and an adapter written from documentation
 /// instead of a live capture is how grok first shipped green tests over a UI that stayed
-/// stuck BUSY. They are tracked in `stories/artifacts/3335-c85f/manual-checks.md`; give each one an adapter only after
-/// capturing its real screens. **goose left this list on 2026-09-07** — it was installed,
+/// stuck BUSY. Give each one an adapter only after capturing its real screens.
+/// **goose left this list on 2026-09-07** — it was installed,
 /// captured live at 1.49.0, and now has `detect_goose_screen_activity`.
 ///
 /// **The remaining three cannot be excused instead of adapted, and that is proved rather
@@ -1956,14 +1967,18 @@ pub(super) fn apply_foreground_agent_observation(
                 });
             }
             entry.agent_type = next;
-            entry.hook_instrumented = hook_instrumented_for(
-                &crate::config::load_agents_config(),
-                entry.agent_type.as_deref(),
-            );
+            // Observation needs saved hook settings, not the launch migrations.
+            // Never wait on the config writer with lifecycle and session locks held.
+            entry.hook_instrumented = entry.agent_type.as_deref().is_some_and(|agent| {
+                hook_instrumented_for(&crate::config::read_agents_config(), Some(agent))
+            });
         }
         (effective, changed, blocked_changed)
     };
     drop(native_owner);
+    if identity_changed && let Some(agent) = effective.as_deref() {
+        super::startup_dialog::recover_after_identity(state, session_id, agent);
+    }
     // Identity and the blocked foreground are snapshot inputs written off-lane.
     if identity_changed || blocked_changed {
         state.touch_session_inputs(session_id);

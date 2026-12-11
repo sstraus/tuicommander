@@ -124,6 +124,7 @@ intent_marker_file='src-tauri/crates/tuic-terminal/src/intent_marker.json'
 scoped_files='
 src-tauri/src/pty.rs
 src-tauri/src/pty/commands.rs
+src-tauri/src/pty/claude_hooks.rs
 src-tauri/src/pty/lifecycle.rs
 src-tauri/src/pty/screen.rs
 src-tauri/src/pty/tests.rs
@@ -136,7 +137,7 @@ src-tauri/src/mcp_http/session.rs
 
 # The awaiting set/clear sites, the parsers they read, and the OSC that feeds
 # them. 7770 is the TUIC hook's state sequence.
-detection_symbols='awaiting_input|question_confident|question_text|question-cleared|suppress_heuristic_question|rearm_awaiting_for_open_dialog|find_chrome_cutoff|find_agent_chrome_cutoff|find_ego_composer|parse_intent|structured_token_anchor|intent_anchor_pattern|INTENT_ANCHOR_RE|parse_clean_lines|parse_choice_prompt|parse_grok_question|parse_ego_approval|parse_ego_question|parse_ego_free_text_question|footer_end|option_text|is_question_boundary|parse_slash_menu|is_ink_dialog_footer_row|resolve_choice_prompt_input|raw_stream_events|provider_recovery|ProviderRecovery|7770|injection_delivery_uncertain|recover_uncertain_injection_on_empty_composer|detect_ego_screen_activity|native_state|NativeActivity|native_idle_claim|unacknowledged_submission_is_stale'
+detection_symbols='awaiting_input|question_confident|question_text|question-cleared|suppress_heuristic_question|rearm_awaiting_for_open_dialog|find_chrome_cutoff|find_agent_chrome_cutoff|find_ego_composer|parse_intent|structured_token_anchor|intent_anchor_pattern|INTENT_ANCHOR_RE|parse_clean_lines|parse_choice_prompt|parse_grok_question|parse_ego_approval|parse_ego_question|parse_ego_free_text_question|footer_end|option_text|is_question_boundary|parse_slash_menu|is_ink_dialog_footer_row|resolve_choice_prompt_input|raw_stream_events|provider_recovery|ProviderRecovery|7770|injection_delivery_uncertain|recover_uncertain_injection_on_empty_composer|detect_ego_screen_activity|native_state|NativeActivity|native_idle_claim|unacknowledged_submission_is_stale|claude_draft_wait|composer_has_draft|has_answer_footer'
 
 # Only framed captures with provenance satisfy production edits; a handwritten raw
 # fixture or a documentation-only addition is not recorded external evidence.

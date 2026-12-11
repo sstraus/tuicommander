@@ -82,6 +82,7 @@ pub(super) fn dispatch_batch(
     state: &AppState,
     after: i64,
 ) -> Result<(Option<i64>, bool), String> {
+    let escalation_next = super::neutral_escalation::dispatch(&owner.store, after)?;
     let conn = owner.store.connect()?;
     let rows = {
         let mut query = conn
@@ -128,6 +129,7 @@ pub(super) fn dispatch_batch(
             retry = true;
         }
     }
+    let next = next.into_iter().chain(escalation_next).min();
     Ok((next, retry))
 }
 
@@ -148,12 +150,24 @@ fn render(
         .find(|event| event.sequence == sequence)
         .ok_or("Workflow mail intent event missing")?;
     let content = if kind == "clarification" {
-        let (key, question) = question_at(event).ok_or("Workflow mail intent question missing")?;
+        let Some((key, question)) = question_at(event) else {
+            let records = super::neutral_escalation::list(conn, run)?;
+            let reason = records
+                .iter()
+                .find(|record| record["sequence"] == sequence)
+                .and_then(|record| record["reason"].as_str())
+                .ok_or("Workflow escalation intent missing")?;
+            return Ok(Some((
+                recipient.clone(),
+                format!(
+                    "Workflow {run} needs attention: {reason} (event {sequence}). Inspect the run and use the existing operator API to respond."
+                ),
+            )));
+        };
         let Ok(effect) = snapshot.effect(key) else {
             return Ok(None);
         };
         if !snapshot.effect_attempt_pending(key)
-            || effect.invocation.descriptor.handler.name != super::native_operator::HANDLER
             || effect.question.as_ref() != Some(question)
             || effect.answer.is_some()
             || effect.cancel_started
@@ -161,6 +175,15 @@ fn render(
             || now_ms() >= question.deadline_ms
         {
             return Ok(None);
+        }
+        if effect.invocation.descriptor.handler.name != super::native_operator::HANDLER {
+            return Ok(Some((
+                recipient.clone(),
+                format!(
+                    "Workflow {run} needs approval: {} (event {sequence}). Inspect the run and use the existing operator API to respond.",
+                    question.title
+                ),
+            )));
         }
         let request = super::native_operator::request(&effect.invocation.inputs)?;
         format!(

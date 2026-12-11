@@ -20,7 +20,6 @@ impl ScriptAdapter {
                     },
                     stopped: true,
                 },
-                result: None,
                 stderr: String::new(),
             },
         }
@@ -128,7 +127,6 @@ impl ScriptAdapter {
                         },
                         stopped: true,
                     },
-                    result: None,
                     stderr: String::new(),
                 });
             }
@@ -138,7 +136,6 @@ impl ScriptAdapter {
                         outcome: EffectOutcome::Uncertain { diagnostic },
                         stopped: false,
                     },
-                    result: None,
                     stderr: String::new(),
                 });
             }
@@ -175,16 +172,14 @@ impl ScriptAdapter {
                     artifacts: BTreeMap::new(),
                 },
             };
-            let completed = validate_result(effect, &policy, &result)?;
-            Ok((result, completed))
+            validate_result(effect, &policy, &result)
         })();
         match result {
-            Ok((result, completed)) => Ok(ScriptObservation {
+            Ok(completed) => Ok(ScriptObservation {
                 effect: EffectObservation {
                     outcome: EffectOutcome::Completed { result: completed },
                     stopped: true,
                 },
-                result: Some(result),
                 stderr,
             }),
             Err(reason) => {

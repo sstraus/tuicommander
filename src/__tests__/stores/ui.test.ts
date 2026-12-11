@@ -16,10 +16,6 @@ describe("uiStore", () => {
 		mockInvoke.mockReset().mockResolvedValue(undefined);
 		localStorage.clear();
 
-		vi.doMock("@tauri-apps/api/core", () => ({
-			invoke: mockInvoke,
-		}));
-
 		store = (await import("../../stores/ui")).uiStore;
 		await store.hydrate();
 		await (await import("../../stores/activityStore")).activityStore.hydrate();

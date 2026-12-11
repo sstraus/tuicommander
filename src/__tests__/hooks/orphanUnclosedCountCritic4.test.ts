@@ -31,7 +31,7 @@ describe("orphan unclosed-terminal count (critic-1188 r4)", () => {
 			})),
 			getRepoDiffStats: vi.fn().mockResolvedValue({ diff_stats: {}, last_commit_ts: {}, workspace_statuses: {} }),
 			assessOrphanCleanup: vi.fn(async () => assessments),
-			beginOrphanCleanup: vi.fn().mockResolvedValue(undefined),
+			beginOrphanCleanup: vi.fn().mockResolvedValue("review-1"),
 			pendingOrphanCleanupAnswer: vi.fn().mockResolvedValue(null),
 			clearOrphanCleanup: vi.fn().mockResolvedValue(undefined),
 			removeOrphanWorktree,

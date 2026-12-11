@@ -43,13 +43,18 @@ export function NeutralGraphEditor(props: {
 	const scale = () => zoom() ?? Math.min(1, Math.max(0.6, size().width / layout().width));
 	const marker = `workflow-arrow-${createUniqueId()}`;
 	let viewport: HTMLDivElement | undefined;
-	// The canvas element is recreated when a scope view replaces it: observe the new
-	// element and release the replaced one.
+	// Keep the observer, but release its target whenever scope view replaces the canvas.
 	const observer =
 		typeof ResizeObserver === "undefined"
 			? undefined
 			: new ResizeObserver(([entry]) => setSize({ width: entry.contentRect.width, height: entry.contentRect.height }));
 	onCleanup(() => observer?.disconnect());
+	createEffect(() => {
+		if (openScope() && viewport) {
+			observer?.unobserve(viewport);
+			viewport = undefined;
+		}
+	});
 	createEffect(
 		on(
 			() => props.documentKey,

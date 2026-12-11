@@ -1,0 +1,285 @@
+/* Git panel PR tab: header stays, body scrolls, composer pins to the bottom. */
+.tab {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  font-size: var(--font-sm);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-tertiary);
+  flex-shrink: 0;
+}
+
+.title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+button[data-control-layout="row"].number,
+button[data-control-layout="row"].link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--fg-muted);
+  cursor: pointer;
+  font: inherit;
+}
+
+button[data-control-layout="row"].number:hover,
+button[data-control-layout="row"].link {
+  color: var(--accent);
+}
+
+.pinned {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 4px 12px;
+  font-size: var(--font-xs);
+  color: var(--warning);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+
+.emptyState {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 32px 16px;
+  text-align: center;
+  color: var(--fg-muted);
+}
+
+.emptyState strong {
+  color: var(--fg-primary);
+}
+
+.branchName {
+  font-family: var(--font-mono);
+  font-size: var(--font-xs);
+}
+
+.threads {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Thread cards come from the PR diff tab; a column has no room for its side margins. */
+.threads :global(section[data-thread-id]) {
+  margin: 0;
+}
+
+.resolvedGroup > summary {
+  cursor: pointer;
+  padding: 4px 0;
+  font-size: var(--font-xs);
+  text-transform: uppercase;
+  color: var(--fg-muted);
+}
+
+.resolvedGroup[open] > summary {
+  margin-bottom: 6px;
+}
+
+.muted {
+  color: var(--fg-muted);
+  padding: 4px 0;
+}
+
+.error {
+  color: var(--error);
+  overflow-wrap: anywhere;
+}
+
+.freshness {
+  color: var(--fg-muted);
+  font-size: var(--font-xs);
+  padding: 0 0 6px;
+}
+
+.composer {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-tertiary);
+}
+
+.composer textarea {
+  width: 100%;
+}
+
+.composerRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.composerRow > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.composerPreview {
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.composerPreview :global(#markdown-content) {
+  padding: 0;
+  font-size: inherit;
+  line-height: 1.45;
+}
+
+/* Conversation: divider, bot cards, grouped bot replies, pending commands, autocomplete. */
+.newDivider {
+  margin: 8px 0 6px;
+  border-top: 1px solid var(--accent);
+  padding-top: 2px;
+  color: var(--accent);
+  font-size: var(--font-2xs);
+  text-align: center;
+  text-transform: uppercase;
+}
+
+.botCard > summary {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  cursor: pointer;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-tertiary);
+  min-width: 0;
+}
+
+.botCard[open] > summary {
+  margin-bottom: 4px;
+}
+
+.botTag {
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--fg-muted);
+  font-size: var(--font-2xs);
+}
+
+.botFirstLine {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-secondary);
+}
+
+.newMark {
+  display: inline-block;
+  margin-bottom: 2px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
+  font-size: var(--font-2xs);
+}
+
+.conversation {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.replies {
+  margin: 4px 0 0 12px;
+  padding-left: 8px;
+  border-left: 2px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.asks {
+  font-size: var(--font-2xs);
+  color: var(--warning);
+  text-transform: uppercase;
+}
+
+.pending {
+  color: var(--fg-muted);
+  font-size: var(--font-xs);
+  font-style: italic;
+}
+
+.note {
+  color: var(--fg-secondary);
+  font-size: var(--font-xs);
+}
+
+.completions {
+  display: flex;
+  flex-direction: column;
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+}
+
+.completionsHint {
+  padding: 4px 8px;
+  color: var(--fg-muted);
+  font-size: var(--font-2xs);
+}
+
+button[data-control-layout="row"].completion {
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+  padding: 3px 8px;
+  border: none;
+  background: none;
+  color: var(--fg-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+button[data-control-layout="row"].completion:hover {
+  background: var(--bg-highlight);
+}
+
+.completionCommand {
+  font-family: var(--font-mono);
+  color: var(--accent);
+}
+
+.completionText {
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

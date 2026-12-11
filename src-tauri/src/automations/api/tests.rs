@@ -1,6 +1,6 @@
 use super::*;
 use crate::automations::{
-    run::{RunStatus, RunTrigger},
+    run::{RunDetails, RunStatus, RunTrigger},
     store::RunOwner,
 };
 
@@ -180,6 +180,43 @@ fn preview_and_list_respect_consumed_once_and_backend_presets() {
         cron["occurrences"],
         json!(["2026-10-10T09:00:00Z", "2026-10-11T09:00:00Z"])
     );
+}
+
+// A weekday row must cross the weekend in its own time zone, not add 24 hours.
+#[test]
+fn automation_list_reports_two_zoned_occurrences_and_latest_skip() {
+    let (_dir, definitions, owner) = setup();
+    let runs = owner.store();
+    let mut definition = definition("weekday");
+    definition["cron"] = json!("0 9 * * 1-5");
+    definition["timezone"] = json!("Europe/Madrid");
+    call(
+        &definitions,
+        runs,
+        json!({"action":"create","definition":definition}),
+    )
+    .unwrap();
+    let definition = definitions.get("weekday").unwrap();
+    let run = runs
+        .reserve(&definition, RunTrigger::Manual, now().timestamp_millis())
+        .unwrap()
+        .unwrap();
+    runs.transition(
+        &run.id,
+        RunStatus::SkippedPrecheck,
+        RunDetails {
+            reason: Some("Not ready".into()),
+            ..Default::default()
+        },
+        now().timestamp_millis(),
+    )
+    .unwrap();
+    let item = &call(&definitions, runs, json!({"action":"list"})).unwrap()[0];
+    let expected = ["2026-10-12T07:00:00Z", "2026-10-13T07:00:00Z"]
+        .map(|s| s.parse::<DateTime<Utc>>().unwrap().timestamp_millis());
+    assert_eq!(item["upcoming_run_ms"], json!(expected));
+    assert_eq!(item["last_run"]["id"], json!(run.id));
+    assert_eq!(item["last_run"]["reason"], "Not ready");
 }
 
 // Catches: summary using paginated history or accepting invalid windows/counts/ambiguous edits.

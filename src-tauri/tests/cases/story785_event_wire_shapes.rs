@@ -160,6 +160,7 @@ fn interaction_events_name_their_request_id_in_camel_case() {
     let request_id = AcpHostRequestId::new();
     let settled = wire(AcpClientEvent::PermissionSettled {
         request_id,
+        receipt: None,
         outcome: acp::RequestPermissionOutcome::Cancelled(acp::CancelledPermissionOutcome::new()),
     });
 

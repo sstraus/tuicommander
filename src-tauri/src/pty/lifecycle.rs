@@ -162,6 +162,15 @@ pub(crate) fn bind_pty_identity(
     match crate::attachments::prepare_session_directory(&state.data_dir, "pty", session_id) {
         Ok(directory) => {
             cmd.env("TUIC_ATTACHMENTS_DIR", &directory);
+            // A shell whose agent shim launches Claude: one settings document
+            // carries the status hooks `inject` chose and the folder grant.
+            if cmd.get_env("TUIC_AGENT_SHIM_DIR").is_some() {
+                let hooks = cmd.get_env("TUIC_CLAUDE_SETTINGS").is_some();
+                cmd.env(
+                    "TUIC_CLAUDE_SETTINGS",
+                    crate::agent_hook_launch::claude_settings(&state.data_dir, hooks, &directory),
+                );
+            }
             state
                 .session_maps
                 .attachment_launch_dirs
@@ -322,11 +331,67 @@ where
     )
     .map_err(|(attempt, error)| format!("Failed to open PTY (attempt {attempt}): {error}"))?;
 
+    let mut command = build_command();
+    let lease = match command.get_cwd().cloned() {
+        Some(cwd) => {
+            let cwd = std::path::Path::new(&cwd);
+            let lease = crate::worktree::claim_checkout_use(cwd)?;
+            // Avoid resolving a different symlink spelling in portable-pty.
+            if lease.is_some() {
+                command.cwd(cwd.canonicalize().map_err(|error| error.to_string())?);
+            }
+            lease
+        }
+        None => None,
+    };
     let child = pair
         .slave
-        .spawn_command(build_command())
+        .spawn_command(command)
         .map_err(|error| format!("Failed to spawn shell: {error}"))?;
+    let child = match lease {
+        Some(lease) => Box::new(CheckoutChild {
+            child,
+            _lease: lease,
+        }),
+        None => child,
+    };
     Ok((pair, child))
+}
+
+/// The lease follows the spawned child through registration, handoff and reaping.
+#[derive(Debug)]
+struct CheckoutChild {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    _lease: std::fs::File,
+}
+
+impl portable_pty::ChildKiller for CheckoutChild {
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.child.kill()
+    }
+
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        self.child.clone_killer()
+    }
+}
+
+impl portable_pty::Child for CheckoutChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+        self.child.wait()
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
+    #[cfg(windows)]
+    fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+        self.child.as_raw_handle()
+    }
 }
 
 pub(super) fn retry_transient<T, E, O, C, S>(
@@ -3479,33 +3544,6 @@ pub(super) fn emit_open_intent_if_idle(
     }
 }
 
-/// Drop every trace of a peer identity nobody can reach any more, and tell
-/// subscribers the address is gone.
-///
-/// Two callers below retire an identity for different reasons — the PTY backing
-/// it died, or the last child naming it as parent did — and both must clear the
-/// same maps. Keeping one list here is the same discipline
-/// [`teardown_session_state`] enforces for per-session state: a new
-/// peer-keyed map belongs in this function and nowhere else.
-fn retire_peer_identity(state: &AppState, tuic_session: &str) {
-    if state.hibernated_peers.contains(tuic_session) {
-        return;
-    }
-    crate::mcp_http::remote_peer::unregister_peer(state, tuic_session);
-    state.orchestrator_peers.remove(tuic_session);
-    state.agent_inbox.remove(tuic_session);
-    state.agent_inbox_evictions.remove(tuic_session);
-    state.agent_read_cursor.remove(tuic_session);
-    state.active_agent_waiters.remove(tuic_session);
-    // Injection queues belong to PTY keys. Only the closing PTY's own
-    // cleanup may remove its queue, not the retirement of a peer alias.
-    let _ = state
-        .event_bus
-        .send(crate::state::AppEvent::PeerUnregistered {
-            tuic_session: tuic_session.to_string(),
-        });
-}
-
 /// Publish the open intent of a session before its silence state is removed.
 fn flush_open_intent_before_session_removal(session_id: &str, state: &AppState) {
     if let Some(silence) = state.session_maps.silence_states.get(session_id) {
@@ -3523,45 +3561,33 @@ fn flush_open_intent_before_session_removal(session_id: &str, state: &AppState) 
     }
 }
 
-/// The phase of a session's life at which [`teardown_session_state`] runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Teardown {
-    /// The process exited or was closed: drop what it owned and stamp
-    /// `last_output_ms`, so its tombstone stays readable until it ages out.
-    Exited,
-    /// The tombstone aged out: drop what a post-mortem read needed — the
-    /// buffers, the exit code and the alias the tab still shows.
-    Reaped,
+/// Discard the retained post-exit state and report whether payload was freed.
+/// `exit_and_reap_leave_no_entry_in_any_session_map` requires every new
+/// `SessionMaps` field to be classified here or in `release_live_state`.
+pub(super) fn reap_tombstone(session_id: &str, state: &AppState) -> bool {
+    let output_removed = state
+        .session_maps
+        .output_buffers
+        .remove(session_id)
+        .is_some();
+    let grid_removed = state.grid.vt_log_buffers.remove(session_id).is_some();
+    let raw_removed = state.grid.pty_raw_rings.remove(session_id).is_some();
+    state.session_maps.last_output_ms.remove(session_id);
+    state.session_maps.exit_codes.remove(session_id);
+    state.session_maps.exit_reasons.remove(session_id);
+    state.session_maps.session_parent.remove(session_id);
+    // Kept past exit so a `child_report` can still name the resume handle.
+    state.suspend_metadata.remove(session_id);
+    state.session_maps.term_aliases.remove(session_id);
+    state.session_maps.marker_stats.remove(session_id);
+    state.session_maps.session_visibility.remove(session_id);
+    crate::background_mode::hidden::forget_session(state, session_id);
+    output_removed || grid_removed || raw_removed
 }
 
-/// The one teardown of per-session state (#3281-3a0d). `Exited` reaps what the
-/// running process owned: streams, input, shell status and the swarm identities
-/// it backed. `Reaped` reaps the tombstone and returns whether output payload was
-/// released. An explicit close runs both.
-/// **A new per-session map belongs in one phase here and nowhere else**;
-/// `exit_and_reap_leave_no_entry_in_any_session_map` fails to compile until a new
-/// `SessionMaps` field is classified.
-pub(super) fn teardown_session_state(session_id: &str, state: &AppState, phase: Teardown) -> bool {
-    if phase == Teardown::Reaped {
-        let output_removed = state
-            .session_maps
-            .output_buffers
-            .remove(session_id)
-            .is_some();
-        let grid_removed = state.grid.vt_log_buffers.remove(session_id).is_some();
-        let raw_removed = state.grid.pty_raw_rings.remove(session_id).is_some();
-        state.session_maps.last_output_ms.remove(session_id);
-        state.session_maps.exit_codes.remove(session_id);
-        state.session_maps.exit_reasons.remove(session_id);
-        state.session_maps.session_parent.remove(session_id);
-        // Kept past exit so a `child_report` can still name the resume handle.
-        state.suspend_metadata.remove(session_id);
-        state.session_maps.term_aliases.remove(session_id);
-        state.session_maps.marker_stats.remove(session_id);
-        state.session_maps.session_visibility.remove(session_id);
-        crate::background_mode::hidden::forget_session(state, session_id);
-        return output_removed || grid_removed || raw_removed;
-    }
+/// Release streams, input and identity bindings owned by the departed process.
+/// An explicit close calls this and then `reap_tombstone`.
+pub(super) fn release_live_state(session_id: &str, state: &AppState) {
     crate::attachments::cleanup_session(&state.data_dir, "pty", session_id);
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3606,12 +3632,12 @@ pub(super) fn teardown_session_state(session_id: &str, state: &AppState, phase: 
     state.session_maps.has_osc133_integration.remove(session_id);
     // Swarm maps — inserted at spawn/register time, must be cleaned on exit.
     state.session_maps.shell_state_since_ms.remove(session_id);
-    // A peer that announced its own `$TUIC_SESSION` is filed under that identity,
-    // not under the PTY key — so the `peer_agents.remove(session_id)` below has
-    // never matched it, and its registration outlived the terminal for the whole
-    // process lifetime. Retire the identities this PTY was backing as well.
+    // A peer may use a separate $TUIC_SESSION key rather than the PTY key.
+    // Hibernated identities keep their inbox and fixed capabilities for resume.
     for orphaned in state.unbind_live_pty(session_id) {
-        retire_peer_identity(state, &orphaned);
+        if orphaned != session_id && !state.hibernated_peers.contains(&orphaned) {
+            crate::mcp_http::retire_peer(state, &orphaned, true);
+        }
     }
     state.pending_injections.remove(session_id);
     state.recent_queue_keys.remove(session_id);
@@ -3619,18 +3645,7 @@ pub(super) fn teardown_session_state(session_id: &str, state: &AppState, phase: 
     state.managed_first_run.remove(session_id);
     state.active_agent_waiters.remove(session_id);
     if !state.hibernated_peers.contains(session_id) {
-        crate::mcp_http::remote_peer::unregister_peer(state, session_id);
-        state.orchestrator_peers.remove(session_id);
-        state.agent_inbox.remove(session_id);
-        state.agent_inbox_evictions.remove(session_id);
-        // The inbox read position is meaningless once the inbox is gone.
-        state.agent_read_cursor.remove(session_id);
-        // A suspended tab resumes under the same identity, so its fixed
-        // capabilities stay with it, like its inbox.
-        state.agent_capabilities.remove(session_id);
-        state
-            .capability_denials_mailed
-            .retain(|(denied, _)| denied != session_id);
+        crate::mcp_http::retire_peer(state, session_id, false);
     }
     #[cfg(unix)]
     state.session_maps.standby_sessions.remove(session_id);
@@ -3651,7 +3666,7 @@ pub(super) fn teardown_session_state(session_id: &str, state: &AppState, phase: 
     // `session_parent` is NOT removed here: the reader thread publishes the
     // `exited` event to this parent in `mark_session_exited`, and kill/close run
     // this cleanup before that thread reaches EOF. `mark_session_exited` and
-    // the `Reaped` phase remove it (#2788-4bd6).
+    // `reap_tombstone` remove it (#2788-4bd6).
     state.keep_open_sessions.remove(session_id);
     state.blocked_children.remove(session_id);
     state.reported_children.remove(session_id);
@@ -3663,7 +3678,6 @@ pub(super) fn teardown_session_state(session_id: &str, state: &AppState, phase: 
             state.mcp.to_session.remove(sid);
         }
     }
-    false
 }
 
 /// Return freed scrollback pages glibc otherwise keeps resident in thread arenas.
@@ -3746,8 +3760,8 @@ fn release_pty_session_with_exit(
 pub(crate) fn cleanup_session(session_id: &str, state: &AppState) {
     flush_open_intent_before_session_removal(session_id, state);
     remove_pty_session(session_id, state);
-    teardown_session_state(session_id, state, Teardown::Exited);
-    if teardown_session_state(session_id, state, Teardown::Reaped) {
+    release_live_state(session_id, state);
+    if reap_tombstone(session_id, state) {
         trim_unused_session_heap();
     }
 }
@@ -3839,7 +3853,7 @@ pub(crate) fn mark_session_exited(session_id: &str, state: &Arc<AppState>) {
     }
     flush_open_intent_before_session_removal(session_id, state);
     let session = state.session_maps.sessions.remove(session_id);
-    teardown_session_state(session_id, state, Teardown::Exited);
+    release_live_state(session_id, state);
     if let Some((_, session)) = session {
         state
             .metrics
@@ -3953,7 +3967,8 @@ pub(super) fn aged_out_tombstones(state: &AppState, now_ms: u64) -> Vec<String> 
 /// DEFERRED (2026-08-18) — the re-check narrows the window, it does not close it:
 /// a reclaim landing between this load and the removal still loses. Closing it
 /// needs a per-id generation stamped at insert and compared at removal, which is
-/// a `sessions` API change; not worth it while ids are random UUIDs in practice.
+/// a `sessions` API change. Randomly generated ids do not protect the
+/// caller-supplied-id path described above.
 pub(super) fn reap_tombstones(state: &AppState, candidates: &[String]) {
     let mut released_payload = false;
     for id in candidates {
@@ -3963,7 +3978,7 @@ pub(super) fn reap_tombstones(state: &AppState, candidates: &[String]) {
         {
             continue;
         }
-        released_payload |= teardown_session_state(id, state, Teardown::Reaped);
+        released_payload |= reap_tombstone(id, state);
         tracing::debug!(source = "pty", session_id = %id, "Tombstone reaped");
     }
     if released_payload {
@@ -4192,8 +4207,7 @@ pub(crate) fn spawn_standby_checker(state: Arc<AppState>) {
             if timeout_min == 0 {
                 // Standby disabled: wake any sessions still parked (SIGSTOP'd)
                 // from a previous non-zero timeout. Otherwise their stopped
-                // badge persists until the user manually focuses each tab
-                // (stories/artifacts/3335-c85f/manual-checks.md:236, story 095).
+                // badge persists until the user manually focuses each tab.
                 wake_all_standby(&state);
                 continue;
             }
@@ -4591,7 +4605,7 @@ pub(crate) fn close_pty_core_with_reason(
 
     // Preserve output_buffers, vt_log_buffers, last_output_ms, exit_codes.
     // Tombstone sweeper reaps them after TOMBSTONE_TTL_MS.
-    teardown_session_state(session_id, state, Teardown::Exited);
+    release_live_state(session_id, state);
 
     let worktree_to_cleanup = if cleanup_worktree {
         session.worktree.clone()
@@ -4656,7 +4670,7 @@ pub(crate) fn kill_pty_core(state: &AppState, session_id: &str) -> bool {
         record_teardown_exit(state, session_id, &status);
     }
 
-    teardown_session_state(session_id, state, Teardown::Exited);
+    release_live_state(session_id, state);
     release_pty_session(session_id, session);
     true
 }

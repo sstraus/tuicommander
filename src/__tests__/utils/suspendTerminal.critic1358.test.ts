@@ -96,7 +96,9 @@ describe("suspendRefusal boundaries (critic 1358)", () => {
 	// Catches: an error-awaiting tab (awaitingInput "error") is not counted as awaiting.
 	it("refuses a tab awaiting after an error", () =>
 		testInScope(() => {
-			const id = terminalsStore.add(makeTerminal({ sessionId: "pty-z", awaitingInput: "error" }));
+			const id = terminalsStore.add(
+				makeTerminal({ sessionId: "pty-z", awaitingInput: null, sessionActivity: "error" }),
+			);
 			expect(suspendRefusal(terminalsStore.get(id)!)).toBe("waiting for input");
 		}));
 });

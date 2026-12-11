@@ -303,9 +303,9 @@ pub enum AppEvent {
     /// a producer that forgets ships stale panels with nothing red.
     ///
     /// DEFERRED (2026-08-18) — not enforced by a test. Enforcing it needs
-    /// either a single choke-point emit helper or a compile-time wrapper type;
-    /// with three producers, all audited, the indirection costs more than it
-    /// buys. Revisit when a fourth appears.
+    /// either a single choke-point emit helper or a compile-time wrapper type.
+    /// A past audit does not enforce the ordering for a new or changed producer;
+    /// each producer must still satisfy the contract above.
     RepoChanged {
         repo_path: String,
         kind: crate::repo_watcher::RepoChangeKind,
@@ -916,6 +916,14 @@ impl CompletionCycle {
     }
 }
 
+/// Typed ownership carried from native startup controls, never inferred from
+/// arbitrary question prose. The text guards clears after another request wins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StartupDialog {
+    pub text: String,
+    pub kind: String,
+}
+
 /// Per-session state accumulated from broadcast events.
 /// Updated by a background task that subscribes to the event bus.
 /// Read by `GET /sessions` to enrich the response for REST-polling clients.
@@ -959,6 +967,8 @@ pub(crate) struct SessionState {
     /// The question text, if awaiting input
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question_text: Option<String>,
+    #[serde(skip)]
+    pub(crate) startup_dialog: Option<StartupDialog>,
     /// True when the question was detected with high confidence (Ink menu footer).
     /// False for silence-based `?` heuristic detections.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1229,6 +1239,7 @@ pub(crate) fn resolve_choice_prompt_input(state: &AppState, session_id: &str, da
         session.choice_prompt = None;
         session.awaiting_input = false;
         session.question_text = None;
+        session.startup_dialog = None;
         session.question_confident = false;
     }
     // #744-138c: clear the shared awaiting evidence too, outside the
@@ -2143,6 +2154,9 @@ pub struct McpState {
     pub(crate) response_pages: parking_lot::Mutex<crate::mcp_http::response_pages::ResponsePages>,
     /// Active MCP Streamable HTTP sessions (session_id -> metadata for TTL reaping + client identity)
     pub sessions: DashMap<String, McpSessionMeta>,
+    /// Pending cancellable tool calls, keyed by initialized MCP session and typed JSON-RPC ID.
+    pub(crate) maccontrol_calls:
+        DashMap<(String, serde_json::Value), crate::mcp_proxy::registry::MacControlCancel>,
     /// Upstream MCP proxy registry — aggregates tools from all connected upstreams.
     pub(crate) upstream_registry: Arc<crate::mcp_proxy::registry::UpstreamRegistry>,
     /// Orchestrator for in-flight OAuth 2.1 authorization flows. Flows run
@@ -2181,6 +2195,7 @@ impl Default for McpState {
             usage_rollup: Arc::default(),
             response_pages: parking_lot::Mutex::default(),
             sessions: DashMap::new(),
+            maccontrol_calls: DashMap::new(),
             upstream_registry: Arc::new(crate::mcp_proxy::registry::UpstreamRegistry::new()),
             oauth_flow_manager: Arc::new(crate::mcp_oauth::flow::OAuthFlowManager::new()),
             tools_changed: tokio::sync::broadcast::channel(16).0,
@@ -2424,6 +2439,7 @@ pub struct AppState {
     /// can clone a stable handle and add watches for newly created dirs without
     /// holding a `DashMap` ref across the blocking `watch()` call.
     pub(crate) repo_watchers: DashMap<String, Arc<crate::repo_watcher::RepoWatchHandle>>,
+    pub(crate) archive_refusals: crate::worktree_policy::ArchiveRefusals,
     /// Last emitted git-state fingerprint per repo path. The repo watcher skips
     /// the `repo-changed` (git-state) emit when the fingerprint is unchanged, so a
     /// no-op `.git` touch (e.g. a `--no-optional-locks` status refreshing the index
@@ -4121,6 +4137,7 @@ impl AppState {
             config: parking_lot::RwLock::new(config),
             git_cache,
             repo_watchers: DashMap::new(),
+            archive_refusals: crate::worktree_policy::ArchiveRefusals::new(),
             repo_git_fingerprints: DashMap::new(),
             repo_head_targets: DashMap::new(),
             repo_head_emits_suppressed: AtomicU64::new(0),
@@ -5354,10 +5371,14 @@ impl AppState {
         if !crate::push::reserve_push_slot(&mut last, now_ms, true) {
             return None;
         }
-        let query = url::form_urlencoded::Serializer::new(String::new())
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query
             .append_pair("repo", repo)
-            .append_pair("session", &session_id.to_string())
-            .finish();
+            .append_pair("session", &session_id.to_string());
+        if let Some(request_id) = notice.request_id {
+            query.append_pair("request", &request_id.to_string());
+        }
+        let query = query.finish();
         Some((
             format!("/mobile?{query}"),
             if notice.kind == crate::acp::AcpNoticeKind::Card {
@@ -5831,7 +5852,7 @@ impl AppState {
                 let mut push_data: Option<(String, String)> = None;
                 // Wait metadata for a session that just parked, routed to the
                 // spawning orchestrator's inbox outside the lock below.
-                let mut parked_wait: Option<(String, bool, &'static str)> = None;
+                let mut parked_wait: Option<(String, bool, &'static str, Option<String>)> = None;
                 let mut recovery_notice = None;
 
                 // Ranked awaiting evidence (#744-138c): resolved through the
@@ -5856,6 +5877,14 @@ impl AppState {
                 // this: a confident (`Protocol`-rank) verdict rejects a
                 // heuristic (`Screen`-rank) one, same-or-higher rank updates.
                 let question_admitted = (event_type == "question" && epoch_matches).then(|| {
+                    let unnamed = parsed.get("prompt_text").and_then(|value| value.as_str())
+                        .is_none_or(|text| text.trim().is_empty());
+                    if unnamed && state.session_maps.session_states.get(session_id).is_some_and(|session| {
+                        session.awaiting_input && session.startup_dialog.as_ref().is_some_and(|dialog|
+                            session.question_text.as_deref() == Some(dialog.text.as_str()))
+                    }) {
+                        return false;
+                    }
                     let new_confident = parsed
                         .get("confident")
                         .and_then(|v| v.as_bool())
@@ -5983,11 +6012,18 @@ impl AppState {
                             .unwrap_or(false);
                         if question_admitted == Some(true) {
                             let was_awaiting = s.awaiting_input;
+                            let previous_kind = s.startup_dialog.as_ref()
+                                .filter(|dialog| s.question_text.as_deref() == Some(dialog.text.as_str()))
+                                .map(|dialog| dialog.kind.clone());
                             s.awaiting_input = true;
                             s.question_text = parsed
                                 .get("prompt_text")
                                 .and_then(|t| t.as_str())
                                 .map(|t| t.to_string());
+                            s.startup_dialog = parsed.get("dialog_kind").and_then(|kind| kind.as_str())
+                                .zip(s.question_text.as_ref()).map(|(kind, text)| StartupDialog {
+                                    kind: kind.to_string(), text: text.clone(),
+                                });
                             s.question_confident = new_confident;
                             tracing::debug!(
                                 session_id = %session_id,
@@ -6003,11 +6039,15 @@ impl AppState {
                             // managed child has nobody at its keyboard, so every
                             // transition into a wait must reach its orchestrator;
                             // otherwise plan/skill pickers park invisibly.
-                            if !was_awaiting {
+                            if !was_awaiting
+                                || (s.startup_dialog.as_ref().is_some_and(|dialog|
+                                    Some(dialog.kind.as_str()) != previous_kind.as_deref()))
+                            {
                                 parked_wait = Some((
                                     s.question_text.clone().unwrap_or_default(),
                                     new_confident,
                                     "question",
+                                    s.startup_dialog.as_ref().map(|dialog| dialog.kind.clone()),
                                 ));
                             }
 
@@ -6034,6 +6074,7 @@ impl AppState {
                         if !awaiting_is_confident {
                             s.awaiting_input = false;
                             s.question_text = None;
+                            s.startup_dialog = None;
                             awaiting_evidence_op = Some(AwaitingEvidenceOp::Clear);
                         }
                     }
@@ -6044,6 +6085,7 @@ impl AppState {
                         if expected.is_none_or(|text| s.question_text.as_deref() == Some(text)) {
                             s.awaiting_input = false;
                             s.question_text = None;
+                            s.startup_dialog = None;
                             s.question_confident = false;
                             s.choice_prompt = None;
                             awaiting_evidence_op = Some(AwaitingEvidenceOp::Clear);
@@ -6052,6 +6094,7 @@ impl AppState {
                     "progress-superseded" if awaiting_from_progress => {
                         s.awaiting_input = false;
                         s.question_text = None;
+                        s.startup_dialog = None;
                         s.question_confident = false;
                         awaiting_evidence_op = Some(AwaitingEvidenceOp::Clear);
                     }
@@ -6059,6 +6102,7 @@ impl AppState {
                         // User responded — agent will start working
                         s.awaiting_input = false;
                         s.question_text = None;
+                        s.startup_dialog = None;
                         s.question_confident = false;
                         s.slash_menu_items = None;
                         s.choice_prompt = None;
@@ -6117,6 +6161,7 @@ impl AppState {
                         if !awaiting_is_confident {
                             s.awaiting_input = false;
                             s.question_text = None;
+                            s.startup_dialog = None;
                             awaiting_evidence_op = Some(AwaitingEvidenceOp::Clear);
                         }
                         s.rate_limited = false;
@@ -6177,6 +6222,7 @@ impl AppState {
                         s.awaiting_input = true;
                         if let Some(title) = s.choice_prompt.as_ref().map(|choice| choice.title.clone()) {
                             s.question_text = Some(title.clone());
+                            s.startup_dialog = None;
                             s.question_confident = true;
                             if crate::push::reserve_push_slot(
                                 &mut s.last_push_ms,
@@ -6196,6 +6242,7 @@ impl AppState {
                                     .to_string(),
                                 true,
                                 "choice",
+                                None,
                             ));
                         }
                     }
@@ -6204,6 +6251,7 @@ impl AppState {
                         s.awaiting_input = false;
                         awaiting_evidence_op = Some(AwaitingEvidenceOp::Clear);
                         s.question_text = None;
+                        s.startup_dialog = None;
                         s.question_confident = false;
                     }
                     "active-subtasks" => {
@@ -6274,19 +6322,19 @@ impl AppState {
                 if let Some(notice) = recovery_notice {
                     crate::pty::push_state_change_to_parent(state, session_id, notice);
                 }
-                if let Some((prompt, confident, source)) = parked_wait {
-                    crate::pty::push_state_change_to_parent(
-                        state,
-                        session_id,
-                        serde_json::json!({
-                            "type": "state_change",
-                            "state": "awaiting_input",
-                            "session_id": session_id,
-                            "prompt": prompt,
-                            "confident": confident,
-                            "source": source,
-                        }),
-                    );
+                if let Some((prompt, confident, source, dialog_kind)) = parked_wait {
+                    let mut notice = serde_json::json!({
+                        "type": "state_change",
+                        "state": "awaiting_input",
+                        "session_id": session_id,
+                        "prompt": prompt,
+                        "confident": confident,
+                        "source": source,
+                    });
+                    if let Some(kind) = dialog_kind {
+                        notice["dialog_kind"] = kind.into();
+                    }
+                    crate::pty::push_state_change_to_parent(state, session_id, notice);
                 }
 
                 // Spawn push notification outside the DashMap lock
@@ -6310,6 +6358,7 @@ impl AppState {
                         .or_default();
                     entry.awaiting_input = false;
                     entry.question_text = None;
+                    entry.startup_dialog = None;
                     entry.question_confident = false;
                     entry.wait_request = None;
                     entry.wait_card = None;
@@ -10340,7 +10389,7 @@ mod tests {
         assert_eq!(
             AppState::mobile_push_for_acp_notice(&state, &notice, Some((request_id, "/repo"))),
             Some((
-                "/mobile?repo=%2Frepo&session=conversation-1".to_string(),
+                format!("/mobile?repo=%2Frepo&session=conversation-1&request={request_id}"),
                 "AI Chat: response needed".to_string()
             ))
         );
@@ -10370,7 +10419,9 @@ mod tests {
                 Some((request_id, "/repo/a & b")),
             ),
             Some((
-                "/mobile?repo=%2Frepo%2Fa+%26+b&session=conversation-special".to_string(),
+                format!(
+                    "/mobile?repo=%2Frepo%2Fa+%26+b&session=conversation-special&request={request_id}"
+                ),
                 "AI Chat: response needed".to_string(),
             )),
             "repository paths must stay inside the deep-link query value"
@@ -11587,6 +11638,45 @@ mod tests {
 
     /// Confidence controls how callers present/debounce a wait; it cannot hide a
     /// genuinely blocked managed child from its parent.
+    // Catches: the protocol's empty startup wait hides the later typed dialog
+    // from the managed parent, or a repaint sends the same notice again.
+    #[test]
+    fn startup_dialog_enriches_parent_notice_once() {
+        let state = fresh_state();
+        state
+            .session_maps
+            .session_parent
+            .insert("s1".into(), "parent-1".into());
+        state.agent_inbox.entry("parent-1".into()).or_default();
+        apply(
+            &state,
+            &make_parsed(
+                "question",
+                serde_json::json!({
+                    "prompt_text": "", "confident": true,
+                }),
+            ),
+        );
+        let prompt = "Folder access\n/owned/repo\nTrust this folder?\n› 1. Trust and continue";
+        let event = make_parsed(
+            "question",
+            serde_json::json!({
+                "prompt_text": prompt, "confident": true, "dialog_kind": "workspace_trust",
+            }),
+        );
+        apply(&state, &event);
+        let notices = parent_state_changes(&state, "parent-1");
+        let typed: Vec<_> = notices
+            .iter()
+            .filter(|notice| notice["dialog_kind"] == "workspace_trust")
+            .collect();
+        assert_eq!(typed.len(), 1);
+        assert_eq!(typed[0]["prompt"], prompt);
+        let count = notices.len();
+        apply(&state, &event);
+        assert_eq!(parent_state_changes(&state, "parent-1").len(), count);
+    }
+
     #[test]
     fn low_confidence_question_notifies_parent_with_confidence_metadata() {
         let state = fresh_state();

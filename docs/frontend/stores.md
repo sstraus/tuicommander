@@ -32,7 +32,6 @@ interface TerminalData {
   awaitingInput: AwaitingInputType; // "question" | "error" | null
   awaitingInputConfident: boolean;  // High-confidence detection — don't clear on idle→busy
   shellState: ShellState;           // "busy" | "idle" | null
-  activity: boolean;
   unseen: boolean;                  // Terminal completed work while user wasn't viewing it
   progress: number | "indeterminate" | null; // OSC 9;4 progress (0-100), "indeterminate" for state 3, null when inactive
   agentType: AgentType | null;      // Detected foreground agent process (e.g. "claude")
@@ -67,7 +66,7 @@ interface TabLayout {
 |--------|-------------|
 | `add(data)` | Add a terminal |
 | `remove(id)` | Remove a terminal |
-| `setActive(id)` | Set active terminal (clears activity flag) |
+| `setActive(id)` | Set active terminal (clears the unseen receipt) |
 | `update(id, data)` | Partial update terminal data |
 | `setSessionId(id, sessionId)` | Update session ID |
 | `setFontSize(id, fontSize)` | Update font size |
@@ -867,3 +866,15 @@ desktop and mobile. A closed owner flushes its active draft through the IndexedD
 transaction boundary before `terminalPromptDraft` releases its cache entry;
 open sessions keep their owner and parked draft. The one app-lifetime event
 subscription does not grow with the number of sessions.
+
+### Activity ownership
+
+`TerminalData.sessionActivity` is the backend-owned status used by suspend eligibility,
+work-start composer readiness, question/error badges, native Chat prompts and
+waiting-session queries. A parsed server error can supply the retry-tip context,
+but the tip is shown only while the snapshot reports an error.
+`awaitingInput` retains question context only; it is not an error or busy status.
+Parsed PTY input/error events do not override the snapshot activity. The write-only
+`TerminalData.activity` flag is removed; `unseen` remains the local read receipt.
+Desktop and mobile share `BUSY_HOLD_MS` for plain shells only. Mobile status labels
+come from `SESSION_STATUS_LABELS`, whose keys match the states `deriveStatus` emits.

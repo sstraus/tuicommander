@@ -1,4 +1,5 @@
 use super::*;
+use crate::mcp_http::mcp_transport_ancillary::handle_repo_with_caller;
 use crate::work_items::{
     demo::demo_provider, fake::InMemoryWorkItemProvider, provider_bridge::BridgeInput,
 };
@@ -21,7 +22,7 @@ async fn run(
     provider: &mut InMemoryWorkItemProvider,
 ) -> Value {
     let mut events = state.event_bus.subscribe();
-    let call = handle(state, &args, caller);
+    let call = handle_repo_with_caller(state, &args, false, caller);
     tokio::pin!(call);
     loop {
         tokio::select! {
@@ -226,7 +227,7 @@ async fn work_item_rejects_unsupported_writes_and_unsafe_targets_before_dispatch
         json!({"action":"work_item","reference":reference(),"key":"DEMO-1"}),
         json!({"action":"work_item","reference":reference(),"token":"secret"}),
     ] {
-        let response = handle(&state, &args, None).await;
+        let response = handle_repo_with_caller(&state, &args, false, None).await;
         assert!(response["error"].is_string(), "{response}");
         assert!(!response.to_string().contains("secret"));
     }

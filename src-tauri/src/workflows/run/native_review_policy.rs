@@ -19,17 +19,9 @@ pub(super) fn policy(instance: &ActivityInstance) -> Result<ReviewAdmissionPolic
 }
 
 fn connect(store: &RunStore) -> Result<Connection, String> {
-    let conn = crate::db::open(store.database_path())?;
+    let conn = store.connect()?;
     conn.busy_timeout(std::time::Duration::from_secs(30))
         .map_err(|e| e.to_string())?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS native_review_policies (
-        run TEXT NOT NULL, scope TEXT NOT NULL, policy TEXT NOT NULL, PRIMARY KEY(run,scope));
-        CREATE TABLE IF NOT EXISTS native_review_admissions (
-        run TEXT NOT NULL, scope TEXT NOT NULL, effect TEXT NOT NULL, ordinal INTEGER NOT NULL,
-        PRIMARY KEY(run,scope,effect), UNIQUE(run,scope,ordinal));",
-    )
-    .map_err(|e| e.to_string())?;
     Ok(conn)
 }
 
@@ -181,7 +173,7 @@ pub(super) fn accounting(
     let mut current = Some(run);
     while let Some(run) = current {
         if let Some(scope) = &run.active_scope
-            && scope.identity.scope == "correction"
+            && scope.identity.scope == super::plan_delivery::CORRECTION_SCOPE
             && let super::neutral_scopes::NeutralScopeKind::Loop { iteration, .. } = scope.kind
         {
             corrections = corrections.max(iteration.saturating_sub(1));

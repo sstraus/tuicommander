@@ -1,7 +1,12 @@
 use super::check::git_output;
 use super::{
-    native_test_support::Fixture, neutral_effects::*, neutral_execution::*, neutral_runtime::*,
+    native_test_support::{Fixture, publish_native_fixture},
+    neutral_effects::*,
+    neutral_execution::*,
+    neutral_runtime::*,
 };
+use crate::workflows::WorkflowStore;
+use crate::workflows::neutral_host::NeutralCatalogHost;
 use crate::workflows::review_verdict::CodeVerdict;
 use crate::workflows::{
     data_binding::DataSource, neutral_control::ControlNode, review_policy::ReviewAdmissionPolicy,
@@ -107,6 +112,33 @@ async fn bounded_native_review_retains_admissions_across_replacement_and_reopen(
             .unwrap()
             .insert("ok".into(), "work2".into());
     });
+    // A schema-valid object must still be refused by the native publication policy.
+    let project = &run.publication.project;
+    let catalog = f.host.catalog(project).unwrap();
+    let store = WorkflowStore::open_at(&f.dir.path().join("refused-review.sqlite3")).unwrap();
+    let mut invalid = run.publication.definition.clone();
+    invalid.instances[0].config.get_mut("policy").unwrap()["scope"] = json!("");
+    let error = publish_native_fixture(
+        &store,
+        f.host.as_ref(),
+        &catalog,
+        project,
+        "review-refused",
+        0,
+        invalid,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("review admission scope must be named and bounded"),
+        "{error}"
+    );
+    let handlers = f.host.registry().available_handlers();
+    assert!(
+        store
+            .get_neutral_publication(project, "review-refused", 1, &catalog, &handlers)
+            .is_err()
+    );
+
     let mut calls = 0;
     for i in 0..3 {
         if i == 2 {

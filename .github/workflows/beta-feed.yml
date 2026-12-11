@@ -1,0 +1,47 @@
+name: Publish beta updater feed
+
+# Runs after a versioned beta release is public. It never runs on a tag push and
+# is not part of candidate packaging: the draft is staged first, published later.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+# One publisher at a time; a queued run waits instead of being cancelled.
+concurrency:
+  group: beta-feed
+  cancel-in-progress: false
+
+jobs:
+  beta-feed:
+    # Versioned betas only (v<x.y.z>-beta.<n>). Stable, the rolling `nightly` and `beta`
+    # releases (no `v` prefix) and nightly builds stay out. The job publishes the `beta`
+    # release with GITHUB_TOKEN, which emits no release event, so it cannot re-trigger itself.
+    if: >-
+      github.event.release.prerelease
+      && startsWith(github.event.release.tag_name, 'v')
+      && contains(github.event.release.tag_name, '-beta.')
+      && !contains(github.event.release.tag_name, 'nightly')
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the immutable release tag
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          sparse-checkout: |
+            scripts/publish-beta-feed.sh
+            src-tauri/tauri.conf.json
+
+      - name: Publish beta updater feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          version=$(jq -r '.version' src-tauri/tauri.conf.json)
+          [[ "v$version" == "$RELEASE_TAG" ]] || { echo "Tag $RELEASE_TAG does not match version $version" >&2; exit 1; }
+          # github.sha is the default branch tip for a release event; pass the tag's commit.
+          GITHUB_SHA="$(git rev-parse HEAD)" bash scripts/publish-beta-feed.sh "$version"

@@ -16,13 +16,14 @@ other workflows are in [Continuous Integration](ci.md).
 | `Native tests (<OS> <n>/4)` | restores the archive on the same OS and runs `--partition hash:<n>/4`; no toolchain is installed |
 | `Rust (macOS-ARM)`, `Rust (Windows-x64)` | the required check names. Each fails unless every lane and partition passed and all four partitions saw the same suite |
 
-`hash:n/4` partitions are disjoint and exhaustive. Each partition writes
-`tests run` and `tests skipped` from its nextest summary (their sum is the whole
-suite). The result job requires four count files and one total across them, so a
-partition that saw a different suite fails the check. The run counts do not add
-up to that total: every partition counts each `#[ignore]` test as skipped. A failed lane or partition fails both `Rust (macOS-ARM)` and
-`Rust (Windows-x64)` (a job result cannot name one matrix leg); the lane and
-partition jobs say which OS broke.
+The first partition lists the unpartitioned selection from the extracted archive.
+Each partition uploads the tests it ran in nextest's JUnit format, even when a
+test fails. The result job compares the four reports to the listing by binary ID
+and test name before it checks the lane and partition results. The comparison
+fails on a missing or repeated test, even if the total has not changed. It
+excludes ignored tests and setup scripts. A failed lane or partition still fails
+both `Rust (macOS-ARM)` and `Rust (Windows-x64)` (a job result cannot name one
+matrix leg); the lane and partition jobs say which OS broke.
 
 If a partition is interrupted, rerun only that job: it downloads the original
 archive (retained 7 days) and does not rebuild. If the archive expired, rerun the
@@ -42,7 +43,8 @@ cleanup is a separate change. On Linux both Clippy and the tests enable
 (repository HTTP-versus-IPC parity, the native one-shot dispatch, the desktop
 watcher event, the generated settings command). The macOS and Windows lanes do
 not enable it: those tests exercise Rust and Tauri mock-runtime logic that has no
-OS dependency. Headless coverage stays in the Remote daemon job. Two tests keep a
+OS dependency. The release-candidate filter also selects all nine when the tests
+are compiled. Headless coverage stays in the Remote daemon job. Two tests keep a
 generated-IPC half behind `ipc-mock-test`
 (`branches_detail_http_and_ipc_entry_share_cached_json_until_invalidation` and the
 `agent_run_configs` case); their HTTP half always ran, their IPC half now runs on
@@ -70,17 +72,17 @@ target dir that no later candidate could restore, and evicted older entries.
 
 Decisions:
 
-- Only a trusted default-branch run saves the Rust target caches
-  (`save-if: github.ref == 'refs/heads/main'`): a push to `main` (a release
-  snapshot), the weekly `schedule` and a manual `workflow_dispatch` on `main`.
-  Every other ref restores it. `cache-on-failure` is on for every native job, so a
-  failed or cancelled run on `main` still keeps its compilation. A miss builds
-  everything and skips no check or test.
-- sccache is removed from the macOS, Windows and Remote daemon jobs: its hit rate
-  there is at most 2% and the Rust cache carries the build. Linux keeps it until a
-  warm rerun on the same commit shows whether the 32% saves wall time; compare
-  the `Tests` step time of the first and second run, and drop it if the gain is
-  under five minutes.
+- The compiler store is a sibling of the checkout, at `${{ github.workspace }}-sccache`.
+  The path has no `.` or `..` segments: the cache action rejects those segments
+  when it saves an archive. Keeping the store outside the checkout also keeps
+  it out of repository-inspection tests.
+- Only a default-branch run saves the Rust target caches. Other refs can
+  restore those caches. All native build jobs opt in to `cache-on-failure`;
+  a cache miss builds everything and skips no check or test.
+- The current CI cache layout uses a bounded local sccache store per build lane
+  instead of the earlier GitHub object backend. Keep or remove it per lane
+  after measuring a warm comparable run. Follow the [public verification
+  procedure](ci.md#public-verification-after-the-release-cycle).
 - Run `workflow_dispatch` on `main` after a change to `Cargo.lock` or a runner
   image bump if the next release should not start cold.
 
@@ -88,7 +90,12 @@ Decisions:
 
 A push to `release/**` runs `ci.yml` with the Rust selection in
 `src-tauri/.config/nextest-release-filter.txt` (passed as `-E`), and skips Vitest.
-Pull requests, `main` and nightly run the whole suite as before.
+Pull requests, `main` and nightly run the whole suite as before. To measure a
+full-versus-selected control on the same candidate SHA, dispatch `ci.yml` on its
+candidate ref with `full_selection=true`. This runs the full Rust and Vitest
+selection without changing the candidate or publishing packages. The input is
+false by default; ordinary release pushes keep the selected tests.
+
 
 The wave validation on master already ran the full Rust and Vitest suites on the
 same code. A candidate adds only what that run cannot prove: native builds and

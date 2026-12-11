@@ -114,6 +114,7 @@ async fn github_sandbox_issue_and_pr_sources_execute_installed_authenticated_con
     let publication = publish(&f, &store, &catalog, "live-github-read", definition);
     for (kind, filter_title) in [("issue", title.as_str()), ("pull_request", pr_title)] {
         let binding = TriggerBindingDraft {
+            standing_grant: None,
             id: format!("live-{kind}"),
             publication: crate::workflows::neutral_publication::PublicationRef {
                 project: project.into(),

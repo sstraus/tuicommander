@@ -62,10 +62,37 @@ pub(crate) fn neutral_action(
     if !crate::fs::is_absolute_on_any_platform(project) {
         return Err(refusal::PROJECT_NOT_ABSOLUTE.into());
     }
-    let project = crate::progress::resolve_owning_project(Some(project))?
-        .to_string_lossy()
-        .into_owned();
+    // Workflow publications and native policy belong to the selected checkout,
+    // not the shared Progress journal owner inferred from workspace inventory.
+    let project_path = std::fs::canonicalize(project).map_err(|error| {
+        format!("project_unavailable: cannot access project root '{project}': {error}")
+    })?;
+    if !project_path.is_dir() {
+        return Err(format!(
+            "project_unavailable: project root '{}' is not a directory",
+            project_path.display()
+        ));
+    }
+    let project = project_path.to_string_lossy().into_owned();
     let store = WorkflowStore::open()?;
+    if matches!(&action, NeutralAction::SaveTriggerBinding { draft, .. } if draft.standing_grant.is_some())
+        && !matches!(&caller, Some(super::NativeCaller::Owner))
+    {
+        return Err("standing grants require authenticated Owner authority".into());
+    }
+
+    if let NeutralAction::EnableTriggerBinding {
+        id, enabled: true, ..
+    } = &action
+        && !matches!(&caller, Some(super::NativeCaller::Owner))
+        && store
+            .stored_neutral_trigger_bindings(&project)?
+            .iter()
+            .any(|binding| binding.draft.id == *id && binding.draft.standing_grant.is_some())
+    {
+        return Err("enabling a standing grant requires authenticated Owner authority".into());
+    }
+
     if matches!(&action, NeutralAction::CreateDraft { .. }) {
         crate::mcp_http::tool_usage::note_definitions_changed();
     }
@@ -112,11 +139,13 @@ pub(crate) fn neutral_action(
                 .map(NeutralReply::Draft);
         }
         NeutralAction::Start { .. }
+        | NeutralAction::StartFactory { .. }
         | NeutralAction::StartDelivery { .. }
         | NeutralAction::DeliveryRuns { .. }
         | NeutralAction::PrReviewTargets { .. }
         | NeutralAction::StartPrReview { .. }
         | NeutralAction::ListRuns { .. }
+        | NeutralAction::ReleaseWorkspace { .. }
         | NeutralAction::Inspect { .. }
         | NeutralAction::Events { .. }
         | NeutralAction::Cancel { .. }

@@ -1,6 +1,7 @@
 import { createEffect, createRoot, on } from "solid-js";
 import { urlResolverRegistry } from "../components/CommandPalette/urlPaste";
 import type { ReviewThreadsPage } from "../components/PrDiffTab/reviewThreads";
+import backendContract from "../data/backend-contract.json";
 import { startWork } from "../hooks/git/startWork";
 import { invoke, listen } from "../invoke";
 import { activityStore } from "../stores/activityStore";
@@ -502,7 +503,10 @@ function createPluginRegistry() {
 					shellState: terminal.shellState,
 					agentType: terminal.agentType,
 					agentActive: terminal.agentType !== null,
-					awaitingInput: terminal.awaitingInput,
+					awaitingInput:
+						terminal.sessionActivity === "question" || terminal.sessionActivity === "error"
+							? terminal.sessionActivity
+							: null,
 					repoPath,
 				};
 			},
@@ -855,7 +859,7 @@ function createPluginRegistry() {
 				// Keyed on the watch, not the plugin: a plugin with K watches used to
 				// get every change delivered to all K callbacks, and each one had no
 				// way to tell whose path it was.
-				const eventName = `plugin-fs-change-${watchId}`;
+				const eventName = `${backendContract.pluginFsChangePrefix}${watchId}`;
 				const unlisten = await listen<FsChangeEvent[]>(eventName, (event) => {
 					try {
 						callback(event.payload);
@@ -1076,7 +1080,8 @@ function createPluginRegistry() {
 						try {
 							d.dispose();
 						} catch {
-							/* cleanup best-effort */
+							// Continue disposing the remaining resources. A failed disposer
+							// has already been removed from the list and is not retried.
 						}
 					}
 				},

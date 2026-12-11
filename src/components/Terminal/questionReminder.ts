@@ -13,8 +13,8 @@ const trackers = new Set<string>();
  * The tracker is owned by the terminal's id, not by the calling component, so a remount
  * keeps the original start time and two components mounting one id cannot double-fire.
  * It ends when the terminal leaves the store. The timer starts on the awaiting false->true
- * edge and is cancelled by any clear: user input clears awaitingInput (Terminal.tsx user-input),
- * so answering one sub-question of a wizard and being asked the next restarts it. A question
+ * edge and is cancelled when a backend snapshot retracts the question context.
+ * Answering one sub-question of a wizard and then being asked the next restarts it. A question
  * whose text flips while awaiting stays one question. At most one reminder per question.
  * Idempotent: safe to call from every mount of the terminal.
  */

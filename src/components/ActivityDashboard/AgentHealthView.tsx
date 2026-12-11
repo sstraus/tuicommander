@@ -1,10 +1,14 @@
 import { For, onCleanup, Show } from "solid-js";
+import { t } from "../../i18n";
 import { waitingItemsStore } from "../../stores/waitingItems";
 import { Button } from "../ui/Button";
 import s from "./AgentHealthView.module.css";
 
 /** Agent failures and stalls. Items that wait on the user live in Plans and Stories and the bell. */
-export function AgentHealthView(props: { onOpenSession: (sessionId: string, connectionId: string | null) => void }) {
+export function AgentHealthView(props: {
+	canOpenSession: (sessionId: string, connectionId: string | null) => boolean;
+	onOpenSession: (sessionId: string, connectionId: string | null) => void;
+}) {
 	onCleanup(waitingItemsStore.retain({ health: true }));
 	return (
 		<section class={s.health} aria-label="Agent health" aria-busy={waitingItemsStore.loading()}>
@@ -39,9 +43,14 @@ export function AgentHealthView(props: { onOpenSession: (sessionId: string, conn
 									<Show when={agent.connectionId}>
 										<p>Remote: {agent.connectionId}</p>
 									</Show>
-									<Button size="compact" onClick={() => props.onOpenSession(agent.sessionId, agent.connectionId)}>
-										Inspect terminal
-									</Button>
+									<Show
+										when={props.canOpenSession(agent.sessionId, agent.connectionId)}
+										fallback={<p>{t("activity.sessionUnavailable", "Session unavailable")}</p>}
+									>
+										<Button size="compact" onClick={() => props.onOpenSession(agent.sessionId, agent.connectionId)}>
+											{t("activity.continueHere", "Continue here")}
+										</Button>
+									</Show>
 								</article>
 							)}
 						</For>

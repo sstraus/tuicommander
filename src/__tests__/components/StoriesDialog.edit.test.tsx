@@ -63,7 +63,7 @@ beforeEach(() => {
 				},
 			};
 		if (action.action === "update_story") {
-			if (conflict) throw new Error("stale story revision: expected 7, current 8");
+			if (conflict) throw new Error("stale_revision: expected 7, current 8");
 			return { type: "story", value: { ...baseline, revision: 8 } };
 		}
 		throw new Error(`Unexpected action ${action.action}`);

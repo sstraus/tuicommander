@@ -721,7 +721,11 @@ describe("Chat dictation completion", () => {
 		const ui = render(() => <Terminal id={id} cwd="/repo" alwaysVisible />);
 		fireEvent.click(ui.getByRole("tab", { name: "Chat" }));
 		await readyEditor(ui.container);
-		terminalsStore.update(id, { awaitingInput: "question", questionText: "Provide details" });
+		terminalsStore.update(id, {
+			sessionActivity: "question",
+			awaitingInput: "question",
+			questionText: "Provide details",
+		});
 		expect(ui.getByLabelText("Native terminal question")).toBeTruthy();
 		await dictate(true);
 		await waitFor(() => expect(pty.sendCommand).toHaveBeenCalledTimes(1));

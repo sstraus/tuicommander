@@ -59,7 +59,7 @@ function noteCompletion(sessionId: string, termId: string | null, completion: Se
 	const previous = lastCompletion.get(sessionId);
 	const target = termId ?? previous?.termId;
 	const sequence = completion?.sequence ?? 0;
-	if (termId) lastCompletion.set(sessionId, { sequence, termId });
+	if (termId) lastCompletion.set(sessionId, { sequence: Math.max(sequence, previous?.sequence ?? 0), termId });
 	else lastCompletion.delete(sessionId);
 	if (!target || !previous || !completion || sequence <= previous.sequence) return;
 	for (const listener of completionListeners) listener(target, completion);
@@ -112,26 +112,20 @@ function listNativeSessionsWithTimeout(): Promise<SessionLifecycleResponse[]> {
  */
 function applySessionState(termId: string, sessionId: string, state: BackendSessionState | null | undefined): void {
 	const shellState = toShellState(state?.shell_state);
-	const wasAwaiting = terminalsStore.get(termId)?.awaitingInput === "question";
-	const isAwaiting = state?.awaiting_input === true;
+	const wasAwaiting = terminalsStore.get(termId)?.sessionActivity === "question";
+	const activity = toSessionActivity(state?.activity);
+	const isAwaiting = activity === "question";
 	terminalsStore.update(termId, {
 		agentState: toAgentLifecycleState(state?.agent_state),
-		sessionActivity: toSessionActivity(state?.activity),
+		sessionActivity: activity,
 		providerRecovery: state?.provider_recovery ?? null,
 		// SessionState snapshots are complete. Rust omits Option::None fields,
 		// therefore absence retracts context instead of meaning "unchanged".
 		agentIntent: state?.agent_intent ?? null,
 		currentTool: state?.current_tool ?? null,
 		lastPrompt: state?.last_prompt ?? null,
-		// API failure is durable backend state, not a question. Idle snapshots
-		// must not erase the red dot set by the parsed-event consumer.
-		// A refused native turn (agent_state=error) shows the same red state.
-		awaitingInput:
-			state?.activity === "error" || state?.last_error || state?.agent_state === "error"
-				? "error"
-				: isAwaiting
-					? "question"
-					: null,
+		// Retain question context, never a parallel error/activity decision.
+		awaitingInput: isAwaiting ? "question" : null,
 		lastError: state?.last_error ?? null,
 		awaitingInputConfident: state?.question_confident === true,
 		questionText: isAwaiting ? (state?.question_text ?? null) : null,

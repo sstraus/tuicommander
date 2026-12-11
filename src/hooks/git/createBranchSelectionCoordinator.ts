@@ -348,7 +348,9 @@ export function createBranchSelectionCoordinator(deps: BranchSelectionCoordinato
 					paneLayoutStore.reset();
 				}
 				// Prefer a terminal that is awaiting input (question/error), then lastActive, then first
-				const awaitingId = validTerminals.find((id) => terminalsStore.get(id)?.awaitingInput);
+				const awaitingId = validTerminals.find((id) =>
+					["question", "error"].includes(terminalsStore.get(id)?.sessionActivity ?? ""),
+				);
 				if (awaitingId) {
 					terminalsStore.setActive(awaitingId);
 				} else {

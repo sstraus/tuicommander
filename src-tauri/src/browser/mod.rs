@@ -15,6 +15,7 @@ pub(crate) mod install;
 mod keymap;
 pub(crate) mod mcp;
 mod mcp_act;
+mod mcp_action;
 pub(crate) mod mcp_cdp;
 mod mcp_driver;
 mod mcp_effects;

@@ -183,12 +183,8 @@ fn script_versions_survive_reopen_without_changing_published_pins() {
     store
         .save_reusable_operation("/project", 0, first.clone(), &catalog, &registry())
         .unwrap();
-    catalog
-        .register(
-            store
-                .get_reusable_operation("/project", &first.id, &catalog, &registry())
-                .unwrap(),
-        )
+    catalog = store
+        .build_project_catalog("/project", &WorkflowCatalog::new(), &registry())
         .unwrap();
     let mut graph = definition();
     graph.instances.push(instance(&first));
@@ -210,16 +206,13 @@ fn script_versions_survive_reopen_without_changing_published_pins() {
     let store = WorkflowStore::open_at(&db).unwrap();
     assert_eq!(
         store
-            .get_reusable_operation("/project", &first.id, &catalog, &registry())
-            .unwrap(),
-        first
+            .build_project_catalog("/project", &WorkflowCatalog::new(), &registry())
+            .unwrap()
+            .get(&first.id),
+        Some(&first)
     );
-    catalog
-        .register(
-            store
-                .get_reusable_operation("/project", &next.id, &catalog, &registry())
-                .unwrap(),
-        )
+    catalog = store
+        .build_project_catalog("/project", &WorkflowCatalog::new(), &registry())
         .unwrap();
     assert_eq!(
         store
@@ -233,14 +226,16 @@ fn script_versions_survive_reopen_without_changing_published_pins() {
     );
     assert!(
         store
-            .get_reusable_operation("/other", &first.id, &catalog, &registry())
-            .unwrap_err()
-            .contains("not found")
+            .build_project_catalog("/other", &WorkflowCatalog::new(), &registry())
+            .unwrap()
+            .get(&first.id)
+            .is_none()
     );
     assert!(
         store
-            .get_reusable_operation("/project", &first.id, &catalog, &unavailable_registry())
-            .unwrap_err()
+            .build_project_catalog("/project", &WorkflowCatalog::new(), &unavailable_registry())
+            .err()
+            .unwrap()
             .contains("handler unavailable")
     );
 }
@@ -266,7 +261,7 @@ fn reusable_save_rejects_stale_writers_native_targets_and_invalid_scripts() {
     assert_eq!(
         b.save_reusable_operation("/project", 1, skipped, &catalog, &registry())
             .unwrap_err(),
-        "invalid reusable operation version: expected_version=1, descriptor version=3"
+        "invalid: invalid reusable operation version: expected_version=1, descriptor version=3"
     );
     let mut native = script();
     native.target = None;
@@ -305,49 +300,6 @@ fn reusable_save_rejects_stale_writers_native_targets_and_invalid_scripts() {
     }
 }
 
-// Catches: treating outcomes or IO schemas hidden in config as a valid result,
-// or letting a script's exit success stand in for its required typed output.
-#[test]
-fn output_contract_rejects_unknown_outcomes_missing_and_wrong_typed_fields() {
-    let mut catalog = WorkflowCatalog::new();
-    let descriptor = script();
-    catalog.register(descriptor.clone()).unwrap();
-    let pin = catalog.pin(&descriptor.id).unwrap();
-    for (outcome, values, message) in [
-        ("unknown", BTreeMap::new(), "unknown outcome"),
-        ("done", BTreeMap::new(), "required field missing"),
-        (
-            "done",
-            BTreeMap::from([("text".into(), json!(42))]),
-            "wrong type",
-        ),
-        (
-            "done",
-            BTreeMap::from([("schema".into(), json!({}))]),
-            "unknown field",
-        ),
-    ] {
-        assert!(
-            catalog
-                .validate_output(&pin, &handlers(), outcome, &values)
-                .unwrap_err()
-                .contains(message)
-        );
-    }
-    assert_eq!(
-        catalog
-            .validate_output(
-                &pin,
-                &handlers(),
-                "done",
-                &BTreeMap::from([("text".into(), json!("result"))])
-            )
-            .unwrap()
-            .get("text"),
-        Some(&json!("result"))
-    );
-}
-
 fn subflow(store: &WorkflowStore, catalog: &WorkflowCatalog) -> ActivityDescriptor {
     let child = store
         .save_neutral_contract_fixture("/project", "child", 0, definition(), catalog, &handlers())
@@ -379,12 +331,8 @@ fn subflow_operation_pins_target_and_validates_its_complete_interface() {
     store
         .save_reusable_operation("/project", 0, descriptor.clone(), &catalog, &registry())
         .unwrap();
-    catalog
-        .register(
-            store
-                .get_reusable_operation("/project", &descriptor.id, &catalog, &registry())
-                .unwrap(),
-        )
+    catalog = store
+        .build_project_catalog("/project", &WorkflowCatalog::new(), &registry())
         .unwrap();
     let mut root = definition();
     root.instances.push(instance(&descriptor));
@@ -511,8 +459,9 @@ fn reusable_read_rejects_tampered_and_rehashed_identity_mismatch() {
         .unwrap();
         assert!(
             store
-                .get_reusable_operation("/project", &script().id, &catalog, &registry())
-                .unwrap_err()
+                .build_project_catalog("/project", &catalog, &registry())
+                .err()
+                .unwrap()
                 .contains("identity or content mismatch"),
             "{field}"
         );
@@ -564,12 +513,6 @@ fn reusable_targets_cannot_impersonate_native_or_other_handler_kinds() {
         .unwrap();
         assert!(
             store
-                .get_reusable_operation("/project", &forged.id, &catalog, &registry)
-                .unwrap_err()
-                .contains("handler kind")
-        );
-        assert!(
-            store
                 .build_project_catalog("/project", &catalog, &registry)
                 .err()
                 .unwrap()
@@ -590,29 +533,6 @@ fn reusable_targets_cannot_impersonate_native_or_other_handler_kinds() {
         assert!(
             service
                 .publish(Some(&TestContext), "/project", &id, 0, graph.clone())
-                .unwrap_err()
-                .contains("handler kind")
-        );
-        store
-            .save_neutral_contract_fixture(
-                "/project",
-                &id,
-                0,
-                graph,
-                &direct,
-                &registry.available_handlers(),
-            )
-            .unwrap();
-        assert!(
-            service
-                .check_dispatch(
-                    Some(&TestContext),
-                    "/project",
-                    &id,
-                    1,
-                    &BTreeMap::from([("text".into(), json!("sample"))]),
-                    None
-                )
                 .unwrap_err()
                 .contains("handler kind")
         );
@@ -647,9 +567,10 @@ fn save_and_project_builder_refuse_catalog_collisions() {
     );
     assert!(
         store
-            .get_reusable_operation("/project", &script().id, &WorkflowCatalog::new(), &registry)
-            .unwrap_err()
-            .contains("not found")
+            .build_project_catalog("/project", &WorkflowCatalog::new(), &registry)
+            .unwrap()
+            .get(&script().id)
+            .is_none()
     );
     store
         .save_reusable_operation("/project", 0, script(), &WorkflowCatalog::new(), &registry)
@@ -663,12 +584,6 @@ fn save_and_project_builder_refuse_catalog_collisions() {
     );
     let mut same = WorkflowCatalog::new();
     same.register(script()).unwrap();
-    assert_eq!(
-        store
-            .get_reusable_operation("/project", &script().id, &same, &registry)
-            .unwrap(),
-        script()
-    );
     assert!(
         store
             .save_reusable_operation("/project", 0, script(), &same, &registry)
@@ -688,9 +603,8 @@ fn save_and_project_builder_refuse_catalog_collisions() {
     changed.register(conflicting).unwrap();
     assert!(
         store
-            .get_reusable_operation("/project", &script().id, &changed, &registry)
-            .unwrap_err()
-            .contains("collision")
+            .build_project_catalog("/project", &changed, &registry)
+            .is_err()
     );
 }
 
@@ -791,10 +705,11 @@ fn published_subflow_registers_the_exact_publication_without_a_caller_supplied_h
     store
         .save_reusable_operation("/project", 0, descriptor.clone(), &catalog, &registry())
         .unwrap();
-    let saved = store
-        .get_reusable_operation("/project", &id, &catalog, &registry())
+    let reopened = store
+        .build_project_catalog("/project", &catalog, &registry())
         .unwrap();
-    assert_eq!(saved, descriptor);
+    let saved = reopened.get(&id).unwrap();
+    assert_eq!(saved, &descriptor);
     assert_eq!(
         saved.target,
         Some(ReusableTarget::Subflow {
@@ -811,7 +726,7 @@ fn published_subflow_registers_the_exact_publication_without_a_caller_supplied_h
     // A parent can use it: the publication closure carries exactly this child pin.
     catalog.register(saved.clone()).unwrap();
     let mut root = definition();
-    root.instances.push(instance(&saved));
+    root.instances.push(instance(saved));
     let parent = store
         .save_neutral_contract_fixture("/project", "root", 0, root, &catalog, &handlers())
         .unwrap();

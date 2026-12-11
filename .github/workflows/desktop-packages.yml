@@ -1,0 +1,383 @@
+name: Desktop packages
+
+on:
+  workflow_call:
+    inputs:
+      commit:
+        type: string
+        required: true
+      nightly:
+        type: boolean
+        default: false
+      draft_id:
+        type: string
+      draft_tag:
+        type: string
+
+env:
+  SCCACHE_IDLE_TIMEOUT: "0"
+  RUST_VERSION: "1.99.1"
+
+jobs:
+  build:
+    # macOS packaging exceeded 135m in run 48653107012 with a cold compiler cache.
+    # Keep time for compilation, signing and packaging; other legs are unchanged.
+    timeout-minutes: ${{ matrix.platform == 'macos-latest' && 240 || ((matrix.platform == 'windows-latest' || matrix.label == 'Linux-x64') && 105 || 90) }}
+    permissions:
+      contents: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: '--target aarch64-apple-darwin'
+            label: macOS-ARM
+          # --features vulkan: GPU dictation through whisper.cpp's Vulkan backend.
+          # With the loader but no usable Vulkan device whisper.cpp runs on the
+          # CPU; without the loader the binary does not start, so every Linux
+          # package carries or requires libvulkan.so.1, and the Windows
+          # installer adds vulkan-1.dll when System32 has none.
+          - platform: ubuntu-22.04
+            args: '--features vulkan'
+            label: Linux-x64
+          # Native runner: frontend and both sidecars inherit the ARM64 host.
+          - platform: ubuntu-22.04-arm
+            args: '--features vulkan'
+            label: Linux-ARM64
+          - platform: windows-latest
+            args: '--bundles nsis --features vulkan'
+            label: Windows-x64
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # src/plugins.rs embeds the bundled plugins with include_str!, and
+          # they live in the `plugins` submodule. Without this the crate
+          # cannot compile at all.
+          submodules: recursive
+          ref: ${{ inputs.commit }}
+
+      - name: Restore identical candidate package inputs
+        id: reuse
+        if: ${{ !inputs.nightly }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.label }}
+        run: bash scripts/reuse-candidate-packages.sh
+
+      - name: Patch nightly version
+        if: inputs.nightly
+        shell: bash
+        run: bash scripts/patch-nightly-version.sh
+
+      - name: Install Linux dependencies
+        if: ${{ steps.reuse.outputs.restored != 'true' && (startsWith(matrix.platform, 'ubuntu-')) }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev mold libvulkan-dev rpm rpm2cpio cpio binutils libarchive-tools
+
+      # whisper-rs-sys needs VULKAN_SDK (headers, glslc, the Windows import
+      # library) for the vulkan feature. The stripped-down SDK has no Linux
+      # libvulkan.so; libvulkan-dev above links it.
+      - name: Install Vulkan SDK
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform != 'macos-latest' && matrix.label != 'Linux-ARM64') }}
+        uses: jakoch/install-vulkan-sdk-action@655818d26aa39d663e587b5620dd26519358981f # v1.5.4
+        with:
+          vulkan_version: 1.4.309.0
+          cache: true
+          stripdown: true
+
+      # The SDK action downloads x64 binaries; Ubuntu 22.04 has no glslc package.
+      - name: Configure native ARM64 Vulkan tools
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.label == 'Linux-ARM64') }}
+        run: |
+          test "$(uname -m)" = aarch64
+          sudo apt-get install -y cmake ninja-build python-is-python3 pkg-config
+          bash scripts/build-linux-arm64-glslc.sh "$RUNNER_TEMP/glslc-source" "$RUNNER_TEMP/glslc"
+          echo "$RUNNER_TEMP/glslc/bin" >> "$GITHUB_PATH"
+          echo "VULKAN_SDK=$RUNNER_TEMP/glslc" >> "$GITHUB_ENV"
+
+      # Keep the Windows build/target dir short (C:/t): whisper.cpp's nested
+      # CMake TryCompile paths can exceed the 260-char MAX_PATH that MSBuild's
+      # FileTracker enforces. tauri-action honours CARGO_TARGET_DIR for artifact
+      # discovery (see tauri-action/src/utils.ts).
+      - name: Short CARGO_TARGET_DIR (Windows)
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform == 'windows-latest') }}
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=C:/t" >> "$GITHUB_ENV"
+
+      # whisper-rs-sys adds every directory below its CMake build tree as a rustc
+      # -L path. The Visual Studio generator of CMake 4.5 (3.29 does not) makes
+      # Debug, MinSizeRel, RelWithDebInfo and Release folders for each target,
+      # also in the vulkan-shaders-gen sub-build. With --features vulkan, the rustc command
+      # for tuicommander_lib became 35,835 characters, and sccache 0.19 cannot
+      # spawn more than 32,767 on Windows (os error 206). Only Release is built,
+      # so CMake makes only Release folders: 60 fewer -L paths, 28,772 characters.
+      # CMake reads this variable from the environment, so the sub-build gets it too.
+      - name: Build only the Release CMake configuration (Windows)
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform == 'windows-latest') }}
+        shell: bash
+        run: echo "CMAKE_CONFIGURATION_TYPES=Release" >> "$GITHUB_ENV"
+
+      # The windows-latest image (mid windows-2025/2026 migration) ships VS 18
+      # 2026, but the preinstalled CMake is too old to know that generator —
+      # whisper-rs-sys's build fails with "CMake Error: generator: Visual
+      # Studio 18 2026". Install the latest CMake, which recognises it.
+      - name: Upgrade CMake (Windows)
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform == 'windows-latest') }}
+        uses: lukka/get-cmake@latest
+
+      # MSVC 14.52 (VS 18) rejects any Clang older than 22 with a static_assert
+      # (STL1000) in yvals_core.h, so bindgen's libclang parse of the
+      # webrtc-audio-processing headers fails. bindgen only reads declarations:
+      # use MSVC's documented opt-out for that check.
+      - name: Let bindgen parse the VS 18 STL (Windows)
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform == 'windows-latest') }}
+        shell: bash
+        run: echo "BINDGEN_EXTRA_CLANG_ARGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@v5
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        with:
+          python-version: '3.12'
+
+      # webrtc-audio-processing builds the bundled APM (dictation echo
+      # cancellation) with meson and ninja, which no runner image ships. pip
+      # rather than apt/brew/choco so every leg gets the same version: Ubuntu
+      # 22.04 packages meson 0.61, which is older than the abseil wrap expects.
+      # The build also fetches abseil-cpp from github.com while it runs.
+      - name: Install meson and ninja
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        shell: bash
+        run: python -m pip install --upgrade meson ninja
+
+      # The NSIS hook installs this loader only where System32 has none.
+      - name: Fetch Vulkan loader for the installer (Windows)
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform == 'windows-latest') }}
+        shell: bash
+        run: python scripts/fetch-vulkan-loader.py
+
+      - uses: pnpm/action-setup@v4
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+
+      - name: Setup Node.js
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Setup sccache
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        uses: mozilla-actions/sccache-action@v0.0.10
+
+      - name: Rust cache
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          cache-on-failure: true
+          cache-directories: ${{ matrix.platform == 'windows-latest' && 'C:/t' || '' }}
+
+      # A restored Windows build cache (C:/t) may hold a CMakeCache.txt from an
+      # older VS generator (e.g. VS 17 2022). When the runner image moves to a
+      # newer VS (18 2026), CMake aborts: "generator does not match the generator
+      # used previously". Drop the stale CMake config so whisper-rs-sys
+      # reconfigures against the current toolchain (sccache still caches the
+      # actual compiles, so the rebuild cost is minimal).
+      - name: Clear stale CMake cache (Windows)
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform == 'windows-latest') }}
+        shell: pwsh
+        run: |
+          if (Test-Path C:/t) {
+            Get-ChildItem -Path C:/t -Recurse -Force -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -eq 'CMakeCache.txt' -or $_.Name -eq 'CMakeFiles' } |
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      # whisper-rs-sys passes every GGML_* env var to CMake but does not declare
+      # it with rerun-if-env-changed, so cargo keeps a restored ggml build that
+      # was configured with other flags (#151). Drop its build-script output and
+      # fingerprints so CMake runs again with the GGML_NATIVE value below.
+      - name: Drop cached whisper-rs-sys build
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        shell: bash
+        run: |
+          target="${CARGO_TARGET_DIR:-src-tauri/target}"
+          [ -d "$target" ] || exit 0
+          find "$target/" -maxdepth 4 -type d \( -path '*/build/whisper-rs-sys-*' -o -path '*/.fingerprint/whisper-rs-sys-*' \) \
+            -prune -print -exec rm -rf {} +
+
+      - name: Install frontend dependencies
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Import macOS signing certificate
+        if: ${{ steps.reuse.outputs.restored != 'true' && (startsWith(matrix.platform, 'macos-')) }}
+        env:
+          DEVELOPER_ID_CERT_BASE64: ${{ secrets.DEVELOPER_ID_CERT_BASE64 }}
+          DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 16)
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          CERT_PATH=$RUNNER_TEMP/cert.p12
+          echo "$DEVELOPER_ID_CERT_BASE64" | base64 --decode > "$CERT_PATH"
+          security import "$CERT_PATH" \
+            -k "$KEYCHAIN_PATH" \
+            -P "$DEVELOPER_ID_CERT_PASSWORD" \
+            -T /usr/bin/codesign
+          rm -f "$CERT_PATH"
+
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          # Preserve the existing list as separate keychain arguments.
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep "Developer ID Application:" | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
+      - name: Write Apple API key file for notarization
+        if: ${{ steps.reuse.outputs.restored != 'true' && (startsWith(matrix.platform, 'macos-')) }}
+        env:
+          NOTARIZE_KEY_BASE64: ${{ secrets.NOTARIZE_KEY_BASE64 }}
+          NOTARIZE_KEY_ID: ${{ secrets.NOTARIZE_KEY_ID }}
+        run: |
+          KEY_PATH="$RUNNER_TEMP/AuthKey_${NOTARIZE_KEY_ID}.p8"
+          echo "$NOTARIZE_KEY_BASE64" | base64 --decode > "$KEY_PATH"
+          echo "APPLE_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+
+      - id: package
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ inputs.nightly && github.token || '' }}
+          # sccache
+          SCCACHE_GHA_ENABLED: "true"
+          RUSTC_WRAPPER: "sccache"
+          CARGO_INCREMENTAL: "0"
+          CMAKE_C_COMPILER_LAUNCHER: "sccache"
+          CMAKE_CXX_COMPILER_LAUNCHER: "sccache"
+          # mold linker on Linux
+          RUSTFLAGS: ${{ startsWith(matrix.label, 'Linux-') && '-C link-arg=-fuse-ld=mold' || '' }}
+          # macOS signing — uses certificate imported in previous step
+          APPLE_CERTIFICATE: ${{ secrets.DEVELOPER_ID_CERT_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
+          # macOS notarization — API key written to file in previous step
+          APPLE_API_KEY_PATH: ${{ env.APPLE_API_KEY_PATH }}
+          APPLE_API_ISSUER: ${{ secrets.NOTARIZE_ISSUER_ID }}
+          APPLE_API_KEY: ${{ secrets.NOTARIZE_KEY_ID }}
+          # Updater artifact signing
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # whisper.cpp build flags per platform:
+          # - macOS: override -march to avoid i8mm detection mismatch on M-series < M4 (Metal GPU always active)
+          # - Linux: -fPIC required for whisper-rs-sys static linking
+          # - Windows: -Z7 for sccache MSVC compat
+          # GGML_NATIVE OFF on every leg: ggml must target a fixed CPU baseline, not the
+          # runner CPU. x64 then gets SSE4.2/AVX/AVX2/FMA/F16C/BMI2 and no AVX-512, which
+          # crashed dictation on AVX2-only CPUs (#151). macOS keeps only -march=armv8.4-a,
+          # which every M1 supports; native would add the runner chip's features.
+          GGML_NATIVE: "OFF"
+          # The NSIS hook fails the build instead of shipping without the loader.
+          TUIC_REQUIRE_VULKAN_LOADER: ${{ matrix.label == 'Windows-x64' && '1' || '' }}
+          CMAKE_C_FLAGS: ${{ matrix.label == 'macOS-ARM' && '-march=armv8.4-a' || matrix.label == 'Linux-ARM64' && '-fPIC -march=armv8-a' || matrix.label == 'Linux-x64' && '-fPIC' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
+          CMAKE_CXX_FLAGS: ${{ matrix.label == 'macOS-ARM' && '-march=armv8.4-a' || matrix.label == 'Linux-ARM64' && '-fPIC -march=armv8-a' || matrix.label == 'Linux-x64' && '-fPIC' || matrix.label == 'Windows-x64' && '-Z7' || '' }}
+        with:
+          tauriScript: pnpm tauri
+          tagName: ${{ inputs.nightly && 'nightly' || '' }}
+          releaseName: ${{ inputs.nightly && 'TUICommander Nightly' || '' }}
+          releaseDraft: false
+          prerelease: ${{ inputs.nightly }}
+          includeUpdaterJson: ${{ inputs.nightly }}
+          # tauri.conf.json enables the non-default dictation feature for bundles.
+          args: ${{ matrix.args }}
+
+      # Proves the shipped ggml has no AVX-512 (zmm) code. A failure keeps the
+      # draft release from being published by finalize-release.
+      - name: Check ggml x86-64 baseline (no AVX-512)
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.label == 'Linux-x64' || matrix.label == 'Windows-x64') }}
+        shell: bash
+        run: bash scripts/check-ggml-x86-baseline.sh "${CARGO_TARGET_DIR:-src-tauri/target}"
+
+      # The vulkan build imports libvulkan.so.1 and does not start without it.
+      # The .deb/.rpm declare the loader package; the AppImage must carry it.
+      - name: Check AppImage carries the Vulkan loader
+        if: ${{ steps.reuse.outputs.restored != 'true' && (startsWith(matrix.label, 'Linux-')) }}
+        run: bash scripts/check-appimage-vulkan-loader.sh src-tauri/target/release/bundle/appimage
+
+      - name: Verify native Linux desktop packages and write checksums
+        if: ${{ steps.reuse.outputs.restored != 'true' && (startsWith(matrix.label, 'Linux-')) }}
+        run: bash scripts/check-linux-desktop-packages.sh src-tauri/target/release "${{ matrix.label }}"
+
+      - name: Stage newly built candidate packages
+        if: ${{ !inputs.nightly && steps.reuse.outputs.restored != 'true' }}
+        shell: bash
+        env:
+          ARTIFACT_PATHS: ${{ steps.package.outputs.artifactPaths }}
+          PLATFORM: ${{ matrix.label }}
+        run: |
+          stage="$RUNNER_TEMP/candidate-assets"
+          mkdir -p "$stage"
+          artifacts=$(jq -er 'if type == "array" and length > 0 then .[] else error("missing desktop artifacts") end' <<< "$ARTIFACT_PATHS" | tr -d '\r')
+          while IFS= read -r artifact; do
+            name=$(basename "$artifact")
+            if [[ "$PLATFORM" == macOS-ARM && "$name" == TUICommander.app.tar.gz* ]]; then
+              name="TUICommander_aarch64${name#TUICommander}"
+            fi
+            cp "$artifact" "$stage/$name"
+            [[ ! -s "$artifact.sig" ]] || cp "$artifact.sig" "$stage/$name.sig"
+          done <<< "$artifacts"
+          if [[ "$PLATFORM" == Linux-* ]]; then
+            cp "src-tauri/target/release/bundle/SHA256SUMS-$PLATFORM.txt" "$stage/"
+          fi
+
+      - uses: actions/upload-artifact@v6
+        if: ${{ !inputs.nightly }}
+        with:
+          name: ${{ steps.reuse.outputs.artifact }}
+          path: ${{ runner.temp }}/candidate-assets/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+      - name: Attach packages to the candidate draft
+        if: ${{ !inputs.nightly }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ inputs.draft_id }}
+          CANDIDATE_TAG: ${{ inputs.draft_tag }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" |
+            jq -e --arg sha "$(git rev-parse HEAD)" --arg tag "$CANDIDATE_TAG" '
+              .draft and .tag_name == $tag and .target_commitish == $sha' >/dev/null
+          gh release upload "$CANDIDATE_TAG" "$RUNNER_TEMP/candidate-assets"/* --clobber
+
+      - name: Attach nightly Linux checksums
+        if: inputs.nightly && startsWith(matrix.label, 'Linux-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload nightly "src-tauri/target/release/bundle/SHA256SUMS-${{ matrix.label }}.txt" --clobber
+
+      - name: Cleanup macOS keychain
+        if: always() && startsWith(matrix.platform, 'macos-')
+        run: |
+          security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          rm -f "$APPLE_API_KEY_PATH" 2>/dev/null || true

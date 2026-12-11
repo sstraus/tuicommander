@@ -7,6 +7,12 @@ name: Remote daemon
 on:
   workflow_call:
     inputs:
+      draft_tag:
+        description: Temporary tag name of the candidate draft.
+        type: string
+      draft_id:
+        description: SHA-bound candidate draft to verify before upload.
+        type: string
       ref:
         description: Exact public snapshot to build (defaults to the caller ref).
         type: string
@@ -33,7 +39,7 @@ env:
 
 jobs:
   remote-daemon:
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.platform == 'macos-latest' && 90 || 45 }}
     permissions:
       contents: write
     strategy:
@@ -88,9 +94,11 @@ jobs:
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-          echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++" >> $GITHUB_ENV
+          {
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
+            echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"
+            echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++"
+          } >> "$GITHUB_ENV"
 
       - name: Install Rust ${{ env.RUST_VERSION }}
         uses: dtolnay/rust-toolchain@stable
@@ -230,12 +238,20 @@ jobs:
       - name: Upload to release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRAFT_ID: ${{ inputs.draft_id }}
+          DRAFT_TAG: ${{ inputs.draft_tag }}
         shell: bash
         run: |
           if [ "${{ inputs.nightly }}" = "true" ]; then
             TAG=nightly
           else
             TAG="v$(jq -r '.version' src-tauri/tauri.conf.json)"
+          fi
+          if [[ -n "$DRAFT_ID" ]]; then
+            TAG="$DRAFT_TAG"
+            sha=$(git rev-parse HEAD)
+            gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" | jq -e --arg tag "$TAG" --arg sha "$sha" '
+              .draft and .tag_name == $tag and .target_commitish == $sha' >/dev/null
           fi
           ASSETS=""
           for BIN in tuic-remote tuic-bridge; do
@@ -244,5 +260,6 @@ jobs:
             ASSETS="$ASSETS $ASSET"
           done
           # Nightly cleanup creates the release before this job starts.
-          # shellcheck disable=SC2086 — the asset names carry no spaces.
+          # The generated asset names carry no spaces.
+          # shellcheck disable=SC2086
           gh release upload "${TAG}" $ASSETS --clobber

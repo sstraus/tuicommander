@@ -259,7 +259,7 @@ it("rejects empty Ideas narration while retaining the add control", () => {
 	for (const idea of [...ideasStore.state.ideas]) ideasStore.removeIdea(idea.id);
 	const { container, getByTitle } = renderPanel();
 	expect(container.textContent).not.toContain("Add one below");
-	expect(container.textContent).toContain("No ideas yet.");
+	expect(container.textContent).toContain("Capture a thought here, then turn it into a plan or agent task.");
 	expect(container.querySelector("textarea")?.placeholder).toBe("New idea…");
 	expect(getByTitle("Add idea (Enter)")).not.toBeNull();
 });

@@ -1,11 +1,12 @@
 use crate::pty::spawn_reader_thread;
 use crate::{AppState, MAX_CONCURRENT_SESSIONS, PtySession};
-use axum::extract::{ConnectInfo, Query, State};
+use axum::Json;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json};
 use parking_lot::Mutex;
 use portable_pty::{CommandBuilder, PtySize};
+#[cfg(test)]
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -13,11 +14,24 @@ use std::sync::atomic::AtomicBool;
 use tauri::Emitter;
 use uuid::Uuid;
 
-use super::guards::{Authenticated, require_local_or_auth};
+use super::guards::CallerAuthority;
 use super::types::*;
 
-pub(super) async fn boss_attention(State(state): State<Arc<AppState>>) -> Response {
-    match tokio::task::spawn_blocking(move || crate::boss_attention::snapshot(&state)).await {
+#[derive(serde::Deserialize)]
+pub(super) struct AttentionQuery {
+    #[serde(default)]
+    local_only: bool,
+}
+
+pub(super) async fn boss_attention(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<AttentionQuery>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        crate::boss_attention::snapshot(&state, query.local_only)
+    })
+    .await
+    {
         Ok(snapshot) => Json(snapshot).into_response(),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -82,11 +96,10 @@ pub(super) async fn detect_agent_binary_http(Query(q): Query<DetectBinaryQuery>)
 }
 
 pub(super) async fn prepare_agent_launch_args_http(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(body): Json<PrepareAgentLaunchArgsRequest>,
 ) -> Response {
-    if let Err(response) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(response) = caller.require_owner() {
         return response.into_response();
     }
     Json(
@@ -150,11 +163,10 @@ pub(super) async fn resolve_prompt_variables_http(Json(body): Json<serde_json::V
 }
 
 pub(super) async fn execute_headless_prompt_http(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     let command = match body
@@ -249,11 +261,10 @@ pub(super) async fn verify_agent_session_http(
 
 pub(super) async fn spawn_agent_session(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(body): Json<SpawnAgentRequest>,
 ) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     if state.session_maps.sessions.len() >= MAX_CONCURRENT_SESSIONS {
@@ -665,8 +676,7 @@ mod tests {
                     })).unwrap();
                     let response = spawn_agent_session(
                         State(state.clone()),
-                        ConnectInfo(loopback()),
-                        None,
+                        CallerAuthority::from(loopback()),
                         Json(body),
                     )
                     .await;
@@ -861,7 +871,7 @@ mod tests {
             args: vec!["resume".into()],
         };
         let response =
-            prepare_agent_launch_args_http(ConnectInfo(loopback()), None, Json(request)).await;
+            prepare_agent_launch_args_http(CallerAuthority::from(loopback()), Json(request)).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response_json(response).await,
@@ -874,7 +884,7 @@ mod tests {
             args: vec!["resume".into()],
         };
         let response =
-            prepare_agent_launch_args_http(ConnectInfo(lan()), None, Json(forbidden)).await;
+            prepare_agent_launch_args_http(CallerAuthority::from(lan()), Json(forbidden)).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
@@ -945,8 +955,7 @@ mod tests {
         .unwrap();
         let response = spawn_agent_session(
             State(state.clone()),
-            ConnectInfo(loopback()),
-            None,
+            CallerAuthority::from(loopback()),
             Json(body),
         )
         .await;
@@ -1024,8 +1033,7 @@ mod tests {
         .unwrap();
         let response = spawn_agent_session(
             State(state.clone()),
-            ConnectInfo(loopback()),
-            None,
+            CallerAuthority::from(loopback()),
             Json(body),
         )
         .await;
@@ -1072,15 +1080,10 @@ mod tests {
         "192.168.1.2:1".parse().unwrap()
     }
 
-    fn authed() -> Option<Extension<Authenticated>> {
-        Some(Extension(Authenticated))
-    }
-
     #[tokio::test]
     async fn execute_headless_prompt_http_rejects_unauthenticated_non_loopback() {
         let resp = execute_headless_prompt_http(
-            ConnectInfo(lan()),
-            None,
+            CallerAuthority::from(lan()),
             Json(serde_json::json!({ "command": "echo", "args": ["x"] })),
         )
         .await;
@@ -1092,8 +1095,7 @@ mod tests {
         // Loopback with missing 'command' field must yield 400 from the validator,
         // proving the 403 guard is NOT fired for loopback callers.
         let resp = execute_headless_prompt_http(
-            ConnectInfo(loopback()),
-            None,
+            CallerAuthority::from(loopback()),
             Json(serde_json::json!({})),
         )
         .await;
@@ -1104,9 +1106,11 @@ mod tests {
     async fn execute_headless_prompt_http_authenticated_remote_passes_guard() {
         // Authenticated remote (full-trust, story 059) must pass the guard:
         // empty body yields 400 from the validator, not 403.
-        let resp =
-            execute_headless_prompt_http(ConnectInfo(lan()), authed(), Json(serde_json::json!({})))
-                .await;
+        let resp = execute_headless_prompt_http(
+            CallerAuthority::verified(lan()),
+            Json(serde_json::json!({})),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -1115,8 +1119,7 @@ mod tests {
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
         let response = spawn_agent_session(
             State(state),
-            ConnectInfo(lan()),
-            None,
+            CallerAuthority::from(lan()),
             Json(spawn_request()),
         )
         .await;
@@ -1131,8 +1134,7 @@ mod tests {
         relative.binary_path = Some("bin/agent".into());
         let response = spawn_agent_session(
             State(state.clone()),
-            ConnectInfo(loopback()),
-            None,
+            CallerAuthority::from(loopback()),
             Json(relative),
         )
         .await;
@@ -1149,8 +1151,12 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
         );
-        let response =
-            spawn_agent_session(State(state), ConnectInfo(loopback()), None, Json(missing)).await;
+        let response = spawn_agent_session(
+            State(state),
+            CallerAuthority::from(loopback()),
+            Json(missing),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             response_json(response).await["error"],
@@ -1167,8 +1173,7 @@ mod tests {
 
         let response = spawn_agent_session(
             State(state.clone()),
-            ConnectInfo(loopback()),
-            None,
+            CallerAuthority::from(loopback()),
             Json(request),
         )
         .await;
@@ -1191,8 +1196,7 @@ mod tests {
 
         let response = spawn_agent_session(
             State(state.clone()),
-            ConnectInfo(loopback()),
-            None,
+            CallerAuthority::from(loopback()),
             Json(request),
         )
         .await;
