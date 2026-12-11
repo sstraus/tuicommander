@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>A browser tab inside the workspace — TUICommander Blog</title>
+  <meta name="description" content="A Browser tab shows a page from your installed Chrome, Edge or Chromium inside TUICommander, and the same page is the one your agents read and click. You stay in control of what they may do." />
+
+  <meta property="og:title" content="A browser tab inside the workspace — TUICommander" />
+  <meta property="og:description" content="A Browser tab shows a page from your installed Chrome, Edge or Chromium inside TUICommander, and the same page is the one your agents read and click. You stay in control of what they may do." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/browser-tab.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-12-02">December 2, 2026</time>
+      <h1>A browser tab inside the workspace</h1>
+      <p class="blog-post-summary">A Browser tab shows a page from your installed Chrome, Edge or Chromium inside TUICommander, and the same page is the one your agents read and click. You stay in control of what they may do.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>Two windows, one conversation</h2>
+      <p>When an agent works on a web app, you end up with the terminal in one window and the page in another. You alt-tab to check what it did, then alt-tab back to describe what is wrong. The agent, meanwhile, cannot see the page you are looking at.</p>
+      <p>The Browser tab puts the page where the terminals are. It can sit as a tab or in a split next to the agent working on it.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>How it works</h2>
+      <p>The tab shows a page from an installed Chrome, Edge or Chromium. The browser runs headless and its screen is streamed into the tab, so the page you see is the page your agents drive. Open it from the tab menu or the <code>open-browser</code> action, or from the Command Palette: type an address with or without its scheme (<code>localhost:5173</code>, <code>github.com</code>) and the first entry, <strong>Open … in a Browser tab</strong>, opens it on Enter. The palette entry is desktop only.</p>
+      <p>Mouse, wheel, keyboard, IME and copy/paste reach the page. Native <code>&lt;select&gt;</code> lists, JavaScript dialogs, file pickers and downloads are handled by TUICommander; a download goes to your Downloads folder and a toast tells you. Links that open a new window become new Browser tabs. Right-click the page to copy its URL or open it in your external browser.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>What agents can do in it</h2>
+      <p>Agents use the <code>browser</code> tool on the same page. They read a compact text snapshot, click and fill by reference, and get a summary of what each action changed. While one acts, the tab shows a pill, a highlight on the target and a ghost pointer, so you can see what it is touching.</p>
+      <p>You decide how far it goes:</p>
+      <ul>
+        <li>Agents may inspect and navigate localhost pages without asking.</li>
+        <li>Running JavaScript (<code>eval</code>) and visiting other hosts need you to switch <strong>Agent control</strong> on in the tab’s toolbar. Agents cannot grant it, and it is forgotten when the tab closes.</li>
+        <li>While you type in the tab, agent keyboard actions wait (<code>browser_user_typing</code>).</li>
+        <li>An agent can fill a password from the secrets you stored without ever seeing it.</li>
+        <li>Agent uploads are limited to files inside the repository.</li>
+      </ul>
+    </div>
+
+    <div class="blog-section">
+      <h2>Browser tab or Design Mode?</h2>
+      <p>They solve different problems. <a href="/blog/design-mode.html">Design Mode</a> uses your own dedicated Edge or Chrome profile and lets you point at elements and send comments. The Browser tab keeps the page inside TUIC so an agent can navigate it and act on it as you watch. Use Design Mode to tell an agent what to change, and the Browser tab to let it check its own work.</p>
+    </div>
+
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <ul>
+        <li>TUICommander’s own interface does not open in a Browser tab, because that page would resize your terminals. A notice explains the refusal.</li>
+        <li>WebAuthn is disabled in the integrated browser, since it cannot show the native passkey dialog. Use another sign-in method, or open the site in your regular browser if it needs a passkey or security key. This does not touch your regular browser’s settings or saved passkeys.</li>
+        <li>The browser stops when the last tab closes and when TUICommander quits.</li>
+      </ul>
+    </div>
+
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Open a Browser tab on your dev server and ask an agent to check a page. The <a href="https://tuicommander.com/docs/user-guide/browser-tab.html">Browser tab guide</a> lists every control and the exact consent rules.</p>
+    </div>
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

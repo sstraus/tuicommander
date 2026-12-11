@@ -24,6 +24,18 @@ const NAMESPACE: &str = "delivery";
 const ATTEMPT: &str = "delivery-attempt";
 /// Attempts before the loop is exhausted; the Designer can change it.
 const MAX_ATTEMPTS: u32 = 3;
+/// Scope identity shared by the delivery graph and review evidence projection.
+pub(super) const CORRECTION_SCOPE: &str = "correction";
+
+/// Default admission budget for the built-in delivery preset.
+pub(super) fn limits() -> super::neutral::NeutralLimits {
+    super::neutral::NeutralLimits {
+        max_activations: 200,
+        max_concurrency: 1,
+        max_duration_ms: 86_400_000,
+        effect_quotas: Default::default(),
+    }
+}
 
 const EGO_WORKSPACE: &[&str] = &["ego", "run", "--sandbox", "workspace", "-"];
 const EGO_READ_ONLY: &[&str] = &["ego", "run", "--sandbox", "ro", "-"];
@@ -50,80 +62,28 @@ impl Default for Commands {
     }
 }
 
-const PRELUDE: &str = r#"import hashlib,json,os,subprocess,sys
-q=json.load(sys.stdin)
-c=q['config'];i=q['inputs']
-def done(**data):
-    print(json.dumps(dict(version=1,identity=q['identity'],outcome='ok',data=data,artifacts={})))
-def tail(t):
-    return t[-6000:]
-def story():
-    s=i['story']
-    lines=['Story '+str(s.get('id',''))+': '+str(s.get('title',''))]
-    if s.get('problem'): lines+=['','Problem:',str(s['problem'])]
-    if s.get('criteria'): lines+=['','Acceptance criteria:']+['- '+str(x) for x in s['criteria']]
-    return '\n'.join(lines)
-def agent(prompt):
-    r=subprocess.run(c['command'],input=prompt,capture_output=True,text=True)
-    sys.stderr.write(tail(r.stderr))
-    if r.returncode: sys.exit(r.returncode)
-    return r.stdout
-def git(*a):
-    return subprocess.run(['git',*a],capture_output=True,text=True)
-def snapshot():
-    # Every path git reports as changed or untracked, with its content digest.
-    out=subprocess.run(['git','status','--porcelain=v1','-z','-uall','--no-renames'],capture_output=True).stdout
-    state={}
-    for e in out.decode('utf-8','surrogateescape').split('\0'):
-        if len(e)<4: continue
-        try:
-            with open(e[3:],'rb') as f: h=hashlib.sha256(f.read()).hexdigest()
-        except OSError: h='missing'
-        state[e[3:]]=e[:2]+h
-    return state
-"#;
+// One source for every build: the packaged files, embedded at compile time. The candidate
+// verifier and publisher are what a fresh run requires (`require_candidate_scripts`).
+const IMPLEMENT_PY: &str =
+    include_str!("../../../resources/workflow-scripts/plan-delivery/implement.py");
+const VERIFY_PY: &str = include_str!("../../../resources/workflow-scripts/plan-delivery/verify.py");
+const REVIEW_PY: &str = include_str!("../../../resources/workflow-scripts/plan-delivery/review.py");
+const DELIVER_PY: &str =
+    include_str!("../../../resources/workflow-scripts/plan-delivery/deliver.py");
 
-const IMPLEMENT: &str = r#"p='Implement this story in the current repository. Edit files only; do not commit.\n\n'+story()
-if i['findings']: p+='\n\nThe previous attempt was rejected. Correct these findings:\n'+json.dumps(i['findings'],indent=2)
-before=snapshot()
-out=agent(p)
-after=snapshot()
-new={x for x in set(before)|set(after) if before.get(x)!=after.get(x)}
-done(summary=tail(out),changed=sorted(set(i['changed'])|new))
-"#;
-
-const VERIFY: &str = r#"r=subprocess.run(c['command'],stdin=subprocess.DEVNULL,capture_output=True,text=True)
-done(passed=r.returncode==0,report=tail(r.stdout+r.stderr))
-"#;
-
-const REVIEW: &str = r#"v=i['verification']
-p=('Review the uncommitted change against the story. Reply APPROVE on the first line only when it satisfies every criterion; otherwise reply FIX on the first line, then the findings.\n\n'+story()
-  +'\n\nVerification passed: '+str(v['passed'])+'\n'+v['report']
-  +'\n\nChanged files:\n'+git('status','--porcelain').stdout+'\nDiff:\n'+tail(git('diff','HEAD').stdout))
-out=agent(p).strip()
-first=out.splitlines()[0].strip().upper() if out else ''
-done(approved=first.startswith('APPROVE'),findings=tail(out))
-"#;
-
-const DELIVER: &str = r#"s=i['story']
-# Only paths an attempt changed; files that were there before the run stay out.
-current=snapshot()
-paths=[x for x in i['changed'] if x in current]
-os.environ['GIT_LITERAL_PATHSPECS']='1'
-if paths: git('add','-A','--',*paths)
-if git('diff','--cached','--quiet').returncode==0:
-    sys.stderr.write('nothing to deliver'); sys.exit(1)
-r=git('commit','-q','-m',str(s.get('title') or 'Story delivery')+' (#'+str(s['id'])+')')
-if r.returncode:
-    sys.stderr.write(r.stderr); sys.exit(1)
-done(commit=git('rev-parse','HEAD').stdout.strip())
-"#;
+/// Saved reusable-operation versions are sequential, so a fresh project can
+/// only start at version 1.
+// DEFERRED (2026-11-28) — an installation saved before the candidate-tree
+// scripts keeps its old version 1 rows: a fresh start refuses its publication
+// (DELIVERY_LEGACY_PUBLICATION) and a partial install refuses the conflict.
+// Upgrading it needs a version 2 save over the existing version 1 rows.
+const VERSION: u32 = 1;
 
 fn id(name: &str) -> DescriptorId {
     DescriptorId {
         namespace: NAMESPACE.into(),
         name: name.into(),
-        version: 1,
+        version: VERSION,
     }
 }
 
@@ -138,12 +98,13 @@ fn workspace() -> Value {
 struct Step {
     name: &'static str,
     purpose: &'static str,
-    body: &'static str,
+    script: &'static str,
     inputs: Value,
     outputs: Value,
     command: Option<&'static [&'static str]>,
     /// Present for a step that writes the workspace: the manual recovery note.
     mutation: Option<&'static str>,
+    outcomes: &'static [&'static str],
     timeout_secs: u32,
 }
 
@@ -155,22 +116,36 @@ fn script(project: &str, step: &Step) -> Result<ActivityDescriptor, String> {
             json!({"value_type": "array", "required": true, "default": command}),
         );
     }
+    if step.name == "verify" {
+        config.insert(
+            "verification_policy".into(),
+            json!({
+                "value_type": "string", "required": false, "default": null,
+            }),
+        );
+    }
     let contract: ActivityDescriptor = serde_json::from_value(json!({
         "id": id(step.name), "purpose": step.purpose,
         "handler": {"name": "host.script", "version": 1}, "target": null,
         "config": {"fields": config}, "inputs": {"fields": step.inputs},
         "subject": workspace(), "outputs": {"fields": step.outputs},
-        "outcomes": ["ok"], "required_capabilities": [], "execution_policies": ["local"],
+        "outcomes": step.outcomes, "required_capabilities": [], "execution_policies": ["local"],
     }))
     .map_err(|e| e.to_string())?;
     let policy = serde_json::from_value(json!({
         "version": 1, "timeout_secs": step.timeout_secs, "input_bytes": 262_144,
         "stdout_bytes": 65_536, "stderr_bytes": 65_536, "artifact_limit": 0,
+        // The run holds the workspace from its first edit until it ends, so
+        // two story deliveries never interleave on one working tree.
+        // DEFERRED (2026-11-24) — parallel story delivery in one project needs
+        // an isolated checkout per run (batch template work); until then the
+        // runs of one project deliver one after another.
         "resources": if step.mutation.is_some() {
             json!([format!("plan-delivery:workspace:{project}")])
         } else {
             json!([])
         },
+        "hold_resources_for_run": step.mutation.is_some(),
         "environment_refs": {}, "secret_refs": {}, "mutation": step.mutation.is_some(),
         "retry": "never",
         "reconciliation": match step.mutation {
@@ -184,7 +159,7 @@ fn script(project: &str, step: &Step) -> Result<ActivityDescriptor, String> {
         contract,
         Invocation::Shell {
             program: if cfg!(windows) { "python" } else { "python3" }.into(),
-            script: format!("{PRELUDE}{}", step.body),
+            script: step.script.into(),
             version: 1,
         },
         &policy,
@@ -192,48 +167,60 @@ fn script(project: &str, step: &Step) -> Result<ActivityDescriptor, String> {
 }
 
 /// The four saved script operations of the workflow.
-pub(crate) fn operations(project: &str) -> Result<Vec<ActivityDescriptor>, String> {
+pub(super) fn operations(project: &str) -> Result<Vec<ActivityDescriptor>, String> {
     [
         Step {
             name: "implement",
             purpose: "Implement the story in the workspace with an agent command",
-            body: IMPLEMENT,
+            script: IMPLEMENT_PY,
             inputs: json!({
                 "story": field("object"), "findings": field("object"), "changed": field("array"),
             }),
             outputs: json!({"summary": field("string"), "changed": field("array")}),
             command: Some(EGO_WORKSPACE),
             mutation: Some("Inspect the workspace diff; the implementer may have changed files"),
+            outcomes: &["ok"],
             timeout_secs: 3600,
         },
         Step {
             name: "verify",
             purpose: "Run the project verification command; a nonzero exit fails the gate",
-            body: VERIFY,
-            inputs: json!({}),
-            outputs: json!({"passed": field("boolean"), "report": field("string")}),
+            script: VERIFY_PY,
+            inputs: json!({"changed": field("array")}),
+            outputs: json!({"passed": field("boolean"), "report": field("string"),
+                "candidate": field("object")}),
             command: Some(GIT_CHECK),
             mutation: None,
+            outcomes: &["ok"],
             timeout_secs: 1800,
         },
         Step {
             name: "review",
             purpose: "Review the uncommitted change against the story with an agent command",
-            body: REVIEW,
-            inputs: json!({"story": field("object"), "verification": field("object")}),
-            outputs: json!({"approved": field("boolean"), "findings": field("string")}),
+            script: REVIEW_PY,
+            inputs: json!({
+                "story": field("object"), "verification": field("object"), "changed": field("array"),
+            }),
+            outputs: json!({
+                "approved": field("boolean"), "findings": field("string"), "reviewed": field("object"),
+            }),
             command: Some(EGO_READ_ONLY),
             mutation: None,
+            outcomes: &["ok"],
             timeout_secs: 1800,
         },
         Step {
             name: "deliver",
-            purpose: "Commit the paths the attempts changed, once",
-            body: DELIVER,
-            inputs: json!({"story": field("object"), "changed": field("array")}),
-            outputs: json!({"commit": field("string")}),
+            purpose: "Commit the reviewed paths the attempts changed, once; refuse any other state",
+            script: DELIVER_PY,
+            inputs: json!({
+                "story": field("object"), "changed": field("array"), "reviewed": field("object"),
+                "candidate": field("object"),
+            }),
+            outputs: json!({"commit": field("string"), "diagnostic": field("string")}),
             command: None,
             mutation: Some("Read git log for the story delivery commit before any new run"),
+            outcomes: &["ok", "refused"],
             timeout_secs: 120,
         },
     ]
@@ -260,51 +247,79 @@ fn input(field: &str) -> Value {
 
 /// One attempt: implement, verify, then review the uncommitted change.
 pub(crate) fn attempt(commands: &Commands) -> Result<NeutralDefinition, String> {
+    let mut verify = activity("verify", Some(&commands.verify));
+    if commands.verify != GIT_CHECK {
+        verify["config"]["verification_policy"] = json!("command");
+    }
     serde_json::from_value(json!({
+        // `reviewed` is loop-carried state only; the attempt does not read it.
         "inputs": {"fields": {
             "story": field("object"), "findings": field("object"), "changed": field("array"),
+            "reviewed": field("object"), "candidate": field("object"),
         }},
         "subject": workspace(),
         "outputs": {"fields": {
             "passed": field("boolean"), "approved": field("boolean"), "findings": field("object"),
-            "changed": field("array"),
+            "changed": field("array"), "reviewed": field("object"),
+            "candidate": field("object"),
         }},
         "outcomes": ["attempted"],
         "instances": [
             activity("implement", Some(&commands.implement)),
-            activity("verify", Some(&commands.verify)),
+            verify,
             activity("review", Some(&commands.review)),
         ],
         "input_bindings": {
             "0": {
                 "story": input("story"), "findings": input("findings"), "changed": input("changed"),
             },
-            "1": {},
-            "2": {"story": input("story"), "verification": {"source": "object", "fields": {
+            "1": {"changed": output(0, "changed")},
+            "2": {"story": input("story"), "changed": output(0, "changed"),
+                "verification": {"source": "object", "fields": {
                 "passed": output(1, "passed"), "report": output(1, "report"),
+                "candidate": output(1, "candidate"),
             }}},
         },
         "output_bindings": {
             "passed": output(1, "passed"),
             "approved": output(2, "approved"),
             "changed": output(0, "changed"),
+            "reviewed": output(2, "reviewed"),
+            "candidate": output(1, "candidate"),
             "findings": {"source": "object", "fields": {
                 "verification": output(1, "report"), "review": output(2, "findings"),
             }},
         },
-        "conditions": {}, "collections": {}, "loops": {}, "forks": {}, "subflows": [],
+        "end_output_bindings": {"verification_failed": {
+            "passed": output(1, "passed"),
+            "approved": {"source":"constant", "value":false},
+            "changed": output(0, "changed"),
+            "reviewed": {"source":"constant", "value":{}},
+            "candidate": output(1, "candidate"),
+            "findings": {"source":"object", "fields": {
+                "verification": output(1, "report"),
+                "review": {"source":"constant", "value":"Review skipped: verification failed"},
+            }},
+        }},
+        "conditions": {"verified": {
+            "operator":"compare", "comparison":"equal", "left":output(1,"passed"),
+            "right":{"source":"constant", "value":true},
+        }}, "collections": {}, "loops": {}, "forks": {}, "subflows": [],
         "control": {
             "nodes": {
                 "start": {"type": "start"},
                 "implement": {"type": "activity", "activity": 0},
                 "verify": {"type": "activity", "activity": 1},
+                "verified": {"type":"condition", "condition":"verified"},
+                "verification_failed": {"type":"end", "outcome":"attempted"},
                 "review": {"type": "activity", "activity": 2},
                 "end": {"type": "end", "outcome": "attempted"},
             },
             "edges": {
                 "start": {"next": "implement"},
                 "implement": {"ok": "verify"},
-                "verify": {"ok": "review"},
+                "verify": {"ok": "verified"},
+                "verified": {"true":"review", "false":"verification_failed", "unknown":"verification_failed"},
                 "review": {"ok": "end"},
             },
         },
@@ -331,19 +346,30 @@ pub(crate) fn root() -> Result<NeutralDefinition, String> {
             "0": {"story": input("story")},
             "1": {
                 "story": input("story"),
-                "changed": {"source": "scope_output", "scope": "correction", "field": "changed"},
+                "changed": {"source": "scope_output", "scope": CORRECTION_SCOPE, "field": "changed"},
+                "reviewed": {"source": "scope_output", "scope": CORRECTION_SCOPE, "field": "reviewed"},
+                "candidate": {"source": "scope_output", "scope": CORRECTION_SCOPE, "field": "candidate"},
             },
         },
         "output_bindings": {},
-        "loops": {"correction": {
+        "loops": {(CORRECTION_SCOPE): {
             "body": 0,
             "max_iterations": MAX_ATTEMPTS,
-            "carried": {"fields": {"findings": field("object"), "changed": field("array")}},
+            "carried": {"fields": {
+                "findings": field("object"), "changed": field("array"), "reviewed": field("object"),
+                "candidate": field("object"),
+            }},
             "initial": {
                 "findings": {"source": "constant", "value": {}},
                 "changed": {"source": "constant", "value": []},
+                "reviewed": {"source": "constant", "value": {}},
+                "candidate": {"source": "constant", "value": {}},
             },
-            "result": {"findings": output(0, "findings"), "changed": output(0, "changed")},
+            "result": {
+                "findings": output(0, "findings"), "changed": output(0, "changed"),
+                "reviewed": output(0, "reviewed"),
+                "candidate": output(0, "candidate"),
+            },
         }},
         "conditions": {"needs_correction": {
             "operator": "contains",
@@ -356,7 +382,7 @@ pub(crate) fn root() -> Result<NeutralDefinition, String> {
         "control": {
             "nodes": {
                 "start": {"type": "start"},
-                "correction": {"type": "loop", "scope": "correction", "condition": "needs_correction"},
+                "correction": {"type": "loop", "scope": CORRECTION_SCOPE, "condition": "needs_correction"},
                 "deliver": {"type": "activity", "activity": 1},
                 "delivered": {"type": "end", "outcome": "delivered"},
                 "blocked": {"type": "end", "outcome": "blocked"},
@@ -367,14 +393,14 @@ pub(crate) fn root() -> Result<NeutralDefinition, String> {
                     "complete": "deliver", "exhausted": "blocked",
                     "unknown": "blocked", "failed": "blocked",
                 },
-                "deliver": {"ok": "delivered"},
+                "deliver": {"ok": "delivered", "refused": "blocked"},
             },
         },
     }))
     .map_err(|e| e.to_string())
 }
 
-fn subflow(child: &NeutralPublication) -> Result<ActivityDescriptor, String> {
+pub(super) fn subflow(child: &NeutralPublication) -> Result<ActivityDescriptor, String> {
     let definition = &child.definition;
     Ok(ActivityDescriptor {
         id: id(ATTEMPT),
@@ -406,7 +432,7 @@ fn subflow(child: &NeutralPublication) -> Result<ActivityDescriptor, String> {
 /// Save the operations, publish the attempt subflow, then create and publish
 /// the editable root draft. An existing published installation is returned
 /// unchanged, so Designer edits are never overwritten.
-pub(crate) fn install(
+pub(super) fn install(
     store: &WorkflowStore,
     project: &str,
     installed: &WorkflowCatalog,
@@ -424,8 +450,20 @@ pub(crate) fn install(
         return Ok(draft.clone());
     }
     let catalog = |store: &WorkflowStore| store.build_project_catalog(project, installed, registry);
-    for operation in operations(project)? {
-        let current = catalog(store)?;
+    // Check all occupied IDs before persisting anything. Already published installations bypass this entire preflight.
+    let operations = operations(project)?;
+    let current = catalog(store)?;
+    for operation in &operations {
+        if let Some(saved) = current.get(&operation.id)
+            && saved != operation
+        {
+            return Err(format!(
+                "plan delivery operation {} version {VERSION} conflicts with the saved descriptor",
+                operation.id.name
+            ));
+        }
+    }
+    for operation in operations {
         if current.get(&operation.id).is_none() {
             store.save_reusable_operation(project, 0, operation, &current, registry)?;
         }
@@ -468,6 +506,47 @@ pub(crate) fn install(
     store.get_neutral_draft(project, &draft.id)
 }
 
+/// Accept only the embedded candidate verifier and publisher for a fresh run.
+/// This checks the script text, not the draft name or authorship.
+pub(super) fn require_candidate_scripts(
+    closure: &super::neutral::RetainedClosure,
+) -> Result<(), String> {
+    for (name, embedded) in [
+        ("implement", IMPLEMENT_PY),
+        ("verify", VERIFY_PY),
+        ("review", REVIEW_PY),
+        ("deliver", DELIVER_PY),
+    ] {
+        if !closure.descriptors.iter().any(|descriptor| {
+            descriptor.id == id(name)
+                && matches!(&descriptor.target,
+                    Some(ReusableTarget::Script { invocation: Invocation::Shell { script, .. } })
+                        if script == embedded)
+        }) {
+            use crate::workflows::neutral_api::refusal::DELIVERY_LEGACY_PUBLICATION;
+            return Err(format!("{DELIVERY_LEGACY_PUBLICATION}: {name}"));
+        }
+    }
+    for publication in std::iter::once(&closure.root).chain(&closure.children) {
+        for instance in &publication.definition.instances {
+            if instance.descriptor == id("verify")
+                && !matches!(
+                    instance
+                        .config
+                        .get("verification_policy")
+                        .and_then(Value::as_str),
+                    Some("command" | "opt_out")
+                )
+            {
+                return Err(
+                    "delivery requires an explicit verification_policy: command or opt_out".into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The story snapshot a run receives: what the implementer and the reviewer read.
 pub(crate) fn story_input(project: &str, story: &str) -> Result<Value, String> {
     let backend = crate::stories::story_backend_for(project)?;
@@ -478,6 +557,6 @@ pub(crate) fn story_input(project: &str, story: &str) -> Result<Value, String> {
     }
     Ok(json!({
         "id": story.id, "title": story.title, "problem": story.problem.unwrap_or_default(),
-        "criteria": story.criteria, "plan": plan.id, "plan_title": plan.title,
+        "criteria": story.criteria, "file_scope": story.file_scope, "plan": plan.id, "plan_title": plan.title,
     }))
 }

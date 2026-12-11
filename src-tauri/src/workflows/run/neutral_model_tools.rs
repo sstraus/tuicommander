@@ -90,7 +90,11 @@ impl ModelToolPolicy {
 }
 
 impl NeutralExecution {
-    pub(super) fn model_tool_capacity(&self, call: &ModelToolCall) -> Result<bool, String> {
+    pub(super) fn model_tool_capacity(
+        &self,
+        call: &ModelToolCall,
+        include_prepared: bool,
+    ) -> Result<bool, String> {
         let parent = self.effect(&call.parent)?;
         let policy = parent
             .preparation
@@ -105,7 +109,7 @@ impl NeutralExecution {
                     .tool
                     .as_ref()
                     .is_some_and(|old| old.parent == call.parent)
-                    && effect.dispatched
+                    && (include_prepared || effect.dispatched)
                     && !effect.settled()
                     && !matches!(
                         effect.observation.as_ref().map(|o| &o.outcome),

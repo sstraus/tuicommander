@@ -238,3 +238,57 @@ it("first-column damage clears italic left bearings from the gutter (TERM-2)", (
 	expect(ctx.rect).toHaveBeenCalledWith(-6, 0, 26, 20);
 	expect(ctx.fillRect).toHaveBeenCalledWith(-6, 0, 26, 20);
 });
+
+/** A canvas that keeps the text each cell shows, so a test reads pixels, not calls. */
+function pixelCanvas(rows: number) {
+	const cols = 4;
+	const screen = Array.from({ length: rows }, () => Array<string>(cols).fill(" "));
+	const ch = metrics.cellHeight;
+	const cw = metrics.cellWidth;
+	const ctx = {
+		canvas: { width: 120, height: rows * ch * metrics.dpr },
+		fillRect: (x: number, y: number, w: number, h: number) => {
+			for (let slot = Math.floor(y / ch); slot < Math.ceil((y + h) / ch) && slot < rows; slot++)
+				for (let col = Math.max(0, Math.floor(x / cw)); col < Math.min(cols, Math.ceil((x + w) / cw)); col++)
+					screen[slot][col] = " ";
+		},
+		fillText: (glyph: string, x: number, y: number) => {
+			screen[Math.floor(y / ch)][Math.round(x / cw)] = glyph;
+		},
+		drawImage: (_: unknown, _sx: number, sy: number, _sw: number, sh: number, _dx: number, dy: number) => {
+			const from = sy / (ch * metrics.dpr);
+			const count = sh / (ch * metrics.dpr);
+			const copy = screen.slice(from, from + count).map((cells) => [...cells]);
+			copy.forEach((cells, i) => {
+				screen[dy / ch + i] = cells;
+			});
+		},
+		save: vi.fn(),
+		restore: vi.fn(),
+		beginPath: vi.fn(),
+		rect: vi.fn(),
+		clip: vi.fn(),
+	};
+	const renderer = createGridRenderer(ctx as unknown as CanvasRenderingContext2D, {
+		fontWeight: () => 400,
+		getFontFamily: () => "monospace",
+	});
+	return { renderer, shown: () => screen.map((cells) => cells.join("")) };
+}
+
+function viewport(texts: string[]) {
+	return new Map(texts.map((text, index) => [index, row(index, text)]));
+}
+
+// Catches: a viewport whose all-time top moved, painted with only some rows dirty and no
+// pixel copy, keeps the other rows' pixels from the old top. The canvas then shows two
+// viewport tops at once, a seam between them (#3459-80e1).
+it.each([
+	["a jump past the whole viewport", 3, ["AAAA", "BBBB", "CCCC"], ["DDDD", "EEEE", "FFFF"]],
+	["an overlapping scroll after a taller paint", 1, ["AAAA", "BBBB", "CCCC", "DDDD"], ["BBBB", "CCCC", "DDDD"]],
+])("%s shows every row of the new viewport, whatever rows are dirty (#3459-80e1)", (_, top, before, after) => {
+	const { renderer, shown } = pixelCanvas(4);
+	renderer.paintGrid(viewport(before), metrics, { viewportTop: 0, fullRepaint: true });
+	renderer.paintGrid(viewport(after), metrics, { viewportTop: top, fullRepaint: false, dirtyIndices: new Set([0]) });
+	expect(shown().slice(0, after.length)).toEqual(after);
+});

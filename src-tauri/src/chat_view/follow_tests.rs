@@ -141,7 +141,7 @@ fn discovered_transcript_keeps_following_without_subagents_at_recheck() {
     assert_eq!(next.updates[0]["content"]["text"], "after recheck");
 }
 
-fn fixture_row(id: &str, text: &str) -> String {
+pub(super) fn fixture_row(id: &str, text: &str) -> String {
     let mut row: Value = serde_json::from_str(ROW).expect("recorded row");
     row["uuid"] = Value::String(id.into());
     row["message"]["id"] = Value::String(id.into());
@@ -159,7 +159,7 @@ fn append(path: &Path, row: &str) {
         .expect("append");
 }
 
-async fn changed(rx: &mut tokio::sync::broadcast::Receiver<AppEvent>, sid: &str) {
+async fn changed(rx: &mut crate::app_event_bus::AppEventReceiver, sid: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let AppEvent::ChatViewChanged { session_id, .. } =
@@ -554,9 +554,9 @@ async fn transcript_row_trailing_the_hook_is_pushed_to_the_open_card() {
 /// outer bound only stops a hang; the asserted latency is the caller's.
 #[cfg(unix)]
 async fn next_push(
-    bus: &mut tokio::sync::broadcast::Receiver<crate::state::AppEvent>,
+    bus: &mut crate::app_event_bus::AppEventReceiver,
     accept: impl Fn(&crate::state::SessionState) -> bool,
-) -> crate::state::SessionState {
+) -> Arc<crate::state::SessionState> {
     tokio::time::timeout(Duration::from_secs(40), async {
         loop {
             if let Ok(crate::state::AppEvent::SessionStateChanged { session_id, state }) =
@@ -564,7 +564,7 @@ async fn next_push(
                 && session_id == "discovered"
                 && accept(&state)
             {
-                return *state;
+                return state;
             }
         }
     })

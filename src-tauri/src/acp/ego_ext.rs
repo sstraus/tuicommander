@@ -1,9 +1,9 @@
 //! Typed ego extensions outside standard ACP.
 //!
 //! ACP has no way to hold a turn at a boundary and no way to compact a session
-//! into a successor, so ego adds `_ego/pause`, `_ego/resume` and
-//! `_ego/compact` under the extension namespace the protocol reserves for
-//! exactly this. They are typed here rather than sent as loose JSON because
+//! into a successor, so ego adds `_it.straus.ego/pause`, `_it.straus.ego/resume`
+//! and `_it.straus.ego/compact` under the extension namespace the protocol
+//! reserves for exactly this. They are typed here rather than sent as loose JSON because
 //! they are a contract with one specific agent at one specific version, and a
 //! contract that only exists as a `json!` literal at the call site is one
 //! nothing checks.
@@ -14,7 +14,7 @@
 //! `deny_unknown_fields`, so an extra field here is a rejected call, not a
 //! tolerated one.
 
-use agent_client_protocol::schema::v1;
+use crate::acp::schema as acp;
 use agent_client_protocol::{Error, JsonRpcMessage, JsonRpcRequest, UntypedMessage};
 use serde::{Deserialize, Serialize};
 
@@ -22,19 +22,52 @@ use super::{
     EGO_COMPACT_METHOD, EGO_PAUSE_METHOD, EGO_RESUME_METHOD, EgoCompactResponse, EgoHoldResponse,
 };
 
+/// The reverse-DNS namespace of every ego extension name (ego 1214): `_meta`
+/// keys are `it.straus.ego/<name>`, custom methods and enum values
+/// `_it.straus.ego/<name>`.
+const EGO_NAMESPACE: &str = "it.straus.ego";
+
+/// ego's flat `_meta` key for `name`.
+pub(super) fn meta_key(name: &str) -> String {
+    format!("{EGO_NAMESPACE}/{name}")
+}
+
+/// The value ego put under its key `name` in `meta`.
+pub(super) fn meta_value<'a>(
+    meta: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    name: &str,
+) -> Option<&'a serde_json::Value> {
+    meta?.get(&meta_key(name))
+}
+
+/// ego's code for a prompt that stopped at a pause boundary (`data.kind`
+/// `session_held`). The message is explanatory, never the signal.
+pub(super) const EGO_SESSION_HELD: i32 = 1011;
+
+/// The idle stop reason ego reports when a hold reaches its boundary.
+pub(super) const EGO_PAUSED_STOP_REASON: &str = "_it.straus.ego/paused";
+
 /// Ego reports a session it could not set up as a config update with
-/// `_meta.ego.configOptions.state = "failed"` and its JSON-RPC error in
-/// `_meta.ego.error` (ego-acp serve.rs `failed_config_options`). No offers
-/// follow it, so a caller that waits for one only reaches its deadline and
-/// loses ego's reason. Returns that reason; internal errors carry it in `data`.
-/// The actor keeps it in the attachment snapshot, so a waiter that starts after
-/// the update still reads it.
-pub(super) fn failed_configuration(options: &v1::ConfigOptionUpdate) -> Option<String> {
-    let ego = options.meta.as_ref()?.get("ego")?;
-    if ego["configOptions"]["state"] != "failed" {
+/// `_meta["it.straus.ego/configOptions"].state = "failed"` and its JSON-RPC
+/// error in `_meta["it.straus.ego/error"]` (ego-acp `failed_config_options`).
+/// No offers follow it, so a caller that waits for one only reaches its
+/// deadline and loses ego's reason. Returns that reason; internal errors carry
+/// it in `data`. The actor keeps it in the attachment snapshot, so a waiter
+/// that starts after the update still reads it.
+/// Whether a session answer says its config offer is still being measured.
+pub(super) fn config_pending(meta: Option<&serde_json::Map<String, serde_json::Value>>) -> bool {
+    meta_value(meta, "configOptions")
+        .and_then(|value| value.get("state"))
+        .and_then(serde_json::Value::as_str)
+        == Some("pending")
+}
+
+pub(super) fn failed_configuration(options: &acp::ConfigOptionUpdate) -> Option<String> {
+    let meta = options.meta.as_ref();
+    if meta_value(meta, "configOptions")?["state"] != "failed" {
         return None;
     }
-    let error = &ego["error"];
+    let error = meta_value(meta, "error").unwrap_or(&serde_json::Value::Null);
     let mut reason = error["message"]
         .as_str()
         .unwrap_or("no error message")
@@ -55,7 +88,7 @@ pub(super) fn failed_configuration(options: &v1::ConfigOptionUpdate) -> Option<S
 /// extension version exists to stop.
 pub(super) const EGO_EXTENSION_VERSION: u32 = 1;
 
-/// One `_ego/pause` or `_ego/resume`.
+/// One `_it.straus.ego/pause` or `_it.straus.ego/resume`.
 ///
 /// One type for both, as in ego, because they carry the same three fields and
 /// differ only in which method names them. Two structs would be two places to
@@ -89,7 +122,7 @@ impl<const RELEASE: bool> JsonRpcMessage for EgoHoldWire<RELEASE> {
         UntypedMessage::new(self.method(), self)
     }
 
-    fn parse_message(method: &str, params: &impl Serialize) -> Result<Self, Error> {
+    fn parse_message(method: &str, params: &serde_json::Value) -> Result<Self, Error> {
         if !Self::matches_method(method) {
             return Err(Error::method_not_found());
         }
@@ -99,6 +132,38 @@ impl<const RELEASE: bool> JsonRpcMessage for EgoHoldWire<RELEASE> {
 
 impl<const RELEASE: bool> JsonRpcRequest for EgoHoldWire<RELEASE> {
     type Response = EgoHoldResponse;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct EgoRetryWire {
+    pub v: u32,
+    pub session_id: String,
+}
+
+impl JsonRpcMessage for EgoRetryWire {
+    fn matches_method(method: &str) -> bool {
+        method == super::EGO_RETRY_METHOD
+    }
+
+    fn method(&self) -> &str {
+        super::EGO_RETRY_METHOD
+    }
+
+    fn to_untyped_message(&self) -> Result<UntypedMessage, Error> {
+        UntypedMessage::new(self.method(), self)
+    }
+
+    fn parse_message(method: &str, params: &serde_json::Value) -> Result<Self, Error> {
+        if !Self::matches_method(method) {
+            return Err(Error::method_not_found());
+        }
+        agent_client_protocol::util::json_cast_params(params)
+    }
+}
+
+impl JsonRpcRequest for EgoRetryWire {
+    type Response = super::EgoRetryResponse;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,7 +187,7 @@ impl JsonRpcMessage for EgoCompactWire {
         UntypedMessage::new(self.method(), self)
     }
 
-    fn parse_message(method: &str, params: &impl Serialize) -> Result<Self, Error> {
+    fn parse_message(method: &str, params: &serde_json::Value) -> Result<Self, Error> {
         if !Self::matches_method(method) {
             return Err(Error::method_not_found());
         }
@@ -132,48 +197,4 @@ impl JsonRpcMessage for EgoCompactWire {
 
 impl JsonRpcRequest for EgoCompactWire {
     type Response = EgoCompactResponse;
-}
-
-/// Text submitted to the current turn; acceptance is durable and must not be retried.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct EgoSteerWire {
-    pub v: u32,
-    pub session_id: String,
-    pub prompt: Vec<agent_client_protocol::schema::v1::ContentBlock>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(super) enum EgoSteerState {
-    Accepted,
-    NotBusy,
-    Rejected,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, agent_client_protocol::JsonRpcResponse)]
-pub(super) struct EgoSteerResponse {
-    pub v: u32,
-    pub state: EgoSteerState,
-}
-
-impl JsonRpcMessage for EgoSteerWire {
-    fn matches_method(method: &str) -> bool {
-        method == super::EGO_STEER_METHOD
-    }
-    fn method(&self) -> &str {
-        super::EGO_STEER_METHOD
-    }
-    fn to_untyped_message(&self) -> Result<UntypedMessage, Error> {
-        UntypedMessage::new(self.method(), self)
-    }
-    fn parse_message(method: &str, params: &impl Serialize) -> Result<Self, Error> {
-        if !Self::matches_method(method) {
-            return Err(Error::method_not_found());
-        }
-        agent_client_protocol::util::json_cast_params(params)
-    }
-}
-impl JsonRpcRequest for EgoSteerWire {
-    type Response = EgoSteerResponse;
 }

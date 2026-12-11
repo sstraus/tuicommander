@@ -8,6 +8,9 @@ import { appLogger } from "./appLogger";
 export function createWorkItemLinksStore() {
 	const [links, setLinks] = createSignal<WorkItemLinks>({});
 	let inflight: Promise<void> | null = null;
+	// A failed first load is retried by the next read, but not sooner than this.
+	const RETRY_DELAY_MS = 5_000;
+	let retryNotBefore = 0;
 	// Local changes made while a list request is in flight. The response predates
 	// them, so they are replayed over it: it can neither undo them nor hide the
 	// links they did not touch.
@@ -18,14 +21,30 @@ export function createWorkItemLinksStore() {
 		setLinks(change);
 	}
 
+	// Resolves true when the list arrived, false when the request failed.
+	function load(): Promise<boolean> {
+		return invoke<WorkItemLinks>("list_workitem_links").then(
+			(next) => {
+				setLinks(pending.reduce((all, change) => change(all), next ?? {}));
+				return true;
+			},
+			(err) => {
+				appLogger.warn("store", "Failed to load work-item links", err);
+				return false;
+			},
+		);
+	}
+
 	function refresh(): Promise<void> {
 		if (inflight) return inflight;
 		pending = [];
-		inflight = invoke<WorkItemLinks>("list_workitem_links")
-			.then((next) => {
-				setLinks(pending.reduce((all, change) => change(all), next ?? {}));
+		inflight = load()
+			.then((ok) => {
+				if (!ok) {
+					loaded = false;
+					retryNotBefore = Date.now() + RETRY_DELAY_MS;
+				}
 			})
-			.catch((err) => appLogger.warn("store", "Failed to load work-item links", err))
 			.finally(() => {
 				inflight = null;
 			});
@@ -36,7 +55,7 @@ export function createWorkItemLinksStore() {
 	// signal itself, and a removed worktree takes its sidebar row with it.
 	let loaded = false;
 	function all(): WorkItemLinks {
-		if (!loaded) {
+		if (!loaded && Date.now() >= retryNotBefore) {
 			loaded = true;
 			void refresh();
 		}

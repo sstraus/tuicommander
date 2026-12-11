@@ -52,6 +52,7 @@ pub(super) fn fixture() -> Fixture {
             mutation: true,
             resources: BTreeSet::from(["file:exact".into()]),
             model_tools: None,
+            hold_resources_for_run: false,
             approval: Some(EffectQuestion {
                 revision: 1,
                 title: "Write exact value?".into(),
@@ -147,7 +148,7 @@ pub(super) fn fixture() -> Fixture {
     let workflows = WorkflowStore::open_at(&dir.path().join("definitions.sqlite3")).unwrap();
     let handlers = BTreeSet::from([descriptor.handler.clone()]);
     let publication = workflows
-        .save_neutral_publication("/project", "notify", 0, definition, &catalog, &handlers)
+        .publish_test_workflow("/project", "notify", 0, definition, &catalog, &handlers)
         .unwrap();
     let mut start = run.run.request.clone();
     start.request_id = "notify".into();

@@ -3,11 +3,12 @@ use super::{
     runtime::{Command, HANDLE},
 };
 use crate::state::AppState;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Input {
     Register {},
@@ -29,7 +30,8 @@ pub(super) enum Input {
         buttons: Vec<Vec<Button>>,
     },
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, JsonSchema)]
+#[schemars(inline)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Button {
     pub label: String,
@@ -37,11 +39,19 @@ pub(super) struct Button {
 }
 
 pub(crate) fn definition() -> Value {
-    json!({"name":"telegram","description":"Call register to opt your own MCP-bound TUIC agent into Telegram; it replaces the previous agent and sends it one TUIC notice. unregister releases your registration. Registration ends on agent exit, PTY close, MCP session end or daemon restart. Request-specific begin/activity/finish stay bound to the peer that received the request, even if another AI Chat connects. Explicit registration takeover revokes pending requests. Any live MCP-bound agent may send without registration or changing inbound ownership. Non-owner sends carry server-derived [session name] [alias: TUIC address] prefixes on every chunk (terminal alias, or stable peer ID without a terminal), allow no buttons, and require a 30-second per-peer interval (telegram_sender_rate_limited). Owner sends have no prefix and preserve the authored text exactly. Reply to a prefixed message routes to the unique live peer with that exact name; absent, dead or ambiguous names fall back to the inbound owner, then live AI Chat. Fallback mail includes reply_to_agent {name,alias}, the quoted reply_to_text and the reply text; the phone names the receiving session, or the unavailable target if no recipient exists. Legacy name-only quotes have alias=null. Names must be non-empty, at most 128 UTF-16 units, without brackets or control characters. With no registered agent, allowed inbound text goes to the latest-connected live AI Chat agent. Only when neither exists is text dropped after the bot replies No agent is listening. Ask an agent in TUICommander to register for Telegram.. TUIC acknowledges Telegram mail and opens its status draft automatically. begin is optional and idempotent for the current request, for PTY agents and AI Chat without a PTY. activity sends concise safe unapproved preview text. finish is authoritative: it sends the complete exact reply even after the draft or turn ended, and deduplicates completed requests. AI Chat streams only assistant message text; a Telegram-mail-woken turn settles to its own final text unless finish already replied. send uses the single allowlisted outbound destination with optional rows of {label,data} opaque buttons. Buttons return structured peer mail and confer no publish approval. No raw terminal output or hidden reasoning is streamed.","inputSchema":{"type":"object","properties":{
-        "action":{"type":"string","enum":["register","unregister","begin","activity","finish","send"]},
-        "request_id":{"type":"string"},"text":{"type":"string"},
-        "buttons":{"type":"array","items":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"data":{"type":"string"}},"required":["label","data"],"additionalProperties":false}}}
-    },"required":["action"],"additionalProperties":false}})
+    json!({"name":"telegram","description":"Call register to opt your own MCP-bound TUIC agent into Telegram; it replaces the previous agent and sends it one TUIC notice. unregister releases your registration. Registration ends on agent exit, PTY close, MCP session end or daemon restart. Request-specific begin/activity/finish stay bound to the peer that received the request, even if another AI Chat connects. Explicit registration takeover revokes pending requests. Any live MCP-bound agent may send without registration or changing inbound ownership. Non-owner sends carry server-derived [session name] [alias: TUIC address] prefixes on every chunk (terminal alias, or stable peer ID without a terminal), allow no buttons, and require a 30-second per-peer interval (telegram_sender_rate_limited). Owner sends have no prefix and preserve the authored text exactly. Reply to a prefixed message routes to the unique live peer with that exact name; absent, dead or ambiguous names fall back to the inbound owner, then live AI Chat. Fallback mail includes reply_to_agent {name,alias}, the quoted reply_to_text and the reply text; the phone names the receiving session, or the unavailable target if no recipient exists. Legacy name-only quotes have alias=null. Names must be non-empty, at most 128 UTF-16 units, without brackets or control characters. With no registered agent, allowed inbound text goes to the latest-connected live AI Chat agent. Only when neither exists is text dropped after the bot replies No agent is listening. Ask an agent in TUICommander to register for Telegram.. TUIC acknowledges Telegram mail and opens its status draft automatically. begin is optional and idempotent for the current request, for PTY agents and AI Chat without a PTY. activity sends concise safe unapproved preview text. finish is authoritative: it sends the complete exact reply even after the draft or turn ended, and deduplicates completed requests. AI Chat streams only assistant message text; a Telegram-mail-woken turn settles to its own final text unless finish already replied. send uses the single allowlisted outbound destination with optional rows of {label,data} opaque buttons. Buttons return structured peer mail and confer no publish approval. No raw terminal output or hidden reasoning is streamed.","inputSchema":input_schema()})
+}
+
+fn input_schema() -> Value {
+    let mut schema =
+        crate::mcp_http::mcp_input_contract::flat_action_schema::<Input>(false, json!({}), true);
+    // Keep strict action decoding behind caller resolution, as before. The
+    // public flat schema only rejects fields and types unknown to Telegram.
+    schema.as_object_mut().unwrap().remove("allOf");
+    if let Some(buttons) = schema["properties"]["buttons"].as_object_mut() {
+        buttons.remove("default");
+    }
+    schema
 }
 
 pub(crate) async fn handle(state: &Arc<AppState>, args: &Value, sid: Option<&str>) -> Value {
@@ -53,7 +63,7 @@ pub(crate) async fn handle(state: &Arc<AppState>, args: &Value, sid: Option<&str
             .resolve_peer_ref_checked(&caller)
             .map_err(|_| Error::State)?
             .ok_or(Error::State)?;
-        let input: Input = serde_json::from_value(args.clone()).map_err(|_| Error::Config)?;
+        let input: Input = Input::deserialize(args).map_err(|_| Error::Config)?;
         let sender = HANDLE.get().ok_or(Error::State)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         sender

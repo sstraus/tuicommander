@@ -14,7 +14,7 @@ export function presentAutomationNotice(payload: unknown): void {
 		`Run ${run.id}${run.session_id ? ` · Session ${run.session_id}` : ""}${run.reason ? ` · ${run.reason}` : ""}`,
 		run.status === "failed" ? "error" : "warn",
 		run.definition.repository,
-		{ label: "Open run", onClick: () => automationsUi.openRun(run.id) },
+		{ label: "Open run", onClick: () => automationsUi.openRun(run.id, { connectionId: undefined }) },
 		run.session_id ?? undefined,
 	);
 }

@@ -220,7 +220,8 @@ export function StoryEditForm(props: {
 			<label>
 				{t("stories.edit.problem", "Problem (optional)")}
 				<Textarea
-					rows={3}
+					class={s.descriptionEditor}
+					rows={8}
 					maxlength={20000}
 					value={problem()}
 					disabled={props.busy || !supports("problem")}

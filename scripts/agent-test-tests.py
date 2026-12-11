@@ -8,6 +8,7 @@ import re
 import shutil
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -15,6 +16,76 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class AgentTestPlanTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "agent-test only starts on macOS")
+    def test_ego_launcher_is_written_only_to_the_isolated_profile(self):
+        # Catch a daily-profile write, a lost setting, or a child started with an invalid launcher.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            checkout = base / "checkout"
+            (checkout / "scripts").mkdir(parents=True)
+            (checkout / "src-tauri").mkdir()
+            (checkout / ".git").touch()  # The supervisor only admits a linked-checkout marker.
+            for name in ("Makefile", "scripts/agent-test.py", "src-tauri/tauri.conf.json"):
+                shutil.copyfile(ROOT / name, checkout / name)
+            home = base / "home"
+            daily = home / "Library/Application Support/com.tuic.commander"
+            instance = "agent-test-ego"
+            config = daily / "instances" / instance / "config.json"
+            config.parent.mkdir(parents=True)
+            original = b'{"ego_executable":"/daily/ego"}\n'
+            (daily / "config.json").write_bytes(original)
+            config.write_text('{"unrelated":true}\n')
+            launcher = base / "ego with spaces"
+            launcher.touch()
+            tools = base / "tools"
+            tools.mkdir()
+            (tools / "python3").symlink_to(sys.executable)
+            # This fake HOME has no mbx install. Don't discover the host's shim via PATH.
+            env = {**os.environ, "HOME": str(home), "PATH": f"{tools}:/usr/bin:/bin",
+                   "AGENT_TEST_EGO_EXECUTABLE": str(launcher),
+                   "TUIC_AGENT_TEST_ROOT": "../at", "TUIC_AGENT_TEST_BUILD_ROOT": str(base / "build")}
+            # Keep the Unix socket path short even with the per-test TMPDIR wrapper.
+            args = ["make", "--no-print-directory", "agent-test", f"AGENT_TEST_INSTANCE={instance}"]
+            env.pop("CARGO_TARGET_DIR", None)
+            for path in (base / "missing", launcher, base):
+                with self.subTest(path=path):
+                    result = subprocess.run(args + ["AGENT_TEST_DRY_RUN=1"], cwd=checkout,
+                                            env={**env, "AGENT_TEST_EGO_EXECUTABLE": str(path)},
+                                            text=True, capture_output=True, timeout=15)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("--ego-executable must name an executable file", result.stderr)
+            launcher.chmod(0o700)
+            dry = subprocess.run(args + ["AGENT_TEST_DRY_RUN=1"], cwd=checkout, env=env,
+                                 text=True, capture_output=True, timeout=15, check=True)
+            self.assertEqual(config.read_text(), '{"unrelated":true}\n')
+            plan = json.loads(dry.stdout)
+            binary = Path(plan["binary"])
+            binary.parent.mkdir(parents=True)
+            # The production supervisor starts this probe in place of a desktop build.
+            binary.write_text(f"#!{sys.executable}\nimport json, os\nfrom pathlib import Path\n"
+                              "config = Path.home() / 'Library/Application Support/com.tuic.commander'\n"
+                              "config = config / 'instances' / os.environ['TUIC_APP_INSTANCE'] / 'config.json'\n"
+                              "print(json.dumps(json.loads(config.read_text())), flush=True)\n")
+            binary.chmod(0o700)
+            for name in ("tuic", "tuic-bridge"):
+                binary.with_name(name).touch()
+            digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+            started = subprocess.run(args + [f"AGENT_TEST_REUSE_BUILD_SHA256={digest}"], cwd=checkout,
+                                     env=env, text=True, capture_output=True, timeout=30)
+            self.assertEqual(started.returncode, 0, started.stderr)
+            expected = {"unrelated": True, "ego_executable": str(launcher.resolve())}
+            self.assertIn(expected, [json.loads(line) for line in started.stdout.splitlines()
+                                     if line.startswith('{"')])
+            self.assertEqual(json.loads(config.read_text()), expected)
+            self.assertEqual((daily / "config.json").read_bytes(), original)
+            config.unlink()
+            config.symlink_to(daily / "config.json")
+            redirected = subprocess.run(args + [f"AGENT_TEST_REUSE_BUILD_SHA256={digest}"],
+                                        cwd=checkout, env=env, text=True, capture_output=True, timeout=15)
+            self.assertNotEqual(redirected.returncode, 0)
+            self.assertIn("refusing redirected agent-test config path", redirected.stderr)
+            self.assertEqual((daily / "config.json").read_bytes(), original)
+
     def plan(self, *arguments, **environment):
         env = {**os.environ, **environment}
         env.pop("CARGO_TARGET_DIR", None)
@@ -24,13 +95,40 @@ class AgentTestPlanTests(unittest.TestCase):
         )
         return json.loads(result.stdout)
 
+    def test_dry_run_uses_plain_cargo_only_when_mbx_is_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            shim_dir = home / "Library/Application Support/mbx/bin"
+            tools = home / "tools"
+            tools.mkdir()
+            env = {**os.environ, "HOME": tmp, "PATH": str(tools)}
+            env.pop("CARGO_TARGET_DIR", None)
+
+            def prefix():
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "scripts/agent-test.py"), "start", "--dry-run"],
+                    cwd=ROOT, env=env, text=True, capture_output=True, check=True,
+                )
+                return json.loads(result.stdout)["build_environment"]["PATH_prefix"]
+
+            self.assertIsNone(prefix())
+            mbx = tools / "mbx"
+            mbx.touch(mode=0o700)
+            self.assertEqual(prefix(), str(shim_dir))  # Installed but broken still requires the shim.
+            mbx.unlink()
+            shim_dir.mkdir(parents=True)
+            (shim_dir / "cargo").touch(mode=0o700)
+            self.assertEqual(prefix(), str(shim_dir))
+
     def test_profiler_configuration_cannot_abort_the_build_toolchain(self):
         # Catches: rustc's non-profiling jemalloc aborts on inherited prof:true.
         spec = importlib.util.spec_from_file_location("agent_test_launcher", ROOT / "scripts/agent-test.py")
         launcher = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(launcher)
         conf = "abort_conf:true,prof:true,prof_active:false"
-        with patch.dict(os.environ, {"AGENT_TEST_HEAP_PROFILE": "1", "_RJEM_MALLOC_CONF": conf}):
+        prefix = Path.home() / "Library/Application Support/mbx/bin"
+        with patch.dict(os.environ, {"AGENT_TEST_HEAP_PROFILE": "1", "_RJEM_MALLOC_CONF": conf}), \
+                patch.object(launcher, "cargo_path_prefix", return_value=str(prefix)):
             launch = launcher.plan("agent-test-2959-env-contract", "19879")
             self.assertEqual(launch["environment"]["_RJEM_MALLOC_CONF"], conf)
             def doctor(command, **kwargs):
@@ -39,7 +137,7 @@ class AgentTestPlanTests(unittest.TestCase):
                 raise RuntimeError("toolchain boundary verified")
             # The macOS host, linked worktree and mbx shim are preconditions of start(), not the
             # boundary under test: provide them so the contract also runs on Linux CI.
-            shim = str(Path.home() / "Library/Application Support/mbx/bin/cargo")
+            shim = str(prefix / "cargo")
             with tempfile.TemporaryDirectory() as worktree:
                 (Path(worktree) / ".git").write_text("gitdir: elsewhere\n")
                 with patch.object(launcher.sys, "platform", "darwin"), \

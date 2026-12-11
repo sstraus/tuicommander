@@ -1,4 +1,4 @@
-import { batch, untrack } from "solid-js";
+import { batch, createMemo, createRoot, untrack } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import type { AgentType } from "../agents";
 import type { ChoicePrompt } from "../mobile/useSessions";
@@ -6,8 +6,9 @@ import { rpc } from "../transport";
 import { getRepoConnection, setSessionConnectionLookup } from "../transportRuntime";
 import type { TerminalMatch } from "../types";
 import { isPerfDebug } from "../utils/perfDebug";
+import { buildTerminalFamily } from "../utils/terminalFamily";
+import { BUSY_HOLD_MS, type SessionActivity } from "../utils/terminalVisualState";
 import { appLogger } from "./appLogger";
-import { settingsStore } from "./settings";
 import { activatePaneExclusively, registerPaneDeactivator, tabOrderingStore } from "./tabManager";
 
 /** Type of input being awaited */
@@ -61,6 +62,8 @@ export interface TerminalData {
 	/** The name came from an explicit spawn name. OSC 0/2 titles leave it alone;
 	 *  an `intent:` title and a user rename may still replace it. */
 	nameFromSpawn: boolean;
+	/** Ordinary menu launch title protection, until the first ready state. Never persisted. */
+	launchTitlePending: boolean;
 	cwd: string | null;
 	/**
 	 * The registered repo that owns this terminal, resolved from `cwd`.
@@ -78,24 +81,26 @@ export interface TerminalData {
 	repoPath: string | null;
 	/** Legacy backend placement metadata; never overrides cwd for tab placement or cleanup. */
 	placementPath?: string | null;
-	awaitingInput: AwaitingInputType;
+	/** Question payload presence only; badges and decisions use sessionActivity. */
+	awaitingInput: "question" | null;
 	questionText?: string | null;
 	choicePrompt?: ChoicePrompt | null;
 	awaitingInputConfident: boolean; // High-confidence detection — don't clear on idle→busy
-	activity: boolean;
 	unseen: boolean; // Terminal completed work while user wasn't viewing it
-	progress: number | "indeterminate" | null; // OSC 9;4 progress (0-100), "indeterminate" for state 3, null when inactive
+	progress: number | null; // OSC 9;4 measured progress (0–100), null when inactive
 	shellState: ShellState;
 	/** Monotonic local event revision; prevents a stale session snapshot from overwriting PTY state. */
 	shellStateRevision: number;
 	agentState: AgentLifecycleState;
+	/** Backend `SessionState.activity` of the last snapshot (#3281-3a0d); the
+	 *  one activity value the sidebar, tabs, dashboard and mobile render. */
+	sessionActivity?: SessionActivity | null;
 	providerRecovery?: ProviderRecovery | null;
 	backgroundWork: boolean;
 	/** Backend silence rule (SessionState.stalled): the agent claims to work but nothing moved for the stall threshold. */
 	stalled?: boolean;
 	abandonedSinceMs?: number | null;
 	queuedCommands: number; // Compose-panel commands waiting for the agent's next idle window
-	completionNotified: boolean; // Current busy cycle already produced its completion notification
 	agentType: AgentType | null; // Detected foreground agent process (e.g. "claude")
 	// Command used to launch the agent, for accurate resume. Set from the run config
 	// at launch (e.g. "c"), then upgraded by discovery to what the process really runs
@@ -117,9 +122,10 @@ export interface TerminalData {
 	currentTool: string | null; // Newest live native tool name, set by Rust from verified hook metadata
 	activeSubTasks: number; // Count of running sub-agents/background tasks from ›› status line
 	isRemote: boolean; // Runs on a configured remote connection, not merely created through HTTP/MCP
+	connectionId?: string | null; // Owning remote connection; absent for a local terminal
 	isExternallyCreated: boolean; // Created via HTTP/MCP; owns cleanup, tab decoration and completion policy
 	exactAgentSessionId?: string | null; // Live backend hook evidence, never restored from persistence
-	agentSessionId: string | null; // Discovered agent session ID for exact resume (claude, gemini, codex, grok)
+	agentSessionId: string | null; // Discovered agent session ID for exact resume (claude, agy, codex, grok)
 	restoredIdentity?: boolean; // Saved terminal identity; not a newly minted root.
 	tuicSession: string | null; // Stable tab UUID — injected as TUIC_SESSION env var, persists across restarts
 	suggestedActions: string[] | null; // Follow-up suggestions from suggest: token
@@ -144,7 +150,6 @@ export interface TerminalData {
 type TerminalCreateData = Omit<
 	TerminalData,
 	| "id"
-	| "activity"
 	| "unseen"
 	| "progress"
 	| "shellState"
@@ -153,9 +158,9 @@ type TerminalCreateData = Omit<
 	| "backgroundWork"
 	| "abandonedSinceMs"
 	| "queuedCommands"
-	| "completionNotified"
 	| "nameIsCustom"
 	| "nameFromSpawn"
+	| "launchTitlePending"
 	| "agentType"
 	| "agentLaunchCommand"
 	| "agentProvider"
@@ -198,9 +203,11 @@ type TerminalCreateData = Omit<
 	tuicSession?: string | null;
 	alias?: string | null;
 	isRemote?: boolean;
+	connectionId?: string | null;
 	isExternallyCreated?: boolean;
 	nameIsCustom?: boolean;
 	nameFromSpawn?: boolean;
+	launchTitlePending?: boolean;
 	agentType?: AgentType | null;
 	agentSessionId?: string | null;
 	agentLaunchCommand?: string | null;
@@ -222,6 +229,8 @@ export interface TerminalRef {
 	closeSearch: () => void;
 	toggleCompose: () => void;
 	openComposeWithText: (text: string) => void;
+	/** Send text through the Compose send path (queues while the agent is busy). */
+	sendComposeText: (text: string) => Promise<void>;
 	/** Insert text at the Compose caret (keeping the draft), opening Compose first when it is closed. */
 	quoteIntoCompose: (text: string) => void;
 	/** Search the terminal buffer for a query string (case-insensitive) */
@@ -271,10 +280,17 @@ interface TerminalsStoreState {
 /** How many recently activated terminals the history keeps. */
 const HISTORY_LIMIT = 10;
 
-/** Debounce hold time: how long isBusy() stays true after shellState goes idle */
-const BUSY_HOLD_MS = 2000;
-
 /** Create the terminals store */
+/** The `blockFoldingEnabled` setting, read through a gate the settings store
+ * registers when it is created. Importing the settings store here dragged its
+ * catalogue and string table into every graph that reads terminals, and pushed
+ * mobile.html over its gzip budget. */
+let blockFoldingEnabled: () => boolean = () => true;
+
+export function registerBlockFoldingGate(gate: () => boolean): void {
+	blockFoldingEnabled = gate;
+}
+
 function createTerminalsStore() {
 	const [state, setState] = createStore<TerminalsStoreState>({
 		terminals: {},
@@ -288,6 +304,8 @@ function createTerminalsStore() {
 		debouncedBusy: {},
 	});
 
+	const family = createRoot(() => createMemo(() => buildTerminalFamily(Object.values(state.terminals))));
+
 	// Reverse map: session_id → terminal_id for O(1) hot-path lookups.
 	// Plain JS (not in SolidJS store) — maintained in sync with sessionId field.
 	const sessionToTerminal = new Map<string, string>();
@@ -298,6 +316,11 @@ function createTerminalsStore() {
 	// frontend still awaits session creation before binding it — so the event
 	// can beat the bind. Retained here and applied the instant the bind exists.
 	const pendingAliases = new Map<string, string>();
+
+	// Last display name synced per terminal, keyed with its session and origin.
+	// OSC titles repaint about once a second while an agent works; each RPC is a
+	// main-thread IPC on the desktop, so an unchanged name is not re-sent.
+	const syncedNames = new Map<string, string>();
 
 	/** Apply a retained alias for `sessionId` to `termId`, if one arrived early. */
 	function consumePendingAlias(termId: string, sessionId: string): void {
@@ -388,25 +411,9 @@ function createTerminalsStore() {
 				for (const cb of idleToBusyCallbacks) cb(id);
 			}
 			busyDurationMap.delete(id);
-			// Error state is NOT cleared here: API errors are persistent and should only
-			// be cleared by backend recovery evidence (working status/native busy) or process exit.
-			// Low-confidence question state IS cleared: idle→busy means the agent resumed
-			// work, so any pending (heuristic) question notification is stale.
-			// CONFIDENT questions are preserved (awaitingInputConfident): a confident prompt
-			// like an Ink "Enter to select" menu stays awaiting even while the TUI repaints
-			// (cursor blink, animation, scrollbar) — those repaints oscillate idle→busy and
-			// would otherwise wrongly clear a genuine interactive prompt. Confident questions
-			// instead clear on real user-input (Terminal.tsx) or process exit (below) —
-			// the same policy the backend applies in state.rs (`question_confident` is
-			// sticky across busy status-line ticks, cleared by the user-input arm).
-			if (
-				prev === "idle" &&
-				state.terminals[id]?.awaitingInput === "question" &&
-				!state.terminals[id]?.awaitingInputConfident
-			) {
-				setState("terminals", id, "awaitingInput", null);
-				setState("terminals", id, "awaitingInputConfident", false);
-			}
+			// Question and error state are not decided here: the backend owns the
+			// question rule (state.rs `question_confident`) and every snapshot
+			// rewrites `awaitingInput` (#3281-3a0d).
 		} else if (next === "idle" && prev !== "busy") {
 			// Direct null→idle (e.g. Rust sync on tab switch) — mark startup complete
 			reachedIdleSet.add(id);
@@ -431,6 +438,10 @@ function createTerminalsStore() {
 			const timer = setTimeout(() => {
 				cooldownTimers.delete(id);
 				setState("debouncedBusy", id, false);
+				// Progress is a claim of the work that just ended. Its clear (OSC 9;4;0)
+				// can be lost (killed process, events missed across a webview reload),
+				// and nothing else removes the bar from an idle tab.
+				if (state.terminals[id]?.progress != null) setState("terminals", id, "progress", null);
 				appLogger.debug("terminal", `[ShellDebounce] ${id} cooldown expired`);
 				for (const cb of busyToIdleCallbacks) cb(id, duration);
 			}, BUSY_HOLD_MS);
@@ -493,9 +504,13 @@ function createTerminalsStore() {
 			const counter = validRestoredId ? Math.max(state.counter, restoredNumber) : state.counter;
 			const id = validRestoredId && !state.terminals[restoredId!] ? restoredId! : `term-${counter + 1}`;
 			setState("counter", Math.max(counter, Number(id.slice(5))));
+			// Bind the session before the terminal exists: creating it mounts the
+			// terminal component, whose mount resolves the owning connection through
+			// this map. Written after, a re-adopted remote session binds to the local
+			// grid channel and never paints (#3166-6e11).
+			if (data.sessionId) sessionToTerminal.set(data.sessionId, id);
 			setState("terminals", id, {
 				id,
-				activity: false,
 				unseen: false,
 				progress: null,
 				shellState: null,
@@ -503,9 +518,9 @@ function createTerminalsStore() {
 				agentState: null,
 				backgroundWork: false,
 				queuedCommands: 0,
-				completionNotified: false,
 				nameIsCustom: false,
 				nameFromSpawn: false,
+				launchTitlePending: false,
 				agentType: null,
 				agentLaunchCommand: null,
 				agentProvider: null,
@@ -543,19 +558,20 @@ function createTerminalsStore() {
 				parentSession: null,
 				...data,
 			});
-			if (data.sessionId) {
-				sessionToTerminal.set(data.sessionId, id);
-				consumePendingAlias(id, data.sessionId);
-			}
+			if (data.sessionId) consumePendingAlias(id, data.sessionId);
 			tabOrderingStore.insert(id);
 			return id;
 		},
 
 		/** Register a terminal with a specific ID (used by floating windows to reconnect to existing PTY sessions) */
 		register(id: string, data: TerminalCreateData): void {
+			// Bind the session before the terminal exists: creating it mounts the
+			// terminal component, whose mount resolves the owning connection through
+			// this map. Written after, a re-adopted remote session binds to the local
+			// grid channel and never paints (#3166-6e11).
+			if (data.sessionId) sessionToTerminal.set(data.sessionId, id);
 			setState("terminals", id, {
 				id,
-				activity: false,
 				unseen: false,
 				progress: null,
 				shellState: null,
@@ -563,9 +579,9 @@ function createTerminalsStore() {
 				agentState: null,
 				backgroundWork: false,
 				queuedCommands: 0,
-				completionNotified: false,
 				nameIsCustom: false,
 				nameFromSpawn: false,
+				launchTitlePending: false,
 				agentType: null,
 				agentLaunchCommand: null,
 				agentProvider: null,
@@ -603,10 +619,7 @@ function createTerminalsStore() {
 				parentSession: null,
 				...data,
 			});
-			if (data.sessionId) {
-				sessionToTerminal.set(data.sessionId, id);
-				consumePendingAlias(id, data.sessionId);
-			}
+			if (data.sessionId) consumePendingAlias(id, data.sessionId);
 		},
 
 		/** Remove a terminal. Sets activeId to null when removing the active terminal —
@@ -620,6 +633,7 @@ function createTerminalsStore() {
 			tabOrderingStore.remove(id);
 			cleanupBusyState(id);
 			lastDataAtMap.delete(id);
+			syncedNames.delete(id);
 			// Cancel any pending OSC 133 flush so its rAF callback can't fire after
 			// removal and resurrect a ghost terminal entry via setState("terminals", id, ...).
 			const osc133Raf = _osc133FlushTimers.get(id);
@@ -662,7 +676,6 @@ function createTerminalsStore() {
 					// activatePaneExclusively. Without this, opening a terminal on top of
 					// an active editor/diff/markdown tab left both panes rendered.
 					activatePaneExclusively("terminals");
-					setState("terminals", id, "activity", false);
 					setState("terminals", id, "unseen", false);
 					setState("lastActiveId", id);
 					setState("awayFromCursor", false);
@@ -678,12 +691,13 @@ function createTerminalsStore() {
 				}
 				setState("activeId", id);
 			});
-			if (prevId && prevId !== id) {
-				rpc("set_session_visible", { sessionId: prevId, visible: false }).catch(() => {});
-			}
-			if (id) {
-				rpc("set_session_visible", { sessionId: id, visible: true }).catch(() => {});
-			}
+			// The backend keys visibility by PTY session id, never by the `term-N` tab id.
+			const reportVisible = (termId: string, visible: boolean) => {
+				const sessionId = state.terminals[termId]?.sessionId;
+				if (sessionId) rpc("set_session_visible", { sessionId, visible }).catch(() => {});
+			};
+			if (prevId && prevId !== id) reportVisible(prevId, false);
+			if (id) reportVisible(id, true);
 		},
 
 		/** Update terminal data */
@@ -693,6 +707,20 @@ function createTerminalsStore() {
 				return;
 			}
 			batch(() => {
+				const terminal = state.terminals[id];
+				const pendingCommand = "pendingInitCommand" in data ? data.pendingInitCommand : terminal.pendingInitCommand;
+				if (
+					terminal.launchTitlePending &&
+					(data.shellState === "exited" ||
+						(!pendingCommand &&
+							(data.agentState === "idle" ||
+								data.agentState === "awaiting_input" ||
+								data.agentState === "completed" ||
+								data.agentState === "error" ||
+								(terminal.shellState === "busy" && data.shellState === "idle"))))
+				) {
+					setState("terminals", id, "launchTitlePending", false);
+				}
 				if ("shellState" in data) {
 					const prev = state.terminals[id]?.shellState ?? null;
 					const next = data.shellState ?? null;
@@ -727,6 +755,7 @@ function createTerminalsStore() {
 						// prevents an exited agent tab from retaining a stale Working badge
 						// after it can no longer appear in the next session-list snapshot.
 						setState("terminals", id, "agentState", null);
+						setState("terminals", id, "sessionActivity", null);
 						setState("terminals", id, "backgroundWork", false);
 						setState("terminals", id, "stalled", false);
 						// The backend drops the queue with the session; a lingering count
@@ -740,12 +769,15 @@ function createTerminalsStore() {
 			// user-protected rename from a transient OSC/intent title.
 			if ("name" in data) {
 				const sessionId = state.terminals[id]?.sessionId;
-				if (sessionId) {
-					rpc("set_session_name", {
-						sessionId,
-						name: data.name ?? null,
-						isCustom: state.terminals[id]?.nameIsCustom ?? false,
-					}).catch(() => {});
+				const name = data.name ?? null;
+				const isCustom = state.terminals[id]?.nameIsCustom ?? false;
+				const synced = JSON.stringify([sessionId, name, isCustom]);
+				if (sessionId && syncedNames.get(id) !== synced) {
+					syncedNames.set(id, synced);
+					rpc("set_session_name", { sessionId, name, isCustom }).catch(() => {
+						// A failed sync must not suppress the next attempt.
+						if (syncedNames.get(id) === synced) syncedNames.delete(id);
+					});
 				}
 			}
 		},
@@ -902,7 +934,7 @@ function createTerminalsStore() {
 		 *  disables the control, and silently expanding history on a settings
 		 *  change is the worse surprise. */
 		toggleBlockFold(id: string, promptLine: number): void {
-			if (!settingsStore.state.blockFoldingEnabled) return;
+			if (!blockFoldingEnabled()) return;
 			const term = state.terminals[id];
 			if (!term) return;
 			const next = new Set(term.foldedBlocks);
@@ -939,15 +971,8 @@ function createTerminalsStore() {
 			setState("terminals", id, "fontSize", fontSize);
 		},
 
-		/** Set terminal awaiting input state.
-		 *
-		 *  A confident question is sticky: it is NOT expired by a timer. An Ink
-		 *  dialog repaints (spinner, cursor) while it waits for an answer, so
-		 *  "the terminal is still producing output" does not mean "the prompt was
-		 *  answered". The answer itself is the signal — `user-input` (Terminal.tsx),
-		 *  which also covers channel/MCP writes because they reach the PTY through
-		 *  the same path — plus process exit and explicit clearAwaitingInput. */
-		setAwaitingInput(id: string, type: AwaitingInputType, confident = false): void {
+		/** Update question context only. Activity and badges remain snapshot-owned. */
+		setAwaitingInput(id: string, type: TerminalData["awaitingInput"], confident = false): void {
 			if (!has(id)) return;
 			batch(() => {
 				setState("terminals", id, "awaitingInput", type);
@@ -966,13 +991,15 @@ function createTerminalsStore() {
 
 		/** Check if any terminal is awaiting input */
 		hasAwaitingInput(): boolean {
-			return Object.values(state.terminals).some((t) => t.awaitingInput !== null);
+			return Object.values(state.terminals).some(
+				(t) => t.sessionActivity === "question" || t.sessionActivity === "error",
+			);
 		},
 
 		/** Get all terminals awaiting input */
 		getAwaitingInputIds(): string[] {
 			return Object.entries(state.terminals)
-				.filter(([_, t]) => t.awaitingInput !== null)
+				.filter(([_, t]) => t.sessionActivity === "question" || t.sessionActivity === "error")
 				.map(([id]) => id);
 		},
 
@@ -1205,6 +1232,7 @@ function createTerminalsStore() {
 
 	return {
 		state,
+		family,
 		...actions,
 		_testCancelPendingTimers(): void {
 			for (const timer of cooldownTimers.values()) clearTimeout(timer);
@@ -1225,10 +1253,9 @@ export const terminalsStore = createTerminalsStore();
 // write, so the visibility RPC for the terminal we're leaving still fires.
 registerPaneDeactivator("terminals", () => terminalsStore.setActive(null));
 
-// A session belongs to the backend that spawned it, which is the one owning its
-// repo. `repoPath` is assigned by ownership reconciliation and can still be null
-// right after a tab opens, so `cwd` — what the tab was opened in — answers until
-// then. Without this, a write or resize on a remote session would land locally.
+// Adopted remote sessions carry their owning connection even outside a repo.
+// For tabs without one, use the repo owner, falling back to cwd while repo
+// ownership reconciliation is pending.
 // `untrack` for the same reason as the repo lookup: this runs inside whichever
 // effect made the call, and reading the terminal would otherwise subscribe that
 // effect to it.
@@ -1236,6 +1263,6 @@ setSessionConnectionLookup((sessionId) =>
 	untrack(() => {
 		const terminalId = terminalsStore.getTerminalForSession(sessionId);
 		const terminal = terminalId ? terminalsStore.get(terminalId) : undefined;
-		return getRepoConnection(terminal?.repoPath ?? terminal?.cwd ?? null);
+		return terminal?.connectionId ?? getRepoConnection(terminal?.repoPath ?? terminal?.cwd ?? null);
 	}),
 );

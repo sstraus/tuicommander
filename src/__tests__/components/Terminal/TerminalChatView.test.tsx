@@ -1,7 +1,10 @@
 import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { chatFontSize, loadChatTypography } from "../../helpers/chatFontSize";
-import claudeNativeQuestion from "./fixtures/native-claude-question-2079.json";
+import recordedClaudeNativeQuestion from "./fixtures/native-claude-question-2079.json";
+
+// The recorded question payload predates the backend activity field.
+const claudeNativeQuestion = { ...recordedClaudeNativeQuestion, activity: "question" };
 
 const { mockOpenFile } = vi.hoisted(() => ({ mockOpenFile: vi.fn() }));
 
@@ -26,7 +29,7 @@ import { acpTranscript } from "../../../stores/acpTranscript";
 import { chatViewKey, chatViewStore } from "../../../stores/chatView";
 import { terminalsStore } from "../../../stores/terminals";
 
-function addTerminal(agentType: "claude" | "ego" | null, agentSessionId: string | null) {
+function addTerminal(agentType: "claude" | "ego" | "codex" | null, agentSessionId: string | null) {
 	return terminalsStore.add({
 		sessionId: "sess-1",
 		fontSize: 14,
@@ -125,6 +128,7 @@ it("desktop_terminal_chat_renders_active_native_choices", () => {
 		state: {
 			agent_type: "claude",
 			awaiting_input: true,
+			activity: "question",
 			question_confident: true,
 			question_text: "Pick a colour?",
 			choice_prompt: {
@@ -209,6 +213,17 @@ describe("ViewModeToggle", () => {
 	});
 });
 
+// Catches: unavailable Codex Chat gives no route to the existing hook setup.
+it("explains unbound Codex Chat and opens hook settings without changing trust", () => {
+	const id = addTerminal("codex", null);
+	const open = vi.fn();
+	const view = render(() => <ViewModeToggle terminalId={id} onOpenSettings={open} />);
+	expect((view.getByText("Chat") as HTMLButtonElement).disabled).toBe(true);
+	expect(view.container.querySelector("[data-terminal-view-toggle]")?.getAttribute("title")).toContain("/hooks");
+	fireEvent.click(view.getByText("Set up Chat"));
+	expect(open).toHaveBeenCalledExactlyOnceWith("agents");
+});
+
 function nativeQuestion(id: string, agent: "claude" | "ego" = "claude", dismiss = false) {
 	terminalsStore.setViewMode(id, "chat");
 	applySessionStateEvent({
@@ -216,6 +231,7 @@ function nativeQuestion(id: string, agent: "claude" | "ego" = "claude", dismiss 
 		state: {
 			agent_type: agent,
 			awaiting_input: true,
+			activity: "question",
 			question_confident: true,
 			choice_prompt: {
 				title: "Approve command?",
@@ -256,7 +272,10 @@ it.each(["replacement", "unavailable"])("hides native answers after %s", async (
 it("retracts native controls when the authoritative question clears", async () => {
 	const id = addTerminal("claude", "uuid");
 	const view = nativeQuestion(id);
-	applySessionStateEvent({ session_id: "sess-1", state: { agent_type: "claude", awaiting_input: false } });
+	applySessionStateEvent({
+		session_id: "sess-1",
+		state: { agent_type: "claude", awaiting_input: false, activity: "idle" },
+	});
 	await Promise.resolve();
 	expect(view.queryByRole("button", { name: /Approve once/ })).toBeNull();
 	expect(terminalsStore.get(id)?.choicePrompt).toBeNull();
@@ -281,7 +300,11 @@ it.each(["replacement", "retraction", "unavailable"])("stops native answer conti
 		view.getByRole("button", { name: /Approve once/ }).click();
 		if (reason === "replacement") terminalsStore.update(id, { sessionId: "replacement" });
 		else if (reason === "unavailable") chatViewStore.markUnavailable("sess-1", "Transcript unavailable");
-		else applySessionStateEvent({ session_id: "sess-1", state: { agent_type: "claude", awaiting_input: false } });
+		else
+			applySessionStateEvent({
+				session_id: "sess-1",
+				state: { agent_type: "claude", awaiting_input: false, activity: "idle" },
+			});
 		release();
 		await waitFor(() => expect(warning).toHaveBeenCalled());
 		expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "write_pty")).toEqual([

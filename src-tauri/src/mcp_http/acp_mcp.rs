@@ -1,4 +1,5 @@
-//! The `tuicommander` MCP server as ego reaches it: over the ACP connection.
+//! The `tuicommander` MCP server as ego reaches it: over MCP-over-ACP
+//! (`acp::mcp_over_acp`).
 //!
 //! Not a second server. Every request goes through [`mcp_post`], the handler
 //! behind HTTP `/mcp`, with the headers a bridge would have sent — so the tool
@@ -13,7 +14,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 
 use axum::Json;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use parking_lot::Mutex;
@@ -21,18 +22,19 @@ use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
+use super::guards::CallerAuthority;
 use super::mcp_transport::{
     MCP_SESSION_HEADER, TUIC_SESSION_HEADER, add_result_envelope, end_mcp_session, mcp_post,
     refresh_mcp_session,
 };
 use crate::AppState;
-use crate::acp::{McpNotify, McpOverAcpError, McpOverAcpHost, McpReply};
+use crate::acp::{McpBridgeError, McpBridgeHost, McpNotify, McpReply};
 
 /// JSON-RPC's "invalid params", for a connection id this host never issued.
 const INVALID_PARAMS: i32 = -32602;
 const INTERNAL_ERROR: i32 = -32603;
 
-/// The address a request over ACP is served as: ego runs on this machine, and
+/// The address a bridge request is served as: ego runs on this machine, and
 /// the IPC listener hands its requests the same synthetic loopback peer.
 fn loopback() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
@@ -102,7 +104,7 @@ impl AcpMcpHost {
         peer_id: Option<&str>,
         notify: McpNotify,
         origin: Option<&crate::acp::AcpMcpOrigin>,
-    ) -> Result<String, McpOverAcpError> {
+    ) -> Result<String, McpBridgeError> {
         let state = self.state()?;
         let id = uuid::Uuid::new_v4().to_string();
         refresh_mcp_session(&state, &id, false, peer_id);
@@ -110,7 +112,7 @@ impl AcpMcpHost {
         // `mcp_sessions` before `messaging_channels`.
         let messages = {
             let Some(mut meta) = state.mcp.sessions.get_mut(&id) else {
-                return Err(McpOverAcpError::new(
+                return Err(McpBridgeError::new(
                     INTERNAL_ERROR,
                     "MCP session vanished while opening",
                 ));
@@ -127,7 +129,7 @@ impl AcpMcpHost {
         let feeds = Feeds {
             tools: state.mcp.tools_changed.subscribe(),
             messages,
-            events: state.event_bus.subscribe(),
+            events: state.event_bus.subscribe_shared(),
             inbox: peer_id.map(|peer| state.subscribe_agent_inbox(peer)),
             peer: peer_id.map(str::to_owned),
             turns: if let Some(origin) = origin {
@@ -176,22 +178,19 @@ impl AcpMcpHost {
         Ok(id)
     }
 
-    fn state(&self) -> Result<Arc<AppState>, McpOverAcpError> {
+    fn state(&self) -> Result<Arc<AppState>, McpBridgeError> {
         self.state
             .upgrade()
-            .ok_or_else(|| McpOverAcpError::new(INTERNAL_ERROR, "TUICommander is shutting down"))
+            .ok_or_else(|| McpBridgeError::new(INTERNAL_ERROR, "TUICommander is shutting down"))
     }
 
-    fn link(
-        &self,
-        connection_id: &str,
-    ) -> Result<(Option<String>, Subscriptions), McpOverAcpError> {
+    fn link(&self, connection_id: &str) -> Result<(Option<String>, Subscriptions), McpBridgeError> {
         self.connections
             .lock()
             .get(connection_id)
             .map(|link| (link.peer_id.clone(), Arc::clone(&link.subscriptions)))
             .ok_or_else(|| {
-                McpOverAcpError::new(INVALID_PARAMS, format!("no MCP connection {connection_id}"))
+                McpBridgeError::new(INVALID_PARAMS, format!("no MCP connection {connection_id}"))
             })
     }
 }
@@ -200,12 +199,43 @@ impl AcpMcpHost {
 ///
 /// Installed next to the maintenance sweep, on the desktop app and on the
 /// daemon alike: both launch ego, and a connection opened before this runs
-/// answers `mcp/connect` with "this client serves no MCP over ACP".
+/// is given no `tuicommander` server.
 pub(crate) fn install(state: &Arc<AppState>) {
     state.acp.set_mcp_host(Arc::new(AcpMcpHost::new(state)));
+    // The transport for an agent without MCP-over-ACP (Boss, 2026-11-29):
+    // stdio through the installed `tuic-bridge`, reaching this instance by its
+    // bound socket.
+    let weak = Arc::downgrade(state);
+    state.acp.set_stdio_bridge(Some(Arc::new(move || {
+        let state = weak.upgrade()?;
+        stdio_bridge(&state)
+    })));
 }
 
-impl McpOverAcpHost for AcpMcpHost {
+/// What the stdio `tuicommander` server needs from this instance.
+fn stdio_bridge(state: &AppState) -> Option<crate::acp::StdioBridge> {
+    let command = crate::agent_mcp::installed_bridge_for_sessions()?;
+    #[cfg(unix)]
+    let socket = {
+        let socket = state.bound_socket_path.read();
+        (!socket.as_os_str().is_empty()).then(|| socket.clone())
+    };
+    #[cfg(not(unix))]
+    let socket = {
+        let _ = state;
+        None
+    };
+    Some(crate::acp::StdioBridge {
+        command,
+        socket,
+        config_dir: crate::config::config_dir(),
+        app_instance: std::env::var("TUIC_APP_INSTANCE")
+            .ok()
+            .filter(|name| !name.is_empty()),
+    })
+}
+
+impl McpBridgeHost for AcpMcpHost {
     fn has_inbox_subscriber(&self, peer_id: &str) -> bool {
         self.connections.lock().values().any(|link| {
             link.peer_id.as_deref() == Some(peer_id)
@@ -218,7 +248,7 @@ impl McpOverAcpHost for AcpMcpHost {
         })
     }
 
-    fn connect(&self, peer_id: Option<&str>, notify: McpNotify) -> Result<String, McpOverAcpError> {
+    fn connect(&self, peer_id: Option<&str>, notify: McpNotify) -> Result<String, McpBridgeError> {
         self.connect_inner(peer_id, notify, None)
     }
 
@@ -227,7 +257,7 @@ impl McpOverAcpHost for AcpMcpHost {
         peer_id: Option<&str>,
         notify: McpNotify,
         origin: Option<&crate::acp::AcpMcpOrigin>,
-    ) -> Result<String, McpOverAcpError> {
+    ) -> Result<String, McpBridgeError> {
         let state = self.state()?;
         let id = self.connect_inner(peer_id, notify, origin)?;
         if let Some(origin) = origin {
@@ -247,7 +277,7 @@ impl McpOverAcpHost for AcpMcpHost {
             let mut headers = HeaderMap::new();
             let header = |value: &str| {
                 value.parse().map_err(|_| {
-                    McpOverAcpError::new(INVALID_PARAMS, "identity is not a header value")
+                    McpBridgeError::new(INVALID_PARAMS, "identity is not a header value")
                 })
             };
             headers.insert(MCP_SESSION_HEADER, header(connection_id)?);
@@ -273,7 +303,7 @@ impl McpOverAcpHost for AcpMcpHost {
                         INBOX_URI => inbox_snapshot(&state, peer_id.as_deref()),
                         _ if subscription_id(&uri).is_some() => {
                             let peer = peer_id.as_deref().ok_or_else(|| {
-                                McpOverAcpError::new(INVALID_PARAMS, "Inbox requires a bound peer")
+                                McpBridgeError::new(INVALID_PARAMS, "Inbox requires a bound peer")
                             })?;
                             crate::mail_subscriptions::read(
                                 &state,
@@ -300,7 +330,7 @@ impl McpOverAcpHost for AcpMcpHost {
                     if method == "resources/subscribe" {
                         if let Some(id) = subscription_id(&uri) {
                             let peer = peer_id.as_deref().ok_or_else(|| {
-                                McpOverAcpError::new(INVALID_PARAMS, "Inbox requires a bound peer")
+                                McpBridgeError::new(INVALID_PARAMS, "Inbox requires a bound peer")
                             })?;
                             let batch = crate::mail_subscriptions::read(
                                 &state,
@@ -309,7 +339,7 @@ impl McpOverAcpHost for AcpMcpHost {
                             )
                             .await;
                             if let Some(error) = batch["error"].as_str() {
-                                return Err(McpOverAcpError::new(INVALID_PARAMS, error));
+                                return Err(McpBridgeError::new(INVALID_PARAMS, error));
                             }
                         }
                         subscriptions.lock().insert(uri);
@@ -328,8 +358,7 @@ impl McpOverAcpHost for AcpMcpHost {
             let body = json!({ "jsonrpc": "2.0", "id": 0, "method": method, "params": params });
             let response = Box::pin(mcp_post(
                 State(state),
-                ConnectInfo(loopback()),
-                None,
+                CallerAuthority::from(loopback()),
                 headers,
                 Json(body),
             ))
@@ -337,11 +366,11 @@ impl McpOverAcpHost for AcpMcpHost {
             .into_response();
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
-                .map_err(|error| McpOverAcpError::new(INTERNAL_ERROR, error.to_string()))?;
+                .map_err(|error| McpBridgeError::new(INTERNAL_ERROR, error.to_string()))?;
             let reply: Value = serde_json::from_slice(&bytes)
-                .map_err(|error| McpOverAcpError::new(INTERNAL_ERROR, error.to_string()))?;
+                .map_err(|error| McpBridgeError::new(INTERNAL_ERROR, error.to_string()))?;
             if let Some(error) = reply.get("error") {
-                return Err(McpOverAcpError {
+                return Err(McpBridgeError {
                     code: error["code"]
                         .as_i64()
                         .and_then(|code| i32::try_from(code).ok())
@@ -368,8 +397,8 @@ impl McpOverAcpHost for AcpMcpHost {
     }
 
     /// Nothing ego notifies changes server state: `notifications/initialized`
-    /// is an acknowledgement, and `notifications/cancelled` is served by the
-    /// ACP request cancellation of the `mcp/message` it names.
+    /// is an acknowledgement, and a call is cancelled by
+    /// dropping the HTTP request that carries it.
     fn notification(
         &self,
         _connection_id: &str,
@@ -415,17 +444,17 @@ fn resource_list() -> Value {
     ] })
 }
 
-fn uri_param(params: Option<&Map<String, Value>>) -> Result<String, McpOverAcpError> {
+fn uri_param(params: Option<&Map<String, Value>>) -> Result<String, McpBridgeError> {
     params
         .and_then(|params| params.get("uri"))
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .ok_or_else(|| McpOverAcpError::new(INVALID_PARAMS, "missing uri"))
+        .ok_or_else(|| McpBridgeError::new(INVALID_PARAMS, "missing uri"))
 }
 
-fn unknown_resource(uri: &str) -> McpOverAcpError {
+fn unknown_resource(uri: &str) -> McpBridgeError {
     // MCP's "resource not found".
-    McpOverAcpError::new(-32002, format!("no resource {uri}"))
+    McpBridgeError::new(-32002, format!("no resource {uri}"))
 }
 
 /// Every repository in sidebar order, the agents running in each, and the one
@@ -468,8 +497,9 @@ fn workspace_snapshot(state: &AppState, data: &Value) -> Value {
             let inside = |cwd: &str| {
                 let cwd = std::path::Path::new(cwd);
                 cwd.starts_with(path)
-                    || worktrees.as_ref().is_ok_and(|paths| {
-                        paths
+                    || worktrees.as_ref().is_ok_and(|inventory| {
+                        inventory
+                            .worktree_paths
                             .values()
                             .any(|worktree| cwd.starts_with(&worktree.path))
                     })
@@ -533,7 +563,7 @@ fn touches_workspace(event: &crate::state::AppEvent) -> bool {
     matches!(
         event,
         AppEvent::HeadChanged { .. }
-            | AppEvent::RepositoriesChanged
+            | AppEvent::RepositoriesChanged { .. }
             | AppEvent::SessionCreated { .. }
             | AppEvent::SessionClosed { .. }
             | AppEvent::PtyExit { .. }
@@ -549,7 +579,7 @@ fn touches_workspace(event: &crate::state::AppEvent) -> bool {
 struct Feeds {
     tools: broadcast::Receiver<()>,
     messages: broadcast::Receiver<String>,
-    events: broadcast::Receiver<crate::state::AppEvent>,
+    events: crate::app_event_bus::SharedAppEventReceiver,
     inbox: Option<tokio::sync::watch::Receiver<u64>>,
     /// The peer whose inbox `inbox` watches.
     peer: Option<String>,
@@ -619,7 +649,7 @@ async fn forward(
                 Err(RecvError::Closed) => return,
             },
             event = feeds.events.recv() => match event {
-                Ok(event) if touches_workspace(&event) && subscribed(WORKSPACE_URI) => arm(&mut workspace_due),
+                Ok(event) if touches_workspace(&event.event) && subscribed(WORKSPACE_URI) => arm(&mut workspace_due),
                 Ok(_) => {}
                 // Missed events could have been anything: look again.
                 Err(RecvError::Lagged(_)) => if subscribed(WORKSPACE_URI) { arm(&mut workspace_due) },
@@ -801,8 +831,7 @@ mod tests {
             .expect("tools/list over ACP");
         let over_http = mcp_post(
             State(Arc::clone(&state)),
-            ConnectInfo("127.0.0.1:0".parse().unwrap()),
-            None,
+            CallerAuthority::from("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()),
             HeaderMap::new(),
             Json(json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/list",
@@ -830,6 +859,15 @@ mod tests {
             peers.to_string().contains(PEER),
             "a tool call runs as ego's peer: {peers}"
         );
+
+        // A revoked ACP connection must not keep the loopback authority
+        // the bridge supplies to the shared MCP handler for a live link.
+        host.disconnect(&id);
+        let denied = host
+            .message(&id, "tools/list".to_owned(), None)
+            .await
+            .expect_err("a disconnected ACP caller must not reach the MCP handler");
+        assert_eq!(denied.code, -32602);
     }
 
     #[tokio::test]
@@ -969,8 +1007,7 @@ mod tests {
 
         let over_http = mcp_post(
             State(Arc::clone(&state)),
-            ConnectInfo(loopback()),
-            None,
+            CallerAuthority::from(loopback()),
             HeaderMap::new(),
             Json(json!({ "jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {} })),
         )
@@ -1095,7 +1132,7 @@ mod tests {
         state.push_agent_inbox(PEER, mail("m-0", "before subscribing"));
         let _ = state
             .event_bus
-            .send(crate::state::AppEvent::RepositoriesChanged);
+            .send(crate::state::AppEvent::RepositoriesChanged { generation: 1 });
         tokio::time::sleep(COALESCE * 3).await;
         assert_eq!((updated(INBOX_URI), updated(WORKSPACE_URI)), (0, 0));
 
@@ -1118,7 +1155,7 @@ mod tests {
         for _ in 0..5 {
             let _ = state
                 .event_bus
-                .send(crate::state::AppEvent::RepositoriesChanged);
+                .send(crate::state::AppEvent::RepositoriesChanged { generation: 1 });
         }
         eventually("the workspace update", || updated(WORKSPACE_URI) >= 1).await;
         tokio::time::sleep(COALESCE * 3).await;
@@ -1166,6 +1203,184 @@ mod tests {
         assert_eq!(woken.lock().len(), 1, "mail already read wakes nothing");
     }
 
+    #[tokio::test]
+    async fn urgent_send_to_busy_acp_cancels_before_submitting_one_replacement() {
+        use crate::acp::schema as acp;
+        use crate::acp::{AcpClientEvent, AcpConnectRequest, AcpSessionAuthority, EgoAcpConfig};
+        use axum::{Router, body::Body, extract::ConnectInfo, http::Request, routing::post};
+        use tower::ServiceExt;
+
+        let root = tempfile::TempDir::new_in(tuic_test_support::test_temp_root()).unwrap();
+        std::fs::copy(
+            "tests/fixtures/acp/ego-0.4.23-v2-initialize.json",
+            root.path().join("init.json"),
+        )
+        .unwrap();
+        let cancelled = json!({"step":"notify","method":"session/update","params":{"sessionId":"mail-chat","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled","background":[]}}});
+        let steps = [
+            json!({"step":"expect","method":"initialize","capture":"init"}),
+            json!({"step":"respond","to":"init","result_file":"init.json"}),
+            json!({"step":"expect","method":"session/new","capture":"new"}),
+            json!({"step":"respond","to":"new","result":{"sessionId":"mail-chat"}}),
+            json!({"step":"expect","method":"session/prompt","capture":"owner","params":{"sessionId":"mail-chat","prompt":[{"type":"text","text":"owner turn"}]}}),
+            json!({"step":"respond","to":"owner","result":{"messageId":"01a22645-3a8d-70d0-9141-f11bbee28e9c"}}),
+            json!({"step":"expect","method":"session/cancel","params":{"sessionId":"mail-chat"}}),
+            cancelled,
+            json!({"step":"expect","method":"session/prompt","capture":"replacement","params":{"sessionId":"mail-chat","prompt":[{"type":"text","text":"Change course"}]}}),
+            json!({"step":"respond","to":"replacement","result":{"messageId":"01a22646-03c9-752f-807c-4ec401960adf"}}),
+            json!({"step":"expect","method":"session/list","capture":"finish"}),
+            json!({"step":"respond","to":"finish","result":{"sessions":[]}}),
+            json!({"step":"expect_no_frame"}),
+        ];
+        std::fs::write(
+            root.path().join("scenario.jsonl"),
+            steps
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let executable = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!(
+                "tuic-acp-fixture-agent{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+        let state = test_state();
+        let connection = state
+            .acp
+            .connect_with_peer(
+                &EgoAcpConfig {
+                    executable,
+                    profile: String::new(),
+                    master_prompt: String::new(),
+                    ai_chat: false,
+                },
+                AcpConnectRequest {
+                    root: root.path().to_owned(),
+                    env: None,
+                },
+                PEER.to_owned(),
+            )
+            .await
+            .unwrap();
+        let session = state
+            .acp
+            .new_session(
+                connection.connection_id,
+                AcpSessionAuthority {
+                    cwd: root.path().to_owned(),
+                    additional_directories: vec![],
+                    mcp_servers: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let first = state
+            .acp
+            .prompt(
+                connection.connection_id,
+                session.session_id.clone(),
+                vec![acp::ContentBlock::Text(acp::TextContent::new("owner turn"))],
+            )
+            .await
+            .unwrap();
+        let sender = "550e8400-e29b-41d4-a716-446655440a02";
+        for (sid, peer) in [("owner-mcp", sender), ("recipient-mcp", PEER)] {
+            assert!(
+                super::super::mcp_transport_peer::handle_messaging(
+                    &state,
+                    &json!({"action":"register","tuic_session":peer,"name":sid}),
+                    Some(sid)
+                )["error"]
+                    .is_null()
+            );
+        }
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agent","arguments":{"action":"send","to":PEER,"urgency":"urgent","message":"Change course"}}});
+        let app = Router::new()
+            .route("/mcp", post(mcp_post))
+            .with_state(state.clone());
+        let send = |app: Router, body: Value| async move {
+            let mut req = Request::post("/mcp")
+                .header("content-type", "application/json")
+                .header(MCP_SESSION_HEADER, "owner-mcp")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback()));
+            let response = app.oneshot(req).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let response: Value = serde_json::from_slice(&bytes).unwrap();
+            serde_json::from_str::<Value>(
+                response["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{response}")),
+            )
+            .unwrap()
+        };
+        let lease = state.begin_agent_wait(PEER);
+        let mut waiter_body = body.clone();
+        waiter_body["params"]["arguments"]["message"] = json!("Waiter receives this");
+        let waiter_receipt = send(app.clone(), waiter_body).await;
+        assert_eq!(
+            waiter_receipt["delivery_path"], "waiter_and_inbox",
+            "{waiter_receipt}"
+        );
+        assert_eq!(waiter_receipt["interrupt_delivered"], false);
+        state.finish_agent_wait(PEER, lease, 0, true);
+
+        let bridge = AcpMcpHost::new(&state);
+        let (notify, _) = listener();
+        let bridge_id = bridge.connect(Some(sender), notify).unwrap();
+        let bridge_receipt = bridge
+            .message(
+                &bridge_id,
+                "tools/call".to_owned(),
+                object(json!({"name":"agent","arguments":{"action":"send","to":PEER,"urgency":"urgent","message":"Bridge inbox copy"}})),
+            )
+            .await
+            .unwrap();
+        let bridge_receipt: Value =
+            serde_json::from_str(bridge_receipt["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            bridge_receipt["interrupt_delivered"], false,
+            "{bridge_receipt}"
+        );
+        bridge.disconnect(&bridge_id);
+
+        let sent = send(app, body).await;
+        assert_eq!(sent["interrupt_delivered"], true, "{sent}");
+        state
+            .acp
+            .list_sessions(connection.connection_id, Default::default())
+            .await
+            .unwrap();
+        let page = state
+            .acp
+            .page(connection.connection_id, 0, None, None)
+            .unwrap();
+        assert!(page.events.iter().any(|e| e.turn_id == Some(first)
+            && matches!(
+                &e.event,
+                AcpClientEvent::TurnSettled {
+                    stop_reason: acp::StopReason::Cancelled,
+                    ..
+                }
+            )));
+        assert_eq!(page.events.iter().filter(|e| matches!(&e.event, AcpClientEvent::PromptSent { text } if text == "Change course")).count(), 1);
+        state
+            .acp
+            .disconnect(connection.connection_id)
+            .await
+            .unwrap();
+    }
+
     // Exercises the real actor, manager, inbox and MCP forwarder together. The
     // fixture holds the owner turn until session/list releases it and rejects
     // any prompt sent before that barrier or after the one permitted mail wake.
@@ -1174,33 +1389,43 @@ mod tests {
         repeat_events: bool,
         owner_race: bool,
     ) {
+        use crate::acp::schema as acp;
         use crate::acp::{AcpClientEvent, AcpConnectRequest, AcpSessionAuthority, EgoAcpConfig};
-        use agent_client_protocol::schema::v1;
 
         let root = tempfile::TempDir::new_in(tuic_test_support::test_temp_root()).unwrap();
+        // The recorded ego 0.4.23 v2 initialize answer, and v2 turn shapes:
+        // a prompt is answered with the inserted message id, and the turn ends
+        // on the agent's idle.
         std::fs::copy(
-            if owner_race {
-                "tests/fixtures/acp/ego-steer-initialize.json"
-            } else {
-                "tests/fixtures/acp/ego-initialize.json"
-            },
-            root.path().join("ego-initialize.json"),
+            "tests/fixtures/acp/ego-0.4.23-v2-initialize.json",
+            root.path().join("ego-0.4.23-v2-initialize.json"),
         )
         .unwrap();
+        let state_update = |state: &str| {
+            let mut update = json!({"sessionUpdate":"state_update","state":state,"background":[]});
+            if state == "idle" {
+                update["stopReason"] = json!("end_turn");
+            }
+            json!({"step":"notify","method":"session/update","params":{"sessionId":"mail-chat","update":update}})
+        };
         let mut steps = vec![
-            json!({"step":"expect","method":"initialize","capture":"init"}),
-            json!({"step":"respond","to":"init","result_file":"ego-initialize.json"}),
+            json!({"step":"expect","method":"initialize","capture":"init","params":{"protocolVersion":2}}),
+            json!({"step":"respond","to":"init","result_file":"ego-0.4.23-v2-initialize.json"}),
             json!({"step":"expect","method":"session/new","capture":"new"}),
-            json!({"step":"respond","to":"new","result":{"sessionId":"mail-chat","configOptions":[]}}),
+            json!({"step":"respond","to":"new","result":{"sessionId":"mail-chat"}}),
             json!({"step":"expect","method":"session/prompt","params":{"prompt":[{"type":"text","text":"owner turn"}]},"capture":"owner"}),
+            state_update("running"),
             json!({"step":"expect","method":"session/list","capture":"release"}),
-            json!({"step":"respond","to":"owner","result":{"stopReason":"end_turn"}}),
+            json!({"step":"respond","to":"owner","result":{"messageId":"01a22645-3a8d-70d0-9141-f11bbee28e9c"}}),
+            state_update("idle"),
             json!({"step":"respond","to":"release","result":{"sessions":[]}}),
         ];
         if !read_before_retirement && !owner_race {
             steps.extend([
                 json!({"step":"expect","method":"session/prompt","params":{"prompt":[{"type":"text","text":crate::pty::PEER_MAIL_WAKE}]},"capture":"wake"}),
-                json!({"step":"respond","to":"wake","result":{"stopReason":"end_turn"}}),
+                state_update("running"),
+                json!({"step":"respond","to":"wake","result":{"messageId":"01a22646-03c9-752f-807c-4ec401960adf"}}),
+                state_update("idle"),
             ]);
         }
         steps.extend([
@@ -1277,13 +1502,14 @@ mod tests {
         if owner_race {
             // On this current-thread runtime all three calls enqueue before
             // the actor runs: the manager snapshot still says idle for both
-            // wakes. The recorded capability makes the old path steer.
+            // wakes. On v2 a prompt sent during work joins the running turn,
+            // so a wake that slipped past the idle check would join it.
             let (owner, first_wake, second_wake) = tokio::join!(
                 biased;
                 state.acp.prompt(
                     connection.connection_id,
                     session.session_id.clone(),
-                    vec![v1::ContentBlock::Text(v1::TextContent::new("owner turn"))],
+                    vec![acp::ContentBlock::Text(acp::TextContent::new("owner turn"))],
                 ),
                 state.acp.wake_idle_peer(PEER, crate::pty::PEER_MAIL_WAKE),
                 state.acp.wake_idle_peer(PEER, crate::pty::PEER_MAIL_WAKE),
@@ -1292,24 +1518,16 @@ mod tests {
             assert_eq!(
                 first_wake.unwrap(),
                 None,
-                "a wake must not steer into the owner turn"
+                "a wake must not join the owner turn"
             );
             assert_eq!(
                 second_wake.unwrap(),
                 None,
-                "another forwarder must not queue or steer either"
+                "another forwarder must not join it either"
             );
-            assert_eq!(
-                state
-                    .acp
-                    .snapshot(connection.connection_id)
-                    .unwrap()
-                    .attachments[0]
-                    .queued_prompts,
-                Vec::<crate::acp::AcpQueuedPrompt>::new()
-            );
-            // The fixture accepts only session/list next: any _ego/steer
-            // frame or queued session/prompt makes these barriers fail.
+
+            // The fixture accepts only session/list next: any session/prompt
+            // makes these barriers fail.
             for _ in 0..2 {
                 state
                     .acp
@@ -1330,17 +1548,12 @@ mod tests {
             .prompt(
                 connection.connection_id,
                 session.session_id,
-                vec![v1::ContentBlock::Text(v1::TextContent::new("owner turn"))],
+                vec![acp::ContentBlock::Text(acp::TextContent::new("owner turn"))],
             )
             .await
             .unwrap();
         state.push_agent_inbox(PEER, mail("reply", "reply during owner turn"));
         tokio::time::sleep(WAKE_DEBOUNCE + COALESCE).await;
-        let snapshot = state.acp.snapshot(connection.connection_id).unwrap();
-        assert!(
-            snapshot.attachments[0].queued_prompts.is_empty(),
-            "mail must not queue a prompt during the owner turn"
-        );
         if read_before_retirement {
             // Use the real consuming inbox boundary, not a hand-set read cursor.
             host.message(
@@ -1498,6 +1711,7 @@ mod tests {
             .await
             .expect("disconnect");
     }
+
     // Catches: a durable resource still forwards idle lifecycle notices, or an
     // acknowledged RESULT wakes ego again after its MCP connection reconnects.
     #[tokio::test]
@@ -1652,3 +1866,11 @@ mod tests {
         host.disconnect(&id);
     }
 }
+
+#[cfg(test)]
+#[path = "acp_mcp_transport_tests.rs"]
+mod transport_tests;
+
+#[cfg(all(test, unix))]
+#[path = "acp_mcp_live_tests.rs"]
+mod live_tests;

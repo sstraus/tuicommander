@@ -23,7 +23,12 @@ Settings shows the requested scopes before login, using the same scope list as t
 
 Set `GH_TOKEN` or `GITHUB_TOKEN` before you start TUICommander. A macOS app started from the Dock or Finder does not see variables from your shell profile, so OAuth login is the practical choice there.
 
-TUICommander does not read the `gh` CLI login. If you only signed in with `gh auth login`, the GitHub tab shows "Not connected" until you use OAuth login or set a token variable.
+### Option 3: gh CLI login (on by default)
+
+When `gh` is installed and logged in to github.com, TUICommander uses its login by default. The **GitHub Authentication** card shows a **Use gh CLI login** toggle (on by default) to turn it off. When `gh` is missing or not logged in, the card says so instead of showing the toggle.
+
+With the toggle on, TUICommander runs `gh auth token --hostname github.com` (no shell, 5-second limit) and keeps the result in memory. It reads gh again on **Refresh status** and after GitHub rejects the token. Use it when an organization restricts OAuth app access: repositories that the TUICommander OAuth token cannot see stay visible through the gh login. When gh fails, hangs or prints nothing, TUICommander uses the next token source and the card says why. The token is never logged or shown; the account card shows **gh CLI login** as the source.
+
 
 OAuth credentials show **Logout**. It removes the stored OAuth token and falls back to an environment token, if present. Environment credentials show **Switch to OAuth** and **Disconnect**. Disconnect stops using the default account until you log in again or restart the app; it does not remove your environment variables.
 
@@ -33,7 +38,8 @@ When multiple sources are available, TUICommander uses this priority:
 
 1. `GH_TOKEN` environment variable
 2. `GITHUB_TOKEN` environment variable
-3. OAuth token (from Settings login)
+3. gh CLI login (only when **Use gh CLI login** is on)
+4. OAuth token (from Settings login)
 
 ## Multiple Accounts (github.com + GitHub Enterprise)
 
@@ -70,6 +76,20 @@ A repo with exactly one matching account/remote resolves automatically without a
 
 ## PR Monitoring
 
+After GitHub grants Event Streams preview access, enable **GitHub PR event streams**
+in **Settings → Application → All settings (Expert)**. It is off by default.
+When enabled, visible GitHub.com repositories receive PR review, merge, push,
+conflict and check-suite hints over a native connection. TUIC then fetches the
+latest state. It does not need a webhook or a
+running CLI command. Other accounts and Enterprise hosts continue to poll.
+
+When every open PR has a live stream, periodic reconciliation can run less often.
+New PRs and issues are still discovered by polling. Connection errors,
+preview refusal, and subscription capacity limits preserve normal polling.
+Streams close when you turn the setting off, when a repository or window is
+hidden, when its PR closes, and when TUIC stops. Commit statuses and conversation comments still rely on polling.
+
+
 When you have a branch with an open pull request, the sidebar shows:
 
 ### PR Badge
@@ -83,7 +103,7 @@ A colored badge next to the branch name showing the PR number:
 | Red | Closed |
 | Gray/dim | Draft |
 
-Click the PR badge to open the PR detail popover.
+Click the PR badge to open the PR tab of the git panel.
 
 ### CI Ring
 
@@ -101,9 +121,9 @@ The ring segments are proportional to the number of checks in each state. Click 
 
 Per-branch addition/deletion counts shown as `+N / -N` next to the branch name.
 
-## PR Detail Popover
+## PR Tab
 
-Click a PR badge or CI ring to open the detail popover. Shows:
+Click a PR badge or CI ring to open the **PR** tab of the git panel. It follows the focused worktree. When you open it for another branch, the header names that branch until you focus another worktree. Shows:
 
 - **PR title and number** with link to GitHub
 - **Author and timestamps** (created, last updated)
@@ -118,6 +138,8 @@ Click a PR badge or CI ring to open the detail popover. Shows:
 - **Comments and review threads** — Opens this exact PR in Tasks, selects its provider account and scrolls to Comments. The unresolved-threads count is also a button for this route. Normal comments, review summaries and review threads stay in the existing Tasks detail. The first review-thread page loads automatically; use **Load more comments** for later pages.
 
 If GitHub Work is not loaded, **Comments on GitHub** opens the PR conversation in your browser instead. The thread-count button uses the same fallback. In a Tasks PR detail, **Open branch _name_** returns to its existing sidebar branch/worktree. This action is absent if no matching workspace exists.
+
+**Review with workflow** (open PRs, sidebar popover and Tasks PR detail) starts the project's published PR review workflow for that PR now. The workflow is the one bound to a GitHub `pull_request` trigger for the repository in the Workflow Designer; the binding need not be enabled. TUICommander reads the current head and base from GitHub at the click, so a push since the page loaded is reviewed. Asking again for the same head shows the run that already reviews it. With several bound workflows, choose one first. Without one the button is disabled and says why. **Open run** opens that run in Workflows → Preview & runs.
 
 ## PR Notifications (Toolbar Bell)
 
@@ -140,7 +162,7 @@ When any branch has a PR event that needs attention, a bell icon with a count ba
 
 ### Interacting with Notifications
 
-- **Click a notification item** — Opens the full PR detail popover for that branch
+- **Click a notification item** — Opens that PR conversation in Tasks
 - **Click the dismiss (x) button** on an item — Dismiss that single notification
 - **Click "Dismiss All"** — Clear all notifications at once
 
@@ -150,7 +172,7 @@ While TUICommander is in the background, **ready**, **CI failed**, **changes req
 
 ### PR Badge on Sidebar Branches
 
-Click the colored PR status badge on any branch in the sidebar to open the PR detail popover directly.
+Click the colored PR status badge on any branch in the sidebar to open the PR tab for that branch. The PR title stays visible while the tab scrolls. Auto-show opens the tab once per branch visit and never replaces another open right-side panel.
 
 ## Polling
 
@@ -183,7 +205,7 @@ The PR panel also shows the number of unresolved review threads, split into huma
 
 Actions log fetching uses the repository account on github.com or GitHub Enterprise and does not require the GitHub CLI. It keeps failure tails and stops the log sweep after 60 seconds.
 
-Enable **Auto-heal** in a blocked PR's detail popover to send failed GitHub Actions or configured CircleCI job logs to the agent terminal assigned to that branch. A completed failed job can trigger healing while other jobs in the same workflow are still running. The displayed three-attempt budget counts only prompts successfully delivered to the agent; log-fetch and terminal-delivery errors do not consume it.
+In either PR detail view, open **More actions (⋯)** and select **Auto-heal CI: off** to enable it. Enable auto-heal on a blocked PR to send failed GitHub Actions or configured CircleCI job logs to the agent terminal assigned to that branch. A completed failed job can trigger healing while other jobs in the same workflow are still running. The displayed three-attempt budget counts only prompts successfully delivered to the agent; log-fetch and terminal-delivery errors do not consume it.
 
 Auto-heal reads failing checks directly from the selected or local head commit, including external CI links. It uses the repository's GitHub account and reads every check page before discarding older reruns; the number of open PRs does not limit this lookup.
 
@@ -226,9 +248,9 @@ When a branch exists only on the remote (not checked out locally) but has an ope
 - **Checkout** — Creates a local tracking branch from the remote
 - **Create Worktree** — Creates a worktree for the branch
 
-### PR Detail Popover Actions
+### PR Tab Actions
 
-Clicking the PR badge on any branch (local or remote-only) opens the detail popover. Available actions:
+Clicking the PR badge on any branch (local or remote-only) opens the PR tab. Available actions:
 
 | Button | When Shown | What It Does |
 |--------|------------|--------------|
@@ -238,7 +260,7 @@ Clicking the PR badge on any branch (local or remote-only) opens the detail popo
 
 ### Post-Merge Cleanup
 
-After merging a PR from the popover, a **cleanup dialog** appears with checkable steps:
+After merging a PR from the PR tab, a **cleanup dialog** appears with checkable steps:
 
 1. **Switch to base branch** — if the working directory has uncommitted changes, they are automatically stashed. An inline warning shows with an optional "Unstash after switch" checkbox
 2. **Pull base branch** — fast-forward only
@@ -365,3 +387,10 @@ for NOT_FOUND because pending organization approval can hide private repositorie
 delays for all accounts, then wait for the next monitoring poll. Access denials do not require a new
 login or a 24-hour wait. Only explicit `NOT_FOUND` responses keep the 24-hour retry
 interval. GitHub can use this response for an inaccessible private repository too.
+
+### Shared post-merge cleanup
+
+PR details, the GitHub sidebar and the app cleanup dialog use the same backend step runner. A failed step stops later steps and leaves the dialog open with the error. An unchecked worktree step preserves its checkout when the local branch is deleted. Keep writes the same host-owned, fingerprint-bound lease used by automatic worktree archive; A checkout hook can change that fingerprint when Git detaches the worktree;
+the runner refreshes the lease after detaching. If that refresh fails after
+branch deletion, the step reports a warning instead of reporting the deletion
+as failed. **Reset Keep** clears it for all views.

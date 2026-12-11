@@ -6,6 +6,7 @@ import type { ChoicePrompt } from "../useSessions";
 
 const writes: string[] = [];
 vi.mock("../../transport", () => ({
+	subscribeEvents: vi.fn(async () => () => {}),
 	buildHttpUrl: (path: string) => `http://localhost${path}`,
 	rpc: vi.fn((_command: string, args: { data?: string }) => {
 		if (args.data !== undefined) writes.push(args.data);

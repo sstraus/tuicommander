@@ -18,7 +18,12 @@ Tap the terminal to focus its keyboard input. Touch and mouse input use the same
 
 Each terminal tab runs an independent PTY (pseudo-terminal) session with your shell. Up to 50 concurrent sessions.
 
-Files uploaded through the mobile picker live in a session directory under TUICommander’s data directory. New Claude and Gemini sessions receive read access at launch. Closing the terminal or ending its process removes these uploads; resumed sessions need files uploaded again. Uploads leave your repository and Git excludes untouched. Old `.tuic/attachments/` directories can be removed by hand. Confined ego sessions need an existing user/profile read root; the picker shows an access notice.
+A steady blue **Background** indicator means the agent can receive input but
+still has tracked work running. It is distinct from a pulsing working indicator
+and from idle or unseen completion. It does not block typing or delivery of
+messages.
+
+Files uploaded through the mobile picker live in a session directory under TUICommander’s data directory. New Claude and Antigravity sessions receive read access at launch. Closing the terminal or ending its process removes these uploads; resumed sessions need files uploaded again. Uploads leave your repository and Git excludes untouched. Old `.tuic/attachments/` directories can be removed by hand. Confined ego sessions need an existing user/profile read root; the picker shows an access notice.
 
 Accents sent separately from their base letters remain part of terminal text
 when you scroll, select, copy or search. Search matches the exact characters
@@ -77,9 +82,11 @@ Terminals are **never unmounted** from the DOM. When you switch branches or tabs
 
 ### CLI / Chat view
 
+A supported transcript can show an explicitly selected image between reply paragraphs. Tap the image or press Enter with it focused to inspect it; Back or Escape returns to the reply. If only an image marker was retained, Chat shows **Image unavailable** and does not guess a file. Switching to CLI leaves the terminal session running as before.
+
 Busy Session Chat sends wait in TUIC’s idle-gate queue on desktop and mobile. Each host-owned Pending prompt has Cancel and, for Claude, Codex and ego, a Send now action. Send now forces the same steering flow for all three: interrupt the current turn with Escape, wait for its ready composer, then submit the selected prompt before queued mail. It does not background a tool or queue text inside the busy CLI. This applies while Stop hooks run too. The tooltip reads **Send now: stop the current request**. A prompt already claimed by another sender is not sent again. A refused action keeps an unwritten prompt queued and reports the error; an uncertain write requires inspection, not an automatic retry. Native CLI receipts from earlier direct sends remain read-only.
 
-Session Chat and its composer belong to their terminal tab. **Go to repo** on a
+Session Chat and its composer belong to their terminal tab. Remote terminal Chat reads from the daemon hosting the session, even when the tab is in the Global Workspace. **Go to repo** on a
 progress toast opens the reporting terminal when it is still open. Otherwise it
 selects a surviving tab in the destination workspace, or clears the terminal area
 when that workspace has none. It does not leave a foreign repository's Chat active.
@@ -129,7 +136,7 @@ Older recorded prompts with a prompt ID also appear when Claude did not record a
 - **Double-click** a tab to rename it (inline editing)
 - Press **Enter** to confirm, **Escape** to cancel
 - Explicit custom names persist through reconnects and are never replaced by agent output
-- Agent labels from the launch menus are base names, not custom names. Agent intent and terminal titles can replace them. An explicit user or MCP rename remains protected.
+- Agent labels from the launch menus are base names, not custom names. The readable name is protected during launch. After the first ready agent state or return to the shell, terminal titles can replace it. Agent intent titles can refine it throughout. An explicit user or MCP rename remains protected.
 - Spawn-assigned agent labels are base names: an `intent: text (Title)` marker may replace them with the current work phase, even when its text wraps across many terminal rows
 - Mobile CLI also keeps complete `intent:` text visible, rejoins terminal soft wraps, and tints every browser-wrapped row with the same theme warning colour.
 - The canvas keeps `intent:` rows visible with a theme-aware warning tint for ego, Claude and Codex. It removes complete `suggest:` marker rows and their continuation rows from the displayed grid. They occupy no selectable line and are excluded from copied text, including selections that cross scrollback. Suggestion chips remain independent of this projection. When blank separators surround the removed block, one separator remains instead of two adjacent blank lines.
@@ -151,7 +158,7 @@ Drag tabs to reorder them. Visual drop indicators show where the tab will land.
 | Orange pulsing dot | Question — agent needs user input |
 | Red pulsing dot | Error — API error or agent stuck |
 | Question icon | Agent is asking a question |
-| Progress bar | Operation in progress (OSC 9;4). An indeterminate report (state 3) fills the tab width |
+| Progress bar | Reported operation percentage (OSC 9;4). Indeterminate reports do not show a bar; the activity dot shows whether the agent is working |
 | Amber gradient | Session created via HTTP/MCP (remote session) |
 
 Final API failures keep the red Error dot even when the agent prints a completion summary or returns to idle. Optional auto-retry (run by the backend, so it also works for mobile and headless sessions) sends up to three `continue` commands (after 5, 15 and 30 seconds); an idle agent that does not resume stays red. A retry that falls due while the session still reads busy waits and rechecks every 5 seconds instead of being dropped. Native provider retry countdowns do not count as final failures. Actual resumed work clears the error, and the next successful idle turn returns to Done.
@@ -163,7 +170,7 @@ opened on that phone. Opening the session clears its purple status.
 
 Agent activity combines native lifecycle hooks, terminal movement (text
 changing above the input area means the agent is active), and the visible
-ready prompt. Claude, Codex, Gemini, Grok, pi, and OpenCode require a stable ready
+ready prompt. Claude, Codex, Antigravity, Grok, pi, and OpenCode require a stable ready
 screen before safety-sensitive actions such as auto-standby or queued agent
 message delivery. Pressing Ctrl-C or Escape requests interruption but does not
 turn the dot green until the agent confirms the interruption, returns to its
@@ -256,6 +263,8 @@ Drag a tab from the tab bar, or from the tab strip of a pane, into the terminal 
 
 Without a split, the whole terminal area is one pane: drop on an edge to create the first split next to the tab on screen. When a pane cannot split again, its edges act as its center. A pane that loses its last tab closes.
 
+To take one terminal out of a split, right-click inside it or on its tab in the top bar and choose **Remove from Split**. The same session and its scrollback stay open as a separate tab; no new shell starts, and any other split panes stay in place.
+
 ### Navigating Split Panes
 
 - **Alt+←/→** — Switch between vertical panes
@@ -323,7 +332,7 @@ Also accessible via the "Search Terminals" command in the palette.
 
 - **Copy:** Select text in the terminal, then `Cmd+C`. A "Copied to clipboard" confirmation appears in the status bar. Multi-line Claude messages paste as clean text: the repeated `▎` visual gutter is removed while bullets, numbering, and indentation are preserved. Inside such a quote, rows that Claude broke only to fit the terminal width are joined back into one paragraph, so pasting into Slack or an email keeps whole sentences. Blank rows, list items and deeper indents keep their own line, and a quote that never reaches the terminal edge is copied exactly as shown.
   Claude prompt selections also remove the first `❯ ` marker and the two-column continuation margin. Width-supported wraps join, while short typed lines and additional content indentation remain. A glyph pasted inside the prompt remains part of the text. Composer cleanup applies only when the selection starts at column zero of the first composer row. Selecting body text or a VT soft-wrap continuation preserves literal markers and indentation.
-- **Paste:** `Cmd+V` writes clipboard content to the active terminal. Text takes priority when a copied Chat selection or other rich content also includes an image. Screenshot-only pastes and copied image filenames from Finder still send Ctrl+V so terminal agents can attach the image.
+- **Paste:** `Cmd+V` writes clipboard content to the active terminal. Text takes priority when a copied Chat selection or other rich content also includes an image. Screenshot-only pastes and copied image filenames from Finder still send Ctrl+V so terminal agents can attach the image. A paste with no text and no image, such as a file copied in Finder, also sends Ctrl+V, so the agent reads the file from the clipboard itself. In a session that runs on a remote machine, the agent cannot read this machine's clipboard: a PNG, JPEG, WebP or GIF paste is uploaded to the session's attachments folder on that host, and its path is pasted instead, so every agent can read it. If the upload fails, a toast shows the error and nothing is pasted.
 
 ### Copy on Select
 
@@ -352,6 +361,7 @@ File paths appearing in terminal output are automatically detected and become cl
 Paths are validated against the filesystem before becoming clickable — existing files and directories show as links. Directory links open the File Browser at that directory; file links open the usual viewer or editor. Tilde paths expand to the home directory, and relative paths resolve from the terminal working directory. A path removed before opening shows a short notification instead of an empty tab.
 Sentence periods after a printed path are not part of the link. Dots inside file and directory names remain part of the path.
 Absolute paths can point outside a registered repository, including files in hidden directories.
+An editor tab opened for one of these files stays in the repository where you opened it.
 
 Recognized extensions include: `.rs`, `.ts`, `.tsx`, `.js`, `.jsx`, `.py`, `.go`, `.java`, `.css`, `.html`, `.json`, `.yaml`, `.toml`, `.sql`, and many more.
 
@@ -367,7 +377,7 @@ whose type is still unknown uses the longer Codex-safe pause.
 
 TUICommander detects rate limits, prompts, and status messages from AI agents:
 
-- **Rate limit detection** — Recognizes rate limit messages from Claude, Gemini, OpenCode, Codex
+- **Rate limit detection** — Recognizes rate limit messages from Claude, Antigravity, OpenCode, Codex
 - **Prompt interception** — Detects when agents ask yes/no questions or multiple choice
 - **Status tracking** — Parses token usage and timing from agent output
 - **Progress indicators** — Shows progress bars for long-running operations
@@ -397,6 +407,8 @@ Canceling a Codex approval with Esc clears its question indicator when Codex ret
 
 ### Queueing Follow-up Commands
 
+Closing a reopened session before its unsent draft has loaded does not erase the saved draft.
+
 Compose starts at one line. Newlines and wrapped text grow the editor up to 96px, then the draft scrolls inside it. Clearing the draft or sending it returns the editor to one line.
 
 In Compose, paste an image, drop PNG, JPEG, WebP or GIF files on the editor, or use **Attach images** beside Send to choose several. Drops insert at the pointer; picked files replace the current selection in their chosen order. Each saved image appears as `[image: <path>]`. Other file types and failed saves show an error without inserting a tag.
@@ -422,7 +434,7 @@ The Compose panel can leave work for an agent without steering its current turn:
   or use **Clear all** to discard all waiting entries, including TUIC notices.
   Removing a mail notice does not delete the peer message from its inbox.
 
-The Compose **N queued** list has a labelled **Cancel** action for each item and keeps **Clear all**. Supported items also show **Steer**, which uses the same backend delivery as Session Chat Send now. Claude, Codex and ego all interrupt the current request before submitting the selected text. There is no busy-queue fallback. Steer is hidden while a native question waits.
+The Compose **N queued** list has a labelled **Cancel** action for each item and keeps **Clear all**. Supported items also show **Steer**, which uses the same backend delivery as Session Chat Send now. Claude, Codex and ego all interrupt the current request before submitting the selected text. There is no busy-queue fallback. Steer is hidden while a native question waits. Background completions held for Codex remain readable and cancellable, but cannot steer or send on idle, even if a different agent takes over the terminal.
 
 Queueing is available only for detected agent sessions, not plain shells.
 
@@ -509,7 +521,9 @@ returns to the shell prompt. This terminal protocol is separate from ACP retry.
 
 ### Copying marked answers
 
-Terminal selection copy, AI Chat answer buttons (desktop and mobile), and the Answers view omit the leading `💬` protocol marker. List prefixes and emoji inside prose or fenced examples stay in the copied text.
+In desktop and mobile CLI views, a tool result is quoted output, not an assistant answer. A `💬` inside a tool result stays visible and does not draw a green rail.
+
+CLI selection copy and the Answers view omit leading `💬` protocol markers but leave inline emoji literal. Terminal Chat shows its green answer rail for a marker anywhere in an assistant prose line or list item. Chat hides the marker in the reply and omits it from copied assistant messages, while keeping markers in code and Markdown blockquotes.
 
 ### Spaces at terminal wrap points
 
@@ -529,7 +543,7 @@ Mobile dictation edits the visible composer. On its first edit, the composer rec
 
 In session Chat, a Claude slash-command user message shows its command name and arguments. Complete command envelopes are presentation metadata; quoted or incomplete XML remains literal text. The Copy action retains the original transcript text.
 
-Terminal Chat removes a pending prompt bubble when the native transcript records its receipt, including prompts that the view truncates or redacts. The view keeps pending prompts in send order.
+Terminal Chat removes a pending prompt bubble when the native transcript records its receipt, including prompts that the view truncates or redacts. If an older host joined a child-idle notice to the start of the submitted prompt, Chat keeps the original transcript entry and removes the duplicate Pending bubble. A separate notice does not acknowledge the prompt. The view keeps pending prompts in send order.
 
 ### Recall a host-owned pending prompt
 
@@ -546,3 +560,11 @@ their normal arrow-key behavior.
 Right-click a terminal tab or a session row in the sidebar to copy its session ID, process ID or alias when available.
 
 Right-click a terminal tab or a session row in the sidebar and select **Add to Global Workspace**. For an existing member, select **Remove from Global Workspace** instead. This changes workspace membership without closing the terminal.
+
+### Starting and arranging agents
+
+Use **Start agent** on the tab bar. The menu lists agents installed on the host that owns the repository. A successful probe with no installed agents shows no agents. While discovery is pending or unavailable, the agent menu is empty rather than claiming that every binary is missing. During launch, the tab uses its readable agent name; normal terminal titles resume after the first ready agent state or return to the shell.
+
+Right-click a terminal tab for **Split Right** or **Split Down**. Both use the same pane layout as the split shortcuts. Session identifiers, literal-read controls and captures are under **Diagnostics**; ordinary tab actions remain at the top level.
+
+If Codex's **Chat** switch is unavailable, its tooltip explains that Chat needs a verified session binding. **Set up Chat** opens the existing agent settings. Install hooks there and review `/hooks` in Codex if requested; opening settings does not change hook installation or trust.

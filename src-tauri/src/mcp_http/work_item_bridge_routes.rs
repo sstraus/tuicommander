@@ -1,22 +1,21 @@
-use super::guards::{Authenticated, require_local_or_auth};
+use super::guards::CallerAuthority;
 use crate::{
     AppState,
     work_items::provider_bridge::{self, BridgeInput},
 };
 use axum::{
-    Extension, Json,
-    extract::{ConnectInfo, State},
+    Json,
+    extract::State,
     response::{IntoResponse, Response},
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::sync::Arc;
 
 pub(super) async fn bridge(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<Extension<Authenticated>>,
+    caller: CallerAuthority,
     Json(input): Json<BridgeInput>,
 ) -> Response {
-    if let Err(response) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(response) = caller.require_owner() {
         return response.into_response();
     }
     super::json_result(provider_bridge::execute(&state, input))

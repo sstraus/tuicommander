@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>“Connect” is the whole setup: remote machines that deploy themselves — TUICommander Blog</title>
+  <meta name="description" content="Point TUICommander at an SSH host and press Connect. It fetches the right tuic-remote build, copies it over, starts it on loopback and stops it when you leave. Or install it as a service." />
+
+  <meta property="og:title" content="“Connect” is the whole setup: remote machines that deploy themselves — TUICommander" />
+  <meta property="og:description" content="Point TUICommander at an SSH host and press Connect. It fetches the right tuic-remote build, copies it over, starts it on loopback and stops it when you leave. Or install it as a service." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/remote-deploy-on-connect.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-10-22">October 22, 2026</time>
+      <h1>“Connect” is the whole setup: remote machines that deploy themselves</h1>
+      <p class="blog-post-summary">Point TUICommander at an SSH host and press Connect. It fetches the right tuic-remote build, copies it over, starts it on loopback and stops it when you leave. Or install it as a service.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>Setting up a remote box used to be a checklist</h2>
+      <p>You have a Linux server with good CPUs and a repo that builds faster there. To use it from TUICommander, you used to download <code>tuic-remote</code> for the right platform, copy it over, set a password, start it, and open a tunnel. Then you repeated it after every release.</p>
+      <p>We wanted that to be one button. In the Remote Machines settings, an SSH connection now has a <strong>Deploy on connect</strong> mode, and <strong>Connect</strong> does the rest.</p>
+    </div>
+    <div class="blog-section">
+      <h2>What Connect does</h2>
+      <p>If no compatible daemon answers on the host, TUICommander:</p>
+      <ul><li>downloads the release asset that matches the host and caches it locally;</li><li>copies it over the same SSH identity the tunnel uses;</li><li>starts it on <code>127.0.0.1</code> on the remote machine;</li><li>reconnects through the SSH tunnel.</li></ul>
+      <p>A later Connect reuses a matching binary already on the host and the pairing token kept in your local vault. The binary is copied again only when its hash changes. The token is sent to the launch process over SSH stdin, never on a command line.</p>
+      <p>The daemon never listens on a public interface. It binds to loopback, and the only way in is your SSH tunnel.</p>
+    </div>
+    <div class="blog-section">
+      <h2>It cleans up after itself</h2>
+      <p>An ephemeral daemon should not run forever. Each connection has a survive time in minutes. After the last client leaves, the daemon keeps your sessions alive for that long, then exits. A short network drop does not kill your agents; a finished day does not leave a process behind.</p>
+      <p>Deleting an on-connect machine sends a best-effort stop. The executable and its log live under <code>~/.cache/tuic/</code>.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Or install it as a service</h2>
+      <p>If you want the daemon to stay up, choose <strong>Install</strong> instead. It uses the same binary and registers a user service:</p>
+      <pre><code>Linux:  ~/.config/systemd/user/tuic-remote.service  (+ ~/.config/tuic/remote.env, mode 0600)
+macOS:  ~/Library/LaunchAgents/dev.tuicommander.remote.plist  (mode 0600)</code></pre>
+      <p>The service starts at login and restarts on failure, so a later Connect only opens the SSH tunnel. <strong>Uninstall</strong> stops it and removes the service files. Deleting an installed connection leaves its service running on purpose.</p>
+    </div>
+    <div class="blog-section">
+      <h2>It does not touch your agent configuration</h2>
+      <p>A headless daemon can write MCP entries into the configs of the agents on its machine. We did not want a Connect button to rewrite your Claude or Codex setup on a server you share. A deployed daemon starts with <code>--no-agent-configs</code>, so your host’s agent configuration stays as it was.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Finding the host, and keeping it current</h2>
+      <p>In the SSH form, <strong>Probe SSH hosts</strong> lists the hosts from your SSH config and tells you whether each one accepts a shell login. Pick one and you do not have to type anything else.</p>
+      <p>When the daemon’s build differs from the one your desktop would deploy, <strong>Remote out of date</strong> appears beside the connection. <strong>Update &amp; restart remote</strong> shows how many live sessions will end and asks before it acts. There is also an <strong>Auto-update remote daemons</strong> option, off by default, which updates only when the daemon has zero live sessions.</p>
+    </div>
+    <div class="blog-section">
+      <h2>How it knows which binary to fetch</h2>
+      <p>For an SSH host, the desktop probes the host’s target with <code>uname</code> and picks the matching release asset. That is why one button works for a Linux x64 server, a Linux ARM64 box or a Mac. The same SSH path updates a daemon later, using the existing SCP deployment.</p>
+      <p>If the matching release asset does not exist, a locally built <code>tuic-remote</code> beside the desktop executable is used, but only when its target triple matches the remote. A mismatch names both targets, and a missing local binary reports the path it expected.</p>
+    </div>
+    <div class="blog-section">
+      <h2>What you see when something is wrong</h2>
+      <p>The host picker reports four states without duplicates: shell, no shell, authentication failed and unreachable. After you connect, the status separates <strong>Connected</strong>, <strong>Not authenticated</strong> and <strong>Error</strong>. A daemon that answers its health check but rejects your credentials is a different problem from a tunnel that never opened, and the label says which one you have.</p>
+      <p>For an installed service, Connect waits for the SSH forwarding port and retries the health check while the service starts, so a slow boot does not show up as a failure.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Open <strong>Settings → Remote Machines</strong>, add an SSH connection, choose <strong>Deploy on connect</strong>, and press <strong>Connect</strong>. Details are in the <a href="https://tuicommander.com/docs/user-guide/remote-access.html">remote access guide</a>. For the daemon itself, see <a href="/blog/tuic-remote.html">tuic-remote</a>; for tunnels, see <a href="/blog/beta-features.html">SSH tunnels</a>.</p>
+    </div>
+
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

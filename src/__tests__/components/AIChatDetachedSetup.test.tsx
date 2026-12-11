@@ -2,6 +2,8 @@ import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { createRoot } from "solid-js";
 import { afterEach, expect, it, vi } from "vitest";
 
+vi.unmock("../../stores/appLogger");
+
 const backend = vi.hoisted(() => ({
 	config: { ego_executable: "", experimental_features_enabled: true },
 	connects: [] as unknown[],

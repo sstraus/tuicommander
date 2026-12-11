@@ -245,19 +245,50 @@ impl Store for TunnelsSettingsStore {
         if changed {
             next.sort_by(|a, b| a.id.cmp(&b.id));
             let before = |id: &str| latest.iter().find(|p| p.id == id);
+            // The profiles are separate files, so a failure after the first write leaves
+            // the store half changed. Stop at it, but report what already landed.
+            let mut wrote = false;
+            let mut failed = false;
             for profile in &next {
                 let same = before(&profile.id).is_some_and(|old| {
                     serde_json::to_value(old).ok() == serde_json::to_value(profile).ok()
                 });
                 if !same {
-                    ProfileStore::save(&self.data_dir, profile)
-                        .map_err(|_| Error::new(TUNNELS_ID, "store_failed"))?;
+                    if ProfileStore::save(&self.data_dir, profile).is_err() {
+                        failed = true;
+                        break;
+                    }
+                    wrote = true;
                 }
             }
-            let removed = removed_ids(&latest, &next, |p| p.id.as_str());
-            for id in &removed {
-                ProfileStore::delete(&self.data_dir, None, id)
-                    .map_err(|_| Error::new(TUNNELS_ID, "store_failed"))?;
+            let mut removed = removed_ids(&latest, &next, |p| p.id.as_str());
+            if !failed {
+                let mut deleted = 0;
+                for id in &removed {
+                    if ProfileStore::delete(&self.data_dir, None, id).is_err() {
+                        failed = true;
+                        break;
+                    }
+                    deleted += 1;
+                    wrote = true;
+                }
+                removed.truncate(deleted);
+            } else {
+                removed.clear();
+            }
+            if failed {
+                if !wrote {
+                    return Err(Error::new(TUNNELS_ID, "store_failed"));
+                }
+                // Stop what is already gone; `apply` never runs for an error.
+                for id in &removed {
+                    (self.on_removed)(id);
+                }
+                let mut error = Error::new(TUNNELS_ID, "store_failed");
+                error.persisted = true;
+                error.revision = Some(reply.revision);
+                error.next_action = "get".into();
+                return Err(error);
             }
             self.pending.lock().insert(reply.revision.clone(), removed);
         }

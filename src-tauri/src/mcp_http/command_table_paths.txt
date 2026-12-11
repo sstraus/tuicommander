@@ -25,10 +25,10 @@
 /acp/connections/x/sessions/x/message-action
 /acp/connections/x/sessions/x/pause
 /acp/connections/x/sessions/x/prompt
-/acp/connections/x/sessions/x/queue/x
-/acp/connections/x/sessions/x/queue/x/recall
 /acp/connections/x/sessions/x/resume
 /acp/connections/x/sessions/x/resume-turn
+/acp/connections/x/sessions/x/retry-provider
+/acp/connections/x/sessions/x/tool-calls/x/cancel
 /acp/connections/x/sessions/x/viewed-repo
 /acp/one-shot
 /acp/one-shot/prepare
@@ -38,6 +38,7 @@
 /agent/claude-project-dir
 /agent/discover-session
 /agent/open-in-custom
+/agent/run-configs
 /agents
 /agents/attention
 /agents/attention/outside-request
@@ -74,6 +75,16 @@
 /api/plugins/x/unregister
 /audio/output-devices
 /automations/action
+/browser/chrome-download
+/browser/tabs
+/browser/tabs/x
+/browser/tabs/x/design
+/browser/tabs/x/drawn
+/browser/tabs/x/file-chooser
+/browser/tabs/x/input
+/browser/tabs/x/navigate
+/browser/tabs/x/resize
+/browser/tabs/x/unsubscribe
 /circleci/token
 /claude/projects
 /claude/session-stats
@@ -116,6 +127,7 @@
 /config/repo-settings/has-custom
 /config/repositories
 /config/repositories/stale-temp
+/config/scratchpad-path
 /config/telegram
 /config/themes
 /config/ui-prefs
@@ -127,6 +139,7 @@
 /design-mode/start
 /design-mode/stop
 /diagnostics/capture
+/diagnostics/provider-gateway
 /dictation/config
 /dictation/corrections
 /dictation/devices
@@ -156,6 +169,9 @@
 /dictation/start
 /dictation/status
 /dictation/stop
+/discussion/x
+/discussion/x/cancel
+/discussion/x/follow-up
 /ego/perimeter
 /ego/perimeter/network
 /ego/perimeter/roots
@@ -165,6 +181,7 @@
 /exec/shell-script
 /fs/copy
 /fs/copy-abs
+/fs/create-file
 /fs/delete
 /fs/gitignore
 /fs/list
@@ -204,6 +221,7 @@
 /github/resolve-repo
 /github/resolve-repos
 /github/viewer-login
+/github/work-item-visit
 /grok/usage
 /logs
 /mcp/audit
@@ -222,6 +240,8 @@
 /progress/flow/detail
 /progress/list
 /progress/projects
+/progress/recent
+/progress/reply
 /progress/report
 /progress/viewed
 /prompt/execute-headless
@@ -256,6 +276,7 @@
 /repo/create-pr
 /repo/delete-branch
 /repo/delete-local-branch
+/repo/detached-worktree/resolve
 /repo/diff
 /repo/diff-stats
 /repo/diff-stats/batch
@@ -294,6 +315,8 @@
 /repo/post-pr-review
 /repo/pr-action-state
 /repo/pr-auto-merge
+/repo/pr-comment-checkbox
+/repo/pr-conversation-view
 /repo/pr-diff
 /repo/pr-draft-review
 /repo/pr-line-threads
@@ -303,6 +326,7 @@
 /repo/pr-rerun-failed
 /repo/pr-review
 /repo/pr-review-threads
+/repo/pr-thread-agent-prompt
 /repo/pr-thread-comments
 /repo/pr-thread-reply
 /repo/pr-thread-resolved
@@ -313,6 +337,7 @@
 /repo/remote-url
 /repo/remotes
 /repo/remove-orphan
+/repo/review-suggestion
 /repo/run-git
 /repo/stage
 /repo/stash
@@ -340,12 +365,12 @@
 /sessions/x
 /sessions/x/chat-view
 /sessions/x/chat-view/messages/x/full-text
+/sessions/x/discussion
 /sessions/x/force-retry
 /sessions/x/foreground
 /sessions/x/has-foreground
 /sessions/x/input-buffer
 /sessions/x/input-if-empty
-/sessions/x/kitty-flags
 /sessions/x/last-prompt
 /sessions/x/leaf-pid
 /sessions/x/name
@@ -393,6 +418,9 @@
 /tasks/project
 /tasks/start-work-prompt
 /terminal/theme-colors
+/timeline/acknowledge
+/timeline/list
+/timeline/record
 /tunnels/active
 /tunnels/agent-keys
 /tunnels/audit/x
@@ -412,11 +440,15 @@
 /workflows/neutral/action
 /workitem-links
 /worktrees
-/worktrees/archive-retention
+/worktrees/archived
+/worktrees/archived/remove
+/worktrees/batch/safe
+/worktrees/cleanup-keep
 /worktrees/dir
 /worktrees/finalize
 /worktrees/generate-name
 /worktrees/lifecycle
 /worktrees/paths
+/worktrees/post-merge-cleanup
 /worktrees/run-script
 /worktrees/x

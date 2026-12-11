@@ -4,13 +4,13 @@
 //! decision authority.
 use crate::stories::{Story, StoryStatus, StoryStore};
 use crate::{AppState, agent_report::ReportState, mcp_http::types::SessionInfo};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 #[path = "boss_attention_tests.rs"]
 mod tests;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StoryContext {
     pub id: String,
@@ -28,13 +28,13 @@ impl From<&Story> for StoryContext {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub(crate) struct OptionLabel {
     pub id: String,
     pub label: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AttentionKind {
     ManualCheck,
@@ -46,7 +46,7 @@ pub(crate) enum AttentionKind {
     OutsideRequest,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AttentionItem {
     pub id: String,
@@ -55,6 +55,7 @@ pub(crate) struct AttentionItem {
     pub detail: String,
     pub options: Vec<OptionLabel>,
     pub project: String,
+    pub connection_id: Option<String>,
     /// Plan that holds the story; the link target in Plans and Stories.
     pub plan_id: Option<String>,
     pub story: Option<StoryContext>,
@@ -79,7 +80,7 @@ pub(crate) struct BossAttention {
 }
 
 /// Project a complete fresh snapshot; never retain decided items in this view.
-pub(crate) fn snapshot(state: &AppState) -> BossAttention {
+pub(crate) fn snapshot(state: &AppState, local_only: bool) -> BossAttention {
     let rows = crate::mcp_http::session::session_rows_including_remote(state);
     let projects = crate::config::local_repository_paths();
     let mut result = BossAttention::default();
@@ -94,6 +95,9 @@ pub(crate) fn snapshot(state: &AppState) -> BossAttention {
         Err(error) => result
             .warnings
             .push(format!("Story state unavailable: {error}")),
+    }
+    if !local_only {
+        crate::remote_mirror::add_manual_checks(state, &mut result);
     }
     add_health(&mut result, rows);
     crate::fabbrica_attention::add_to(&mut result, state);
@@ -124,6 +128,7 @@ pub(crate) fn add_project(
                     detail: "Manual checks are waiting.".into(),
                     options: vec![],
                     project: project.into(),
+                    connection_id: None,
                     plan_id: Some(story.plan_id.clone()),
                     story: Some(context),
                 });

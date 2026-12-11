@@ -2,6 +2,18 @@ import { fireEvent, render } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mockInvoke } from "../mocks/tauri";
 
+vi.mock("../../transport", async (original) => {
+	const transport = await original<typeof import("../../transport")>();
+	return {
+		...transport,
+		rpc: (command: string, ...args: unknown[]) => {
+			if (command === "load_mcp_upstreams") return Promise.resolve({ servers: [] });
+			if (command === "get_mcp_upstream_status") return Promise.resolve({ upstreams: [] });
+			return Reflect.apply(transport.rpc, undefined, [command, ...args]);
+		},
+	};
+});
+
 vi.mock("../../stores/settings", () => ({
 	settingsStore: {
 		state: {

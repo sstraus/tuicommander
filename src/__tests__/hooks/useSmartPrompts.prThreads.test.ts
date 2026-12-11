@@ -32,9 +32,7 @@ vi.mock("../../stores/promptLibrary", () => ({
 vi.mock("../../stores/agentConfigs", () => ({
 	agentConfigsStore: { getHeadlessAgent: () => null, getHeadlessTemplate: () => undefined, getRunConfigs: () => [] },
 }));
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-}));
+
 vi.mock("../../hooks/usePty", () => ({ usePty: () => ({ sendCommand }) }));
 
 import { SMART_PROMPTS_BUILTIN } from "../../data/smartPromptsBuiltIn";

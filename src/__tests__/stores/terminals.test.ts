@@ -21,7 +21,6 @@ describe("terminalsStore", () => {
 				expect(id).toBe("term-1");
 				expect(store.get(id)).toBeDefined();
 				expect(store.get(id)!.name).toBe("Test");
-				expect(store.get(id)!.activity).toBe(false);
 				expect(store.get(id)!.progress).toBeNull();
 			});
 		});
@@ -33,6 +32,14 @@ describe("terminalsStore", () => {
 				expect(id1).toBe("term-1");
 				expect(id2).toBe("term-2");
 			});
+		});
+	});
+
+	it("routes an adopted remote PTY outside registered repos to its daemon", async () => {
+		const { resolveOwningConnection } = await import("../../transportRuntime");
+		testInScope(() => {
+			store.add({ ...makeTerminal({ sessionId: "adopted-pty" }), connectionId: "remote-daemon" });
+			expect(resolveOwningConnection({ sessionId: "adopted-pty" })).toBe("remote-daemon");
 		});
 	});
 
@@ -180,20 +187,40 @@ describe("terminalsStore", () => {
 			});
 		});
 
-		it("clears activity indicator when setting active", () => {
-			testInScope(() => {
-				const id = store.add(makeTerminal());
-				store.update(id, { activity: true });
-				store.setActive(id);
-				expect(store.get(id)!.activity).toBe(false);
-			});
-		});
-
 		it("accepts null", () => {
 			testInScope(() => {
 				store.setActive(null);
 				expect(store.state.activeId).toBeNull();
 			});
+		});
+
+		// Catches: set_session_visible keyed by the `term-N` tab id, which the backend
+		// does not know, so desktop visibility never reached the real PTY session.
+		it("reports visibility by PTY session id and skips tabs without a session", async () => {
+			const rpc = vi.fn().mockResolvedValue(undefined);
+			vi.resetModules();
+			vi.doMock("../../transport", async (importOriginal) => ({
+				...(await importOriginal<typeof import("../../transport")>()),
+				rpc,
+			}));
+			store = (await import("../../stores/terminals")).terminalsStore;
+			testInScope(() => {
+				const a = store.add(makeTerminal({ sessionId: "sess-a" }));
+				const b = store.add(makeTerminal({ sessionId: "sess-b" }));
+				const bare = store.add(makeTerminal({ sessionId: null }));
+				const visible = () =>
+					rpc.mock.calls.filter(([command]) => command === "set_session_visible").map(([, args]) => args);
+				store.setActive(a);
+				store.setActive(b);
+				expect(visible()).toEqual([
+					{ sessionId: "sess-a", visible: true },
+					{ sessionId: "sess-a", visible: false },
+					{ sessionId: "sess-b", visible: true },
+				]);
+				store.setActive(bare);
+				expect(visible().slice(3)).toEqual([{ sessionId: "sess-b", visible: false }]);
+			});
+			vi.doUnmock("../../transport");
 		});
 	});
 
@@ -221,6 +248,31 @@ describe("terminalsStore", () => {
 				expect(store.get(id)!.name).toBe("Updated");
 				expect(store.get(id)!.fontSize).toBe(16);
 			});
+		});
+
+		// Catches: one set_session_name RPC per OSC title repaint (a working agent
+		// re-sends its title about once a second), each on the main thread.
+		it("sends set_session_name only when the name or its origin changes", async () => {
+			const rpc = vi.fn().mockResolvedValue(undefined);
+			vi.resetModules();
+			vi.doMock("../../transport", async (importOriginal) => ({
+				...(await importOriginal<typeof import("../../transport")>()),
+				rpc,
+			}));
+			store = (await import("../../stores/terminals")).terminalsStore;
+			testInScope(() => {
+				const id = store.add(makeTerminal({ sessionId: "sess-1" }));
+				const names = () => rpc.mock.calls.filter(([command]) => command === "set_session_name");
+				store.update(id, { name: "x" });
+				store.update(id, { name: "x" });
+				expect(names()).toHaveLength(1);
+				store.update(id, { name: "y" });
+				expect(names()).toHaveLength(2);
+				store.update(id, { name: "y", nameIsCustom: true });
+				expect(names()).toHaveLength(3);
+				expect(names()[2][1]).toEqual({ sessionId: "sess-1", name: "y", isCustom: true });
+			});
+			vi.doUnmock("../../transport");
 		});
 	});
 
@@ -347,7 +399,7 @@ describe("terminalsStore", () => {
 			testInScope(() => {
 				store.add(makeTerminal({ name: "T1" }));
 				const id2 = store.add(makeTerminal({ name: "T2" }));
-				store.setAwaitingInput(id2, "error");
+				store.update(id2, { sessionActivity: "error" });
 				expect(store.hasAwaitingInput()).toBe(true);
 			});
 		});
@@ -410,7 +462,7 @@ describe("terminalsStore", () => {
 			testInScope(() => {
 				const id1 = store.add(makeTerminal({ name: "T1" }));
 				const id2 = store.add(makeTerminal({ name: "T2" }));
-				store.setAwaitingInput(id2, "error");
+				store.update(id2, { sessionActivity: "error" });
 				const ids = store.getAwaitingInputIds();
 				expect(ids).toContain(id2);
 				expect(ids).not.toContain(id1);
@@ -596,7 +648,7 @@ describe("terminalsStore", () => {
 		it("can be cleared back to null", () => {
 			testInScope(() => {
 				const id = store.add(makeTerminal());
-				store.update(id, { agentType: "gemini" });
+				store.update(id, { agentType: "agy" });
 				store.update(id, { agentType: null });
 				expect(store.get(id)!.agentType).toBeNull();
 			});
@@ -654,18 +706,6 @@ describe("terminalsStore", () => {
 				const id = store.add(makeTerminal());
 				store.update(id, { shellState: "idle" });
 				expect(store.get(id)!.shellState).toBe("idle");
-			});
-		});
-
-		it("clears awaitingInput on idle→busy transition", () => {
-			testInScope(() => {
-				const id = store.add(makeTerminal());
-				store.update(id, { shellState: "idle" });
-				store.setAwaitingInput(id, "question");
-				expect(store.get(id)!.awaitingInput).toBe("question");
-				// Agent resumes output → idle→busy transition should clear stale question
-				store.update(id, { shellState: "busy" });
-				expect(store.get(id)!.awaitingInput).toBeNull();
 			});
 		});
 

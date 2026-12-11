@@ -4,7 +4,7 @@
  * reason now lives in the hover title= only, and the footer keeps its
  * "Manage Smart Prompts..." link.
  */
-import { cleanup, fireEvent, render } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { mockCanExecute, mockExecuteSmartPrompt } = vi.hoisted(() => ({
@@ -17,10 +17,6 @@ vi.mock("../../hooks/useSmartPrompts", () => ({
 		canExecute: mockCanExecute,
 		executeSmartPrompt: mockExecuteSmartPrompt,
 	}),
-}));
-
-vi.mock("../../stores/appLogger", () => ({
-	appLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
 const PROMPT = {
@@ -146,4 +142,57 @@ it("keeps filtering and Manage dismissal connected through shared controls", asy
 	expect(onOpenSettings).toHaveBeenCalledOnce();
 	expect(smartPromptsDropdownStore.state.isOpen).toBe(false);
 	cleanup();
+});
+
+describe("SmartPromptsDropdown — failed run", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		mockCanExecute.mockReturnValue({ ok: true });
+		smartPromptsDropdownStore.open();
+	});
+
+	afterEach(() => {
+		cleanup();
+		smartPromptsDropdownStore.close();
+	});
+
+	// Catches: a refused run is only logged, so the click appears to do nothing (review #95).
+	it("shows why a run was refused", async () => {
+		mockExecuteSmartPrompt.mockResolvedValue({ ok: false, reason: "Backend refused the prompt" });
+		const { getByText, findByRole } = render(() => <SmartPromptsDropdown onOpenSettings={vi.fn()} />);
+		await new Promise((r) => setImmediate(r));
+
+		fireEvent.click(getByText("Ask the LLM"));
+
+		expect((await findByRole("alert")).textContent).toContain("Backend refused the prompt");
+	});
+
+	// Catches: the variable dialog closes before the run and a failure drops what the user typed (review #95).
+	it("keeps the variable dialog and typed values when the run fails", async () => {
+		mockExecuteSmartPrompt
+			.mockResolvedValueOnce({ ok: false, reason: "unresolved_variables", output: JSON.stringify(["topic"]) })
+			.mockResolvedValueOnce({ ok: false, reason: "Backend refused the prompt" });
+		const { getByText, findByRole, container } = render(() => <SmartPromptsDropdown onOpenSettings={vi.fn()} />);
+		await new Promise((r) => setImmediate(r));
+
+		fireEvent.click(getByText("Ask the LLM"));
+		const input = (await findByRole("dialog")).querySelector("input") as HTMLInputElement;
+		fireEvent.input(input, { target: { value: "my topic" } });
+		fireEvent.click(getByText("Run"));
+
+		await waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("Backend refused"));
+		const kept = container.querySelector('[role="dialog"] input') as HTMLInputElement | null;
+		expect(kept?.value).toBe("my topic");
+	});
+
+	// Catches: a thrown rejection leaves the dialog closed and the error unhandled (review #95).
+	it("shows a rejected run instead of leaving it unhandled", async () => {
+		mockExecuteSmartPrompt.mockRejectedValue({ code: "E_X", message: "boom" });
+		const { getByText, findByRole } = render(() => <SmartPromptsDropdown onOpenSettings={vi.fn()} />);
+		await new Promise((r) => setImmediate(r));
+
+		fireEvent.click(getByText("Ask the LLM"));
+
+		expect((await findByRole("alert")).textContent).toContain("E_X: boom");
+	});
 });

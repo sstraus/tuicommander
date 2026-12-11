@@ -84,10 +84,10 @@ recipient must still be registered; acceptance means queued, not read. The
 durable owner-channel claim prevents duplicate or restart replay. Definitions
 created by HTTP/IPC without a creator still use the bell and configured alerts.
 
-A live transition to `needs_you` or `failed` adds a Messages bell item, including
-the failure reason even when the creator session is closed. Select
-it to open the canonical saved run, including its status, output and owning
-session. Editing uses the current saved definition, not the historical run snapshot.
+Open a live workflow question from **Agents → Needs you** in the sidebar. For
+history, open the toolbar bell and select **Workflows** to find run events,
+including outcomes after the creator session closes. Select the event to open
+the saved run, including its status, output and owning session. Editing uses the current saved definition, not the historical run snapshot.
 The run stays available after its definition is deleted, with no definition editor. **Open owning
 session** is disabled when the session no longer has a terminal tab.
 
@@ -105,12 +105,9 @@ at most once per run per channel, even if that run resumes and blocks again.
 Precheck skips, success, unknown, interrupted and timeout outcomes stay in history
 without these alerts. A failed or ambiguous send never changes execution status
 or saved output. Delivery acceptance does not prove a notification appeared on
-a device. The bell is live-only: disconnected clients can miss the event and
-must inspect run history; boot never replays historical notices. On non-macOS
+a device. Reconnecting does not replay alerts, but you can still inspect the
+bell's retained timeline or open **Runs** for the saved output. On non-macOS
 desktop platforms native alerts do not support click navigation; use the bell.
-The dialog's backend integration is pending Step 8 (story 1617). Until that API
-is installed, requests show a backend error. The injectable adapter is verified
-independently; this guide does not claim an installed scheduler is available.
 
 ## Run history and saved output
 
@@ -169,58 +166,6 @@ after the save finishes, Refresh or the next runtime tick reads the completed
 file. A genuinely invalid document continues to report an error until you repair
 it. TUIC does not replace it with an empty configuration.
 
-#### Durable event outcomes
-
-The `run` and `list_runs` actions return `outcome` independently of execution
-status: `decision`, `pr_url`, `comment_url`, `failure_reason` and
-`publication_intent` (repository, head, base and issue number). Existing records
-without an outcome remain readable. A completed agent is not proof of a
-published PR. No comment publisher is added; `comment_url` remains null.
-
-Before publication, TUIC saves the exact intent and claims it once. It looks up
-all PR states for the same repository/head/base before creation and after a lost
-response. On restart it reconciles saved pending/unknown intents by lookup only,
-even if the worktree was removed. An unavailable, incomplete or empty lookup
-leaves `publication_unknown` with a reason; TUIC never automatically repeats an
-uncertain POST. Inspect the repository and saved intent before operator action.
-Historical runs from older builds are not automatically republished.
-
-Filtered issues with a valid GitHub issue identity, duplicate admissions,
-disabled definitions and capacity refusals retain skipped history rows and
-reasons. Repeated observations of the same event/reason update one row's
-`updated_ms`, not one row per poll. These rows do not consume the admission key;
-a later eligible issue or free slot can still be admitted. Invalid issue URLs
-have no trusted event identity and are ignored. An empty intake allowlist stays
-disabled and performs no evaluations. History retention also applies to these
-rows; summaries count rows, not poll observations. The saved run API exposes
-outcomes; this change does not add outcome controls to the Automations dialog.
-
-#### Durable event outcomes
-
-The `run` and `list_runs` actions return `outcome` independently of execution
-status: `decision`, `pr_url`, `comment_url`, `failure_reason` and
-`publication_intent` (repository, head, base and issue number). Existing records
-without an outcome remain readable. A completed agent is not proof of a
-published PR. No comment publisher is added; `comment_url` remains null.
-
-Before publication, TUIC saves the exact intent and claims it once. It looks up
-all PR states for the same repository/head/base before creation and after a lost
-response. On restart it reconciles saved pending/unknown intents by lookup only,
-even if the worktree was removed. An unavailable, incomplete or empty lookup
-leaves `publication_unknown` with a reason; TUIC never automatically repeats an
-uncertain POST. Inspect the repository and saved intent before operator action.
-Historical runs from older builds are not automatically republished.
-
-Filtered issues with a valid GitHub issue identity, duplicate admissions,
-disabled definitions and capacity refusals retain skipped history rows and
-reasons. Repeated observations of the same event/reason update one row's
-`updated_ms`, not one row per poll. These rows do not consume the admission key;
-a later eligible issue or free slot can still be admitted. Invalid issue URLs
-have no trusted event identity and are ignored. An empty intake allowlist stays
-disabled and performs no evaluations. History retention also applies to these
-rows; summaries count rows, not poll observations. The saved run API exposes
-outcomes; this change does not add outcome controls to the Automations dialog.
-
 ## Returned issues and requirements changes
 
 Intake polls fetch each issue's body and keep only a digest of its title and body.
@@ -246,9 +191,20 @@ The option never removes a worktree or branch and never closes sibling sessions
 in an existing checkout. Worktree removal remains a separate explicit
 `cleanup_worktree` action with its existing safety checks.
 
+When the run session still parents a live managed child at completion, the close
+waits: a child must be able to report its RESULT to the run. TUIC closes the run
+session later, through the same session-close path, once it has no live child,
+its agent is idle or completed, and its inbox has no unread peer mail (TUIC
+lifecycle notices do not count). A line submitted to the run session after
+completion, by a human or a coordinator, means the session was taken over: the
+deferred close is cancelled and the session stays open. The pending close lives
+in memory only; after a restart nothing closes the session.
+
 ## Timezone selection
 
 The Timezone dropdown filters zone names while open. It includes the names accepted
 by the backend, including aliases and fixed-offset zones. New automations select
 the host-local zone returned by schedule preview, not the browser zone. A saved
 zone outside the list remains selected until you choose another zone.
+
+In the definitions list, upcoming times use the schedule’s time zone. The last run distinguishes skipped and failed runs from successful runs that do not send a completion notification. Output is saved with the run; channels are shown only when notification delivery is confirmed. **Open run** opens the saved run without executing it again.

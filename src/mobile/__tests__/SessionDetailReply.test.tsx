@@ -128,7 +128,9 @@ it("types into an opened Codex free-form question through the PTY", async () => 
 	));
 	await fireEvent.click(getByRole("button", { name: "Open Codex question" }));
 	await fireEvent.input(container.querySelector("textarea")!, { target: { value: "Custom answer" } });
-	await fireEvent.click(getByRole("button", { name: "Send" }));
+	const send = getByRole<HTMLButtonElement>("button", { name: "Send" });
+	fireEvent.click(send);
+	await waitFor(() => expect(send.disabled).toBe(false));
 	await waitFor(() =>
 		expect(rpc).toHaveBeenCalledWith("write_pty", {
 			sessionId: "codex-free-form",

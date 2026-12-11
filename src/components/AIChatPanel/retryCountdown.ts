@@ -1,6 +1,15 @@
 import { type Accessor, createEffect, createSignal, onCleanup } from "solid-js";
 import type { AcpProviderRetry } from "../../stores/acpTranscript";
 
+/** The status line, built from the structured wait so a reworded provider text cannot break the countdown. */
+function statusLine(status: AcpProviderRetry, seconds: number): string {
+	if (status.attempt === undefined || status.cause === undefined) return status.text;
+	const reason = status.capacity ? "provider at capacity" : "connection problem";
+	const when = seconds > 0 ? `retrying in ${seconds}s` : "retrying now";
+	const attempt = status.limit === undefined ? `${status.attempt}` : `${status.attempt}/${status.limit}`;
+	return `${status.cause} — ${reason}, ${when} (attempt ${attempt})`;
+}
+
 /** One presentation timer for the selected conversation, owned by the panel. */
 export function createRetryCountdown(retry: Accessor<AcpProviderRetry | null>): Accessor<string | null> {
 	const [text, setText] = createSignal<string | null>(null);
@@ -13,12 +22,7 @@ export function createRetryCountdown(retry: Accessor<AcpProviderRetry | null>): 
 		const deadline = status.retryAt;
 		const update = () => {
 			const seconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-			setText(
-				status.text.replace(
-					/retrying in \d+s(?= \(attempt \d+\/\d+\)$)/,
-					seconds > 0 ? `retrying in ${seconds}s` : "retrying now",
-				),
-			);
+			setText(statusLine(status, seconds));
 			return seconds;
 		};
 		if (update() === 0) return;

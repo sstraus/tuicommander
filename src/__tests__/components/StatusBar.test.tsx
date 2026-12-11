@@ -1,6 +1,6 @@
 import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { listen as tauriListen } from "@tauri-apps/api/event";
-import { createSignal } from "solid-js";
+import { createSignal, Show, Suspense } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mockInvoke } from "../mocks/tauri";
 
@@ -51,6 +51,8 @@ vi.mock("../../stores/repositories", () => ({
 		getRevision: vi.fn(() => 0),
 		getAllReposOrdered: mockGetAllReposOrdered,
 		isGitRepo: mockIsGitRepo,
+		workspaceIdOnBranch: vi.fn(() => undefined),
+		state: { repositories: {} },
 	},
 }));
 
@@ -88,11 +90,12 @@ vi.mock("../../stores/github", () => ({
 		getBranchPrData: mockGetBranchPrData,
 		// getPrStatus is used by mergedPrGrace utility — share the same mock so tests
 		// that set mockGetBranchPrData automatically drive both the StatusBar PR badge
-		// (via activePrStatus → getPrStatus) and PrDetailPopover (via getBranchPrData)
+		// (via activePrStatus → getPrStatus) and the PR tab (via getBranchPrData)
 		getPrStatus: mockGetBranchPrData,
 		getCheckSummary: vi.fn(() => null),
 		getCheckDetails: vi.fn(() => []),
 		loadCheckDetails: vi.fn().mockResolvedValue(undefined),
+		state: { viewerLogin: null },
 	},
 }));
 
@@ -122,19 +125,24 @@ vi.mock("../../stores/userActivity", () => ({
 	},
 }));
 
+vi.mock("../../services/egoCli", () => ({ egoCli: { providers: vi.fn() } }));
+
 import type { AgentType } from "../../agents";
+import { SetupChecklist } from "../../components/AIChatPanel/SetupChecklist";
 import { StatusBar } from "../../components/StatusBar/StatusBar";
-import { destroyAgentUsage, initAgentUsage } from "../../features/agentUsage";
-import { getTickerPriority } from "../../features/claudeUsage";
-import { getCodexTickerPriority } from "../../features/codexUsage";
+import { destroyAgentUsage, formatAgentUsage, initAgentUsage } from "../../features/agentUsage";
+import { aiChatPanelAdapter } from "../../panelAdapters/aiChat";
+import { registerPanel, togglePanel } from "../../panelRouter";
+import { egoCli } from "../../services/egoCli";
 import { acpStore } from "../../stores/acp";
 import { activityStore } from "../../stores/activityStore";
-import { appLogger } from "../../stores/appLogger";
 import { providerQuotaStore, type QuotaView } from "../../stores/providerQuota";
+import { prTabStore } from "../../stores/prTab";
 import { settingsStore } from "../../stores/settings";
 import { statusBarTicker } from "../../stores/statusBarTicker";
 import { terminalsStore } from "../../stores/terminals";
 import { uiStore } from "../../stores/ui";
+import type { EgoProviders } from "../../types/ego";
 
 /** Build a mock BranchPrStatus for testing */
 function makePrData(overrides: Record<string, unknown> = {}) {
@@ -159,8 +167,7 @@ function makePrData(overrides: Record<string, unknown> = {}) {
 		head_ref_oid: "abc1234",
 		created_at: "2025-01-01T00:00:00Z",
 		updated_at: "2025-01-02T00:00:00Z",
-		merge_state_label: null,
-		review_state_label: null,
+		merge_readiness: null,
 		...overrides,
 	};
 }
@@ -221,6 +228,49 @@ describe("StatusBar", () => {
 		vi.useRealTimers();
 	});
 
+	// Catches: the setup resource suspending Chat's outer boundary after its status-bar button is clicked.
+	it("opens Chat from the status bar while its provider check is pending, including close and reopen", async () => {
+		vi.useRealTimers();
+		let rejectProviders!: (reason: Error) => void;
+		const pending = new Promise<EgoProviders>((_resolve, reject) => {
+			rejectProviders = reject;
+		});
+		vi.mocked(egoCli.providers).mockReturnValue(pending);
+		registerPanel(aiChatPanelAdapter);
+		// Keep the real outer Suspense ownership used by both Chat hosts, without starting an ACP session.
+		const view = render(() => (
+			<>
+				<StatusBar {...defaultProps} onToggleAiChat={() => togglePanel("ai-chat")} />
+				<Show when={uiStore.state.aiChatPanelVisible}>
+					<Suspense>
+						<section aria-label="AI Chat">
+							<SetupChecklist active executable="/configured/ego" configureEgo={() => {}} />
+						</section>
+					</Suspense>
+				</Show>
+			</>
+		));
+		const button = findToggleByTitle(view.container, "AI Chat");
+		expect(button).not.toBeNull();
+		expect(view.queryByRole("region", { name: "AI Chat" })).toBeNull();
+		fireEvent.click(button!);
+		await waitFor(() => expect(view.getByRole("region", { name: "AI Chat" })).toBeVisible());
+		expect(view.getByRole("status")).toHaveTextContent("Checking providers…");
+		expect(egoCli.providers).toHaveBeenCalledWith(false);
+
+		fireEvent.click(button!);
+		expect(view.queryByRole("region", { name: "AI Chat" })).toBeNull();
+		fireEvent.click(button!);
+		await waitFor(() => expect(view.getByRole("region", { name: "AI Chat" })).toBeVisible());
+		expect(view.getByRole("status")).toHaveTextContent("Checking providers…");
+
+		rejectProviders(new Error("Provider query unavailable"));
+		await waitFor(() => expect(view.queryByRole("status")).toBeNull());
+		expect(view.getByRole("region", { name: "AI Chat" })).toBeVisible();
+		expect(view.getAllByRole("listitem")[0]).toHaveTextContent("Configured at /configured/ego");
+		uiStore.setAiChatPanelVisible(false);
+	});
+
 	it("shows pending ACP permission and elicitation counts on the hidden AI Chat toggle, then clears on settlement", () => {
 		vi.spyOn(settingsStore, "isAiChatEnabled").mockReturnValue(true);
 		acpStore.applySnapshot({
@@ -243,7 +293,7 @@ describe("StatusBar", () => {
 				kind: "permission",
 				requestId: "permission-1",
 				sessionId: "session-1",
-				request: { sessionId: "session-1", toolCall: {}, options: [] },
+				request: { sessionId: "session-1", title: "Permission", options: [] },
 			},
 			{
 				kind: "elicitation",
@@ -350,36 +400,26 @@ describe("StatusBar", () => {
 					usageLimit: source === "pty" ? { percentage, limitType: "weekly" } : null,
 				});
 				if (source !== "pty") {
-					const priority =
-						source === "claude"
-							? getTickerPriority({
-									five_hour: { utilization: percentage, resets_at: null },
-									seven_day: null,
-									seven_day_opus: null,
-									seven_day_sonnet: null,
-									seven_day_oauth_apps: null,
-									seven_day_cowork: null,
-									extra_usage: null,
-									plan: null,
-									meta: null,
-								})
-							: getCodexTickerPriority({
-									plan_type: null,
-									rate_limit: {
-										allowed: true,
-										limit_reached: false,
-										primary_window: {
-											used_percent: percentage,
-											limit_window_seconds: 18000,
-											reset_after_seconds: null,
-											reset_at: null,
-										},
-										secondary_window: null,
-									},
-									additional_rate_limits: [],
-									credits: null,
-									model_usage: {},
-								});
+					const priority = formatAgentUsage(
+						{
+							windows: [
+								{
+									kind: "weekly",
+									label: "7d",
+									used_percent: percentage,
+									resets_at: null,
+									window_seconds: 604800,
+									model: null,
+								},
+							],
+							plan: null,
+							credits: null,
+							account: null,
+							observed_at_ms: 1,
+							source: "active",
+						},
+						0,
+					)!.priority;
 					statusBarTicker.addMessage({
 						id: "claude-usage:rate",
 						pluginId: "claude-usage",
@@ -466,13 +506,7 @@ describe("StatusBar", () => {
 			destroyAgentUsage();
 			providerQuotaStore.stop();
 			terminalsStore.setActive(null);
-			const removed = tabs.splice(0);
-			const info = vi.spyOn(appLogger, "info").mockImplementation(() => {});
-			for (const id of removed) terminalsStore.remove(id);
-			expect(info.mock.calls.map(([source, message]) => [source, message])).toEqual(
-				removed.map((id) => ["terminal", `TermStore.remove(${id})`]),
-			);
-			info.mockRestore();
+			for (const id of tabs.splice(0)) terminalsStore.remove(id);
 		});
 
 		// Catches: the badge filter and the registry writer disagree on the message shape.
@@ -486,6 +520,75 @@ describe("StatusBar", () => {
 			const { container } = render(() => <StatusBar {...defaultProps} />);
 			expect(container.querySelector(".agentBadge .agentUsage")?.textContent?.trim()).toBe("7d: 78%");
 			expect(container.querySelector(".tickerArea")?.textContent ?? "").not.toContain("78%");
+		});
+
+		// Catches: filtering the overview to the active PTY or hiding credits when there is a window.
+		it("shows the unbound account alongside the active account, including its reported credits", async () => {
+			const idle = registryView("idle", "codex-cli", "openai-codex", 21);
+			idle.session_ids = [];
+			idle.snapshot!.credits = "24";
+			await open([registryView("active", "claude-code", "anthropic", 78), idle], ["claude", "active"]);
+			const { container, getByRole } = render(() => <StatusBar {...defaultProps} />);
+			fireEvent.click(container.querySelector(".agentBadge")!);
+			const panel = getByRole("region", { name: "Remaining quota and credits" });
+			const [claude, codex] = panel.querySelectorAll(".quotaAccount");
+			expect(claude.textContent).toContain("In use");
+			expect(codex.textContent).toContain("79%");
+			expect(codex.textContent).toMatch(/Credits\s*24\D00/);
+			expect(codex.textContent).not.toContain("In use");
+		});
+
+		// Catches double-counted subscriptions, identity leaks and merges based on matching amounts.
+		it("folds verified Codex aliases but keeps another account and both Claude profiles", async () => {
+			const native = registryView("native", "codex-cli", "openai-codex", 21);
+			const alias = registryView("alias", "ego", "openai", 21);
+			const other = registryView("other", "ego", "openai", 21);
+			alias.key.connection = "conn_alias_private";
+			other.key.connection = "conn_other_private";
+			native.snapshot!.account = alias.snapshot!.account = "same-account";
+			other.snapshot!.account = "different-account";
+			for (const row of [native, alias, other]) row.snapshot!.credits = "24";
+			const claude = registryView("standard", "claude-code", "anthropic", 30);
+			claude.state = "auth_invalid";
+			claude.snapshot = null;
+			const privateClaude = registryView("private", "claude-code", "anthropic", 54);
+			privateClaude.key.credential = "/fixture/.claude-private";
+			await open([native, alias, other, claude, privateClaude], ["ego", "alias"]);
+			const { container, getByRole } = render(() => <StatusBar {...defaultProps} />);
+			fireEvent.click(container.querySelector(".agentBadge")!);
+			const panel = getByRole("region", { name: "Remaining quota and credits" });
+			const rows = [...panel.querySelectorAll(".quotaAccount, .quotaStatus")].map((row) => row.textContent ?? "");
+			expect(rows).toHaveLength(4);
+			expect(rows.filter((text) => /Credits\s*24\D00/.test(text))).toHaveLength(2);
+			expect(rows.find((text) => text.includes("In use"))).toContain("Codex");
+			expect(panel.textContent).not.toContain("conn_");
+			expect(panel.textContent).toContain("Sign-in needs attention");
+			expect(rows.find((text) => text.includes(".claude-private"))).toContain("46%");
+		});
+
+		// Catches: the same provider reached through ego and its native CLI rendered as indistinguishable rows.
+		it("names the agent that holds each account of the same provider", async () => {
+			const native = registryView("native", "claude-code", "anthropic", 10);
+			const viaEgo = registryView("via-ego", "ego", "anthropic", 20);
+			viaEgo.key.connection = "conn_private";
+			await open([native, viaEgo], ["claude", "native"]);
+			const { container, getByRole } = render(() => <StatusBar {...defaultProps} />);
+			fireEvent.click(container.querySelector(".agentBadge")!);
+			const panel = getByRole("region", { name: "Remaining quota and credits" });
+			const rows = [...panel.querySelectorAll(".quotaAccount")].map((row) => row.textContent ?? "");
+			expect(rows.find((text) => text.includes("90%"))).toContain("via Claude Code");
+			expect(rows.find((text) => text.includes("80%"))).toContain("via ego · Account 1");
+		});
+
+		// Catches: a correctly projected retry is dropped or placed in the rotating pool instead of the agent badge.
+		it("renders_the_quota_retry_in_the_active_agent_badge_not_the_ticker_pool", async () => {
+			const view = registryView("credits", "ego", "openai-codex", 21);
+			view.snapshot!.credits = "8418.4673090000";
+			await open([view], ["ego", "credits"]);
+			const { container } = render(() => <StatusBar {...defaultProps} />);
+			mockEmit("provider-quota-changed", { ...view, state: "backoff", retry_warning: true });
+			expect(container.querySelector(".agentUsage")?.textContent?.trim()).toBe("7d: 21% · credits: 8418 left · retry");
+			expect(container.querySelector(".tickerArea")?.textContent ?? "").not.toContain("retry");
 		});
 
 		// Catches: a Claude/Codex tab switch retaining the other provider's text or icon.
@@ -510,11 +613,10 @@ describe("StatusBar", () => {
 		});
 
 		// Catches: stale Codex binding text displayed beside the native Claude icon.
-		it("mismatched_native_binding_renders_no_account_quota_or_click", async () => {
+		it("mismatched_native_binding_renders_no_account_quota_in_badge", async () => {
 			await open([registryView("claude", "ego", "openai-codex", 33)], ["claude", "claude"]);
 			const { container } = render(() => <StatusBar {...defaultProps} />);
 			expect(container.querySelector(".agentUsage")).toBeNull();
-			expect(container.querySelector(".agentBadge")?.classList.contains("tickerClickable")).toBe(false);
 			expect(container.querySelector(".tickerArea")?.textContent ?? "").not.toContain("33%");
 		});
 
@@ -536,7 +638,7 @@ describe("StatusBar", () => {
 		});
 	});
 
-	it("absorbs matching Codex usage into the active agent badge", () => {
+	it("opens the quota overview from the unchanged badge and navigates only from the dashboard button", () => {
 		const openDashboard = vi.fn();
 		mockTerminalGetActive.mockReturnValue({ agentType: "codex", sessionId: "codex-pty", usageLimit: null });
 		statusBarTicker.addMessage({
@@ -556,6 +658,8 @@ describe("StatusBar", () => {
 		expect(badge?.textContent).toContain("5h: 42% · week: 18%");
 		expect(container.querySelector(".tickerMessage")).toBeNull();
 		fireEvent.click(badge!);
+		expect(openDashboard).not.toHaveBeenCalled();
+		fireEvent.click(container.querySelector("#quota-overview button")!);
 		expect(openDashboard).toHaveBeenCalledOnce();
 	});
 
@@ -580,11 +684,9 @@ describe("StatusBar", () => {
 		expect(right?.querySelector(".controls")).not.toBeNull();
 		expect(container.querySelector(".section")?.querySelector(".agentBadge")).toBeNull();
 		expect(right?.querySelector(".cwd")).toBeNull();
-		expect(Array.from(right!.children, (element) => element.className)).toEqual([
-			"agentBadge",
-			"tickerArea",
-			"section controls",
-		]);
+		expect(right?.children[0]).toBe(right?.querySelector(".agentBadge"));
+		expect(right?.children[1]).toBe(right?.querySelector(".tickerArea"));
+		expect(right?.children[2]).toBe(right?.querySelector(".section"));
 	});
 
 	it("renders the ticker area in the right-hand group, after the left section — catches the ticker rendered in the left group again", () => {
@@ -909,7 +1011,8 @@ describe("StatusBar", () => {
 		expect(ciBadge).toBeDefined();
 	});
 
-	it("CI badge click opens PrDetailPopover", async () => {
+	// Catches: the CI badge opening nothing, or the PR tab on a branch other than the focused one.
+	it("CI badge click opens the PR tab on the focused branch", async () => {
 		mockGitHubStatus.mockReturnValue({
 			current_branch: "main",
 			ahead: 0,
@@ -925,10 +1028,9 @@ describe("StatusBar", () => {
 		const ciBadge = findCiBadgeWrapper(container);
 		fireEvent.click(ciBadge);
 
-		await waitFor(() => {
-			const popover = container.querySelector(".popover");
-			expect(popover).not.toBeNull();
-		});
+		expect(prTabStore.target()).toEqual({ repoPath: "/repo", branch: "main" });
+		expect(uiStore.state.gitPanelRequestedTab).toBe("pr");
+		prTabStore.unpin();
 	});
 
 	it("does not render CI badge when no currentRepoPath", () => {
@@ -967,7 +1069,8 @@ describe("StatusBar", () => {
 		expect(ciBadge).toBeDefined();
 	});
 
-	it("opens PR detail popover when PrBadge is clicked", () => {
+	// Catches: the PR pill still opening a removed popover instead of the PR tab.
+	it("opens the PR tab when PrBadge is clicked", () => {
 		mockGitHubStatus.mockReturnValue({
 			current_branch: "main",
 			ahead: 0,
@@ -978,8 +1081,9 @@ describe("StatusBar", () => {
 		const badges = container.querySelectorAll("[data-testid='status-badge']");
 		const prBadge = Array.from(badges).find((b) => b.textContent?.includes("PR #42"))!;
 		fireEvent.click(prBadge);
-		const popover = container.querySelector(".popover");
-		expect(popover).not.toBeNull();
+		expect(prTabStore.target()).toEqual({ repoPath: "/repo", branch: "main" });
+		expect(uiStore.state.gitPanelRequestedTab).toBe("pr");
+		prTabStore.unpin();
 	});
 
 	it("shows mic button when dictation is enabled", () => {

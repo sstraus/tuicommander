@@ -23,7 +23,8 @@ pub(super) struct GrokHooks {
     ended: bool,
     closed: bool,
     pending: VecDeque<String>,
-    waiting: Option<String>,
+    /// The open permission wait and the settled request ids.
+    wait: super::native_wait::NativeWait,
     /// Live tool calls of the current prompt, for the tool readout.
     pub(super) tools: crate::agent_tool_readout::ToolReadout,
 }
@@ -34,7 +35,13 @@ impl GrokHooks {
     }
 
     pub(super) fn awaiting(&self) -> bool {
-        self.waiting.is_some()
+        self.wait.is_open()
+    }
+
+    /// The native tool call id of the open wait, if any.
+    #[cfg(test)]
+    pub(super) fn wait_request(&self) -> Option<&str> {
+        self.wait.request()
     }
 
     pub(super) fn receive(&mut self, payload: &str, owner: Option<&str>) -> Option<&'static str> {
@@ -91,7 +98,7 @@ impl GrokHooks {
                 self.ended = false;
                 self.closed = false;
                 self.pending.clear();
-                self.waiting = None;
+                self.wait.reset();
                 self.tools.clear();
                 Some("prompt")
             }
@@ -118,7 +125,7 @@ impl GrokHooks {
                         let index = self
                             .pending
                             .iter()
-                            .position(|id| Some(id) != self.waiting.as_ref())?;
+                            .position(|id| Some(id.as_str()) != self.wait.request())?;
                         self.pending.remove(index);
                     }
                     self.pending.push_back(id);
@@ -128,20 +135,15 @@ impl GrokHooks {
             "notification" if receipt.notification_type.as_deref() == Some("permission_prompt") => {
                 // The real notification has neither turn nor tool id. Use the newest
                 // unanswered PreToolUse in this session's current turn.
-                self.waiting = Some(self.pending.back()?.clone());
-                Some("awaiting")
+                let id = self.pending.back()?.clone();
+                self.wait.open(id, None).then_some("awaiting")
             }
             "post_tool_use" | "post_tool_use_failure" | "permission_denied" => {
                 let id = receipt.tool_use_id?;
                 self.tools.end(&id);
                 let index = self.pending.iter().position(|pending| *pending == id)?;
                 self.pending.remove(index);
-                if self.waiting.as_ref() == Some(&id) {
-                    self.waiting = None;
-                    Some("busy")
-                } else {
-                    None
-                }
+                self.wait.settle(&id).then_some("busy")
             }
             _ => None,
         }
@@ -151,7 +153,7 @@ impl GrokHooks {
         self.ended = true;
         self.pending.clear();
         self.tools.clear();
-        self.waiting = None;
+        self.wait.settle_open();
         Some("idle")
     }
 }

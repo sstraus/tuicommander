@@ -1,5 +1,7 @@
 # Tauri Commands Reference
 
+Story actions, neutral workflow actions, and GitHub merge report command errors as `{error, code?}`, matching the HTTP error body. `error` is for display; use `code` for control flow.
+
 App config reads (`GET /config` and `load_config`) can include the transient `config_recovery: { fields: string[], backup_path: string }` diagnostic after startup recovery. It names reset fields and the preserved original; it is never persisted.
 
 Planner Ideas use the same `StoryAction` envelope as plans and stories: `add_idea {text,source?}`, `list_ideas`, and `update_idea {idea_id,text}`. IPC `story_action_command`, HTTP `POST /stories/action?path=<project>` (`{action:<StoryAction>,sessionId?:string}`), CLI `tuic story`, and MCP `workflow action=story input=<StoryAction>` share the Rust owner. Add/update return `{type:"idea",value:<camelCase Idea>}`; list returns `{type:"ideas",value:[...]}`. The project sets `repoPath`; list also includes global Ideas, while update requires project ownership. Source defaults to the bound session id or `local-api`. Text is trimmed to a nonblank maximum of 16000 characters; source is nonblank with a maximum of 256. Writes use the strict locked `notes.json` owner and publish payload-free `ideas-changed` on desktop and `/events` SSE. UI `save_notes(base,config)` / `PUT /config/notes` applies per-id and per-field intent instead of replacing stale arrays. See [Ideas through the planner](../user-guide/native-stories.md#ideas-through-the-planner).
@@ -13,7 +15,7 @@ Native plans have a stored `revision`. `update_plan` takes `plan_id`, `expected_
 ## Native stories
 
 `story_action_command` accepts `backend_status` and the explicit human `approve_connector {installation,expected_identity}` action. The status descriptor includes backend identity, automatic/explicit provenance, reason, availability, installation, version and error even if initialization fails. HTTP and headless use the same service; see the story backend protocol.
-`set_backend {backend:"native"|"automatic"|"wiz-stories"}` is also an authenticated-human-only shared action. Native continuity precedes discovery; active run snapshot provenance prevents backend changes after restart. Approval compares the displayed `generation` (entry/version), not a full installation-tree digest.
+`set_backend {backend:"native"|"automatic"|"wiz-stories"}` is also an authenticated-human-only shared action. Project markers select the connector even when unfinished native plans remain; explicit native selection exposes the retained records. Do not change backends during a workflow run: the neutral engine does not pin story backend identity. Approval compares the displayed `generation` (entry/version), not a full installation-tree digest.
 
 Native stories expose `qa` for work that waits on manual checks. A criterion starts with `[MANUAL]`, or is marked through `set_criterion_manual {index,manual}`. Active work automatically enters QA when all unchecked criteria are manual; `submit_qa` explicitly requests that state. `reject_qa` returns QA to In progress; `approve` requires every criterion checked. QA keeps plans Active and dependencies blocked. All transitions retain expected-revision checks. See the [native stories guide](../user-guide/native-stories.md#manual-qa).
 
@@ -45,10 +47,11 @@ Both archive and restore refuse claimed stories and plans that contain a claimed
 | Command | Parameters | Result | Description |
 |---|---|---|---|
 | `report_progress_event` | `project, report` | `{id}` | Appends one `done` or `blocked` entry through the same core as MCP and HTTP. |
+| `progress_reply` | `project, input.entryId, input.requestId, input.text? or input.answer?` | `{entryId, requestId, delivery}` | Replies to the stored report author through normal peer mail. Exactly one text or boolean answer; binary answers require explicit question metadata. Delivery is `queued` or `delivered`, not a read receipt. |
 | `progress_list` | `project, input.progressOnly?, input.blockedOnly?, input.ptyId?, input.limit?, input.cursor?` | `ProgressList` | A newest-first page (default 8, maximum 100), matching total, next cursor, available PTY IDs, and stored last-visit mark. |
 | `progress_projects` | none | `string[]` | Journal projects ordered by their most recent entry, for clients without an active desktop repository. |
 | `progress_delete` | `project, input.ids` | `{deleted}` | Deletes entries by id, scoped to the project — one project cannot delete another's. |
-| `progress_flow` | `project, input.ptyId?` | `ProgressFlow` | The journal as a delegation sequence: participants and ordered hand-off events (see `docs/api/http-api.md` → Project Progress). |
+| `progress_flow` | `project, input.ptyId?` | `ProgressFlow` | The journal as a delegation sequence: participants (including interrupted subagents) and ordered hand-off events (see `docs/api/http-api.md` → Project Progress). |
 | `progress_flow_detail` | `input.ptyId, input.agentId, input.part` | `{text}` | Full redacted prompt or report of one subagent arrow, fetched on demand. |
 | `progress_mark_viewed` | `project, ptyId?` | `{lastViewedMs}` | Moves the selected PTY's or repository aggregate's last-visit mark to now. Deliberately not an MCP action: it is the reader's, not the agent's. |
 
@@ -61,7 +64,7 @@ target names are redacted and capped at 80 characters.
 All commands are invoked from the frontend via `invoke(command, args)`. In browser mode, these map to HTTP endpoints (see [HTTP API](http-api.md)).
 
 Grid-frame channels and `terminal_styled_rows` share the optional
-[`TCX1` cell-text trailer](../frontend/canvas-terminal-audit.md#cell-text-extension-tcx1)
+`TCX1` cell-text trailer
 with HTTP/WS. Complete cell text includes retained zero-width characters.
 `terminal_search_buffer` returns UTF-16 string ranges; `terminal_search` retains
 grid-cell coordinates. Both match the stored sequence without normalization.
@@ -89,7 +92,6 @@ grid-cell coordinates. Both match the stored sequence without normalization.
 | `list_active_sessions` | -- | `Vec<SessionInfo>` | List all sessions with `display_name_is_custom`, `display_name_from_spawn`, `is_remote`, optional live `tuic_session`, the optional resolved `parent_session`, and the same optional lifecycle `state` (`shell_state`, `agent_state`, `background_work`, `queued_commands`) returned by `GET /sessions` — one builder serves both. Sessions running on a connected remote machine are in the list too, each carrying `connection_id`; a local row has none (#791-055e) |
 | `list_worktrees` | -- | `Vec<JSON>` | List managed worktrees |
 | `get_session_foreground_process` | `session_id` | `JSON` | Get foreground process info |
-| `get_kitty_flags` | `session_id` | `u32` | Get Kitty keyboard protocol flags for session |
 | `get_prompt_receipt` | `session_id` | `PromptReceipt` | Read captured launch sections and observation gaps; async/blocking worker |
 | `get_last_prompt` | `session_id` | `Option<String>` | Get last user-typed prompt from input line buffer |
 | `get_shell_state` | `session_id` | `Option<String>` | Get current shell state ("busy", "idle", or null); agent-specific semantic Working markers can repair a transient false-idle state |
@@ -105,6 +107,11 @@ grid-cell coordinates. Both match the stored sequence without normalization.
 | `ack_terminal_frame` | `session_id, epoch: u64, received: u64, visible?: bool` | `()` | Report the total number of frames this client has received and optionally update epoch-scoped desktop visibility. Hidden subscriptions receive no frames. The gate opens when the echo catches up with what was sent, which is what tells a fresh ack from a late one for an abandoned frame. An ack whose epoch is not the live subscription's is dropped. A receipt never marks the grid dirty or generates a frame; actual pending damage and recovery debt are retained by the ticker. Browser parity: none — the WS path uses sequence numbers instead |
 | `unsubscribe_terminal_grid` | `session_id, epoch: u64` | `()` | Tear down the grid channel and its gate. The pending scroll target is NOT torn down — it belongs to the session, so an attached browser keeps scrolling after the desktop terminal closes. A non-matching epoch is ignored: a remount subscribes before the outgoing instance unsubscribes, and honouring the stale call would blank a mounted terminal. Browser parity: closing the WS |
 | `chat_view_snapshot` | `session_id, epoch: Option<u64>, from_seq: Option<u64>, pending_texts: Option<Vec<String>>` | `ChatViewSnapshot` | Chat view of a Claude or Grok terminal: transcript entries from the bound session file as ACP updates, with a bounded log, epoch and `reset` flag. Errors `not_bound: <reason>` for a terminal with no bound Claude or Grok agent. Browser parity: `POST /sessions/:id/chat-view`. Optional pending texts return in request order after the same Rust redaction and character cap used for user receipts |
+| `discussion_ask` | `session_id, question` | `ProgressEntry` | Ask a side question about the agent in a terminal; returns its `question` journal entry at once, the `answer` entry follows. Errors without an exact Claude or Codex binding, outside a registered repository, or with 2 questions already running. HTTP: `POST /sessions/:id/discussion` |
+| `discussion_follow_up` | `entry_id, question` | `ProgressEntry` | Continue the thread that entry belongs to: Claude and ego resume their fork; Codex forks the main session again and replays the thread's earlier exchanges in the prompt. HTTP: `POST /discussion/:entry_id/follow-up` |
+| `discussion_get` | `entry_id` | `ThreadDetail` | The thread of a question or answer entry, with every turn's full text. HTTP: `GET /discussion/:entry_id` |
+| `discussion_cancel` | `entry_id` | `()` | Kill the thread's running fork; it answers `cancelled`. HTTP: `POST /discussion/:entry_id/cancel` |
+| `progress_recent` | `input: ProgressRecentInput { kind?, unreadOnly?, limit? }` | `Vec<ProgressRecentEntry>` | Newest default-kind entries of every project, each with `unread` against its project's last view. HTTP: `POST /progress/recent` |
 | `chat_view_full_text` | `session_id, message_id` | `{ text }` | Whole prompt or reply of one message the Chat stream capped at 20 000 characters, read back from the bound Claude transcript through the same adapter (redaction kept, no cut). Errors `not_bound: …`, `not_supported` (other agents), `message not found in the transcript`. Browser parity: `GET /sessions/:id/chat-view/messages/:message_id/full-text` |
 | `terminal_styled_rows` | `session_id, start, count` | `Result<Response, String>` (packed bytes) | A range of styled rows by absolute index, filling the client-side scroll cache. Raw bytes for the same reason as grid frames. Browser parity: `GET /sessions/:id/terminal/styled-rows` (`application/octet-stream`) |
 
@@ -250,6 +257,8 @@ reached is an error carrying ego's own sentence, never an empty result.
 
 ## Worktree Management (`worktree.rs`)
 
+`safe_worktrees(repoPath)` previews eligible and kept worktrees. `remove_safe_worktrees(repoPath, selected)` is desktop-only and shows a native confirmation listing the selected paths. Each selection contains a `workspace_id` and checkout-bound `fingerprint` from the preview. It returns `null` on cancellation, or a report with `candidates`, `kept`, `removed`, and `failed` arrays. See [HTTP API](http-api.md#preview-safe-worktrees) for the read-only preview.
+
 | Command | Args | Returns | Description |
 |---------|------|---------|-------------|
 | `create_worktree` | `base_repo, branch_name, create_branch?, base_ref?` | `{ status: "ok", name, path, workspace_id, branch, base_repo, base_commit, instructions }` | Create a linked worktree and start warming in the background. `instructions.warm_artifacts.status` is `pending`, matching HTTP/MCP. Parent tracked changes are not carried over. |
@@ -262,16 +271,17 @@ reached is an error carrying ego's own sentence, never an empty result.
 | `list_local_branches` | `path` | `Vec<String>` | List local branches |
 | `checkout_remote_branch` | `repo_path, branch_name` | `()` | Check out a remote-only branch as a new local tracking branch |
 | `detect_orphan_worktrees` | `repo_path` | `Vec<String>` | Detect worktrees in detached HEAD state (branch deleted) |
-| `assess_orphan_cleanup` | `repo_path` | `Vec<{ path, safe, reason?, live_sessions? }>` | Classify every orphan for automatic removal using tracked/untracked status, branch reachability and live sessions in the checkout. |
-| `begin_orphan_cleanup` | `repo_path, paths` | `()` | Register the open Ask dialog for an agent answer. |
-| `pending_orphan_cleanup_answer` | `repo_path` | `bool?` | Read the pending answer, or `null` while unanswered. |
-| `clear_orphan_cleanup` | `repo_path` | `()` | Clear the pending answer when the dialog closes. |
+| `assess_orphan_cleanup` | `repo_path` | `Vec<{ path, safe, reason?, live_sessions? }>` | Classify every orphan for automatic removal using tracked/untracked status, branch reachability and live sessions in the checkout. The review reason also reports when no Git reference protects the detached commit, even if the checkout has local changes. |
+| `begin_orphan_cleanup` | `repo_path, paths` | `String` | Register the open Ask dialog and return its opaque generation. |
+| `pending_orphan_cleanup_answer` | `repo_path, generation` | `bool?` | Read the answer for this generation, or `null` while unanswered. A missing or replaced review returns an error. |
+| `clear_orphan_cleanup` | `repo_path, generation, kept` | `()` | Clear the reviewed generation for removal, or persist Keep before settling it. A failed Keep returns an error. |
 | `resolve_worktree_diagnostic_cmd` | `repo_path, worktree_path, action` | `()` | Fix one unavailable-registration sidebar diagnostic. `action=repair` runs `git worktree repair <path>` from the main checkout for a present checkout whose `.git` pointer is dead; `action=prune` drops the registration of a deleted folder (never deletes files). The path must be a current `missing` diagnostic. |
+| `resolve_detached_worktree_cmd` | `repo_path, worktree_path, action, branch?, allow_unreferenced_head?` | `{ outcome: "reattached" \| "removed" \| "head_not_on_any_ref", head? }` | Act on one detached sidebar checkout. `reattach` creates `branch` there and checks it out. `remove` runs `git worktree remove` without force; with `branch` it first saves HEAD in that branch, otherwise it removes nothing and returns `head_not_on_any_ref` when no ref contains HEAD, unless `allow_unreferenced_head`. The path must be a current detached checkout. |
 | `remove_orphan_worktree` | `repo_path, worktree_path, safe_only?, confirmed_sessions?, expected_fingerprint?` | `()` | Remove a registered detached orphan by filesystem path. A dirty checkout requires the fingerprint from the confirmed assessment. With `safe_only`, recheck clean status, branch reachability and live sessions immediately before removal. Without it, refuse when a live session in the checkout is not in `confirmed_sessions` (the session ids the user saw). |
 | `switch_branch` | `repo_path, branch_name` | `()` | Switch main worktree to a different branch (with dirty-state and process checks) |
 | `merge_and_archive_worktree` | `repo_path, branch_name, workspace_id, target_branch, after_merge, force?, expected_fingerprint?` | `MergeArchiveResult` | Merge worktree branch into base and archive or delete. A pre-flight counts commits and checks the exact checkout. For `archive` or `delete`, an unverified or dirty checkout or one with a live session returns `action: "needs_confirmation"` **before merging**. Re-call with `force: true` and the confirmed lifecycle `expected_fingerprint` to proceed; a changed fingerprint aborts. A locked checkout is not archived. If conflict cleanup abort fails, the error includes the manual abort command. |
 | `finalize_merged_worktree` | `repo_path, workspace_id, action, force?, expected_fingerprint?` | `MergeArchiveResult` | Clean up after a completed merge, or explicitly archive a reviewed workspace without merging (`action: "archive"`, `force: true`, confirmed fingerprint). Uses the same lifecycle review as one-click cleanup and also requires merged commit status before automatic cleanup. Without `force`, a dirty, unverified, or live checkout returns `action: "needs_confirmation"` (`merged: true` — only cleanup stopped). Force requires the confirmed lifecycle `expected_fingerprint` and rejects changed state. A lock stops archiving. Delete may include `branch_delete_warning` if safe branch deletion kept the branch. |
-| `get_workspace_lifecycle` | `repo_path, workspace_id` | `{ archive_checklist, dirty_files, untracked_files, copied_files, live_sessions, warnings, missing_checkout, dirty_fingerprint?, submodule_unpushed_commits, commit_status, removal_safety, error? }` | Fresh workspace-id-addressed removal preflight. `copied_files` lists paths and copy classifications; legacy untracked files are explicitly uncertain. `archive_checklist` supplies `checks: [{ passed, label }]`, `can_delete`, `archive_explanation`, and `delete_explanation`; Delete recomputes this verdict before mutation. `missing_checkout: true` identifies a registered checkout whose directory is gone; it has no dirty fingerprint and requires force confirmation. `dirty_files` counts files a removal discards (`null` when unavailable — not `0`); `commit_status` is `unmerged`, `in_sync`, `merged`, or `unknown`; `removal_safety` is `safe`, `requires_force`, or `unknown`. Unknown never authorizes removal. HTTP twin: `GET /worktrees/lifecycle`. |
+| `get_workspace_lifecycle` | `repo_path, workspace_id` | `{ archive_checklist, dirty_files, untracked_files, copied_files, live_sessions, warnings, missing_checkout, dirty_fingerprint?, submodule_unpushed_commits, commit_status, removal_safety, error? }` | Fresh workspace-id-addressed removal preflight. `copied_files` lists paths and copy classifications; legacy untracked files are explicitly uncertain. `archive_checklist` supplies `checks: [{ passed, label }]`, `can_delete`, `archive_explanation`, and `delete_explanation`; Delete recomputes this verdict before mutation. `missing_checkout: true` identifies a registered checkout whose directory is gone; it has no dirty fingerprint and requires force confirmation. `dirty_files` counts files a removal discards (`null` when unavailable — not `0`); `commit_status` is `unmerged`, `in_sync`, `merged`, or `unknown`; `removal_safety` is `safe`, `requires_force`, or `unknown`. Unknown never authorizes removal. `cleanup_decision` can include a temporary `archive-refused` reason and detail from the scheduler; it is not a saved Keep. HTTP twin: `GET /worktrees/lifecycle`. |
 | `list_base_ref_options` | `repo_path` | `Vec<String>` | List valid base refs for worktree creation |
 | `run_setup_script` | `script, cwd` | `JSON` | Run a setup script through `sh -c` / `cmd /C` in `cwd`; returns exit code and captured output |
 | `generate_clone_branch_name_cmd` | `base_name, existing_names` | `String` | Generate hybrid branch name for clone worktree |
@@ -280,8 +290,6 @@ reached is an error carrying ego's own sentence, never an empty result.
 
 | Command | Args | Returns | Description |
 |---------|------|---------|-------------|
-| `load_app_config` | -- | `AppConfig` | Load app settings |
-| `save_app_config` | `base, config` | `()` | Save app settings |
 | `load_notification_config` | -- | `NotificationConfig` | Load notifications |
 | `save_notification_config` | `base, config` | `()` | Save notifications |
 | `show_native_notification` | `title, body, target` | `()` | macOS desktop-only alert that retains the Notification Center click and emits `native-notification-click` for a terminal or Progress target; browser/remote clients cannot call it |
@@ -294,7 +302,7 @@ reached is an error carrying ego's own sentence, never an empty result.
 | `load_repo_defaults` | -- | `RepoDefaultsConfig` | Load repo defaults |
 | `save_repo_defaults` | `base, config` | `()` | Save repo defaults |
 | `load_repositories` | -- | `JSON` | Load saved repositories |
-| `save_repositories` | `config` (`mutationVersion: 1` keyed delta) | `()` | Apply repository/group/order/active-selection changes to the latest locked document; same-record conflicts are returned to the caller |
+| `save_repositories` | `config` (`mutationVersion: 1` keyed delta) | `{ generation: number \| null }` (settings generation the write was announced under; `null` when nothing changed) | Apply repository/group/order/active-selection changes to the latest locked document; same-record conflicts are returned to the caller |
 | `list_stale_temp_repository_candidates` | -- | `StaleTempCandidate[]` (`{path, displayName}`) | Read-only preview of rows classified as stale-temp ghosts (#763-d219); never mutates |
 | `repair_stale_temp_repositories` | `paths` (`string[]`) | `StaleTempRepairSummary` (`{removed, backupPath}`) | Re-validates every path against the classifier on the current on-disk document, refusing the whole request if any no longer matches, then removes the validated rows in one transactional write after backing up the pre-repair document |
 | `load_prompt_library` | -- | `PromptLibraryConfig` | Load prompts |
@@ -304,9 +312,11 @@ reached is an error carrying ego's own sentence, never an empty result.
 | `save_note_image` | `note_id, data_base64, extension` | `String` (absolute path) | Decode base64 image, validate ≤10 MB, write to `config_dir()/note-images/<note_id>/<timestamp>.<ext>` |
 | `delete_note_assets` | `note_id` | `()` | Remove `note-images/<note_id>/` directory recursively (no-op if missing) |
 | `get_note_images_dir` | -- | `String` | Return `config_dir()/note-images/` absolute path |
+| `get_scratchpad_path` | -- | `String` | Return `config_dir()/scratchpad.md` absolute path; creates the file empty when missing, never truncates it |
 | `load_keybindings` | -- | `JSON` | Load keybinding overrides |
 | `save_keybindings` | `base, config` | `()` | Save typed action/key overrides; reject invalid records before persistence |
 | `load_agents_config` | -- | `AgentsConfig` | Load per-agent run configs, including optional model defaults, and `prevent_alt_screen` overrides |
+| `list_agent_run_configs` | -- | `AgentRunConfigSummary[]` | List saved profiles through the same five-field response as `GET /agent/run-configs` |
 | `save_agents_config` | `base, config` | `()` | Save per-agent run configs, including optional model defaults, and `prevent_alt_screen` overrides |
 | `get_agent_native_status_signals` | `agent_type` | `bool` | Read effective Claude/Codex launch-scoped status setting; false on native Windows without the bundled `tuic.exe` |
 | `set_agent_native_status_signals` | `agent_type`, `enabled` | `()` | Change launch-scoped status injection for future sessions; native Windows without the bundled `tuic.exe` rejects without writes |
@@ -485,6 +495,12 @@ The live registry exposes status via SSE events (`upstream_status_changed`). Val
 | `execute_headless_prompt` | `command: String, args: Vec<String>, stdin_content: Option<String>, timeout_ms: u64, repo_path: String, env: Option<HashMap<String,String>>` | `Result<String, String>` | Spawn a one-shot agent process in argv form (no shell — metacharacters in args are literal). Prompt content piped via stdin. Timeout capped at 5 minutes |
 | `execute_shell_script` | `script_content: String, timeout_ms: u64, repo_path: String` | `Result<String, String>` | Execute shell script content directly via platform shell (sh/cmd). No agent involved — runs the content as-is. Captures stdout. Timeout capped at 60 seconds |
 
+## Provider Gateway (`provider_gateway/stats.rs`)
+
+| Command | Args | Returns | Description |
+|---------|------|---------|-------------|
+| `provider_gateway_stats` | `reset` | `{ counters, recent, buckets, reset }` | Per-caller provider traffic and per-bucket quota state; `reset` starts a new window and keeps bucket state. HTTP: `GET /diagnostics/provider-gateway[?reset=true]` |
+
 ## Claude Usage (`claude_usage.rs`)
 
 | Command | Args | Returns | Description |
@@ -496,7 +512,7 @@ The live registry exposes status via SSE events (`upstream_status_changed`). Val
 | `get_codex_usage_api` | -- | `CodexUsageApiResponse` | Read quota through the shared Codex credential owner |
 | `get_codex_usage_stats` | -- | `CodexStatsResponse` | Fetch daily token history and supported lifetime stats through the Codex App Server |
 | `get_grok_usage_api` | -- | `GrokUsageApiResponse` | Fetch billing-period usage through Grok Build's `_x.ai/billing` ACP extension |
-| `set_terminal_theme_colors` | `foreground: [u8;3]`, `background: [u8;3]`, `cursor: [u8;3]` | `()` | Publish the resolved terminal theme so the emulator can answer OSC 10/11/12 colour queries |
+| `set_terminal_theme_colors` | `foreground: [u8;3]`, `background: [u8;3]`, `cursor: [u8;3]` | `()` | Publish the resolved terminal theme so the emulator can answer OSC 10/11/12 colour queries (OSC 4 queries for indexes 0-15 are answered from `set_ansi_colors`) |
 
 `scope` values: `"all"` (all projects) or a specific project slug. `days` defaults to 7.
 
@@ -568,11 +584,12 @@ are unaffected (they build `NSAlert`) and stay as they are.
 | `get_home_directory` | — | `String` | Return this machine's home directory for local or remote browsing |
 | `fs_read_file` | `path` | `String` | Read file contents |
 | `write_file` | `path, content` | `()` | Write file |
-| `markdown_review_changed_lines` | `path, baseline?, expected` | `String?` | Current-file changed line ranges from a saved editor baseline; null for missing, unchanged or stale snapshots |
+| `markdown_review_changed_lines` | `path, baseline?, expected` | `{ ranges, lines? }?` | Current-file changed line ranges from a saved editor baseline, plus the current text of those lines when the change removes no line and stays within 20 lines and 1500 bytes; null for missing, unchanged or stale snapshots |
 | `write_file_if_unchanged` | `repo_path, file, expected, content` | `bool` | Write only when the file still equals `expected`; `false` = changed on disk, nothing written (mobile Markdown review) |
+| `create_file` | `repo_path, file` | `()` | Create an empty file; fails when the path already exists |
 | `create_directory` | `path` | `()` | Create directory |
 | `delete_path` | `path` | `()` | Delete file, directory, or symbolic link; links are removed without following their targets |
-| `rename_path` | `src, dest` | `()` | Rename/move path |
+| `rename_path` | `src, dest` | `()` | Rename/move path; refuses an existing destination (case-only rename allowed). Same for `copy_path`, `copy_path_abs`, `move_path_abs` |
 | `copy_path` | `src, dest` | `()` | Copy file or directory |
 | `copy_path_abs` | `from, to` | `()` | Copy a file by absolute paths (cross-repo paste). Rejects directories. |
 | `move_path_abs` | `from, to` | `()` | Move a file by absolute paths (cross-repo cut+paste); copy+remove fallback across filesystems. |
@@ -702,8 +719,8 @@ empty result.
 
 | Command | Args | Returns | Description |
 |---------|------|---------|-------------|
-| `load_config` | -- | `AppConfig` | Alias for load_app_config |
-| `save_config` | `base, config` | `()` | Alias for save_app_config |
+| `load_config` | -- | `AppConfig` | Load app settings |
+| `save_config` | `base, config` | `()` | Save app settings |
 | `hash_password` | `password` | `String` | Bcrypt hash |
 | `list_markdown_files` | `path` | `Vec<MarkdownFileEntry>` | List .md files in dir |
 | `read_file` | `path, file` | `String` | Read file contents |
@@ -713,7 +730,7 @@ empty result.
 | `suspended_session_action` | `request` | JSON | Rust-owned durable suspend/resume, metadata sync, list, forget and verified resume resolution. HTTP: `POST /sessions/suspended`; actions and shapes documented in HTTP API |
 | `mcp_confirm_response` | `request_id, confirmed` | `()` | Answer a pending `ui(action=confirm)`. HTTP: `POST /mcp/confirm-response`. Every client is shown the same request and the first answer wins, so an unknown or already-answered id is a no-op, not an error |
 | `get_connect_url` | `ip` | `String` | Build QR connect URL server-side (token stays in backend) |
-| `check_update_channel` | `channel` | `UpdateCheckResult` | Check beta/nightly channel for updates (hardcoded URLs, SSRF-safe) |
+| `check_update_channel` | `channel` | `UpdateCheckResult` | Check beta/nightly channel for updates (hardcoded URLs, SSRF-safe); `available` is false when the feed has no signed entry for this platform |
 | `clear_caches` | -- | `()` | Clear in-memory caches |
 | `get_local_ip` | -- | `Option<String>` | Get primary local IP |
 | `get_local_ips` | -- | `Vec<LocalIpEntry>` | List local addresses in shared pairing/phone-entry preference order: active Tailscale HTTPS, LAN, HTTP-only Tailscale, then other networks |
@@ -777,19 +794,19 @@ can choose what the host runs.
 | `acp_session_delete` | `connectionId, sessionId` | `()` | `session/delete` — the session is gone for good |
 | `acp_session_close` | `connectionId, sessionId` | `()` | Detach without deleting |
 | `acp_session_set_viewed_repo` | `connectionId, sessionId, viewedRepo?` | `()` | Update or clear the attached chat's effective repository hint for spoken prompts; no prompt is submitted and cwd is unchanged |
-| `acp_session_prompt` | `connectionId, sessionId, prompt, viewedRepo?` | `AcpTurnId` | Start a turn or accept it into the server-owned FIFO when one is running. `viewedRepo` is sent as `_meta.tuicommander/viewedRepo`, a hint for that turn only |
+| `acp_session_prompt` | `connectionId, sessionId, prompt, viewedRepo?, idempotencyKey?, suggestion?, steerTurnId?` | `AcpTurnId` | Start a turn or accept it into the server-owned FIFO when one is running. With `steerTurnId`, cancel only that running turn and submit one replacement after cancelled settlement. `viewedRepo` is sent as `_meta.tuicommander/viewedRepo`, a hint for that turn only |
 | `acp_message_action` | `connectionId, sessionId, request: { messageId, text, action }` | `{ turnId, reactions }` | Send a conversational reaction addition/removal or comment about an exact native message through the original prompt queue. Not evaluation or authorization; offline refusal leaves marks unchanged |
 | `acp_message_reactions` | `sessionId` | `Record<string, string[]>` | Read backend-persisted accepted marks keyed by native message ID; browser parity: `GET /acp/chat/:sessionId/reactions` |
 | `acp_session_cancel` | `connectionId, sessionId` | `()` | Cancel the running turn |
-| `acp_queued_prompt_cancel` | `connectionId, sessionId, turnId` | `()` | Remove one queued prompt before it reaches ego |
-| `acp_queued_prompt_recall` | `connectionId, sessionId, turnId` | `string` | Atomically withdraw a queued text-only prompt and return its full text; refuse missing, dispatched, steering-in-flight, or attachment-bearing prompts without removing them |
+| `acp_tool_call_cancel` | `connectionId, sessionId, toolCallId` | `()` | ACP v2 `tool_call/cancel`: stop one tool call that advertised `capabilities.cancel`; the turn goes on and the agent reports the final status |
 | `acp_session_set_config_option` | `connectionId, sessionId, configId, value` | `Vec<SessionConfigOption>` | Set one option; the agent returns the whole resulting set |
-| `acp_turn_pause` | `connectionId, sessionId, requestId` | `EgoHoldResponse` | `_ego/pause`. `state` may be `pending` — the hold has not landed yet |
-| `acp_turn_resume` | `connectionId, sessionId, requestId` | `EgoHoldResponse` | `_ego/resume` |
-| `acp_session_compact` | `connectionId, sessionId, requestId` | `EgoCompactResponse` | `_ego/compact`. A `durability_uncertain` publication is never retry-safe |
+| `acp_turn_pause` | `connectionId, sessionId, requestId` | `EgoHoldResponse` | `_it.straus.ego/pause`. `state` may be `pending` — the hold has not landed yet |
+| `acp_turn_retry_provider` | `connectionId, sessionId` | `EgoRetryResponse` | Wake the current provider wait without a new prompt. |
+| `acp_turn_resume` | `connectionId, sessionId, requestId` | `EgoHoldResponse` | `_it.straus.ego/resume` |
+| `acp_session_compact` | `connectionId, sessionId, requestId` | `EgoCompactResponse` | `_it.straus.ego/compact`. A `durability_uncertain` publication is never retry-safe |
 | `acp_pending_interactions` | `connectionId` | `Vec<AcpPendingInteraction>` | Questions the agent is waiting on, for a client that was not listening when they were asked |
-| `acp_respond_permission` | `connectionId, requestId, outcome` | `AcpInteractionSettlement` | Answer a `session/request_permission` |
-| `acp_respond_elicitation` | `connectionId, requestId, action` | `AcpInteractionSettlement` | Answer a `session/create_elicitation` |
+| `acp_respond_permission` | `connectionId, requestId, outcome, source?` | `AcpInteractionSettlement` | Answer a `session/request_permission` |
+| `acp_respond_elicitation` | `connectionId, requestId, action, source?` | `AcpInteractionSettlement` | Answer a `session/create_elicitation` |
 | `acp_one_shot_prepare` | — | `String` | Reserve a single-use owned cancellation handle; unused handles expire after 301s |
 | `acp_one_shot_cancel` | `requestId` | `bool` | Cancel only the reserved/active one-shot handle; false means it already settled, expired or was cancelled |
 | `story_generate_draft` | `project, request, requestId` | `StoryDraft` | Consume a prepared handle, run the existing isolated one-shot and validate an unsaved draft; never persists |
@@ -823,7 +840,7 @@ Four rules hold this surface down:
   contain `"` or `\` — the last two would break out of ego's TOML string.
 - A failure carries what ego printed.
 
-`ego_providers` and `ego_set_default_model` return an optional `EgoProviders.diagnostic` alongside usable model data when the health check fails. Doctor exit 1 does not reject the whole response; IPC and HTTP use the same projection.
+`ego_providers` and `ego_set_default_model` return an optional `EgoProviders.diagnostic` alongside usable model data when the health check fails. Doctor exit 1 does not reject the whole response. If the full model catalogue cannot resolve multiple accounts, the host retries with the configured default model’s provider; the diagnostic identifies the limited result. IPC and HTTP use the same projection.
 
 | Command | Args | Returns | Description |
 |---------|------|---------|-------------|
@@ -922,6 +939,8 @@ and application error messages match HTTP. See the HTTP Automations action table
 for every field and reply. Blocking storage/schedule work runs off the main
 thread. Run Now executes only on the addressed backend; Once and cron definitions both run.
 
+List rows include up to two `upcoming_run_ms` timestamps and a compact `last_run` receipt, with the same shape as HTTP.
+
 `automation_action` also accepts `{input:{action:"run",id:"<run id>"}}` to fetch a canonical saved run for notification navigation. Native automation click targets are `{kind:"automation",id:"<run id>"}` on macOS.
 Design Mode v2: `start_design_mode(sessionId, browser?: "edge" | "chrome", url?: string)` opens the dedicated browser profile and installs its native host. HTTP `POST /design-mode/start` accepts the identical camelCase body. Stop/status and the terminal badge retain their existing shapes. The browser opens on the backend host.
 
@@ -934,11 +953,19 @@ the prepared launch prompt, counting escaped stdout bytes before framing/marker.
 
 ### PR line review commands
 
-- `get_pr_line_threads(repoPath, prNumber, after?)`: `{headSha, threads, hasNextPage, endCursor}`. Threads retain GitHub `line`, `originalLine`, `diffSide`, `isOutdated`, `isResolved`, and `comments` connection; every comment author carries `bot` (from the GraphQL actor type), and each thread carries a nullable `finding` parsed from its first comment by `tuic_git::review_bots` (`tool`, `title`, `severity`, `severityLabel`, `category`, `suggestion`, `agentPrompt`, `addressedIn`, `externalId`; untrusted text).
+- `get_pr_line_threads(repoPath, prNumber, after?)`: `{headSha, threads, hasNextPage, endCursor}`. Threads retain GitHub `line`, `startLine`, `originalLine`, `diffSide`, `diffHunk` (hunk of the first comment, ending at the commented line; null without one), `isOutdated`, `isResolved`, and `comments` connection; every comment author carries `bot` (from the GraphQL actor type), and each thread carries a nullable `finding` parsed from its first comment by `tuic_git::review_bots` (`tool`, `title`, `severity`, `severityLabel`, `category`, `suggestion`, `agentPrompt`, `addressedIn`, `externalId`; untrusted text).
 - `get_pr_open_threads(repoPath, prNumber)`: the `{pr_open_threads}` smart-prompt variable. A string: a preface, then a fenced untrusted block with one line per unresolved, non-outdated thread (`- path:line · tool · severity · title · url`, most severe first, at most 30 plus `+N more open threads not listed`). Each value is flattened to one line without control characters, and the fence is longer than any backtick run in the data.
 - `get_pr_thread_comments(repoPath, threadId, after?)`: GitHub comments connection.
 - `set_pr_thread_resolved(repoPath, threadId, resolved)`: confirmed thread.
 - `reply_pr_thread(repoPath, threadId, body)`: posted comment.
+- `apply_review_suggestion(edit)`: writes a review suggestion to `edit.root/edit.path`, lines `startLine..=endLine`, only when those lines still equal `edit.expected` or, without it, the new-side lines of `edit.diffHunk`; otherwise refuses with the reason and leaves the file unchanged. Paths that leave the checkout are refused. Returns `{path, startLine, endLine, previous, applied}`; undo is the same call with `expected: applied` and `replacement: previous.join("\n")`.
+- `pr_conversation_view(comments)`: parses top-level PR comments (`{id, login, bot, body, createdAt, url}`) into `{bots, commands, addressed, replies}`: the commands bots advertise in their own comments (inline code starting with `@<bot>` or `/word`), the comments that addressed a bot, and each bot reply linked to the command it answers (`matched: quote|order`, `asks`). Parsing only; nothing runs.
+- `toggle_pr_comment_checkbox(toggle)`: flips one task checkbox (`[ ]`↔`[x]`, line `toggle.line`, 0-based) in a top-level PR comment through the provider gateway. Re-reads the comment and refuses when its body differs from `toggle.expectedBody` or GitHub reports `viewerCanUpdate: false`. Returns the written body.
+- `pr_thread_agent_prompt(thread)`: one thread (`get_pr_line_threads` shape) as fenced, untrusted prompt text: thread line, suggestion, tool prompt and replies.
+- `visit_work_item(itemUrl, commentCount)`: records a visit of an issue or PR panel and returns `{count, sinceMs}`, the comments added since the previous visit and its time (`0`, `null` on a first visit). Stored in `work_item_visits` of `tuic.sqlite3`.
+- `timeline_list(query?)`: the bell timeline, `{events, pendingErrors}` with newest entries first. `query` is `{repoPath?, category?, query?, limit?, badgeOnly?}` (`category` is `agents`, `workflows`, `git`, `plugins` or `system`; default limit 200, max 500). Each event is `{id, tsMs, category, kind, title, text, detail?, repoPath?, link?: {kind, target}, run?: {done, total, step}, runId?}`. Merges `timeline_events` with blocked/delegated progress entries and the workflow run summaries, so a running run carries live step progress. Worker rows are attributed by durable launch session, and worker done reports appear without waiting for cycle completion. `pendingErrors` is the global unacknowledged `system-error` count for the backend; `badgeOnly` returns it with an empty `events` array. HTTP: `POST /timeline/list`.
+- `timeline_acknowledge(id)`: clears one system error badge without removing its row. Repeating the operation is harmless. HTTP: `POST /timeline/acknowledge`.
+- `timeline_record(event)`: records a history row a client observed (plugin messages, worktree and git notices, retained toasts): `{category, kind, title, text, detail?, repoPath?, link?, dedupKey?}`; returns the row id. `dedupKey` is derived from the event, never the clock or the client, so every client that sees it leaves one row (insert-or-ignore on a unique index); a repeat returns the existing id. Agent completions and PR transitions are recorded by the backend, never by a client: completions with the completion receipt (the agent's latest `done` text of the cycle), PR rows where the poller detects the transition. HTTP: `POST /timeline/record`.
 - `submit_pr_draft_review(repoPath, prNumber, draft)`: posted review. Draft `{headSha, body, event, comments}` accepts COMMENT, APPROVE, REQUEST_CHANGES; request changes needs a body. Inline comments retain path/line/side/body.
 
 ### PR action commands
@@ -1032,6 +1059,8 @@ See the HTTP reference for action arguments and typed error prefixes.
 ## Shared settings action (#1787-4778)
 
 `settings_action(request: JSON) -> JSON` uses the same Rust-generated envelope as POST `/settings/action` and MCP settings. Native caller authority is host-issued, never deserialized from the request. Typed owner workflows use the same envelope and explicit machine target. Owner transactions remain inventory-gated.
+
+A revision-checked `patch` to the machine `agents` store can `create` the first record at `/agents/<known-agent>/run_configs`. The host initializes missing agent settings in the same transaction; unknown agent types are not initialized.
 
 Gated HTTP and IPC edits return `confirmation_required` with `proposalId` and do not write.
 Confirmation applies only when a change adds authority: enabling or widening a listener, loosening authentication, replacing TLS material or weakening TLS, enabling the relay or changing its destination, adding or replacing an executable, launcher argument or stdio upstream command, and adding a tunnel forward or auto-connect. Narrowing, disabling, lowering a timeout and no-op edits apply directly. The owner's own Settings window (the native `settings_action` command) applies every edit directly; HTTP, MCP and other native callers get the proposal flow. No request field can claim owner-window intent.
@@ -1135,7 +1164,9 @@ Unavailable detached registrations are excluded from automatic orphan cleanup in
 
 ## Archive retention cleanup
 
-`sweep_archive_retention(repo_path)` returns `{ deleted: string[], kept: string[] }`. The host resolves the configured days; callers cannot supply a deletion threshold. Used by repository refresh. Named kept entries include their reason. It preserves archive refs and uses non-force Git removal. HTTP twin: `POST /worktrees/archive-retention`.
+Archive retention runs only on the backend cleanup clock; it has no IPC command or HTTP route. The host resolves the configured days, names each kept entry with its reason, preserves archive refs and uses non-force Git removal. Ignored files do not keep an archive.
+
+`list_archived_worktrees(repo_path)` returns every checkout under `__archived/` as `{ path, name, branch, size_bytes, status, changed_entries, ignored_entries, non_build_ignored, non_build_ignored_entries, cow_clone_ignored, cow_clone_ignored_entries, identical_to_main_ignored, identical_to_main_ignored_entries, blocked }` (`non_build_ignored` names up to 20 ignored paths outside `target`, `node_modules`, `dist`, `build` and `.tmp` directories that hold data of their own; `cow_clone_ignored` names up to 20 such paths that are unmodified copy-on-write clones and share every block; `identical_to_main_ignored` names up to 20 such paths that own their blocks but are byte for byte the same path in the main checkout); `status` holds up to 20 `git status --porcelain --ignored=matching` lines and `blocked` names why removal would refuse (or is null). `remove_archived_worktrees(repo_path, paths)` rechecks and removes each confirmed path without force, keeping branches and archive refs, and returns `{ removed: string[], failed: [{ path, error }] }`. HTTP twins: `GET /worktrees/archived?repoPath=`, `POST /worktrees/archived/remove`.
 
 ### Unrelated branch integration status
 
@@ -1158,7 +1189,7 @@ Managed agent inventories expose the same `stalled` flag across transports. [Sil
 
 ### Waiting items and agent health
 
-`boss_attention() -> { items, health, warnings }` reads the items that wait on the user (manual checks, unanswered workflow questions and unread reports with their typed report reference) and agent health. The HTTP twin is `GET /agents/attention`; both offload the shared read-only Rust projection to `spawn_blocking`. `boss-attention-changed` carries `{}` and invalidates the projection on desktop and SSE. No answer, report acknowledgement or digest-link parsing is performed.
+`boss_attention() -> { items, health, warnings, fabbrica }` reads the shared waiting-item and agent-health projection. Manual checks from another host carry an owner-qualified ID and a `connectionId` for routing to its story. Its HTTP twin is `GET /agents/attention`. `boss-attention-changed` invalidates the projection on desktop and SSE.
 
 ### Native update installation
 
@@ -1168,6 +1199,16 @@ compatible `Started`, `Progress`, and `Finished` download events. The command
 returns the complete installation error chain, checks macOS extraction space,
 and leaves relaunch policy to the existing frontend. It has no HTTP mapping:
 remote clients do not own native updater resources or permission to replace the host.
+
+The neutral `resolve_mutation` action reconciles a stopped uncertain mutation in an
+ended run. Supply `run_id`, `command_id`, `expected_sequence`, exact effect `key`
+and bounded reconciliation `evidence`. It uses the existing effect
+answer authority, preserves the original uncertainty and procedure, records the
+operator disposition with its backend stop proof, releases that effect's resources
+and wakes waiting runs. A stopped observation or the installed script host's
+original-process proof is required; operator evidence alone cannot release a claim.
+Inspect conflicts through the retained `resource_wait` event and snapshot field
+(`resource`, `owner_run`, `owner_effect`). See [the effect ledger](../backend/workflows.md#neutral-asynchronous-effects-and-approvals-005).
 
 ### Scheduled neutral bindings
 
@@ -1187,9 +1228,11 @@ See [trigger admission](../backend/workflow-trigger-admission.md#scheduled-neutr
 
 | Command | Parameters | Result | Description |
 |---|---|---|---|
-| `get_provider_quotas` | none | `QuotaView[]` | Return current views without a network read. |
+| `get_provider_quotas` | none | `QuotaView[]` | Return current views, including host-default CLI accounts and named ego accounts observed by the scheduler, without a network read. |
 | `get_session_quota_binding` | `sessionId` | `SubscriptionKey \| null` | Return the key bound to the session. |
 | `refresh_provider_quota` | `key` | `Result<QuotaView, string>` | Request a refresh, limited to once per minute per key and subject to registry backoff and authentication policy. |
+
+Quota views include `retry_warning` (boolean), a display-only signal set from the third consecutive transient quota-read failure, even if a retained snapshot is still fresh. Skipped reads and client events do not count. Success or a newer passive quota resets it. Authentication and contract errors remain immediate; cooldowns are unchanged.
 
 `provider-quota-changed` delivers the changed `QuotaView` on both Tauri and `/events`. A `SubscriptionKey` can include an optional `profile`. An unsupported named profile is unavailable; it does not use the default profile.
 
@@ -1199,3 +1242,28 @@ has a separate timestamp, so passive Codex window updates retain credits,
 allowed/reached flags and model availability from the last active read. Claude
 retains extra usage and local plan metadata. Codex statistics use only the
 separate App Server `account/usage/read` method, not another quota request.
+
+`open_story_count` uses the existing story action envelope and returns
+`{type:"open_story_count",value:{project,backend,generation,openCount}}`. It counts
+open, non-archived stories across all non-archived plans through the selected
+backend project projection. It returns no story content; unavailable or changed
+backends fail without native or filesystem fallback.
+
+Native verification receipts returned by `workflow_neutral_action` include optional
+`diagnostics: {stdout, stderr, stdoutTruncated, stderrTruncated}`. The bounded,
+redacted output comes from the original check and stays bound to its commit/tree.
+HTTP returns the same receipt. See [check diagnostics and retention](../backend/workflows.md#native-correction-observations).
+
+`workflow_neutral_action` also accepts `save_script` to capture an immutable script activity from text or a repository file; see the [shared action contract](../backend/workflows.md#register-a-script-source).
+
+`workflow_neutral_action` accepts `list_runs {}` for project run discovery and
+returns `runs`; `inspect` also returns a `progress` projection with the retained
+graph, node states and pending approvals. The HTTP equivalent remains
+`POST /workflows/neutral/action?path=<project>` with the unchanged action body.
+
+### Backend cleanup policy commands
+
+- `workspace_cleanup_keep(repo_path, workspace_id, kept?) -> boolean`: read a shared checkout Keep lease; `kept: true` records a fingerprint-bound 24-hour Keep, and `false` resets it. A write can fail if the checkout moved or a competing worktree operation is in progress. HTTP: `POST /worktrees/cleanup-keep` with the same camelCase arguments.
+- `post_merge_cleanup(request) -> StepReport[]`: `request` has `repoPath`, `workspaceId`, `branchName`, `baseBranch`, `steps` (`worktree`, `switch`, `pull`, `delete-local`, `delete-remote`), `keepWorktree`, `isCrossRepository`, `worktreeAction?`, `worktreeDirty`, `worktreeFingerprint?`, and `unstash`. Dirty worktree confirmation requires the inspected fingerprint. Reports contain `{ id, error: string | null, note: string | null }`; execution stops after the first error. HTTP: `POST /worktrees/post-merge-cleanup` uses the request object directly as its body.
+
+Repository structure includes `cleanup_keeps` and, when present, temporary `archive_refusals`, keyed by workspace id. Lifecycle preflight includes `cleanup_decision: { eligible, reason, detail }`; clients display this verdict rather than deriving cleanup eligibility. `delete_local_branch` accepts `automatic?: boolean`; automatic calls recheck the backend Keep immediately before deletion. Manual removal remains a separate explicit action.

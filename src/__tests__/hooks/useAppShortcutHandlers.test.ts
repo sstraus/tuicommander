@@ -23,6 +23,7 @@ const { mockDialogs, mockInvoke, mockNavigate, mockStores } = vi.hoisted(() => (
 		},
 		prompts: { getAllPrompts: vi.fn(), markAsUsed: vi.fn(), toggleDrawer: vi.fn() },
 		repositories: {
+			getRepoPathForTerminal: vi.fn(() => null),
 			state: { activeRepoPath: "/repo" as string | null, repositories: { "/repo": { activeBranch: "main" } } },
 		},
 		terminals: {
@@ -56,7 +57,13 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ open: mockDialogs.open, save: mock
 vi.mock("../../invoke", () => ({ invoke: mockInvoke }));
 vi.mock("../../keybindingDefaults", () => ({ normalizeCombo: (value: string) => value.toLowerCase() }));
 vi.mock("../../panelRouter", () => ({ detachPanel: vi.fn(), togglePanel: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { error: vi.fn(), warn: vi.fn() } }));
+
+vi.mock("../../stores/agentsSection", () => ({
+	agentsSection: {
+		overview: () => ({ needsYou: [{ type: "agent", row: { agent: { id: "term-2" } } }] }),
+		reveal: vi.fn(),
+	},
+}));
 vi.mock("../../stores/branchSwitcher", () => ({ branchSwitcherStore: { toggle: vi.fn() } }));
 vi.mock("../../stores/commandPalette", () => ({ commandPaletteStore: { toggle: vi.fn() } }));
 vi.mock("../../stores/diffTabs", () => ({ diffTabsStore: mockStores.diff }));

@@ -10,6 +10,7 @@ members = [
     "crates/tuic-dictation",
     "crates/tuic-bridge",
     "crates/tuic-cli",
+    "crates/tuic-gateway",
     "patches/alacritty_terminal",
     "patches/bm25",
     "patches/vte",
@@ -17,7 +18,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "2.1.2"
+version = "2.1.5"
 
 [package]
 name = "tuicommander"
@@ -186,7 +187,7 @@ test = false
 bench = false
 
 [build-dependencies]
-tauri-build = { version = "2", features = [], optional = true }
+tauri-build = { version = "2.8", features = [], optional = true }
 cc = "1"
 serde_json = "1"
 
@@ -196,14 +197,21 @@ tuic-ansi = { path = "crates/tuic-ansi" }
 tuic-core = { path = "crates/tuic-core" }
 tuic-ipc = { path = "crates/tuic-ipc" }
 tuic-git = { path = "crates/tuic-git" }
+tuic-gateway = { path = "crates/tuic-gateway" }
 tuic-dictation = { path = "crates/tuic-dictation", optional = true }
-agent-client-protocol = { version = "=2.0.0", features = [
-    "unstable_elicitation",
+agent-client-protocol = { version = "=5.6.1", features = [
+    "process",
     "unstable_end_turn_token_usage",
     "unstable_mcp_over_acp",
+    "unstable_protocol_v2",
     "unstable_session_fork",
 ] }
-tauri = { version = "2", features = ["protocol-asset", "tray-icon", "image-png"], optional = true }
+# Tauri 2.13 (wry 0.58, tao 0.38) is on gtk-rs 0.19. `drag` is vendored in
+# patches/drag because upstream 2.1.1 still needs gtk 0.18 and Cargo allows one
+# package with `links = "gtk-3"`. The npm `@tauri-apps/api` and `@tauri-apps/cli`
+# ranges stay on the same minor (`~2.13`): the CLI refuses a build when the crate
+# and npm minor versions differ.
+tauri = { version = "2.13", features = ["protocol-asset", "tray-icon", "image-png"], optional = true }
 tauri-plugin-opener = { version = "2", optional = true }
 # `rc` (Serialize for Arc<T>) is required by AppEvent::PtyParsed, which carries its
 # payload behind an Arc so the three broadcast lanes share it instead of deep-cloning
@@ -241,13 +249,13 @@ ring = "0.17"
 # Noise PSK handshake for the relay tunnel (story 2085): reviewed library, no home-made protocol.
 snow = { version = "0.10", default-features = false, features = ["ring-accelerated", "use-curve25519", "use-getrandom", "use-chacha20poly1305", "use-sha2"] }
 dirs = "7"
-tauri-plugin-dialog = { version = "2.7", optional = true }
-# Keep the Rust/npm notification pair on the same 2.7 release line.
-tauri-plugin-notification = { version = "~2.7.0", optional = true }
+tauri-plugin-dialog = { version = "2.8", optional = true }
+# Keep the Rust/npm notification pair on the same 2.8 release line.
+tauri-plugin-notification = { version = "~2.8.0", optional = true }
 # Direct, because the file pickers must run inside OUR main-thread closure — see
 # native_dialog.rs. Version and features are copied from tauri-plugin-dialog's own
 # rfd dependency on purpose: a mismatch forks the lockfile into two rfd builds.
-rfd = { version = "0.16", default-features = false, features = [
+rfd = { version = "0.18", default-features = false, features = [
     "common-controls-v6",
 ], optional = true }
 tauri-plugin-single-instance = { version = "2", optional = true }
@@ -267,6 +275,9 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 # it directly, per frame, with a retained window (#794-832e).
 flate2 = "1.1"
 futures-util = "0.3"
+futures = "0.3"
+bytes = "1"
+http = "1"
 axum = { version = "0.8", features = ["ws"] }
 async-stream = "0.3"
 tauri-plugin-window-state = { version = "2.4.1", optional = true }
@@ -370,8 +381,10 @@ desktop = [
 # Native speech is opt-in for Cargo dev/test builds. Tauri dev/release builds
 # enable it through tauri.conf.json.
 dictation = ["desktop", "dep:tuic-dictation"]
-# Opt-in generated-command IPC tests use Tauri's mock runtime, never a desktop app.
-settings-ipc-test = ["desktop", "tauri/test"]
+# Opt-in mock-IPC tests (generated settings, MCP/HTTP parity and native dispatch
+# tests) use Tauri's mock runtime, never a desktop app. The Linux CI job enables it
+# (docs/guides/ci-native-rust.md).
+ipc-mock-test = ["desktop", "tauri/test"]
 
 # GPU dictation features. macOS always has Metal (target dep in tuic-dictation).
 # Windows and Linux releases pass --features vulkan (release.yml, nightly.yml):
@@ -388,7 +401,7 @@ tikv-jemallocator = { version = "0.7", optional = true, default-features = false
 tikv-jemalloc-ctl = { version = "0.7", optional = true, features = ["stats"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gio = { version = "0.18", optional = true }
+gio = { version = "0.22", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6", optional = true }
@@ -404,6 +417,20 @@ windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_ToolHelp
 
 [patch.crates-io]
 alacritty_terminal = { path = "patches/alacritty_terminal" }
+# 2.1.1 with its Linux backend moved from gtk-rs 0.18 to 0.19, the line Tauri 2.13
+# uses; macOS and Windows code is unchanged. Delta: patches/drag/README.md.
+# DEFERRED (2026-11-29) — temporary fork: return to crates.io drag when a release
+# depends on gtk >= 0.19; then delete src-tauri/patches/drag and this line.
+drag = { path = "patches/drag" }
+# 2.8.4 with only its rfd dependency raised from 0.17 to 0.18, the same one-line
+# change as the open upstream pull request tauri-apps/plugins-workspace#3779.
+# Every published 2.x enables the `gtk3` feature by default, and rfd 0.17 pulls
+# gtk-sys 0.18, the second `links = "gtk-3"` next to Tauri 2.13.
+# Delta: patches/tauri-plugin-dialog/README-TUIC.md.
+# DEFERRED (2026-11-29) — temporary fork: drop when tauri-plugin-dialog releases
+# rfd >= 0.18 (plugins-workspace#3779); then delete
+# src-tauri/patches/tauri-plugin-dialog and this line.
+tauri-plugin-dialog = { path = "patches/tauri-plugin-dialog" }
 # 0.7.0 unchanged except for the axum-server bump from `^0.7.1` to 0.8. Upstream
 # has not released since 2024-07 and that cap was the only thing holding
 # axum-server 0.7 in the tree, which is the sole path to unmaintained
@@ -460,6 +487,8 @@ ctor = "0.8"
 tuic-test-support = { path = "crates/tuic-test-support" }
 tuic-core = { path = "crates/tuic-core", features = ["test-support"] }
 tuic-git = { path = "crates/tuic-git", features = ["test-support"] }
+tuic-gateway = { path = "crates/tuic-gateway", features = ["test-support"] }
+tuic-terminal = { path = "crates/tuic-terminal", features = ["test-vt-log-snapshots"] }
 # `full` does not include `test-util`, and `start_paused` needs it. It used to
 # arrive transitively through a dependency of the embedded AI engine; deleting
 # that engine (#784-0aec) made the suite stop compiling, so it is declared here

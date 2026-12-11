@@ -11,8 +11,8 @@
  * via `window.__TUIC__.setPerfDebug(true)`. The choice is persisted to
  * localStorage so it survives a reload.
  *
- * Dormant cost is a single boolean read at each instrumentation entry point —
- * negligible even on per-frame hot paths.
+ * The gate reads one boolean. Work done before a caller checks it (including
+ * argument construction) is not suppressed by this flag.
  */
 
 const STORAGE_KEY = "tuic.perfDebug";

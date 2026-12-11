@@ -10,14 +10,14 @@ const { rpc, chatText } = vi.hoisted(() => ({
 	chatText: { value: "" },
 }));
 
-vi.mock("../../transport", () => ({ rpc, isTauri: () => false }));
+vi.mock("../../transport", () => ({ rpc, isTauri: () => false, subscribeEvents: vi.fn(async () => () => {}) }));
 vi.mock("../../invoke", () => ({
 	invoke: vi.fn(),
 	listen: vi.fn(async () => () => {}),
 }));
 vi.mock("../../stores/appLogger", () => ({ appLogger: { debug: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 vi.mock("../../stores/settings", () => ({
-	settingsStore: { hydrate: vi.fn(async () => {}), state: { chatMuteIntermediateText: true } },
+	settingsStore: { hydrate: vi.fn(async () => {}), state: { chatMuteIntermediateText: true, egoExecutable: "" } },
 }));
 vi.mock("../../stores/ideas", () => ({ ideasStore: { hydrate: vi.fn() } }));
 vi.mock("../../components/AIChatPanel/useAcpChat", () => ({
@@ -28,7 +28,6 @@ vi.mock("../../components/AIChatPanel/useAcpChat", () => ({
 		sessionId: () => "chat-1",
 		entries: () => [{ id: "answer", kind: "agent", text: chatText.value }],
 		busy: () => false,
-		queuedPrompts: () => [],
 		sendingPrompts: () => [],
 		retrySending: vi.fn(),
 		held: () => false,
@@ -47,8 +46,7 @@ vi.mock("../../components/AIChatPanel/useAcpChat", () => ({
 		ensureStarted: vi.fn(async () => {}),
 		send: vi.fn(),
 		cancel: vi.fn(),
-		cancelQueued: vi.fn(),
-		recallQueued: vi.fn().mockResolvedValue(null),
+
 		recover: vi.fn(),
 	}),
 }));
@@ -70,12 +68,10 @@ vi.mock("../useVersionCheck", () => ({
 }));
 vi.mock("../../components/McpConfirmHost/McpConfirmHost", () => ({ McpConfirmHost: () => <div /> }));
 
-beforeEach(async () => {
-	await Promise.all([
-		import("../screens/MobileChatScreen"),
-		import("../screens/FilesScreen"),
-		import("../mobileTheme"),
-	]);
+// Preload lazy routes outside the per-test hook timeout.
+await Promise.all([import("../screens/MobileChatScreen"), import("../screens/FilesScreen"), import("../mobileTheme")]);
+
+beforeEach(() => {
 	aiChatDraft.reset();
 	chatText.value = "";
 	rpc.mockReset().mockImplementation(async (command: string, args?: Record<string, string>) => {
@@ -94,8 +90,9 @@ beforeEach(async () => {
 	history.replaceState(null, "", "/mobile");
 });
 
-afterEach(() => {
+afterEach(async () => {
 	cleanup();
+	await vi.dynamicImportSettled();
 	history.replaceState(null, "", "/mobile");
 });
 

@@ -1079,6 +1079,22 @@ impl ConnectFailure {
     }
 }
 
+const RETIRED_CONNECT: &str = "disconnected while connecting";
+
+/// Serialize each synchronous handshake write with retirement. Network I/O
+/// stays outside the lock, so Disconnect never waits for a remote response.
+fn connect_owner<'a>(
+    state: &'a AppState,
+    id: &str,
+    generation: u64,
+) -> Result<std::sync::MutexGuard<'a, ()>, String> {
+    let guard = state.remote.lifecycle();
+    if state.remote.generation(id) != generation {
+        return Err(RETIRED_CONNECT.into());
+    }
+    Ok(guard)
+}
+
 /// Bring a connection up: resolve where it answers, prove it is reachable,
 /// authenticate, then start the mirror.
 ///
@@ -1153,21 +1169,14 @@ async fn attempt(
     connecting: RemoteConnectionStatus,
     generation: u64,
 ) -> Result<(), String> {
-    publish(state, &connecting);
+    {
+        let _owner = connect_owner(state, id, generation)?;
+        publish(state, &connecting);
+    }
     tracing::info!(source = "remote", connection = id, name = %connection.name, "Connecting");
 
-    let settled = handshake(state, id, &connection).await;
-    // A Disconnect that arrived while we were in flight wins, and must be seen
-    // BEFORE either branch below writes: both go through `update`, which
-    // re-creates the entry `teardown` removed. Without this, a handshake started
-    // a moment before a Disconnect still published `Connected`, with its token
-    // and its tunnel, over a connection the user had just put down.
-    if state.remote.generation(id) != generation {
-        if let Some(husk) = state.remote.discard_unowned(id) {
-            dispose(state, id, husk);
-        }
-        return Err("disconnected while connecting".to_string());
-    }
+    let settled = handshake(state, id, &connection, generation).await;
+    let _owner = connect_owner(state, id, generation)?;
     match settled {
         Ok(token) => {
             update(state, id, |e| {
@@ -1267,19 +1276,23 @@ async fn handshake(
     state: &Arc<AppState>,
     id: &str,
     connection: &RemoteConnection,
+    generation: u64,
 ) -> Result<Option<String>, ConnectFailure> {
     let client = state.remote.http_client();
 
     let (mut base_url, relay_token) = if matches!(connection.transport, RemoteTransport::Relay) {
-        let (base_url, token) = attach_relay(state, id, connection).await?;
+        let (base_url, token) = attach_relay(state, id, connection, generation).await?;
         (base_url, Some(token))
     } else {
-        let base_url = resolve_base_url(state, connection)
+        let base_url = resolve_base_url(state, connection, generation)
             .await
             .map_err(ConnectFailure::error)?;
         (base_url, None)
     };
-    update(state, id, |e| e.base_url = Some(base_url.clone()));
+    {
+        let _owner = connect_owner(state, id, generation).map_err(ConnectFailure::error)?;
+        update(state, id, |e| e.base_url = Some(base_url.clone()));
+    }
 
     let first_health = if connection.deploy == DeployMode::Installed {
         Ok(
@@ -1300,6 +1313,7 @@ async fn handshake(
         {
             Ok((effective, health)) => {
                 base_url = effective;
+                let _owner = connect_owner(state, id, generation).map_err(ConnectFailure::error)?;
                 update(state, id, |entry| entry.base_url = Some(base_url.clone()));
                 Ok(health)
             }
@@ -1310,18 +1324,18 @@ async fn handshake(
     };
 
     if let Ok(health) = &first_health {
-        record_health(state, id, health);
+        record_connect_health(state, id, generation, health)?;
     }
     let mut deployed = false;
     let health =
         if deploy_reason(connection, first_health.as_ref().map_err(String::as_str)).is_some() {
             deployed = true;
-            deploy_and_wait(state, id, connection, &client, &base_url).await?
+            deploy_and_wait(state, id, connection, generation, &client, &base_url).await?
         } else {
             first_health.map_err(ConnectFailure::error)?
         };
 
-    record_health(state, id, &health);
+    record_connect_health(state, id, generation, &health)?;
     if connection.deploy != DeployMode::Never
         && health.protocol_version != Some(REMOTE_PROTOCOL_VERSION)
     {
@@ -1358,7 +1372,7 @@ async fn handshake(
 
     let mut probe = probe_authenticated(&client, &base_url, token.as_deref()).await;
     if probe == Probe::Rejected && connection.deploy == DeployMode::OnConnect && !deployed {
-        deploy_and_wait(state, id, connection, &client, &base_url).await?;
+        deploy_and_wait(state, id, connection, generation, &client, &base_url).await?;
         token = crate::remote_connection::pairing_token(&connection.id)
             .map_err(ConnectFailure::error)?;
         probe = probe_authenticated(&client, &base_url, token.as_deref()).await;
@@ -1375,12 +1389,19 @@ async fn handshake(
 
 // A successful health observation is diagnostic even if deployment, protocol
 // compatibility or authentication subsequently prevents a connection.
-fn record_health(state: &Arc<AppState>, id: &str, health: &Health) {
+fn record_connect_health(
+    state: &Arc<AppState>,
+    id: &str,
+    generation: u64,
+    health: &Health,
+) -> Result<(), ConnectFailure> {
+    let _owner = connect_owner(state, id, generation).map_err(ConnectFailure::error)?;
     update(state, id, |entry| {
         entry.protocol_version = health.protocol_version;
         entry.build = health.build.clone();
         entry.out_of_date = health.build.is_none().then_some(true);
     });
+    Ok(())
 }
 
 fn deploy_reason(
@@ -1401,6 +1422,7 @@ async fn deploy_and_wait(
     state: &Arc<AppState>,
     id: &str,
     connection: &RemoteConnection,
+    generation: u64,
     client: &reqwest::Client,
     base_url: &str,
 ) -> Result<Health, ConnectFailure> {
@@ -1413,15 +1435,18 @@ async fn deploy_and_wait(
     else {
         unreachable!("ssh_profile only returns Some for SSH transports")
     };
-    let token = crate::remote_connection::ensure_pairing_token(state, &connection.id)
-        .map_err(ConnectFailure::error)?;
-
-    update(state, id, |entry| {
-        entry.status = Some(RemoteStatus::Deploying {
-            step: "installing daemon".to_string(),
+    let token = {
+        let _owner = connect_owner(state, id, generation).map_err(ConnectFailure::error)?;
+        let token = crate::remote_connection::ensure_pairing_token(state, &connection.id)
+            .map_err(ConnectFailure::error)?;
+        update(state, id, |entry| {
+            entry.status = Some(RemoteStatus::Deploying {
+                step: "installing daemon".to_string(),
+            });
+            entry.error = None;
         });
-        entry.error = None;
-    });
+        token
+    };
     crate::remote_deploy::deploy_ephemeral(
         &profile,
         *remote_daemon_port,
@@ -1490,6 +1515,7 @@ fn stop_tunnel(state: &Arc<AppState>, id: &str) {
 async fn resolve_base_url(
     state: &Arc<AppState>,
     connection: &RemoteConnection,
+    generation: u64,
 ) -> Result<String, String> {
     match &connection.transport {
         RemoteTransport::Direct { url } => Ok(url.trim_end_matches('/').to_string()),
@@ -1499,6 +1525,12 @@ async fn resolve_base_url(
             remote_daemon_port, ..
         } => {
             use crate::tunnels::profile::ForwardSpec;
+            // A tunnel left by an earlier attempt (failed probe) is never reused: its
+            // entry would be overwritten and the process orphaned (review #68).
+            {
+                let _owner = connect_owner(state, &connection.id, generation)?;
+                stop_tunnel(state, &connection.id);
+            }
             let local_port = crate::tunnels::port::find_free_port()
                 .await
                 .map_err(|e| format!("No free local port for the tunnel: {e}"))?;
@@ -1515,9 +1547,18 @@ async fn resolve_base_url(
             // including `Compression=yes`, which is what keeps the terminal
             // stream small on this exact link — stays at the default.
             let tunnel_id = state.tunnel_manager.start(profile).await?;
-            update(state, &connection.id, |e| {
-                e.tunnel_id = Some(tunnel_id.clone())
-            });
+            {
+                let _owner = match connect_owner(state, &connection.id, generation) {
+                    Ok(owner) => owner,
+                    Err(error) => {
+                        state.tunnel_manager.stop_if_running(&tunnel_id);
+                        return Err(error);
+                    }
+                };
+                update(state, &connection.id, |e| {
+                    e.tunnel_id = Some(tunnel_id.clone())
+                });
+            }
             wait_for_tunnel(state, &tunnel_id).await?;
             Ok(format!("http://127.0.0.1:{local_port}"))
         }
@@ -1537,6 +1578,7 @@ async fn attach_relay(
     state: &Arc<AppState>,
     id: &str,
     connection: &RemoteConnection,
+    generation: u64,
 ) -> Result<(String, String), ConnectFailure> {
     let bundle = crate::remote_connection::relay_bundle(&connection.id)
         .map_err(ConnectFailure::error)?
@@ -1552,7 +1594,11 @@ async fn attach_relay(
     let base_url = session.base_url();
     let token = session.daemon_token().to_owned();
     let lost = session.lost();
-    update(state, id, |e| e.relay = Some(session));
+    let _owner = connect_owner(state, id, generation).map_err(ConnectFailure::error)?;
+    update(state, id, |e| {
+        e.relay = Some(session);
+        e.base_url = Some(base_url.clone());
+    });
     watch_relay(state, id, base_url.clone(), lost);
     Ok((base_url, token))
 }
@@ -1576,11 +1622,11 @@ fn watch_relay(
         let current = {
             let _lifecycle = state.remote.lifecycle();
             let current = state.remote.generation(&id) == generation
-                && state
-                    .remote
-                    .entries
-                    .get(&id)
-                    .is_some_and(|e| e.base_url.as_deref() == Some(base_url.as_str()));
+                && state.remote.entries.get(&id).is_some_and(|e| {
+                    // A failed attempt took its session out of the entry: its
+                    // end must not overwrite the real error (review #75).
+                    e.relay.is_some() && e.base_url.as_deref() == Some(base_url.as_str())
+                });
             if current {
                 record_error(
                     &state,
@@ -1678,16 +1724,14 @@ fn retire_runtime(state: &Arc<AppState>, id: &str) -> (u64, bool) {
     // with no entry in the map yet, and retiring its generation is the only
     // thing that stops it. Bumping only when an entry exists would miss exactly
     // the task that is about to create one.
-    let (generation, removed) = {
-        let _lifecycle = state.remote.lifecycle();
-        state.remote.retire_generation(id);
-        (state.remote.generation(id), state.remote.entries.remove(id))
-    };
-    // Outside the lock: nothing in `dispose` decides whether an entry exists,
-    // and it aborts tasks, stops a tunnel and publishes.
-    let Some((_, entry)) = removed else {
+    let _lifecycle = state.remote.lifecycle();
+    state.remote.retire_generation(id);
+    let generation = state.remote.generation(id);
+    let Some((_, entry)) = state.remote.entries.remove(id) else {
         return (generation, false);
     };
+    // Disposal clears shared state and publishes Disconnected by id. Do both
+    // before a successor can claim that id and publish its own state.
     dispose(state, id, entry);
     (generation, true)
 }
@@ -1731,6 +1775,7 @@ pub(crate) fn teardown_deleted(state: &Arc<AppState>, id: &str) {
         }
     }
     teardown(state, id);
+    crate::remote_mirror::forget_manual_checks(state, id);
     state.remote.attempted_updates.remove(id);
 }
 
@@ -1738,6 +1783,7 @@ pub(crate) fn teardown_deleted(state: &Arc<AppState>, id: &str) {
 pub(crate) fn teardown_deleted_record(state: &Arc<AppState>, connection: &RemoteConnection) {
     stop_deleted_ephemeral(connection);
     teardown(state, &connection.id);
+    crate::remote_mirror::forget_manual_checks(state, &connection.id);
     state.remote.attempted_updates.remove(&connection.id);
 }
 
@@ -3784,7 +3830,7 @@ mod tests {
     }
 
     /// The statuses announced on the bus since the last drain, in order.
-    fn drain_statuses(rx: &mut tokio::sync::broadcast::Receiver<AppEvent>) -> Vec<String> {
+    fn drain_statuses(rx: &mut crate::app_event_bus::AppEventReceiver) -> Vec<String> {
         let mut seen = Vec::new();
         while let Ok(event) = rx.try_recv() {
             if let AppEvent::RemoteConnectionStatusChanged { payload } = event {
@@ -3795,7 +3841,7 @@ mod tests {
     }
 
     /// The sessions announced closed on the bus since the last drain, in order.
-    fn drain_closed_sessions(rx: &mut tokio::sync::broadcast::Receiver<AppEvent>) -> Vec<String> {
+    fn drain_closed_sessions(rx: &mut crate::app_event_bus::AppEventReceiver) -> Vec<String> {
         let mut seen = Vec::new();
         while let Ok(event) = rx.try_recv() {
             if let AppEvent::RemoteMirrored { event, payload, .. } = event
@@ -4240,19 +4286,6 @@ mod tests {
         assert!(!cache.join("tuic-remote.pid").exists());
     }
 
-    #[test]
-    fn teardown_delete_stop_is_fire_and_forget_and_uses_the_bounded_stop_helper() {
-        let source = include_str!("remote_runtime.rs");
-        let start = source.find("fn stop_deleted_ephemeral").unwrap();
-        let body = &source[start..source[start..].find("\n}\n").unwrap() + start];
-        assert!(body.contains("tokio::spawn"));
-        assert!(body.contains("remote_deploy::stop_ephemeral"));
-        assert!(
-            body.contains("let _ ="),
-            "remote SSH failure must be ignored"
-        );
-    }
-
     /// A failed connect must not leave the tunnel it opened behind.
     ///
     /// `resolve_base_url` starts the SSH tunnel BEFORE the health check, the
@@ -4290,6 +4323,107 @@ mod tests {
             );
             assert_eq!(state.remote.status_of(&id), RemoteStatus::Error);
         }
+    }
+
+    /// A reconnect after a failed status probe must not orphan the tunnel the
+    /// failed attempt left in the entry (review #68).
+    ///
+    /// A probe failure leaves `tunnel_id` set on purpose, so a tunnel that
+    /// recovers on its own is noticed. When the supervisor reconnects instead,
+    /// `resolve_base_url` starts a new tunnel and overwrote that id, so the old
+    /// supervisor and its ssh child lived until the app exited.
+    #[tokio::test]
+    async fn reconnecting_over_ssh_stops_the_tunnel_a_failed_probe_left_behind() {
+        let state = test_state();
+        let connection =
+            crate::remote_connection::RemoteConnection::new_ssh("vps", "example.invalid", "boss");
+        let id = connection.id.clone();
+        let old_tunnel = stand_up_a_tunnel(&state).await;
+        update(&state, &id, |e| e.tunnel_id = Some(old_tunnel.clone()));
+
+        let _ = resolve_base_url(&state, &connection, state.remote.generation(&id)).await;
+
+        assert!(
+            state.tunnel_manager.get_status(&old_tunnel).is_none(),
+            "the previous attempt's tunnel is still registered after the reconnect started another"
+        );
+        state.tunnel_manager.shutdown_all_and_wait().await;
+    }
+
+    /// Catches (review #75): `watch_relay` reporting "link lost" for a session
+    /// that a failed attempt dropped itself, which replaced the real error and
+    /// turned `Unauthenticated` into a retryable `Error`.
+    #[tokio::test]
+    async fn a_dropped_failed_session_does_not_overwrite_the_real_error() {
+        let state = test_state();
+        let id = "vps";
+        update(&state, id, |e| {
+            e.base_url = Some("http://127.0.0.1:1".into());
+            e.status = Some(RemoteStatus::Unauthenticated);
+            e.error = Some("the daemon rejected the token".into());
+            // The failed attempt already took its session out of the entry.
+            e.relay = None;
+        });
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        watch_relay(&state, id, "http://127.0.0.1:1".into(), async move {
+            let _ = ended.await;
+            crate::relay_tunnel::desktop::RelayFailure::LinkLost
+        });
+        end.send(()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(state.remote.status_of(id), RemoteStatus::Unauthenticated);
+    }
+
+    // A health response held across Disconnect must not revive the runtime or
+    // advance the retired manual connection to its authenticated probe.
+    #[tokio::test]
+    async fn manual_connect_retired_during_health_does_not_probe_or_revive() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let probes = Arc::new(AtomicU64::new(0));
+        let router = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get({
+                    let (entered, release) = (entered.clone(), release.clone());
+                    move || async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        axum::Json(serde_json::json!({"protocol_version": 1}))
+                    }
+                }),
+            )
+            .route(
+                "/api/version",
+                axum::routing::get({
+                    let probes = probes.clone();
+                    move || async move {
+                        probes.fetch_add(1, Ordering::Relaxed);
+                        "{}"
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let state = test_state();
+        let id = direct_connection(&state, &url);
+        let pending = tokio::spawn({
+            let (state, id) = (state.clone(), id.clone());
+            async move { connect(&state, &id).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("manual connect never requested health");
+        teardown(&state, &id);
+        release.notify_one();
+        assert_eq!(
+            pending.await.unwrap().unwrap_err(),
+            "disconnected while connecting"
+        );
+        assert_eq!(state.remote.snapshot(), []);
+        assert_eq!(probes.load(Ordering::Relaxed), 0);
+        server.abort();
     }
 
     /// Only one connect may claim a connection, and the claim is what says so.

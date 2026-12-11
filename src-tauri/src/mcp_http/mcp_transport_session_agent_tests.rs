@@ -64,7 +64,7 @@ async fn critic_codex_profile_named_review_keeps_task_submission() {
 async fn critic_named_wrappers_deliver_positional_task_for_every_agent() {
     use std::os::unix::fs::PermissionsExt;
     for agent in [
-        "claude", "codex", "gemini", "grok", "opencode", "amp", "cursor", "goose", "droid", "pi",
+        "claude", "codex", "agy", "grok", "opencode", "amp", "cursor", "goose", "droid", "pi",
         "ego",
     ] {
         let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
@@ -163,23 +163,29 @@ async fn session_submit_repaint_that_keeps_text_in_the_composer_is_not_acknowled
 
 #[test]
 fn pty_description_field_is_optional_replacement_or_clear() {
-    assert!(matches!(
-        parse_pty_description(&serde_json::json!({})),
-        Ok(PtyDescriptionUpdate::Unchanged)
-    ));
     assert_eq!(
-        parse_pty_description(&serde_json::json!({"pty_description": "  Run checks  "})),
-        Ok(PtyDescriptionUpdate::Set(Some("Run checks".to_string())))
+        description_update(None, false),
+        PtyDescriptionUpdate::Unchanged
     );
     assert_eq!(
-        parse_pty_description(&serde_json::json!({"pty_description": ""})),
-        Ok(PtyDescriptionUpdate::Set(None))
+        description_update(Some("  Run checks  "), true),
+        PtyDescriptionUpdate::Set(Some("Run checks".to_owned()))
     );
     assert_eq!(
-        parse_pty_description(&serde_json::json!({"pty_description": null})),
-        Ok(PtyDescriptionUpdate::Set(None))
+        description_update(Some(""), true),
+        PtyDescriptionUpdate::Set(None)
     );
-    assert!(parse_pty_description(&serde_json::json!({"pty_description": 7})).is_err());
+    assert_eq!(
+        description_update(None, true),
+        PtyDescriptionUpdate::Set(None)
+    );
+    let invalid = serde_json::json!({"action":"submit", "session_id":"test", "input":"test", "pty_description":7});
+    assert!(
+        <super::super::mcp_session_action::SessionAction as serde::Deserialize>::deserialize(
+            &invalid
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -740,7 +746,7 @@ async fn mobile_http_reply_answers_confident_question_with_automated_mail_queued
 
     let automated = handle_session_submit(
         &state,
-        &serde_json::json!({"session_id": session_id, "input": "agent answer"}),
+        &serde_json::json!({"action": "submit", "session_id": session_id, "input": "agent answer"}),
         false,
     )
     .await;
@@ -826,7 +832,7 @@ async fn mobile_reply_while_awaiting_input_reaches_the_agent() {
 
     let automated = handle_session_submit(
         &state,
-        &serde_json::json!({"session_id": session_id, "input": "agent answer"}),
+        &serde_json::json!({"action": "submit", "session_id": session_id, "input": "agent answer"}),
         false,
     )
     .await;
@@ -1227,7 +1233,7 @@ async fn managed_claude_spawn_passes_tmpdir_to_child_with_env_precedence() {
 #[test]
 fn agent_spawn_rejects_non_string_caller_env_before_creating_a_session() {
     let state = test_state();
-    let rejected = handle_agent(
+    let rejected = super::super::mcp_transport_session_agent::handle_agent_unified(
         &state,
         "127.0.0.1:1".parse().unwrap(),
         &serde_json::json!({
@@ -1324,9 +1330,9 @@ fn task_call(
     args: serde_json::Value,
     mcp_sid: Option<&str>,
 ) -> serde_json::Value {
-    super::super::mcp_transport_session_agent::handle_task(
+    super::super::mcp_transport_session_agent::handle_agent_unified(
         state,
-        addr.parse::<std::net::SocketAddr>().unwrap().into(),
+        addr.parse().unwrap(),
         &args,
         mcp_sid,
     )
@@ -1895,11 +1901,23 @@ fn session_output_raw_redacts_new_secret_fragment_after_cache_warmup() {
     }
 }
 
+/// One `AppState` for every case of a redaction sweep, each case under a
+/// session id of its own. A sweep of 260 cases that built an `AppState` per
+/// case ran past the 120 s test budget on Windows.
+fn sweep_session(kind: &str) -> (Arc<AppState>, String) {
+    static STATE: std::sync::OnceLock<Arc<AppState>> = std::sync::OnceLock::new();
+    static CASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let case = CASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    (
+        Arc::clone(STATE.get_or_init(test_state)),
+        format!("{kind}-{case}"),
+    )
+}
+
 /// Read `session action=output` in every shape a caller can ask for and
 /// assert that no secret fragment survives.
 fn assert_no_fragment_in_reads(vt: crate::state::VtLogBuffer, label: &str) {
-    let state = test_state();
-    let sid = "wrap-session".to_string();
+    let (state, sid) = sweep_session("wrap-session");
     state
         .grid
         .vt_log_buffers
@@ -1924,8 +1942,7 @@ fn assert_no_fragment_in_reads(vt: crate::state::VtLogBuffer, label: &str) {
 /// Every response of every small-window read, individually: a caller that
 /// polls with a tiny `limit` sees one response at a time.
 fn assert_windows_never_leak(vt: crate::state::VtLogBuffer, label: &str) {
-    let state = test_state();
-    let sid = "window-session".to_string();
+    let (state, sid) = sweep_session("window-session");
     let total = vt.total_lines();
     state
         .grid
@@ -2749,6 +2766,70 @@ fn unknown_session_id_returns_structured_error() {
 
 // --- build_spawn_prompt ---
 
+// Catches: the managed launch brief becoming a task when the caller supplied
+// none, or empty launches acquiring a positional task/deferred PTY injection.
+#[test]
+fn empty_managed_spawn_has_no_initial_task_delivery() {
+    let prompt = build_spawn_prompt(
+        "",
+        Some("parent-456"),
+        "child-123",
+        "worker",
+        Some("Report your result to the parent."),
+    );
+    assert_eq!(prompt, "");
+    for agent_type in ["claude", "codex", "agy", "goose", "ego"] {
+        let template = crate::agent::default_prompt_args(agent_type).unwrap();
+        let (args, deferred) = compose_mcp_spawn_args(McpSpawnArgs {
+            agent_type,
+            args: &template,
+            prompt: &prompt,
+            model: Some("chosen-model"),
+            print_mode: false,
+            output_format: None,
+            default_template: true,
+        })
+        .unwrap();
+        assert_eq!(args, ["--model", "chosen-model"], "{agent_type}");
+        assert_eq!(deferred, None, "{agent_type}");
+    }
+    for agent_type in ["claude", "codex"] {
+        let flags = vec!["--model".into(), "chosen-model".into()];
+        let (args, deferred) = compose_mcp_spawn_args(McpSpawnArgs {
+            agent_type,
+            args: &flags,
+            prompt: &prompt,
+            model: None,
+            print_mode: false,
+            output_format: None,
+            default_template: false,
+        })
+        .unwrap();
+        assert_eq!(args, flags, "{agent_type}");
+        assert_eq!(deferred, None, "{agent_type}");
+    }
+    // Explicit prompt placeholders remain caller-owned; no generated context
+    // or automatic PTY delivery may replace an explicitly empty argument.
+    assert_eq!(
+        substitute_prompt_in_args(&["--message={prompt}".into()], &prompt),
+        ["--message="]
+    );
+    let task = build_spawn_prompt("inspect", Some("parent-456"), "child-123", "worker", None);
+    assert!(task.contains("## Your Task\n\ninspect"));
+    let (args, deferred) = compose_mcp_spawn_args(McpSpawnArgs {
+        agent_type: "codex",
+        args: &["{prompt}".into()],
+        prompt: &task,
+        model: None,
+        print_mode: false,
+        output_format: None,
+        default_template: true,
+    })
+    .unwrap();
+    assert_eq!(args, [] as [String; 0]);
+    assert_eq!(deferred.as_deref(), Some(task.as_str()));
+}
+
 #[test]
 fn build_spawn_prompt_no_parent_returns_original() {
     let result = build_spawn_prompt("do the task", None, "child-123", "worker", None);
@@ -3421,7 +3502,7 @@ fn session_status_distinguishes_declared_completion_from_idle() {
     state.session_maps.session_states.insert(
         sid.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             suggested_actions: Some(vec!["Review result".to_string()]),
             ..Default::default()
         },
@@ -3585,6 +3666,7 @@ async fn parent_registration_after_spawn_links_existing_child() {
             last_activity: std::time::Instant::now(),
             is_claude_code: false,
             requires_meta_tools: false,
+            client_kind: None,
             has_sse_stream: false,
             sse_generation: 0,
             repo_path: None,
@@ -3815,7 +3897,7 @@ async fn agent_send_includes_managed_recipient_shell_and_agent_state_only() {
     state.session_maps.session_states.insert(
         recipient.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             awaiting_input: true,
             ..Default::default()
         },
@@ -4047,6 +4129,7 @@ async fn managed_codex_wrapper_trusts_only_its_spawn_cwd_and_submits_prompt() {
                 name: "Custom Codex".into(),
                 command: wrapper.to_string_lossy().into_owned(),
                 args: vec![],
+                when_to_use: None,
                 model: None,
                 env: Default::default(),
                 is_default: true,
@@ -4122,6 +4205,7 @@ async fn managed_codex_wrapper_opt_out_leaves_trust_prompt() {
                 name: "Custom Codex".into(),
                 command: wrapper.to_string_lossy().into_owned(),
                 args: vec![],
+                when_to_use: None,
                 model: None,
                 env: Default::default(),
                 is_default: true,
@@ -4353,7 +4437,7 @@ fn saved_aider_settings_load_but_are_ignored_for_agent_spawns() {
             .is_none()
     );
     for agent in [
-        "claude", "codex", "gemini", "grok", "opencode", "amp", "cursor", "goose", "droid", "pi",
+        "claude", "codex", "agy", "grok", "opencode", "amp", "cursor", "goose", "droid", "pi",
         "ego",
     ] {
         assert_eq!(
@@ -4403,9 +4487,10 @@ async fn literal_codex_default_does_not_ignore_settings_or_restore_removed_bypas
         let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
         let output = root.path().join("argv");
         let binary = root.path().join("codex");
+        // Publish only after printf finishes: the reader accepts the first non-empty read.
         std::fs::write(
             &binary,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGV_OUTPUT\"\nread -r hold\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGV_OUTPUT.tmp\" && mv \"$ARGV_OUTPUT.tmp\" \"$ARGV_OUTPUT\"\nread -r hold\n",
         )
         .unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -4456,8 +4541,8 @@ async fn literal_codex_default_does_not_ignore_settings_or_restore_removed_bypas
 #[test]
 fn resolve_run_config_falls_back_to_agent_type() {
     let cfg = make_agents_config();
-    let resolved = resolve_run_config("gemini", &cfg);
-    assert_eq!(resolved.agent_type, "gemini");
+    let resolved = resolve_run_config("agy", &cfg);
+    assert_eq!(resolved.agent_type, "agy");
     assert!(resolved.command.is_none());
     assert!(resolved.args.is_none());
     assert!(resolved.env.is_empty());
@@ -4505,17 +4590,21 @@ fn substitute_prompt_multiple_placeholders() {
 }
 
 // -----------------------------------------------------------------------
-// Catches: missing Ego fallback, headless `run`, deferred delivery, or split/duplicated task bytes.
+// Catches: missing Ego fallback, headless `run`, deferred delivery, split/duplicated
+// task bytes, or injecting an empty task instead of starting interactively.
 #[test]
 fn ego_default_spawn_keeps_one_interactive_positional_prompt() {
     let resolved = resolve_run_config("ego", &crate::config::AgentsConfig::default());
     assert!(resolved.args.is_none());
     let template = crate::agent::default_prompt_args(&resolved.agent_type)
         .expect("Ego has a built-in interactive prompt mapping");
-    for prompt in [
-        "perform the task",
-        "quotes ' \" and $HOME;\nUnicode: café {prompt}",
-        "",
+    for (prompt, expected) in [
+        ("perform the task", vec!["perform the task"]),
+        (
+            "quotes ' \" and $HOME;\nUnicode: café {prompt}",
+            vec!["quotes ' \" and $HOME;\nUnicode: café {prompt}"],
+        ),
+        ("", vec![]),
     ] {
         let (argv, deferred) = compose_mcp_spawn_args(McpSpawnArgs {
             agent_type: &resolved.agent_type,
@@ -4527,7 +4616,7 @@ fn ego_default_spawn_keeps_one_interactive_positional_prompt() {
             default_template: true,
         })
         .unwrap();
-        assert_eq!(argv, [prompt], "prompt={prompt:?}");
+        assert_eq!(argv, expected, "prompt={prompt:?}");
         assert_eq!(deferred, None, "prompt={prompt:?}");
     }
 }
@@ -4837,7 +4926,7 @@ fn merge_params_output_format_no_conflict() {
 }
 
 // Claude-only-param guard: --print / --output-format must be
-// dropped for non-claude agents (codex/gemini/goose die with clap error 2).
+// dropped for non-claude agents (codex/agy/goose die with a usage error).
 
 #[test]
 fn merge_params_codex_drops_print_mode() {
@@ -5181,6 +5270,29 @@ fn softwrap_1977_session_output_preserves_recorded_spaces() {
     }
 }
 
+/// Catches changing whitespace or soft-wrap joining when borrowing tail rows.
+#[test]
+fn session_output_tail_preserves_wrap_spaces_and_omits_empty_screen_rows() {
+    let state = test_state();
+    let sid = "tail-whitespace";
+    let mut vt = crate::state::VtLogBuffer::new(6, 8, 100);
+    vt.process(b"alpha   beta\r\n\r\nend   ");
+    state
+        .grid
+        .vt_log_buffers
+        .insert(sid.to_owned(), parking_lot::Mutex::new(vt));
+
+    let response = handle_session(
+        &state,
+        &serde_json::json!({"action": "output", "session_id": sid}),
+        None,
+    );
+
+    const EXPECTED: &str = "alpha   beta\nend";
+    assert_eq!(response["data"], EXPECTED);
+    assert_eq!(response["data_length"], EXPECTED.len());
+}
+
 // Catches: a lost launch reply creates a second PTY when the same key is retried.
 #[cfg(unix)]
 #[tokio::test]
@@ -5407,35 +5519,52 @@ async fn action_validation_description_only_updates_without_pty_input() {
     }
 }
 
-/// Catches: a parked server wake is absent from the MCP inventory, leaving an
-/// idle-looking recipient with no visible explanation for a blocked queue.
+/// Catches a held Codex runner completion with no session inventory explanation,
+/// or a held completion hiding a draft blocker for an explicit input behind it.
 #[cfg(unix)]
 #[test]
 fn session_list_reports_queued_wake_and_composer_blocker() {
     let state = test_state();
     let sid = "listed-queued-wake";
     let bytes = install_atomic_submit_test_session(&state, sid);
-    crate::mcp_http::session::apply_input_bookkeeping(&state, sid, "real draft");
     state
-        .pending_injections
-        .entry(sid.into())
-        .or_default()
-        .push_back(crate::state::PendingInjection::notice(
-            "BG DONE exit=0 log=listed-test",
-        ));
-    let result = handle_session(
-        &state,
-        &serde_json::json!({"action": "list", "session_id": sid}),
-        None,
-    );
-    let row = result
-        .as_array()
+        .session_maps
+        .session_states
+        .get_mut(sid)
         .unwrap()
-        .iter()
-        .find(|row| row["session_id"] == sid)
-        .unwrap();
-    assert_eq!(row["queued_commands"], 1);
-    assert_eq!(row["queue_blocker"], "partial_composer");
+        .background_wake_origin = crate::state::BackgroundWakeOrigin("listed-test".into());
+    crate::pty::enqueue_automatic_completion(
+        &state,
+        sid,
+        "BG DONE exit=0 log=listed-test",
+        Some("test-id"),
+        "listed-test",
+    )
+    .unwrap();
+    let inventory = || {
+        let result = handle_session(
+            &state,
+            &serde_json::json!({"action": "list", "session_id": sid}),
+            None,
+        );
+        result
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == sid)
+            .unwrap()
+            .clone()
+    };
+    let held = inventory();
+    assert_eq!(held["queued_commands"], 1);
+    assert_eq!(held["queue_blocker"], "codex_verified_thread_unavailable");
+
+    crate::mcp_http::session::apply_input_bookkeeping(&state, sid, "real draft");
+    let explicit = crate::pty::enqueue_user_command(&state, sid, "explicit input", None).unwrap();
+    assert!(explicit.accepted && !explicit.typed, "{explicit:?}");
+    let mixed = inventory();
+    assert_eq!(mixed["queued_commands"], 2);
+    assert_eq!(mixed["queue_blocker"], "partial_composer");
     assert!(bytes.lock().unwrap().is_empty());
 }
 
@@ -5469,7 +5598,7 @@ async fn ego_plain_question_submit_is_not_a_modal_approval() {
         .push_back(crate::state::PendingInjection::notice("automated mail"));
     let result = handle_session_submit(
         &state,
-        &serde_json::json!({"session_id": sid, "input": "The paths are missing."}),
+        &serde_json::json!({"action": "submit", "session_id": sid, "input": "The paths are missing."}),
         false,
     )
     .await;
@@ -5549,7 +5678,7 @@ async fn ego_native_modals_keep_submit_rejection_and_prompt_kind() {
             );
             let response = handle_session_submit(
                 &state,
-                &serde_json::json!({"session_id": sid, "input": "must not answer"}),
+                &serde_json::json!({"action": "submit", "session_id": sid, "input": "must not answer"}),
                 false,
             )
             .await;
@@ -5603,7 +5732,7 @@ async fn ego_conversational_submit_still_requires_idle() {
         }
         let response = handle_session_submit(
             &state,
-            &serde_json::json!({"session_id": sid, "input": "answer", "timeout_ms": 250}),
+            &serde_json::json!({"action": "submit", "session_id": sid, "input": "answer", "timeout_ms": 250}),
             false,
         )
         .await;
@@ -5664,4 +5793,57 @@ fn session_list_reports_progress_wait_blocking_automated_wake() {
         "an automated wake cannot answer the conversational wait: {row}"
     );
     assert!(bytes.lock().unwrap().is_empty());
+}
+
+// Catches: an action whose typed variant requires session_id is missing from the
+// address repair, so a caller that omits the address gets a bare serde error.
+#[test]
+fn every_addressed_session_action_without_an_address_gets_the_address_repair() {
+    // The actions the session tool documents as requiring session_id.
+    for action in [
+        "submit",
+        "force_retry",
+        "input",
+        "output",
+        "resize",
+        "rename",
+        "keep_open",
+        "suspend",
+        "close",
+        "kill",
+        "pause",
+        "resume",
+        "status",
+        "wait",
+    ] {
+        for args in [
+            serde_json::json!({"action": action}),
+            serde_json::json!({"action": action, "session_id": 7}),
+        ] {
+            let Err(error) = parse_session_action(&args) else {
+                panic!("{args} decoded without an address");
+            };
+            assert_eq!(
+                error["error"],
+                format!(
+                    "Action '{action}' requires 'session_id' — a PTY id, a tuic_session, or an alias such as 'tu-1'. Get valid values with session action='list'"
+                ),
+                "{args}"
+            );
+        }
+    }
+    // An unaddressed action and an addressed action with an address keep the decode error.
+    for args in [
+        serde_json::json!({"action": "create", "shell": 5}),
+        serde_json::json!({"action": "rename", "session_id": "tu-1"}),
+    ] {
+        let error = parse_session_action(&args).err().expect("invalid input");
+        assert!(
+            !error["error"]
+                .as_str()
+                .unwrap()
+                .contains("requires 'session_id'"),
+            "{args}: {error}"
+        );
+    }
 }

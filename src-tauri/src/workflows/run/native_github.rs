@@ -1,5 +1,7 @@
 //! Account-aware native publication, correlated by the existing exact effect ledger.
 mod intent;
+pub(super) mod merge;
+mod push;
 mod review;
 mod source;
 #[cfg(test)]
@@ -8,8 +10,8 @@ use super::native_git::NativeFailure;
 use super::native_github_git::{Transfer, transfer};
 use super::native_host::NativeBinding;
 use super::neutral_effects::EffectKey;
-use crate::agent_capabilities::Capability;
 use crate::github_pr_api::{PrApi, RepoApi};
+use crate::provider_gateway::contracts::Origin;
 use review::ReviewVerdict;
 pub(super) use review::verify_open_pr;
 use serde::{Deserialize, Serialize};
@@ -30,6 +32,8 @@ pub(super) struct GitHubRequest {
 pub(super) enum GitHubAction {
     PushBranch {
         branch: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pr: Option<push::PrHeadLease>,
     },
     OpenPr {
         branch: String,
@@ -42,6 +46,9 @@ pub(super) enum GitHubAction {
         body: String,
     },
     MarkReady {
+        number: u64,
+    },
+    MergePr {
         number: u64,
     },
     Review {
@@ -97,9 +104,10 @@ pub(super) fn validate(r: &GitHubRequest) -> Result<(), String> {
         return Err("Invalid native GitHub account/repository/artifact".into());
     }
     let valid = match &r.action {
-        GitHubAction::PushBranch { branch: b } | GitHubAction::DeleteBranch { branch: b } => {
-            branch(b)
+        GitHubAction::PushBranch { branch: b, pr } => {
+            branch(b) && pr.as_ref().is_none_or(|pr| pr.number > 0 && hash(&pr.head))
         }
+        GitHubAction::DeleteBranch { branch: b } => branch(b),
         GitHubAction::OpenPr {
             branch: b,
             base,
@@ -115,7 +123,9 @@ pub(super) fn validate(r: &GitHubRequest) -> Result<(), String> {
         GitHubAction::Comment { number, body } | GitHubAction::Review { number, body, .. } => {
             *number > 0 && !body.trim().is_empty() && body.len() <= 32_768
         }
-        GitHubAction::ClosePr { number } | GitHubAction::MarkReady { number } => *number > 0,
+        GitHubAction::ClosePr { number }
+        | GitHubAction::MarkReady { number }
+        | GitHubAction::MergePr { number } => *number > 0,
     };
     if !valid {
         return Err("Invalid native GitHub action".into());
@@ -131,6 +141,19 @@ pub(super) async fn publish(
     publish_owned(bound, key, r, "native.publication.github", r).await
 }
 
+/// A write shed by gateway admission never left: a definite refusal. Every
+/// other error may follow a sent request, so its outcome stays uncertain.
+fn write_failure(error: crate::github::RestSendError) -> NativeFailure {
+    match error {
+        crate::github::RestSendError::Shed(message) => NativeFailure::Refused(message),
+        crate::github::RestSendError::Other(message) => NativeFailure::Uncertain(message),
+    }
+}
+
+/// An operator-approved write: never shed by gateway admission.
+pub(super) const PUBLISH_ORIGIN: Origin =
+    Origin::interactive("workflow.native_github.publish_owned");
+
 pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + Sync>(
     bound: &NativeBinding,
     key: &EffectKey,
@@ -140,10 +163,19 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
 ) -> Result<GitHubReceipt, NativeFailure> {
     validate(r)?;
     let context = &bound.context;
-    let state = context.authorize(&bound.store, key, handler, original, Some(Capability::Push))?;
+    if matches!(r.action, GitHubAction::MergePr { .. }) {
+        let snapshot = bound.store.neutral_execution(&key.fence.run)?;
+        merge::require_opt_in(bound, &snapshot.effect(key)?.invocation)?;
+    }
+    let state = context.authorize(&bound.store, key, handler, original, None)?;
     context.require_artifact(&r.commit, &r.tree)?;
     let path = context.workspace_path();
-    let api = RepoApi::resolve(&state, &path.to_string_lossy()).await?;
+    let origin = if matches!(r.action, GitHubAction::MergePr { .. }) {
+        PUBLISH_ORIGIN.current()
+    } else {
+        PUBLISH_ORIGIN
+    };
+    let api = RepoApi::workflow(&state, &path.to_string_lossy(), origin, &key.fence.run).await?;
     if api.account.id != r.account || format!("{}/{}", api.owner, api.repo) != r.repository {
         return Err(NativeFailure::Refused(
             "GitHub destination/account differs from approved request".into(),
@@ -154,25 +186,8 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
     let mut number = None;
     let mut url = None;
     match &r.action {
-        GitHubAction::PushBranch { branch } => {
-            super::check::git_output(path, &["check-ref-format", &format!("refs/heads/{branch}")])?;
-            transfer(
-                path,
-                &remote,
-                &api.token,
-                Transfer::Create {
-                    branch,
-                    commit: &r.commit,
-                },
-            )
-            .map_err(NativeFailure::Uncertain)?;
-            if branch_head(&api, branch)
-                .await
-                .map_err(NativeFailure::Uncertain)?
-                != r.commit
-            {
-                return Err(NativeFailure::Uncertain("GitHub pushed ref differs".into()));
-            }
+        GitHubAction::PushBranch { branch, pr } => {
+            push::publish(bound, key, r, &api, &remote, branch, pr.as_ref()).await?;
         }
         GitHubAction::OpenPr {
             branch,
@@ -185,26 +200,28 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
                     "GitHub branch differs from approved artifact".into(),
                 ));
             }
-            let created = crate::github::create_pr_with(&api, title, body, base, branch, true)
+            let body = super::native_publication_recovery::marked(body, key);
+            let created = crate::github::create_pr_with(&api, title, &body, base, branch, true)
                 .await
                 .map_err(NativeFailure::Uncertain)?;
             let id = u64::try_from(created.number)
                 .map_err(|_| NativeFailure::Uncertain("GitHub PR number invalid".into()))?;
             let observed = pr(&api, id, r).await.map_err(NativeFailure::Uncertain)?;
-            verify_open_pr(&observed, base, title, body)?;
+            verify_open_pr(&observed, base, title, &body)?;
             number = Some(id);
             url = Some(created.url);
         }
         GitHubAction::Comment { number: id, body } => {
+            let body = super::native_publication_recovery::marked(body, key);
             pr(&api, *id, r).await?;
             let created = api
-                .rest(
+                .write_preserving_admission(
                     "POST",
                     &format!("issues/{id}/comments"),
                     json!({"body":body}),
                 )
                 .await
-                .map_err(NativeFailure::Uncertain)?;
+                .map_err(write_failure)?;
             let comment = created["id"]
                 .as_u64()
                 .ok_or_else(|| NativeFailure::Uncertain("GitHub comment id missing".into()))?;
@@ -212,7 +229,7 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
                 .rest("GET", &format!("issues/comments/{comment}"), Value::Null)
                 .await
                 .map_err(NativeFailure::Uncertain)?;
-            if observed["body"] != *body {
+            if observed["body"] != body {
                 return Err(NativeFailure::Uncertain(
                     "GitHub comment read-back differs".into(),
                 ));
@@ -247,11 +264,20 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
             number = Some(*id);
             url = observed["html_url"].as_str().map(str::to_owned);
         }
+        GitHubAction::MergePr { number: id } => {
+            let observed = merge::publish(bound, key, r, &api, *id, source.as_ref()).await?;
+            number = Some(*id);
+            url = observed["html_url"].as_str().map(str::to_owned);
+        }
         GitHubAction::ClosePr { number: id } => {
             pr(&api, *id, r).await?;
-            api.rest("PATCH", &format!("pulls/{id}"), json!({"state":"closed"}))
-                .await
-                .map_err(NativeFailure::Uncertain)?;
+            api.write_preserving_admission(
+                "PATCH",
+                &format!("pulls/{id}"),
+                json!({"state":"closed"}),
+            )
+            .await
+            .map_err(write_failure)?;
             let observed = pr(&api, *id, r).await.map_err(NativeFailure::Uncertain)?;
             if observed["state"] != "closed" {
                 return Err(NativeFailure::Uncertain(
@@ -268,7 +294,7 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
             transfer(
                 path,
                 &remote,
-                &api.token,
+                &api.write_token().await?,
                 Transfer::Delete {
                     branch,
                     commit: &r.commit,
@@ -276,8 +302,9 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
             )
             .map_err(NativeFailure::Uncertain)?;
             // ls-remote distinguishes an absent ref from an API/network failure.
-            let output = super::native_github_git::absent(path, &remote, &api.token, branch)
-                .map_err(NativeFailure::Uncertain)?;
+            let output =
+                super::native_github_git::absent(path, &remote, &api.write_token().await?, branch)
+                    .map_err(NativeFailure::Uncertain)?;
             if !output {
                 return Err(NativeFailure::Uncertain(
                     "GitHub deleted branch still exists".into(),
@@ -286,7 +313,7 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
         }
     }
     context
-        .authorize(&bound.store, key, handler, original, Some(Capability::Push))
+        .authorize(&bound.store, key, handler, original, None)
         .map_err(NativeFailure::Uncertain)?;
     context
         .require_artifact(&r.commit, &r.tree)

@@ -1,0 +1,31 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/claude-2.1.322-osc7501-reports-3173.tcap","agent":"claude","geometry":[40,120]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":1,"event":{"type":"shell-state","state":"idle","agent_type":"claude"}}
+{"record":1,"state":{"shell":2,"agent":"idle","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":3,"event":{"type":"shell-state","state":"busy","agent_type":"claude"}}
+{"record":3,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":23,"event":{"type":"question","prompt_text":"Allow external CLAUDE.md file imports?\nThis project's CLAUDE.md or .claude/rules imports files outside the current working directory. Never allow this for\nthird-party repositories.\nExternal imports:\n/Users/stefano.straus/Gits/.claude/wiz-claude.md\nImportant: Only use Claude Code with files you trust. Accessing untrusted files may pose security risks\nhttps://code.claude.com/docs/en/security\n❯ No, disable external imports\nYes, allow external imports","confident":true,"_turn_epoch":0,"dialog_kind":"external_imports"}}
+{"record":23,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Allow external CLAUDE.md file imports?\nThis project's CLAUDE.md or .claude/rules imports files outside the current working directory. Never allow this for\nthird-party repositories.\nExternal imports:\n/Users/stefano.straus/Gits/.claude/wiz-claude.md\nImportant: Only use Claude Code with files you trust. Accessing untrusted files may pose security risks\nhttps://code.claude.com/docs/en/security\n❯ No, disable external imports\nYes, allow external imports","confident":true,"last_question":"Allow external CLAUDE.md file imports?\nThis project's CLAUDE.md or .claude/rules imports files outside the current working directory. Never allow this for\nthird-party repositories.\nExternal imports:\n/Users/stefano.straus/Gits/.claude/wiz-claude.md\nImportant: Only use Claude Code with files you trust. Accessing untrusted files may pose security risks\nhttps://code.claude.com/docs/en/security\n❯ No, disable external imports\nYes, allow external imports","choice_sig":null,"fullscreen":false}}
+{"record":28,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Allow external CLAUDE.md file imports?\nThis project's CLAUDE.md or .claude/rules imports files outside the current working directory. Never allow this for\nthird-party repositories.\nExternal imports:\n/Users/stefano.straus/Gits/.claude/wiz-claude.md\nImportant: Only use Claude Code with files you trust. Accessing untrusted files may pose security risks\nhttps://code.claude.com/docs/en/security\n❯ No, disable external imports\nYes, allow external imports","confident":true,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":30,"event":{"type":"protocol-question-cleared"}}
+{"record":30,"event":{"type":"shell-state","state":"idle","agent_type":"claude"}}
+{"record":30,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":30,"state":{"shell":2,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":31,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":42,"event":{"type":"shell-state","state":"busy","agent_type":"claude"}}
+{"record":42,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":42,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":43,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":45,"event":{"type":"status-line","task_name":"Razzle-dazzling","full_line":"✶ Razzle-dazzling… (running UserPromptSubmit hooks… 1/5 · 0s)","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":49,"event":{"type":"user-input","content":"","line":12,"_turn_epoch":0}}
+{"record":59,"event":{"type":"status-line","task_name":"Ebbing","full_line":"✽ Ebbing…","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":95,"event":{"type":"intent","text":"Acknowledging readiness","title":"Ready check","_turn_epoch":0}}
+{"record":100,"event":{"type":"shell-state","state":"idle","agent_type":"claude"}}
+{"record":100,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":100,"state":{"shell":2,"agent":"idle","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":105,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":106,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":116,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":116,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":118,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"ring_len":15937}

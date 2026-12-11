@@ -59,6 +59,7 @@ function createMockHandlers(): ShortcutHandlers {
 		toggleFileBrowserPanel: vi.fn(),
 		requestFileBrowserContentSearch: vi.fn(),
 		toggleOutlinePanel: vi.fn(),
+		askSideQuestion: vi.fn(),
 		findInTerminal: vi.fn(),
 		toggleCommandPalette: vi.fn(),
 		toggleActivityDashboard: vi.fn(),
@@ -87,6 +88,7 @@ function createMockHandlers(): ShortcutHandlers {
 		openSecondaryWindow: vi.fn(),
 		toggleCommandOverview: vi.fn(),
 		openTasks: vi.fn(),
+		openBrowser: vi.fn(),
 		toggleComposePanel: vi.fn(),
 		detachActivityDashboard: vi.fn(),
 		toggleProcessManager: vi.fn(),
@@ -459,10 +461,10 @@ describe("useKeyboardShortcuts", () => {
 			expect(terminalsStore.get(id)?.answersOnly).toBe(false);
 		});
 
-		it("Cmd+Alt+A does nothing when AI chat is disabled", () => {
+		it("Cmd+Alt+A opens AI chat even when experimental features are disabled", () => {
 			settingsStore.setExperimentalFeaturesEnabled(false);
 			fireKeydown("å", { metaKey: true, altKey: true, code: "KeyA" });
-			expect(handlers.toggleAiChatPanel).not.toHaveBeenCalled();
+			expect(handlers.toggleAiChatPanel).toHaveBeenCalledTimes(1);
 		});
 
 		it("Cmd+E toggles file browser panel", () => {

@@ -1,8 +1,4 @@
 //! Installed Telegram activities; the neutral owner retains all effect state.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "013 host composition belongs to 008")
-)]
 use super::neutral_effects::{EffectObservation, EffectOutcome, EffectPreparation, NeutralEffect};
 use super::neutral_runtime::{NeutralHost, NeutralInvocation, ObservationFuture};
 use super::neutral_telegram_contract::{NotificationReference, TelegramOperation, TelegramRequest};
@@ -210,6 +206,7 @@ impl NeutralHost for TelegramHost {
             )]),
             approval: None,
             model_tools: None,
+            hold_resources_for_run: false,
         })
     }
     fn invoke_effect(&self, effect: NeutralEffect) -> ObservationFuture {

@@ -5,15 +5,13 @@ use super::trigger::*;
 use rusqlite::{Connection, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
 
-const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS neutral_trigger_bindings (
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS neutral_trigger_bindings (
  project TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL,
  document TEXT NOT NULL, PRIMARY KEY(project,id));";
 
 impl WorkflowStore {
     fn trigger_connection(&self) -> Result<Connection, String> {
-        let conn = self.connect()?;
-        conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
-        Ok(conn)
+        self.connect()
     }
     pub(crate) fn all_neutral_trigger_bindings(
         &self,
@@ -54,14 +52,21 @@ impl WorkflowStore {
         catalog: &WorkflowCatalog,
         handlers: &BTreeSet<HandlerRef>,
     ) -> Result<NeutralTriggerBinding, String> {
+        if let Some(grant) = &draft.standing_grant {
+            grant.validate()?;
+            if draft.source != TriggerSource::Github {
+                return Err("standing grants require a GitHub binding".into());
+            }
+        }
         match draft.source {
             TriggerSource::Github => {
                 draft.resource_prefix =
                     super::github_trigger::resource_prefix(&draft.resource_prefix)?
             }
-            // DEFERRED (2026-11-11) — GitLab resource-prefix normalization is not
-            // defined yet; GitLab drafts keep their pre-010 save behavior.
-            TriggerSource::Gitlab => {}
+            TriggerSource::Gitlab => {
+                draft.resource_prefix =
+                    super::gitlab::event::resource_prefix(&draft.resource_prefix)?;
+            }
             TriggerSource::Scheduled => {}
         }
         self.validate_trigger_mapping(project, &draft, catalog, handlers)?;
@@ -188,6 +193,22 @@ impl WorkflowStore {
         }
         super::scheduled_trigger::validate(draft)?;
         let source_schema = trigger_schema(draft.source, &draft.kind)?;
+        if draft.source == TriggerSource::Gitlab {
+            let prefix = super::gitlab::event::resource_prefix(&draft.resource_prefix)?;
+            let expected = if draft.kind == "merge_request" {
+                "mr"
+            } else {
+                &draft.kind
+            };
+            if prefix
+                .trim_end_matches(':')
+                .split(':')
+                .nth(3)
+                .is_some_and(|kind| kind != expected)
+            {
+                return Err("GitLab resource prefix does not match binding kind".into());
+            }
+        }
         for (field, value) in &draft.filters {
             let schema = source_schema
                 .fields
@@ -289,8 +310,18 @@ pub(crate) fn overlaps(
                 && b.draft.source == draft.source
                 && b.draft.kind == draft.kind
                 && !b.draft.events.is_disjoint(&draft.events)
-                && (b.draft.resource_prefix.starts_with(&draft.resource_prefix)
-                    || draft.resource_prefix.starts_with(&b.draft.resource_prefix))
+                && if draft.source == TriggerSource::Gitlab {
+                    super::gitlab::event::resource_matches(
+                        &draft.resource_prefix,
+                        &b.draft.resource_prefix,
+                    ) || super::gitlab::event::resource_matches(
+                        &b.draft.resource_prefix,
+                        &draft.resource_prefix,
+                    )
+                } else {
+                    b.draft.resource_prefix.starts_with(&draft.resource_prefix)
+                        || draft.resource_prefix.starts_with(&b.draft.resource_prefix)
+                }
         })
         .map(|b| (b.draft.id.clone(), b.revision))
         .collect()

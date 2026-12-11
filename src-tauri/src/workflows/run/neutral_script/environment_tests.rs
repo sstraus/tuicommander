@@ -27,7 +27,12 @@ print(json.dumps(dict(version=1,identity=q['identity'],outcome='ok',data=dict(ne
         crate::test_support::normalize_newlines(&observation.stderr),
         "[REDACTED]\n"
     );
-    assert!(observation.result.is_some());
+    assert!(matches!(
+        observation.effect.outcome,
+        EffectOutcome::Completed {
+            result: NeutralResult::Completed { .. }
+        }
+    ));
     assert_eq!(
         std::fs::read_to_string(dir.path().join("context")).unwrap(),
         "owned"
@@ -47,7 +52,6 @@ fn timeout_keeps_mutation_uncertain_even_when_owned_process_stopped() {
         observation.effect.outcome,
         EffectOutcome::Uncertain { .. }
     ));
-    assert!(observation.result.is_none());
 }
 
 // Catches: cancellation before process registration still allowing a write, or
@@ -86,9 +90,14 @@ print(json.dumps(dict(version=1,identity=q['identity'],outcome='ok',data=dict(ne
 "#;
     let (dir, _owner, effect, adapter) = prepared(script, &p);
     let observation = adapter.invoke(&effect, dir.path());
-    let result = observation.result.expect("structured result");
+    let EffectOutcome::Completed {
+        result: NeutralResult::Completed { outputs, .. },
+    } = observation.effect.outcome
+    else {
+        panic!("structured result missing");
+    };
     assert_eq!(
-        result.data["note"],
+        outputs["note"],
         serde_json::json!(format!("{}/report.txt", std::env::var("HOME").unwrap()))
     );
 }

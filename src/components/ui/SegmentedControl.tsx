@@ -1,4 +1,4 @@
-import { For } from "solid-js";
+import { For, Show } from "solid-js";
 import { cx } from "../../utils";
 import s from "./FormControls.module.css";
 
@@ -6,6 +6,8 @@ export interface SegmentOption<T extends string> {
 	id: T;
 	label: string;
 	disabled?: boolean;
+	/** Count shown after the label (new items behind this segment); hidden at 0. */
+	badge?: number;
 }
 
 export interface SegmentedControlProps<T extends string> {
@@ -63,6 +65,13 @@ export function SegmentedControl<T extends string>(props: SegmentedControlProps<
 						onKeyDown={(event) => navigate(event, option.id)}
 					>
 						{option.label}
+						<Show when={option.badge}>
+							{(count) => (
+								<span class={s.segmentBadge} data-testid="segment-badge">
+									{count()}
+								</span>
+							)}
+						</Show>
 					</button>
 				)}
 			</For>

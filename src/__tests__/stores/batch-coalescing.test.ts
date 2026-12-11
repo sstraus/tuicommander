@@ -33,7 +33,6 @@ describe("terminalsStore.update() — batch() when shellState changes", () => {
 	beforeEach(async () => {
 		vi.resetModules();
 		localStorage.clear();
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		store = (await import("../../stores/terminals")).terminalsStore;
 	});
 
@@ -113,7 +112,6 @@ describe("repositoriesStore.removeTerminalFromWorkspace() — batch() coalescing
 		vi.resetModules();
 		localStorage.clear();
 		mockInvoke.mockReset().mockResolvedValue(undefined);
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		store = (await import("../../stores/repositories")).repositoriesStore;
 	});
 
@@ -168,7 +166,6 @@ describe("uiStore.resetLayout() — batch() coalescing", () => {
 		vi.resetModules();
 		localStorage.clear();
 		mockInvoke.mockReset().mockResolvedValue(undefined);
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 		store = (await import("../../stores/ui")).uiStore;
 	});
 

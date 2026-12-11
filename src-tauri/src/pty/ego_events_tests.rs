@@ -56,7 +56,7 @@ fn replay_ego_reads(agent: Option<&str>, reads: &[String]) -> EgoReplay {
         .session_states
         .get_mut(sid)
         .unwrap()
-        .agent_type = agent.map(str::to_string);
+        .agent_type = agent.map(Arc::from);
     state
         .grid
         .vt_log_buffers
@@ -263,7 +263,7 @@ fn ego_native_compaction_session_start_keeps_background_wake_origin() {
         .session_states
         .get_mut(sid)
         .unwrap()
-        .agent_type = Some("ego".to_owned());
+        .agent_type = Some("ego".into());
     state
         .grid
         .vt_log_buffers
@@ -380,7 +380,7 @@ fn ego_turn_session(sid: &str) -> (AppState, Arc<Mutex<SilenceState>>, ChunkProc
         .session_states
         .get_mut(sid)
         .unwrap()
-        .agent_type = Some("ego".to_owned());
+        .agent_type = Some("ego".into());
     state
         .grid
         .vt_log_buffers
@@ -433,13 +433,66 @@ fn ego_readiness(state: &AppState, sid: &str) -> (String, String, bool) {
     )
 }
 
+/// Catches: a foreign settings-hook prompt reopens an idle ego composer and parks queued input.
+#[cfg(unix)]
+#[test]
+fn ego_pty_readiness_ignores_side_channel_prompt() {
+    let sid = "ego-foreign-hook";
+    let (state, silence, mut processor) = ego_turn_session(sid);
+    let capture = crate::pty_capture::decode_capture(include_bytes!(
+        "../fixtures/agent_prompts/ego-hook-reopen-3404.tcap"
+    ))
+    .unwrap();
+    let ready = ("idle".into(), "idle".into(), true);
+    let mut saw_hook = false;
+    for record in capture.records {
+        if record.direction != crate::pty_capture::CaptureDirection::Output {
+            continue;
+        }
+        let chunk = String::from_utf8_lossy(&record.data);
+        if chunk == "\x1b]7770;state=prompt\x1b\\" {
+            assert_eq!(ego_readiness(&state, sid), ready, "native turn ended");
+            processor.process_hook_frames(&chunk, &silence, sid, &state);
+            assert_eq!(
+                ego_readiness(&state, sid),
+                ready,
+                "foreign hook was ignored"
+            );
+            saw_hook = true;
+            break;
+        }
+        processor.process_chunk(&chunk, &silence, sid, &state);
+    }
+    assert!(saw_hook, "capture must reach the foreign prompt hook");
+
+    feed_ego(
+        &mut processor,
+        &state,
+        &silence,
+        sid,
+        &[
+            (None, "session_start", None),
+            (Some("busy"), "turn_start", Some("t2")),
+        ],
+    );
+    assert_eq!(
+        ego_readiness(&state, sid),
+        ("busy".into(), "working".into(), false),
+    );
+    processor.process_hook_frames("\x1b]7770;state=idle\x1b\\", &silence, sid, &state);
+    assert_eq!(
+        ego_readiness(&state, sid),
+        ("busy".into(), "working".into(), false),
+    );
+}
+
 /// Catches: a turn that ends while ego still owns a detached exec held busy,
 /// so `session submit` answers agent_not_ready and queued mail never drains
 /// (t-1065, 2026-11-14); a coarse busy outside a turn (composer re-entry)
 /// closing the composer again; the exec's settlement turn not returning idle.
 #[cfg(unix)]
 #[test]
-fn ego_turn_end_with_owned_exec_accepts_input_and_shows_working() {
+fn ego_turn_end_with_owned_exec_accepts_input_and_shows_idle() {
     let sid = "ego-owned-exec";
     let (state, silence, mut processor) = ego_turn_session(sid);
     let mut feed = |steps: &[(Option<&str>, &str, Option<&str>)]| {
@@ -454,15 +507,19 @@ fn ego_turn_end_with_owned_exec_accepts_input_and_shows_working() {
     feed(&[(Some("busy"), "turn_end", Some("t1"))]);
     assert_eq!(
         ego_readiness(&state, sid),
-        ("idle".into(), "working".into(), true),
-        "turn ended with an owned exec: working, but input is accepted"
+        ("idle".into(), "idle".into(), true),
+        "turn ended with an owned exec: idle composer, input accepted"
     );
     assert!(state.session_state_with_shell(sid).unwrap().background_work);
     feed(&[(Some("busy"), "", None)]);
     assert_eq!(
         ego_readiness(&state, sid),
-        ("idle".into(), "working".into(), true),
+        ("idle".into(), "idle".into(), true),
         "composer re-entry repeats owned busy without a turn"
+    );
+    assert!(
+        state.session_state_with_shell(sid).unwrap().background_work,
+        "ownership stays published for suspend safety"
     );
     // The exec settles; its collection runs as an automatic turn.
     feed(&[(Some("busy"), "turn_start", Some("t2"))]);
@@ -493,7 +550,8 @@ fn ego_owned_work_settled_after_the_turn_returns_to_idle() {
             (Some("busy"), "turn_end", Some("t1")),
         ],
     );
-    assert_eq!(ego_readiness(&state, sid).1, "working");
+    assert_eq!(ego_readiness(&state, sid).1, "idle");
+    assert!(state.session_state_with_shell(sid).unwrap().background_work);
     feed_ego(
         &mut processor,
         &state,
@@ -576,14 +634,14 @@ fn ego_native_session_end_clears_stale_owned_work() {
                 processor.process_chunk("\x1b]7770;state=busy\x07", &silence, sid, &state);
             }
             if event == "session_end" {
+                // An ended turn with owned work shows its ready composer
+                // (idle); an open turn is still working (#3185-fa22).
+                let before = state.session_state_with_shell(sid).unwrap();
                 assert_eq!(
-                    state
-                        .session_state_with_shell(sid)
-                        .unwrap()
-                        .agent_state
-                        .as_deref(),
-                    Some("working")
+                    before.agent_state.as_deref(),
+                    Some(if end_open_turn { "working" } else { "idle" })
                 );
+                assert_eq!(before.background_work, !end_open_turn);
             }
             let payload = base64::engine::general_purpose::STANDARD.encode(frame.to_string());
             processor.process_chunk(

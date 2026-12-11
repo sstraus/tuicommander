@@ -1,5 +1,5 @@
 use super::native_cohort::{Cohort, StoryPin};
-use super::native_test_support::Fixture;
+use super::native_test_support::{Fixture, publish_native_fixture};
 use super::neutral::{NeutralLimits, NeutralStartRequest};
 use super::neutral_execution::NeutralExecution;
 use super::neutral_runtime::NeutralHost;
@@ -78,7 +78,6 @@ pub(super) fn child(
         .host
         .catalog(f.context.workspace_path().to_str().unwrap())
         .unwrap();
-    let handlers = f.host.registry().available_handlers();
     let native = catalog
         .get(&DescriptorId {
             namespace: "native".into(),
@@ -87,7 +86,7 @@ pub(super) fn child(
         })
         .unwrap();
     let template = f.start("workspace.pin", json!({}));
-    let mut definition = template.publication.definition;
+    let mut definition = template.publication.definition.clone();
     definition.conditions.clear();
     definition.collections.clear();
     definition.forks.clear();
@@ -139,16 +138,16 @@ pub(super) fn child(
             ("blocked".into(), "blocked".into()),
         ]),
     );
-    let publication = workflows
-        .save_neutral_publication(
-            f.context.workspace_path().to_str().unwrap(),
-            &format!("cohort-{}", cohort.plan),
-            0,
-            definition,
-            &catalog,
-            &handlers,
-        )
-        .unwrap();
+    let publication = publish_native_fixture(
+        &workflows,
+        f.host.as_ref(),
+        &catalog,
+        f.context.workspace_path().to_str().unwrap(),
+        &format!("cohort-{}", cohort.plan),
+        0,
+        definition,
+    )
+    .unwrap();
     let pin = PublicationPin {
         reference: PublicationRef {
             project: publication.project.clone(),
@@ -193,7 +192,7 @@ pub(super) fn parent(
         .unwrap();
     let handlers = registry.available_handlers();
     let (_, _, template, _) = super::neutral_execution_tests::fixture(20, false);
-    let mut definition = template.publication.definition;
+    let mut definition = template.publication.definition.clone();
     definition.conditions.clear();
     definition.collections.clear();
     definition.forks.clear();
@@ -224,9 +223,16 @@ pub(super) fn parent(
         },
     )]);
     definition.control = serde_json::from_value(json!({"nodes":{"start":{"type":"start"},"work":{"type":"activity","activity":0},"completed":{"type":"end","outcome":"completed"},"blocked":{"type":"end","outcome":"blocked"}},"edges":{"start":{"next":"work"},"work":{"completed":"completed","blocked":"blocked"}}})).unwrap();
-    let publication = workflows
-        .save_neutral_publication(project, "cohort-parent", 0, definition, &catalog, &handlers)
-        .unwrap();
+    let publication = publish_native_fixture(
+        workflows,
+        f.host.as_ref(),
+        &catalog,
+        project,
+        "cohort-parent",
+        0,
+        definition,
+    )
+    .unwrap();
     let request = NeutralStartRequest {
         publication: PublicationRef {
             project: project.into(),
@@ -243,6 +249,7 @@ pub(super) fn parent(
             max_activations: 30,
             max_concurrency: 1,
             max_duration_ms: 300_000,
+            effect_quotas: Default::default(),
         },
     };
     let run = f

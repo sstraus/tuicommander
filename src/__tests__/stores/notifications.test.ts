@@ -86,10 +86,6 @@ describe("notificationsStore", () => {
 		nativeSend.mockReset();
 		localStorage.clear();
 
-		vi.doMock("@tauri-apps/api/core", () => ({
-			invoke: mockInvoke,
-		}));
-
 		vi.doMock("@tauri-apps/api/window", () => ({
 			getCurrentWindow: () => ({
 				setBadgeCount: mockSetBadgeCount,
@@ -390,6 +386,18 @@ describe("notificationsStore", () => {
 				);
 				// Should have removed legacy key
 				expect(localStorage.getItem("tui-commander-notifications")).toBeNull();
+			});
+		});
+
+		// Catches: deleting the only copy of the legacy config after a failed backend save.
+		it("keeps the legacy localStorage copy when the backend save fails", async () => {
+			localStorage.setItem("tui-commander-notifications", JSON.stringify({ enabled: false, volume: 0.7 }));
+			mockInvoke.mockImplementation((cmd: string) =>
+				cmd === "save_notification_config" ? Promise.reject(new Error("io error")) : Promise.resolve(undefined),
+			);
+			await testInScopeAsync(async () => {
+				await store.hydrate();
+				expect(localStorage.getItem("tui-commander-notifications")).not.toBeNull();
 			});
 		});
 

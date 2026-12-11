@@ -23,13 +23,13 @@ pub(crate) async fn manager(state: &Arc<AppState>) -> &mode_manager::DesignModeM
                     }
                 }),
             );
-            let mut events = state.event_bus.subscribe();
+            let mut events = state.event_bus.subscribe_shared();
             let closing = manager.clone();
             tokio::spawn(async move {
                 loop {
-                    match events.recv().await {
+                    match events.recv().await.as_ref().map(|shared| &shared.event) {
                         Ok(crate::state::AppEvent::SessionClosed { session_id, .. }) => {
-                            closing.session_closed(&session_id).await;
+                            closing.session_closed(session_id).await;
                         }
                         Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

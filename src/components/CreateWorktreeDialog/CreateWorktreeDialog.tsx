@@ -2,6 +2,7 @@ import { type Component, createEffect, createMemo, createSignal, For, onCleanup,
 import type { BaseRefOption } from "../../hooks/useRepository";
 import { t } from "../../i18n";
 import { registerModal } from "../../stores/modalStack";
+import { isImeComposing } from "../../utils/enterKey";
 import { validateBranchName } from "../RenameBranchDialog/RenameBranchDialog";
 import d from "../shared/dialog.module.css";
 import { Button } from "../ui/Button";
@@ -159,7 +160,7 @@ export const CreateWorktreeDialog: Component<CreateWorktreeDialogProps> = (props
 		registerModal(props.onClose);
 
 		const handleKeydown = (e: KeyboardEvent) => {
-			if (e.key === "Enter") {
+			if (e.key === "Enter" && !isImeComposing(e)) {
 				e.preventDefault();
 				handleCreate();
 			}

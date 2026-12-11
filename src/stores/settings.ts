@@ -1,15 +1,17 @@
 import { createSignal } from "solid-js";
-import { createStore } from "solid-js/store";
+import { createStore, reconcile } from "solid-js/store";
 import appChoiceOptions from "../../src-tauri/src/settings/app_choice_options.json";
+import { settingStoreDefaults } from "../generated/settingStoreDefaults";
 import { setLocale } from "../i18n";
 import { invoke } from "../invoke";
-import { settingNumberDefault } from "../services/settingsCatalogue";
+import { clampToSchema } from "../services/settingsCatalogue";
 import { settingsRefresh } from "../services/settingsRefresh";
 import { HttpRpcError } from "../transport/http";
 import type { IssueFilterMode } from "../types";
 import { isAcpConfigured } from "../utils/acpAvailability";
 import { runSerializedConfigWrite, updateAppConfig } from "../utils/updateAppConfig";
 import { appLogger } from "./appLogger";
+import { registerBlockFoldingGate } from "./terminals";
 import { toastsStore } from "./toasts";
 
 // Legacy storage keys for one-time migration
@@ -92,6 +94,7 @@ interface RustAppConfig {
 	standby_timeout_minutes?: number;
 	custom_launchers?: CustomLauncher[];
 	inline_blame_enabled?: boolean;
+	github_use_gh_cli?: boolean;
 	/** The one binary the host may launch for ACP. Empty means ACP is unconfigured. */
 	ego_executable?: string;
 	/** Optional ego user-config profile for AI Chat ACP launches. */
@@ -290,6 +293,8 @@ interface SettingsStoreState {
 	webviewUnloadMinutes: number;
 	customLaunchers: CustomLauncher[];
 	inlineBlameEnabled: boolean;
+	/** Use the gh CLI login as a GitHub token source, after env tokens and before OAuth. */
+	githubUseGhCli: boolean;
 	/**
 	 * Path to the ego binary the AI Chat panel talks ACP to.
 	 *
@@ -354,11 +359,12 @@ function createSettingsStore() {
 		blockFoldingEnabled: true,
 		indexStrategy: "active_and_switch",
 		standbyTimeoutMinutes: 5,
-		indexMemoryBudgetMb: settingNumberDefault("app.index_memory_budget_mb"),
-		attachmentMaxBytes: settingNumberDefault("app.attachment_max_bytes"),
-		webviewUnloadMinutes: settingNumberDefault("app.background.webview_unload_minutes"),
+		indexMemoryBudgetMb: settingStoreDefaults["app.index_memory_budget_mb"],
+		attachmentMaxBytes: settingStoreDefaults["app.attachment_max_bytes"],
+		webviewUnloadMinutes: settingStoreDefaults["app.background.webview_unload_minutes"],
 		customLaunchers: [],
 		inlineBlameEnabled: true,
+		githubUseGhCli: true,
 		egoExecutable: "",
 		egoProfile: "",
 		aiChatMasterPrompt: "",
@@ -435,12 +441,13 @@ function createSettingsStore() {
 		values.blockFoldingEnabled = config.block_folding_enabled ?? true;
 		values.indexStrategy = (config.index_strategy as SettingsStoreState["indexStrategy"]) ?? "active_and_switch";
 		values.standbyTimeoutMinutes = config.standby_timeout_minutes ?? 5;
-		values.indexMemoryBudgetMb = config.index_memory_budget_mb ?? settingNumberDefault("app.index_memory_budget_mb");
-		values.attachmentMaxBytes = config.attachment_max_bytes ?? settingNumberDefault("app.attachment_max_bytes");
+		values.indexMemoryBudgetMb = config.index_memory_budget_mb ?? settingStoreDefaults["app.index_memory_budget_mb"];
+		values.attachmentMaxBytes = config.attachment_max_bytes ?? settingStoreDefaults["app.attachment_max_bytes"];
 		values.webviewUnloadMinutes =
-			config.background?.webview_unload_minutes ?? settingNumberDefault("app.background.webview_unload_minutes");
+			config.background?.webview_unload_minutes ?? settingStoreDefaults["app.background.webview_unload_minutes"];
 		values.customLaunchers = config.custom_launchers ?? [];
 		values.inlineBlameEnabled = config.inline_blame_enabled ?? true;
+		values.githubUseGhCli = config.github_use_gh_cli ?? true;
 		values.egoExecutable = config.ego_executable ?? "";
 		values.egoProfile = config.ego_profile ?? "";
 		values.aiChatMasterPrompt = config.ai_chat_master_prompt ?? "";
@@ -506,6 +513,7 @@ function createSettingsStore() {
 			standby_timeout_minutes: values.standbyTimeoutMinutes,
 			custom_launchers: [...values.customLaunchers],
 			inline_blame_enabled: values.inlineBlameEnabled,
+			github_use_gh_cli: values.githubUseGhCli,
 			ego_executable: values.egoExecutable,
 			ego_profile: values.egoProfile,
 			ai_chat_master_prompt: values.aiChatMasterPrompt,
@@ -653,10 +661,10 @@ function createSettingsStore() {
 						await updateAppConfig<RustAppConfig>((config) => {
 							config.ide = legacyIde;
 						});
-					} catch {
-						/* ignore migration failure */
+						localStorage.removeItem(LEGACY_KEYS.IDE);
+					} catch (err) {
+						appLogger.warn("config", "Legacy IDE migration failed, will retry next launch", err);
 					}
-					localStorage.removeItem(LEGACY_KEYS.IDE);
 				}
 				// Clean up legacy session key
 				localStorage.removeItem(LEGACY_KEYS.SESSION);
@@ -701,13 +709,13 @@ function createSettingsStore() {
 
 		/** Set terminal font weight */
 		setFontWeight(weight: number): void {
-			setState("fontWeight", Math.max(100, Math.min(900, Math.round(weight / 100) * 100)));
+			setState("fontWeight", clampToSchema("app.font_weight", Math.round(weight / 100) * 100));
 			save();
 		},
 
 		/** Set default font size */
 		setDefaultFontSize(size: number): void {
-			setState("defaultFontSize", Math.max(8, Math.min(32, size)));
+			setState("defaultFontSize", clampToSchema("app.default_font_size", size));
 			save();
 		},
 
@@ -789,7 +797,7 @@ function createSettingsStore() {
 		},
 
 		setStandbyTimeoutMinutes(minutes: number): void {
-			setState("standbyTimeoutMinutes", Math.max(0, Math.min(60, minutes)));
+			setState("standbyTimeoutMinutes", clampToSchema("app.standby_timeout_minutes", minutes));
 			save();
 		},
 
@@ -853,7 +861,7 @@ function createSettingsStore() {
 
 		/** Set max tab name length */
 		setMaxTabNameLength(length: number): void {
-			setState("maxTabNameLength", Math.max(10, Math.min(60, length)));
+			setState("maxTabNameLength", clampToSchema("app.max_tab_name_length", length));
 			save();
 		},
 
@@ -874,7 +882,9 @@ function createSettingsStore() {
 
 		/** Replace the full list of custom launchers (add/edit/remove all go through here) */
 		setCustomLaunchers(launchers: CustomLauncher[]): void {
-			setState("customLaunchers", launchers);
+			// Keyed by id so an edited row keeps its identity: a plain replace rebuilds the
+			// row's inputs on every keystroke and drops their focus.
+			setState("customLaunchers", reconcile(launchers, { key: "id" }));
 			save();
 		},
 
@@ -1011,6 +1021,17 @@ function createSettingsStore() {
 			save();
 		},
 
+		/** Saves at once, not debounced: the GitHub page refreshes the token source after it. */
+		async setGithubUseGhCli(enabled: boolean): Promise<void> {
+			setState("githubUseGhCli", enabled);
+			if (!hydrated) return save(); // logs the refusal, writes nothing
+			if (saveTimer) {
+				clearTimeout(saveTimer);
+				saveTimer = null;
+			}
+			await persist();
+		},
+
 		setCursorStyle(style: SettingsStoreState["cursorStyle"]): void {
 			setState("cursorStyle", style);
 			save();
@@ -1051,14 +1072,9 @@ function createSettingsStore() {
 			return IDE_NAMES[state.ide] || IDE_NAMES[DEFAULTS.ide];
 		},
 
-		/** Whether the AI Chat panel is offered at all.
-		 *
-		 * Its own `ai_chat_enabled` sub-flag went with the embedded engine
-		 * (#784-0aec) — there is nothing left for a second toggle to switch on.
-		 * The panel is a shell until ego drives it (#785-58ca), so it stays behind
-		 * the experimental master toggle, which is off by default. */
+		/** AI Chat is always reachable; its checklist owns missing prerequisites. */
 		isAiChatEnabled(): boolean {
-			return state.experimentalFeaturesEnabled;
+			return true;
 		},
 
 		/** Whether an ego binary is named at all. Rust refuses every connect while
@@ -1081,6 +1097,7 @@ function createSettingsStore() {
 }
 
 export const settingsStore = createSettingsStore();
+registerBlockFoldingGate(() => settingsStore.state.blockFoldingEnabled);
 
 // Debug registry — expose app settings for MCP introspection
 import { registerDebugSnapshot } from "./debugRegistry";

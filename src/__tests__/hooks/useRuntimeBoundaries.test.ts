@@ -32,7 +32,7 @@ vi.mock("../../platform", () => ({
 	isQuickSwitcherActive: mockPlatform.active,
 	isQuickSwitcherRelease: mockPlatform.release,
 }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { error: vi.fn(), warn: vi.fn() } }));
+
 vi.mock("../../stores/dictation", () => ({
 	dictationStore: { state: { enabled: true, hotkey: "Space", capturingHotkey: false, longPressMs: 300 } },
 }));

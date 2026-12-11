@@ -1,5 +1,16 @@
 # Remote Access
 
+## Local HTTP authentication
+
+Loopback HTTP connections (`127.0.0.1` and `::1`) need no credentials by default.
+Set `services.auth.require_local_auth` to `true` to require the existing token,
+session cookie or Basic Auth on local protected routes. The default is `false`,
+including when the field is absent from an existing configuration. The flag is
+read for each request after the updated backend has been loaded. Explicit
+credentials still use normal verification and retain their caller provenance.
+Non-loopback clients still require authentication. Host and Origin checks and
+endpoint-specific access rules are unchanged.
+
 ## Headless GitHub monitoring
 
 `tuic-remote` supports the same GitHub poller controls and repository status, PR and issue reads as the desktop server. Use `/repo/github-poller/start` and `/repo/github-poller/stop` over its Unix socket or authenticated HTTP API. Poller events reach `/events` without a WebView. GitHub account setup and mutation routes are not exposed by the headless router. A repository without a GitHub remote needs no GitHub credentials for a lifecycle check.
@@ -101,12 +112,16 @@ Separate from remote access, TUICommander runs an **HTTP API server** for AI too
 
 - The server always listens on an IPC listener: Unix domain socket at `<config_dir>/mcp.sock` on macOS/Linux, or named pipe `\\.\pipe\tuicommander-mcp` on Windows
 - AI agents connect via the `tuic-bridge` sidecar binary, which translates MCP stdio transport to the IPC listener
-- Bridge configs are auto-installed on first launch for supported agents (Claude Code, Cursor, Windsurf, VS Code, Zed, Amp, Gemini, Codex, Grok, opencode, Droid, goose, pi) — and only for the ones present on the machine, so TUICommander never creates a config directory for a tool you do not have. On every subsequent launch, the bridge path is verified and updated if stale (from reinstalls, updates, or moves)
+- An MCP cancellation notification is acknowledged without a JSON-RPC reply. This does not stop an upstream tool that is already running.
+- Bridge configs are auto-installed on first launch for supported agents (Claude Code, Cursor, Windsurf, VS Code, Zed, Amp, Antigravity, Codex, Grok, opencode, Droid, goose, pi) — and only for the ones present on the machine, so TUICommander never creates a config directory for a tool you do not have. On every subsequent launch, the bridge path is verified and updated if stale (from reinstalls, updates, or moves)
 - The `mcp_server_enabled` config key controls whether MCP protocol tools are exposed, not the server itself
 - **Settings** → **MCP** → **HTTP API Server** shows server status and active session count
-- Local MCP callers submit one managed-agent command with `session action=submit`; the same response reports child terminal movement or a precise timeout, so callers must not split text/Enter or poll afterward. Raw `session action=input` remains write-only. Mutating session actions, including `submit`, agent spawn, launch and mail, are available to a remote MCP client that signs in with the URL token, session cookie or Basic Auth; a client without credentials gets none of them
+- Local MCP callers submit one managed-agent command with `session action=submit`; the same response reports child terminal movement or a precise timeout, so callers must not split text/Enter or poll afterward. Raw `session action=input` remains write-only. On a remote session it runs on the owning host with the same arguments, including `special_key` and `wait_ms`; the caller needs the same owner authority as for a local write. Mutating session actions, including `submit`, agent spawn, launch and mail, are available to a remote MCP client that signs in with the URL token, session cookie or Basic Auth; a client without credentials gets none of them
 
 The Unix socket is accessible only to the current user (filesystem permissions) and requires no authentication — it's designed for local tool integration, not remote access.
+
+Use `GET /agent/run-configs` on a remote host to discover its saved agent profiles
+and their **When to use** notes before selecting a profile to launch there.
 
 ## Mobile Companion
 
@@ -308,7 +323,7 @@ Hold Send with a finger or mouse, then select **Queue** to hold your current age
 - **Question cards** — Single-choice, multiple-choice and free-text cards use the selected theme and open above the terminal key bar, leaving its keys available. Native ego selectors open automatically; use the header question action to hide or reopen them. If a typed reply requires an option selection, the question controls reopen and the draft stays editable. Free-text cards still open on request.
 - **Session detail** — Opening an ego free-text question card preserves your unsent answer. Send submits the complete answer through the guarded human-reply path, whether the card is open or closed; a refused reply keeps the draft. Live output streaming, quick-reply chips (Yes/No/Enter/Ctrl-C), text input. The terminal keybar Ctrl button opens Ctrl+C, Ctrl+B, Ctrl+D and Ctrl+Enter. A choice sends once and closes; tap outside or press Escape to dismiss. Ctrl+C and Ctrl+D use danger colours. Ctrl+Enter is agent-aware: it submits in Claude Code, steers a busy turn in ego, and inserts a newline in Codex, OpenCode, Goose, Grok and pi. Other agents use documented or conservative fallback keys; ordinary Enter remains the submit key.
 - **Files** — Browse a configured repository, view `.md` files as rendered Markdown or other text as plain text, and tap Edit to change and save source files up to 1 MB
-- **Question banner** — Instant notification when any agent needs input, with quick-reply buttons
+- **Needs you** — Tap the count to see session questions, workflow approvals, manual checks and Fabbrica requests. Each row is tappable and shows its project. Open a session question or approval directly. A manual check opens the same story detail as desktop, including its exact acceptance criteria and check/QA actions. Fabbrica requests open their console; outside requests also offer Accept and Decline.
 - **Activity feed** — Chronological event feed grouped by time
 - **Progress** — Select a project with journal entries to read its recent reports
 - **Remote sessions** — Open live output and close a session on its connected owning machine from the same phone page
@@ -317,7 +332,7 @@ Hold Send with a finger or mouse, then select **Queue** to hold your current age
 ### Tips
 
 - Pull down on the sessions list to refresh
-- The question banner appears on all screens — you don't need to be on the sessions tab to respond
+- Needs you is available from the main mobile tabs, not just Sessions. In a terminal, use its existing question controls.
 - Sound notifications can be toggled in the mobile Settings tab
 
 ## SSH Tunnel Management
@@ -445,6 +460,11 @@ For an installed service, Connect waits for the SSH forwarding port and retries 
 3. Enter the URL of the remote daemon (e.g., `http://10.0.0.5:9877`)
 4. Set the auth username and password
 5. Save — health polling begins immediately
+
+The target can also be another desktop TUICommander with **Remote Access**
+enabled: use its Remote Access URL (default port `9876`) and the username and
+password set there. The desktop serves `GET /health` without credentials, like
+the daemon, and keeps every other route authenticated.
 
 A URL that points back at the TUICommander you are configuring is refused with
 "this very TUICommander instance — a machine cannot mirror itself". The check
@@ -669,6 +689,11 @@ its arguments, its environment and the `CC_ENV_FLAGS` that reach the PTY. The sa
 covers the agent hook toggles (`hook_instrumentation`, `native_status_signals`) and the
 upstream MCP servers, which are dialled by the backend that holds them.
 
+The tab bar's `+` menu checks which agent binaries the repository's daemon can
+find. It shows the detected agents that are enabled in the desktop's preferences,
+using the daemon's run profiles. **Terminal** is available immediately; if the
+check or profile load fails, the menu does not substitute desktop agents.
+
 Adding an upstream MCP server saves its configuration and credentials on the selected machine. A rejected duplicate name preserves that machine’s existing credentials. Use the existing server’s Edit form to replace a credential.
 
 The frontend keeps one copy per machine, read the first time that machine is needed and
@@ -866,6 +891,15 @@ give it a separate OS user and HOME rather than sharing those files with another
 owner.
 
 ### Workers that take work only from assignments
+
+Use `--no-workflow-triggers` to prevent enabled local workflow bindings from
+starting runs, while explicit workflow assignments and existing runs continue.
+This switch is separate from the automation scheduler switch below and defaults
+to off. Factory nodes can also select their private lease credential broker with
+`--factory-credentials-socket /run/fabbrica/credential-INSTANCE.sock`; only the
+owning node registers credentials, and desktop accounts are unchanged. See
+[Factory workflow credentials](../backend/workflows.md#ci-wait-and-factory-workers).
+
 
 Start a worker with `--no-automations` when all its work must arrive through
 assigned workflow runs:
@@ -1080,3 +1114,5 @@ credential owner to infer the result of remote authentication.
 ### Remote session closure
 
 MCP `session action=close` accepts a remote `connection_id` or connection-qualified session reference. The host resolves aliases on the owning daemon and sends authenticated `DELETE /sessions/{id}`. The caller's own PTY remains protected from self-close, and non-loopback MCP callers cannot invoke destructive close actions. A disconnected connection reports an error; it never falls back to a local session. HTTP DELETE and local MCP close use the same teardown, session-closed events and retained output tombstone. Repeating a close of a retained tombstone succeeds. Explicit close remains user-directed and is not limited to abandoned shells.
+
+MCP `repo action=list` on the desktop reads each repository of a remote connection from its daemon: branch, status and the worktree inventory come from the remote host, not from a local path of the same name. When the daemon is disconnected, the row shows `status: "unavailable"` and `remote_error`.

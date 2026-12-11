@@ -30,7 +30,9 @@ use dashmap::DashMap;
 use futures_util::StreamExt;
 
 use crate::AppState;
+use crate::boss_attention::{AttentionItem, AttentionKind, BossAttention};
 use crate::mcp_http::types::SessionInfo;
+use crate::sse::{Decoder, Frame};
 use crate::state::AppEvent;
 
 /// Wait before re-seeding after the event stream ends. A daemon restart, a
@@ -63,6 +65,121 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 #[derive(Default)]
 pub(crate) struct RemoteSessions {
     by_connection: DashMap<String, HashMap<String, SessionInfo>>,
+    manual_checks: DashMap<String, ManualChecks>,
+}
+
+#[derive(Default, PartialEq)]
+struct ManualChecks {
+    items: Vec<AttentionItem>,
+    warning: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct OwnerAttention {
+    items: Vec<AttentionItem>,
+    warnings: Vec<String>,
+}
+
+pub(crate) fn add_manual_checks(state: &AppState, result: &mut BossAttention) {
+    for owner in &state.remote_sessions.manual_checks {
+        result.items.extend(owner.items.iter().cloned());
+        let offline = state.remote.base_url(owner.key()).is_none();
+        if let Some(reason) = if offline {
+            Some("connection unavailable")
+        } else {
+            owner.warning.as_deref()
+        } {
+            result
+                .warnings
+                .push(format!("Remote manual checks ({}): {reason}", owner.key()));
+        }
+    }
+    result.warnings.sort();
+}
+
+pub(crate) fn forget_manual_checks(state: &AppState, connection_id: &str) {
+    if state
+        .remote_sessions
+        .manual_checks
+        .remove(connection_id)
+        .is_some()
+    {
+        republish(
+            state,
+            connection_id,
+            "boss-attention-changed",
+            serde_json::json!({}),
+        );
+    }
+}
+
+async fn refresh_manual_checks(
+    state: &AppState,
+    client: &reqwest::Client,
+    connection_id: &str,
+    base_url: &str,
+    token: Option<&str>,
+) {
+    // Query only the owning daemon, never its mirror, even in a hub cycle.
+    let read = async {
+        let response = daemon_read(client, base_url, "/agents/attention?local_only=true", token)
+            .timeout(SEED_TIMEOUT)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.without_url().to_string())?;
+        response
+            .json::<OwnerAttention>()
+            .await
+            .map_err(|e| e.without_url().to_string())
+    }
+    .await;
+    if state.remote.base_url(connection_id).as_deref() != Some(base_url) {
+        return;
+    }
+    let mut entry = state
+        .remote_sessions
+        .manual_checks
+        .entry(connection_id.to_owned())
+        .or_default();
+    let next = match read {
+        Ok(reply) if reply.warnings.is_empty() => {
+            let mut items: Vec<_> = reply
+                .items
+                .into_iter()
+                .filter(|item| {
+                    item.kind == AttentionKind::ManualCheck && item.connection_id.is_none()
+                })
+                .collect();
+            // Length prefix keeps the key unambiguous even if connection ids contain colons.
+            for item in &mut items {
+                item.id = format!("remote:{}:{connection_id}:{}", connection_id.len(), item.id);
+                item.connection_id = Some(connection_id.to_owned());
+            }
+            ManualChecks {
+                items,
+                warning: None,
+            }
+        }
+        Ok(_) => ManualChecks {
+            items: entry.items.clone(),
+            warning: Some("owner returned an incomplete snapshot".into()),
+        },
+        Err(error) => ManualChecks {
+            items: entry.items.clone(),
+            warning: Some(error),
+        },
+    };
+    if next != *entry {
+        *entry = next;
+        drop(entry);
+        republish(
+            state,
+            connection_id,
+            "boss-attention-changed",
+            serde_json::json!({}),
+        );
+    }
 }
 
 /// Every mirrored session, as session-list rows.
@@ -103,6 +220,16 @@ fn store_seed(state: &AppState, connection_id: &str, rows: Vec<SessionInfo>) {
         .insert(connection_id.to_string(), rows);
 }
 
+fn store_and_announce_seed(state: &Arc<AppState>, connection_id: &str, rows: Vec<SessionInfo>) {
+    store_seed(state, connection_id, rows);
+    republish(
+        state,
+        connection_id,
+        "remote-session-list-changed",
+        serde_json::json!({}),
+    );
+}
+
 // Cached report stages cease to be current when their authoritative refresh fails.
 fn invalidate_stages(state: &Arc<AppState>, connection_id: &str) {
     if let Some(mut rows) = state.remote_sessions.by_connection.get_mut(connection_id) {
@@ -125,21 +252,30 @@ pub(crate) fn store_seed_for_test(state: &AppState, connection_id: &str, rows: V
     store_seed(state, connection_id, rows);
 }
 
-/// Read the daemon's session list.
-async fn seed(
+fn daemon_read(
     client: &reqwest::Client,
     base_url: &str,
+    path: &str,
     token: Option<&str>,
-) -> Result<Vec<SessionInfo>, String> {
-    let url = format!("{}/sessions", base_url.trim_end_matches('/'));
-    let mut request = client.get(&url).timeout(SEED_TIMEOUT);
+) -> reqwest::RequestBuilder {
+    let mut request = client.get(format!("{}{path}", base_url.trim_end_matches('/')));
     if let Some(token) = token {
         request = request.header(
             reqwest::header::COOKIE,
             format!("{}={token}", crate::mcp_http::auth::SESSION_COOKIE),
         );
     }
-    let response = request
+    request
+}
+
+/// Read the daemon's session list.
+async fn seed(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+) -> Result<Vec<SessionInfo>, String> {
+    let response = daemon_read(client, base_url, "/sessions", token)
+        .timeout(SEED_TIMEOUT)
         .send()
         .await
         .map_err(|e| e.without_url().to_string())?;
@@ -180,9 +316,11 @@ pub(crate) const ORIGIN_MARKER: &str = "__tuic_origin";
 /// Repository changes additionally produce `remote-repo-changed`, whose consumer
 /// verifies the owning connection before refreshing through that connection.
 #[cfg_attr(all(not(feature = "desktop"), not(test)), allow(dead_code))]
-const WINDOW_MIRRORABLE_EVENTS: [&str; 18] = [
+const WINDOW_MIRRORABLE_EVENTS: [&str; 20] = [
     "boss-attention-changed",
+    "chat-view-changed",
     "remote-repo-changed",
+    "remote-session-list-changed",
     "session-state-changed",
     "settings-changed",
     "session-closed",
@@ -225,81 +363,7 @@ fn repository_change(event: &str, payload: &serde_json::Value) -> Option<serde_j
     Some(serde_json::json!({"repo_path": path, "kind": kind}))
 }
 
-/// One decoded SSE frame.
-struct Frame {
-    event: String,
-    data: String,
-}
-
-/// Feed raw SSE bytes in, get whole frames out.
-///
-/// Hand-written rather than an SSE client crate for one reason: the frames are
-/// republished verbatim, so nothing here needs to understand them, and a
-/// dependency that parses into its own event type would only have to be undone.
-/// Comment lines (`:` keep-alives) and `id:` are dropped — the daemon's ids are
-/// its own counter and mean nothing on this machine.
-///
-/// The buffer holds **bytes**, not text, and a line is decoded only once it is
-/// whole. Decoding each network chunk first is what a naive version did, and a
-/// multibyte character that straddled two chunks was replaced with U+FFFD
-/// before the decoder ever saw it — a corrupted question, tab title or path,
-/// with nothing downstream able to tell it apart from what the daemon sent.
-#[derive(Default)]
-struct FrameDecoder {
-    buffer: Vec<u8>,
-    event: Option<String>,
-    data: Vec<String>,
-}
-
-impl FrameDecoder {
-    /// Append a chunk and return every frame it completed.
-    fn push(&mut self, chunk: &[u8]) -> Vec<Frame> {
-        self.buffer.extend_from_slice(chunk);
-        let mut frames = Vec::new();
-        // A frame ends at a blank line, so the last (possibly partial) line
-        // stays in the buffer until more bytes arrive.
-        while let Some(newline) = self.buffer.iter().position(|b| *b == b'\n') {
-            let raw = &self.buffer[..newline];
-            let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-            let line = String::from_utf8_lossy(raw).into_owned();
-            self.buffer.drain(..=newline);
-            if line.is_empty() {
-                if let Some(frame) = self.take_frame() {
-                    frames.push(frame);
-                }
-                continue;
-            }
-            if line.starts_with(':') {
-                continue;
-            }
-            let (field, value) = match line.split_once(':') {
-                Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
-                None => (line.as_str(), ""),
-            };
-            match field {
-                "event" => self.event = Some(value.to_string()),
-                "data" => self.data.push(value.to_string()),
-                _ => {}
-            }
-        }
-        frames
-    }
-
-    fn take_frame(&mut self) -> Option<Frame> {
-        let event = self.event.take();
-        let data = std::mem::take(&mut self.data);
-        // A frame with no `event:` is a plain `message`, which this backend
-        // never sends; one with no `data:` carries nothing to republish.
-        let event = event?;
-        if data.is_empty() {
-            return None;
-        }
-        Some(Frame {
-            event,
-            data: data.join("\n"),
-        })
-    }
-}
+const MAX_PENDING_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Apply one frame: patch the mirrored rows, then repeat it locally.
 ///
@@ -307,6 +371,10 @@ impl FrameDecoder {
 /// a created or closed session changes the list, and the daemon's event carries
 /// less than its `GET /sessions` row does.
 fn apply_frame(state: &Arc<AppState>, connection_id: &str, frame: &Frame) -> bool {
+    // The daemon publishes named events only; unnamed messages are not mirrored.
+    if frame.event.is_empty() {
+        return false;
+    }
     let Ok(payload) = serde_json::from_str::<serde_json::Value>(&frame.data) else {
         tracing::warn!(
             source = "remote",
@@ -373,7 +441,7 @@ fn apply_frame(state: &Arc<AppState>, connection_id: &str, frame: &Frame) -> boo
             // Stages include host-owned report/epoch facts absent from this push.
             true
         }
-        "boss-attention-changed" => true,
+        "boss-attention-changed" | "repositories-changed" => true,
         "session-created" | "session-closed" | "pty-exit" => true,
         _ => false,
     };
@@ -414,7 +482,7 @@ fn patch_state(state: &Arc<AppState>, connection_id: &str, payload: &serde_json:
 ///
 /// The payload leaves here stamped with `ORIGIN_MARKER`, which is what stops a
 /// third machine from mirroring it onward.
-fn republish(state: &Arc<AppState>, connection_id: &str, event: &str, payload: serde_json::Value) {
+fn republish(state: &AppState, connection_id: &str, event: &str, payload: serde_json::Value) {
     let mut payload = payload;
     if let Some(body) = payload.as_object_mut() {
         let mut origin = serde_json::json!({ "connection": connection_id });
@@ -492,15 +560,7 @@ async fn consume_stream(
     token: Option<&str>,
     idle: Duration,
 ) -> Result<(), String> {
-    let url = format!("{}/events", base_url.trim_end_matches('/'));
-    let mut request = client.get(&url);
-    if let Some(token) = token {
-        request = request.header(
-            reqwest::header::COOKIE,
-            format!("{}={token}", crate::mcp_http::auth::SESSION_COOKIE),
-        );
-    }
-    let response = request
+    let response = daemon_read(client, base_url, "/events", token)
         .send()
         .await
         .map_err(|e| e.without_url().to_string())?;
@@ -511,8 +571,10 @@ async fn consume_stream(
     // daemon restart. Each successful subscription starts a fresh hint epoch.
     if state.remote.base_url(connection_id).as_deref() == Some(base_url) {
         crate::remote_runtime::resync_connected(state, connection_id);
+        // Subscribe first so a transition racing the seed remains queued in SSE.
+        refresh_manual_checks(state, client, connection_id, base_url, token).await;
     }
-    let mut decoder = FrameDecoder::default();
+    let mut decoder = Decoder::new(MAX_PENDING_FRAME_BYTES);
     let mut stream = response.bytes_stream();
     loop {
         let next = tokio::time::timeout(idle, stream.next()).await.map_err(|_| {
@@ -523,11 +585,18 @@ async fn consume_stream(
         })?;
         let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|e| e.without_url().to_string())?;
-        for frame in decoder.push(&chunk) {
+        for frame in decoder.push(&chunk)? {
             if apply_frame(state, connection_id, &frame) {
+                if matches!(
+                    frame.event.as_str(),
+                    "boss-attention-changed" | "repositories-changed" | "lagged"
+                ) && state.remote.base_url(connection_id).as_deref() == Some(base_url)
+                {
+                    refresh_manual_checks(state, client, connection_id, base_url, token).await;
+                }
                 match seed(client, base_url, token).await {
                     Ok(rows) => {
-                        store_seed(state, connection_id, rows);
+                        store_and_announce_seed(state, connection_id, rows);
                         // Wake after the authoritative rows replace the cache. Keep
                         // the remote origin stamp so this cannot echo around a hub.
                         republish(
@@ -571,7 +640,7 @@ async fn run(state: Arc<AppState>, connection_id: String, retry_delay: Duration)
         };
         let token = state.remote.token(&connection_id);
         match seed(&client, &base_url, token.as_deref()).await {
-            Ok(rows) => store_seed(&state, &connection_id, rows),
+            Ok(rows) => store_and_announce_seed(&state, &connection_id, rows),
             Err(e) => {
                 invalidate_stages(&state, &connection_id);
                 tracing::warn!(
@@ -639,15 +708,31 @@ mod tests {
     use super::*;
     use crate::state::tests_support::make_test_app_state;
 
+    /// Catches: a peer that never ends a line growing the decoder without bound
+    /// (review #175).
+    #[test]
+    fn decoder_refuses_an_unbounded_unfinished_frame() {
+        let mut decoder = Decoder::new(MAX_PENDING_FRAME_BYTES);
+        let chunk = vec![b'a'; 1024 * 1024];
+        let mut result = Ok(Vec::new());
+        for _ in 0..9 {
+            result = decoder.push(&chunk);
+            if result.is_err() {
+                break;
+            }
+        }
+        assert!(result.is_err());
+    }
+
     fn frames(chunks: &[&str]) -> Vec<(String, String)> {
         frame_bytes(&chunks.iter().map(|c| c.as_bytes()).collect::<Vec<_>>())
     }
 
     fn frame_bytes(chunks: &[&[u8]]) -> Vec<(String, String)> {
-        let mut decoder = FrameDecoder::default();
+        let mut decoder = Decoder::new(MAX_PENDING_FRAME_BYTES);
         let mut out = Vec::new();
         for chunk in chunks {
-            for frame in decoder.push(chunk) {
+            for frame in decoder.push(chunk).unwrap() {
                 out.push((frame.event, frame.data));
             }
         }
@@ -800,6 +885,7 @@ mod tests {
             }],
         );
         let frame = Frame {
+            id: String::new(),
             event: "session-state-changed".into(),
             data:
                 r#"{"session_id":"s1","state":{"awaiting_input":true,"question_text":"pick one"}}"#
@@ -810,6 +896,62 @@ mod tests {
         let session_state = rows[0].state.as_ref().expect("the row carries state");
         assert!(session_state.awaiting_input);
         assert_eq!(session_state.question_text.as_deref(), Some("pick one"));
+    }
+
+    // Catches collapsing identical story IDs across owners or treating an
+    // unavailable owner (or a partial read) as an authoritative empty list.
+    #[tokio::test]
+    async fn manual_checks_follow_each_owners_authoritative_http_snapshot() {
+        let mut server = mockito::Server::new_async().await;
+        let state = make_test_app_state();
+        let client = state.remote.http_client();
+        let url = server.url();
+        for owner in ["first", "second"] {
+            state.remote.force_connected_for_test(owner, &url, None);
+        }
+        let qa = server
+            .mock("GET", "/agents/attention?local_only=true")
+            .with_body(r#"{"items":[{"id":"story:qa","kind":"manual_check","title":"Check it","detail":"Manual checks are waiting.","options":[],"project":"/same/repo","planId":"release","story":{"id":"qa","title":"Check it","status":"qa"}}],"warnings":[]}"#)
+            .expect(2)
+            .create_async()
+            .await;
+        for owner in ["first", "second"] {
+            refresh_manual_checks(&state, &client, owner, &url, None).await;
+        }
+        qa.assert_async().await;
+        qa.remove_async().await;
+        let project = || {
+            let mut view = crate::boss_attention::BossAttention::default();
+            add_manual_checks(&state, &mut view);
+            view.items.sort_by(|a, b| a.id.cmp(&b.id));
+            view
+        };
+        let view = project();
+        assert_eq!(view.items.len(), 2);
+        assert_ne!(view.items[0].id, view.items[1].id);
+        assert_eq!(view.items[0].connection_id.as_deref(), Some("first"));
+        assert_eq!(view.items[1].connection_id.as_deref(), Some("second"));
+        let failed = server
+            .mock("GET", "/agents/attention?local_only=true")
+            .with_body(r#"{"items":[],"warnings":["Story state unavailable"]}"#)
+            .create_async()
+            .await;
+        refresh_manual_checks(&state, &client, "first", &url, None).await;
+        failed.assert_async().await;
+        failed.remove_async().await;
+        assert_eq!(project().items.len(), 2);
+        assert_eq!(project().warnings.len(), 1);
+        let resolved = server
+            .mock("GET", "/agents/attention?local_only=true")
+            .with_body(r#"{"items":[],"warnings":[]}"#)
+            .create_async()
+            .await;
+        refresh_manual_checks(&state, &client, "first", &url, None).await;
+        resolved.assert_async().await;
+        let view = project();
+        assert_eq!(view.items.len(), 1);
+        assert_eq!(view.items[0].connection_id.as_deref(), Some("second"));
+        assert_eq!(view.warnings, [] as [String; 0]);
     }
 
     // Catches: a failed authoritative refresh keeps an old remote stage current,
@@ -875,6 +1017,7 @@ mod tests {
         let state = Arc::new(make_test_app_state());
         let mut rx = state.event_bus.subscribe();
         let frame = Frame {
+            id: String::new(),
             event: "session-state-changed".into(),
             data: r#"{"session_id":"s1","state":{"awaiting_input":true}}"#.into(),
         };
@@ -900,6 +1043,7 @@ mod tests {
             &state,
             "vps",
             &Frame {
+                id: String::new(),
                 event: "session-created".into(),
                 data: r#"{"session_id":"s1"}"#.into(),
             }
@@ -908,6 +1052,7 @@ mod tests {
             &state,
             "vps",
             &Frame {
+                id: String::new(),
                 event: "pty-activity".into(),
                 data: r#"{"session_id":"s1"}"#.into(),
             }
@@ -927,6 +1072,7 @@ mod tests {
             &state,
             "vps",
             &Frame {
+                id: String::new(),
                 event: "pty-activity".into(),
                 data: r#"{"session_id":"s1"}"#.into(),
             }
@@ -949,6 +1095,7 @@ mod tests {
             &state,
             "other-machine",
             &Frame {
+                id: String::new(),
                 event,
                 data: first_hop.to_string(),
             },
@@ -968,6 +1115,7 @@ mod tests {
             &state,
             "vps",
             &Frame {
+                id: String::new(),
                 event: "pty-activity".into(),
                 data: "[1,2,3]".into(),
             },
@@ -983,7 +1131,9 @@ mod tests {
     #[test]
     fn only_safe_mirrored_events_reach_the_desktop_window() {
         for event in [
+            "chat-view-changed",
             "remote-repo-changed",
+            "remote-session-list-changed",
             "session-state-changed",
             "session-closed",
             "progress-recorded",
@@ -1024,6 +1174,7 @@ mod tests {
         let mut rx = state.event_bus.subscribe();
         for event in ["repo-changed", "worktree-created", "worktree-removed"] {
             let frame = Frame {
+                id: String::new(),
                 event: event.into(),
                 data: r#"{"repo_path":"/remote/repo","kind":"git-state","workspace_id":"feature"}"#
                     .into(),
@@ -1077,6 +1228,7 @@ mod tests {
                 &state,
                 "disconnected",
                 &Frame {
+                    id: String::new(),
                     event: event.into(),
                     data: r#"{"repo_path":"/remote/repo","kind":"git-state"}"#.into(),
                 },
@@ -1109,6 +1261,7 @@ mod tests {
         let mut rx = state.event_bus.subscribe();
         for event in ["mcp-confirm", "mcp-confirm-resolved"] {
             let frame = Frame {
+                id: String::new(),
                 event: event.into(),
                 data: r#"{"request_id":"same"}"#.into(),
             };
@@ -1128,6 +1281,7 @@ mod tests {
             &state,
             "vps",
             &Frame {
+                id: String::new(),
                 event: "mcp-confirm".into(),
                 data: r#"{"request_id":"late"}"#.into(),
             },
@@ -1161,6 +1315,7 @@ mod tests {
         );
         let mut rx = state.event_bus.subscribe();
         apply_frame(&state, "vps", &Frame {
+            id: String::new(),
             event: "mcp-toast".into(),
             data: r#"{"title":"Need input","message":"Which branch?","level":"warn","sound":"attention","origin_session_id":"peer-1","origin_repo_path":"/remote/repo","name":"forged"}"#.into(),
         });
@@ -1186,6 +1341,7 @@ mod tests {
             &state,
             "vps",
             &Frame {
+                id: String::new(),
                 event,
                 data: payload.to_string(),
             },
@@ -1203,6 +1359,7 @@ mod tests {
         crate::remote_runtime::teardown(&state, "vps");
         let mut rx = state.event_bus.subscribe();
         let toast = Frame {
+            id: String::new(),
             event: "mcp-toast".into(),
             data: r#"{"title":"Old","level":"error","sound":null}"#.into(),
         };
@@ -1219,6 +1376,7 @@ mod tests {
             &state,
             "vps",
             &Frame {
+                id: String::new(),
                 event: "mcp-toast".into(),
                 data: r#"{"title":"New","level":"info","sound":null}"#.into(),
             },
@@ -1242,6 +1400,7 @@ mod tests {
             &state,
             "vps",
             &Frame {
+                id: String::new(),
                 event: "pty-activity".into(),
                 data: "not json".into(),
             },
@@ -1292,6 +1451,14 @@ mod tests {
             .expect(2)
             .create_async()
             .await;
+        // Each subscription also seeds this owner's manual checks. An unmatched
+        // request would publish an attention warning unrelated to the resync.
+        let attention = server
+            .mock("GET", "/agents/attention?local_only=true")
+            .with_body(r#"{"items":[],"warnings":[]}"#)
+            .expect(2)
+            .create_async()
+            .await;
         let state = Arc::new(make_test_app_state());
         state
             .remote
@@ -1324,6 +1491,7 @@ mod tests {
             assert!(rx.try_recv().is_err(), "other owners must not resync");
         }
         route.assert_async().await;
+        attention.assert_async().await;
     }
 
     // Catches: daemon lag propagating as a global SSE resync or failing to
@@ -1339,6 +1507,7 @@ mod tests {
             .force_connected_for_test("b", "http://other:9876", None);
         let mut rx = state.event_bus.subscribe();
         let frame = Frame {
+            id: String::new(),
             event: "lagged".into(),
             data: r#"{"missed":3}"#.into(),
         };
@@ -1452,6 +1621,7 @@ mod tests {
             seen,
             vec![
                 "session-state-changed",
+                "remote-session-list-changed",
                 "boss-attention-changed",
                 "pty-activity"
             ]
@@ -1555,6 +1725,53 @@ mod tests {
         assert_eq!(mirrored_rows(&state).len(), 1);
     }
 
+    // Catches a missing initial wake, a wrong connection stamp, or an empty list at wake time.
+    #[tokio::test]
+    async fn initial_seed_announces_its_connection_with_rows_available() {
+        let mut server = mockito::Server::new_async().await;
+        let list = server
+            .mock("GET", "/sessions")
+            .with_header("content-type", "application/json")
+            .with_body(r#"[{"session_id":"initial-pty"}]"#)
+            .create_async()
+            .await;
+        let _stream = server
+            .mock("GET", "/events")
+            .with_header("content-type", "text/event-stream")
+            .with_body("")
+            .create_async()
+            .await;
+        let state = Arc::new(make_test_app_state());
+        state
+            .remote
+            .force_connected_for_test("vps", &server.url(), None);
+        let mut events = state.event_bus.subscribe();
+        assert!(mirrored_rows(&state).is_empty());
+        let mirror = run(Arc::clone(&state), "vps".into(), Duration::from_secs(60));
+        let wake = tokio::select! {
+            event = tokio::time::timeout(Duration::from_secs(5), events.recv()) => {
+                event.expect("the initial seed must announce itself").unwrap()
+            }
+            _ = mirror => panic!("the mirror exited before announcing its initial seed"),
+        };
+        let AppEvent::RemoteMirrored {
+            connection_id,
+            event,
+            payload,
+        } = wake
+        else {
+            panic!("expected a mirrored session list notification");
+        };
+        assert_eq!(event, "remote-session-list-changed");
+        assert_eq!(connection_id, "vps");
+        assert_eq!(payload["__tuic_origin"]["connection"], "vps");
+        let rows = mirrored_rows(&state);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, "initial-pty");
+        assert_eq!(rows[0].connection_id.as_deref(), Some("vps"));
+        list.assert_async().await;
+    }
+
     /// A stream that stops speaking is dead, not quiet.
     ///
     /// The daemon sends a keep-alive every 15s, so real silence means the socket
@@ -1622,6 +1839,7 @@ mod tests {
 
     fn critic_toast(data: &str) -> Frame {
         Frame {
+            id: String::new(),
             event: "mcp-toast".into(),
             data: data.into(),
         }

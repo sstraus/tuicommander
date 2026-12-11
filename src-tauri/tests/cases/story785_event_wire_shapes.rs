@@ -12,8 +12,8 @@
 //! variant that cannot be written is indistinguishable from one nobody has sent
 //! yet until something tries.
 
-use agent_client_protocol::schema::v1;
 use serde_json::{Value, json};
+use tuicommander_lib::acp::schema as acp;
 use tuicommander_lib::acp::{
     AcpActiveTool, AcpAttachmentState, AcpChatActivity, AcpChatActivityState, AcpChildActivity,
     AcpClientEvent, AcpConnectionId, AcpConnectionState, AcpEventEnvelope, AcpHostRequestId,
@@ -44,7 +44,7 @@ fn every_event_kind_serializes_to_an_object_tagged_by_kind() {
         },
         AcpClientEvent::TurnStarted,
         AcpClientEvent::TurnSettled {
-            stop_reason: v1::StopReason::EndTurn,
+            stop_reason: acp::StopReason::EndTurn,
             usage: None,
         },
     ];
@@ -96,13 +96,10 @@ fn the_state_events_carry_the_state_under_a_fixed_key() {
 fn a_pending_interaction_names_its_ids_in_camel_case() {
     let value = serde_json::to_value(AcpPendingInteraction::Permission {
         request_id: AcpHostRequestId::new(),
-        session_id: v1::SessionId::new(SESSION),
-        request: Box::new(v1::RequestPermissionRequest::new(
-            v1::SessionId::new(SESSION),
-            v1::ToolCallUpdate::new(
-                v1::ToolCallId::new("call-1"),
-                v1::ToolCallUpdateFields::default(),
-            ),
+        session_id: acp::SessionId::new(SESSION),
+        request: Box::new(acp::RequestPermissionRequest::new(
+            acp::SessionId::new(SESSION),
+            "Write a file",
             vec![],
         )),
     })
@@ -132,7 +129,7 @@ fn an_event_frame_flattens_the_envelope_beside_its_kind() {
         connection_id,
         generation: 7,
         sequence: 42,
-        session_id: Some(v1::SessionId::new(SESSION)),
+        session_id: Some(acp::SessionId::new(SESSION)),
         turn_id: None,
         event: AcpClientEvent::TurnStarted,
     }));
@@ -163,7 +160,8 @@ fn interaction_events_name_their_request_id_in_camel_case() {
     let request_id = AcpHostRequestId::new();
     let settled = wire(AcpClientEvent::PermissionSettled {
         request_id,
-        outcome: v1::RequestPermissionOutcome::Cancelled,
+        receipt: None,
+        outcome: acp::RequestPermissionOutcome::Cancelled(acp::CancelledPermissionOutcome::new()),
     });
 
     assert_eq!(
@@ -233,36 +231,21 @@ fn a_session_authority_without_servers_is_accepted_and_reaches_nothing_yet() {
     );
 }
 
-/// The TUICommander entry a session gets, on the wire ego reads it from.
-///
-/// The ACP transport serializes to a tagged object with no command and no
-/// address, and this file exists because the Rust enum is the one reader that
-/// never sees the keys. What serves it is story 1156's.
-#[test]
-fn the_synthesised_entry_names_our_server_on_the_acp_transport() {
-    let value = serde_json::to_value(tuicommander_lib::acp::tuicommander_acp_mcp_server())
-        .expect("the entry must serialize");
-    assert_eq!(
-        value,
-        json!({ "type": "acp", "name": "tuicommander", "serverId": "tuicommander" }),
-        "no command, url or env: the connection is the server's address"
-    );
-}
-
 /// A tool call's `kind` must not collide with the event's own `kind` tag.
 ///
 /// `AcpClientEvent` is internally tagged on `kind` and its `SessionUpdate`
 /// variant is a newtype, so the update's fields are flattened beside that tag —
-/// and `ToolCall` has a field called `kind` too. Two keys of the same name in
+/// and `ToolCallUpdate` has a field called `kind` too. Two keys of the same name in
 /// one object is not an error anywhere: serde_json writes both, and every
 /// reader keeps the last, so the event would arrive announcing itself as a
 /// `read` rather than as a session update.
 #[test]
 fn a_tool_call_kind_does_not_overwrite_the_event_kind() {
-    let mut call = v1::ToolCall::new(v1::ToolCallId::new("t1"), "Read AGENTS.md");
-    call.kind = v1::ToolKind::Read;
+    let call = acp::ToolCallUpdate::new(acp::ToolCallId::new("t1"))
+        .title("Read AGENTS.md")
+        .kind(acp::ToolKind::Read);
     let event = AcpClientEvent::SessionUpdate {
-        update: Box::new(v1::SessionUpdate::ToolCall(call)),
+        update: Box::new(acp::SessionUpdate::ToolCallUpdate(call)),
     };
 
     let text = serde_json::to_string(&event).expect("the event must serialize");
@@ -293,9 +276,8 @@ fn an_activity_change_carries_the_whole_activity_in_camel_case() {
             title: "Write a file".into(),
         }],
         children: vec![AcpChildActivity {
-            turn_id: "t".into(),
-            item_id: "i".into(),
-            child: json!({"kind": "foreground", "turn": "f"}),
+            session_id: "child-1".into(),
+            title: Some("Review".into()),
         }],
         interrupted: false,
         revision: 7,
@@ -308,10 +290,52 @@ fn an_activity_change_carries_the_whole_activity_in_camel_case() {
                 "state": "awaiting",
                 "humanWaits": [{"requestId": request_id.to_string(), "kind": "question"}],
                 "tools": [{"toolCallId": "call-1", "title": "Write a file"}],
-                "children": [{"turnId": "t", "itemId": "i", "child": {"kind": "foreground", "turn": "f"}}],
+                "children": [{"sessionId": "child-1", "title": "Review"}],
                 "interrupted": false,
                 "revision": 7
             }
         })
     );
+}
+
+/// Story 3234: the v2 tool-call fields the transcript draws survive the typed
+/// projection. The connection re-serializes every agent update through the
+/// v2 schema, so a field the schema did not model would vanish here.
+// catches: `capabilities.cancel`, a terminal's output or a terminal chunk
+// dropped between the agent and the frontend, which hides Stop and the live terminal.
+#[test]
+fn v2_tool_call_capabilities_and_terminal_frames_reach_the_frontend() {
+    for (frame, pointer, expected) in [
+        (
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1",
+                "status": "in_progress", "capabilities": {"cancel": {}}}),
+            "/capabilities/cancel",
+            json!({}),
+        ),
+        (
+            json!({"sessionUpdate": "terminal_update", "terminalId": "term-1",
+                "command": "cargo test", "output": {"data": "cnVubmluZwo="}}),
+            "/output/data",
+            json!("cnVubmluZwo="),
+        ),
+        (
+            json!({"sessionUpdate": "terminal_output_chunk", "terminalId": "term-1",
+                "data": "b2sK"}),
+            "/data",
+            json!("b2sK"),
+        ),
+    ] {
+        let update: acp::SessionUpdate =
+            serde_json::from_value(frame.clone()).expect("a v2 session update");
+        let value = wire(AcpClientEvent::SessionUpdate {
+            update: Box::new(update),
+        });
+        let update = value.get("update").unwrap_or(&value);
+        assert_eq!(
+            update.pointer(pointer),
+            Some(&expected),
+            "{frame} -> {value}"
+        );
+        assert_eq!(update["sessionUpdate"], frame["sessionUpdate"], "{value}");
+    }
 }

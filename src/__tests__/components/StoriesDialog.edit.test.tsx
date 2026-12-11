@@ -9,7 +9,6 @@ import { nativeBackendStatusReply } from "../fixtures/nativeBackendStatus";
 
 vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
 vi.mock("../../stores/modalStack", () => ({ registerModal: vi.fn() }));
-vi.mock("../../stores/appLogger", () => ({ appLogger: { warn: vi.fn(), error: vi.fn() } }));
 
 const baseline: EditableStory = {
 	id: "story",
@@ -32,6 +31,8 @@ const updates = () =>
 		.mocked(invoke)
 		.mock.calls.filter(([, args]) => (args as { action?: { action: string } })?.action?.action === "update_story");
 beforeEach(() => {
+	// This subject exercises an explicitly selected plan, not the project-wide landing view.
+	storiesUi.reveal({ project: "/edit-test", planId: "plan", storyId: null });
 	status = "ready";
 	claimSession = null;
 	conflict = false;
@@ -62,7 +63,7 @@ beforeEach(() => {
 				},
 			};
 		if (action.action === "update_story") {
-			if (conflict) throw new Error("stale story revision: expected 7, current 8");
+			if (conflict) throw new Error("stale_revision: expected 7, current 8");
 			return { type: "story", value: { ...baseline, revision: 8 } };
 		}
 		throw new Error(`Unexpected action ${action.action}`);

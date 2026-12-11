@@ -1,13 +1,11 @@
 import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { afterEach, expect, it, vi } from "vitest";
 
-vi.mock("../../../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() },
-}));
 vi.mock("../../../transport", () => ({ rpc: vi.fn() }));
 
 import { UpstreamMcpPanel } from "../../../components/SettingsPanel/tabs/services/UpstreamMcpPanel";
 import { rpc, type UpstreamMcpServer } from "../../../transport";
+import { recordedIpcReply } from "../../mocks/tauri";
 
 afterEach(() => vi.clearAllMocks());
 
@@ -36,7 +34,7 @@ it.each([
 	const requests: { url: string; authorization: string }[] = [];
 	vi.mocked(rpc).mockImplementation(async (command, args) => {
 		if (command === "load_mcp_upstreams") return { servers: [original] };
-		if (command === "get_mcp_upstream_status") return { upstreams: [] };
+		if (command === "get_mcp_upstream_status") return recordedIpcReply(command);
 		if (command === "save_mcp_upstream_credential") vault = args?.token as string;
 		if (command === "save_mcp_upstreams") {
 			// The owned backend's real RPC contract persists AND connects before

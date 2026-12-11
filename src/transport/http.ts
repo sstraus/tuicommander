@@ -2,8 +2,17 @@ import { getRemoteBaseUrl, resolveOwningConnection, transportLogger, withRemoteT
 import { COMMAND_TABLE, mapCommandToHttp } from "./commandTable";
 import { isTauri } from "./environment";
 
+/** Normalize a structured IPC rejection to an Error without losing the backend code. */
+export function ipcRpcError(failure: unknown): unknown {
+	if (failure && typeof failure === "object" && "error" in failure && typeof failure.error === "string") {
+		return Object.assign(new Error(failure.error), { code: "code" in failure ? failure.code : undefined });
+	}
+	return failure;
+}
+
 export class HttpRpcError extends Error {
 	public readonly detail: string;
+	public readonly code?: string;
 
 	constructor(
 		public readonly command: string,
@@ -17,6 +26,7 @@ export class HttpRpcError extends Error {
 			const parsed: unknown = JSON.parse(body);
 			if (parsed && typeof parsed === "object" && "error" in parsed && typeof parsed.error === "string") {
 				detail = parsed.error;
+				if ("code" in parsed && typeof parsed.code === "string") this.code = parsed.code;
 			}
 		} catch {
 			// Plain-text HTTP errors already carry their useful message in body.
@@ -173,10 +183,11 @@ export function owningConnectionFor(command: string, args: Record<string, unknow
 export function rpc<T>(
 	command: string,
 	args: Record<string, unknown> = {},
-	explicitConnectionId?: string,
+	explicitConnectionId?: string | null,
 	signal?: AbortSignal,
 ): Promise<T> {
-	const connectionId = explicitConnectionId ?? owningConnectionFor(command, args);
+	const connectionId =
+		explicitConnectionId === null ? undefined : (explicitConnectionId ?? owningConnectionFor(command, args));
 	// Serialize write_pty per session in browser mode to prevent letter reordering
 	if (command === "write_pty" && (!isTauri() || connectionId)) {
 		const sessionId = (args.sessionId ?? args.id) as string;
@@ -241,6 +252,10 @@ export function rpc<T>(
  *  pays a module-registry lookup + Promise wrap that a plain reference avoids. */
 let cachedTauriInvoke: typeof import("@tauri-apps/api/core").invoke | undefined;
 
+function throwIpcRpcError(failure: unknown): never {
+	throw ipcRpcError(failure);
+}
+
 async function rpcImpl<T>(
 	command: string,
 	args: Record<string, unknown>,
@@ -254,9 +269,9 @@ async function rpcImpl<T>(
 		}
 		// Only pass args if non-empty (matches Tauri invoke signature)
 		if (Object.keys(args).length > 0) {
-			return cachedTauriInvoke<T>(command, args);
+			return cachedTauriInvoke<T>(command, args).catch(throwIpcRpcError);
 		}
-		return cachedTauriInvoke<T>(command);
+		return cachedTauriInvoke<T>(command).catch(throwIpcRpcError);
 	}
 
 	const mapping = mapCommandToHttp(command, args);

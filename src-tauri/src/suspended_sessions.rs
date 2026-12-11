@@ -52,11 +52,10 @@ pub(crate) fn suspend_with_reason(
     if state.session_maps.exit_codes.contains_key(session_id) {
         return Err("session has exited".into());
     }
-    if let Some(reason) = crate::mcp_http::mcp_transport_session_agent::suspend_refusal(&ss) {
+    if let Some(reason) = crate::launch_service::session::suspend_refusal(&ss) {
         return Err(reason.into());
     }
-    let tuic_session = crate::mcp_http::session::live_tuic_sessions_by_pty(state)
-        .remove(session_id)
+    let tuic_session = crate::launch_service::session::live_tuic_session_for_pty(state, session_id)
         .unwrap_or_else(|| session_id.into());
     let (cwd, worktree, name, shell) = {
         let session = state
@@ -87,7 +86,7 @@ pub(crate) fn suspend_with_reason(
     let mut record = SuspendedSession {
         tuic_session,
         session_id: session_id.into(),
-        agent_type: ss.agent_type.clone(),
+        agent_type: ss.agent_type.as_deref().map(str::to_owned),
         cwd,
         worktree,
         agent_session_id: value("agentSessionId"),
@@ -137,7 +136,7 @@ pub(crate) fn suspend_with_reason(
     let current = state
         .session_state_with_shell(session_id)
         .ok_or("no live session")?;
-    if let Some(reason) = crate::mcp_http::mcp_transport_session_agent::suspend_refusal(&current) {
+    if let Some(reason) = crate::launch_service::session::suspend_refusal(&current) {
         return Err(reason.into());
     }
     if !state.session_maps.sessions.contains_key(session_id) {

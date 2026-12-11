@@ -30,6 +30,9 @@ pub(crate) enum NeutralAction {
     ReplayTrigger {
         binding_id: String,
         resource: String,
+        /// Empty or absent: the latest generation retained for the resource,
+        /// so an operator can run a binding on one issue by hand.
+        #[serde(default)]
         generation: String,
         replay_id: String,
     },
@@ -87,6 +90,18 @@ pub(crate) enum NeutralAction {
         expected_version: u32,
         descriptor: ActivityDescriptor,
     },
+    /// Capture explicit UTF-8 text or a project-relative file as an immutable typed script.
+    SaveScript {
+        expected_version: u32,
+        script: Box<super::scripts::ScriptAuthoring>,
+    },
+    /// Register an exact publication of this project as a reusable subflow activity.
+    /// The backend reads the publication and pins its digest and interface.
+    SaveSubflow {
+        expected_version: u32,
+        id: super::super::catalog::DescriptorId,
+        publication: super::super::neutral_publication::PublicationRef,
+    },
     SaveChildDispatch {
         /// Absent: the cohort is a run-time input of stories this run created.
         #[serde(default)]
@@ -107,6 +122,11 @@ pub(crate) enum NeutralAction {
     Start {
         request: super::super::run::neutral::NeutralStartRequest,
     },
+    /// Reference is transport-only; it is not part of the durable start request.
+    StartFactory {
+        request: super::super::run::neutral::NeutralStartRequest,
+        credential_reference: String,
+    },
     /// Run the plan and story delivery workflow for one story; the same key
     /// resumes that run instead of starting another.
     StartDelivery {
@@ -116,14 +136,40 @@ pub(crate) enum NeutralAction {
     DeliveryRuns {
         story: String,
     },
+    /// The project's GitHub pull_request bindings that can review this pull
+    /// request (its web URL) by hand.
+    PrReviewTargets {
+        pull_request: String,
+    },
+    /// Review one pull request (its web URL) with the publication of its
+    /// pull_request binding. GitHub supplies the head and base now; the same
+    /// head and base return the run that already reviews them.
+    StartPrReview {
+        pull_request: String,
+        /// Required when several bindings review the repository.
+        #[serde(default)]
+        binding: Option<String>,
+    },
+    ListRuns {},
+    ReleaseWorkspace {
+        run_id: String,
+    },
     Inspect {
         run_id: String,
+        /// Absent: read from the first event.
+        #[serde(default)]
         after_sequence: i64,
+        /// Absent: the largest page the view accepts.
+        #[serde(default = "default_event_page")]
         limit: usize,
     },
     Events {
         run_id: String,
+        /// Absent: read from the first event.
+        #[serde(default)]
         after_sequence: i64,
+        /// Absent: the largest page the view accepts.
+        #[serde(default = "default_event_page")]
         limit: usize,
     },
     Cancel {
@@ -146,6 +192,16 @@ pub(crate) enum NeutralAction {
         key: super::super::run::NeutralEffectKey,
         revision: u64,
         approved: bool,
+    },
+    /// Reconcile an uncertain mutation in an ended run. Keeps its original
+    /// uncertainty and procedure; never resumes or repeats the mutation.
+    ResolveMutation {
+        run_id: String,
+        command_id: String,
+        expected_sequence: i64,
+        key: super::super::run::NeutralEffectKey,
+        /// Record how the retained reconciliation procedure was completed.
+        evidence: String,
     },
 }
 
@@ -205,8 +261,11 @@ pub(crate) enum NeutralReply {
     Operation(ActivityDescriptor),
     Preset(super::super::activity_preset::ActivityPreset),
     Inspection(Value),
+    WorkspaceRelease(Value),
     Events(Value),
     DeliveryRuns(Vec<Value>),
+    PrReviewTargets(Vec<super::super::run::neutral_pr_review::PrReviewTarget>),
+    Runs(Vec<Value>),
 }
 
 /// Designer renders this boundary; publishing still uses the normal draft API.
@@ -230,4 +289,40 @@ pub(crate) struct PublicationView {
     #[serde(flatten)]
     pub publication: NeutralPublication,
     pub editor: EditorMetadata,
+}
+
+/// The largest event page a run view accepts (`run/neutral_views.rs`).
+pub(crate) const MAX_EVENT_PAGE: usize = 500;
+
+fn default_event_page() -> usize {
+    MAX_EVENT_PAGE
+}
+
+#[cfg(test)]
+mod cursor_default_tests {
+    use super::NeutralAction;
+
+    // Catches: a caller that omits the cursor gets a 422 instead of the first page.
+    #[test]
+    fn inspect_and_events_default_to_the_first_full_page() {
+        for action in ["inspect", "events"] {
+            let parsed: NeutralAction =
+                serde_json::from_value(serde_json::json!({"action": action, "run_id": "r"}))
+                    .unwrap();
+            let (after, limit) = match parsed {
+                NeutralAction::Inspect {
+                    after_sequence,
+                    limit,
+                    ..
+                }
+                | NeutralAction::Events {
+                    after_sequence,
+                    limit,
+                    ..
+                } => (after_sequence, limit),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!((after, limit), (0, 500), "{action}");
+        }
+    }
 }

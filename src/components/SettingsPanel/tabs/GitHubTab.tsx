@@ -48,9 +48,17 @@ interface AuthStatus {
 	authenticated: boolean;
 	login: string | null;
 	avatar_url: string | null;
-	source: "env" | "oauth" | "none";
+	source: "env" | "oauth" | "gh_cli" | "none";
 	scopes: string | null;
 	error?: string | null;
+	gh_cli?: GhCliStatus;
+}
+
+/** The opt-in gh CLI token source. The backend never sends the token. */
+interface GhCliStatus {
+	enabled: boolean;
+	available: boolean;
+	problem: string | null;
 }
 
 interface RepoAccessErrorGroup {
@@ -116,6 +124,7 @@ interface RepoResolutionDto {
 const SOURCE_LABELS: Record<string, string> = {
 	oauth: "OAuth (Device Flow)",
 	env: "Environment variable",
+	gh_cli: "gh CLI login",
 	pat: "Personal Access Token",
 	none: "Not connected",
 };
@@ -367,6 +376,18 @@ export const GitHubTab: Component = () => {
 		}
 	}
 
+	/** Refresh status re-reads the gh CLI token on the backend, so read the auth status again after it. */
+	async function refreshStatus() {
+		await fetchDiagnostics(true);
+		await fetchStatus();
+	}
+
+	async function setUseGhCli(enabled: boolean) {
+		setError(null);
+		await settingsStore.setGithubUseGhCli(enabled);
+		await refreshStatus();
+	}
+
 	async function startLogin(additional = false) {
 		cancelled = false;
 		setError(null);
@@ -609,6 +630,10 @@ export const GitHubTab: Component = () => {
 						</div>
 					</Show>
 
+					<Show when={authStatus()?.source === "gh_cli"}>
+						<div class={s.hint}>Token provided by the gh CLI login (gh auth token).</div>
+					</Show>
+
 					<Show when={authStatus()?.source === "env"}>
 						<div class={s.hint}>Token provided via environment variable (GH_TOKEN or GITHUB_TOKEN).</div>
 						<div class={g.actions}>
@@ -684,7 +709,7 @@ export const GitHubTab: Component = () => {
 						</For>
 						<Button
 							data-non-setting="Refresh GitHub access diagnostics without changing authentication"
-							onClick={() => fetchDiagnostics(true)}
+							onClick={refreshStatus}
 						>
 							Refresh status
 						</Button>
@@ -747,6 +772,28 @@ export const GitHubTab: Component = () => {
 						</div>
 					</div>
 				</Show>
+
+				{/* Opt-in gh CLI token source: offered only when gh has a github.com login */}
+				<Show when={!polling() && authStatus()?.gh_cli}>
+					{(gh) => (
+						<Show
+							when={gh().available || gh().enabled}
+							fallback={<div class={s.hint}>gh CLI login: {gh().problem ?? "not available"}.</div>}
+						>
+							<SettingToggle
+								settingId="app.github_use_gh_cli"
+								row
+								checked={settingsStore.state.githubUseGhCli}
+								onChange={(v) => void setUseGhCli(v)}
+								label="Use gh CLI login"
+								hint="Use the token of the gh CLI login when no GH_TOKEN or GITHUB_TOKEN is set. It ranks before the OAuth login, so repositories of organizations that restrict OAuth apps stay visible."
+							/>
+							<Show when={gh().enabled && gh().problem}>
+								<div class={s.hint}>gh CLI login not used: {gh().problem}. GitHub uses the next token source.</div>
+							</Show>
+						</Show>
+					)}
+				</Show>
 			</SectionCard>
 
 			{/* PR settings — shown when authenticated */}
@@ -757,8 +804,8 @@ export const GitHubTab: Component = () => {
 						row
 						checked={settingsStore.state.autoShowPrPopover}
 						onChange={(v) => settingsStore.setAutoShowPrPopover(v)}
-						label="Auto-show PR popover"
-						hint="Automatically open the PR panel when a branch has an associated pull request"
+						label="Auto-show PR tab"
+						hint="Open the git panel PR tab when switching to a branch with an open pull request"
 					/>
 
 					<SettingToggle

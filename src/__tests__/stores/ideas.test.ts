@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.unmock("../../stores/appLogger");
+
 import { testInScope, testInScopeAsync } from "../helpers/store";
 
 const mockInvoke = vi.fn().mockResolvedValue(undefined);
@@ -22,8 +25,6 @@ describe("ideasStore", () => {
 	beforeEach(async () => {
 		vi.resetModules();
 		mockInvoke.mockReset().mockResolvedValue(undefined);
-
-		vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 
 		store = (await import("../../stores/ideas")).ideasStore;
 		// Mirror the real boot order (useAppBootstrap hydrates before any UI can mutate).
@@ -206,7 +207,6 @@ describe("ideasStore", () => {
 		async function freshStore(invokeImpl: () => Promise<unknown>) {
 			vi.resetModules();
 			mockInvoke.mockReset().mockImplementation(invokeImpl);
-			vi.doMock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 			return (await import("../../stores/ideas")).ideasStore;
 		}
 

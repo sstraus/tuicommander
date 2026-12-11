@@ -1,13 +1,17 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import blockedReport from "../__fixtures__/claudeBlockedSuggestions2082.json";
+import blockedCapture from "../__fixtures__/claudeBlockedSuggestions2082.json";
 import { CommandInput } from "../components/CommandInput";
 import { SlashMenuOverlay } from "../components/SlashMenuOverlay";
 import { TerminalKeybar } from "../components/TerminalKeybar";
 import { SessionDetailScreen } from "../screens/SessionDetailScreen";
 import type { SessionInfo } from "../useSessions";
+import { clearDictationPartial } from "../utils/dictationPartial";
+
+// The capture predates the host `activity` field; the host now sends `question` for it (#3281-3a0d).
+const blockedReport = { ...blockedCapture, state: { ...blockedCapture.state, activity: "question" as const } };
 
 const { rpc, voice } = vi.hoisted(() => ({
 	rpc: vi.fn(async (_command: string, _args?: unknown) => undefined),
@@ -138,7 +142,7 @@ describe("mobile terminal controls", () => {
 		}
 		expect(screen.queryByRole("button", { name: "Yes" })).toBeNull();
 		expect(screen.queryByRole("button", { name: "No" })).toBeNull();
-		expect(screen.getByText(/Input/)).toBeTruthy();
+		expect(screen.getByRole("button", { name: "claude" }).textContent).toMatch(/\bAwaiting\b/);
 	});
 
 	it("keeps generic confirmations for an awaiting question without choices", () => {
@@ -200,6 +204,8 @@ describe("mobile terminal controls", () => {
 				navigation: !!screen.queryByRole("button", { name: "Next" }),
 			});
 			cleanup();
+			// Both paths must start from an empty composer, not the draft the first one saved.
+			clearDictationPartial("session-1");
 			rpc.mockClear();
 			voice.available = false;
 			voice.armed = false;
@@ -215,7 +221,7 @@ describe("mobile terminal controls", () => {
 		expect(observations).toEqual([expected, expected]);
 	});
 
-	it("inserts slash at the selection without losing or submitting the draft", () => {
+	it("inserts slash at the selection without losing or submitting the draft", async () => {
 		let insertText: ((text: string) => void) | undefined;
 		render(() => (
 			<>
@@ -239,10 +245,12 @@ describe("mobile terminal controls", () => {
 		expect(input.value).toBe("unsent /");
 		expect(input.selectionStart).toBe(8);
 		expect(document.activeElement).toBe(input);
-		expect(rpc.mock.calls).toEqual([["write_pty", { sessionId: "session-1", data: "\x7f".repeat(5) + "/" }]]);
+		await waitFor(() =>
+			expect(rpc.mock.calls).toEqual([["write_pty", { sessionId: "session-1", data: "\x7f".repeat(5) + "/" }]]),
+		);
 		fireEvent.click(screen.getByRole("button", { name: "/" }));
 		expect(input.value).toBe("unsent //");
-		expect(rpc).toHaveBeenLastCalledWith("write_pty", { sessionId: "session-1", data: "/" });
+		await waitFor(() => expect(rpc).toHaveBeenLastCalledWith("write_pty", { sessionId: "session-1", data: "/" }));
 	});
 
 	it("keeps keybar slash draft local for atomic replies just like typing", () => {
@@ -267,7 +275,7 @@ describe("mobile terminal controls", () => {
 		expect(rpc).not.toHaveBeenCalled();
 	});
 
-	it("sends Tab and Escape to the agent after inserting keybar slash", () => {
+	it("sends Tab and Escape to the agent after inserting keybar slash", async () => {
 		let insertText: ((text: string) => void) | undefined;
 		render(() => (
 			<CommandInput
@@ -284,10 +292,10 @@ describe("mobile terminal controls", () => {
 		voice.armed = false;
 		voice.toggle.mockClear();
 		fireEvent.keyDown(input, { key: "Tab" });
-		expect(rpc).toHaveBeenCalledWith("write_pty", { sessionId: "session-1", data: "\t" });
+		await waitFor(() => expect(rpc).toHaveBeenCalledWith("write_pty", { sessionId: "session-1", data: "\t" }));
 		fireEvent.keyDown(input, { key: "Escape" });
 		expect(input.value).toBe("");
-		expect(rpc).toHaveBeenCalledWith("write_pty", { sessionId: "session-1", data: "\x1b" });
+		await waitFor(() => expect(rpc).toHaveBeenCalledWith("write_pty", { sessionId: "session-1", data: "\x1b" }));
 	});
 
 	it("omits removed slash commands and closes the menu without sending a choice", () => {

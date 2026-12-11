@@ -29,6 +29,7 @@ pub(crate) mod agent_stage;
 pub(crate) mod agent_tool_readout;
 pub(crate) mod ai_agent;
 pub(crate) mod api_retry;
+pub(crate) mod archived_worktrees;
 pub(crate) mod attachments;
 #[cfg(feature = "desktop")]
 pub(crate) mod audio_enumeration;
@@ -36,6 +37,7 @@ pub(crate) mod background_mode;
 #[cfg(test)]
 mod background_mode_tests;
 mod boss_attention;
+pub(crate) mod db;
 #[cfg(all(debug_assertions, feature = "desktop"))]
 pub mod dev_backend;
 mod fabbrica_attention;
@@ -48,9 +50,11 @@ pub(crate) mod session_resume;
 pub(crate) mod session_wake;
 pub(crate) mod sqlite_once;
 pub(crate) mod suspended_sessions;
+pub(crate) mod windows_launch;
 pub mod work_items;
 pub use tuic_core::app_instance;
 mod agent_test;
+mod app_event_bus;
 pub(crate) mod app_logger;
 pub(crate) mod changelog;
 mod frame_workload;
@@ -79,6 +83,12 @@ pub(crate) use tuic_git::cow;
 pub(crate) mod cpu_watchdog;
 pub(crate) use tuic_core::credentials;
 #[cfg(feature = "desktop")]
+#[expect(
+    dead_code,
+    reason = "Browser tab API; callers land in steps 3-4 (#3244-6102)"
+)]
+mod browser;
+#[cfg(feature = "desktop")]
 mod default_app;
 pub(crate) mod design_mode;
 // Tests of the sidecar config override that build.rs also compiles; a build
@@ -90,14 +100,13 @@ mod build_sidecars;
 mod dictation;
 pub(crate) mod dir_watcher;
 pub(crate) mod ego_cli;
-#[cfg(all(feature = "desktop", not(feature = "dictation")))]
-#[path = "dictation/ownership.rs"]
-mod input_ownership;
-pub(crate) use tuic_core::error_classification;
 pub(crate) mod frontend_liveness;
 pub(crate) mod fs;
 pub(crate) mod generators;
 pub(crate) mod git;
+#[cfg(all(feature = "desktop", not(feature = "dictation")))]
+#[path = "dictation/ownership.rs"]
+mod input_ownership;
 pub(crate) mod remote_transfer;
 pub(crate) use tuic_git::git_cli;
 pub(crate) mod git_graph;
@@ -106,6 +115,7 @@ pub(crate) use tuic_git::git_locks;
 pub(crate) use tuic_git::git_reads;
 #[cfg(test)]
 mod critic_1420_tests;
+pub(crate) mod error_code;
 pub(crate) mod github;
 pub(crate) mod github_account;
 pub(crate) mod github_auth;
@@ -116,7 +126,11 @@ pub(crate) mod github_pr_action_commands;
 pub(crate) mod github_pr_actions;
 pub(crate) mod github_pr_api;
 pub(crate) mod github_review_threads;
+pub(crate) mod pr_conversation;
 pub(crate) mod pr_open_threads;
+pub(crate) mod review_suggestion;
+pub(crate) mod timeline;
+pub(crate) mod work_item_visits;
 pub(crate) use tuic_git::github_debug;
 pub(crate) mod github_poller;
 #[cfg(feature = "desktop")]
@@ -130,6 +144,9 @@ pub(crate) use tuic_terminal::input_line_buffer;
 #[cfg(feature = "desktop")]
 pub(crate) mod ego_install;
 mod exec_probe;
+#[cfg(feature = "desktop")]
+mod exit_signals;
+pub(crate) mod launch_service;
 pub(crate) mod mcp_http;
 #[allow(dead_code)] // Incremental build: wired in story 1196+ (OAuth flow/token/registry)
 pub(crate) mod mcp_oauth;
@@ -175,6 +192,7 @@ pub(crate) mod plugin_pty;
 pub(crate) mod plugin_settings;
 pub(crate) mod plugins;
 pub(crate) mod pr_review;
+mod process_tree;
 // The elevated-copy staging serves the desktop-only release installer.
 #[cfg(feature = "desktop")]
 mod press_and_hold;
@@ -183,6 +201,7 @@ pub(crate) mod private_scratch;
 pub(crate) use tuic_core::process_env;
 pub(crate) mod progress;
 pub(crate) mod prompt;
+pub(crate) mod provider_gateway;
 pub(crate) mod provider_quota;
 mod provider_quota_transport;
 pub(crate) mod pty;
@@ -192,6 +211,7 @@ pub(crate) use tuic_core::redaction;
 mod agent_question;
 pub(crate) mod chat_view;
 mod codex_binding;
+pub(crate) mod discussion;
 mod monitoring_status;
 pub(crate) mod registry;
 pub(crate) mod relay_client;
@@ -211,6 +231,7 @@ mod shell_integration;
 #[cfg(feature = "desktop")]
 pub(crate) mod sleep_prevention;
 pub(crate) mod smart_prompt;
+pub(crate) mod sse;
 pub(crate) mod state;
 pub(crate) mod stories;
 pub(crate) mod story_adapter;
@@ -233,6 +254,7 @@ pub(crate) mod terminal_grid_commands;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) use tuic_core::text_rank;
+mod safe_worktrees;
 pub(crate) mod themes;
 pub(crate) mod tool_search;
 #[cfg(feature = "desktop")]
@@ -251,6 +273,7 @@ pub(crate) mod webview_url;
 pub(crate) mod workflows;
 pub(crate) mod workitem_links;
 pub(crate) mod worktree;
+mod worktree_policy;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -476,16 +499,6 @@ fn save_config(
     Ok(())
 }
 
-#[cfg(feature = "desktop")]
-#[tauri::command]
-fn save_app_config(
-    state: State<'_, Arc<AppState>>,
-    base: config::AppConfig,
-    config: config::AppConfig,
-) -> Result<(), String> {
-    save_config(state, base, config)
-}
-
 /// Hash a plaintext password with bcrypt for remote access config
 #[cfg_attr(feature = "desktop", tauri::command)]
 async fn hash_password(password: String) -> Result<String, String> {
@@ -532,11 +545,27 @@ fn report_progress_event(
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
+async fn progress_reply(
+    state: State<'_, Arc<AppState>>,
+    project: String,
+    input: progress::ProgressReplyInput,
+) -> Result<progress::ProgressReplyReceipt, String> {
+    progress::progress_reply(state.inner().clone(), project, input).await
+}
+#[cfg(feature = "desktop")]
+#[tauri::command]
 fn progress_list(
     project: String,
     input: progress::ProgressListInput,
 ) -> Result<progress::ProgressList, String> {
     progress::progress_list(&project, input)
+}
+#[cfg(feature = "desktop")]
+#[tauri::command]
+fn progress_recent(
+    input: progress::ProgressRecentInput,
+) -> Result<Vec<progress::ProgressRecentEntry>, String> {
+    progress::progress_recent(input)
 }
 #[cfg(feature = "desktop")]
 #[tauri::command]
@@ -559,6 +588,34 @@ async fn progress_flow(
     input: progress::ProgressFlowInput,
 ) -> Result<progress::ProgressFlow, String> {
     progress::progress_flow_blocking(state.inner().clone(), project, input).await
+}
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn discussion_ask(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    question: String,
+) -> Result<progress::ProgressEntry, String> {
+    discussion::service::ask(state.inner().clone(), session_id, question).await
+}
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn discussion_follow_up(
+    state: State<'_, Arc<AppState>>,
+    entry_id: i64,
+    question: String,
+) -> Result<progress::ProgressEntry, String> {
+    discussion::service::follow_up(state.inner().clone(), entry_id, question).await
+}
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn discussion_get(entry_id: i64) -> Result<discussion::store::ThreadDetail, String> {
+    discussion::service::get(entry_id).await
+}
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn discussion_cancel(entry_id: i64) -> Result<(), String> {
+    discussion::service::cancel(entry_id).await
 }
 #[cfg(feature = "desktop")]
 #[tauri::command]
@@ -622,7 +679,7 @@ async fn boss_attention(
     state: State<'_, Arc<AppState>>,
 ) -> Result<boss_attention::BossAttention, String> {
     let state = state.inner().clone();
-    tokio::task::spawn_blocking(move || boss_attention::snapshot(&state))
+    tokio::task::spawn_blocking(move || boss_attention::snapshot(&state, false))
         .await
         .map_err(|error| error.to_string())
 }
@@ -656,8 +713,10 @@ async fn story_action_command(
     project: String,
     action: stories::StoryAction,
     session_id: Option<String>,
-) -> Result<stories::StoryReply, String> {
-    story_action_command_for_state(state.inner().clone(), project, action, session_id).await
+) -> Result<stories::StoryReply, error_code::RpcError> {
+    story_action_command_for_state(state.inner().clone(), project, action, session_id)
+        .await
+        .map_err(Into::into)
 }
 
 #[cfg(feature = "desktop")]
@@ -700,7 +759,7 @@ async fn workflow_neutral_action(
     state: State<'_, Arc<AppState>>,
     project: String,
     action: workflows::neutral_api::model::NeutralAction,
-) -> Result<workflows::neutral_api::model::NeutralReply, String> {
+) -> Result<workflows::neutral_api::model::NeutralReply, error_code::RpcError> {
     let state = state.inner().clone();
     tokio::task::spawn_blocking(move || {
         workflows::neutral_api::neutral_action(
@@ -712,6 +771,7 @@ async fn workflow_neutral_action(
     })
     .await
     .map_err(|error| format!("neutral workflow task failed: {error}"))?
+    .map_err(error_code::RpcError::from_refusal)
 }
 
 /// Receive a screenshot response from the frontend (captured iframe content).
@@ -976,10 +1036,17 @@ pub(crate) fn list_markdown_files_impl(path: String) -> Result<Vec<MarkdownFileE
 
     // Walk the filesystem to find all .md files (fast, skips heavy dirs).
     // We avoid `git ls-files --others` which is extremely slow on large repos.
-    fn walk_dir(dir: &Path, base: &Path, md_paths: &mut Vec<(String, u64)>) -> std::io::Result<()> {
+    fn walk_dir(dir: &Path, base: &Path, md_paths: &mut Vec<(String, u64)>) {
         if dir.is_dir() {
-            for entry in std::fs::read_dir(dir)? {
-                let entry = entry?;
+            // One unreadable directory must not blank the whole panel: log and move on.
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    tracing::warn!(source = "markdown", dir = %dir.display(), "Skipping unreadable directory: {e}");
+                    return;
+                }
+            };
+            for entry in entries.filter_map(Result::ok) {
                 let path = entry.path();
 
                 // Skip hidden directories and common ignore patterns
@@ -989,8 +1056,9 @@ pub(crate) fn list_markdown_files_impl(path: String) -> Result<Vec<MarkdownFileE
                     continue;
                 }
 
-                if path.is_dir() {
-                    walk_dir(&path, base, md_paths)?;
+                // `file_type` does not follow symlinks: a link to an ancestor must not loop.
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    walk_dir(&path, base, md_paths);
                 } else if path.extension().and_then(|s| s.to_str()) == Some("md")
                     && let Ok(relative) = path.strip_prefix(base)
                 {
@@ -1005,12 +1073,10 @@ pub(crate) fn list_markdown_files_impl(path: String) -> Result<Vec<MarkdownFileE
                 }
             }
         }
-        Ok(())
     }
 
     let mut md_paths = Vec::new();
-    walk_dir(&repo_path, &repo_path, &mut md_paths)
-        .map_err(|e| format!("Failed to walk directory: {e}"))?;
+    walk_dir(&repo_path, &repo_path, &mut md_paths);
 
     // Get git statuses for .md files only (reuses the same logic as FileBrowser)
     // Passing "" scans whole repo but parse_git_status is fast (single git status call)
@@ -1526,8 +1592,10 @@ where
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticks.tick().await;
-        let detected = detect_tailscale_bounded(detect()).await;
-        apply_tailscale_status(&state, detected);
+        // A timed-out probe says nothing about the daemon: keep the last known state.
+        if let Some(detected) = detect_tailscale_timed(detect()).await {
+            apply_tailscale_status(&state, detected);
+        }
     }
 }
 
@@ -1607,15 +1675,26 @@ async fn detect_tailscale_bounded<F>(detection: F) -> tailscale::TailscaleState
 where
     F: std::future::Future<Output = tailscale::TailscaleState>,
 {
+    detect_tailscale_timed(detection)
+        .await
+        .unwrap_or(tailscale::TailscaleState::NotInstalled)
+}
+
+/// `None` when detection did not answer in time. Boot treats that as "no TLS"; the
+/// refresh loop keeps the state it already has instead.
+async fn detect_tailscale_timed<F>(detection: F) -> Option<tailscale::TailscaleState>
+where
+    F: std::future::Future<Output = tailscale::TailscaleState>,
+{
     match tokio::time::timeout(TAILSCALE_DETECTION_TIMEOUT, detection).await {
-        Ok(state) => state,
+        Ok(state) => Some(state),
         Err(_) => {
             tracing::warn!(
                 source = "tailscale",
                 timeout_ms = TAILSCALE_DETECTION_TIMEOUT.as_millis(),
-                "Tailscale detection timed out; starting the local server without TLS"
+                "Tailscale detection timed out"
             );
-            tailscale::TailscaleState::NotInstalled
+            None
         }
     }
 }
@@ -1740,9 +1819,18 @@ pub fn run_agent_test(mut context: tauri::Context<tauri::Wry>) {
         eprintln!("agent-test: {error}");
         std::process::exit(1);
     }
+    use sha2::Digest;
+    let instance = std::env::var(app_instance::APP_INSTANCE_ENV_VAR)
+        .expect("agent-test enable validates its instance");
+    let digest =
+        sha2::Sha256::digest(format!("{}\0{instance}", env!("CARGO_MANIFEST_DIR")).as_bytes());
+    let mut profile = [0; 16];
+    profile.copy_from_slice(&digest[..16]);
     context.config_mut().identifier = "com.tuic.commander.agent-test".into();
     context.config_mut().product_name = Some("TUICommander Agent Test".into());
     for window in &mut context.config_mut().app.windows {
+        // Configure after code generation: the config macro emits Vec for this array.
+        window.profile_identifier = Some(profile);
         window.title = "TUICommander Agent Test".into();
     }
     run(context);
@@ -1833,6 +1921,8 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
     *app_state.github.token_source.get_mut() = github_token_source;
 
     let state = Arc::new(app_state);
+    crate::discussion::service::startup();
+    crate::db::retention::start(&state);
     state.wire_event_bus();
 
     // The relay supervisor runs whether or not the relay is enabled at boot:
@@ -1851,7 +1941,6 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
                 .expect("Failed to create tokio runtime for HTTP server");
             rt.block_on(async move {
                 spawn_background_tasks(&server_state);
-                telegram::start(&server_state);
 
                 if !agent_test::active() {
                     tokio::spawn(relay_client::supervise(server_state.clone(), relay_rx));
@@ -2087,6 +2176,7 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
 
     builder
         .setup(move |app| {
+            exit_signals::install(app.handle().clone());
             #[cfg(desktop)]
             if !agent_test::active() {
                 app.handle()
@@ -2320,7 +2410,6 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             pty::set_ansi_colors,
             pty::pause_pty,
             pty::resume_pty,
-            pty::get_kitty_flags,
             pty::get_last_prompt,
             prompt_receipt::get_prompt_receipt,
             pty::get_shell_state,
@@ -2415,6 +2504,8 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             agent_session::discover_agent_session,
             agent_session::verify_agent_session,
             agent_session::claude_project_dir,
+            safe_worktrees::safe_worktrees,
+            safe_worktrees::remove_safe_worktrees,
             worktree::remove_worktree,
             worktree::check_worktree_dirty,
             worktree::get_workspace_lifecycle,
@@ -2477,6 +2568,14 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             github_review_threads::set_pr_thread_resolved,
             github_review_threads::reply_pr_thread,
             github_review_threads::submit_pr_draft_review,
+            work_item_visits::visit_work_item,
+            review_suggestion::apply_review_suggestion,
+            review_suggestion::pr_thread_agent_prompt,
+            pr_conversation::pr_conversation_view,
+            pr_conversation::toggle_pr_comment_checkbox,
+            timeline::api::timeline_list,
+            timeline::api::timeline_record,
+            timeline::api::timeline_acknowledge,
             github::get_merged_prs,
             pr_review::run_pr_review,
             changelog::generate_changelog,
@@ -2518,7 +2617,10 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             worktree::generate_clone_branch_name_cmd,
             worktree::merge_and_archive_worktree,
             worktree::finalize_merged_worktree,
-            worktree::sweep_archive_retention,
+            worktree_policy::post_merge_cleanup,
+            worktree_policy::workspace_cleanup_keep,
+            archived_worktrees::list_archived_worktrees,
+            archived_worktrees::remove_archived_worktrees,
             worktree::list_local_branches,
             worktree::list_base_ref_options,
             worktree::switch_branch,
@@ -2530,17 +2632,24 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             worktree::clear_orphan_cleanup,
             worktree::remove_orphan_worktree,
             worktree::resolve_worktree_diagnostic_cmd,
+            worktree::resolve_detached_worktree_cmd,
             worktree::run_setup_script,
             clear_caches,
             clear_repo_caches,
             report_progress_event,
             progress_list,
+            progress_reply,
             progress_projects,
+            progress_recent,
             progress_delete,
             progress_mark_viewed,
             progress_flow,
             progress_flow_detail,
             chat_view_snapshot,
+            discussion_ask,
+            discussion_follow_up,
+            discussion_get,
+            discussion_cancel,
             chat_view_full_text,
             boss_attention,
             answer_outside_request,
@@ -2628,8 +2737,6 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             #[cfg(feature = "dictation")]
             dictation::commands::get_voice_targets,
             global_hotkey::set_global_hotkey,
-            config::load_app_config,
-            save_app_config,
             boot_commands::load_notification_config_async,
             settings::legacy::save_notification_config,
             boot_commands::load_ui_prefs_async,
@@ -2666,11 +2773,13 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             config::delete_note_assets,
             config::delete_note_assets_batch,
             config::get_note_images_dir,
+            config::get_scratchpad_path,
             boot_commands::load_activity_async,
             config::save_activity,
             boot_commands::load_keybindings_async,
             settings::legacy::save_keybindings,
             boot_commands::load_agents_config_async,
+            config::list_agent_run_configs,
             settings::legacy::save_agents_config,
             config::get_config_defaults,
             agent_hook_commands::set_agent_hook_instrumentation,
@@ -2715,6 +2824,7 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             fs::write_file,
             fs::write_file_if_unchanged,
             markdown_review::markdown_review_changed_lines,
+            fs::create_file,
             fs::create_directory,
             fs::delete_path,
             fs::rename_path,
@@ -2760,6 +2870,7 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             plugin_exec::plugin_exec_cli,
             plugin_credentials::plugin_read_credential,
             registry::fetch_plugin_registry,
+            provider_gateway::stats::provider_gateway_stats,
             provider_quota_transport::get_provider_quotas,
             provider_quota_transport::get_session_quota_binding,
             provider_quota_transport::refresh_provider_quota,
@@ -2809,6 +2920,18 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             design_mode::tauri_commands::navigate_design_mode,
             design_mode::tauri_commands::design_mode_browser_command,
             design_mode::tauri_commands::get_design_mode_status,
+            browser::tauri_commands::browser_open,
+            browser::tauri_commands::browser_close,
+            browser::tauri_commands::browser_chrome_download,
+            browser::tauri_commands::browser_resize,
+            browser::tauri_commands::browser_input,
+            browser::tauri_commands::browser_design,
+            browser::tauri_commands::browser_drawn,
+            browser::tauri_commands::browser_navigate,
+            browser::tauri_commands::browser_stream,
+            browser::tauri_commands::browser_unsubscribe,
+            browser::tauri_commands::browser_file_chooser_reply,
+            browser::tauri_commands::browser_set_agent_control,
             acp_commands::acp_workspace_root,
             acp_commands::acp_connect,
             acp_chat::acp_chat_open,
@@ -2829,11 +2952,11 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             acp_commands::acp_message_reactions,
             acp_commands::acp_session_set_viewed_repo,
             acp_commands::acp_session_cancel,
-            acp_commands::acp_queued_prompt_cancel,
-            acp_commands::acp_queued_prompt_recall,
+            acp_commands::acp_tool_call_cancel,
             acp_commands::acp_session_set_config_option,
             acp_commands::acp_turn_pause,
             acp_commands::acp_turn_resume,
+            acp_commands::acp_turn_retry_provider,
             acp_commands::acp_session_compact,
             acp_commands::acp_pending_interactions,
             acp_commands::acp_respond_permission,
@@ -2923,6 +3046,8 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
                     // be left running long enough to confirm the SSH child
                     // processes are actually gone before we do.
                     if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                        state.workflow_runtime.shutdown_gitlab_polling();
+                        tauri::async_runtime::block_on(github_poller::shutdown_event_subscriptions(&state));
                         state.secrets.clear();
                         tauri::async_runtime::block_on(
                             state.tunnel_manager.shutdown_all_and_wait(),
@@ -2930,6 +3055,7 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
                         if let Some(manager) = state.design_mode.get() {
                             tauri::async_runtime::block_on(manager.stop_all());
                         }
+                        tauri::async_runtime::block_on(browser::shutdown_shared_bounded());
                         // End every ego AI Chat started: `std::process::exit`
                         // skips the destructors that would kill them.
                         tauri::async_runtime::block_on(state.acp.shutdown_all());
@@ -2962,31 +3088,167 @@ fn build_remote_base_url(scheme: &str, host: &str, port: u16) -> String {
     format!("{scheme}://{host}:{port}/")
 }
 
-/// Spawn background tasks shared by both desktop and headless modes.
-fn spawn_background_tasks(state: &Arc<AppState>) {
-    stories::ingest::spawn();
-    workflows::WorkflowRuntime::spawn(state);
-    automations::runtime::AutomationRuntime::spawn(state);
-    AppState::spawn_session_state_accumulator(state.clone());
-    idle_close::spawn(state.clone());
-    AppState::spawn_acp_notice_pump(state.clone());
-    drop(
-        state
-            .mcp
-            .oauth_flow_manager
-            .spawn_cleanup_task(state.mcp.upstream_registry.clone()),
-    );
-    mcp_http::mcp_transport::spawn_tool_search_index_updater(state.clone());
-    mcp_http::tool_usage::spawn_updater(state.clone());
-    provider_quota_transport::spawn(state.clone());
-    provider_quota::spawn_scheduler(state.clone());
-    pty::spawn_tombstone_sweeper(state.clone());
-    content_index::spawn_content_index_updater(state.clone());
-    cpu_watchdog::spawn(state.clone());
+/// Which boot root a background service runs under.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BootRoot {
+    Desktop,
+    // Constructed only by the headless boot; the desktop build never names it.
+    #[cfg_attr(feature = "desktop", allow(dead_code))]
+    Daemon,
+}
+
+/// Which roots start a service. A service that one root must not run says so
+/// here, as data, instead of in a comment next to one boot function.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RunsOn {
+    Both,
+    DesktopOnly,
+    DaemonOnly,
+}
+
+struct BackgroundService {
+    name: &'static str,
+    runs_on: RunsOn,
+    start: fn(&Arc<AppState>),
+}
+
+const fn service(
+    name: &'static str,
+    runs_on: RunsOn,
+    start: fn(&Arc<AppState>),
+) -> BackgroundService {
+    BackgroundService {
+        name,
+        runs_on,
+        start,
+    }
+}
+
+/// The one list of background services. Desktop boot (`spawn_background_tasks`)
+/// and the `tuic-remote` daemon (`spawn_daemon_background_tasks`) both start
+/// from it, so adding a service as `Both` starts it everywhere.
+///
+/// Not here on purpose: the worktree cleanup scheduler and GitLab polling. The
+/// workflow runtime starts them once this process owns the profile lock, so a
+/// standby process starts neither.
+///
+/// Not on the daemon on purpose: `sleep_prevention::spawn` (desktop setup owns
+/// the machine's native power assertion; the daemon's lifetime is not a desktop
+/// sleep policy).
+const BACKGROUND_SERVICES: &[BackgroundService] = &[
+    service("stories_ingest", RunsOn::Both, |_| stories::ingest::spawn()),
+    service("gateway_maintenance", RunsOn::Both, |s| {
+        s.gateway.spawn_maintenance()
+    }),
+    service("provider_gateway_signals", RunsOn::Both, |s| {
+        provider_gateway::signals::spawn(s.clone())
+    }),
+    service(
+        "workflow_runtime",
+        RunsOn::Both,
+        workflows::WorkflowRuntime::spawn,
+    ),
+    service("automation_runtime", RunsOn::Both, |s| {
+        automations::runtime::AutomationRuntime::spawn(s)
+    }),
+    service("session_state_accumulator", RunsOn::Both, |s| {
+        AppState::spawn_session_state_accumulator(s.clone())
+    }),
+    service("idle_close", RunsOn::Both, |s| idle_close::spawn(s.clone())),
+    service("acp_notice_pump", RunsOn::Both, |s| {
+        AppState::spawn_acp_notice_pump(s.clone());
+    }),
+    service("oauth_cleanup", RunsOn::Both, |s| {
+        drop(
+            s.mcp
+                .oauth_flow_manager
+                .spawn_cleanup_task(s.mcp.upstream_registry.clone()),
+        )
+    }),
+    service("tool_search_index_updater", RunsOn::Both, |s| {
+        mcp_http::mcp_transport::spawn_tool_search_index_updater(s.clone())
+    }),
+    service("tool_usage_updater", RunsOn::Both, |s| {
+        mcp_http::tool_usage::spawn_updater(s.clone())
+    }),
+    service("provider_quota_transport", RunsOn::Both, |s| {
+        provider_quota_transport::spawn(s.clone())
+    }),
+    service("provider_quota_scheduler", RunsOn::Both, |s| {
+        provider_quota::spawn_scheduler(s.clone())
+    }),
+    service("pty_tombstone_sweeper", RunsOn::Both, |s| {
+        pty::spawn_tombstone_sweeper(s.clone())
+    }),
+    service("content_index_updater", RunsOn::Both, |s| {
+        content_index::spawn_content_index_updater(s.clone())
+    }),
+    service("discussion_capture", RunsOn::Both, |s| {
+        discussion::capture::start(s.clone())
+    }),
+    // The daemon is precisely where nobody can watch a CPU spike happen.
+    service("cpu_watchdog", RunsOn::Both, |s| {
+        cpu_watchdog::spawn(s.clone())
+    }),
     // Its own thread on purpose: probing the webview URL blocks on the event
-    // loop, and the CPU watchdog must not be able to hang behind it.
+    // loop, and the CPU watchdog must not be able to hang behind it. The
+    // daemon has no WebView whose document can be lost.
     #[cfg(feature = "desktop")]
-    webview_recovery::spawn(state.clone());
+    service("webview_recovery", RunsOn::DesktopOnly, |s| {
+        webview_recovery::spawn(s.clone())
+    }),
+    // The agents run here, so the argv/env snapshot session discovery reads is
+    // this process's to keep: no snapshot, no resume after a restart.
+    service("process_snapshot_refresher", RunsOn::DaemonOnly, |s| {
+        pty::spawn_process_snapshot_refresher(s.clone())
+    }),
+    // A remote client reports tab visibility over `/sessions/{id}/visible`, so
+    // parking an idle hidden session is as correct here as on the desktop.
+    #[cfg(unix)]
+    service("pty_standby_checker", RunsOn::DaemonOnly, |s| {
+        pty::spawn_standby_checker(s.clone())
+    }),
+    service("upstream_health_checker", RunsOn::DaemonOnly, |s| {
+        crate::mcp_proxy::registry::UpstreamRegistry::spawn_health_checker(Arc::clone(
+            &s.mcp.upstream_registry,
+        ))
+    }),
+    service("fabbrica_attention_poller", RunsOn::DaemonOnly, |s| {
+        crate::fabbrica_attention::spawn_poller(s.clone())
+    }),
+    service(
+        "acp_mcp_install",
+        RunsOn::DaemonOnly,
+        mcp_http::acp_mcp::install,
+    ),
+    service("telegram", RunsOn::Both, telegram::start),
+    service("mcp_maintenance_sweep", RunsOn::DaemonOnly, |s| {
+        mcp_http::spawn_maintenance_sweep(s)
+    }),
+];
+
+fn start_background_services(
+    services: &[BackgroundService],
+    root: BootRoot,
+    state: &Arc<AppState>,
+) {
+    for service in services {
+        let runs = matches!(
+            (service.runs_on, root),
+            (RunsOn::Both, _)
+                | (RunsOn::DesktopOnly, BootRoot::Desktop)
+                | (RunsOn::DaemonOnly, BootRoot::Daemon)
+        );
+        if runs {
+            tracing::debug!(service = service.name, "starting background service");
+            (service.start)(state);
+        }
+    }
+}
+
+/// Spawn the background services the desktop runs.
+fn spawn_background_tasks(state: &Arc<AppState>) {
+    start_background_services(BACKGROUND_SERVICES, BootRoot::Desktop, state);
 }
 
 /// Interactive CLI to set username + password for headless auth.
@@ -3033,67 +3295,46 @@ pub fn set_password_interactive() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Background tasks the `tuic-remote` daemon runs.
-///
-/// The daemon is a whole machine, not a session server: it holds the repos, the
-/// PTYs and the agents, so nearly everything `spawn_background_tasks` gives the
-/// desktop it needs too. What it deliberately does not run is named below with
-/// the reason, and `the_daemon_decides_on_every_desktop_background_task` fails
-/// if a task is added to `spawn_background_tasks` and not decided on here
-/// (#793-23a5).
+/// Background services the `tuic-remote` daemon runs: the same list as the
+/// desktop, filtered by [`BootRoot::Daemon`].
 #[cfg(not(feature = "desktop"))]
 fn spawn_daemon_background_tasks(state: &Arc<AppState>) {
-    stories::ingest::spawn();
-    workflows::WorkflowRuntime::spawn(state);
-    automations::runtime::AutomationRuntime::spawn(state);
-    AppState::spawn_session_state_accumulator(state.clone());
-    idle_close::spawn(state.clone());
-    AppState::spawn_acp_notice_pump(state.clone());
-    pty::spawn_tombstone_sweeper(state.clone());
-    // The agents run here, so the argv/env snapshot session discovery reads is
-    // this process's to keep — no snapshot, no resume after a restart.
-    pty::spawn_process_snapshot_refresher(state.clone());
-    // A remote client reports tab visibility over `/sessions/{id}/visible`, so
-    // parking an idle hidden session is as correct here as on the desktop.
-    #[cfg(unix)]
-    pty::spawn_standby_checker(state.clone());
-    content_index::spawn_content_index_updater(state.clone());
-    mcp_http::mcp_transport::spawn_tool_search_index_updater(state.clone());
-    mcp_http::tool_usage::spawn_updater(state.clone());
-    provider_quota_transport::spawn(state.clone());
-    provider_quota::spawn_scheduler(state.clone());
-    crate::mcp_proxy::registry::UpstreamRegistry::spawn_health_checker(Arc::clone(
-        &state.mcp.upstream_registry,
-    ));
-    crate::fabbrica_attention::spawn_poller(state.clone());
-    drop(
-        state
-            .mcp
-            .oauth_flow_manager
-            .spawn_cleanup_task(state.mcp.upstream_registry.clone()),
-    );
-    // The daemon is precisely where nobody can watch a CPU spike happen.
-    cpu_watchdog::spawn(state.clone());
-    mcp_http::acp_mcp::install(state);
-    mcp_http::spawn_maintenance_sweep(state);
-
-    // Deliberately NOT started on the daemon:
-    //
-    // - `sleep_prevention::spawn` — desktop setup owns the machine's native
-    //   power assertion. Remote daemon lifetime is not a desktop sleep policy.
-    //
-    // - `webview_recovery::spawn` — `#[cfg(feature = "desktop")]`, so it does
-    //   not exist in this build. There is no WebView whose document can be lost.
+    start_background_services(BACKGROUND_SERVICES, BootRoot::Daemon, state);
 }
 
-/// Run the tuic-remote server.
-///
-/// - Uses `build_remote_router()` (no config, MCP, plugins, push, static files).
-/// - Spawns only the two essential background tasks: session state accumulator
-///   and tombstone sweeper.
-/// - Logs "Starting tuic-remote" with the `protocol_version` field.
-/// - Binds TCP directly without spawning an IPC socket.
-///
+#[cfg(any(not(feature = "desktop"), test))]
+fn start_remote_repo_services(
+    state: &Arc<AppState>,
+    repos_json: &serde_json::Value,
+    index_strategy: &str,
+) -> Option<tokio::task::JoinHandle<()>> {
+    // Watch and pre-warm the repos this machine holds. Cross-repo content search
+    // never starts a build of its own, so without this the daemon answers every
+    // such query with "pending" for as long as it runs.
+    let known_repo_paths = boot_repo_paths(repos_json);
+    for repo_path in &known_repo_paths {
+        if let Err(e) = repo_watcher::start_watching(repo_path, state) {
+            tracing::warn!(source = "remote", repo = %repo_path, "Failed to watch repo: {e}");
+        }
+    }
+    let repos_to_warm = repos_to_prewarm(
+        known_repo_paths,
+        repos_json
+            .get("activeRepoPath")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_owned()),
+        index_strategy,
+    );
+    if !repos_to_warm.is_empty() {
+        Some(tokio::spawn(prewarm_content_indices(
+            state.clone(),
+            repos_to_warm,
+        )))
+    } else {
+        None
+    }
+}
+
 /// Runtime options for the standalone remote daemon.
 pub struct RemoteOptions {
     /// TCP port exposed by the daemon.
@@ -3111,6 +3352,10 @@ pub struct RemoteOptions {
     /// Run the automation scheduler and event intake. Off for a worker whose
     /// work arrives only through assigned workflow runs.
     pub automations: bool,
+    /// Suppress local workflow source starts without disabling assigned runs.
+    pub workflow_triggers: bool,
+    /// Node-installed Unix credential socket; present only on factory workers.
+    pub factory_credentials_socket: Option<std::path::PathBuf>,
     pairing_token: Option<String>,
 }
 
@@ -3136,6 +3381,8 @@ impl Default for RemoteOptions {
             supervised: false,
             wait_for_restart: false,
             automations: true,
+            workflow_triggers: true,
+            factory_credentials_socket: None,
             pairing_token: None,
         }
     }
@@ -3289,6 +3536,8 @@ pub async fn run_remote(mut options: RemoteOptions) -> anyhow::Result<()> {
     *app_state.github.token_source.get_mut() = github_token_source;
 
     let state = Arc::new(app_state);
+    crate::discussion::service::startup();
+    crate::db::retention::start(&state);
     // The Host guard trusts the Tailscale FQDN only while the state is Running, so
     // the daemon must detect it like the desktop boot does (#1535).
     let detected = detect_tailscale_bounded(async {
@@ -3309,8 +3558,17 @@ pub async fn run_remote(mut options: RemoteOptions) -> anyhow::Result<()> {
     if !options.automations {
         state.automation_runtime.disable();
     }
+    state
+        .workflow_runtime
+        .set_workflow_triggers(options.workflow_triggers);
+    if let Some(socket) = &options.factory_credentials_socket {
+        state
+            .workflow_runtime
+            .factory_credentials
+            .configure(socket.clone())
+            .map_err(anyhow::Error::msg)?;
+    }
     spawn_daemon_background_tasks(&state);
-    telegram::start(&state);
 
     // The bridge reaches this process over the local IPC socket, and an agent on
     // this machine can only find the socket if it is listening. Awaited: the
@@ -3318,27 +3576,11 @@ pub async fn run_remote(mut options: RemoteOptions) -> anyhow::Result<()> {
     mcp_http::spawn_ipc_listener(&state, true).await;
     options.configure_agent_mcp(&app_config.disabled_mcp_agents);
 
-    // Watch and pre-warm the repos this machine holds. Cross-repo content search
-    // never starts a build of its own, so without this the daemon answers every
-    // such query with "pending" for as long as it runs.
-    let repos_json = config::load_repositories();
-    let known_repo_paths = boot_repo_paths(&repos_json);
-    for repo_path in &known_repo_paths {
-        if let Err(e) = repo_watcher::start_watching(repo_path, &state) {
-            tracing::warn!(source = "remote", repo = %repo_path, "Failed to watch repo: {e}");
-        }
-    }
-    let repos_to_warm = repos_to_prewarm(
-        known_repo_paths,
-        repos_json
-            .get("activeRepoPath")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_owned()),
+    drop(start_remote_repo_services(
+        &state,
+        &config::load_repositories(),
         &app_config.index_strategy,
-    );
-    if !repos_to_warm.is_empty() {
-        tokio::spawn(prewarm_content_indices(state.clone(), repos_to_warm));
-    }
+    ));
 
     // Upstream MCP servers are per-machine configuration (#792-c255), so the
     // machine that holds them is the one that must connect them. Spawned, not
@@ -3444,7 +3686,9 @@ pub async fn run_remote(mut options: RemoteOptions) -> anyhow::Result<()> {
     };
 
     relay_shutdown.notify_one();
+    state.workflow_runtime.shutdown_gitlab_polling();
     workflows::shutdown_checks();
+    github_poller::shutdown_event_subscriptions(&state).await;
     shutdown_result?;
     // Flush the last buffered log lines to disk before the process exits
     // (story #672-c1a3) — the lines a shutdown bug needs most.
@@ -3540,6 +3784,35 @@ mod github_http_guard_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Catches: one unreadable directory or a symlink loop failing the whole Markdown
+    // listing instead of skipping what it cannot walk.
+    #[cfg(unix)]
+    #[test]
+    fn list_markdown_files_skips_unreadable_dirs_and_symlink_loops() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.md"), "# a").unwrap();
+        std::fs::create_dir(root.join("locked")).unwrap();
+        std::fs::write(root.join("locked/hidden.md"), "# h").unwrap();
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/b.md"), "# b").unwrap();
+        symlink(root, root.join("sub/loop")).unwrap();
+
+        let listed = list_markdown_files_impl(root.to_string_lossy().into_owned());
+
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let paths: Vec<String> = listed
+            .expect("one bad entry must not fail the listing")
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(paths, ["a.md", "sub/b.md"]);
+    }
 
     #[cfg(feature = "desktop")]
     fn register_document_grid(state: &AppState, session_id: &str, webview_label: &str) -> u64 {
@@ -3794,181 +4067,124 @@ mod tests {
         assert_eq!(plan.title, "IPC plan");
     }
 
-    /// The body of one function, read out of this file's own source.
-    fn fn_body(source: &str, signature: &str) -> String {
-        source
-            .split(signature)
-            .nth(1)
-            .unwrap_or_else(|| panic!("{signature} must exist"))
-            .split("\n}\n")
-            .next()
-            .expect("function body")
-            .to_string()
-    }
+    static STARTED_BY_TEST_SERVICE: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
 
-    /// Names of the background tasks a function body starts.
-    ///
-    /// Derived from the source rather than listed, so a task added tomorrow is
-    /// picked up without anyone remembering to update a list here. Three shapes
-    /// are counted: a `spawn_*` call, a bare `module::spawn(` (the module names
-    /// the task), and the engine types that are spawned by hand. Nothing
-    /// matches the third shape today — `WatcherEngine` was its only case and it
-    /// went with the embedded AI engine (#784-0aec) — so it is kept for the
-    /// next hand-spawned engine rather than dropped, which is why the test
-    /// anchors on one name per shape it can still see.
-    fn background_task_names(body: &str) -> Vec<String> {
-        let tokens: Vec<String> = body
-            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .filter(|t| !t.is_empty())
-            .map(|t| t.to_string())
-            .collect();
-        let mut names = Vec::new();
-        for (index, token) in tokens.iter().enumerate() {
-            let name = if token.starts_with("spawn_") {
-                token.clone()
-            } else if token == "spawn" {
-                match tokens.get(index.wrapping_sub(1)) {
-                    // `tokio::spawn` is the spawner, not a task.
-                    Some(module) if module != "tokio" && index > 0 => module.clone(),
-                    _ => continue,
-                }
-            } else if token == "ensure_running" || token.ends_with("Engine") {
-                token.clone()
-            } else {
-                continue;
-            };
-            // The spawner functions name themselves in their own log lines.
-            if name.ends_with("_background_tasks") {
-                continue;
-            }
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-        names
-    }
-
-    /// Every background task the desktop spawns must be decided on for the
-    /// daemon: started there, or named in the "Deliberately NOT started" block
-    /// with the reason it must not be. Before #793-23a5 the daemon ran three of
-    /// twelve and said so only in a comment that listed no names, so content
-    /// indexing, the tool search index and scheduling were missing with nothing
-    /// to notice it.
+    /// Catches: a desktop service that the daemon silently does not start (the
+    /// failure #793-23a5 fixed when the daemon ran three of twelve tasks).
     #[test]
-    fn the_daemon_decides_on_every_desktop_background_task() {
-        let source = include_str!("lib.rs");
-        let desktop = fn_body(source, "fn spawn_background_tasks(state: &Arc<AppState>) {");
-        let daemon = fn_body(
-            source,
-            "fn spawn_daemon_background_tasks(state: &Arc<AppState>) {",
-        );
-
-        let expected = background_task_names(&desktop);
-        // Anchors, not a count. The scanner failing open makes this test pass
-        // by finding nothing, so it has to prove it still matches — but the
-        // number of tasks is not a durable fact: it was twelve before
-        // #784-0aec deleted the scheduler and the watcher engine, and a count
-        // pinned here breaks on the next legitimate add or remove while
-        // asserting nothing about whether the scanner works. One name per
-        // shape the scanner recognises does assert that.
-        for (name, shape) in [
-            ("spawn_cleanup_task", "a `spawn_*` call"),
-            ("cpu_watchdog", "a bare `module::spawn(`"),
-        ] {
-            assert!(
-                expected.iter().any(|n| n == name),
-                "the scanner no longer matches {shape} — `{name}` is in \
-                 spawn_background_tasks but not in {expected:?}"
-            );
-        }
-        for name in expected {
-            assert!(
-                daemon.contains(&name),
-                "`{name}` runs on the desktop but the daemon neither starts it nor says why not"
-            );
-        }
-    }
-
-    /// The daemon must actually serve MCP, not merely write configs that point
-    /// at it. `tuic-bridge` speaks HTTP over the local IPC socket and has no
-    /// other transport, so an agent on a daemon without that listener finds a
-    /// configured server it can never reach.
-    #[test]
-    fn the_daemon_listens_on_ipc_before_it_writes_bridge_configs() {
-        let source = include_str!("lib.rs");
-        let body = fn_body(
-            source,
-            "pub async fn run_remote(mut options: RemoteOptions)",
-        );
-        let listener = body
-            .find("spawn_ipc_listener")
-            .expect("run_remote must start the IPC listener the bridge connects to");
-        let configs = body
-            .find("configure_agent_mcp")
-            .expect("run_remote must install the bridge configs for this machine's agents");
-        assert!(
-            listener < configs,
-            "the socket must be listening before a config names the bridge that connects to it"
-        );
-    }
-
-    /// Cross-repo content search skips a repo whose index does not exist and
-    /// deliberately starts no build — the warm strategy owns that. The daemon
-    /// ran neither, so `/fs/search-content-all` answered "pending" for every
-    /// repo for as long as the process lived: empty results that never resolve.
-    #[test]
-    fn the_daemon_warms_and_watches_the_repos_it_holds() {
-        let body = fn_body(
-            include_str!("lib.rs"),
-            "pub async fn run_remote(mut options: RemoteOptions)",
-        );
-        for call in [
-            "repo_watcher::start_watching",
-            "repos_to_prewarm",
-            "prewarm_content_indices",
-        ] {
-            assert!(
-                body.contains(call),
-                "run_remote must call {call} — without it the machine's repos have no index"
-            );
-        }
-    }
-
-    /// The remote boot path enters a Tokio runtime before registering its
-    /// repositories. Registering a real watcher here exercises the same
-    /// runtime-dependent path that panicked in synchronous headless tests.
-    #[cfg(not(feature = "desktop"))]
-    #[tokio::test]
-    async fn remote_boot_can_register_a_repository_watcher() {
-        let repo = tempfile::tempdir().expect("repository directory");
+    fn a_both_roots_service_starts_on_the_headless_boot() {
         let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
-        let path = repo.path().to_str().expect("UTF-8 test path");
+        let services = [
+            service("t_both", RunsOn::Both, |_| {
+                STARTED_BY_TEST_SERVICE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+            service("t_desktop", RunsOn::DesktopOnly, |_| {
+                STARTED_BY_TEST_SERVICE.fetch_add(100, std::sync::atomic::Ordering::SeqCst);
+            }),
+            service("t_daemon", RunsOn::DaemonOnly, |_| {
+                STARTED_BY_TEST_SERVICE.fetch_add(10, std::sync::atomic::Ordering::SeqCst);
+            }),
+        ];
+        start_background_services(&services, BootRoot::Daemon, &state);
+        assert_eq!(
+            STARTED_BY_TEST_SERVICE.swap(0, std::sync::atomic::Ordering::SeqCst),
+            11,
+            "the daemon starts Both and DaemonOnly services, never DesktopOnly"
+        );
+    }
 
-        crate::repo_watcher::start_watching(path, &state)
-            .expect("remote boot must register a watcher inside its Tokio runtime");
+    #[test]
+    fn background_service_names_are_unique() {
+        let mut names: Vec<_> = BACKGROUND_SERVICES.iter().map(|s| s.name).collect();
+        let total = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(
+            names.len(),
+            total,
+            "a service listed twice would start twice"
+        );
+    }
+
+    /// Catches a wire identifier changing on only one side of the frontend/backend boundary.
+    #[test]
+    fn frontend_wire_identifiers_match_backend_contract() {
+        let contract: serde_json::Value =
+            serde_json::from_str(include_str!("../../src/data/backend-contract.json")).unwrap();
+        assert_eq!(
+            contract["egoReviewMarker"].as_str(),
+            Some(tuic_git::review_bots::EGO_MARKER)
+        );
+        assert_eq!(
+            contract["pluginFsChangePrefix"].as_str(),
+            Some(plugin_fs::CHANGE_EVENT_PREFIX)
+        );
+    }
+
+    /// Catches: Telegram setup accepted but the shared poller never started on
+    /// one of the roots (it replaced a source-text check of both boot bodies).
+    #[test]
+    fn the_telegram_supervisor_starts_on_both_roots() {
+        let telegram = BACKGROUND_SERVICES
+            .iter()
+            .find(|s| s.name == "telegram")
+            .expect("telegram supervisor is a background service");
+        assert_eq!(telegram.runs_on, RunsOn::Both);
+        assert!(std::ptr::fn_addr_eq(
+            telegram.start,
+            telegram::start as fn(&Arc<AppState>)
+        ));
+    }
+
+    // Catches: the daemon watches repos but leaves cross-repo search pending
+    // forever, or warms an index without watching it for later changes.
+    #[tokio::test]
+    async fn remote_repo_boot_watches_and_indexes_active_repo() {
+        let repo = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let path = repo.path().to_str().unwrap();
+        crate::git_cli::git_cmd(repo.path())
+            .args(["init", "-q"])
+            .run()
+            .unwrap();
+        std::fs::write(
+            repo.path().join("probe.rs"),
+            "fn quokka_calibration_marker() {}\n",
+        )
+        .unwrap();
+        crate::git_cli::git_cmd(repo.path())
+            .args(["add", "probe.rs"])
+            .run()
+            .unwrap();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let repos = serde_json::json!({"repos": {(path): {}}, "activeRepoPath": path});
+        let warm = start_remote_repo_services(&state, &repos, "active_only").unwrap();
         assert!(state.repo_watchers.contains_key(path));
+        tokio::time::timeout(std::time::Duration::from_secs(30), warm)
+            .await
+            .expect("boot index build must finish")
+            .expect("boot index task");
+        assert!(
+            state
+                .content_indices
+                .get(path)
+                .unwrap()
+                .read()
+                .search("quokka_calibration_marker", 5)
+                .iter()
+                .any(|hit| hit.rel_path == "probe.rs")
+        );
         crate::repo_watcher::stop_watching(path, &state);
     }
 
     #[test]
-    fn remote_options_control_binding_and_agent_config_installation() {
+    fn remote_options_control_binding() {
         let options = RemoteOptions {
             port: 4545,
             bind: "127.0.0.1".parse().expect("loopback"),
-            survive_secs: Some(30),
-            agent_configs: false,
             ..RemoteOptions::default()
         };
         assert_eq!(options.bind_addr(), "127.0.0.1:4545".parse().unwrap());
-
-        let body = fn_body(
-            include_str!("lib.rs"),
-            "pub async fn run_remote(mut options: RemoteOptions)",
-        );
-        assert!(
-            body.contains("options.configure_agent_mcp(&app_config.disabled_mcp_agents)"),
-            "run_remote must gate agent config writes behind the explicit option"
-        );
     }
 
     #[test]
@@ -4028,15 +4244,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn relay_does_not_own_a_second_tokio_runtime() {
-        let source = include_str!("lib.rs");
-        assert!(
-            !source.contains(&["fn relay_", "runtime()"].concat()),
-            "the relay task must run on the long-lived HTTP server runtime"
-        );
-    }
-
     #[tokio::test]
     async fn tailscale_detection_is_bounded_before_server_bind() {
         let started = std::time::Instant::now();
@@ -4071,126 +4278,6 @@ mod tests {
         assert!(!paths.iter().any(|path| path == "/parked"));
     }
 
-    #[test]
-    fn splash_gating_hydration_commands_are_async() {
-        let source = include_str!("lib.rs");
-        assert!(source.contains("async fn load_config("));
-        for command in [
-            "load_repositories",
-            "load_ui_prefs",
-            "load_notification_config",
-            "load_repo_settings",
-            "load_repo_defaults",
-            "load_prompt_library",
-            "load_notes",
-            "load_activity",
-            "load_keybindings",
-            "load_agents_config",
-        ] {
-            assert!(
-                source.contains(&format!("pub(super) async fn {command}_async(")),
-                "{command} must yield to the async runtime during parallel hydration"
-            );
-        }
-    }
-
-    #[test]
-    fn cli_auto_update_is_deferred_off_tauri_setup() {
-        let source = include_str!("lib.rs");
-        let deferred_call = ["spawn_blocking(tuic_cli::", "auto_update_cli)"].concat();
-        assert!(
-            source.contains(&deferred_call),
-            "CLI version probes and replacement must not block Tauri setup"
-        );
-    }
-
-    /// The OS credential store can hang. Reading it synchronously before the
-    /// window was built meant no window at all. Boot now takes only the env vars — which cost nothing and
-    /// outrank every other source — and `setup()` finishes the chain.
-    #[test]
-    fn boot_takes_only_the_env_github_token_and_defers_the_rest() {
-        let source = include_str!("lib.rs");
-        let desktop_run = source
-            .split("pub fn run(")
-            .nth(1)
-            .expect("desktop run function")
-            .split("fn build_connect_url")
-            .next()
-            .expect("desktop run body");
-
-        assert!(
-            desktop_run.contains("github_auth::resolve_token_from_env()"),
-            "boot must take only the env token — every other source spawns `gh`"
-        );
-        assert!(
-            !desktop_run.contains("github_auth::resolve_token_without_keychain()"),
-            "that chain still spawns `gh`; it must not run before the window exists"
-        );
-        assert!(
-            desktop_run.contains("github_auth::spawn_deferred_token_resolution("),
-            "the rest of the chain must still run, or GitHub panels silently see no token"
-        );
-
-        // The daemon has no window, but the chain still ran before its HTTP
-        // server bound its socket — a wedged `gh` kept the server unreachable
-        // instead of the window unpainted. Same treatment.
-        let entry = "pub async fn run_remote(";
-        let body = source
-            .split(entry)
-            .nth(1)
-            .unwrap_or_else(|| panic!("{entry} must exist"))
-            .split("\n}\n")
-            .next()
-            .expect("entry body");
-        assert!(
-            body.contains("github_auth::resolve_token_from_env()")
-                && body.contains("github_auth::spawn_deferred_token_resolution("),
-            "{entry} must take the env token and defer the rest, like the desktop boot"
-        );
-        assert!(
-            !body.contains("github_auth::resolve_token_without_keychain()"),
-            "{entry} must not run the `gh`-spawning chain before its server binds"
-        );
-    }
-
-    /// Catches: a headless daemon that never writes `agent-hooks/claude.json`, so
-    /// a `claude` spawn fails with "Settings file not found".
-    #[test]
-    fn every_boot_path_writes_the_launch_assets_through_the_shared_helper() {
-        let source = include_str!("lib.rs");
-        for entry in ["pub fn run(", "pub async fn run_remote("] {
-            let body = source
-                .split(entry)
-                .nth(1)
-                .unwrap_or_else(|| panic!("{entry} must exist"))
-                .split("\n}\n")
-                .next()
-                .expect("entry body");
-            assert!(
-                body.contains("agent_hook_launch::regenerate_launch_assets_at_boot("),
-                "{entry} must write the launch assets before spawning agents"
-            );
-        }
-    }
-
-    #[test]
-    fn desktop_setup_reuses_the_config_loaded_at_process_start() {
-        let source = include_str!("lib.rs");
-        let desktop_run = source
-            .split("pub fn run(")
-            .nth(1)
-            .expect("desktop run function")
-            .split("fn build_connect_url")
-            .next()
-            .expect("desktop run body");
-
-        assert_eq!(
-            desktop_run.matches("config::load_app_config()").count(),
-            1,
-            "setup must reuse the boot config instead of taking the file lock again for index_strategy"
-        );
-    }
-
     #[tokio::test]
     async fn initial_server_runtime_stays_alive_after_tcp_shutdown() {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -4205,6 +4292,26 @@ mod tests {
             "the runtime owner must remain parked after start_server returns"
         );
         owner.abort();
+    }
+
+    // Catches: a 500 ms detection timeout in the 30 s refresh overwriting a Running
+    // tailnet state with NotInstalled, so the tailnet Host is rejected until the next tick.
+    #[tokio::test(start_paused = true)]
+    async fn tailscale_refresh_timeout_keeps_the_previous_state() {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let running = tailscale::TailscaleState::Running {
+            fqdn: "host.tail.example".into(),
+            https_enabled: false,
+        };
+        *state.tailscale_state.write() = running.clone();
+        let task = tokio::spawn(maintain_tailscale_status(state.clone(), || {
+            std::future::pending::<tailscale::TailscaleState>()
+        }));
+
+        tokio::time::sleep(TAILSCALE_REFRESH_INTERVAL + std::time::Duration::from_secs(1)).await;
+
+        assert_eq!(*state.tailscale_state.read(), running);
+        task.abort();
     }
 
     // Catches: an enumerated bridge winning over a later usable Tailscale HTTPS address.

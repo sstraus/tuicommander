@@ -34,6 +34,23 @@ describe("transcript presentation", () => {
 		expect(container.querySelectorAll('button[aria-label="User message actions"]')).toHaveLength(1);
 	});
 
+	// Catches: the user bubble ignores the message's image blocks, so a pasted
+	// image shows as nothing (or a count) instead of the picture above its text.
+	it("shows a user message's images above its text in the bubble", () => {
+		const { container, getByText } = transcript([
+			{
+				id: "u",
+				kind: "user",
+				text: "Dinner last night",
+				images: [{ mimeType: "image/png", data: "iVBORw0KGgo=" }],
+			},
+		]);
+		const img = container.querySelector("img");
+		expect(img?.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
+		const caption = getByText("Dinner last night");
+		expect(img!.compareDocumentPosition(caption) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+	});
+
 	// Catches: loading a completed tool history inventing a 0.0s execution duration.
 	it("shows historical tool status without a duration measured since mounting", () => {
 		const { container } = transcript([
@@ -67,7 +84,8 @@ describe("transcript presentation", () => {
 			{ id: "u", kind: "user", text: "Actual prompt" },
 		]);
 		expect(container.querySelectorAll('button[aria-label="Assistant message actions"]')).toHaveLength(1);
-		expect(container.querySelector('[aria-label="Chat transcript"]')?.children).toHaveLength(2);
+		// Rows live in the transcript's content wrapper, which the bottom-follow ResizeObserver watches.
+		expect(container.querySelector('[aria-label="Chat transcript"]')?.firstElementChild?.children).toHaveLength(2);
 	});
 
 	// Catches: Claude image markers being printed verbatim rather than presented as attachments.
@@ -86,7 +104,7 @@ describe("transcript presentation", () => {
 	});
 
 	// Catches: TUIC answer markers appearing as raw emoji with no CLI-equivalent highlighting.
-	it("highlights marked answer paragraphs and preserves marker examples in code and ordinary prose", async () => {
+	it("highlights marked answer paragraphs and preserves literal marker examples in code", async () => {
 		const [entries, setEntries] = createSignal<AcpTranscriptEntry[]>([
 			{
 				id: "a",
@@ -98,7 +116,7 @@ describe("transcript presentation", () => {
 		await Promise.resolve();
 		expect(container.querySelector("[data-tuic-answer]")?.textContent).toBe("Answer with a link https://example.com.");
 		expect(container.querySelector("pre")?.textContent).toContain("💬 example");
-		expect(container.textContent).toContain("Mention 💬 inside prose.");
+		expect(container.textContent).toContain("Mention inside prose.");
 		setEntries([{ id: "a", kind: "agent", text: "💬 **Updated answer**" }]);
 		await Promise.resolve();
 		expect(container.querySelector("[data-tuic-answer]")?.textContent).toBe("Updated answer");
@@ -235,7 +253,10 @@ it.each([false, true])("renders sent image previews in terminal mode %s", (termi
 			terminalAgent={terminalAgent ? "claude" : undefined}
 		/>
 	));
-	expect(container.querySelectorAll('img[alt="Attached image"]')).toHaveLength(2);
+	expect(Array.from(container.querySelectorAll("img"), (image) => image.alt)).toEqual([
+		"/repo/first image.png",
+		"C:\\repo\\second.png",
+	]);
 	expect(container.textContent).not.toContain("[image:");
 	expect(container.textContent).toContain("Compare");
 	expect(container.querySelector('a[href="https://example.com"]')).not.toBeNull();

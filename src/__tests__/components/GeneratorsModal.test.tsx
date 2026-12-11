@@ -36,6 +36,17 @@ it("catches shared option controls dropping password and Nano ID request changes
 	expect(view.getByRole("button", { name: "Nano ID" })).toHaveAttribute("aria-pressed", "true");
 });
 
+// Catches: a backend rejection giving blank output and an unhandled rejection with no message (review #94).
+it("shows the backend error instead of blank output when generation is rejected", async () => {
+	mockInvoke.mockImplementation(async (command) => {
+		if (command === "generate_value") throw new Error("Select at least one character class");
+		return undefined;
+	});
+	const view = render(() => <GeneratorsModal onClose={() => {}} />);
+	await waitFor(() => expect(view.getByRole("alert").textContent).toBe("Select at least one character class"));
+	expect(view.getByRole("button", { name: "Copy" })).toBeDisabled();
+});
+
 it("catches copy actions losing keypair values and Close losing its callback", async () => {
 	const onClose = vi.fn();
 	const view = render(() => <GeneratorsModal onClose={onClose} />);

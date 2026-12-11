@@ -19,6 +19,39 @@ pub struct CheckReceipt {
     pub commit: String,
     pub tree: String,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<CheckDiagnostics>,
+}
+
+/// Redacted evidence from the original invocation, retained with its artifact receipt.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckDiagnostics {
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+const PROCESS_CAPTURE_BYTES: usize = 1024 * 1024;
+const CHECK_DIAGNOSTIC_BYTES: usize = 16 * 1024;
+
+fn check_diagnostic(bytes: &[u8]) -> (String, bool) {
+    // The shared capture stops at this bound. Its final bytes may be part of a
+    // secret whose identifying suffix or multiline terminator was not captured.
+    if bytes.len() == PROCESS_CAPTURE_BYTES {
+        return ("[output omitted: capture limit reached]".into(), true);
+    }
+    let mut text = crate::redaction::redact_secrets(&String::from_utf8_lossy(bytes));
+    let truncated = text.len() > CHECK_DIAGNOSTIC_BYTES;
+    if truncated {
+        let mut end = CHECK_DIAGNOSTIC_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    (text, truncated)
 }
 
 #[cfg(test)]
@@ -100,7 +133,7 @@ static CHECKS: LazyLock<Mutex<CheckRegistry>> = LazyLock::new(Mutex::default);
 
 struct CheckProcess {
     child: std::process::Child,
-    tree: Option<crate::agent::ScreenProbeTree>,
+    tree: Option<crate::process_tree::ProcessTree>,
     cancelled: bool,
     stop_error: Option<String>,
 }
@@ -113,7 +146,7 @@ impl CheckProcess {
             if let Err(error) = stop_owned_descendants(self.child.id()) {
                 self.stop_error = Some(error);
             }
-            tree.terminate(self.child.id());
+            drop(tree);
             // The owned tree was signalled first. Reap the direct child even
             // when it exited just before the termination request.
             if let Err(error) = self.child.wait() {
@@ -164,12 +197,6 @@ fn stop_owned_descendants(root: u32) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-impl Drop for CheckProcess {
-    fn drop(&mut self) {
-        self.stop(false);
-    }
 }
 
 fn owner_matches(owner: &CheckOwner, cancelled: &CheckOwner) -> bool {
@@ -264,6 +291,17 @@ pub(in crate::workflows) fn forget_process_group(db_path: &Path, run_id: &str) {
     let _ = (db_path, run_id);
 }
 
+/// Lose the in-memory registry the way a TUIC crash does: the process keeps running.
+#[cfg(all(test, unix))]
+pub(in crate::workflows) fn drop_registry_entry(db_path: &Path, run_id: &str) {
+    let owner = (db_path.to_owned(), run_id.to_owned());
+    CHECKS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .active
+        .remove(&owner);
+}
+
 pub(in crate::workflows) fn cancel_checks(db_path: &Path, run_id: &str) {
     let owner = (db_path.to_owned(), run_id.to_owned());
     let mut registry = CHECKS.lock().unwrap_or_else(|error| error.into_inner());
@@ -333,8 +371,8 @@ fn execute_check_owned(
         .args(check.argv.iter().skip(1))
         .current_dir(path)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let output = execute_process(
         command,
         Duration::from_secs(u64::from(check.timeout_secs)),
@@ -350,6 +388,8 @@ fn execute_check_owned(
     {
         return Err("workflow check changed the branch, commit, or tree".into());
     }
+    let (stdout, stdout_truncated) = check_diagnostic(&output.stdout);
+    let (stderr, stderr_truncated) = check_diagnostic(&output.stderr);
     Ok(CheckReceipt {
         requirements_digest: None,
         check_id: check.id.clone(),
@@ -359,6 +399,12 @@ fn execute_check_owned(
         commit,
         tree,
         duration_ms,
+        diagnostics: Some(CheckDiagnostics {
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+        }),
     })
 }
 
@@ -383,7 +429,7 @@ fn drain_output(
             match reader.read(&mut bytes) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
-                    let remaining = (1024 * 1024_usize).saturating_sub(captured.len());
+                    let remaining = PROCESS_CAPTURE_BYTES.saturating_sub(captured.len());
                     captured.extend_from_slice(&bytes[..count.min(remaining)]);
                 }
             }
@@ -440,14 +486,15 @@ pub(in crate::workflows) fn execute_process_recording(
     {
         return Err(ProcessError::NotStarted("workflow check cancelled".into()));
     }
-    let tree_owner = crate::agent::ScreenProbeTree::prepare(&mut command).map_err(|error| {
-        ProcessError::NotStarted(format!("prepare workflow check tree: {error}"))
-    })?;
+    let mut tree_owner =
+        crate::process_tree::ProcessTree::prepare(&mut command).map_err(|error| {
+            ProcessError::NotStarted(format!("prepare workflow check tree: {error}"))
+        })?;
     let mut child = command
         .spawn()
         .map_err(|error| ProcessError::NotStarted(format!("start workflow command: {error}")))?;
     if let Err(error) = tree_owner.assign(&child) {
-        tree_owner.terminate(child.id());
+        drop(tree_owner);
         let _ = child.kill();
         let _ = child.wait();
         return Err(ProcessError::Uncertain(format!(
@@ -499,11 +546,12 @@ pub(in crate::workflows) fn execute_process_recording(
             std::thread::sleep(Duration::from_millis(10));
         }
     })();
-    let stop_error = process
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .stop_error
-        .clone();
+    let stop_error = {
+        let mut process = process.lock().unwrap_or_else(|error| error.into_inner());
+        // Also reap when try_wait returned an error.
+        process.stop(false);
+        process.stop_error.clone()
+    };
     // Never take the registry lock while holding the process lock.
     drop(process);
     let mut registry = CHECKS.lock().unwrap_or_else(|error| error.into_inner());

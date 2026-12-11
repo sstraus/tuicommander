@@ -32,6 +32,8 @@ pub enum TunnelStatus {
 pub(crate) const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const FORWARD_POLL: Duration = Duration::from_millis(250);
 const MIN_SSH_SURVIVAL: Duration = Duration::from_millis(500);
+/// A connection that lasted this long counts as healthy and resets the retry backoff.
+const STABLE_CONNECTION: Duration = Duration::from_secs(30);
 
 /// Bound for `stop_and_wait`/`stop_and_take_task`-based confirmation that a
 /// tunnel's underlying OS process has actually exited. `graceful_kill`'s own
@@ -327,7 +329,9 @@ async fn supervision_loop(
         }
 
         // SSH survived startup and all local forwards accept TCP connections.
-        backoff.reset();
+        // The backoff is NOT reset here: a tunnel that connects and dies at once
+        // must keep growing its delay (review #142). It resets only after a stable run.
+        let connected_at = tokio::time::Instant::now();
         set_status(&status, TunnelStatus::Connected, &callback);
 
         // Wait for process exit or shutdown signal.
@@ -346,6 +350,9 @@ async fn supervision_loop(
         let stderr = stderr_tail_snapshot(&stderr_tail);
         let code = wait_result.ok().and_then(|s| s.code());
         let reason = classify_exit(&stderr, code);
+        if connected_at.elapsed() >= STABLE_CONNECTION {
+            backoff.reset();
+        }
 
         if handle_exit(&reason, &mut backoff, &status, &callback) {
             // Retryable — wait backoff then loop.
@@ -519,6 +526,9 @@ async fn reap_process_group(pgid: Option<u32>) {
     let _ = pgid;
 }
 
+// DEFERRED (2026-12-06) — keep graceful tunnel shutdown separate from
+// ProcessTree's immediate Drop kill; a future migration must preserve SIGTERM
+// before escalation, including for groups with an SSH ProxyCommand.
 /// Send SIGTERM, wait 5s, escalate to SIGKILL.
 ///
 /// Signals the whole process **group**, not just the direct child, on Unix
@@ -813,6 +823,39 @@ mod tests {
         }
 
         sup.stop();
+    }
+
+    /// Catches (review #142): `Connected` being declared 500 ms after spawn (a
+    /// profile with no local forward has nothing else to wait for) and the
+    /// backoff reset with it, so a tunnel that dies a second later retries at
+    /// the first delay for ever and the retry cap never applies.
+    #[tokio::test]
+    async fn a_tunnel_that_connects_and_dies_at_once_keeps_its_backoff() {
+        let script = fake_ssh_script(
+            "short_lived_connected",
+            r#"sleep 1; echo "ssh: connect to host example.com port 22: Connection refused" >&2; exit 255"#,
+            "ping -n 2 127.0.0.1 >nul & echo ssh: Connection refused 1>&2 & exit /b 255",
+        );
+        let (cb, statuses) = status_collector();
+        let mut sup =
+            TunnelSupervisor::start_with_binary(test_profile(), script.to_path_buf(), cb).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let attempts = |statuses: &Arc<Mutex<Vec<TunnelStatus>>>| -> Vec<u32> {
+            statuses
+                .lock()
+                .iter()
+                .filter_map(|s| match s {
+                    TunnelStatus::Reconnecting { attempt, .. } => Some(*attempt),
+                    _ => None,
+                })
+                .collect()
+        };
+        while attempts(&statuses).len() < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let seen = attempts(&statuses);
+        sup.stop();
+        assert_eq!(&seen[..2], &[1, 2], "the backoff was reset: {seen:?}");
     }
 
     #[tokio::test]

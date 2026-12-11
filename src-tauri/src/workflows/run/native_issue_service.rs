@@ -10,6 +10,11 @@ use serde_json::Value;
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 
 pub(super) type IssueFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+/// A triage refused before its model turn is `Refused`; a turn that started
+/// and then failed is `Uncertain`.
+pub(super) type TriageFuture<'a> = Pin<
+    Box<dyn Future<Output = Result<ScopedTriage, super::native_git::NativeFailure>> + Send + 'a>,
+>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -81,7 +86,7 @@ pub(super) trait IssueServices: Send + Sync {
         key: &'a EffectKey,
         issue: &'a IssueReadReceipt,
         profile: &'a IssueProfile,
-    ) -> IssueFuture<'a, ScopedTriage>;
+    ) -> TriageFuture<'a>;
     /// An owner that cannot own a child refuses before any request or dispatch.
     fn child_dispatch(&self) -> Result<(), String> {
         Ok(())

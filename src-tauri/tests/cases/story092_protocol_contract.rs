@@ -4,8 +4,9 @@
 //! implementation must provide.  They do not exercise later session or turn
 //! lifecycle behavior.
 
-use agent_client_protocol::schema::{ProtocolVersion, v1};
+use agent_client_protocol::schema::ProtocolVersion;
 use serde_json::json;
+use tuicommander_lib::acp::schema as acp;
 use tuicommander_lib::acp::{
     AcpClientErrorCode, AcpConnectRequest, AcpOperation, AcpReconnectRequest, AcpUnavailableReason,
     EgoAcpConfig, build_initialize_request, capability_snapshot, launch_spec,
@@ -163,76 +164,71 @@ async fn invalid_profile_on_reconnect_preserves_the_current_connection() {
         .unwrap();
 }
 
+// RED: initialize requests V2 with info — catches: client still pinned to V1.
 #[test]
-fn initialize_is_v1_and_advertises_exact_client_capabilities() {
+fn initialize_is_v2_with_info_and_advertises_exact_client_capabilities() {
     let request = build_initialize_request();
-    assert_eq!(request.protocol_version, ProtocolVersion::V1);
+    assert_eq!(request.protocol_version, ProtocolVersion::V2);
+    assert_eq!(request.info.name, "tuicommander");
+    assert_eq!(request.info.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(
-        serde_json::to_value(&request.client_capabilities).unwrap(),
+        serde_json::to_value(&request.capabilities).unwrap(),
         json!({
-            "fs": {"readTextFile": false, "writeTextFile": false},
-            "terminal": false,
             // Advertised because this client seats an `elicitation/create` and
             // lets a person answer it. Ego reads exactly this key and settles
             // its questions `Unavailable` without it, so the claim here and the
             // seat in the actor have to be made and unmade together.
             "elicitation": {"form": {}},
-            // The opt-ins to ego's child activity frames (ego story 772-d55a)
-            // and compacted updates (#2815). Ego sends each only to a client
-            // that names this exact version.
-            "_meta": {"ego": {"childActivity": {"version": 1}, "compacted": {"version": 1}}}
+            // Card replay (plan acp-v2-client Step 3) and the unstable
+            // session/fork (ego 1220), one flat key each under ego's namespace.
+            // Child activity and compaction are standard v2 updates, so they
+            // need no opt-in.
+            "_meta": {
+                "it.straus.ego/cardReplay": {"version": 1},
+                "it.straus.ego/sessionFork": {},
+                "it.straus.tuicommander/intervention": true
+            }
         })
     );
 }
 
 /// The bytes ego actually sends, not the shape this plan predicted it would.
 ///
-/// Two things were guessed wrong and both made the extension undiscoverable.
-/// The metadata hangs off `agentCapabilities`, not off the response, because it
-/// *is* a capability; and pause and resume arrive as one `hold` entry carrying
-/// both method names under one version, not as two independently versioned
-/// entries. The second is the better contract and the reason to follow it
-/// rather than ask ego to change: they are two halves of one extension, and two
-/// versions can disagree — a `pause` at 1 with a `resume` at 2 is a state no
-/// agent can be in and every client would then have to decide what to do about.
-///
-/// Verified against `ego`'s `crates/ego-acp/src/serve.rs` capability builder,
-/// its `host_hold_091_red.rs` assertions and `docs/06-acp.md` §4.
+/// The answer is the one recorded from ego 0.4.23 over v2
+/// (`tests/fixtures/acp/ego-0.4.23-v2-initialize.json`). The ego extensions
+/// hang off `capabilities._meta`, and pause and resume arrive as one `hold`
+/// entry carrying both method names under one version: two halves of one
+/// extension, which two independent versions could make disagree.
 fn ego_initialize_response() -> serde_json::Value {
-    json!({
-        "protocolVersion": 1,
-        "agentInfo": {"name": "ego", "title": "Ego", "version": "1"},
-        "agentCapabilities": {
-            "loadSession": true,
-            "sessionCapabilities": {"list": {}, "delete": {}, "additionalDirectories": {}, "fork": {}, "resume": {}, "close": {}},
-            "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
-            "mcpCapabilities": {"http": true, "sse": true, "acp": true},
-            "_meta": {"ego": {
-                "hold": {"version": 1, "pause": "_ego/pause", "resume": "_ego/resume"},
-                "compact": {"version": 1, "method": "_ego/compact"}
-            }}
-        }
-    })
+    let recorded = std::fs::read_to_string("tests/fixtures/acp/ego-0.4.23-v2-initialize.json")
+        .expect("the recorded ego initialize answer");
+    serde_json::from_str(&recorded).expect("recorded JSON")
+}
+
+/// The recorded answer with its ego extensions replaced.
+fn with_extensions(extensions: serde_json::Value) -> acp::InitializeResponse {
+    let mut response = ego_initialize_response();
+    response["capabilities"]["_meta"] = extensions;
+    serde_json::from_value(response).unwrap()
 }
 
 #[test]
 fn initialize_response_becomes_an_immutable_full_capability_snapshot() {
-    let response: v1::InitializeResponse =
+    let response: acp::InitializeResponse =
         serde_json::from_value(ego_initialize_response()).unwrap();
     let snapshot = capability_snapshot(&response).unwrap();
     assert!(snapshot.load && snapshot.list && snapshot.resume && snapshot.fork);
+    assert!(snapshot.fork_at_message);
     assert!(snapshot.delete && snapshot.close && snapshot.prompt_image);
-    assert!(snapshot.prompt_embedded_context && snapshot.mcp_http && snapshot.mcp_sse);
-    // ACP is read from the recorded response; stdio is a fact about this side:
-    // no stdio bridge is carried any more (#796-7fa3 retired), so stdio is
-    // excluded by contract.
-    assert!(snapshot.mcp_acp && !snapshot.mcp_stdio);
+    assert!(snapshot.prompt_embedded_context);
+    assert!(!snapshot.prompt_audio);
+    // v2 has no SSE transport.
+    assert!(!snapshot.mcp_sse);
+    // stdio is read from the recorded response: it carries the `tuicommander`
+    // server through tuic-bridge for an agent without MCP-over-ACP.
+    assert!(snapshot.mcp_stdio);
     assert!(!snapshot.client_boolean_config);
-    assert_eq!(snapshot.availability(AcpOperation::McpAcp).reason, None);
-    assert_eq!(
-        snapshot.availability(AcpOperation::McpStdio).reason,
-        Some(AcpUnavailableReason::ExcludedByContract)
-    );
+    assert_eq!(snapshot.availability(AcpOperation::McpStdio).reason, None);
     // Form elicitation reads as available because this client now seats an
     // `elicitation/create` and lets a person answer it. It is a fact about
     // this side, so it does not move with the recorded response above.
@@ -252,15 +248,15 @@ fn initialize_response_becomes_an_immutable_full_capability_snapshot() {
     assert_eq!(snapshot.ego_compact_version, Some(1));
     assert!(snapshot.availability(AcpOperation::Pause).available);
     assert!(snapshot.availability(AcpOperation::ResumeTurn).available);
-    assert_eq!(snapshot.protocol, ProtocolVersion::V1);
+    assert_eq!(snapshot.protocol, ProtocolVersion::V2);
 }
 
 #[test]
 fn absent_or_mismatched_capabilities_are_rejected_before_write() {
-    let response: v1::InitializeResponse = serde_json::from_value(json!({
-        "protocolVersion": 1,
-        "agentInfo": {"name": "ego", "version": "1"},
-        "agentCapabilities": {}
+    let response: acp::InitializeResponse = serde_json::from_value(json!({
+        "protocolVersion": 2,
+        "info": {"name": "ego", "version": "1"},
+        "capabilities": {}
     }))
     .unwrap();
     let snapshot = capability_snapshot(&response).unwrap();
@@ -278,15 +274,11 @@ fn absent_or_mismatched_capabilities_are_rejected_before_write() {
         Some(AcpUnavailableReason::NotAdvertised)
     );
 
-    let mismatched: v1::InitializeResponse = serde_json::from_value(json!({
-        "protocolVersion": 1, "agentInfo": {"name": "ego", "version": "1"},
-        "agentCapabilities": {"_meta": {"ego": {
-            "hold": {"version": 2, "pause": "_ego/pause", "resume": "_ego/resume"},
-            "compact": {"version": 1, "method": "_ego/compact"}
-        }}}
-    }))
+    let snapshot = capability_snapshot(&with_extensions(json!({
+        "it.straus.ego/hold": {"version": 2, "pause": "_it.straus.ego/pause", "resume": "_it.straus.ego/resume"},
+        "it.straus.ego/compact": {"version": 1, "method": "_it.straus.ego/compact"}
+    })))
     .unwrap();
-    let snapshot = capability_snapshot(&mismatched).unwrap();
     assert_eq!(
         snapshot.availability(AcpOperation::Pause).reason,
         Some(AcpUnavailableReason::WrongExtensionVersion)
@@ -298,16 +290,12 @@ fn absent_or_mismatched_capabilities_are_rejected_before_write() {
     assert!(snapshot.availability(AcpOperation::Compact).available);
 
     // A version this client knows, spelled with a method name it does not.
-    // Guessing that `_ego/hold` is `_ego/pause` under another name is exactly
+    // Guessing that `_it.straus.ego/hold` is `_it.straus.ego/pause` under another name is exactly
     // the guess the snapshot exists to refuse.
-    let renamed: v1::InitializeResponse = serde_json::from_value(json!({
-        "protocolVersion": 1, "agentInfo": {"name": "ego", "version": "1"},
-        "agentCapabilities": {"_meta": {"ego": {
-            "hold": {"version": 1, "pause": "_ego/hold", "resume": "_ego/resume"}
-        }}}
-    }))
+    let snapshot = capability_snapshot(&with_extensions(json!({
+        "it.straus.ego/hold": {"version": 1, "pause": "_it.straus.ego/hold", "resume": "_it.straus.ego/resume"}
+    })))
     .unwrap();
-    let snapshot = capability_snapshot(&renamed).unwrap();
     assert_eq!(
         snapshot.availability(AcpOperation::Pause).reason,
         Some(AcpUnavailableReason::WrongExtensionVersion)

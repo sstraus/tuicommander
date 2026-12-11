@@ -1,5 +1,12 @@
 # Terminal Features & Keyboard Shortcuts
 
+## Search result navigation
+
+Find, Next and Previous cancel an active smooth-scroll gesture and its queued
+scroll target before revealing the selected match. Search jumps use the shared
+latest-wins history-anchor path, so wheel scrolling cannot overwrite the jump
+or leave search highlights on a different viewport from the terminal text.
+
 ## Returning to terminal tabs
 
 When you return to a terminal tab, it repaints the last visible viewport while it
@@ -104,6 +111,8 @@ reversal and when the gesture ends.
 
 ### Split Panes
 
+The active host of a split terminal handles its PTY metadata once, even when a hidden flat view is also mounted. A failed resize or listener handshake does not replace a live PTY.
+
 | Shortcut | Action | Notes |
 |----------|--------|-------|
 | Cmd+\ | Split vertically | Side-by-side, max 4 panes |
@@ -172,6 +181,7 @@ Clickable file paths in terminal output resolve against the terminal working dir
 - **Drag-and-drop** to reorder tabs
 - **Double-click** tab title to rename
 - **Unseen activity badge** when tab has new output
+- **Window reload recovery** keeps non-terminal tabs (files, diffs and generated/iframe panels), their order, pin state and selected pane in the same window. Editor drafts retain their disk baseline so an external change still shows a conflict. Draft writes are coalesced for 400 ms and bounded to 1,000,000 characters including baselines; oversized drafts are omitted with a warning, so save large files first. This does not add cross-window or app-restart persistence.
 
 ### Split Panes
 - Max 4 panes per branch
@@ -195,7 +205,7 @@ Clickable file paths in terminal output resolve against the terminal working dir
 
 ### Mobile queued prompt disclosure
 
-The mobile CLI/Chat queued panel shows only entries whose server origin is `user_command`; server notices and spawned initial prompts stay in the FIFO but do not appear or count here. Clear all removes only the listed user prompt IDs. Hide/Show folds the item list into one count control. It retains the existing server FIFO snapshot and count, with no second queue. Successful snapshots with no user prompts reset the local disclosure; newly queued work opens again. Cancel and Clear all remain available after reopening, and read/action errors remain visible while hidden.
+The mobile CLI queued panel shows only entries whose server origin is `user_command`; server notices and spawned initial prompts stay in the FIFO but do not appear or count here. Clear all removes only the listed user prompt IDs. Hide/Show folds the item list into one count control. It retains the existing server FIFO snapshot and count, with no second queue. Successful snapshots with no user prompts reset the local disclosure; newly queued work opens again. Cancel and Clear all remain available after reopening, and read/action errors remain visible while hidden. In a connected session without a native question, **Steer** stops the current request and sends only the selected prompt, if the host supports steering that entry and has not held it. A refused attempt shows an error and refreshes the list from the host.
 
 ### Collapsed Compose queue count
 
@@ -257,3 +267,5 @@ their normal arrow-key behavior.
 ### Compose queue item actions
 
 The Compose **N queued** list has a labelled **Cancel** action for each item and keeps **Clear all**. Supported items also show **Steer**, which uses the same backend delivery as Session Chat Send now. Claude Code, Codex and ego interrupt the running turn, confirm idle, then submit the selected full text. The tooltip states that the current request stops. Steer is hidden while a native question waits.
+
+Externally created PTY tabs show their cyan underline only while that terminal tab is focused; inactive tabs retain their status dot without an underline.

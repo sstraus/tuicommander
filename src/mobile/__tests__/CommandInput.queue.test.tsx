@@ -1,8 +1,10 @@
 import { cleanup, fireEvent, render } from "@solidjs/testing-library";
 import { afterEach, expect, it, vi } from "vitest";
+import { closeTerminalPromptDraft } from "../../stores/terminalPromptDraft";
 import { CommandInput } from "../components/CommandInput";
 
 vi.mock("../../transport", () => ({
+	subscribeEvents: vi.fn(async () => () => {}),
 	rpc: vi.fn(() => Promise.resolve({ accepted: true, typed: false })),
 	HttpRpcError: class extends Error {},
 }));
@@ -12,8 +14,9 @@ vi.mock("../../stores/appLogger", () => ({ appLogger: { debug: vi.fn(), warn: vi
 import { toastsStore } from "../../stores/toasts";
 import { rpc } from "../../transport";
 
-afterEach(() => {
+afterEach(async () => {
 	cleanup();
+	await Promise.all([closeTerminalPromptDraft("busy"), closeTerminalPromptDraft("park-mobile")]);
 	vi.useRealTimers();
 	vi.clearAllMocks();
 });

@@ -7,7 +7,6 @@ use crate::workflows::catalog::{
     ActivityDescriptor, ActivityInstance, HandlerRef, ReusableTarget, WorkflowCatalog,
     content_digest,
 };
-use crate::workflows::correction::CorrectionState;
 use crate::workflows::correction_region::{
     CorrectionRegion, correction_input_schema, correction_state_schema,
 };
@@ -33,7 +32,7 @@ fn call(
         },
     ]);
     let publication = store
-        .save_neutral_publication("/project", name, 0, definition, catalog, &handlers)
+        .publish_test_workflow("/project", name, 0, definition, catalog, &handlers)
         .unwrap();
     descriptor.id.name = name.into();
     descriptor.handler = HandlerRef {
@@ -166,7 +165,7 @@ pub(super) fn fixture(
             .collect();
         root.input_bindings.insert(3, BTreeMap::from([
             ("context".into(), DataSource::Constant { value: json!({"issue":"issue-ref", "workspace":"workspace-ref", "pr":"pr-ref"}) }),
-            ("state".into(), DataSource::Constant { value: json!(CorrectionState::initial(artifact(1))) }),
+            ("state".into(), DataSource::Constant { value: json!(crate::workflows::correction_tests::initial_state(artifact(1))) }),
         ]));
         root.subflows = vec![PublicationRef {
             project: "/project".into(),

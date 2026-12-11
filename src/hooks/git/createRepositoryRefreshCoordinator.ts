@@ -6,19 +6,7 @@ import { repoSettingsStore } from "../../stores/repoSettings";
 import { type RepositoryState, repositoriesStore } from "../../stores/repositories";
 import { closeWorktreeTerminals, removeWorktreeWorkspace } from "../../stores/terminalOwnership";
 import { terminalsStore } from "../../stores/terminals";
-import type { WorkspaceCleanupRecord } from "../../stores/workspaceIdentity";
 import { timeBatch } from "../../utils/perfTrace";
-import { keptReasonFromError, keptRecord, recordWorkspaceCleanup } from "./workspaceCleanupDecision";
-
-/** First try plus one retry, the retry always behind a fresh inspection. */
-const ARCHIVE_ATTEMPTS = 2;
-
-/** A kept merged worktree (ignored build output, a lock, a live session) stays kept
- *  across refreshes; its preflight walks the whole checkout, so repeat it at this pace. */
-const KEPT_REINSPECT_MS = 10 * 60_000;
-
-const keptRecently = (record: WorkspaceCleanupRecord | undefined): boolean =>
-	record !== undefined && !record.decision.eligible && Date.now() - record.proof.inspectedAt < KEPT_REINSPECT_MS;
 
 /** The backend's removal verdict for one detached checkout. `live_sessions` lists the sessions
  *  still working inside it; a checkout with any is never `safe`. */
@@ -59,17 +47,18 @@ interface RepositoryRefreshCoordinatorDeps {
 			detached_worktrees?: import("../useRepository").DetachedWorktree[];
 			worktree_diagnostics?: import("../useRepository").WorktreeDiagnostic[];
 			merged_branches: string[];
+			cleanup_keeps?: Record<string, boolean>;
+			archive_refusals?: Record<string, string>;
 		}>;
 		getRepoDiffStats: (repoPath: string) => Promise<{
 			diff_stats: Record<string, { additions: number; deletions: number }>;
 			last_commit_ts: Record<string, number | null>;
 			workspace_statuses: Record<string, WorkspaceLifecycleResponse>;
 		}>;
-		detectOrphanWorktrees: (repoPath: string) => Promise<string[]>;
 		assessOrphanCleanup: (repoPath: string) => Promise<OrphanAssessment[]>;
-		beginOrphanCleanup: (repoPath: string, paths: string[]) => Promise<void>;
-		pendingOrphanCleanupAnswer: (repoPath: string) => Promise<boolean | null>;
-		clearOrphanCleanup: (repoPath: string, kept: boolean) => Promise<void>;
+		beginOrphanCleanup: (repoPath: string, paths: string[]) => Promise<string>;
+		pendingOrphanCleanupAnswer: (repoPath: string, generation: string) => Promise<boolean | null>;
+		clearOrphanCleanup: (repoPath: string, generation: string, kept: boolean) => Promise<void>;
 		removeOrphanWorktree: (
 			repoPath: string,
 			worktreePath: string,
@@ -81,7 +70,6 @@ interface RepositoryRefreshCoordinatorDeps {
 			repoPath: string,
 			workspaceId: string,
 		) => Promise<import("../../stores/workspaceIdentity").WorkspaceLifecycleStatus>;
-		sweepArchiveRetention: (repoPath: string) => Promise<{ deleted: string[]; kept: string[] }>;
 		finalizeMergedWorktree: (
 			repoPath: string,
 			workspaceId: string,
@@ -495,23 +483,16 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 			}),
 		);
 
+		for (const workspaceId of Object.keys(repositoriesStore.get(repoPath)?.workspaces ?? {})) {
+			repositoriesStore.setWorkspace(repoPath, workspaceId, {
+				cleanupKept: structure.cleanup_keeps?.[workspaceId] ?? false,
+			});
+		}
 		const updatedRepo = repositoriesStore.get(repoPath);
 		if (!updatedRepo) return;
 
 		// Side effects that only need structure data — run before Phase 2
 		await handleOrphanCleanup(repoPath);
-		if (repoSettingsStore.getEffective(repoPath)?.archiveRetentionDays) {
-			try {
-				const report = await deps.repo.sweepArchiveRetention(repoPath);
-				if (report.deleted.length || report.kept.length) {
-					deps.setStatusInfo(
-						`Archive cleanup: deleted ${report.deleted.length}${report.deleted.length ? `: ${report.deleted.join(", ")}` : ""}; kept ${report.kept.length}${report.kept.length ? `: ${report.kept.join(" | ")}` : ""}`,
-					);
-				}
-			} catch (error) {
-				appLogger.warn("git", "Archive retention sweep failed", error);
-			}
-		}
 
 		// === PHASE 2: Stats (slow) ===
 		// Per-worktree diff stats + last-commit timestamps.
@@ -535,6 +516,7 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 						}
 						const ts = stats.last_commit_ts?.[workspace.branchName];
 						const lifecycle = stats.workspace_statuses?.[workspaceId];
+						const archiveRefusal = structure.archive_refusals?.[workspaceId];
 						if (lifecycle) {
 							repositoriesStore.setWorkspace(repoPath, workspaceId, {
 								isMerged: lifecycle.commit_status === "merged",
@@ -542,6 +524,9 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 									dirtyFiles: lifecycle.dirty_files,
 									commitStatus: lifecycle.commit_status,
 									removalSafety: lifecycle.removal_safety,
+									cleanupDecision: archiveRefusal
+										? { eligible: false, reason: "archive-refused", detail: archiveRefusal }
+										: undefined,
 									error: lifecycle.error,
 								},
 							});
@@ -556,10 +541,6 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 					markBodyEnd();
 				}),
 			);
-			// Phase 1 only knows local merge proof. Sweep after Phase 2 so isMerged
-			// already carries the PR proof and a PR-only merge is a candidate.
-			const repoAfterStats = repositoriesStore.get(repoPath);
-			if (repoAfterStats) await handleAutoArchiveMerged(repoPath, repoAfterStats.workspaces);
 		} catch (err) {
 			appLogger.warn("git", `Phase 2 diff stats failed for ${repoPath}`, err);
 		}
@@ -664,12 +645,9 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 
 	/** Detect orphaned linked worktrees and act based on the orphanCleanup setting. */
 	let orphanDialogOpen = false;
-	// Orphans the user chose to "Keep" this session, with the fingerprint they had:
-	// a Keep holds until the checkout changes, then the orphan is judged afresh. (#65)
-	// Session-scoped (re-detected on next launch).
-	const keptOrphans = new Map<string, string | undefined>();
-	const isKept = (entry: OrphanAssessment) =>
-		keptOrphans.has(entry.path) && keptOrphans.get(entry.path) === entry.dirty_fingerprint;
+	const failedOrphans = new Map<string, string | undefined>();
+	const orphanKey = (repoPath: string, entry: OrphanAssessment) =>
+		JSON.stringify([repositoriesStore.getConnectionId(repoPath), repoPath, entry.path]);
 	/** Remove one orphan, then close its terminals. Resolves with how many terminals could not be closed. The backend verdict comes first: a session
 	 *  that started after the assessment makes the backend refuse, and its terminal must survive.
 	 *  A review-confirmed entry carries the session ids the user saw; the backend refuses if
@@ -718,7 +696,7 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 				} catch (err) {
 					appLogger.warn("git", `${failure} ${entry.path}`, err);
 					if (!entry.safe) {
-						keptOrphans.set(entry.path, entry.dirty_fingerprint);
+						failedOrphans.set(orphanKey(repoPath, entry), entry.dirty_fingerprint);
 						tally.failures.push(`${failure} ${entry.path}: ${err instanceof Error ? err.message : String(err)}`);
 					}
 					return null;
@@ -731,31 +709,53 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 			tally.unclosedTerminals += result.value;
 		}
 	};
-	/** One status line for the whole sweep, whichever phase removed the checkouts. */
-	const handleOrphanCleanup = async (repoPath: string) => {
-		const tally: OrphanRemovalTally = { removed: 0, unclosedTerminals: 0, failures: [] };
-		try {
-			await sweepOrphans(repoPath, tally);
-		} finally {
-			if (tally.removed > 0 || tally.failures.length > 0) {
-				const unclosed =
-					tally.unclosedTerminals > 0 ? `; ${tally.unclosedTerminals} terminal(s) could not be closed` : "";
-				const removed = tally.removed > 0 ? `Removed ${tally.removed} orphaned worktree(s)${unclosed}` : "";
-				deps.setStatusInfo([removed, ...tally.failures].filter(Boolean).join("; "));
-			}
+	/** One status line for a sweep or a review, whichever phase removed the checkouts. */
+	const reportOrphanTally = (tally: OrphanRemovalTally) => {
+		if (tally.removed > 0 || tally.failures.length > 0) {
+			const unclosed =
+				tally.unclosedTerminals > 0 ? `; ${tally.unclosedTerminals} terminal(s) could not be closed` : "";
+			const removed = tally.removed > 0 ? `Removed ${tally.removed} orphaned worktree(s)${unclosed}` : "";
+			deps.setStatusInfo([removed, ...tally.failures].filter(Boolean).join("; "));
 		}
 	};
-	const sweepOrphans = async (repoPath: string, tally: OrphanRemovalTally) => {
+	/** Auto-remove the safe orphans inside the refresh pass. The review dialog has no timeout, so it
+	 *  runs detached: awaiting it here would hold the repo's single-flight refresh, and every caller
+	 *  that awaits it (add-repo, branch switch), until the user answers. */
+	const handleOrphanCleanup = async (repoPath: string) => {
+		const tally: OrphanRemovalTally = { removed: 0, unclosedTerminals: 0, failures: [] };
+		let pending: OrphanAssessment[] = [];
+		try {
+			pending = await sweepOrphans(repoPath, tally);
+		} finally {
+			reportOrphanTally(tally);
+		}
+		const reportedOutcomes = tally.removed + tally.failures.length;
+		if (pending.length === 0 || orphanDialogOpen) return; // No duplicate dialogs from concurrent refreshes
+		orphanDialogOpen = true;
+		// The review adds to the same tally, so the last status line sums both phases.
+		void reviewOrphans(repoPath, pending, tally)
+			.catch((err) => {
+				appLogger.warn("git", `Orphan cleanup review failed for ${repoPath}`, err);
+				tally.failures.push(
+					`Orphan cleanup was not confirmed: ${err instanceof Error ? err.message : String(err)}. Refresh the repository to retry.`,
+				);
+			})
+			.finally(() => {
+				if (tally.removed + tally.failures.length !== reportedOutcomes) reportOrphanTally(tally);
+			});
+	};
+	/** Remove the backend-safe orphans; return the unsafe ones that still need the user's review. */
+	const sweepOrphans = async (repoPath: string, tally: OrphanRemovalTally): Promise<OrphanAssessment[]> => {
 		const orphanCleanup = repoSettingsStore.getEffective(repoPath)?.orphanCleanup ?? "ask";
-		if (orphanCleanup === "off") return;
+		if (orphanCleanup === "off") return [];
 
 		let assessments: OrphanAssessment[];
 		try {
 			assessments = await deps.repo.assessOrphanCleanup(repoPath);
 		} catch {
-			return; // Detection failure is non-fatal
+			return []; // Detection failure is non-fatal
 		}
-		if (assessments.length === 0) return;
+		if (assessments.length === 0) return [];
 
 		// A checkout the backend judged safe (clean, reachable from a branch, no live
 		// session) is removed without asking, in both modes: the same rule as any
@@ -771,18 +771,18 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 		const reviewable =
 			orphanCleanup === "on" ? unsafe.filter((entry) => (entry.live_sessions?.length ?? 0) > 0) : unsafe;
 
-		// Skip orphans the user already chose to keep until their fingerprint moves —
-		// otherwise the dialog re-fires on every refresh. (#65)
-		const pending = reviewable.filter((entry) => !isKept(entry));
-		if (pending.length === 0) return;
-
-		if (orphanDialogOpen) return; // Prevent duplicate dialogs from concurrent refreshes
-		orphanDialogOpen = true;
-		let confirmed: boolean | undefined;
+		return reviewable.filter((entry) => {
+			const key = orphanKey(repoPath, entry);
+			return !(failedOrphans.has(key) && failedOrphans.get(key) === entry.dirty_fingerprint);
+		});
+	};
+	/** Ask the user about `pending` orphans and remove the confirmed ones. Owns `orphanDialogOpen`. */
+	const reviewOrphans = async (repoPath: string, pending: OrphanAssessment[], tally: OrphanRemovalTally) => {
+		let confirmed = false;
 		let poll: ReturnType<typeof setInterval> | undefined;
 		let dialogActive = true;
 		try {
-			await deps.repo.beginOrphanCleanup(
+			const generation = await deps.repo.beginOrphanCleanup(
 				repoPath,
 				pending.map((entry) => entry.path),
 			);
@@ -791,7 +791,7 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 				if (polling) return;
 				polling = true;
 				try {
-					const answer = await deps.repo.pendingOrphanCleanupAnswer(repoPath);
+					const answer = await deps.repo.pendingOrphanCleanupAnswer(repoPath, generation);
 					if (dialogActive && answer !== null) {
 						clearInterval(poll);
 						deps.dialogs.answerOrphanCleanup?.(repoPath, answer);
@@ -808,154 +808,23 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 					pending,
 					Math.max(1, repoDefaultsStore.state.orphanCleanupCountdownSeconds),
 				)) ?? false;
-			// An agent's Keep answer wins if it arrived at the end of the countdown,
-			// before the next poll could settle the dialog.
-			const finalAnswer = await deps.repo.pendingOrphanCleanupAnswer(repoPath);
-			if (finalAnswer !== null) confirmed = finalAnswer;
+			dialogActive = false;
+			clearInterval(poll);
+			// Check for a late agent answer and require settlement of this exact
+			// review before any removal. A failed Keep can be retried on refresh.
+			if (confirmed) {
+				const finalAnswer = await deps.repo.pendingOrphanCleanupAnswer(repoPath, generation);
+				confirmed = finalAnswer !== false;
+			}
+			await deps.repo.clearOrphanCleanup(repoPath, generation, !confirmed);
 		} finally {
 			dialogActive = false;
 			if (poll) clearInterval(poll);
-			try {
-				// A Keep stays on the backend so other clients showing this dialog
-				// see it instead of counting down to a removal.
-				await deps.repo.clearOrphanCleanup(repoPath, confirmed === false);
-			} finally {
-				orphanDialogOpen = false;
-			}
+			orphanDialogOpen = false;
 		}
-		if (!confirmed) {
-			// User chose "Keep" — remember these so we don't prompt again this session.
-			for (const entry of pending) keptOrphans.set(entry.path, entry.dirty_fingerprint);
-			return;
-		}
+		if (!confirmed) return;
 
 		await removeOrphans(repoPath, pending, "Failed to remove orphan worktree", tally);
-	};
-
-	/** Archive all merged linked worktrees when the autoArchiveMerged setting is enabled. */
-	const handleAutoArchiveMerged = async (repoPath: string, branches: RepositoryState["workspaces"]) => {
-		if (!repoSettingsStore.getEffective(repoPath)?.autoArchiveMerged) return;
-
-		// Snapshot identity fields: Solid store records can change while a preview awaits.
-		// Phase 2 (with PR proof) selects the candidates; the full removal preflight is too
-		// costly to run on every linked checkout after every refresh. The fresh backend
-		// lifecycle, not this flag, still decides whether a candidate is archived.
-		const linkedWorkspaces = Object.values(branches)
-			.filter(
-				(b) =>
-					b.kind === "worktree" &&
-					b.isMerged &&
-					!b.isRemoving &&
-					b.worktreePath !== null &&
-					b.worktreePath !== repoPath &&
-					!keptRecently(b.cleanup),
-			)
-			.map(({ workspaceId, branchName, worktreePath }) => ({ workspaceId, branchName, worktreePath }));
-		if (linkedWorkspaces.length === 0) return;
-
-		let archived = 0;
-		const kept: string[] = [];
-		const archiveOne = async (ws: (typeof linkedWorkspaces)[number]): Promise<void> => {
-			// Overlapping passes cannot reach here: `refreshInFlight` joins them per repository.
-			let provenTip: string | null = null;
-			for (let attempt = 1; attempt <= ARCHIVE_ATTEMPTS; attempt++) {
-				const preview = await inspectForCleanup(repoPath, ws);
-				if (!preview.decision.eligible) {
-					// A recreated or vanished workspace after a failed first try is not an error.
-					if (attempt > 1 && !repositoriesStore.get(repoPath)?.workspaces[ws.workspaceId]) return;
-					kept.push(`${ws.branchName}: ${preview.decision.detail}`);
-					return;
-				}
-				if (provenTip !== null && preview.tip !== provenTip) {
-					kept.push(`${ws.branchName}: tip changed since the first inspection`);
-					return;
-				}
-				provenTip = preview.tip;
-				try {
-					const current = repositoriesStore.get(repoPath)?.workspaces[ws.workspaceId];
-					if (
-						current?.kind !== "worktree" ||
-						current.isRemoving ||
-						current.worktreePath !== ws.worktreePath ||
-						current.branchName !== ws.branchName
-					) {
-						throw new Error("Workspace identity changed during automatic archive preview");
-					}
-					// By workspaceId, never branchName: with two workspaces on one branch the
-					// branch cannot say which checkout to archive (#726-5ac7). The fingerprint
-					// binds the cleanup to the dirty/untracked/submodule state just inspected.
-					const result = await deps.repo.finalizeMergedWorktree(
-						repoPath,
-						ws.workspaceId,
-						// Merged, clean and proven: the backend also drops the branch, keeping
-						// its refs/archive recovery ref, so finished agent work stops piling up.
-						"archive_and_drop_branch",
-						false,
-						preview.fingerprint,
-					);
-					// This sweep runs on a refresh tick with nobody watching, so it never
-					// passes `force`. A worktree that is not known to be clean comes back
-					// untouched and stays in the sidebar for the user to handle by hand.
-					if (result.action === "needs_confirmation") {
-						kept.push(`${ws.branchName}: uncommitted work`);
-						recordKept(repoPath, ws.workspaceId, "uncommitted work");
-						appLogger.info("git", `Kept the merged worktree for "${ws.branchName}" — it has uncommitted work`);
-						return;
-					}
-					archived++;
-					return;
-				} catch (error) {
-					// One retry, always behind a fresh inspection: a transient failure must not
-					// strand a workspace until the next refresh, and a changed one must not be forced.
-					if (attempt === ARCHIVE_ATTEMPTS) {
-						// Recorded either way: a failure that repeats must wait for the re-inspection
-						// interval like any other keep, not cost two preflights on every refresh.
-						const message = error instanceof Error ? error.message : String(error);
-						recordKept(repoPath, ws.workspaceId, keptReasonFromError(error) ?? `archive failed: ${message}`);
-						appLogger.warn("git", `Failed to auto-archive merged worktree for "${ws.branchName}"`, error);
-					}
-				}
-			}
-		};
-		// Sequential: each inspection and archive owns the checkout it names; N linked
-		// workspaces cost at most ARCHIVE_ATTEMPTS inspections and archives each.
-		for (const ws of linkedWorkspaces) await archiveOne(ws);
-		if (archived > 0 || kept.length > 0) {
-			const keptNote = kept.length > 0 ? `, kept ${kept.length}: ${kept.join(" | ")}` : "";
-			deps.setStatusInfo(`Auto-archived ${archived} merged worktree(s)${keptNote}`);
-		}
-	};
-
-	/** Remember on the row why a merged worktree was left alone. */
-	const recordKept = (repoPath: string, workspaceId: string, detail: string) => {
-		const record = repositoriesStore.get(repoPath)?.workspaces[workspaceId]?.cleanup;
-		if (record) repositoriesStore.setWorkspace(repoPath, workspaceId, { cleanup: keptRecord(record, detail) });
-	};
-
-	/** Fresh backend inspection, recorded as proof plus a separate cleanup decision. */
-	const inspectForCleanup = async (
-		repoPath: string,
-		ws: { workspaceId: string; branchName: string },
-	): Promise<{ decision: WorkspaceCleanupRecord["decision"]; tip: string | null; fingerprint?: string }> => {
-		try {
-			const status = await deps.repo.getWorkspaceLifecycle(repoPath, ws.workspaceId);
-			const record = recordWorkspaceCleanup(ws.workspaceId, status, Date.now());
-			if (repositoriesStore.get(repoPath)?.workspaces[ws.workspaceId]) {
-				repositoriesStore.setWorkspace(repoPath, ws.workspaceId, { cleanup: record });
-			}
-			return { decision: record.decision, tip: record.proof.tip, fingerprint: status.dirtyFingerprint };
-		} catch (error) {
-			appLogger.warn("git", `Could not inspect ${ws.branchName} before auto-archive`, error);
-			// Recorded like any keep, so a preview that keeps failing waits the re-inspection interval.
-			const decision = { eligible: false, reason: "uncertain" as const, detail: "removal preview failed" };
-			if (repositoriesStore.get(repoPath)?.workspaces[ws.workspaceId]) {
-				const proof = { workspaceId: ws.workspaceId, tip: null, base: null, source: null, verdict: "unknown" as const };
-				repositoriesStore.setWorkspace(repoPath, ws.workspaceId, {
-					cleanup: { proof: { ...proof, inspectedAt: Date.now() }, decision },
-				});
-			}
-			return { decision, tip: null };
-		}
 	};
 
 	return { markRecentlyCreated, refreshAllBranchStats };

@@ -18,6 +18,8 @@ export function useSessionChatView(props: {
 	subscribeWake: ChatViewWake;
 	/** Host composer: quote reply and response feedback are drafted into it, never sent. */
 	onQuote?: (text: string) => void;
+	onSuggestion?: (text: string) => void;
+	onOpenFile?: (href: string) => Promise<boolean | undefined>;
 }) {
 	const [atBottom, setAtBottom] = createSignal(true);
 	const [newTextBelow, setNewTextBelow] = createSignal(false);
@@ -82,6 +84,8 @@ export function useSessionChatView(props: {
 							}}
 							subscribeWake={props.subscribeWake}
 							onQuote={props.onQuote}
+							onSuggestion={props.onSuggestion}
+							onOpenFile={props.onOpenFile}
 							onUnavailable={() => select("cli")}
 						/>
 					</div>

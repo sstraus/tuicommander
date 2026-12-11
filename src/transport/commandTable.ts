@@ -318,7 +318,13 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 		map: (args, p) => ({
 			method: "POST",
 			path: `/acp/connections/${p("connectionId")}/sessions/${p("sessionId")}/prompt`,
-			body: { prompt: args.prompt, viewedRepo: args.viewedRepo ?? null },
+			body: {
+				prompt: args.prompt,
+				viewedRepo: args.viewedRepo ?? null,
+				idempotencyKey: args.idempotencyKey ?? null,
+				...(args.suggestion ? { suggestion: args.suggestion } : {}),
+				...(args.steerTurnId ? { steerTurnId: args.steerTurnId } : {}),
+			},
 		}),
 	},
 	acp_session_set_viewed_repo: {
@@ -334,16 +340,10 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 			path: `/acp/connections/${p("connectionId")}/sessions/${p("sessionId")}/cancel`,
 		}),
 	},
-	acp_queued_prompt_cancel: {
-		map: (_args, p) => ({
-			method: "DELETE",
-			path: `/acp/connections/${p("connectionId")}/sessions/${p("sessionId")}/queue/${p("turnId")}`,
-		}),
-	},
-	acp_queued_prompt_recall: {
+	acp_tool_call_cancel: {
 		map: (_args, p) => ({
 			method: "POST",
-			path: `/acp/connections/${p("connectionId")}/sessions/${p("sessionId")}/queue/${p("turnId")}/recall`,
+			path: `/acp/connections/${p("connectionId")}/sessions/${p("sessionId")}/tool-calls/${p("toolCallId")}/cancel`,
 		}),
 	},
 	acp_session_set_config_option: {
@@ -367,6 +367,12 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 			body: { requestId: args.requestId },
 		}),
 	},
+	acp_turn_retry_provider: {
+		map: (_args, p) => ({
+			method: "POST",
+			path: `/acp/connections/${p("connectionId")}/sessions/${p("sessionId")}/retry-provider`,
+		}),
+	},
 	acp_session_compact: {
 		map: (args, p) => ({
 			method: "POST",
@@ -381,14 +387,14 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 		map: (args, p) => ({
 			method: "POST",
 			path: `/acp/connections/${p("connectionId")}/permissions/${p("requestId")}/response`,
-			body: { outcome: args.outcome },
+			body: { outcome: args.outcome, ...(args.source ? { source: args.source } : {}) },
 		}),
 	},
 	acp_respond_elicitation: {
 		map: (args, p) => ({
 			method: "POST",
 			path: `/acp/connections/${p("connectionId")}/elicitations/${p("requestId")}/response`,
-			body: { action: args.action },
+			body: { action: args.action, ...(args.source ? { source: args.source } : {}) },
 		}),
 	},
 	// Not session-scoped: this one owns the connection it runs on, from launch
@@ -537,9 +543,6 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 	resume_pty: {
 		map: (args) => ({ method: "POST", path: `/sessions/${args.sessionId}/resume` }),
 	},
-	get_kitty_flags: {
-		map: (args) => ({ method: "GET", path: `/sessions/${args.sessionId}/kitty-flags` }),
-	},
 	close_pty: {
 		map: (args) => ({ method: "DELETE", path: `/sessions/${args.sessionId}` }),
 	},
@@ -671,7 +674,6 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 			method: "POST",
 			path: `/sessions/${args.sessionId}/terminal/search`,
 			body: { query: args.query },
-			transform: (data) => (data as { matches: unknown[] }).matches,
 		}),
 	},
 	terminal_search_buffer: {
@@ -702,6 +704,26 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 			path: `/sessions/${args.sessionId}/chat-view`,
 			body: { epoch: args.epoch ?? null, fromSeq: args.fromSeq ?? 0, pendingTexts: args.pendingTexts ?? [] },
 		}),
+	},
+	discussion_ask: {
+		map: (args, p) => ({
+			method: "POST",
+			path: `/sessions/${p("sessionId")}/discussion`,
+			body: { question: args.question },
+		}),
+	},
+	discussion_get: {
+		map: (_args, p) => ({ method: "GET", path: `/discussion/${p("entryId")}` }),
+	},
+	discussion_follow_up: {
+		map: (args, p) => ({
+			method: "POST",
+			path: `/discussion/${p("entryId")}/follow-up`,
+			body: { question: args.question },
+		}),
+	},
+	discussion_cancel: {
+		map: (_args, p) => ({ method: "POST", path: `/discussion/${p("entryId")}/cancel` }),
 	},
 	chat_view_full_text: {
 		map: (args) => ({
@@ -757,6 +779,12 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 
 	get_session_usage: { map: (_args, p) => ({ method: "GET", path: `/sessions/${p("sessionId")}/usage` }) },
 
+	provider_gateway_stats: {
+		map: (args) => ({
+			method: "GET",
+			path: `/diagnostics/provider-gateway${args.reset === true ? "?reset=true" : ""}`,
+		}),
+	},
 	get_provider_quotas: { map: () => ({ method: "GET", path: "/provider-quotas" }) },
 	get_session_quota_binding: {
 		map: (_args, p) => ({ method: "GET", path: `/sessions/${p("sessionId")}/quota-binding` }),
@@ -802,10 +830,6 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 	// --- Config: app ---
 	load_config: { map: () => ({ method: "GET", path: "/config" }) },
 	save_config: { map: (args) => ({ method: "PUT", path: "/config", body: { base: args.base, config: args.config } }) },
-	load_app_config: { map: () => ({ method: "GET", path: "/config" }) },
-	save_app_config: {
-		map: (args) => ({ method: "PUT", path: "/config", body: { base: args.base, config: args.config } }),
-	},
 	hash_password: {
 		map: (args) => ({
 			method: "POST",
@@ -890,10 +914,14 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 			body: args.report,
 		}),
 	},
+	progress_reply: {
+		map: (args, p) => ({ method: "POST", path: `/progress/reply?path=${p("project")}`, body: args.input }),
+	},
 	progress_list: {
 		map: (args, p) => ({ method: "POST", path: `/progress/list?path=${p("project")}`, body: args.input }),
 	},
 	progress_projects: { map: () => ({ method: "GET", path: "/progress/projects" }) },
+	progress_recent: { map: (args) => ({ method: "POST", path: "/progress/recent", body: args.input }) },
 	automation_action: {
 		map: (args) => ({ method: "POST", path: "/automations/action", body: { input: args.input } }),
 	},
@@ -948,6 +976,7 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 	},
 
 	// --- Config: agents ---
+	list_agent_run_configs: { map: () => ({ method: "GET", path: "/agent/run-configs" }) },
 	load_agents_config: { map: () => ({ method: "GET", path: "/config/agents" }) },
 	save_agents_config: {
 		map: (args) => ({ method: "PUT", path: "/config/agents", body: { base: args.base, config: args.config } }),
@@ -1089,6 +1118,7 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 				branchName: args.branchName,
 				workspaceId: args.workspaceId,
 				keepWorktree: args.keepWorktree,
+				...(args.automatic ? { automatic: true } : {}),
 			},
 		}),
 	},
@@ -1270,12 +1300,48 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 			body: { repoPath: args.repoPath, threadId: args.threadId, resolved: args.resolved },
 		}),
 	},
+	visit_work_item: {
+		map: (args) => ({
+			method: "POST",
+			path: "/github/work-item-visit",
+			body: { itemUrl: args.itemUrl, commentCount: args.commentCount },
+		}),
+	},
+	timeline_list: {
+		map: (args) => ({
+			method: "POST",
+			path: "/timeline/list",
+			body: args.query ?? {},
+		}),
+	},
+	timeline_acknowledge: {
+		map: (args) => ({ method: "POST", path: "/timeline/acknowledge", body: { id: args.id } }),
+	},
+	timeline_record: {
+		map: (args) => ({
+			method: "POST",
+			path: "/timeline/record",
+			body: args.event,
+		}),
+	},
 	reply_pr_thread: {
 		map: (args) => ({
 			method: "POST",
 			path: "/repo/pr-thread-reply",
 			body: { repoPath: args.repoPath, threadId: args.threadId, body: args.body },
 		}),
+	},
+	apply_review_suggestion: {
+		map: (args) => ({ method: "POST", path: "/repo/review-suggestion", body: { edit: args.edit } }),
+	},
+	pr_thread_agent_prompt: {
+		map: (args) => ({ method: "POST", path: "/repo/pr-thread-agent-prompt", body: { thread: args.thread } }),
+	},
+	pr_conversation_view: {
+		map: (args) => ({ method: "POST", path: "/repo/pr-conversation-view", body: { comments: args.comments } }),
+	},
+	toggle_pr_comment_checkbox: {
+		map: (args) => ({ method: "POST", path: "/repo/pr-comment-checkbox", body: { toggle: args.toggle } }),
 	},
 	submit_pr_draft_review: {
 		map: (args) => ({
@@ -1546,7 +1612,13 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 		map: (_args, p) => ({ method: "GET", path: `/repo/is-main-branch?branch=${p("branch")}` }),
 	},
 	get_remote_url: {
-		map: (_args, p) => ({ method: "GET", path: `/repo/remote-url?path=${p("path")}` }),
+		// Tauri contract is Option<String>: the route answers {"url"} or 404 when there is no remote.
+		map: (_args, p) => ({
+			method: "GET",
+			path: `/repo/remote-url?path=${p("path")}`,
+			notFoundAsNull: true,
+			transform: (data) => (data == null ? null : (data as { url: string }).url),
+		}),
 	},
 	get_git_remotes: {
 		map: (_args, p) => ({ method: "GET", path: `/repo/remotes?path=${p("path")}` }),
@@ -1686,7 +1758,7 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 			const rp = args?.repoPath as string | undefined;
 			return {
 				method: "GET",
-				path: rp ? `/worktrees/dir?repo_path=${encodeURIComponent(rp)}` : "/worktrees/dir",
+				path: rp ? `/worktrees/dir?repoPath=${encodeURIComponent(rp)}` : "/worktrees/dir",
 				transform: (data) => (data as { dir: string }).dir,
 			};
 		},
@@ -1698,7 +1770,12 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 		map: (args) => ({
 			method: "POST",
 			path: "/worktrees",
-			body: { base_repo: args.baseRepo, branch_name: args.branchName, base_ref: args.baseRef },
+			body: {
+				base_repo: args.baseRepo,
+				branch_name: args.branchName,
+				base_ref: args.baseRef,
+				create_branch: args.createBranch,
+			},
 		}),
 	},
 	remove_worktree: {
@@ -1722,8 +1799,24 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 			body: { existing_names: args.existingNames },
 		}),
 	},
-	sweep_archive_retention: {
-		map: (args) => ({ method: "POST", path: "/worktrees/archive-retention", body: { repoPath: args.repoPath } }),
+	list_archived_worktrees: {
+		map: (_args, p) => ({ method: "GET", path: `/worktrees/archived?repoPath=${p("repoPath")}` }),
+	},
+	remove_archived_worktrees: {
+		map: (args) => ({
+			method: "POST",
+			path: "/worktrees/archived/remove",
+			body: { repoPath: args.repoPath, paths: args.paths },
+		}),
+	},
+	workspace_cleanup_keep: {
+		map: (args) => ({ method: "POST", path: "/worktrees/cleanup-keep", body: args }),
+	},
+	safe_worktrees: {
+		map: (args) => ({ method: "POST", path: "/worktrees/batch/safe", body: { repoPath: args.repoPath } }),
+	},
+	post_merge_cleanup: {
+		map: (args) => ({ method: "POST", path: "/worktrees/post-merge-cleanup", body: args.request }),
 	},
 	finalize_merged_worktree: {
 		map: (args) => ({
@@ -1759,13 +1852,16 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 		}),
 	},
 	pending_orphan_cleanup_answer: {
-		map: (_args, p) => ({ method: "GET", path: `/repo/orphan-cleanup/pending?repoPath=${p("repoPath")}` }),
+		map: (_args, p) => ({
+			method: "GET",
+			path: `/repo/orphan-cleanup/pending?repoPath=${p("repoPath")}&generation=${p("generation")}`,
+		}),
 	},
 	clear_orphan_cleanup: {
 		map: (args) => ({
 			method: "POST",
 			path: "/repo/orphan-cleanup/clear",
-			body: { repoPath: args.repoPath, kept: args.kept },
+			body: { repoPath: args.repoPath, generation: args.generation, kept: args.kept },
 		}),
 	},
 	remove_orphan_worktree: {
@@ -1788,6 +1884,19 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 			body: { repoPath: args.repoPath, worktreePath: args.worktreePath, action: args.action },
 		}),
 	},
+	resolve_detached_worktree_cmd: {
+		map: (args) => ({
+			method: "POST",
+			path: "/repo/detached-worktree/resolve",
+			body: {
+				repoPath: args.repoPath,
+				worktreePath: args.worktreePath,
+				action: args.action,
+				...(args.branch === undefined ? {} : { branch: args.branch }),
+				allowUnreferencedHead: args.allowUnreferencedHead ?? false,
+			},
+		}),
+	},
 	run_setup_script: {
 		map: (args) => ({
 			method: "POST",
@@ -1799,7 +1908,12 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 		map: (args) => ({
 			method: "POST",
 			path: "/repo/merge-pr",
-			body: { repoPath: args.repoPath, prNumber: args.prNumber, mergeMethod: args.mergeMethod },
+			body: {
+				repoPath: args.repoPath,
+				prNumber: args.prNumber,
+				mergeMethod: args.mergeMethod,
+				expectedHeadSha: args.expectedHeadSha,
+			},
 		}),
 	},
 	get_pr_diff: {
@@ -2100,6 +2214,13 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 			body: { repoPath: args.repoPath, file: args.file, expected: args.expected, content: args.content },
 		}),
 	},
+	create_file: {
+		map: (args) => ({
+			method: "POST",
+			path: "/fs/create-file",
+			body: { repoPath: args.repoPath, file: args.file },
+		}),
+	},
 	create_directory: {
 		map: (args) => ({
 			method: "POST",
@@ -2208,6 +2329,7 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 
 	// --- Notes ---
 	load_notes: { map: () => ({ method: "GET", path: "/config/notes" }) },
+	get_scratchpad_path: { map: () => ({ method: "GET", path: "/config/scratchpad-path" }) },
 	save_notes: {
 		map: (args) => ({ method: "PUT", path: "/config/notes", body: { base: args.base, config: args.config } }),
 	},
@@ -2332,6 +2454,46 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 		}),
 	},
 	get_design_mode_status: { map: () => ({ method: "GET", path: "/design-mode" }) },
+
+	// --- Native Browser tab (frames stream over `browser_stream`, a dedicated WS) ---
+	browser_open: {
+		map: (a) => ({ method: "POST", path: "/browser/tabs", body: { url: a.url, repoPath: a.repoPath } }),
+	},
+	browser_chrome_download: { map: () => ({ method: "POST", path: "/browser/chrome-download" }) },
+	browser_file_chooser_reply: {
+		map: (a, p) => ({
+			method: "POST",
+			path: `/browser/tabs/${p("tabId")}/file-chooser`,
+			body: { id: a.id, paths: a.paths ?? null },
+		}),
+	},
+	browser_unsubscribe: {
+		map: (_a, p) => ({ method: "POST", path: `/browser/tabs/${p("tabId")}/unsubscribe` }),
+	},
+	browser_close: { map: (_a, p) => ({ method: "DELETE", path: `/browser/tabs/${p("tabId")}` }) },
+	browser_resize: {
+		map: (a, p) => ({
+			method: "POST",
+			path: `/browser/tabs/${p("tabId")}/resize`,
+			body: { width: a.width, height: a.height, dpr: a.dpr },
+		}),
+	},
+	browser_input: {
+		map: (a, p) => ({ method: "POST", path: `/browser/tabs/${p("tabId")}/input`, body: { input: a.input } }),
+	},
+	browser_design: {
+		map: (a, p) => ({ method: "POST", path: `/browser/tabs/${p("tabId")}/design`, body: { command: a.command } }),
+	},
+	browser_drawn: {
+		map: (a, p) => ({ method: "POST", path: `/browser/tabs/${p("tabId")}/drawn`, body: { seq: a.seq } }),
+	},
+	browser_navigate: {
+		map: (a, p) => ({
+			method: "POST",
+			path: `/browser/tabs/${p("tabId")}/navigate`,
+			body: a.action !== undefined ? { action: a.action } : { url: a.url },
+		}),
+	},
 	list_tunnel_profiles: { map: () => ({ method: "GET", path: "/tunnels/profiles" }) },
 	save_tunnel_profile: { map: (args) => ({ method: "POST", path: "/tunnels/profiles", body: args.profile }) },
 	delete_tunnel_profile: { map: (args) => ({ method: "DELETE", path: `/tunnels/profiles/${args.id}` }) },
@@ -2502,6 +2664,8 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 				body: args.body,
 				account: args.account,
 				requestId: args.requestId,
+				timeoutMs: args.timeoutMs,
+				maxResponseBytes: args.maxResponseBytes,
 			},
 		}),
 	},
@@ -2563,6 +2727,7 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
  * This is NOT a feature gap — these commands have no meaning off the host machine.
  */
 export const INTENTIONALLY_UNMAPPED: ReadonlySet<string> = new Set<string>([
+	"remove_safe_worktrees", // Native confirmation; HTTP only previews.
 	// Native updater resources and Channels belong to the calling desktop webview.
 	"install_app_update",
 	// Native desktop lifecycle; remote clients must not hide or quit the host.
@@ -2571,6 +2736,8 @@ export const INTENTIONALLY_UNMAPPED: ReadonlySet<string> = new Set<string>([
 	"ack_background_snapshot",
 	// Browser clients use their own navigator.clipboard, never the host pasteboard.
 	"write_clipboard_text",
+	// The owner's consent for agents on a Browser tab host: never reachable by an HTTP client (an agent).
+	"browser_set_agent_control",
 	"read_clipboard_text",
 	// A native window identity grants nonce bootstrap. HTTP clients use the
 	// capability link shown only in that window, never a discoverable bootstrap.
@@ -2704,6 +2871,7 @@ export const DEDICATED_WS_COMMANDS: ReadonlyMap<string, (args: Record<string, un
 	string,
 	(args: Record<string, unknown>) => string
 >([
+	["browser_stream", (args) => `/browser/${encodeArg("browser_stream", args, "tabId")}/stream`],
 	[
 		"acp_subscribe",
 		(args) =>

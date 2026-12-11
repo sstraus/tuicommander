@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Replay the captured Ego CLI boundary against isolated per-profile state."""
 import hashlib
 import json

@@ -1,0 +1,18 @@
+{
+  "contract_version": 1,
+  "sequence": 6,
+  "command_id": "prior-condition-route",
+  "command_hash": "af3f3e53a4b09a0282c506c91078d32dae9112eb9a471618b4310fa414ce1493",
+  "at_ms": 0,
+  "kind": {
+    "type": "execution",
+    "command": {
+      "type": "step"
+    },
+    "decision": {
+      "type": "route",
+      "outcome": "false",
+      "provenance": []
+    }
+  }
+}

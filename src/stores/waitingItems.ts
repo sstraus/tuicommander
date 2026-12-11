@@ -15,6 +15,7 @@ export interface WaitingItem {
 	detail: string;
 	options: { id: string; label: string }[];
 	project: string;
+	connectionId?: string | null;
 	planId: string | null;
 	story: { id: string; title: string; status: string } | null;
 }

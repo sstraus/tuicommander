@@ -1,5 +1,7 @@
+use super::guards::CallerAuthority;
 use crate::AppState;
 use axum::Json;
+#[cfg(test)]
 use axum::extract::ConnectInfo;
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -7,8 +9,6 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use std::net::SocketAddr;
 use std::sync::Arc;
-#[cfg(feature = "desktop")]
-use tauri::Emitter;
 #[cfg(all(test, unix))]
 use uuid::Uuid;
 
@@ -16,13 +16,9 @@ use uuid::Uuid;
 use super::mcp_transport_ancillary::CONFIRM_TIMEOUT;
 #[cfg(test)]
 use super::mcp_transport_ancillary::SESSION_HTML_TAB_LIMIT;
-pub(crate) use super::mcp_transport_ancillary::create_daemon_worktree;
-pub(crate) use super::mcp_transport_ancillary::emit_progress_entry;
 #[cfg(test)]
 use super::mcp_transport_ancillary::handle_confirm;
 use super::mcp_transport_ancillary::handle_debug_unified;
-#[cfg(test)]
-use super::mcp_transport_ancillary::handle_github;
 use super::mcp_transport_ancillary::handle_progress;
 use super::mcp_transport_ancillary::handle_remote_update;
 #[cfg(test)]
@@ -49,25 +45,13 @@ use super::mcp_transport_ancillary::resolve_toast_sound;
 #[cfg(test)]
 use super::mcp_transport_ancillary::worktree_remove_success_response;
 #[cfg(test)]
-use super::mcp_transport_catalogue::AGENT_ACTIONS;
-#[cfg(test)]
-use super::mcp_transport_catalogue::DEBUG_ACTIONS;
-#[cfg(test)]
 use super::mcp_transport_catalogue::InstructionContext;
 #[cfg(test)]
 pub(crate) use super::mcp_transport_catalogue::META_TOOL_NAMES;
 #[cfg(test)]
 use super::mcp_transport_catalogue::NATIVE_TOOL_SUMMARIES;
 #[cfg(test)]
-use super::mcp_transport_catalogue::REPO_ACTIONS;
-#[cfg(test)]
 use super::mcp_transport_catalogue::RepoSummary;
-#[cfg(test)]
-use super::mcp_transport_catalogue::SESSION_ACTIONS;
-#[cfg(test)]
-use super::mcp_transport_catalogue::UI_ACTIONS;
-#[cfg(test)]
-use super::mcp_transport_catalogue::VOICE_ACTIONS;
 use super::mcp_transport_catalogue::build_mcp_instructions;
 use super::mcp_transport_catalogue::build_mcp_instructions_for_mode;
 use super::mcp_transport_catalogue::build_mcp_instructions_for_session;
@@ -101,106 +85,71 @@ use super::mcp_transport_catalogue::{handle_get_tool_schema, handle_search_tools
 pub(crate) use super::mcp_transport_catalogue::{native_capability_catalog, native_tool_catalog};
 #[cfg(test)]
 pub(super) use super::mcp_transport_peer::CLIENT_PID_HEADER;
+pub(crate) use crate::progress::emit_progress_entry;
+
 use super::mcp_transport_peer::InitializeKind;
+
 #[cfg(test)]
 use super::mcp_transport_peer::MCP_OWNER_ACTIVITY_GRACE;
+
 pub(super) use super::mcp_transport_peer::PEER_IDENTITY_BIND_LOCK;
+
 #[cfg(test)]
 use super::mcp_transport_peer::TAKEOVER_REJECT_ENTRY_TTL;
+
 #[cfg(test)]
 use super::mcp_transport_peer::TAKEOVER_REJECT_LOG;
+
 #[cfg(test)]
 use super::mcp_transport_peer::TAKEOVER_REJECT_SUMMARY_INTERVAL;
-#[cfg(test)]
-use super::mcp_transport_peer::TASK_POLL_INTERVAL_MS;
+
 pub(super) use super::mcp_transport_peer::TUIC_SESSION_HEADER;
+#[cfg(test)]
+use crate::launch_service::identity::TASK_POLL_INTERVAL_MS;
+
 pub(super) use super::mcp_transport_peer::client_pid_header;
-use super::mcp_transport_peer::drop_identity_buffers;
+
 use super::mcp_transport_peer::handle_agent_wait;
+
 #[cfg(test)]
 use super::mcp_transport_peer::handle_messaging;
+
 use super::mcp_transport_peer::initialize_session_id;
-pub(crate) use super::mcp_transport_peer::is_pending_parent;
+
 #[cfg(test)]
 use super::mcp_transport_peer::is_valid_uuid;
+pub(crate) use crate::launch_service::identity::is_pending_parent;
+
 pub(super) use super::mcp_transport_peer::local_peer_call;
+
 pub(crate) use super::mcp_transport_peer::local_peer_call_with_message_id;
+
 use super::mcp_transport_peer::managed_parent_cwd_from_header;
-#[cfg(test)]
-use super::mcp_transport_peer::pending_parent_id;
+
 pub(super) use super::mcp_transport_peer::refresh_mcp_session;
 #[cfg(test)]
+use crate::launch_service::identity::pending_parent_id;
+
+#[cfg(test)]
 use super::mcp_transport_peer::retire_repaired_phantom_identity;
+
 #[cfg(test)]
 use super::mcp_transport_peer::takeover_rejection_report;
-#[cfg(test)]
-use super::mcp_transport_peer::task_owner_identity;
+
 use super::mcp_transport_peer::{apply_initialize_identity, identity_from_client_ancestry};
 #[cfg(test)]
-use super::mcp_transport_session_agent::INFERRED_PTY_DESCRIPTION_MAX_CHARS;
-#[cfg(test)]
-use super::mcp_transport_session_agent::McpSpawnArgs;
-#[cfg(test)]
-use super::mcp_transport_session_agent::PtyDescriptionUpdate;
-#[cfg(all(test, unix))]
-use super::mcp_transport_session_agent::SUBMIT_ACK_MIN_MS;
-#[cfg(test)]
-use super::mcp_transport_session_agent::WAIT_DEFAULT_MS;
-#[cfg(test)]
-use super::mcp_transport_session_agent::WAIT_EFFECTIVE_MAX_MS;
-#[cfg(test)]
-use super::mcp_transport_session_agent::WAIT_MAX_MS;
-#[cfg(test)]
-use super::mcp_transport_session_agent::apply_managed_claude_tmpdir;
-#[cfg(test)]
-use super::mcp_transport_session_agent::build_spawn_prompt;
-#[cfg(test)]
-use super::mcp_transport_session_agent::clamp_wait_timeout;
+use crate::launch_service::identity::task_owner_identity;
+
 pub(crate) use super::mcp_transport_session_agent::close_idle_managed_session;
-#[cfg(test)]
-use super::mcp_transport_session_agent::compose_mcp_spawn_args;
-#[cfg(test)]
-use super::mcp_transport_session_agent::finalize_explicit_spawn_args;
-#[cfg(test)]
-use super::mcp_transport_session_agent::finalize_spawn_args;
-#[cfg(test)]
-use super::mcp_transport_session_agent::handle_agent;
-#[cfg(test)]
-use super::mcp_transport_session_agent::handle_agent_unified;
+
 use super::mcp_transport_session_agent::handle_agent_unified_with_parent_cwd;
 use super::mcp_transport_session_agent::handle_session;
 pub(super) use super::mcp_transport_session_agent::handle_session_submit;
 use super::mcp_transport_session_agent::handle_session_suspend;
-use super::mcp_transport_session_agent::handle_session_wait;
-#[cfg(test)]
-use super::mcp_transport_session_agent::is_direct_codex_executable;
-#[cfg(test)]
-use super::mcp_transport_session_agent::merge_mcp_params_into_args;
-#[cfg(test)]
-use super::mcp_transport_session_agent::parse_pty_description;
-#[cfg(all(test, unix))]
-use super::mcp_transport_session_agent::resolve_effective_spawn_cwd;
-#[cfg(test)]
-use super::mcp_transport_session_agent::resolve_run_config;
-#[cfg(test)]
-use super::mcp_transport_session_agent::resolve_spawn_agent_type;
-#[cfg(test)]
-use super::mcp_transport_session_agent::resolve_spawn_pty_description;
-#[cfg(test)]
-use super::mcp_transport_session_agent::script_callback_command;
+
 pub(super) use super::mcp_transport_session_agent::session_output;
-#[cfg(test)]
-use super::mcp_transport_session_agent::session_wait_met;
-#[cfg(test)]
-use super::mcp_transport_session_agent::spawn_response;
-#[cfg(test)]
-use super::mcp_transport_session_agent::substitute_prompt_in_args;
-#[cfg(test)]
-use super::mcp_transport_session_agent::suspend_refusal;
-#[cfg(test)]
-use super::mcp_transport_session_agent::translate_special_key;
-#[cfg(test)]
-use super::mcp_transport_session_agent::uses_agent_command_injection;
+
+use super::mcp_transport_session_agent::{handle_session_input_and_read, handle_session_wait};
 
 /// Serialize a value to JSON, returning a structured error on failure instead of silent null.
 pub(super) fn to_json_or_error<T: serde::Serialize>(value: T) -> serde_json::Value {
@@ -220,16 +169,19 @@ fn serialize_tool_result(value: &serde_json::Value) -> String {
 const UPSTREAM_TOOL_RESULT_MARKER: &str = "__tuic_upstream_tool_result";
 
 pub(super) fn mark_upstream_tool_result(value: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({ UPSTREAM_TOOL_RESULT_MARKER: value })
+    let mut object = serde_json::Map::new();
+    object.insert(UPSTREAM_TOOL_RESULT_MARKER.into(), value);
+    serde_json::Value::Object(object)
 }
 
-fn unmark_upstream_tool_result(value: serde_json::Value) -> serde_json::Value {
+pub(super) fn unmark_upstream_tool_result(mut value: serde_json::Value) -> serde_json::Value {
+    if let Some(object) = value.as_object_mut()
+        && object.len() == 1
+        && let Some(upstream) = object.remove(UPSTREAM_TOOL_RESULT_MARKER)
+    {
+        return upstream;
+    }
     value
-        .as_object()
-        .filter(|object| object.len() == 1)
-        .and_then(|object| object.get(UPSTREAM_TOOL_RESULT_MARKER))
-        .cloned()
-        .unwrap_or(value)
 }
 
 pub(super) fn upstream_tool_result(value: &serde_json::Value) -> Option<&serde_json::Value> {
@@ -239,7 +191,7 @@ pub(super) fn upstream_tool_result(value: &serde_json::Value) -> Option<&serde_j
         .and_then(|object| object.get(UPSTREAM_TOOL_RESULT_MARKER))
 }
 
-fn tool_result_is_error(result: &serde_json::Value) -> bool {
+pub(super) fn tool_result_is_error(result: &serde_json::Value) -> bool {
     if let Some(upstream) = upstream_tool_result(result) {
         return upstream["isError"].as_bool().unwrap_or(false);
     }
@@ -251,21 +203,29 @@ fn tool_result_is_error(result: &serde_json::Value) -> bool {
 /// A successful upstream call already speaks the MCP CallToolResult contract,
 /// so preserve a valid object field-for-field at the JSON value level. Malformed
 /// upstream values and every native TUIC value retain the compact text fallback.
-fn format_tool_call_result(result: &serde_json::Value, is_error: bool) -> serde_json::Value {
-    if let Some(upstream) = upstream_tool_result(result)
-        && upstream
-            .as_object()
-            .and_then(|object| object.get("content"))
+fn format_tool_call_result(result: serde_json::Value, is_error: bool) -> serde_json::Value {
+    let is_upstream = upstream_tool_result(&result).is_some();
+    let result = unmark_upstream_tool_result(result);
+    if is_upstream
+        && result
+            .get("content")
             .is_some_and(serde_json::Value::is_array)
     {
-        return upstream.clone();
+        return result;
     }
 
-    let fallback = upstream_tool_result(result).unwrap_or(result);
     serde_json::json!({
-        "content": [{ "type": "text", "text": serialize_tool_result(fallback) }],
+        "content": [{ "type": "text", "text": serialize_tool_result(&result) }],
         "isError": is_error
     })
+}
+
+fn tool_call_envelope(id: serde_json::Value, result: serde_json::Value) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    object.insert("jsonrpc".into(), "2.0".into());
+    object.insert("id".into(), id);
+    object.insert("result".into(), result);
+    serde_json::Value::Object(object)
 }
 
 pub(super) fn insert_optional_value(
@@ -339,8 +299,8 @@ pub(super) fn resolve_agent_type(client_name: Option<&str>) -> Option<&'static s
         Some("codex")
     } else if name.contains("cursor") {
         Some("cursor")
-    } else if name.contains("gemini") {
-        Some("gemini")
+    } else if name.contains("antigravity") || name == "agy" {
+        Some("agy")
     } else if name.contains("amp") {
         Some("amp")
     } else if name.contains("goose") {
@@ -377,34 +337,7 @@ pub(crate) fn marker_flags_for_agent(state: &AppState, agent_type: Option<&str>)
     crate::launch_instructions::marker_flags(&state.config.read(), &agents_cfg, agent_type)
 }
 
-/// SIMP-1: Drain registered HTML tabs for a closing/killed/exited session and
-/// emit `close-html-tabs` to the frontend. SIL-3: log a warning if the emit
-/// fails (don't drop silently — orphan tabs in UI hint at a missing app handle
-/// or a broken event channel).
-///
-/// Shared by `session(close)`, `session(kill)`, and `pty::mark_session_exited`
-/// (natural exit) so all three exit paths drain `session_html_tabs` identically.
-pub(crate) fn emit_close_html_tabs(state: &AppState, session_id: &str) {
-    let Some((_, tab_ids)) = state.session_maps.session_html_tabs.remove(session_id) else {
-        return;
-    };
-    let _ = state.event_bus.send(crate::state::AppEvent::CloseHtmlTabs {
-        tab_ids: tab_ids.clone(),
-    });
-    #[cfg(feature = "desktop")]
-    #[allow(clippy::collapsible_if)]
-    if let Some(app) = state.app_handle.read().as_ref() {
-        if let Err(err) = app.emit("close-html-tabs", serde_json::json!({ "tab_ids": tab_ids })) {
-            tracing::warn!(
-                source = "session",
-                session_id = %session_id,
-                tab_count = tab_ids.len(),
-                error = %err,
-                "failed to emit close-html-tabs — frontend tabs may be orphaned"
-            );
-        }
-    }
-}
+pub(crate) use crate::launch_service::session::emit_close_html_tabs;
 
 /// Handle an MCP tools/call request, executing against the app state directly (no HTTP round-trip).
 /// Also used by the `deep_link_mcp_call` Tauri command for the `tuic://cmd/` gateway.
@@ -448,6 +381,25 @@ where
     }
 }
 
+/// MCP `session action=input` on this host's PTY. The desktop MCP path and the
+/// daemon route that a remote desktop forwards `input` to share this, so a
+/// remote write keeps special-key pairing, agent framing and `wait_ms`.
+pub(super) async fn run_session_input(
+    state: &Arc<AppState>,
+    args: &serde_json::Value,
+    mcp_session_id: Option<&str>,
+) -> serde_json::Value {
+    if args.get("wait_ms").is_some_and(|v| !v.is_null()) {
+        return handle_session_input_and_read(state, args, mcp_session_id).await;
+    }
+    let state = state.clone();
+    let args = args.clone();
+    let sid = mcp_session_id.map(str::to_owned);
+    crate::pty::run_bounded_pty_input(move || Ok(handle_session(&state, &args, sid.as_deref())))
+        .await
+        .unwrap_or_else(|error| serde_json::json!({"error": error}))
+}
+
 fn session_action_requires_blocking_pool(action: &str) -> bool {
     matches!(
         action,
@@ -459,6 +411,7 @@ fn agent_action_requires_blocking_pool(action: &str) -> bool {
     matches!(
         action,
         "spawn"
+            | "list_run_configs"
             | "send"
             | "inbox"
             | "subscribe"
@@ -477,7 +430,7 @@ fn secret_inspection_tool(state: &AppState, name: &str, args: &serde_json::Value
     let action = args["action"].as_str().unwrap_or("");
     match name {
         "ui" => !matches!(action, "toast" | "confirm" | "help"),
-        "debug" => !matches!(action, "agent_detection" | "sessions" | "help"),
+        "debug" => !matches!(action, "agent_detection" | "sessions" | "gateway" | "help"),
         "call_tool" => secret_inspection_tool(
             state,
             args["tool_name"].as_str().unwrap_or(""),
@@ -523,7 +476,7 @@ fn remote_upstream(state: &AppState, upstream: &str) -> bool {
         || matches!(ip, std::net::IpAddr::V4(v4) if v4.is_link_local()))
 }
 
-pub(super) async fn handle_mcp_tool_call_with_context(
+pub(crate) async fn handle_mcp_tool_call_with_context(
     state: &Arc<AppState>,
     caller: super::guards::CallerAuthority,
     name: &str,
@@ -564,7 +517,7 @@ async fn guard_secret_inspection(
 }
 
 /// Both catalogue adapters share caller ownership and the existing host-grant owner.
-async fn handle_design_mode_with_caller(
+pub(super) async fn handle_design_mode_with_caller(
     state: &Arc<AppState>,
     args: &serde_json::Value,
     mcp_session_id: Option<&str>,
@@ -596,6 +549,31 @@ async fn handle_design_mode_with_caller(
         }
         result
     }
+}
+
+/// The `browser` tool: tabs belong to the caller's repository; screenshots reuse
+/// the rich-result envelope of Design Mode so the image block survives.
+#[cfg(feature = "desktop")]
+async fn handle_browser_with_caller(
+    state: &Arc<AppState>,
+    args: &serde_json::Value,
+    mcp_session_id: Option<&str>,
+) -> serde_json::Value {
+    let caller = crate::browser::mcp::Caller {
+        repo: super::mcp_transport_ancillary::resolve_mcp_origin_repo_path(state, mcp_session_id),
+    };
+    let mut result = crate::browser::mcp::handle(state, args, &caller).await;
+    if result.get("error").is_none()
+        && let Some(image) = result
+            .as_object_mut()
+            .and_then(|object| object.remove("image"))
+    {
+        return mark_upstream_tool_result(serde_json::json!({
+            "content":[{"type":"text","text":serialize_tool_result(&result)},image],
+            "structuredContent":result,"isError":false
+        }));
+    }
+    result
 }
 
 async fn dispatch_mcp_tool_call_with_context(
@@ -634,6 +612,14 @@ async fn dispatch_mcp_tool_call_with_context(
     if let Some(error) = super::mcp_input_contract::validate(name, args) {
         return error;
     }
+    let automation = if name == "automations" && args["action"] != "help" {
+        match super::mcp_input_contract::decode_automation(args.clone()) {
+            Ok(action) => Some(action),
+            Err(error) => return error,
+        }
+    } else {
+        None
+    };
     let role = super::caller_role::resolve(state, mcp_session_id);
     if let Some(mut refusal) =
         super::capability_gate::refuse_call(state, name, args, mcp_session_id)
@@ -642,6 +628,19 @@ async fn dispatch_mcp_tool_call_with_context(
         return refusal;
     }
     if let Some(refusal) = super::caller_role::refuse_call(role, name, args) {
+        if caller.is_owner()
+            && super::caller_role::is_workflow_mail_candidate(args)
+            && let Some(peer) = super::caller_role::workflow_mail_peer(state, mcp_session_id)
+        {
+            let state = state.clone();
+            let args = args.clone();
+            return run_blocking_handler(move || {
+                state
+                    .mail_subscriptions
+                    .workflow_action(&state.data_dir, &peer, &args)
+            })
+            .await;
+        }
         return refusal;
     }
     if args["action"] == "help"
@@ -655,27 +654,27 @@ async fn dispatch_mcp_tool_call_with_context(
         .map(|meta| meta.is_claude_code)
         .unwrap_or(false);
     match name {
-        "ui" if args["action"]
-            .as_str()
-            .is_some_and(|action| action.starts_with("design_")) =>
-        {
-            let mut design_args = args.clone();
-            design_args["action"] = serde_json::json!(
-                args["action"]
-                    .as_str()
-                    .unwrap()
-                    .trim_start_matches("design_")
-            );
-            handle_design_mode_with_caller(state, &design_args, mcp_session_id).await
+        "browser" => {
+            #[cfg(feature = "desktop")]
+            {
+                handle_browser_with_caller(state, args, mcp_session_id).await
+            }
+            #[cfg(not(feature = "desktop"))]
+            {
+                serde_json::json!({"error":{"code":"browser_no_tab","message":"The Browser tab requires the desktop host"}})
+            }
         }
-        "automations" => {
-            crate::automations::mcp::handle(
-                args,
-                resolve_mcp_origin_session(state, mcp_session_id),
-                Arc::clone(state),
-            )
-            .await
-        }
+        "automations" => match automation {
+            Some(action) => {
+                crate::automations::mcp::handle(
+                    action,
+                    resolve_mcp_origin_session(state, mcp_session_id),
+                    Arc::clone(state),
+                )
+                .await
+            }
+            None => serde_json::json!({"error":"Action is handled by the automation catalogue"}),
+        },
         "secret" => crate::secrets::handle_secret(state, args).await,
         "telegram" => crate::telegram::handle_tool(state, args, mcp_session_id).await,
         "session" => {
@@ -683,7 +682,9 @@ async fn dispatch_mcp_tool_call_with_context(
             if action != "list"
                 && let Some(remote) = super::remote_mcp_sessions::resolve(state, args)
             {
-                if matches!(action, "submit" | "force_retry" | "close") && !caller.is_owner() {
+                if matches!(action, "submit" | "force_retry" | "close" | "input")
+                    && !caller.is_owner()
+                {
                     return serde_json::json!({"error":"This session action is restricted to localhost or authenticated connections"});
                 }
                 return match remote {
@@ -747,20 +748,13 @@ async fn dispatch_mcp_tool_call_with_context(
                 serde_json::json!({
                     "error": "This session action is restricted to localhost or authenticated connections"
                 })
+            } else if action == "input" {
+                run_session_input(state, args, mcp_session_id).await
             } else if session_action_requires_blocking_pool(action) {
                 let state = state.clone();
                 let args = args.clone();
                 let sid = mcp_session_id.map(str::to_owned);
-                if action == "input" {
-                    crate::pty::run_bounded_pty_input(move || {
-                        Ok(handle_session(&state, &args, sid.as_deref()))
-                    })
-                    .await
-                    .unwrap_or_else(|error| serde_json::json!({"error": error}))
-                } else {
-                    run_blocking_handler(move || handle_session(&state, &args, sid.as_deref()))
-                        .await
-                }
+                run_blocking_handler(move || handle_session(&state, &args, sid.as_deref())).await
             } else {
                 handle_session(state, args, mcp_session_id)
             }
@@ -872,6 +866,9 @@ async fn dispatch_mcp_tool_call_with_context(
         "call_tool" => {
             handle_call_tool(state, caller, args, mcp_session_id, managed_parent_cwd).await
         }
+        super::mcp_batch::BATCH_TOOL_NAME => {
+            super::mcp_batch::handle(state, caller, args, mcp_session_id, managed_parent_cwd).await
+        }
         _ => serde_json::json!({"error": format!(
             "Unknown tool '{}'", name
         )}),
@@ -926,14 +923,34 @@ fn request_meta_client_name(body: &serde_json::Value) -> Option<&str> {
     body["params"]["_meta"][CLIENT_INFO_META_KEY]["name"].as_str()
 }
 
-/// Client kind for the usage rollup, from the client name or the user agent.
-fn usage_client_kind(headers: &HeaderMap, body: &serde_json::Value) -> &'static str {
-    super::mcp_usage_rollup::client_kind(
-        request_meta_client_name(body),
-        headers
-            .get(axum::http::header::USER_AGENT)
-            .and_then(|v| v.to_str().ok()),
-    )
+/// Client kind for the usage rollup: the request's own client identity, then the
+/// one its session named at `initialize`, then the user agent. A bridged client
+/// (Claude Code, Codex) names itself only at `initialize`; the bridge's own HTTP
+/// requests carry neither, so without the session they all read as `other`.
+fn usage_client_kind(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &serde_json::Value,
+    mcp_session_id: Option<&str>,
+) -> &'static str {
+    use super::mcp_usage_rollup::client_kind;
+    let named = request_meta_client_name(body).map(|name| client_kind(Some(name), None));
+    let session = || {
+        mcp_session_id
+            .and_then(|sid| state.mcp.sessions.get(sid))
+            .and_then(|meta| meta.client_kind)
+    };
+    named
+        .filter(|kind| *kind != "other")
+        .or_else(|| session().filter(|kind| *kind != "other"))
+        .unwrap_or_else(|| {
+            client_kind(
+                None,
+                headers
+                    .get(axum::http::header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok()),
+            )
+        })
 }
 
 /// Whether this one request is on the stateless 2026-07-28 lifecycle.
@@ -963,6 +980,32 @@ pub(crate) fn add_result_envelope(result: &mut serde_json::Value) {
     result["resultType"] = serde_json::json!("complete");
     result["ttlMs"] = serde_json::json!(0);
     result["cacheScope"] = serde_json::json!("private");
+}
+
+/// Serialize the tools array directly into the response and measure its byte span.
+fn encode_tools_list(
+    id: &serde_json::Value,
+    tools: &serde_json::Value,
+    modern: bool,
+) -> serde_json::Result<(Vec<u8>, u64)> {
+    let mut body = b"{\"jsonrpc\":\"2.0\",\"id\":".to_vec();
+    serde_json::to_writer(&mut body, id)?;
+    body.extend_from_slice(b",\"result\":{\"tools\":");
+    let start = body.len();
+    serde_json::to_writer(&mut body, tools)?;
+    let catalogue_bytes = (body.len() - start) as u64;
+    if modern {
+        let mut metadata = serde_json::Value::Object(serde_json::Map::new());
+        add_result_envelope(&mut metadata);
+        for (key, value) in metadata.as_object().expect("metadata is an object") {
+            body.push(b',');
+            serde_json::to_writer(&mut body, key)?;
+            body.push(b':');
+            serde_json::to_writer(&mut body, value)?;
+        }
+    }
+    body.extend_from_slice(b"}}");
+    Ok((body, catalogue_bytes))
 }
 
 /// Agree on a protocol revision: the client's own when we support it, otherwise
@@ -1002,13 +1045,41 @@ pub(crate) fn registered_repo_for_path(path: &str, known: &[String]) -> Option<S
         .cloned()
 }
 
+// Keep cancellation scoped to one initialized MCP client and one outstanding ID.
+struct PendingMacControlCall<'a> {
+    state: &'a AppState,
+    key: (String, serde_json::Value),
+    cancel: crate::mcp_proxy::registry::MacControlCancel,
+}
+
+impl Drop for PendingMacControlCall<'_> {
+    fn drop(&mut self) {
+        self.state.mcp.maccontrol_calls.remove(&self.key);
+    }
+}
+
+fn maccontrol_request_key(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &serde_json::Value,
+) -> Option<(String, serde_json::Value)> {
+    if !(id.is_string() || id.is_i64() || id.is_u64()) {
+        return None;
+    }
+    let sid = headers.get(MCP_SESSION_HEADER)?.to_str().ok()?;
+    state
+        .mcp
+        .sessions
+        .contains_key(sid)
+        .then(|| (sid.to_owned(), id.clone()))
+}
+
 /// POST /mcp — Handle all MCP JSON-RPC requests via Streamable HTTP
 pub(super) async fn mcp_post(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    user_auth: Option<axum::Extension<super::guards::UserAuthenticated>>,
+    caller: CallerAuthority,
     headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
+    Json(mut body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     let method = body["method"].as_str().unwrap_or("");
     let id = body.get("id").cloned().unwrap_or(serde_json::Value::Null);
@@ -1019,6 +1090,7 @@ pub(super) async fn mcp_post(
             let client_name = body["params"]["clientInfo"]["name"].as_str();
             let is_claude_code = detect_claude_code_client(client_name);
             let requires_meta_tools = client_requires_meta_tools(client_name);
+            let client_kind = super::mcp_usage_rollup::client_kind(client_name, None);
 
             // Extract repo_path from MCP initialize roots[0].uri (file:// URI)
             let repo_path = body["params"]["roots"]
@@ -1040,6 +1112,7 @@ pub(super) async fn mcp_post(
                 meta.last_activity = now;
                 meta.is_claude_code = is_claude_code;
                 meta.requires_meta_tools = requires_meta_tools;
+                meta.client_kind = Some(client_kind);
                 if repo_path.is_some() {
                     meta.repo_path = repo_path;
                 }
@@ -1051,6 +1124,7 @@ pub(super) async fn mcp_post(
                         last_activity: now,
                         is_claude_code,
                         requires_meta_tools,
+                        client_kind: Some(client_kind),
                         has_sse_stream: false,
                         sse_generation: 0,
                         repo_path,
@@ -1191,6 +1265,15 @@ pub(super) async fn mcp_post(
         }
 
         "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "notifications/cancelled" if body["jsonrpc"] == "2.0" && body.get("id").is_none() => {
+            if let Some(key) =
+                maccontrol_request_key(&state, &headers, &body["params"]["requestId"])
+                && let Some(call) = state.mcp.maccontrol_calls.get(&key)
+            {
+                call.store(true, std::sync::atomic::Ordering::Release);
+            }
+            StatusCode::ACCEPTED.into_response()
+        }
 
         // Standard MCP liveness request. The bridge uses this instead of
         // rebuilding and serializing the complete tools/list payload every
@@ -1243,25 +1326,26 @@ pub(super) async fn mcp_post(
                 .await;
             let tools =
                 merged_tool_definitions(&state, list_session_id, request_meta_client_name(&body));
+            let (encoded, catalogue_bytes) = match encode_tools_list(
+                &id,
+                &tools,
+                request_is_modern_lifecycle(&headers, &body),
+            ) {
+                Ok(encoded) => encoded,
+                Err(error) => return super::err_500(&error.to_string()),
+            };
             if state.config.read().mcp_usage_rollup_enabled {
                 state.mcp.usage_rollup.record_catalogue(
-                    usage_client_kind(&headers, &body),
-                    super::caller_role::resolve(&state, list_session_id).as_str(),
-                    serde_json::to_string(&tools).map_or(0, |text| text.len() as u64),
+                    usage_client_kind(&state, &headers, &body, list_session_id),
+                    super::caller_role::rollup_role(&state, list_session_id),
+                    catalogue_bytes,
                 );
             }
-            let mut result = serde_json::json!({ "tools": tools });
-            // Withheld from the legacy revision, which has no such fields and
-            // no reader for them.
-            if request_is_modern_lifecycle(&headers, &body) {
-                add_result_envelope(&mut result);
-            }
-            let response = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result
-            });
-            let mut resp = Json(response).into_response();
+            let mut resp = (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                encoded,
+            )
+                .into_response();
             if let Some(sid) = headers
                 .get(MCP_SESSION_HEADER)
                 .and_then(|v| v.to_str().ok())
@@ -1297,20 +1381,19 @@ pub(super) async fn mcp_post(
                 );
             }
 
-            let params = body
-                .get("params")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
+            let params = &body["params"];
             let audit = super::mcp_call_audit::Call::start(
                 &state,
-                &params,
+                params,
                 state.config.read().mcp_call_audit_enabled,
             );
             let tool_name = params["name"].as_str().unwrap_or("").to_string();
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or(serde_json::json!({}));
+            let arguments = body
+                .get_mut("params")
+                .and_then(serde_json::Value::as_object_mut)
+                .and_then(|params| params.remove("arguments"));
+            let empty_args = serde_json::Value::Object(Default::default());
+            let args = arguments.as_ref().unwrap_or(&empty_args);
             let managed_parent_cwd = managed_parent_cwd_from_header(
                 &state,
                 session_id_str.as_deref(),
@@ -1319,65 +1402,104 @@ pub(super) async fn mcp_post(
                     .and_then(|value| value.to_str().ok()),
             );
 
+            let is_maccontrol_do = tool_name == "maccontrol__do"
+                || (tool_name == "call_tool" && args["tool_name"] == "maccontrol__do");
+            let pending = if is_maccontrol_do
+                && body["jsonrpc"] == "2.0"
+                && let Some(key) = maccontrol_request_key(&state, &headers, &id)
+            {
+                use dashmap::mapref::entry::Entry;
+                match state.mcp.maccontrol_calls.entry(key.clone()) {
+                    // A reused id proceeds without a cancel handle; the first call keeps the entry.
+                    Entry::Occupied(_) => None,
+                    Entry::Vacant(slot) => {
+                        let cancel = Arc::default();
+                        slot.insert(Arc::clone(&cancel));
+                        Some(PendingMacControlCall {
+                            state: &state,
+                            key,
+                            cancel,
+                        })
+                    }
+                }
+            } else {
+                None
+            };
+            let cancel = pending.as_ref().map(|call| Arc::clone(&call.cancel));
             // Route upstream-prefixed tools ({upstream}__{tool}) via the proxy registry.
             // Native tools (no "__") dispatch through handle_mcp_tool_call_with_context,
             // which puts each blocking sync handler on the blocking pool itself
             // (see run_blocking_handler) — this call site does not wrap anything.
-            let (result, is_error) = if tool_name.contains("__") {
-                // Resolving the allowlist reads and parses repo-settings.json from
-                // disk. Only a proxied call consults it, so a native call must not
-                // pay for it.
-                let result = guard_secret_inspection(&state, &tool_name, &args, async {
-                    let allowed = resolve_allowed_upstreams(&state, session_id_str.as_deref());
-                    match state
-                        .mcp
-                        .upstream_registry
-                        .proxy_tool_call_for_repo(&tool_name, args.clone(), allowed.as_deref())
-                        .await
-                    {
-                        Ok(v) => mark_upstream_tool_result(v),
-                        Err(e) => serde_json::json!({"error": e.message, "effect": e.effect}),
-                    }
-                })
-                .await;
-                let is_error = tool_result_is_error(&result);
-                (result, is_error)
-            } else {
-                let caller = super::guards::CallerAuthority::from_request(
-                    addr,
-                    user_auth.map(|axum::Extension(marker)| marker),
-                );
-                let result = Box::pin(handle_mcp_tool_call_with_context(
-                    &state,
-                    caller,
-                    &tool_name,
-                    &args,
-                    session_id_str.as_deref(),
-                    managed_parent_cwd.as_deref(),
-                ))
-                .await;
-                let is_error = tool_result_is_error(&result);
-                (result, is_error)
+            let dispatch = async {
+                if tool_name.contains("__") {
+                    // Resolving the allowlist reads and parses repo-settings.json from
+                    // disk. Only a proxied call consults it, so a native call must not
+                    // pay for it.
+                    let result = guard_secret_inspection(&state, &tool_name, args, async {
+                        let allowed = resolve_allowed_upstreams(&state, session_id_str.as_deref());
+                        match state
+                            .mcp
+                            .upstream_registry
+                            .proxy_tool_call_for_repo(
+                                &tool_name,
+                                std::borrow::Cow::Borrowed(args),
+                                allowed.as_deref(),
+                            )
+                            .await
+                        {
+                            Ok(v) => mark_upstream_tool_result(v),
+                            Err(e) => serde_json::json!({"error": e.message, "effect": e.effect}),
+                        }
+                    })
+                    .await;
+                    let is_error = tool_result_is_error(&result);
+                    (result, is_error)
+                } else {
+                    let result = Box::pin(handle_mcp_tool_call_with_context(
+                        &state,
+                        caller,
+                        &tool_name,
+                        args,
+                        session_id_str.as_deref(),
+                        managed_parent_cwd.as_deref(),
+                    ))
+                    .await;
+                    let is_error = tool_result_is_error(&result);
+                    (result, is_error)
+                }
             };
-            let mut tool_result = format_tool_call_result(&result, is_error);
+            let (result, is_error) = crate::mcp_proxy::registry::MACCONTROL_CANCEL
+                .scope(cancel, dispatch)
+                .await;
+            drop(pending);
+            let invalid_arguments = result["code"] == "invalid_arguments";
+            let audit_effect = audit.result_effect(&result);
+            let mut tool_result = format_tool_call_result(result, is_error);
             if state.config.read().mcp_usage_rollup_enabled {
-                let (name, call_args) = super::mcp_call_audit::call_target(&params);
+                let (name, call_args) = super::mcp_call_audit::call_target(
+                    &tool_name,
+                    arguments.as_ref().unwrap_or(&serde_json::Value::Null),
+                );
                 state
                     .mcp
                     .usage_rollup
                     .record_call(&super::mcp_usage_rollup::Observation {
-                        client: usage_client_kind(&headers, &body),
-                        role: super::caller_role::resolve(&state, session_id_str.as_deref())
-                            .as_str(),
+                        client: usage_client_kind(
+                            &state,
+                            &headers,
+                            &body,
+                            session_id_str.as_deref(),
+                        ),
+                        role: super::caller_role::rollup_role(&state, session_id_str.as_deref()),
                         operation: super::mcp_call_audit::operation_of(&state, name, call_args),
                         response_bytes: super::mcp_call_audit::response_text_bytes(&tool_result)
                             as u64,
                         application_error: is_error,
-                        invalid_arguments: result["code"] == "invalid_arguments",
+                        invalid_arguments,
                     });
                 state.mcp.usage_rollup.flush_if_due();
             }
-            audit.finish(&result, &tool_result);
+            audit.finish(audit_effect, &tool_result);
             if request_is_modern_lifecycle(&headers, &body) {
                 // A completed 2026-07-28 tool call has this discriminator,
                 // including tool-level errors. Preserve any discriminator an
@@ -1388,11 +1510,7 @@ pub(super) async fn mcp_post(
                     .entry("resultType")
                     .or_insert_with(|| serde_json::json!("complete"));
             }
-            let response = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": tool_result
-            });
+            let response = tool_call_envelope(id, tool_result);
             let mut resp = Json(response).into_response();
             if let Some(sid) = headers
                 .get(MCP_SESSION_HEADER)
@@ -1505,6 +1623,7 @@ pub(super) async fn mcp_get(
                 last_activity: std::time::Instant::now(),
                 is_claude_code: is_cc_ua,
                 requires_meta_tools: false,
+                client_kind: None,
                 has_sse_stream: false,
                 sse_generation: 0,
                 repo_path: None,
@@ -1667,15 +1786,9 @@ pub(super) fn end_mcp_session(state: &AppState, sid: &str) {
         .filter(|tuic| state.peer_identity_is_reapable(tuic))
         .collect();
     for tuic in &removed_tuic {
-        crate::mcp_http::remote_peer::unregister_peer(state, tuic);
-        state.orchestrator_peers.remove(tuic);
-        state.agent_inbox.remove(tuic);
-        drop_identity_buffers(state, tuic);
-        let _ = state
-            .event_bus
-            .send(crate::state::AppEvent::PeerUnregistered {
-                tuic_session: tuic.clone(),
-            });
+        super::retire_peer(state, tuic, true);
+        state.pending_injections.remove(tuic);
+        state.mcp.session_to_mcp.remove(tuic);
     }
 }
 
@@ -1686,7 +1799,7 @@ pub(crate) fn test_mcp_tool_definitions() -> serde_json::Value {
 }
 #[cfg(test)]
 pub(crate) fn test_translate_special_key(key: &str) -> Option<&'static str> {
-    translate_special_key(key)
+    super::mcp_transport_session_agent::translate_special_key(key)
 }
 #[cfg(test)]
 pub(crate) fn test_validate_mcp_repo_path(path: &str) -> Result<(), serde_json::Value> {

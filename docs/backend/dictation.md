@@ -567,8 +567,7 @@ Play/Pause use the pill's reply resume/pause commands, leaving capture active;
 Stop disarms the conversation, stopping capture and dropping replies. Backend
 speech state updates the displayed playback state. Ending hands-free clears the
 metadata, handlers and explicit playback state; iOS decides when its card disappears.
-Real iPhone lock-screen rendering, action delivery and media volume still need
-the device check in `to-test.md`.
+Lock-screen rendering, action delivery and media volume must be verified on a real iPhone.
 
 **A link outlives its socket, and that is the whole design.** The socket handler
 owns the `Arc` it registered and drops it on close, but the conversation holds
@@ -910,7 +909,7 @@ Microphone → CPAL callback → try_lock() → VecDeque<f32> ← drain_samples(
                                                                          DictationToast (UI)
 ```
 
-Key design: `try_lock()` in the CPAL callback ensures the real-time audio thread **never blocks**. On contention, samples are silently dropped — acceptable for dictation at 16kHz mono (~64KB/s).
+`try_lock()` prevents the CPAL callback from waiting for the capture buffer lock. On contention, `process_audio_chunk()` discards the chunk and increments `dropped_samples`. Lost samples can affect transcription; the 16kHz mono data rate (~64KB/s) does not prove that contention is rare or audio loss is insignificant. This lock strategy alone is not a guarantee that every operation in the callback is nonblocking.
 
 ## Audio Resampling
 
@@ -1745,7 +1744,6 @@ cannot: a 100 ms burst the canceller cannot see, above the activity floor but
 below `min_speech_ms`. It must not hush the reply.
 
 **Neither is a substitute for a real microphone and a real speaker in a room.**
-That probe is in `to-test.md`.
 
 ### The eight states the conversation has to survive (820-21a5)
 

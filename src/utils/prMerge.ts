@@ -1,6 +1,7 @@
 import { invoke } from "../invoke";
 import type { MergeStrategy } from "../stores/repoDefaults";
 import type { BranchPrStatus } from "../types";
+import { hasErrorCode } from "./errorCode";
 
 const MERGE_METHODS = ["merge", "squash", "rebase"] as const;
 
@@ -40,22 +41,21 @@ export function canApprovePr(pr: BranchPrStatus, viewerLogin: string | null): bo
 	);
 }
 
-/** Whether a GitHub merge error is a 405 method-not-allowed response. */
+/** Whether GitHub refused the merge method (backend code `method_not_allowed`). */
 export function isMergeMethodNotAllowed(error: unknown): boolean {
-	return String(error).includes("405");
+	return hasErrorCode(error, "method_not_allowed");
 }
 
 /** Whether the merge was refused because the PR head moved since the user reviewed it
- *  (backend marker `PR head changed`). Never retry: the new commits were not seen. */
+ *  (backend code `head_changed`). Never retry: the new commits were not seen. */
 export function isMergeHeadChanged(error: unknown): boolean {
-	return String(error).includes("PR head changed");
+	return hasErrorCode(error, "head_changed");
 }
 
-/** Whether the PR was already merged (GitHub returns 409 or "not mergeable"). */
+/** Whether GitHub says the PR was already merged (backend code `already_merged`). A 405 "not mergeable"
+ *  or a 409 (conflict, head modified) is a refusal of an open PR, never a merged one. */
 export function isAlreadyMerged(error: unknown): boolean {
-	const msg = String(error);
-	if (isMergeHeadChanged(error)) return false;
-	return msg.includes("not mergeable") || msg.includes("already been merged") || msg.includes("409");
+	return hasErrorCode(error, "already_merged");
 }
 
 /** Try to merge a PR, automatically falling back through all merge methods on 405.

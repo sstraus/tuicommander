@@ -30,7 +30,7 @@ fn resume_verifies_the_launch_profile_and_preserves_quoted_environment() {
         format!(
             "claude --resume {} --model opus{}",
             crate::prompt::shell_quote(id),
-            expected_claude_settings(&root.path().join("config with spaces"))
+            expected_claude_settings(&root.path().join("config with spaces"), "claude")
         )
     );
     std::fs::remove_file(project.join(format!("{id}.jsonl"))).unwrap();
@@ -47,7 +47,7 @@ fn resume_drops_the_seed_brief_and_retains_run_arguments() {
         resolve(&request).cmd.unwrap(),
         format!(
             "c2 --continue --model opus{}",
-            expected_claude_settings(root.path())
+            expected_claude_settings(root.path(), "c2")
         )
     );
 }
@@ -74,7 +74,10 @@ fn resume_refuses_non_resumable_agents_and_keeps_static_fallback_explicit() {
     assert!(!fallback.verified);
     assert_eq!(
         fallback.cmd.unwrap(),
-        format!("claude --continue{}", expected_claude_settings(root.path()))
+        format!(
+            "claude --continue{}",
+            expected_claude_settings(root.path(), "claude")
+        )
     );
 }
 
@@ -84,7 +87,7 @@ fn resume_preserves_agent_selectors_and_custom_binaries() {
     let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _config = crate::config::set_config_dir_override(root.path().into());
     for (agent, expected) in [
-        ("gemini", "--resume"),
+        ("agy", "--continue"),
         ("codex", "resume --last"),
         ("ego", "resume"),
         ("cursor", "resume"),
@@ -105,7 +108,7 @@ fn resume_preserves_agent_selectors_and_custom_binaries() {
     let quoted_id = crate::prompt::shell_quote("recorded-id");
     for (agent, selector) in [
         ("claude", "--resume"),
-        ("gemini", "--resume"),
+        ("agy", "--conversation"),
         ("codex", "resume"),
         ("ego", "resume"),
     ] {
@@ -148,8 +151,8 @@ fn shell_launch_round_trips_native_quoted_profile_values() {
 }
 
 // Independent literal contract: the appended settings path remains one shell word.
-fn expected_claude_settings(config: &std::path::Path) -> String {
-    if crate::agent_hook::hooks_supported_on_host() {
+fn expected_claude_settings(config: &std::path::Path, binary: &str) -> String {
+    if crate::agent_hook::hooks_supported_on_host() && !(cfg!(unix) && binary == "claude") {
         format!(
             " {} {}",
             crate::prompt::shell_quote("--settings"),
@@ -158,4 +161,22 @@ fn expected_claude_settings(config: &std::path::Path) -> String {
     } else {
         String::new()
     }
+}
+
+// Catches: the default terminal launch echoes TUIC's internal settings path,
+// even though the POSIX shim already adds those settings at exec time.
+#[cfg(unix)]
+#[test]
+fn named_claude_launch_leaves_hook_injection_to_shell_shim() {
+    let args = vec!["--model".into(), "sonnet".into()];
+    assert_eq!(prepare_shell_launch_args("claude", "claude", &args), args);
+    let custom = vec!["--settings".into(), "'custom settings.json'".into()];
+    assert_eq!(
+        prepare_shell_launch_args("claude", "claude", &custom),
+        custom
+    );
+    assert_eq!(
+        prepare_shell_launch_args("claude", "claude", &[]),
+        [] as [String; 0]
+    );
 }

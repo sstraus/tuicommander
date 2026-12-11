@@ -49,6 +49,7 @@ const session: SessionInfo = {
 	worktree_branch: null,
 	state: {
 		agent_type: "ego",
+		activity: "question",
 		shell_state: "idle",
 		awaiting_input: true,
 		question_confident: true,
@@ -70,7 +71,7 @@ it("opens the full recorded ego question on demand and submits the selected opti
 			onOpenFiles={() => {}}
 		/>
 	));
-	expect(view.container.textContent).toContain("Input");
+	expect(view.container.textContent).toContain("Awaiting");
 	expect(view.getByText(question.title)).toBeTruthy();
 	fireEvent.click(view.getByRole("button", { name: "Open ego question" }));
 	expect(view.queryByText(question.title)).toBeNull();
@@ -108,7 +109,7 @@ it("opens a recorded free-text ego question without requiring numbered options",
 			onOpenFiles={() => {}}
 		/>
 	));
-	expect(view.container.textContent).toContain("Input");
+	expect(view.container.textContent).toContain("Awaiting");
 	fireEvent.click(view.getByRole("button", { name: "Open ego question" }));
 	expect(view.getByText("Which release checks should we run?")).toBeTruthy();
 	expect(view.getByRole("textbox")).toBeTruthy();
@@ -315,4 +316,55 @@ it("mobile_ego_selector_with_descriptions_shows_answer_controls", () => {
 	));
 	for (const option of describedQuestion.options) expect(view.queryByText(option.label)).not.toBeNull();
 	expect(vi.mocked(rpc).mock.calls.filter(([cmd]) => cmd === "write_pty")).toHaveLength(0);
+});
+
+// Catches: ego 0.4.18 single-choice state (question_card, no choice_prompt)
+// opening a card with the question text only and no tappable options. The
+// payload mirrors the live /sessions state recorded in ego-single-0.4.18-3187.
+it("mobile_ego_question_card_without_choice_prompt_lists_options_and_answers_once", async () => {
+	const view = render(() => (
+		<SessionDetailScreen
+			subscribeChatWake={() => () => {}}
+			session={{
+				...session,
+				state: {
+					...session.state!,
+					question_text: "Which fruit?",
+					choice_prompt: undefined,
+					question_card: {
+						request_id: "q1",
+						kind: "questions",
+						questions: [
+							{
+								question: "Which fruit?",
+								options: [
+									{ label: "Apple", description: "a long description of the apple option here" },
+									{ label: "Banana", description: "a long description of the banana option here" },
+								],
+								multi_select: false,
+								free_text: false,
+							},
+						],
+					},
+				},
+			}}
+			sessionExists
+			onBack={() => {}}
+			onOpenFiles={() => {}}
+		/>
+	));
+	if (!view.queryByText("Which fruit?")) fireEvent.click(view.getByRole("button", { name: "Open ego question" }));
+	expect(view.getByText("a long description of the apple option here")).toBeTruthy();
+	const banana = view.getByRole("button", { name: /Banana/ });
+	expect(view.getByRole("button", { name: /Apple/ })).toBeTruthy();
+	fireEvent.click(banana);
+	fireEvent.click(banana);
+	await waitFor(() =>
+		expect(
+			vi
+				.mocked(rpc)
+				.mock.calls.filter(([cmd]) => cmd === "write_pty")
+				.map(([, args]) => args?.data),
+		).toEqual(["\x1b[B", "\r"]),
+	);
 });

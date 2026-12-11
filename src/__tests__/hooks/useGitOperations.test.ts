@@ -1,4 +1,8 @@
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+
+// This subject observes real log entries, not only logging calls.
+vi.unmock("../../stores/appLogger");
+
 import { tmpdir } from "node:os";
 import { basename, join, normalize } from "node:path";
 import { cleanup, fireEvent, render } from "@solidjs/testing-library";
@@ -6,7 +10,6 @@ import { createComponent } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { IdeLauncher } from "../../components/IdeLauncher/IdeLauncher";
 import { createRepositoryRefreshCoordinator } from "../../hooks/git/createRepositoryRefreshCoordinator";
-import { keptReason } from "../../hooks/git/workspaceCleanupDecision";
 import { buildAgentSeed, useGitOperations } from "../../hooks/useGitOperations";
 import * as platform from "../../platform";
 import { activityStore } from "../../stores/activityStore";
@@ -15,14 +18,15 @@ import { diffTabsStore } from "../../stores/diffTabs";
 import { editorTabsStore } from "../../stores/editorTabs";
 import { getForRepo as getFocusForRepo, recordTerminalRepo } from "../../stores/focusRegistry";
 import { githubStore } from "../../stores/github";
+import { globalWorkspaceStore, MANUAL_SCOPE } from "../../stores/globalWorkspace";
 import { mdTabsStore } from "../../stores/mdTabs";
 import { paneLayoutStore, resetGroupCounter } from "../../stores/paneLayout";
-import { repoDefaultsStore } from "../../stores/repoDefaults";
 import { repoSettingsStore } from "../../stores/repoSettings";
 import { repositoriesStore } from "../../stores/repositories";
 import { terminalsStore } from "../../stores/terminals";
 import { toastsStore } from "../../stores/toasts";
 import * as transport from "../../transport";
+import { setRemoteBaseUrlLookup } from "../../transportRuntime";
 import type { BranchPrStatus } from "../../types";
 import { openDialog as open } from "../../utils/nativeDialog";
 import { navigateToTerminal } from "../../utils/navigateToTerminal";
@@ -48,6 +52,7 @@ function resetStores() {
 }
 
 function defaultInvoke(cmd: string): Promise<unknown> {
+	if (cmd === "get_home_directory") return Promise.resolve("/test-home");
 	if (cmd === "suspended_session_action") return Promise.resolve({ cmd: "claude --continue", verified: false });
 	if (cmd === "load_agents_config") return Promise.resolve({ agents: {} });
 	if (cmd === "run_git_command") return Promise.resolve({ stdout: "", stderr: "" });
@@ -101,10 +106,27 @@ describe("buildAgentSeed", () => {
 		expect(seed.launchCommand).not.toContain("multi");
 	});
 
-	it("wraps the prompt as a Windows double-quoted argument on cmd.exe", async () => {
+	// Catches: cmd.exe quoting handed to PowerShell, where `$(...)` inside double quotes still runs
+	// and the carets corrupt the text. The prompt must never reach a Windows-native shell.
+	it("defers the prompt instead of quoting it for a Windows-native shell", async () => {
 		isWindowsSpy.mockReturnValue(true);
-		const seed = await buildAgentSeed("fix the bug");
-		expect(seed.initCommand).toBe(`${seed.launchCommand} "fix the bug"`);
+		const seed = await buildAgentSeed("fix $(calc) `x` & more\nline two");
+		expect(seed.initCommand).toBe(seed.launchCommand);
+		expect(seed.deferredPrompt).toBe("fix $(calc) `x` & more\nline two");
+	});
+
+	// Catches: POSIX shells on Windows (git-bash, wsl, fish) receiving cmd.exe quoting.
+	it("single-quotes the prompt for a POSIX shell on Windows", async () => {
+		isWindowsSpy.mockReturnValue(true);
+		const { settingsStore } = await import("../../stores/settings");
+		settingsStore.setShell("C:\\Program Files\\Git\\bin\\bash.exe");
+		try {
+			const seed = await buildAgentSeed("fix $(calc)");
+			expect(seed.initCommand).toBe(`${seed.launchCommand} 'fix $(calc)'`);
+			expect(seed.deferredPrompt).toBeUndefined();
+		} finally {
+			settingsStore.setShell(null);
+		}
 	});
 });
 
@@ -118,15 +140,6 @@ describe("useGitOperations", () => {
 		tip: "tip-1",
 		base: "base-1",
 		removalSafety: "safe",
-	});
-
-	/** Phase 2 result proving the named workspaces merged, as the PR proof does. */
-	const phase2Merged = (...ids: string[]) => ({
-		diff_stats: {},
-		last_commit_ts: {},
-		workspace_statuses: Object.fromEntries(
-			ids.map((id) => [id, { dirty_files: 0, commit_status: "merged", removal_safety: "safe" }]),
-		),
 	});
 
 	const mockRepo = {
@@ -146,14 +159,12 @@ describe("useGitOperations", () => {
 		generateCloneBranchName: vi.fn().mockResolvedValue("feat-auth--bold-nexus-042"),
 		listBaseRefOptions: vi.fn().mockResolvedValue([{ name: "main", kind: "local", is_default: true }]),
 		mergeAndArchiveWorktree: vi.fn().mockResolvedValue({ merged: true, action: "archived", archive_path: null }),
-		sweepArchiveRetention: vi.fn().mockResolvedValue({ deleted: [], kept: [] }),
 		finalizeMergedWorktree: vi.fn().mockResolvedValue({ merged: true, action: "archived", archive_path: null }),
 		listLocalBranches: vi.fn().mockResolvedValue(["main"]),
 		getMergedBranches: vi.fn().mockResolvedValue(["main"]),
 		checkoutRemoteBranch: vi.fn().mockResolvedValue(undefined),
-		detectOrphanWorktrees: vi.fn().mockResolvedValue([]),
 		assessOrphanCleanup: vi.fn(),
-		beginOrphanCleanup: vi.fn().mockResolvedValue(undefined),
+		beginOrphanCleanup: vi.fn().mockResolvedValue("review-1"),
 		pendingOrphanCleanupAnswer: vi.fn().mockResolvedValue(null),
 		clearOrphanCleanup: vi.fn().mockResolvedValue(undefined),
 		removeOrphanWorktree: vi.fn().mockResolvedValue(undefined),
@@ -188,6 +199,8 @@ describe("useGitOperations", () => {
 
 	beforeEach(async () => {
 		vi.useFakeTimers();
+		// Orphan Keeps persist in localStorage for 24 hours; one test's Keep must not suppress the next review.
+		localStorage.clear();
 		resetStores();
 		paneLayoutStore.reset();
 		resetGroupCounter();
@@ -199,9 +212,8 @@ describe("useGitOperations", () => {
 			throw new Error(`unmocked getInfo(${path})`);
 		});
 		mockRepo.pendingOrphanCleanupAnswer.mockResolvedValue(null);
-		mockRepo.assessOrphanCleanup.mockImplementation(async (repoPath: string) =>
-			(await mockRepo.detectOrphanWorktrees(repoPath)).map((path: string) => ({ path, safe: true })),
-		);
+		mockRepo.assessOrphanCleanup.mockReset();
+		mockRepo.assessOrphanCleanup.mockResolvedValue([]);
 		// Tests below install persistent implementations on these two; restore the defaults.
 		mockRepo.getWorkspaceLifecycle.mockReset();
 		mockRepo.getWorkspaceLifecycle.mockResolvedValue(mergedLifecycle());
@@ -825,6 +837,70 @@ describe("useGitOperations", () => {
 			expect(repositoriesStore.get("/repo")?.workspaces["opaque-id"]).toBeUndefined();
 		});
 
+		// Catches: Delete skipping the reviewed PTY or closing an unrelated tab.
+		it("closes only the reviewed PTY before deleting the workspace", async () => {
+			mockDialogs.confirmRemoveWorktree.mockResolvedValueOnce("delete");
+			const lifecycle = {
+				...mergedLifecycle(),
+				archiveChecklist: {
+					checks: [],
+					can_delete: true,
+					archive_explanation: "Keeps the branch.",
+					delete_explanation: "Closes the open terminal before deleting.",
+				},
+				liveSessions: [{ sessionId: "pty-reviewed", name: "Agent" }],
+			};
+			mockRepo.getWorkspaceLifecycle.mockResolvedValueOnce(lifecycle).mockResolvedValueOnce(lifecycle);
+			repositoriesStore.add({ path: "/repo", displayName: "Repo" });
+			repositoriesStore.setWorkspace("/repo", "opaque-id", { branchName: "finished", worktreePath: "/repo/wt" });
+			const reviewed = terminalsStore.add(makeTerminal({ sessionId: "pty-reviewed", cwd: "/repo/wt" }));
+			terminalsStore.add(makeTerminal({ sessionId: "pty-other", cwd: "/repo/wt-other" }));
+
+			await gitOps.handleRemoveWorkspace("/repo", "opaque-id");
+
+			expect(mockCloseTerminal).toHaveBeenCalledExactlyOnceWith(reviewed, true);
+			expect(mockRepo.removeWorktree).toHaveBeenCalledExactlyOnceWith(
+				"/repo",
+				"opaque-id",
+				true,
+				false,
+				false,
+				undefined,
+				false,
+				true,
+			);
+			expect(mockCloseTerminal.mock.invocationCallOrder[0]).toBeLessThan(
+				mockRepo.removeWorktree.mock.invocationCallOrder[0],
+			);
+		});
+
+		// Catches: Remove-keep-branch asking the backend to delete the branch, skipping the
+		// fresh backend recheck, or clearing the branch label of a branch that still exists.
+		it("routes Remove keep branch as a rechecked removal that keeps the branch", async () => {
+			mockDialogs.confirmRemoveWorktree.mockResolvedValueOnce("remove_keep_branch");
+			mockRepo.removeWorktree.mockResolvedValueOnce({
+				branch: "squashed",
+				removal_rule: "kept_branch",
+				branch_delete_warning: null,
+			});
+			repositoriesStore.add({ path: "/repo", displayName: "Repo" });
+			repositoriesStore.setWorkspace("/repo", "opaque-id", { branchName: "squashed", worktreePath: "/repo/wt" });
+			await gitOps.handleRemoveWorkspace("/repo", "opaque-id");
+			expect(mockRepo.removeWorktree).toHaveBeenCalledWith(
+				"/repo",
+				"opaque-id",
+				false,
+				false,
+				false,
+				undefined,
+				false,
+				true,
+			);
+			expect(mockCloseTerminal).not.toHaveBeenCalled();
+			expect(repositoriesStore.get("/repo")?.workspaces["opaque-id"]).toBeUndefined();
+			expect(mockSetStatusInfo).toHaveBeenCalledWith("Removed squashed worktree; branch was kept");
+		});
+
 		// Catches: closing a newly live PTY before the backend can reject a stale Delete confirmation.
 		it("preserves newly live terminals and the workspace when explicit Delete is rejected", async () => {
 			mockDialogs.confirmRemoveWorktree.mockResolvedValueOnce("delete");
@@ -1255,6 +1331,32 @@ describe("useGitOperations", () => {
 			expect(mockCreateNewTerminal).toHaveBeenCalled();
 		});
 
+		it("prefers the remote terminal's registered workspace to an earlier local CWD match", () => {
+			repositoriesStore.add({ path: "/local", displayName: "Local" });
+			repositoriesStore.setWorkspace("/local", "feature", { worktreePath: "/shared/worktree" });
+			repositoriesStore.add({ path: "/remote", displayName: "Remote", connectionId: "build-host" });
+			repositoriesStore.setWorkspace("/remote", "feature", { worktreePath: "/shared/worktree" });
+			const tid = terminalsStore.add({ ...makeTerminal({ cwd: "/shared/worktree" }), connectionId: "build-host" });
+			repositoriesStore.addTerminalToWorkspace("/remote", "feature", tid);
+			terminalsStore.setActive(tid);
+
+			expect(gitOps.resolveNewTabTarget()).toEqual({ repoPath: "/remote", branchName: "feature" });
+		});
+
+		it("lists branches only for repos it can reach — catches an error per refresh for a disconnected remote", async () => {
+			repositoriesStore.add({ path: "/local", displayName: "Local" });
+			repositoriesStore.add({ path: "/down", displayName: "Down", connectionId: "down-host" });
+			repositoriesStore.add({ path: "/up", displayName: "Up", connectionId: "up-host" });
+			mockRepo.getInfo.mockResolvedValue({ branch: "main" });
+			setRemoteBaseUrlLookup((id) => (id === "up-host" ? "http://up-host:9876" : undefined));
+			onTestFinished(() => setRemoteBaseUrlLookup(() => undefined));
+
+			await gitOps.refreshBranchLists();
+
+			expect(mockRepo.listLocalBranches.mock.calls.map(([path]) => path).sort()).toEqual(["/local", "/up"]);
+			expect(Object.keys(gitOps.switchBranchLists()).sort()).toEqual(["/local", "/up"]);
+		});
+
 		it("uses active terminal CWD to find correct branch when store activeBranch is stale", async () => {
 			// Setup: repo has main + feature/acme (linked worktree), store says main is active (stale)
 			repositoriesStore.add({ path: "/repo", displayName: "Repo" });
@@ -1588,11 +1690,11 @@ describe("useGitOperations", () => {
 			labels: [],
 			is_draft: false,
 			base_ref_name: "main",
+			is_cross_repository: false,
 			head_ref_oid: "abc1234",
 			created_at: "2026-01-01T00:00:00Z",
 			updated_at: "2026-01-02T00:00:00Z",
-			merge_state_label: null,
-			review_state_label: null,
+			merge_readiness: null,
 			merge_commit_allowed: true,
 			squash_merge_allowed: true,
 			rebase_merge_allowed: true,
@@ -1622,20 +1724,20 @@ describe("useGitOperations", () => {
 			expect(mockRepo.finalizeMergedWorktree).toHaveBeenCalledWith("/repo", "feature/x", "archive");
 		});
 
-		it("falls back to local git merge when GitHub API fails", async () => {
-			mockRepo.mergePrViaGithub.mockRejectedValueOnce(new Error("no token"));
-			mockRepo.mergeAndArchiveWorktree.mockResolvedValue({ merged: true, action: "archived", archive_path: null });
+		it.each([
+			"PR head changed: new commits were pushed after you reviewed it. Refresh and review before merging.",
+			"GitHub merge failed (405): Pull Request is not mergeable",
+			"no token",
+		])("keeps the worktree and does not fall back after an untagged PR merge failure: %s", async (message) => {
+			mockRepo.mergePrViaGithub.mockRejectedValueOnce(new Error(message));
 
 			await gitOps.handleMergeAndArchive("/repo", "feature/x", "main", "archive");
 
-			expect(mockRepo.mergePrViaGithub).toHaveBeenCalled();
-			expect(mockRepo.mergeAndArchiveWorktree).toHaveBeenCalledWith(
-				"/repo",
-				"feature/x",
-				"feature/x",
-				"main",
-				"archive",
-			);
+			expect(mockRepo.mergePrViaGithub).toHaveBeenCalledWith("/repo", 99, "squash", "abc1234");
+			expect(mockRepo.mergeAndArchiveWorktree).not.toHaveBeenCalled();
+			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
+			expect(repositoriesStore.get("/repo")?.workspaces["feature/x"]).toBeDefined();
+			expect(mockSetStatusInfo).toHaveBeenCalledWith(expect.stringContaining(message));
 		});
 
 		it("sets mergePendingCtx when afterMerge=ask with GitHub PR merge", async () => {
@@ -1678,7 +1780,9 @@ describe("useGitOperations", () => {
 		});
 
 		it("re-throws 405 error instead of silently falling back to local merge", async () => {
-			const err = new Error("GitHub merge failed (405): Merge commits are not allowed on this repository.");
+			const err = new Error(
+				"method_not_allowed: GitHub merge failed (405): Merge commits are not allowed on this repository.",
+			);
 			mockRepo.mergePrViaGithub.mockRejectedValueOnce(err);
 
 			await expect(gitOps.handleMergeAndArchive("/repo", "feature/x", "main", "archive")).rejects.toThrow("405");
@@ -1686,14 +1790,14 @@ describe("useGitOperations", () => {
 			expect(mockRepo.mergeAndArchiveWorktree).not.toHaveBeenCalled();
 		});
 
-		it("does not fall back to a local merge when GitHub says the PR head changed", async () => {
+		it("does not fall back to a local merge when GitHub says the head_changed", async () => {
 			// A local merge would include the unreviewed commits the pin refused.
-			mockRepo.mergePrViaGithub.mockRejectedValueOnce(new Error("PR head changed: refresh and review"));
+			mockRepo.mergePrViaGithub.mockRejectedValueOnce(new Error("head_changed: refresh and review"));
 
 			await gitOps.handleMergeAndArchive("/repo", "feature/x", "main", "archive");
 
 			expect(mockRepo.mergeAndArchiveWorktree).not.toHaveBeenCalled();
-			expect(mockSetStatusInfo).toHaveBeenCalledWith(expect.stringContaining("PR head changed"));
+			expect(mockSetStatusInfo).toHaveBeenCalledWith(expect.stringContaining("head_changed"));
 		});
 	});
 
@@ -1757,6 +1861,33 @@ describe("useGitOperations", () => {
 
 			expect(mockSetStatusInfo).toHaveBeenCalledWith(expect.stringContaining("Could not refresh origin/main"));
 			expect(repositoriesStore.get("/repo")?.workspaces["feature"]).toBeUndefined();
+		});
+
+		// Catches: a hostile or `$`-bearing file name in the prompt reaching cmd/PowerShell as shell input.
+		it("never puts the resolution prompt on the command line of a Windows-native shell", async () => {
+			const isWindowsSpy = vi.spyOn(platform, "isWindows").mockReturnValue(true);
+			try {
+				repositoriesStore.add({ path: "/repo", displayName: "Repo" });
+				mockConflictAssist({
+					status: "conflicts",
+					worktree_path: "/repo/.worktrees/winfeature",
+					branch: "winfeature",
+					base: "main",
+					base_source: "fetched_remote",
+					base_warning: null,
+					conflicted_files: ["$(calc).txt"],
+					prompt: "Resolve:\n- $(calc).txt",
+				});
+
+				await gitOps.handleConflictAssist("/repo", 8);
+
+				const termId = repositoriesStore.get("/repo")?.workspaces["winfeature"]?.terminals[0];
+				const init = termId ? terminalsStore.get(termId)?.pendingInitCommand : undefined;
+				expect(init).toBeTruthy();
+				expect(init).not.toContain("calc");
+			} finally {
+				isWindowsSpy.mockRestore();
+			}
 		});
 
 		it("registers the existing worktree and seeds an agent with the resolution prompt on conflicts", async () => {
@@ -1873,7 +2004,7 @@ describe("useGitOperations", () => {
 				repositoriesStore.add({ path: root, displayName: "2351" });
 				mockRepo.getRepoStructure.mockImplementation(async () => readStructure());
 				mockRepo.getRepoDiffStats.mockResolvedValue({ diff_stats: {}, last_commit_ts: {} });
-				mockRepo.detectOrphanWorktrees.mockResolvedValue([]);
+				mockRepo.assessOrphanCleanup.mockResolvedValue([].map((path) => ({ path, safe: true })));
 				await gitOps.refreshAllBranchStats(root, { immediate: true });
 				const tid = terminalsStore.add(makeTerminal({ name: "Agent", sessionId: "2351", cwd: checkout }));
 				repositoriesStore.addTerminalToWorkspace(root, old, tid);
@@ -2909,43 +3040,6 @@ describe("useGitOperations", () => {
 			// Stats should be at defaults (Phase 2 failed)
 			expect(repo?.workspaces["feature-a"]?.additions).toBe(0);
 		});
-
-		it("PR-only lifecycle merged is swept after Phase 2", async () => {
-			repositoriesStore.add({ path: "/repo", displayName: "Repo" });
-			repositoriesStore.setWorkspace("/repo", "main", { worktreePath: "/repo" });
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-
-			let archiveCalledAfterDiffStats = false;
-
-			mockRepo.getRepoStructure.mockResolvedValue({
-				worktree_paths: wtPaths({ main: "/repo", "merged-branch": "/repo/wt-merged" }),
-				merged_branches: [],
-			});
-			mockRepo.finalizeMergedWorktree.mockImplementation(async () => {
-				archiveCalledAfterDiffStats = mockRepo.getRepoDiffStats.mock.calls.length > 0;
-				return { merged: true, action: "archived", archive_path: null };
-			});
-			// Phase 2 carries the PR proof (merged_github_pr_proves_tip_monitoring).
-			mockRepo.getRepoDiffStats.mockResolvedValue({
-				diff_stats: { "/repo": { additions: 0, deletions: 0 } },
-				last_commit_ts: {},
-				workspace_statuses: {
-					"merged-branch": { dirty_files: 0, commit_status: "merged", removal_safety: "safe" },
-				},
-			});
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.finalizeMergedWorktree).toHaveBeenCalledWith(
-				"/repo",
-				"merged-branch",
-				"archive_and_drop_branch",
-				false,
-				"confirmed-worktree",
-			);
-			expect(archiveCalledAfterDiffStats).toBe(true);
-		});
 	});
 
 	describe("handleRemoveWorkspace (backend failure)", () => {
@@ -3806,6 +3900,14 @@ describe("useGitOperations", () => {
 	});
 
 	describe("handleAddRepo", () => {
+		// Catches: the first native repository picker starts at disk root.
+		it("starts the first repository picker at the host home directory", async () => {
+			for (const path of repositoriesStore.getPaths()) repositoriesStore.remove(path);
+			vi.mocked(open).mockResolvedValue(null);
+			await gitOps.handleAddRepo();
+			expect(open).toHaveBeenLastCalledWith(expect.objectContaining({ defaultPath: "/test-home", directory: true }));
+		});
+
 		it("does nothing when dialog is cancelled", async () => {
 			vi.mocked(open).mockResolvedValue(null);
 
@@ -3911,6 +4013,32 @@ describe("useGitOperations", () => {
 			await gitOps.handleAddRepo();
 
 			expect(mockCloseTerminal).toHaveBeenCalledWith(orphanId, true);
+		});
+
+		it("keeps a live session parked in the Global Workspace when adding a repo", async () => {
+			// Parked: no registered repo owns its cwd (repoPath null) and it sits in the manual scope.
+			const parkedId = terminalsStore.add(makeTerminal({ name: "parked", sessionId: "pty-1", cwd: "/unregistered" }));
+			terminalsStore.setRepoPath(parkedId, null);
+			globalWorkspaceStore.promote(parkedId, MANUAL_SCOPE);
+
+			vi.mocked(open).mockResolvedValue("/new-repo");
+			mockRepo.getInfo.mockResolvedValue({
+				path: "/new-repo",
+				name: "new-repo",
+				initials: "NR",
+				branch: "main",
+				status: "clean",
+			});
+			mockRepo.getRepoStructure.mockResolvedValue({
+				worktree_paths: wtPaths({ main: "/new-repo" }),
+				merged_branches: [],
+			});
+			mockRepo.getRepoDiffStats.mockResolvedValue({ diff_stats: {}, last_commit_ts: {} });
+
+			await gitOps.handleAddRepo();
+
+			expect(mockCloseTerminal).not.toHaveBeenCalledWith(parkedId, true);
+			globalWorkspaceStore.unpromote(parkedId);
 		});
 	});
 
@@ -4261,22 +4389,6 @@ describe("useGitOperations", () => {
 			expect(mockRepo.removeOrphanWorktree).not.toHaveBeenCalled();
 		});
 
-		// Catches: a Keep on a live orphan not being remembered, so every refresh poll
-		// re-opens the same review dialog.
-		it("auto mode: a Keep on a live orphan is not asked again on the next refresh", async () => {
-			repoSettingsStore.update("/repo", { orphanCleanup: "on" });
-			mockRepo.assessOrphanCleanup.mockResolvedValue([live("/wt/busy")]);
-			const confirmOrphanCleanup = vi.fn().mockResolvedValue(false);
-			const ops = gitOpsWith(confirmOrphanCleanup);
-
-			await ops.refreshAllBranchStats();
-			vi.advanceTimersByTime(5_000);
-			await ops.refreshAllBranchStats();
-
-			expect(confirmOrphanCleanup).toHaveBeenCalledTimes(1);
-			expect(mockRepo.removeOrphanWorktree).not.toHaveBeenCalled();
-		});
-
 		// Catches: the confirmed removal of a live orphan going out as safeOnly=true (the backend
 		// then refuses the very removal the user just approved), or a safe sibling losing its recheck.
 		it("ask mode: after confirm the live orphan is removed unchecked and the safe one rechecked", async () => {
@@ -4299,19 +4411,11 @@ describe("useGitOperations", () => {
 		});
 
 		// The ask-mode dialog only reviews what the backend judged unsafe: a safe orphan is removed unasked.
-		const dirtyOrphans = () =>
-			mockRepo.assessOrphanCleanup.mockImplementation(async (repoPath: string) =>
-				(await mockRepo.detectOrphanWorktrees(repoPath)).map((path: string) => ({
-					path,
-					safe: false,
-					reason: "untracked files",
-				})),
-			);
 
 		it("never auto-removes a dirty orphan", async () => {
 			repoSettingsStore.getOrCreate("/repo", "Repo");
 			repoSettingsStore.update("/repo", { orphanCleanup: "on" });
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/dirty"]);
+			mockRepo.assessOrphanCleanup.mockResolvedValue(["/wt/dirty"].map((path) => ({ path, safe: true })));
 			mockRepo.assessOrphanCleanup.mockResolvedValue([{ path: "/wt/dirty", safe: false, reason: "untracked files" }]);
 
 			await gitOps.refreshAllBranchStats();
@@ -4383,7 +4487,7 @@ describe("useGitOperations", () => {
 		it("auto-removes orphans silently when orphanCleanup=on", async () => {
 			repoSettingsStore.getOrCreate("/repo", "Repo");
 			repoSettingsStore.update("/repo", { orphanCleanup: "on" });
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/detached-1"]);
+			mockRepo.assessOrphanCleanup.mockResolvedValue(["/wt/detached-1"].map((path) => ({ path, safe: true })));
 
 			await gitOps.refreshAllBranchStats();
 
@@ -4394,7 +4498,9 @@ describe("useGitOperations", () => {
 		it("reports only successfully removed orphans after a partial failure", async () => {
 			repoSettingsStore.getOrCreate("/repo", "Repo");
 			repoSettingsStore.update("/repo", { orphanCleanup: "on" });
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/blocked", "/wt/removed"]);
+			mockRepo.assessOrphanCleanup.mockResolvedValue(
+				["/wt/blocked", "/wt/removed"].map((path) => ({ path, safe: true })),
+			);
 			mockRepo.removeOrphanWorktree.mockImplementation(async (_repoPath: string, wtPath: string) => {
 				if (wtPath === "/wt/blocked") throw new Error("permission denied");
 			});
@@ -4409,7 +4515,7 @@ describe("useGitOperations", () => {
 		it("does not claim removal when every orphan cleanup fails", async () => {
 			repoSettingsStore.getOrCreate("/repo", "Repo");
 			repoSettingsStore.update("/repo", { orphanCleanup: "on" });
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/blocked"]);
+			mockRepo.assessOrphanCleanup.mockResolvedValue(["/wt/blocked"].map((path) => ({ path, safe: true })));
 			mockRepo.removeOrphanWorktree.mockRejectedValueOnce(new Error("permission denied"));
 
 			await gitOps.refreshAllBranchStats();
@@ -4420,7 +4526,7 @@ describe("useGitOperations", () => {
 		it("closes terminals in orphan worktree after the backend accepts auto-removal (orphanCleanup=on)", async () => {
 			repoSettingsStore.getOrCreate("/repo", "Repo");
 			repoSettingsStore.update("/repo", { orphanCleanup: "on" });
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/detached-1"]);
+			mockRepo.assessOrphanCleanup.mockResolvedValue(["/wt/detached-1"].map((path) => ({ path, safe: true })));
 
 			const termInOrphan = terminalsStore.add(makeTerminal({ name: "In orphan", cwd: "/wt/detached-1/subdir" }));
 			const termElsewhere = terminalsStore.add(makeTerminal({ name: "Elsewhere", cwd: "/repo" }));
@@ -4448,8 +4554,9 @@ describe("useGitOperations", () => {
 				getMaxTabNameLength: () => 25,
 			});
 			// orphanCleanup defaults to "ask" when no per-repo override
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/detached-1"]);
-			dirtyOrphans();
+			mockRepo.assessOrphanCleanup.mockResolvedValue(
+				["/wt/detached-1"].map((path) => ({ path, safe: false, reason: "untracked files" })),
+			);
 
 			await askGitOps.refreshAllBranchStats();
 
@@ -4460,7 +4567,7 @@ describe("useGitOperations", () => {
 			);
 			expect(mockRepo.removeOrphanWorktree).toHaveBeenCalledWith("/repo", "/wt/detached-1", false, []);
 			expect(mockRepo.beginOrphanCleanup).toHaveBeenCalledWith("/repo", ["/wt/detached-1"]);
-			expect(mockRepo.clearOrphanCleanup).toHaveBeenCalledWith("/repo", false);
+			expect(mockRepo.clearOrphanCleanup).toHaveBeenCalledWith("/repo", "review-1", false);
 			expect(mockSetStatusInfo).toHaveBeenCalledWith("Removed 1 orphaned worktree(s)");
 		});
 
@@ -4483,15 +4590,16 @@ describe("useGitOperations", () => {
 				getDefaultFontSize: () => 14,
 				getMaxTabNameLength: () => 25,
 			});
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/detached-1"]);
-			dirtyOrphans();
+			mockRepo.assessOrphanCleanup.mockResolvedValue(
+				["/wt/detached-1"].map((path) => ({ path, safe: false, reason: "untracked files" })),
+			);
 			mockRepo.pendingOrphanCleanupAnswer.mockResolvedValue(false);
 			const refresh = askGitOps.refreshAllBranchStats();
 			await vi.advanceTimersByTimeAsync(500);
 			await refresh;
 			expect(answerOrphanCleanup).toHaveBeenCalledWith("/repo", false);
 			expect(mockRepo.removeOrphanWorktree).not.toHaveBeenCalled();
-			expect(mockRepo.clearOrphanCleanup).toHaveBeenCalledWith("/repo", true);
+			expect(mockRepo.clearOrphanCleanup).toHaveBeenCalledWith("/repo", "review-1", true);
 		});
 
 		// Catches: a UI Keep that never reaches the backend, so another client's countdown for the
@@ -4507,12 +4615,13 @@ describe("useGitOperations", () => {
 				getDefaultFontSize: () => 14,
 				getMaxTabNameLength: () => 25,
 			});
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/detached-1"]);
-			dirtyOrphans();
+			mockRepo.assessOrphanCleanup.mockResolvedValue(
+				["/wt/detached-1"].map((path) => ({ path, safe: false, reason: "untracked files" })),
+			);
 
 			await askGitOps.refreshAllBranchStats();
 
-			expect(mockRepo.clearOrphanCleanup).toHaveBeenCalledWith("/repo", true);
+			expect(mockRepo.clearOrphanCleanup).toHaveBeenCalledWith("/repo", "review-1", true);
 			expect(mockRepo.removeOrphanWorktree).not.toHaveBeenCalled();
 		});
 
@@ -4527,16 +4636,18 @@ describe("useGitOperations", () => {
 				getDefaultFontSize: () => 14,
 				getMaxTabNameLength: () => 25,
 			});
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/detached-1"]);
-			dirtyOrphans();
+			mockRepo.assessOrphanCleanup.mockResolvedValue(
+				["/wt/detached-1"].map((path) => ({ path, safe: false, reason: "untracked files" })),
+			);
 			mockRepo.pendingOrphanCleanupAnswer.mockResolvedValue(false);
 			await askGitOps.refreshAllBranchStats();
 			expect(mockRepo.removeOrphanWorktree).not.toHaveBeenCalled();
 		});
 
 		it("keeps an orphan when Ask mode has no confirmation dialog", async () => {
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/detached-1"]);
-			dirtyOrphans();
+			mockRepo.assessOrphanCleanup.mockResolvedValue(
+				["/wt/detached-1"].map((path) => ({ path, safe: false, reason: "untracked files" })),
+			);
 			mockRepo.getRepoDiffStats.mockResolvedValue({
 				diff_stats: { "/repo": { additions: 3, deletions: 1 } },
 				last_commit_ts: {},
@@ -4549,8 +4660,8 @@ describe("useGitOperations", () => {
 			expect(repositoriesStore.get("/repo")?.workspaces.main?.additions).toBe(3);
 		});
 
-		it("still updates branch stats when orphan detection fails", async () => {
-			mockRepo.detectOrphanWorktrees.mockRejectedValueOnce(new Error("scan unavailable"));
+		it("still updates branch stats when orphan assessment fails", async () => {
+			mockRepo.assessOrphanCleanup.mockRejectedValueOnce(new Error("scan unavailable"));
 			mockRepo.getRepoDiffStats.mockResolvedValue({
 				diff_stats: { "/repo": { additions: 7, deletions: 2 } },
 				last_commit_ts: {},
@@ -4567,7 +4678,7 @@ describe("useGitOperations", () => {
 			repoSettingsStore.update("/repo", { orphanCleanup: "on" });
 			mockRepo.getRepoStructure.mockResolvedValue({ worktree_paths: {}, merged_branches: [] });
 			mockRepo.getInfo.mockResolvedValue({ branch: "main", is_git_repo: true });
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/old"]);
+			mockRepo.assessOrphanCleanup.mockResolvedValue(["/wt/old"].map((path) => ({ path, safe: true })));
 
 			await gitOps.refreshAllBranchStats();
 
@@ -4586,8 +4697,9 @@ describe("useGitOperations", () => {
 				getDefaultFontSize: () => 14,
 				getMaxTabNameLength: () => 25,
 			});
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/blocked"]);
-			dirtyOrphans();
+			mockRepo.assessOrphanCleanup.mockResolvedValue(
+				["/wt/blocked"].map((path) => ({ path, safe: false, reason: "untracked files" })),
+			);
 			mockRepo.removeOrphanWorktree.mockRejectedValueOnce(new Error("permission denied"));
 
 			await askGitOps.refreshAllBranchStats();
@@ -4612,8 +4724,9 @@ describe("useGitOperations", () => {
 				getDefaultFontSize: () => 14,
 				getMaxTabNameLength: () => 25,
 			});
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/detached-1"]);
-			dirtyOrphans();
+			mockRepo.assessOrphanCleanup.mockResolvedValue(
+				["/wt/detached-1"].map((path) => ({ path, safe: false, reason: "untracked files" })),
+			);
 
 			const termInOrphan = terminalsStore.add(makeTerminal({ name: "In orphan", cwd: "/wt/detached-1" }));
 			const termElsewhere = terminalsStore.add(makeTerminal({ name: "Elsewhere", cwd: "/other" }));
@@ -4639,8 +4752,9 @@ describe("useGitOperations", () => {
 				getDefaultFontSize: () => 14,
 				getMaxTabNameLength: () => 25,
 			});
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/detached-1"]);
-			dirtyOrphans();
+			mockRepo.assessOrphanCleanup.mockResolvedValue(
+				["/wt/detached-1"].map((path) => ({ path, safe: false, reason: "untracked files" })),
+			);
 
 			await askGitOps.refreshAllBranchStats();
 
@@ -4661,12 +4775,14 @@ describe("useGitOperations", () => {
 				getMaxTabNameLength: () => 25,
 			});
 			// Same orphan detected on every refresh
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/detached-1"]);
-			dirtyOrphans();
+			mockRepo.assessOrphanCleanup.mockResolvedValue(
+				["/wt/detached-1"].map((path) => ({ path, safe: false, reason: "untracked files" })),
+			);
 
 			// First refresh: user clicks "Keep" (cancel)
 			await askGitOps.refreshAllBranchStats();
-			// Subsequent refreshes must NOT re-open the dialog for the kept orphan
+			mockRepo.assessOrphanCleanup.mockResolvedValue([]);
+			// The shared backend now filters this Keep for every client.
 			vi.advanceTimersByTime(5_000);
 			await askGitOps.refreshAllBranchStats();
 			vi.advanceTimersByTime(5_000);
@@ -4737,6 +4853,7 @@ describe("useGitOperations", () => {
 			mockRepo.assessOrphanCleanup.mockResolvedValue([dirty("fp-1")]);
 
 			await ops.refreshAllBranchStats();
+			mockRepo.assessOrphanCleanup.mockResolvedValue([]);
 			vi.advanceTimersByTime(5_000);
 			await ops.refreshAllBranchStats();
 			expect(confirmOrphanCleanup).toHaveBeenCalledTimes(1);
@@ -4777,8 +4894,9 @@ describe("useGitOperations", () => {
 				getDefaultFontSize: () => 14,
 				getMaxTabNameLength: () => 25,
 			});
-			mockRepo.detectOrphanWorktrees.mockResolvedValueOnce(["/wt/kept"]).mockResolvedValueOnce(["/wt/kept", "/wt/new"]);
-			dirtyOrphans();
+			mockRepo.assessOrphanCleanup
+				.mockResolvedValueOnce(["/wt/kept"].map((path) => ({ path, safe: false, reason: "untracked files" })))
+				.mockResolvedValueOnce(["/wt/new"].map((path) => ({ path, safe: false, reason: "untracked files" })));
 
 			await askGitOps.refreshAllBranchStats();
 			vi.advanceTimersByTime(5_000);
@@ -4796,11 +4914,11 @@ describe("useGitOperations", () => {
 		it("does nothing when orphanCleanup=off", async () => {
 			repoSettingsStore.getOrCreate("/repo", "Repo");
 			repoSettingsStore.update("/repo", { orphanCleanup: "off" });
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/detached-1"]);
+			mockRepo.assessOrphanCleanup.mockResolvedValue(["/wt/detached-1"].map((path) => ({ path, safe: true })));
 
 			await gitOps.refreshAllBranchStats();
 
-			expect(mockRepo.detectOrphanWorktrees).not.toHaveBeenCalled();
+			expect(mockRepo.assessOrphanCleanup).not.toHaveBeenCalled();
 			expect(mockRepo.removeOrphanWorktree).not.toHaveBeenCalled();
 		});
 
@@ -4830,8 +4948,9 @@ describe("useGitOperations", () => {
 
 			mockRepo.getRepoStructure.mockResolvedValue({ worktree_paths: wtPaths({ main: "/repo" }), merged_branches: [] });
 			mockRepo.getRepoDiffStats.mockResolvedValue({ diff_stats: {}, last_commit_ts: {} });
-			mockRepo.detectOrphanWorktrees.mockResolvedValue(["/wt/detached-1"]);
-			dirtyOrphans();
+			mockRepo.assessOrphanCleanup.mockResolvedValue(
+				["/wt/detached-1"].map((path) => ({ path, safe: false, reason: "untracked files" })),
+			);
 
 			// Single refresh processes both repos in parallel via Promise.all
 			const p = askGitOps.refreshAllBranchStats();
@@ -4848,7 +4967,7 @@ describe("useGitOperations", () => {
 		it("does nothing when no orphans found", async () => {
 			repoSettingsStore.getOrCreate("/repo", "Repo");
 			repoSettingsStore.update("/repo", { orphanCleanup: "on" });
-			mockRepo.detectOrphanWorktrees.mockResolvedValue([]);
+			mockRepo.assessOrphanCleanup.mockResolvedValue([].map((path) => ({ path, safe: true })));
 
 			await gitOps.refreshAllBranchStats();
 
@@ -4868,625 +4987,17 @@ describe("useGitOperations", () => {
 			mockRepo.getRepoDiffStats.mockResolvedValue({ diff_stats: {}, last_commit_ts: {} });
 		});
 
-		// Catches: gating retention on auto-archive or omitting the named kept reason.
-		it("sweeps archive retention on refresh independently of auto-archive", async () => {
+		// Catches: two windows each running destructive archive/retention ticks.
+		it("projects backend Keep without running archive policy from refresh", async () => {
 			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: false, archiveRetentionDays: 7 });
-			mockRepo.sweepArchiveRetention.mockResolvedValueOnce({
-				deleted: ["old-clean"],
-				kept: ["dirty-archive: uncommitted files have no archive-time recovery ref"],
-			});
-			await gitOps.refreshAllBranchStats();
-			expect(mockRepo.sweepArchiveRetention).toHaveBeenCalledWith("/repo");
-			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
-			expect(mockSetStatusInfo).toHaveBeenCalledWith(
-				"Archive cleanup: deleted 1: old-clean; kept 1: dirty-archive: uncommitted files have no archive-time recovery ref",
-			);
-		});
-
-		// Catches: a persisted explicit Off accidentally inheriting a nonzero default.
-		it("does not call archive retention when it is Off", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { archiveRetentionDays: 0 });
-			await gitOps.refreshAllBranchStats();
-			expect(mockRepo.sweepArchiveRetention).not.toHaveBeenCalled();
-		});
-		it("archives merged linked worktrees when autoArchiveMerged=true", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.finalizeMergedWorktree).toHaveBeenCalledWith(
-				"/repo",
-				"feature/x",
-				"archive_and_drop_branch",
-				false,
-				"confirmed-worktree",
-			);
-			expect(mockSetStatusInfo).toHaveBeenCalledWith("Auto-archived 1 merged worktree(s)");
-		});
-
-		// Catches: every refresh running the full removal preflight (status, submodules,
-		// merge proof, GitHub query) on worktrees that Phase 2 already proved unmerged.
-		it("inspects only worktrees that Phase 2 reports merged", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.getRepoStructure.mockResolvedValue({
-				worktree_paths: wtPaths({
-					main: "/repo",
-					"feature/x": "/repo/.worktrees/feature-x",
-					busy: "/repo/.worktrees/busy",
-				}),
-				merged_branches: [],
-			});
-			mockRepo.getRepoDiffStats.mockResolvedValue({
-				diff_stats: {},
-				last_commit_ts: {},
-				workspace_statuses: {
-					"feature/x": { dirty_files: 0, commit_status: "merged", removal_safety: "safe" },
-					busy: { dirty_files: 3, commit_status: "unmerged", removal_safety: "needs_review" },
-				},
-			});
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.getWorkspaceLifecycle).toHaveBeenCalledWith("/repo", "feature/x");
-			expect(mockRepo.getWorkspaceLifecycle).not.toHaveBeenCalledWith("/repo", "busy");
-		});
-
-		// Catches: a merged worktree that every inspection keeps (ignored build output,
-		// a lock) being re-inspected from scratch on every refresh, forever.
-		it("re-inspects a kept merged worktree only after the re-inspection interval", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.getWorkspaceLifecycle.mockResolvedValue({ ...mergedLifecycle(), removalSafety: "requires_force" });
-
-			await gitOps.refreshAllBranchStats(undefined, { immediate: true });
-			await gitOps.refreshAllBranchStats(undefined, { immediate: true });
-			expect(mockRepo.getWorkspaceLifecycle).toHaveBeenCalledTimes(1);
-
-			vi.setSystemTime(Date.now() + 10 * 60_000);
-			await gitOps.refreshAllBranchStats(undefined, { immediate: true });
-			expect(mockRepo.getWorkspaceLifecycle).toHaveBeenCalledTimes(2);
-			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
-		});
-
-		// Catches: a repo never opened in repo settings has no per-repo entry, and the
-		// sweep read that as "off" instead of inheriting the global autoArchiveMerged.
-		it("archives merged linked worktrees from the global default when the repo has no settings entry", async () => {
-			const previous = repoDefaultsStore.state.autoArchiveMerged;
-			repoDefaultsStore.setAutoArchiveMerged(true);
-			onTestFinished(() => repoDefaultsStore.setAutoArchiveMerged(previous));
-			expect(repoSettingsStore.get("/repo")).toBeUndefined();
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.finalizeMergedWorktree).toHaveBeenCalledWith(
-				"/repo",
-				"feature/x",
-				"archive_and_drop_branch",
-				false,
-				"confirmed-worktree",
-			);
-		});
-
-		// Catches: a locked or dirty merged worktree being skipped with no reason on its row.
-		it("records on the row why a merged worktree was kept", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.finalizeMergedWorktree.mockResolvedValue({
-				merged: true,
-				action: "needs_confirmation",
-				archive_path: null,
-			});
-
-			await gitOps.refreshAllBranchStats();
-
-			const cleanup = repositoriesStore.get("/repo")?.workspaces["feature/x"]?.cleanup;
-			expect(cleanup?.decision).toMatchObject({ eligible: false, detail: "uncommitted work" });
-		});
-
-		// Catches: a stale merged inventory overrides the fresh empty-start preview.
-		it("keeps an empty-start worktree without a session when auto-archive is on", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.getWorkspaceLifecycle.mockResolvedValueOnce({
-				dirtyFiles: 0,
-				commitStatus: "unmerged",
-				removalSafety: "needs_review",
-				liveSessions: [],
-				warnings: ["This branch has unmerged commits"],
-			});
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.getWorkspaceLifecycle).toHaveBeenCalledWith("/repo", "feature/x");
-			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
-			expect(repositoriesStore.get("/repo")?.workspaces["feature/x"]).toBeDefined();
-		});
-
-		it("keeps an untouched worktree occupied by a live agent during automatic archive", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.getWorkspaceLifecycle.mockResolvedValueOnce({
-				dirtyFiles: 0,
-				commitStatus: "in_sync",
-				removalSafety: "safe",
-				liveSessions: [{ sessionId: "pty-active", name: "Codex: gate work" }],
-				warnings: ["This branch has nothing of its own, not merged work", "Live session: Codex: gate work"],
-			});
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
-			expect(mockSetStatusInfo).toHaveBeenCalledWith(expect.stringContaining("Codex: gate work"));
-		});
-
-		it("keeps a merged clean worktree while an agent runs in it", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.getWorkspaceLifecycle.mockResolvedValueOnce({
-				dirtyFiles: 0,
-				commitStatus: "merged",
-				removalSafety: "safe",
-				liveSessions: [{ sessionId: "pty-active", name: "Codex: gate work" }],
-				warnings: ["Live session: Codex: gate work"],
-			});
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
-			expect(mockSetStatusInfo).toHaveBeenCalledWith(expect.stringContaining("Codex: gate work"));
-		});
-
-		it.each([
-			["dirty files", { dirtyFiles: 1, removalSafety: "safe" }, "Uncommitted files"],
-			["unsafe removal", { dirtyFiles: 0, removalSafety: "needs_review" }, "Removal needs review"],
-		] as const)("keeps a merged worktree with %s", async (_case, preview, warning) => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.getWorkspaceLifecycle.mockResolvedValueOnce({
-				...preview,
-				commitStatus: "merged",
-				liveSessions: [],
-				warnings: [warning],
-			});
-
-			vi.advanceTimersByTime(5_000);
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
-			expect(repositoriesStore.get("/repo")?.workspaces["feature/x"]).toBeDefined();
-			expect(mockSetStatusInfo).toHaveBeenCalledWith(expect.stringContaining(warning));
-		});
-
-		it("keeps an unmerged linked worktree out of automatic archive", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
+			repoSettingsStore.update("/repo", { autoArchiveMerged: true, archiveRetentionDays: 7 });
 			mockRepo.getRepoStructure.mockResolvedValue({
 				worktree_paths: wtPaths({ main: "/repo", "feature/x": "/repo/.worktrees/feature-x" }),
-				merged_branches: [],
+				merged_branches: ["feature/x"],
+				cleanup_keeps: { "feature/x": true },
 			});
-
 			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.getWorkspaceLifecycle).not.toHaveBeenCalled();
-			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
-			expect(repositoriesStore.get("/repo")?.workspaces["feature/x"]).toBeDefined();
-		});
-
-		it("does not archive a merged row whose worktree path is missing", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			const tid = terminalsStore.add(makeTerminal({ name: "Open on old row", cwd: "/repo" }));
-			repositoriesStore.setWorkspace("/repo", "old-row", { worktreePath: null, isMerged: true });
-			repositoriesStore.addTerminalToWorkspace("/repo", "old-row", tid);
-			mockRepo.getRepoStructure.mockResolvedValue({ worktree_paths: wtPaths({ main: "/repo" }), merged_branches: [] });
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(repositoriesStore.get("/repo")?.workspaces["old-row"]).toBeDefined();
-			expect(mockRepo.getWorkspaceLifecycle).not.toHaveBeenCalledWith("/repo", "old-row");
-			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalledWith("/repo", "old-row", "archive");
-		});
-
-		it("reports review required when archive refuses an uncommitted worktree", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.finalizeMergedWorktree.mockResolvedValueOnce({
-				merged: true,
-				action: "needs_confirmation",
-				archive_path: null,
-			});
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockSetStatusInfo).toHaveBeenCalledWith(
-				"Auto-archived 0 merged worktree(s), kept 1: feature/x: uncommitted work",
-			);
-			expect(repositoriesStore.get("/repo")?.workspaces["feature/x"]).toBeDefined();
-		});
-
-		it("continues archiving another worktree when one backend archive fails", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.getRepoStructure.mockResolvedValue({
-				worktree_paths: wtPaths({
-					main: "/repo",
-					"feature/x": "/repo/.worktrees/feature-x",
-					"feature/y": "/repo/.worktrees/feature-y",
-				}),
-				merged_branches: ["feature/x", "feature/y"],
-			});
-			// Both attempts at feature/x fail; feature/y then proceeds.
-			mockRepo.finalizeMergedWorktree
-				.mockRejectedValueOnce(new Error("locked worktree"))
-				.mockRejectedValueOnce(new Error("locked worktree"));
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.finalizeMergedWorktree).toHaveBeenCalledWith(
-				"/repo",
-				"feature/y",
-				"archive_and_drop_branch",
-				false,
-				"confirmed-worktree",
-			);
-			expect(mockSetStatusInfo).toHaveBeenCalledWith("Auto-archived 1 merged worktree(s)");
-			expect(repositoriesStore.get("/repo")?.workspaces["feature/x"]).toBeDefined();
-		});
-
-		it("does not claim automatic archive success when the only archive fails", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.finalizeMergedWorktree
-				.mockRejectedValueOnce(new Error("locked worktree"))
-				.mockRejectedValueOnce(new Error("locked worktree"));
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(repositoriesStore.get("/repo")?.workspaces["feature/x"]).toBeDefined();
-			expect(mockSetStatusInfo).not.toHaveBeenCalledWith(expect.stringContaining("Auto-archived"));
-		});
-
-		it("keeps a merged worktree when its safety preview fails", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.getWorkspaceLifecycle.mockRejectedValueOnce(new Error("preview unavailable"));
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(repositoriesStore.get("/repo")?.workspaces["feature/x"]).toBeDefined();
-			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
-			expect(mockSetStatusInfo).toHaveBeenCalledWith(
-				"Auto-archived 0 merged worktree(s), kept 1: feature/x: removal preview failed",
-			);
-		});
-
-		it("reports every unsafe archive reason and a fallback when warnings are missing", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.getRepoStructure.mockResolvedValue({
-				worktree_paths: wtPaths({
-					main: "/repo",
-					"feature/x": "/repo/.worktrees/x",
-					"feature/y": "/repo/.worktrees/y",
-					"feature/z": "/repo/.worktrees/z",
-				}),
-				merged_branches: ["feature/x", "feature/y", "feature/z"],
-			});
-			const unsafe = { dirtyFiles: 1, commitStatus: "merged", removalSafety: "needs_review", liveSessions: [] };
-			mockRepo.getWorkspaceLifecycle
-				.mockResolvedValueOnce(unsafe)
-				.mockResolvedValueOnce({ ...unsafe, warnings: ["dirty", "busy"] })
-				.mockResolvedValueOnce({ ...unsafe, warnings: ["unsafe"] });
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
-			expect(mockSetStatusInfo).toHaveBeenCalledWith(
-				"Auto-archived 0 merged worktree(s), kept 3: feature/x: removal needs review | feature/y: dirty; busy | feature/z: unsafe",
-			);
-		});
-
-		it("keeps an untouched clean worktree even when the old merged list includes it", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.getWorkspaceLifecycle.mockResolvedValueOnce({
-				dirtyFiles: 0,
-				commitStatus: "in_sync",
-				removalSafety: "safe",
-				liveSessions: [],
-				warnings: ["This branch has nothing of its own, not merged work"],
-			});
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
-		});
-
-		// Catches: retained UI merged state or an incomplete preview authorizes cleanup.
-		it.each([
-			["missing preview", undefined],
-			["preview error", { dirtyFiles: 0, commitStatus: "merged", removalSafety: "safe", error: "proof unavailable" }],
-			["unknown proof", { dirtyFiles: 0, commitStatus: "unknown", removalSafety: "safe" }],
-			["stale PR tip", { dirtyFiles: 0, commitStatus: "unmerged", removalSafety: "safe" }],
-			["unknown dirt", { dirtyFiles: null, commitStatus: "merged", removalSafety: "safe" }],
-			["untracked file", { dirtyFiles: 1, untrackedFiles: 1, commitStatus: "merged", removalSafety: "requires_force" }],
-			[
-				"submodule commits",
-				{
-					dirtyFiles: 0,
-					commitStatus: "merged",
-					removalSafety: "requires_force",
-					submoduleUnpushedCommits: [{ path: "plugins", count: 1 }],
-				},
-			],
-			[
-				"worktree lock",
-				{ dirtyFiles: 0, commitStatus: "merged", removalSafety: "requires_force", warnings: ["Worktree is locked"] },
-			],
-		])("keeps a PR-only candidate with %s", async (_reason, preview) => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.getRepoStructure.mockResolvedValue({
-				worktree_paths: wtPaths({ main: "/repo", "feature/x": "/repo/.worktrees/feature-x" }),
-				merged_branches: [],
-			});
-			mockRepo.getRepoDiffStats.mockResolvedValue(phase2Merged("feature/x"));
-			mockRepo.getWorkspaceLifecycle.mockResolvedValueOnce(preview);
-			const warn = vi.spyOn(appLogger, "warn").mockImplementation(() => {});
-			onTestFinished(() => warn.mockRestore());
-
-			await gitOps.refreshAllBranchStats();
-			if (preview === undefined)
-				expect(warn).toHaveBeenCalledWith("git", expect.stringContaining("Could not inspect"), expect.any(Error));
-
-			expect(mockRepo.getWorkspaceLifecycle).toHaveBeenCalledWith("/repo", "feature/x");
-			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
-			expect(repositoriesStore.get("/repo")?.workspaces["feature/x"]).toBeDefined();
-		});
-
-		// Catches: a failed Phase 2 reuses a retained merged verdict from a previous refresh.
-		it("does not sweep retained merged state when Phase 2 fails", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.getRepoDiffStats.mockRejectedValueOnce(new Error("lifecycle unavailable"));
-			const warn = vi.spyOn(appLogger, "warn").mockImplementation(() => {});
-			onTestFinished(() => warn.mockRestore());
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(warn).toHaveBeenCalledWith("git", expect.stringContaining("Phase 2"), expect.any(Error));
-			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
-		});
-
-		// Catches: a checkout replaced under the same id during an awaited preview is archived instead.
-		it.each(["path", "branch", "removed", "removing"])(
-			"keeps a workspace whose %s changes during preview",
-			async (change) => {
-				repoSettingsStore.getOrCreate("/repo", "Repo");
-				repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-				const warn = vi.spyOn(appLogger, "warn").mockImplementation(() => {});
-				onTestFinished(() => warn.mockRestore());
-				mockRepo.getWorkspaceLifecycle.mockImplementationOnce(async () => {
-					if (change === "removed") repositoriesStore.removeWorkspace("/repo", "feature/x");
-					else
-						repositoriesStore.setWorkspace(
-							"/repo",
-							"feature/x",
-							change === "path"
-								? { worktreePath: "/repo/.worktrees/replacement" }
-								: change === "branch"
-									? { branchName: "feature/replacement" }
-									: { isRemoving: true },
-						);
-					return mergedLifecycle();
-				});
-
-				await gitOps.refreshAllBranchStats();
-
-				expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
-				expect(warn).toHaveBeenCalledWith("git", expect.stringContaining("Failed to auto-archive"), expect.any(Error));
-			},
-		);
-
-		// Catches: new dirt or a new session is force-accepted after the clean preview.
-		it("honors backend refusal after a clean preview without force or terminal closure", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.finalizeMergedWorktree.mockResolvedValueOnce({
-				merged: true,
-				action: "needs_confirmation",
-				archive_path: null,
-			});
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.finalizeMergedWorktree.mock.calls).toEqual([
-				["/repo", "feature/x", "archive_and_drop_branch", false, "confirmed-worktree"],
-			]);
-			expect(repositoriesStore.get("/repo")?.workspaces["feature/x"]).toBeDefined();
-			expect(mockCloseTerminal).not.toHaveBeenCalled();
-			expect(mockSetStatusInfo).not.toHaveBeenCalledWith("Auto-archived 1 merged worktree(s)");
-		});
-
-		// Catches: branch-name addressing archives the other checkout; a trailing refresh repeats success.
-		it("archives exact PR-only workspace ids once across overlapping refreshes", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			const worktrees: Record<string, { branch: string; path: string; kind: "worktree" }> = {
-				main: { branch: "main", path: "/repo", kind: "worktree" },
-				"checkout-a": { branch: "same-branch", path: "/repo/a", kind: "worktree" as const },
-				"checkout-b": { branch: "same-branch", path: "/repo/b", kind: "worktree" as const },
-			};
-			mockRepo.getRepoStructure.mockImplementation(async () => ({
-				worktree_paths: { ...worktrees },
-				merged_branches: [],
-			}));
-			mockRepo.getRepoDiffStats.mockResolvedValue(phase2Merged("checkout-a", "checkout-b"));
-			mockRepo.getWorkspaceLifecycle.mockImplementation(async (_repo, id) => ({
-				...mergedLifecycle(),
-				dirtyFiles: id === "checkout-b" ? 1 : 0,
-			}));
-			mockRepo.finalizeMergedWorktree.mockImplementation(async (_repo, id) => {
-				delete worktrees[id];
-				repositoriesStore.removeWorkspace("/repo", id);
-				return { merged: true, action: "archived", archive_path: null };
-			});
-
-			const first = gitOps.refreshAllBranchStats();
-			const second = gitOps.refreshAllBranchStats(undefined, { immediate: true });
-			await Promise.all([first, second]);
-
-			expect(mockRepo.finalizeMergedWorktree.mock.calls).toEqual([
-				["/repo", "checkout-a", "archive_and_drop_branch", false, "confirmed-worktree"],
-			]);
-			expect(repositoriesStore.get("/repo")?.workspaces["checkout-b"]?.worktreePath).toBe("/repo/b");
-		});
-
-		// RED: records exact tip, base, source and freshness apart from the decision — catches: proof
-		// kept only as a merged flag, so a later reader cannot tell what was proven or when.
-		it("records exact proof and a separate cleanup decision for each inspected workspace", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			const before = Date.now();
-
-			await gitOps.refreshAllBranchStats();
-
-			const cleanup = repositoriesStore.get("/repo")?.workspaces["feature/x"]?.cleanup;
-			expect(cleanup?.proof).toMatchObject({
-				workspaceId: "feature/x",
-				tip: "tip-1",
-				base: "base-1",
-				source: "ancestry",
-				verdict: "merged",
-			});
-			expect(cleanup?.proof.inspectedAt).toBeGreaterThanOrEqual(before);
-			expect(cleanup?.decision).toMatchObject({ eligible: true, reason: "merged" });
-		});
-
-		// RED: retries a transient archive failure after a fresh inspection — catches: a failed
-		// archive stranding the workspace until a later refresh, or retrying on the old proof.
-		it("retries a transient archive failure once after a fresh inspection", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.finalizeMergedWorktree.mockRejectedValueOnce(new Error("index.lock busy"));
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.getWorkspaceLifecycle).toHaveBeenCalledTimes(2);
-			expect(mockRepo.finalizeMergedWorktree).toHaveBeenCalledTimes(2);
-			expect(mockSetStatusInfo).toHaveBeenCalledWith("Auto-archived 1 merged worktree(s)");
-		});
-
-		it("makes no third attempt when the retry fails too", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.finalizeMergedWorktree
-				.mockRejectedValueOnce(new Error("locked worktree"))
-				.mockRejectedValueOnce(new Error("locked worktree"));
-			const warn = vi.spyOn(appLogger, "warn").mockImplementation(() => {});
-			onTestFinished(() => warn.mockRestore());
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.finalizeMergedWorktree).toHaveBeenCalledTimes(2);
-			expect(warn).toHaveBeenCalledWith("git", expect.stringContaining("Failed to auto-archive"), expect.any(Error));
-			expect(mockSetStatusInfo).not.toHaveBeenCalledWith(expect.stringContaining("Auto-archived"));
-		});
-
-		// Catches: an archive that fails the same way every time (an unrepairable checkout) staying
-		// eligible, so every refresh repeats two full preflights and two archive moves forever.
-		it("waits the re-inspection interval after an archive that failed twice, and says why on the row", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.finalizeMergedWorktree.mockRejectedValue("Failed to repair archived worktree");
-			const warn = vi.spyOn(appLogger, "warn").mockImplementation(() => {});
-			onTestFinished(() => warn.mockRestore());
-
-			await gitOps.refreshAllBranchStats(undefined, { immediate: true });
-			await gitOps.refreshAllBranchStats(undefined, { immediate: true });
-
-			expect(mockRepo.finalizeMergedWorktree).toHaveBeenCalledTimes(2);
-			expect(keptReason(repositoriesStore.get("/repo")?.workspaces["feature/x"]?.cleanup)).toBe(
-				"archive failed: Failed to repair archived worktree",
-			);
-			vi.setSystemTime(Date.now() + 10 * 60_000);
-			await gitOps.refreshAllBranchStats(undefined, { immediate: true });
-			expect(mockRepo.finalizeMergedWorktree).toHaveBeenCalledTimes(4);
-		});
-
-		// RED: a retry never reuses stale proof — catches: retrying an archive for a tip that moved
-		// or a checkout that became dirty between the first attempt and the retry.
-		it.each([
-			["tip moved", { tip: "tip-2" }, "tip changed since the first inspection"],
-			["checkout became dirty", { dirtyFiles: 2, removalSafety: "requires_force" }, "removal needs review"],
-		])("does not retry when the fresh inspection shows %s", async (_case, change, reason) => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			mockRepo.finalizeMergedWorktree.mockRejectedValueOnce(new Error("busy"));
-			const first = await mockRepo.getWorkspaceLifecycle("/repo", "feature/x");
-			mockRepo.getWorkspaceLifecycle.mockClear();
-			mockRepo.getWorkspaceLifecycle.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...first, ...change });
-
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.finalizeMergedWorktree).toHaveBeenCalledTimes(1);
-			expect(mockSetStatusInfo).toHaveBeenCalledWith(expect.stringContaining(reason));
-		});
-
-		// RED: success is idempotent and never suppresses a recreated workspace — catches: a
-		// "done" memo keyed by id that hides a new checkout reusing the archived workspace id.
-		it("archives a recreated workspace with the same id after an earlier success", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			await gitOps.refreshAllBranchStats();
-			mockRepo.getWorkspaceLifecycle.mockResolvedValueOnce({
-				dirtyFingerprint: "confirmed-worktree-2",
-				dirtyFiles: 0,
-				commitStatus: "merged",
-				proofSource: "github_pr",
-				tip: "tip-recreated",
-				base: "base-1",
-				removalSafety: "safe",
-			});
-			vi.advanceTimersByTime(5_000);
-
-			await gitOps.refreshAllBranchStats(undefined, { immediate: true });
-
-			expect(mockRepo.finalizeMergedWorktree).toHaveBeenCalledTimes(2);
-			expect(mockRepo.finalizeMergedWorktree).toHaveBeenLastCalledWith(
-				"/repo",
-				"feature/x",
-				"archive_and_drop_branch",
-				false,
-				"confirmed-worktree-2",
-			);
-		});
-
-		it("does nothing when autoArchiveMerged=false", async () => {
-			// Default is false — no setting override needed
-			await gitOps.refreshAllBranchStats();
-
-			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
-			expect(mockSetStatusInfo).not.toHaveBeenCalledWith(expect.stringContaining("Auto-archived"));
-		});
-
-		it("skips the main worktree even when it reports as merged", async () => {
-			repoSettingsStore.getOrCreate("/repo", "Repo");
-			repoSettingsStore.update("/repo", { autoArchiveMerged: true });
-			// main branch worktreePath === repoPath → must be skipped
-			mockRepo.getRepoStructure.mockResolvedValue({
-				worktree_paths: wtPaths({ main: "/repo" }),
-				merged_branches: ["main"],
-			});
-			mockRepo.getRepoDiffStats.mockResolvedValue({ diff_stats: {}, last_commit_ts: {} });
-
-			await gitOps.refreshAllBranchStats();
-
+			expect(repositoriesStore.get("/repo")?.workspaces["feature/x"]?.cleanupKept).toBe(true);
 			expect(mockRepo.finalizeMergedWorktree).not.toHaveBeenCalled();
 		});
 	});
@@ -5794,7 +5305,9 @@ describe("useGitOperations", () => {
 			const p = ops.refreshAllBranchStats();
 			await vi.advanceTimersByTimeAsync(0);
 			await p;
-			expect(orphanStatuses()).toEqual(["Removed 2 orphaned worktree(s); 2 terminal(s) could not be closed"]);
+			await vi.advanceTimersByTimeAsync(0); // the review runs detached from the refresh
+			// The safe removal is reported at once; the final line sums both phases.
+			expect(orphanStatuses().at(-1)).toBe("Removed 2 orphaned worktree(s); 2 terminal(s) could not be closed");
 		});
 
 		// Catches: the early `return` on Keep skipping the final status of the already-removed safe orphan.
@@ -5808,16 +5321,20 @@ describe("useGitOperations", () => {
 			expect(mockRepo.removeOrphanWorktree).toHaveBeenCalledTimes(1);
 		});
 
-		// Catches: the tally being lost when the dialog throws between the Auto phase and the review phase.
+		// A failed review must surface a retry hint without losing the completed safe removal or authorizing the live one.
 		it("auto removal then a throwing confirmation dialog still reports the safe removal", async () => {
 			mockRepo.assessOrphanCleanup.mockResolvedValue([{ path: "/wt/safe", safe: true }, live("/wt/live")]);
 			const ops = askOps(async () => {
 				throw new Error("dialog crashed");
 			});
-			const p = ops.refreshAllBranchStats().catch(() => undefined);
+			const p = ops.refreshAllBranchStats();
 			await vi.advanceTimersByTimeAsync(0);
 			await p;
-			expect(orphanStatuses()).toEqual(["Removed 1 orphaned worktree(s)"]);
+			expect(orphanStatuses()).toEqual([
+				"Removed 1 orphaned worktree(s)",
+				"Removed 1 orphaned worktree(s); Orphan cleanup was not confirmed: dialog crashed. Refresh the repository to retry.",
+			]);
+			expect(mockRepo.removeOrphanWorktree).toHaveBeenCalledExactlyOnceWith("/repo", "/wt/safe", true);
 		});
 
 		// Catches: the duplicate-dialog guard return skipping the status of the Auto phase.
@@ -5850,8 +5367,9 @@ describe("useGitOperations", () => {
 			const p = ops.refreshAllBranchStats();
 			await vi.advanceTimersByTimeAsync(0);
 			await p;
-			expect(orphanStatuses()).toEqual([expect.stringContaining("Removed 1 orphaned worktree(s)")]);
-			expect(orphanStatuses()[0]).toContain("session appeared");
+			await vi.advanceTimersByTimeAsync(0); // the review runs detached from the refresh
+			expect(orphanStatuses().at(-1)).toContain("Removed 1 orphaned worktree(s)");
+			expect(orphanStatuses().at(-1)).toContain("session appeared");
 			expect(mockCloseTerminal).not.toHaveBeenCalledWith(liveTerm, true);
 		});
 

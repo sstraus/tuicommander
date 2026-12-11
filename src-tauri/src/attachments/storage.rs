@@ -104,8 +104,10 @@ fn owner_pid(path: &Path) -> Option<u32> {
     std::fs::read_to_string(owner).ok()?.parse().ok()
 }
 
+/// Conservative, query-only process check for retained PIDs. A reused PID
+/// or a permission error is not proof of death.
 #[cfg(unix)]
-fn owner_is_dead(pid: u32) -> bool {
+pub(crate) fn process_is_gone(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
@@ -120,7 +122,7 @@ fn owner_is_dead(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn owner_is_dead(pid: u32) -> bool {
+pub(crate) fn process_is_gone(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, STILL_ACTIVE,
     };
@@ -159,7 +161,7 @@ pub(crate) fn cleanup_orphans(data_dir: &Path) {
             continue;
         };
         if checked_directory(&entry.path(), false).is_ok()
-            && owner_pid(&entry.path()).is_some_and(owner_is_dead)
+            && owner_pid(&entry.path()).is_some_and(process_is_gone)
         {
             remove(data_dir, kind, id);
         }

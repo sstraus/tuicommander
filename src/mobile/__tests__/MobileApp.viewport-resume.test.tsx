@@ -46,8 +46,9 @@ beforeEach(() => {
 	vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
 	visibility("visible");
 });
-afterEach(() => {
+afterEach(async () => {
 	cleanup();
+	await vi.dynamicImportSettled();
 	vi.unstubAllGlobals();
 	delete (document as unknown as Record<string, unknown>).visibilityState;
 	document.documentElement.style.removeProperty("--app-height");

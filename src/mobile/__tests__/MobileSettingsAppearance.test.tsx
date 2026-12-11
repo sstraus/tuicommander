@@ -78,8 +78,9 @@ beforeEach(() => {
 		vi.fn(async () => ({ ok: true, json: async () => ({ version: "2.4.1", git_hash: "abc" }) })),
 	);
 });
-afterEach(() => {
+afterEach(async () => {
 	cleanup();
+	await vi.dynamicImportSettled();
 	vi.unstubAllGlobals();
 	invoke.mockReset();
 });

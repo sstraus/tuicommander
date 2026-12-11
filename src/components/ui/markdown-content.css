@@ -16,6 +16,16 @@
   word-break: break-word;
 }
 
+/* Compact rendered task controls follow the surrounding panel text. */
+[data-markdown-density="compact"] #markdown-content input[type="checkbox"] {
+  /* Form controls default to the UA control font (13.33px); 1em must be the text size. */
+  font-size: inherit;
+  width: 1em;
+  height: 1em;
+  margin: 0 0.4em 0 0;
+  vertical-align: -0.15em;
+}
+
 #markdown-content h1,
 #markdown-content h2,
 #markdown-content h3,
@@ -155,6 +165,24 @@
   margin-bottom: 16px;
   width: 100%;
   overflow: auto;
+}
+
+/* Ordinary document tables keep their intrinsic columns and scroll inside
+   their own box, so a narrow viewer neither splits words nor widens the page.
+   AI Chat tables have their own scroll viewport (.chat-table-scroll). */
+#markdown-content table:not(.chat-table table) {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* The root break-word policy is for prose; in a cell it splits ordinary
+   words into fragments. Cells still wrap between words. */
+#markdown-content table th,
+#markdown-content table td {
+  word-break: normal;
+  overflow-wrap: normal;
 }
 
 #markdown-content table th {

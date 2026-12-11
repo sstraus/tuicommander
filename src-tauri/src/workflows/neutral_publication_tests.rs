@@ -66,6 +66,7 @@ fn fixtures() -> (WorkflowCatalog, BTreeSet<HandlerRef>, NeutralDefinition) {
         collections: BTreeMap::new(),
         loops: BTreeMap::new(),
         forks: BTreeMap::new(),
+        end_output_bindings: BTreeMap::new(),
         output_bindings: BTreeMap::new(),
         outputs: ObjectSchema::default(),
         outcomes: BTreeSet::from(["done".into()]),
@@ -355,7 +356,7 @@ fn child_revision_and_full_content_remain_pinned_across_reopen() {
     let saved = store
         .save_neutral_contract_fixture("/project", "parent", 0, parent, &catalog, &handlers)
         .unwrap();
-    assert_eq!(saved.closure_pins().unwrap().len(), 2);
+    assert_eq!(saved.subflow_pins.len(), 1);
     let mut edited = definition;
     edited.instances[0]
         .config
@@ -1176,7 +1177,7 @@ fn publication_validates_loop_state_and_structured_return_projections() {
     );
     assert!(
         definition
-            .resolve_outputs(&BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new())
+            .resolve_outputs("done", &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new())
             .unwrap_err()
             .contains("unknown")
     );
@@ -1194,7 +1195,7 @@ fn publication_validates_loop_state_and_structured_return_projections() {
         )]),
     )]);
     let returned = definition
-        .resolve_outputs(&BTreeMap::new(), &outputs, &BTreeMap::new())
+        .resolve_outputs("done", &BTreeMap::new(), &outputs, &BTreeMap::new())
         .unwrap();
     assert_eq!(returned.values["count"], json!(2));
     assert!(returned.provenance["count"].contains(&origin));

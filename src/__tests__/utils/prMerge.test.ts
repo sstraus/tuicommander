@@ -9,36 +9,17 @@ vi.mock("../../invoke", () => ({
 import { isAlreadyMerged, isMergeHeadChanged, isMergeMethodNotAllowed, mergeWithFallback } from "../../utils/prMerge";
 
 describe("isMergeMethodNotAllowed", () => {
-	it("returns true for a string containing '405'", () => {
-		expect(isMergeMethodNotAllowed("405 Method Not Allowed")).toBe(true);
+	// Catches: matching the digits "405" in free text instead of the backend code.
+	it("reads the backend code from a string or an Error", () => {
+		expect(isMergeMethodNotAllowed("method_not_allowed: GitHub merge failed (405): x")).toBe(true);
+		expect(isMergeMethodNotAllowed(new Error("method_not_allowed: refused"))).toBe(true);
 	});
 
-	it("returns true for an Error whose message contains '405'", () => {
-		expect(isMergeMethodNotAllowed(new Error("GitHub returned 405"))).toBe(true);
-	});
-
-	it("returns false for a non-405 error string", () => {
-		expect(isMergeMethodNotAllowed("422 Unprocessable Entity")).toBe(false);
-	});
-
-	it("returns false for a non-405 Error object", () => {
+	it("ignores other errors, even ones that mention 405", () => {
+		expect(isMergeMethodNotAllowed("GitHub returned 405")).toBe(false);
 		expect(isMergeMethodNotAllowed(new Error("500 Internal Server Error"))).toBe(false);
-	});
-
-	it("returns false for null", () => {
 		expect(isMergeMethodNotAllowed(null)).toBe(false);
-	});
-
-	it("returns false for undefined", () => {
-		expect(isMergeMethodNotAllowed(undefined)).toBe(false);
-	});
-
-	it("returns false for a number (non-string coercion without 405)", () => {
-		expect(isMergeMethodNotAllowed(123)).toBe(false);
-	});
-
-	it("returns true for the number 405 (String(405) === '405')", () => {
-		expect(isMergeMethodNotAllowed(405)).toBe(true);
+		expect(isMergeMethodNotAllowed(405)).toBe(false);
 	});
 });
 
@@ -72,8 +53,8 @@ describe("mergeWithFallback", () => {
 
 	it("falls back through methods on 405 and returns the first that succeeds", async () => {
 		mockInvoke
-			.mockRejectedValueOnce(new Error("405 Method Not Allowed")) // squash fails
-			.mockRejectedValueOnce(new Error("405 Method Not Allowed")) // merge fails
+			.mockRejectedValueOnce(new Error("method_not_allowed: 405 Method Not Allowed")) // squash fails
+			.mockRejectedValueOnce(new Error("method_not_allowed: 405 Method Not Allowed")) // merge fails
 			.mockResolvedValueOnce(undefined); // rebase succeeds
 
 		const result = await mergeWithFallback("/repo", 7, "squash", "s");
@@ -89,8 +70,8 @@ describe("mergeWithFallback", () => {
 	it("sends the reviewed head sha on every attempt of the 405 fallback", async () => {
 		// Catches: the pin applied to the first attempt only, so a fallback merge lands unreviewed commits.
 		mockInvoke
-			.mockRejectedValueOnce(new Error("405 Method Not Allowed"))
-			.mockRejectedValueOnce(new Error("405 Method Not Allowed"))
+			.mockRejectedValueOnce(new Error("method_not_allowed: 405 Method Not Allowed"))
+			.mockRejectedValueOnce(new Error("method_not_allowed: 405 Method Not Allowed"))
 			.mockResolvedValueOnce(undefined);
 
 		await mergeWithFallback("/repo", 7, "squash", "reviewed-sha");
@@ -103,9 +84,9 @@ describe("mergeWithFallback", () => {
 	});
 
 	it("throws the last 405 error after all methods are exhausted", async () => {
-		const err1 = new Error("405 squash not allowed");
-		const err2 = new Error("405 merge not allowed");
-		const err3 = new Error("405 rebase not allowed");
+		const err1 = new Error("method_not_allowed: 405 squash not allowed");
+		const err2 = new Error("method_not_allowed: 405 merge not allowed");
+		const err3 = new Error("method_not_allowed: 405 rebase not allowed");
 		mockInvoke.mockRejectedValueOnce(err1).mockRejectedValueOnce(err2).mockRejectedValueOnce(err3);
 
 		await expect(mergeWithFallback("/repo", 10, "squash", "s")).rejects.toThrow(err3);
@@ -115,7 +96,7 @@ describe("mergeWithFallback", () => {
 	it("does not duplicate the preferred method in fallback order", async () => {
 		// When preferred is "merge", the order should be: merge, squash, rebase
 		// (merge appears once, not twice)
-		mockInvoke.mockRejectedValueOnce(new Error("405")).mockResolvedValueOnce(undefined);
+		mockInvoke.mockRejectedValueOnce(new Error("method_not_allowed: refused")).mockResolvedValueOnce(undefined);
 
 		const result = await mergeWithFallback("/repo", 5, "merge", "s");
 
@@ -141,7 +122,7 @@ describe("mergeWithFallback", () => {
 	it("stops falling back as soon as a non-405 error is encountered", async () => {
 		const nonRetryable = new Error("422 Validation failed");
 		mockInvoke
-			.mockRejectedValueOnce(new Error("405 not allowed")) // first attempt: 405
+			.mockRejectedValueOnce(new Error("method_not_allowed: 405 not allowed")) // first attempt: 405
 			.mockRejectedValueOnce(nonRetryable); // second attempt: non-405
 
 		await expect(mergeWithFallback("/repo", 3, "rebase", "s")).rejects.toThrow(nonRetryable);
@@ -156,7 +137,7 @@ describe("head moved during merge", () => {
 	});
 
 	const headMoved = new Error(
-		"PR head changed: new commits were pushed after you reviewed it. Refresh and review before merging.",
+		"head_changed: new commits were pushed after you reviewed it. Refresh and review before merging.",
 	);
 
 	it("is not retried with another method or a newer head", async () => {
@@ -171,6 +152,22 @@ describe("head moved during merge", () => {
 		// The backend 409 must not hit the "409 means already merged" shortcut in PrDetailPopover.
 		expect(isMergeHeadChanged(headMoved)).toBe(true);
 		expect(isAlreadyMerged(headMoved)).toBe(false);
-		expect(isAlreadyMerged(new Error("GitHub merge failed (409): Merge conflict"))).toBe(true);
+	});
+});
+
+describe("isAlreadyMerged", () => {
+	it("recognises only a genuine already-merged answer", () => {
+		expect(
+			isAlreadyMerged(new Error("already_merged: GitHub merge failed (405): Pull Request has already been merged")),
+		).toBe(true);
+	});
+
+	it.each([
+		"method_not_allowed: GitHub merge failed (405): Pull Request is not mergeable",
+		"GitHub merge failed (409): Merge conflict",
+		"Only an open, non-draft PR can be merged",
+	])("treats a refusal as an error, never as merged: %s", (msg) => {
+		// Catches: a refused merge logged as merged, opening cleanup that deletes the remote branch of an open PR.
+		expect(isAlreadyMerged(new Error(msg))).toBe(false);
 	});
 });

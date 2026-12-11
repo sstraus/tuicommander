@@ -5,8 +5,10 @@ import { AgentIcon } from "../../components/ui/AgentIcon";
 import { appLogger } from "../../stores/appLogger";
 import type { ChatViewWake } from "../../stores/chatView";
 import { toastsStore } from "../../stores/toasts";
-import { rpc } from "../../transport";
+import { owningConnectionFor, rpc } from "../../transport";
+import { getRemoteBaseUrl } from "../../transportRuntime";
 import { writeClipboard } from "../../utils/clipboard";
+import { isWorkingActivity, toSessionActivity } from "../../utils/terminalVisualState";
 import { CommandInput } from "../components/CommandInput";
 import { CommandWidget } from "../components/CommandWidget";
 import { IdeasOverlay } from "../components/IdeasOverlay";
@@ -20,11 +22,12 @@ import { SuggestChips } from "../components/SuggestChips";
 import type { ComposerInputKey } from "../components/syncGuards";
 import { TerminalKeybar } from "../components/TerminalKeybar";
 import { useSessionChatView } from "../components/useSessionChatView";
-
 import { getAgentCommands } from "../config/agentCommands";
 import { useMobileVoice } from "../useMobileVoice";
-import type { SessionInfo, SessionState } from "../useSessions";
+import type { ChoicePrompt, SessionInfo, SessionState } from "../useSessions";
+import { SESSION_STATUS_LABELS } from "../utils/deriveStatus";
 import { formatRetryCountdown } from "../utils/formatRetryCountdown";
+import { detectOutputLinks } from "../utils/outputLinks";
 import { isKnownAgentType } from "../utils/sessionKind";
 import { useDebouncedStatus } from "../utils/useDebouncedStatus";
 import styles from "./SessionDetailScreen.module.css";
@@ -35,6 +38,7 @@ interface SessionDetailScreenProps {
 	session: SessionInfo;
 	subscribeChatWake: ChatViewWake;
 	sessionExists: boolean;
+	hostUnavailable?: boolean;
 	onBack: () => void;
 	onOpenFiles: () => void;
 	onOpenFileLink?: (candidate: string, line?: number, root?: string, openerTuicSession?: string) => void;
@@ -84,8 +88,6 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 		});
 	});
 	const status = useDebouncedStatus(() => ({ ...props.session, state: sessionState() }));
-	// Native dialogs own their keys; otherwise report suggestions replace generic confirmations.
-	const showSuggestions = () => !sessionState()?.choice_prompt && !!sessionState()?.suggested_actions?.length;
 	const [moreOpen, setMoreOpen] = createSignal(false);
 	const [wideMarkdown, setWideMarkdown] = createSignal(window.innerWidth >= 768);
 	const [markdownOpen, setMarkdownOpen] = createSignal(false);
@@ -107,17 +109,56 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 
 	const [headerPanel, setHeaderPanel] = createSignal<SessionHeaderPanel | null>(null);
 	const agentType = () => sessionState()?.agent_type;
+	const [inputPrefill, setInputPrefill] = createSignal<{ text: string; seq: number }>();
 	const chat = useSessionChatView({
 		sessionId: () => props.session.session_id,
 		agentType,
 		sessionExists: () => props.sessionExists,
 		subscribeWake: props.subscribeChatWake,
 		onQuote: (text) => insertComposerText?.(text),
-		busy: () => sessionState()?.shell_state === "busy",
+		onSuggestion: (text) => setInputPrefill((current) => ({ text, seq: (current?.seq ?? 0) + 1 })),
+		async onOpenFile(href) {
+			// Match the CLI's mobile Markdown viewer, not desktop's general editor.
+			const link = detectOutputLinks(href).find(
+				({ kind, start, end }) => kind === "markdown" && start === 0 && end === href.length,
+			);
+			if (!link?.candidate || !props.onOpenFileLink) return false;
+			props.onOpenFileLink(link.candidate, link.line);
+		},
+		busy: () => isWorkingActivity(toSessionActivity(sessionState()?.activity)),
 		awaitingInput: () => !!sessionState()?.awaiting_input || !!sessionState()?.last_error,
 		activityRevision: () => `${sessionState()?.shell_state}:${sessionState()?.last_activity_ms}`,
 	});
+	// CLI report choices submit directly. In Chat, only transcript replies are
+	// offered; the native keybar remains available for an actual question.
+	const showSuggestions = () =>
+		!chat.active() && !sessionState()?.choice_prompt && !!sessionState()?.suggested_actions?.length;
 	const [queueRevision, setQueueRevision] = createSignal(0);
+	const [ptyReady, setPtyReady] = createSignal(false);
+	const [online, setOnline] = createSignal(navigator.onLine);
+	const updateOnline = () => setOnline(navigator.onLine);
+	window.addEventListener("online", updateOnline);
+	window.addEventListener("offline", updateOnline);
+	onCleanup(() => {
+		window.removeEventListener("online", updateOnline);
+		window.removeEventListener("offline", updateOnline);
+	});
+	const canSteerQueued = () => {
+		const current = sessionState();
+		if (
+			!props.sessionExists ||
+			!online() ||
+			props.hostUnavailable ||
+			!ptyReady() ||
+			!current ||
+			current.awaiting_input ||
+			current.choice_prompt
+		) {
+			return false;
+		}
+		const owner = owningConnectionFor("send_queued_agent_command_now", { sessionId: props.session.session_id });
+		return !owner || !!getRemoteBaseUrl(owner);
+	};
 	const [cliAtBottom, setCliAtBottom] = createSignal(true);
 	let jumpCli: (() => void) | undefined;
 	const [browserDictating, setBrowserDictating] = createSignal(false);
@@ -125,17 +166,7 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 		() => props.session.session_id,
 		() => !!agentType() && props.sessionExists && !browserDictating(),
 	);
-	const statusText = () =>
-		({
-			idle: "Idle",
-			busy: "Working",
-			"sub-tasks": "Sub-tasks",
-			question: "Input",
-			stalled: "Stalled",
-			error: "Error",
-			"rate-limited": "Rate limited",
-			unseen: "Finished",
-		})[status()];
+	const statusText = () => SESSION_STATUS_LABELS[status()];
 	const hasCommands = () => {
 		const commands = getAgentCommands(agentType());
 		return commands.commands.length > 0 || !!commands.models?.length || !!commands.permissionToggleSeq;
@@ -202,13 +233,35 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 	// Ideas overlay toggle
 	const [ideasOpen, setIdeasOpen] = createSignal(false);
 
+	// A native ego selector the parser could not read still reports its options in
+	// question_card; offer them as the same Up/Down + Enter selector.
+	const egoChoicePrompt = (): ChoicePrompt | undefined => {
+		const state = sessionState();
+		if (state?.choice_prompt || state?.agent_type !== "ego") return state?.choice_prompt;
+		const question = state.question_card?.kind === "questions" ? state.question_card.questions[0] : undefined;
+		if (!question || state.question_card?.questions.length !== 1 || question.multi_select || !question.options.length) {
+			return undefined;
+		}
+		return {
+			title: question.question,
+			options: question.options.map((option, index) => ({
+				key: String(index + 1),
+				label: option.label,
+				hint: option.description,
+				highlighted: index === 0,
+				destructive: false,
+			})),
+			selection_mode: "navigate-enter",
+			dismiss_key: "cancel",
+		};
+	};
 	const [openingQuestion, setOpeningQuestion] = createSignal(false);
 	const [codexQuestionOpen, setCodexQuestionOpen] = createSignal(false);
 	const [egoQuestionOpen, setEgoQuestionOpen] = createSignal(false);
 	let visibleEgoQuestion: string | undefined;
 	createEffect(() => {
 		const state = sessionState();
-		const prompt = state?.agent_type === "ego" && state.awaiting_input ? state.choice_prompt : undefined;
+		const prompt = state?.agent_type === "ego" && state.awaiting_input ? egoChoicePrompt() : undefined;
 		// Highlight changes and identical polling snapshots must not undo a manual
 		// close. A new native selector, including one already waiting on entry, opens.
 		const signature = prompt
@@ -228,7 +281,7 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 	const egoQuestionWaiting = () =>
 		sessionState()?.agent_type === "ego" &&
 		sessionState()?.awaiting_input &&
-		(!!sessionState()?.choice_prompt || (!!sessionState()?.question_confident && !!sessionState()?.question_text)) &&
+		(!!egoChoicePrompt() || (!!sessionState()?.question_confident && !!sessionState()?.question_text)) &&
 		props.sessionExists;
 	const codexQuestionWaiting = () =>
 		sessionState()?.agent_type === "codex" &&
@@ -261,9 +314,6 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 		if (egoQuestionWaiting()) setEgoQuestionOpen(true);
 		else if (codexQuestionWaiting()) void openCodexQuestion();
 	}
-
-	// Prefill value for CommandInput (set by slash menu selection).
-	const [inputPrefill] = createSignal<{ text: string; seq: number }>({ text: "", seq: 0 });
 
 	// PTY input line synced from WebSocket (what's on the terminal prompt)
 	const [ptyInputLine, setPtyInputLine] = createSignal<string | null>(null, { equals: false });
@@ -602,6 +652,7 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 				<OutputView
 					sessionExists={props.sessionExists}
 					onConnectionError={props.onConnectionError}
+					onStreamReady={setPtyReady}
 					onRegisterRetry={props.onRegisterRetry}
 					visible={!chat.active()}
 					onAtBottomChange={setCliAtBottom}
@@ -640,6 +691,7 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 						sessionId={sessionId}
 						count={sessionState()?.queued_commands ?? 0}
 						revision={queueRevision()}
+						canSteer={canSteerQueued()}
 					/>
 				)}
 			</Show>
@@ -657,7 +709,7 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 				/>
 				<CommandInput
 					chatMode={chat.active()}
-					busy={sessionState()?.shell_state === "busy"}
+					busy={isWorkingActivity(toSessionActivity(sessionState()?.activity))}
 					onQueued={(sessionId) => {
 						if (sessionId === props.session.session_id) setQueueRevision((value) => value + 1);
 					}}
@@ -671,8 +723,8 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 					ptyInputLine={ptyInputLine()}
 					agentType={sessionState()?.agent_type ?? null}
 					slashItems={sessionState()?.slash_menu_items}
-					choicePrompt={agentType() === "ego" && !egoQuestionOpen() ? undefined : sessionState()?.choice_prompt}
-					questionText={egoQuestionOpen() && !sessionState()?.choice_prompt ? sessionState()?.question_text : undefined}
+					choicePrompt={agentType() === "ego" && !egoQuestionOpen() ? undefined : egoChoicePrompt()}
+					questionText={egoQuestionOpen() && !egoChoicePrompt() ? sessionState()?.question_text : undefined}
 					codexQuestionOpen={codexQuestionOpen()}
 					onSelectionRequired={revealRequiredSelection}
 					onRegisterInsertText={(fn) => {

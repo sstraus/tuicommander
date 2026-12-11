@@ -29,7 +29,7 @@ use super::{
     AcpClientError, AcpClientEvent, AcpConnectionId, AcpEventEnvelope, AcpEventPage, AcpNotice,
     AcpStreamFrame, AcpTurnId,
 };
-use agent_client_protocol::schema::v1;
+use crate::acp::schema as acp;
 
 /// How many events one connection keeps for subscribers that join late.
 ///
@@ -73,9 +73,9 @@ pub struct AcpEventJournal {
 struct JournalState {
     /// Lives with the retained events so a lagging stream can re-subscribe and
     /// read what it missed in one step under the lock.
-    live: broadcast::Sender<AcpEventEnvelope>,
+    live: broadcast::Sender<Arc<AcpEventEnvelope>>,
     next_sequence: u64,
-    retained: VecDeque<AcpEventEnvelope>,
+    retained: VecDeque<Arc<AcpEventEnvelope>>,
 }
 
 impl JournalState {
@@ -92,8 +92,8 @@ impl JournalState {
 /// The two halves are handed over together, and the live half is subscribed
 /// while the backlog is taken, so no event can slip between them.
 pub struct AcpEventStream {
-    backlog: std::vec::IntoIter<AcpEventEnvelope>,
-    live: broadcast::Receiver<AcpEventEnvelope>,
+    backlog: std::vec::IntoIter<Arc<AcpEventEnvelope>>,
+    live: broadcast::Receiver<Arc<AcpEventEnvelope>>,
     connection_id: AcpConnectionId,
     /// Weak, so a dropped journal still ends the stream.
     journal: Weak<Mutex<JournalState>>,
@@ -127,20 +127,20 @@ impl AcpEventJournal {
     /// works from the same stamped copy every subscriber saw.
     pub fn append(
         &self,
-        session_id: Option<v1::SessionId>,
+        session_id: Option<acp::SessionId>,
         turn_id: Option<AcpTurnId>,
         event: AcpClientEvent,
     ) -> AcpEventEnvelope {
         let envelope = {
             let mut state = self.state.lock();
-            let envelope = AcpEventEnvelope {
+            let envelope = Arc::new(AcpEventEnvelope {
                 connection_id: self.connection_id,
                 generation: self.generation,
                 sequence: state.next_sequence,
                 session_id,
                 turn_id,
                 event,
-            };
+            });
             state.next_sequence += 1;
             if state.retained.len() == JOURNAL_CAPACITY {
                 state.retained.pop_front();
@@ -155,7 +155,7 @@ impl AcpEventJournal {
         if let Some(notice) = AcpNotice::from_envelope(&envelope) {
             let _ = self.notices.send(notice);
         }
-        envelope
+        (*envelope).clone()
     }
 
     /// The range a subscriber can still ask for, as the snapshot reports it.
@@ -228,8 +228,8 @@ impl AcpEventJournal {
         let max_bytes = max_bytes
             .unwrap_or(PAGE_DEFAULT_BYTES)
             .clamp(1, PAGE_MAX_BYTES);
-        // Cloned under the lock and measured outside it: serializing here
-        // would hold up `append`, which the SDK reader calls.
+        // Snapshot only shared handles under the lock. Measure outside it and
+        // copy just the envelopes selected by the byte budget.
         let (candidates, earliest, latest) = {
             let state = self.state.lock();
             let earliest = self.check_cursor(&state, from)?;
@@ -246,12 +246,12 @@ impl AcpEventJournal {
         let mut events = Vec::with_capacity(candidates.len());
         let mut bytes = 0usize;
         for event in candidates {
-            let size = serde_json::to_vec(&event).map_or(0, |json| json.len());
+            let size = serde_json::to_vec(event.as_ref()).map_or(0, |json| json.len());
             if !events.is_empty() && bytes.saturating_add(size) > max_bytes {
                 break;
             }
             bytes = bytes.saturating_add(size);
-            events.push(event);
+            events.push((*event).clone());
         }
         let next = events
             .last()
@@ -278,12 +278,12 @@ impl AcpEventStream {
         loop {
             if let Some(event) = self.backlog.next() {
                 self.next = event.sequence + 1;
-                return Some(Ok(event));
+                return Some(Ok((*event).clone()));
             }
             match self.live.recv().await {
                 Ok(event) => {
                     self.next = event.sequence + 1;
-                    return Some(Ok(event));
+                    return Some(Ok((*event).clone()));
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -352,6 +352,47 @@ mod tests {
     fn append_many(journal: &AcpEventJournal, count: usize) {
         for _ in 0..count {
             journal.append(None, None, AcpClientEvent::TurnStarted);
+        }
+    }
+
+    // Catches: a page cursor stalled by an oversized first event, or a gap
+    // between a full backlog and live delivery after journal handle sharing.
+    #[tokio::test]
+    async fn full_journal_page_advances_past_oversized_first_event() {
+        let journal = journal();
+        for _ in 0..1024 {
+            journal.append(
+                None,
+                None,
+                AcpClientEvent::PromptSent {
+                    text: "x".repeat(32 * 1024),
+                },
+            );
+        }
+        let start = std::time::Instant::now();
+        let page = journal.page(0, Some(1024), Some(1)).unwrap();
+        eprintln!("Full journal, one-event page: {:?}", start.elapsed());
+        assert_eq!(page.latest, 1024);
+        assert_eq!(page.next, 2);
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].sequence, 1);
+        assert_eq!(
+            journal.page(page.next, Some(1024), Some(1)).unwrap().next,
+            3
+        );
+
+        let mut stream = journal.subscribe(1024).unwrap();
+        journal.append(None, None, AcpClientEvent::TurnStarted);
+        for sequence in [1024, 1025] {
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), stream.recv())
+                    .await
+                    .expect("backlog and live delivery")
+                    .unwrap()
+                    .unwrap()
+                    .sequence,
+                sequence
+            );
         }
     }
 

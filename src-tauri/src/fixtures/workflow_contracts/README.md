@@ -49,3 +49,5 @@ subflow, bounded source-order aggregation and a typed condition using production
 publication/data functions. It does not execute HTTP, fetch multiple pages or
 run a subflow scheduler. Adapter pagination/authentication/rate limits and the
 integrated live path remain required in the implementing connector stories.
+
+`v2-active-pin.json` and `v2-exclusive-join.json` were deleted in 3284-513d because no test reads them; recover them from git history.

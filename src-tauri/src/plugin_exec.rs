@@ -94,26 +94,18 @@ async fn run_budgeted(
         .map_err(|error| format!("exec:cli slots closed: {error}"))?;
     // The command owns a process group (Unix) or job object (Windows), so
     // timeout and cancel stop its subprocesses too, not only the direct child.
-    let tree = crate::agent::ScreenProbeTree::prepare(&mut std_cmd)
+    let mut tree = crate::process_tree::ProcessTree::prepare(&mut std_cmd)
         .map_err(|e| format!("Failed to prepare \"{binary}\" process tree: {e}"))?;
     let mut cmd: tokio::process::Command = std_cmd.into();
     cmd.kill_on_drop(true);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to execute \"{binary}\": {e}"))?;
-    let mut tree_guard = ProcessTreeGuard {
-        tree: Some(tree),
-        pid: child.id().unwrap_or_default(),
-    };
-    tree_guard
-        .tree
-        .as_ref()
-        .expect("tree set above")
-        .assign_tokio(&child)
+    tree.assign_tokio(&child)
         .map_err(|e| format!("Failed to contain \"{binary}\": {e}"))?;
     let output = capture_cli_output(&mut child, binary, timeout).await?;
     // Finished normally: leave anything it deliberately detached alone.
-    tree_guard.disarm();
+    tree.detach();
     Ok(output)
 }
 
@@ -299,29 +291,6 @@ async fn plugin_exec_cli_inner(
         secrets,
     )
     .await
-}
-
-/// Stops the command's whole process tree when dropped, which covers timeout,
-/// output overflow and cancellation (the future being dropped).
-struct ProcessTreeGuard {
-    tree: Option<crate::agent::ScreenProbeTree>,
-    pid: u32,
-}
-
-impl ProcessTreeGuard {
-    fn disarm(&mut self) {
-        // Windows closes the job handle here, which also ends any descendant
-        // the finished command left behind; Unix leaves them running.
-        self.tree.take();
-    }
-}
-
-impl Drop for ProcessTreeGuard {
-    fn drop(&mut self) {
-        if let Some(tree) = self.tree.take() {
-            tree.terminate(self.pid);
-        }
-    }
 }
 
 /// Spawn a resolved binary in a validated working directory, bounded by the
@@ -1021,31 +990,42 @@ mod tests {
     // failing-command stderr stalls every other secret operation.
     #[test]
     fn large_mask_does_not_block_other_secret_operations() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
         let store = std::sync::Arc::new(store_with_secret("hunter2-secret-value"));
-        let started = std::sync::Arc::new(AtomicBool::new(false));
-        let big = "error: build failed with a long line of compiler output\n".repeat(20_000);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
         let worker = {
-            let (store, started) = (store.clone(), started.clone());
+            let store = store.clone();
             std::thread::spawn(move || {
-                started.store(true, Ordering::SeqCst);
-                store.mask(&big)
+                crate::secrets::Masker::on_next_mask_for_test(move || {
+                    entered_tx.send(()).expect("mask phase entered");
+                    release_rx
+                        .recv_timeout(Duration::from_secs(30))
+                        .expect("release first mask");
+                });
+                store.mask("first hunter2-secret-value")
             })
         };
-        while !started.load(Ordering::SeqCst) {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            !worker.is_finished(),
-            "fixture too small: the large mask finished before the probe"
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first mask reaches the masking phase");
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let masked = store.mask("token hunter2-secret-value");
+            finished_tx.send(masked).expect("second mask result");
+        });
+        // This is a hang bound, not a workload-speed oracle. The first mask
+        // cannot continue until the second operation has returned or timed out.
+        let result = finished_rx.recv_timeout(Duration::from_secs(10));
+        release_tx.send(()).expect("release first mask");
+        let first = worker.join().expect("first mask thread");
+        second.join().expect("second mask thread");
+        assert_eq!(first, "first [REDACTED]");
+        assert_eq!(
+            result.expect("second operation completes while the first mask is held"),
+            "token [REDACTED]"
         );
-        assert_eq!(store.mask("token hunter2-secret-value"), "token [REDACTED]");
-        assert!(
-            !worker.is_finished(),
-            "second secret operation only completed after the large mask finished"
-        );
-        worker.join().expect("mask thread");
     }
 
     // Catches: owner loses the actionable compiler/login error near the end of stderr.
@@ -1155,10 +1135,9 @@ mod tests {
         }
     }
 
-    // Catches: an owner indexing or build command held to the fixed 30 s deadline,
-    // or a cheap serial batch refused by a calls-per-minute quota.
+    // Catches: an owner indexing or build command held to the fixed 30 s deadline.
     #[tokio::test]
-    async fn plugin_raised_timeout_and_cheap_serial_burst_work() {
+    async fn plugin_raised_timeout_governs_the_child() {
         assert_eq!(exec_timeout(None), Ok(DEFAULT_EXEC_TIMEOUT));
         assert_eq!(DEFAULT_EXEC_TIMEOUT, Duration::from_secs(30));
         assert_eq!(
@@ -1179,8 +1158,13 @@ mod tests {
         .expect("the requested deadline was ignored")
         .expect_err("the sleeper must hit its deadline");
         assert!(error.contains("timed out after 0.2s"), "{error}");
+    }
 
-        for call in 0..150 {
+    // Catches: a cheap serial batch refused by a calls-per-minute quota. The removed
+    // quota was 60 a minute, so 61 calls cross its old boundary; more add no evidence.
+    #[tokio::test]
+    async fn cheap_serial_burst_past_the_old_quota_works() {
+        for call in 0..61 {
             let (status, _, _) = run_budgeted(
                 "budget-burst",
                 "shell",

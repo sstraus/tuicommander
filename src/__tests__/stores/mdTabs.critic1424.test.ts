@@ -2,8 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const KEY = "tui-commander-mcp-markdown-reload";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn().mockResolvedValue(undefined) }));
-
 describe("mdTabsStore MCP reload snapshot — critic 1424", () => {
 	let md: typeof import("../../stores/mdTabs").mdTabsStore;
 	let editor: typeof import("../../stores/editorTabs").editorTabsStore;

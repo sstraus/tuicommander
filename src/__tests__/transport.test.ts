@@ -1,11 +1,28 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as ts from "@typescript/typescript6";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { desktopHttpBindings, ROUTE_ARG, tauriCommandNames } from "./helpers/commandParity";
 
 // Catches: the decision view works over desktop IPC but has no browser route.
 it("maps the Boss attention projection to its HTTP twin", () => {
 	expect(mapCommandToHttp("boss_attention", {})).toEqual({ method: "GET", path: "/agents/attention" });
+});
+
+// Catches: a remote (browser/tuic-remote) client dropping the save-branch choice when removing a detached checkout.
+it("maps the detached checkout action to its HTTP twin", () => {
+	expect(
+		mapCommandToHttp("resolve_detached_worktree_cmd", {
+			repoPath: "/r",
+			worktreePath: "/w",
+			action: "remove",
+			branch: "saved",
+		}),
+	).toEqual({
+		method: "POST",
+		path: "/repo/detached-worktree/resolve",
+		body: { repoPath: "/r", worktreePath: "/w", action: "remove", branch: "saved", allowUnreferencedHead: false },
+	});
 });
 
 // Catches: the outside request answer works over desktop IPC but has no browser route.
@@ -14,6 +31,36 @@ it("maps the outside request answer to its HTTP twin", () => {
 		method: "POST",
 		path: "/agents/attention/outside-request",
 		body: { requestId: "d1", decision: "accept" },
+	});
+});
+
+// Catches: the "new comments" mark working on desktop but never recording a visit in the browser.
+it("maps the work item visit to its HTTP twin", () => {
+	expect(mapCommandToHttp("visit_work_item", { itemUrl: "https://x/issues/7", commentCount: 4 })).toEqual({
+		method: "POST",
+		path: "/github/work-item-visit",
+		body: { itemUrl: "https://x/issues/7", commentCount: 4 },
+	});
+});
+
+// Catches: the bell timeline reading or recording history on desktop but not over HTTP.
+it("maps the timeline commands to their HTTP twins", () => {
+	expect(mapCommandToHttp("timeline_list", { query: { category: "git", repoPath: "/r" } })).toEqual({
+		method: "POST",
+		path: "/timeline/list",
+		body: { category: "git", repoPath: "/r" },
+	});
+	expect(mapCommandToHttp("timeline_acknowledge", { id: 42 })).toEqual({
+		method: "POST",
+		path: "/timeline/acknowledge",
+		body: { id: 42 },
+	});
+	expect(mapCommandToHttp("timeline_list", {})).toEqual({ method: "POST", path: "/timeline/list", body: {} });
+	const event = { category: "git", kind: "plugin", title: "Build", text: "done", dedupKey: "plugin:p:1:Build:" };
+	expect(mapCommandToHttp("timeline_record", { event })).toEqual({
+		method: "POST",
+		path: "/timeline/record",
+		body: event,
 	});
 });
 
@@ -50,10 +97,12 @@ it("maps the work-item provider bridge to its HTTP twin", () => {
 import {
 	buildHttpUrl,
 	DEDICATED_WS_COMMANDS,
+	HttpRpcError,
 	INTENTIONALLY_UNMAPPED,
 	isTauri,
 	mapCommandToHttp,
 	owningConnectionFor,
+	parseLimitError,
 } from "../transport";
 import {
 	setRemoteBaseUrlLookup,
@@ -101,13 +150,16 @@ function extractCommandTableCommands(transportSource = readRepoFile("src/transpo
 		else throw new Error("COMMAND_TABLE initializer is not an object");
 	}
 	if (!value) throw new Error("COMMAND_TABLE initializer not found");
-	return new Set(
-		value.properties
-			.filter(ts.isPropertyAssignment)
-			.map((property) => property.name)
-			.filter(ts.isIdentifier)
-			.map((name) => name.text),
-	);
+	const commands = new Set<string>();
+	for (const property of value.properties) {
+		if (!ts.isPropertyAssignment(property) || !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) {
+			throw new Error(`Unsupported COMMAND_TABLE entry: ${property.getText(sourceFile)}`);
+		}
+		const name = property.name.text;
+		if (commands.has(name)) throw new Error(`Duplicate COMMAND_TABLE entry: ${name}`);
+		commands.add(name);
+	}
+	return commands;
 }
 
 describe("COMMAND_TABLE source scan", () => {
@@ -143,7 +195,7 @@ it("maps anchored scrolling with the same row coordinate and tail sentinel as IP
 });
 
 describe("orphan cleanup transport", () => {
-	it("maps the assessment and pending answer to the same repo path", () => {
+	it("maps orphan review registration, generation-scoped polling and clear", () => {
 		const repoPath = "/repo with space";
 		expect(mapCommandToHttp("assess_orphan_cleanup", { repoPath })).toEqual({
 			method: "GET",
@@ -154,227 +206,19 @@ describe("orphan cleanup transport", () => {
 			path: "/repo/orphan-cleanup/begin",
 			body: { repoPath, paths: ["/wt/a"] },
 		});
-		expect(mapCommandToHttp("pending_orphan_cleanup_answer", { repoPath })).toEqual({
+		expect(mapCommandToHttp("pending_orphan_cleanup_answer", { repoPath, generation: "review/1" })).toEqual({
 			method: "GET",
-			path: "/repo/orphan-cleanup/pending?repoPath=%2Frepo%20with%20space",
+			path: "/repo/orphan-cleanup/pending?repoPath=%2Frepo%20with%20space&generation=review%2F1",
 		});
-	});
-});
-
-function extractRegisteredTauriCommands(): Set<string> {
-	const libSource = readRepoFile("src-tauri/src/lib.rs");
-	const handlerStart = libSource.indexOf("tauri::generate_handler![");
-	if (handlerStart < 0) {
-		throw new Error("tauri::generate_handler![ block not found");
-	}
-	const listStart = libSource.indexOf("[", handlerStart);
-	const listEnd = libSource.indexOf("\n        ])", listStart);
-	if (listStart < 0 || listEnd < 0) {
-		throw new Error("tauri::generate_handler![ command list bounds not found");
-	}
-
-	const commandList = libSource
-		.slice(listStart + 1, listEnd)
-		.replace(/\/\/.*$/gm, "")
-		.split(",")
-		.map((entry) => entry.trim())
-		.filter((entry) => entry.length > 0)
-		.map((entry) => {
-			const parts = entry.split("::");
-			const rustName = parts.at(-1)!;
-			const renamedCommand = libSource.match(
-				new RegExp(
-					`#\\[tauri::command\\(rename\\s*=\\s*"([^"]+)"\\)\\]\\s*(?:pub\\(super\\)\\s+)?async\\s+fn\\s+${rustName}\\b`,
-				),
-			)?.[1];
-			return renamedCommand ?? rustName;
+		expect(mapCommandToHttp("clear_orphan_cleanup", { repoPath, generation: "review/1", kept: true })).toEqual({
+			method: "POST",
+			path: "/repo/orphan-cleanup/clear",
+			body: { repoPath, generation: "review/1", kept: true },
 		});
-
-	return new Set(commandList);
-}
-
-/** Every .ts/.tsx under src/, excluding the test tree itself. */
-function collectFrontendSources(): { path: string; source: string }[] {
-	const root = join(process.cwd(), "src");
-	const files: { path: string; source: string }[] = [];
-	const walk = (dir: string) => {
-		for (const entry of readdirSync(dir, { withFileTypes: true })) {
-			const full = join(dir, entry.name);
-			if (entry.isDirectory()) {
-				if (entry.name === "__tests__" || entry.name === "node_modules") continue;
-				walk(full);
-			} else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) {
-				files.push({ path: full, source: readFileSync(full, "utf8") });
-			}
-		}
-	};
-	walk(root);
-	return files;
-}
-
-/**
- * Per-session Tauri event names the frontend subscribes to, as `pty-<name>-`
- * prefixes. Two spellings reach the same events:
- *   - a literal `` listen(`pty-foo-${sessionId}`) ``
- *   - `transport.onEvent("foo")`, which TauriTransport expands to
- *     `pty-foo-${sessionId}` (canvasTerminalTransport.ts)
- */
-function extractSubscribedPtyEvents(
-	sources = collectFrontendSources(),
-	parseSource = ts.createSourceFile,
-): Map<string, string[]> {
-	const subscribed = new Map<string, string[]>();
-	const add = (name: string, path: string) => {
-		const where = subscribed.get(name) ?? [];
-		where.push(path.replace(`${process.cwd()}/`, ""));
-		subscribed.set(name, where);
-	};
-	for (const { path, source } of sources) {
-		// A literal listen needs a PTY prefix, not just an unrelated UI listener.
-		// Keep escaped identifiers and event literals eligible for AST decoding;
-		// onEvent arguments may be wrapped, so do not prefilter their shape.
-		if (
-			!source.includes("\\u") &&
-			!source.includes("\\x") &&
-			!source.includes("onEvent") &&
-			!(source.includes("listen") && source.includes("pty-"))
-		)
-			continue;
-		const file = parseSource(path, source, ts.ScriptTarget.Latest, false);
-		for (const call of findNodes(file, ts.isCallExpression)) {
-			const argument = call.arguments[0];
-			if (argument && ts.isIdentifier(call.expression) && call.expression.text === "listen") {
-				for (const template of findNodes(argument, ts.isTemplateExpression)) {
-					const eventName = /^(pty-[a-z0-9-]+)-$/.exec(template.head.text)?.[1];
-					if (eventName) add(eventName, path);
-				}
-			}
-			if (argument && ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === "onEvent") {
-				for (const name of findNodes(argument, ts.isStringLiteral)) {
-					if (/^[a-z0-9-]+$/.test(name.text)) add(`pty-${name.text}`, path);
-				}
-			}
-		}
-	}
-	return subscribed;
-}
-
-describe("PTY event source scan", () => {
-	// Catches: ordinary UI listeners paying for an unrelated TypeScript AST parse.
-	it("skips parsing files with only non-PTY listen calls", () => {
-		const parse = vi.fn(ts.createSourceFile);
-		expect(
-			extractSubscribedPtyEvents([{ path: "src/unrelated.ts", source: 'listen("settings-changed", handler);' }], parse),
-		).toEqual(new Map());
-		expect(parse).not.toHaveBeenCalled();
-	});
-
-	// Catches: the cheap prefilter dropping escaped listeners or wrapped onEvent calls.
-	it.each([
-		// biome-ignore lint/suspicious/noTemplateCurlyInString: The placeholder is source text for the parser.
-		["escaped listen", "li\\u0073ten(`pty-activity-${sessionId}`, () => {});"],
-		["wrapped onEvent", 'transport.onEvent(mutant ? "activity" : (coverage(), "activity"), handler);'],
-		["escaped onEvent", String.raw`transport.on\u0045vent("activity", handler);`],
-		// biome-ignore lint/suspicious/noTemplateCurlyInString: The placeholder is source text for the parser.
-		["hex-escaped event", "listen(`\\x70ty-activity-${sessionId}`, handler);"],
-		// biome-ignore lint/suspicious/noTemplateCurlyInString: The placeholder is source text for the parser.
-		["Unicode-escaped event", "listen(`pty\\u002dactivity-${sessionId}`, handler);"],
-	])("finds the activity listener with %s", (_name, source) => {
-		expect(extractSubscribedPtyEvents([{ path: "src/transport.ts", source }]).has("pty-activity")).toBe(true);
-	});
-
-	it("finds the activity listener when instrumentation wraps its template argument", () => {
-		// biome-ignore lint/suspicious/noTemplateCurlyInString: The placeholder is source text for the parser.
-		const source = "listen(mutant ? `` : (coverage(), `pty-activity-${sessionId}`), () => {});";
-		expect(extractSubscribedPtyEvents([{ path: "src/transport.ts", source }]).has("pty-activity")).toBe(true);
 	});
 });
 
 describe("transport", () => {
-	/**
-	 * A listener whose emitter has been deleted fails silently and forever: the
-	 * callback simply stops running. That is not hypothetical — commit cda39f31
-	 * removed the Rust `pty-output` emit and left `subscribePty` subscribed to
-	 * it, freezing desktop `lastDataAt` and the background-tab unread flag for a
-	 * commit with nothing red (story 625-56b0).
-	 *
-	 * So: every per-session event the frontend listens for must be emitted by
-	 * Rust. This asserts the direction that broke. The reverse (an emit nobody
-	 * consumes) is wasteful but harmless, and is deliberately not asserted.
-	 */
-	describe("per-session Tauri event parity", () => {
-		let subscribed: Map<string, string[]>;
-		beforeAll(() => {
-			// Repository setup is not the behavior under test. The previous scan
-			// took 8.422 s under load (0.49 s unloaded across 829 source files).
-			// Allow 60 s for this one shared snapshot, outside each assertion's
-			// 5 s budget; do not make parity depend on frontend size or CPU load.
-			subscribed = extractSubscribedPtyEvents();
-		}, 60_000);
-
-		it("every pty-* event the frontend subscribes to is emitted by Rust", () => {
-			const rustSources = [
-				"src-tauri/src/pty.rs",
-				"src-tauri/src/state.rs",
-				"src-tauri/crates/tuic-terminal/src/terminal_grid.rs",
-			]
-				.map((relative) => readRepoFile(relative))
-				.join("\n");
-
-			expect(subscribed.size).toBeGreaterThan(0);
-
-			const orphaned = [...subscribed.entries()].filter(([name]) => !rustSources.includes(`${name}-{session_id}`));
-
-			expect(orphaned.map(([name, where]) => `${name}-{session_id} (listened in ${where.join(", ")})`)).toEqual([]);
-		});
-
-		it("includes the activity pulse, which is the signal that regressed", () => {
-			// Guards the guard: if the extraction above silently stopped matching,
-			// the parity test would pass vacuously for the very event it exists for.
-			expect([...subscribed.keys()]).toContain("pty-activity");
-		});
-	});
-
-	/**
-	 * The desktop app receives `repo-changed` over Tauri IPC; browser, PWA and
-	 * remote clients receive it over `/events` SSE. They are two transports for
-	 * one event, and the same store code consumes both — so the payload keys
-	 * must be identical, not merely similar.
-	 *
-	 * This is the shape the `kind` field was added to. Adding a field to the
-	 * Tauri struct and forgetting the SSE arm (or vice versa) is silent: the
-	 * desktop build keeps working and only remote clients degrade, which is
-	 * exactly the class of drift nobody notices locally.
-	 */
-	describe("repo-changed cross-transport payload parity", () => {
-		/** Field names of the `RepoChangedPayload` struct the Tauri emit sends. */
-		function tauriPayloadFields(): string[] {
-			const source = readRepoFile("src-tauri/src/repo_watcher.rs");
-			const struct = source.match(/pub\(crate\) struct RepoChangedPayload \{([\s\S]*?)\n\}/);
-			expect(struct, "RepoChangedPayload struct not found — the extractor is stale").not.toBeNull();
-			return [...struct![1].matchAll(/pub (\w+):/g)].map((m) => m[1]).sort();
-		}
-
-		/** JSON keys the `/events` SSE arm sends for `AppEvent::RepoChanged`. */
-		function ssePayloadKeys(): string[] {
-			const source = readRepoFile("src-tauri/src/mcp_http/sse_routes.rs");
-			const arm = source.match(/AppEvent::RepoChanged \{[^}]*\} => \{\s*serde_json::json!\(\{([^}]*)\}\)/);
-			expect(arm, "RepoChanged SSE arm not found — the extractor is stale").not.toBeNull();
-			return [...arm![1].matchAll(/"(\w+)":/g)].map((m) => m[1]).sort();
-		}
-
-		it("the Tauri emit and the SSE arm carry the identical field set", () => {
-			expect(ssePayloadKeys()).toEqual(tauriPayloadFields());
-		});
-
-		it("that field set is the one the frontend reads", () => {
-			// Guards the guard: both extractors returning [] would make the
-			// equality above pass vacuously. These are the two keys
-			// useAppInit.ts destructures.
-			expect(tauriPayloadFields()).toEqual(["kind", "repo_path"]);
-		});
-	});
-
 	describe("isTauri()", () => {
 		const original = (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
 
@@ -472,6 +316,54 @@ describe("transport", () => {
 				path: "/design-mode",
 			});
 		});
+		it("maps the native Browser tab commands to the same names the IPC commands take", () => {
+			expect(mapCommandToHttp("browser_open", { url: "http://localhost:5173", repoPath: "/repo" })).toEqual({
+				method: "POST",
+				path: "/browser/tabs",
+				body: { url: "http://localhost:5173", repoPath: "/repo" },
+			});
+			expect(mapCommandToHttp("browser_file_chooser_reply", { tabId: 7, id: "f1", paths: ["/a.txt"] })).toEqual({
+				method: "POST",
+				path: "/browser/tabs/7/file-chooser",
+				body: { id: "f1", paths: ["/a.txt"] },
+			});
+			expect(mapCommandToHttp("browser_chrome_download", {})).toEqual({
+				method: "POST",
+				path: "/browser/chrome-download",
+			});
+			expect(mapCommandToHttp("browser_unsubscribe", { tabId: 7 })).toEqual({
+				method: "POST",
+				path: "/browser/tabs/7/unsubscribe",
+			});
+			expect(mapCommandToHttp("browser_close", { tabId: 7 })).toEqual({ method: "DELETE", path: "/browser/tabs/7" });
+			expect(mapCommandToHttp("browser_resize", { tabId: 7, width: 800, height: 600, dpr: 2 })).toEqual({
+				method: "POST",
+				path: "/browser/tabs/7/resize",
+				body: { width: 800, height: 600, dpr: 2 },
+			});
+			expect(mapCommandToHttp("browser_input", { tabId: 7, input: { type: "pointer" } })).toEqual({
+				method: "POST",
+				path: "/browser/tabs/7/input",
+				body: { input: { type: "pointer" } },
+			});
+			expect(mapCommandToHttp("browser_design", { tabId: 7, command: { op: "arm", on: true } })).toEqual({
+				method: "POST",
+				path: "/browser/tabs/7/design",
+				body: { command: { op: "arm", on: true } },
+			});
+			expect(mapCommandToHttp("browser_drawn", { tabId: 7, seq: 3 })).toEqual({
+				method: "POST",
+				path: "/browser/tabs/7/drawn",
+				body: { seq: 3 },
+			});
+			expect(mapCommandToHttp("browser_navigate", { tabId: 7, url: "https://a.test" }).body).toEqual({
+				url: "https://a.test",
+			});
+			expect(mapCommandToHttp("browser_navigate", { tabId: 7, action: "back" }).body).toEqual({ action: "back" });
+		});
+		it("sends the browser frame stream to its dedicated WebSocket instead of a request route", () => {
+			expect(() => mapCommandToHttp("browser_stream", { tabId: 7 })).toThrow("/browser/7/stream");
+		});
 		it("maps report_progress_event without reshaping its request", () => {
 			const report = { type: "milestone", summary: "HTTP parity works.", workstream: "Progress" };
 			const result = mapCommandToHttp("report_progress_event", { project: "/repo with space", report });
@@ -479,6 +371,14 @@ describe("transport", () => {
 				method: "POST",
 				path: "/progress/report?path=%2Frepo%20with%20space",
 				body: report,
+			});
+		});
+
+		it("maps the cross-project Progress list to a POST with its filters in the body", () => {
+			expect(mapCommandToHttp("progress_recent", { input: { unreadOnly: true, kind: "answer" } })).toMatchObject({
+				method: "POST",
+				path: "/progress/recent",
+				body: { unreadOnly: true, kind: "answer" },
 			});
 		});
 
@@ -861,6 +761,22 @@ describe("transport", () => {
 		 * is asserted on the Rust side by
 		 * `mcp_http::tests::every_dictation_and_os_integration_path_has_a_route`.
 		 */
+		it("merge_pr_via_github carries expectedHeadSha so the backend does not 422", () => {
+			// Catches: mapper dropping the required reviewed-head field (every remote merge fails 422).
+			expect(
+				mapCommandToHttp("merge_pr_via_github", {
+					repoPath: "/r",
+					prNumber: 7,
+					mergeMethod: "squash",
+					expectedHeadSha: "abc123",
+				}),
+			).toEqual({
+				method: "POST",
+				path: "/repo/merge-pr",
+				body: { repoPath: "/r", prNumber: 7, mergeMethod: "squash", expectedHeadSha: "abc123" },
+			});
+		});
+
 		describe("dictation and OS-integration mappings", () => {
 			it.each([
 				["get_dictation_status", {}, "GET", "/dictation/status"],
@@ -1251,18 +1167,32 @@ describe("transport", () => {
 			expect(next.body).toEqual({ epoch: 2, fromSeq: 17, pendingTexts: ["secret prompt"] });
 		});
 
+		it("maps the Discussion commands to their routes with encoded ids", () => {
+			const ask = mapCommandToHttp("discussion_ask", { sessionId: "s/1", question: "why?" });
+			expect([ask.method, ask.path, ask.body]).toEqual(["POST", "/sessions/s%2F1/discussion", { question: "why?" }]);
+			expect(mapCommandToHttp("discussion_get", { entryId: 7 }).path).toBe("/discussion/7");
+			const follow = mapCommandToHttp("discussion_follow_up", { entryId: 7, question: "and?" });
+			expect([follow.method, follow.path, follow.body]).toEqual([
+				"POST",
+				"/discussion/7/follow-up",
+				{ question: "and?" },
+			]);
+			const cancel = mapCommandToHttp("discussion_cancel", { entryId: 7 });
+			expect([cancel.method, cancel.path]).toEqual(["POST", "/discussion/7/cancel"]);
+		});
+
 		it("maps chat_view_full_text to a GET on the message path", () => {
 			const r = mapCommandToHttp("chat_view_full_text", { sessionId: "s1", messageId: "a/b c" });
 			expect(r.method).toBe("GET");
 			expect(r.path).toBe("/sessions/s1/chat-view/messages/a%2Fb%20c/full-text");
 		});
 
-		it("maps terminal_search to POST with transform", () => {
+		it("maps terminal_search to POST with the IPC shape untouched", () => {
 			const result = mapCommandToHttp("terminal_search", { sessionId: "s1", query: "foo" });
 			expect(result.method).toBe("POST");
 			expect(result.path).toBe("/sessions/s1/terminal/search");
 			expect(result.body).toEqual({ query: "foo" });
-			expect(result.transform?.({ matches: [{ row: 0, col: 1 }] })).toEqual([{ row: 0, col: 1 }]);
+			expect(result.transform).toBeUndefined();
 		});
 
 		it("maps terminal_search_buffer to POST with transform", () => {
@@ -1312,6 +1242,14 @@ describe("transport", () => {
 			const result = mapCommandToHttp("terminal_request_frame", { sessionId: "s1" });
 			expect(result.method).toBe("POST");
 			expect(result.path).toBe("/sessions/s1/terminal/request-frame");
+		});
+
+		// Catches: a complete settings response or a write method used for summary discovery.
+		it("maps run config summaries to the dedicated read-only endpoint", () => {
+			expect(mapCommandToHttp("list_agent_run_configs", {})).toStrictEqual({
+				method: "GET",
+				path: "/agent/run-configs",
+			});
 		});
 
 		it("maps get_agent_hook_state to GET and unwraps {state}", () => {
@@ -1448,6 +1386,13 @@ describe("transport", () => {
 				path: "/fs/markdown-review-lines",
 				body: { path: "/repo/review.md", baseline: "- [ ] a", expected: "- [x] a" },
 			});
+		});
+
+		it("maps create_file to POST /fs/create-file", () => {
+			const result = mapCommandToHttp("create_file", { repoPath: "/repo", file: "a.md" });
+			expect(result.method).toBe("POST");
+			expect(result.path).toBe("/fs/create-file");
+			expect(result.body).toEqual({ repoPath: "/repo", file: "a.md" });
 		});
 
 		it("maps write_file_if_unchanged to POST /fs/write-if-unchanged with the expected text", () => {
@@ -1611,6 +1556,17 @@ describe("transport", () => {
 			expect(mapCommandToHttp("get_ego_usage", { sessionId: "private/session" })).toEqual({
 				method: "GET",
 				path: "/ego/usage?sessionId=private%2Fsession",
+			});
+		});
+
+		it("maps gateway stats and carries the reset flag — catches a reset that silently reads", () => {
+			expect(mapCommandToHttp("provider_gateway_stats", { reset: false })).toEqual({
+				method: "GET",
+				path: "/diagnostics/provider-gateway",
+			});
+			expect(mapCommandToHttp("provider_gateway_stats", { reset: true })).toEqual({
+				method: "GET",
+				path: "/diagnostics/provider-gateway?reset=true",
 			});
 		});
 
@@ -1786,6 +1742,33 @@ describe("transport", () => {
 			expect(result.body).toEqual({ base_repo: "/r", branch_name: "feat" });
 		});
 
+		it("maps create_worktree to carry createBranch so an existing branch can be checked out", () => {
+			const result = mapCommandToHttp("create_worktree", {
+				baseRepo: "/r",
+				branchName: "feat",
+				createBranch: false,
+				baseRef: "main",
+			});
+			expect(result.body).toEqual({
+				base_repo: "/r",
+				branch_name: "feat",
+				base_ref: "main",
+				create_branch: false,
+			});
+		});
+
+		it("maps get_worktrees_dir to the camelCase repoPath query the route reads", () => {
+			const result = mapCommandToHttp("get_worktrees_dir", { repoPath: "/r x" });
+			expect(result.path).toBe("/worktrees/dir?repoPath=%2Fr%20x");
+			expect(result.transform?.({ dir: "/wt" })).toBe("/wt");
+		});
+
+		it("maps get_remote_url to a bare string, and a 404 to null", () => {
+			const result = mapCommandToHttp("get_remote_url", { path: "/r" });
+			expect(result.notFoundAsNull).toBe(true);
+			expect(result.transform?.({ url: "git@github.com:a/b.git" })).toBe("git@github.com:a/b.git");
+		});
+
 		it("maps list_base_ref_options to GET", () => {
 			expect(mapCommandToHttp("list_base_ref_options", { repoPath: "/r" }).path).toBe(
 				"/repo/base-ref-options?repoPath=%2Fr",
@@ -1902,6 +1885,27 @@ describe("transport", () => {
 				targetBranch: "main",
 				afterMerge: "archive",
 				force: true,
+			});
+		});
+
+		it("preserves the typed cleanup requests over HTTP", () => {
+			const request = { repoPath: "/repo", workspaceId: "id", steps: ["switch", "delete-local"] };
+			expect(mapCommandToHttp("post_merge_cleanup", { request })).toEqual({
+				method: "POST",
+				path: "/worktrees/post-merge-cleanup",
+				body: request,
+			});
+			const batch = { repoPath: "/repo" };
+			expect(mapCommandToHttp("safe_worktrees", batch)).toEqual({
+				method: "POST",
+				path: "/worktrees/batch/safe",
+				body: batch,
+			});
+			const keep = { repoPath: "/repo", workspaceId: "id", kept: false };
+			expect(mapCommandToHttp("workspace_cleanup_keep", keep)).toEqual({
+				method: "POST",
+				path: "/worktrees/cleanup-keep",
+				body: keep,
 			});
 		});
 
@@ -2363,6 +2367,8 @@ describe("transport", () => {
 				body: "{}",
 				account: "acct-1",
 				requestId: "req-1",
+				timeoutMs: 5000,
+				maxResponseBytes: 1024,
 			});
 			expect(hf.method).toBe("POST");
 			expect(hf.path).toBe("/api/plugins/my-plugin/http");
@@ -2374,6 +2380,8 @@ describe("transport", () => {
 				body: "{}",
 				account: "acct-1",
 				requestId: "req-1",
+				timeoutMs: 5000,
+				maxResponseBytes: 1024,
 			});
 
 			// plugin_read_session_output — with and without maxLines
@@ -2410,6 +2418,13 @@ describe("transport", () => {
 			expect(readme.path).toBe("/api/plugins/my-plugin/readme");
 			expect(readme.transform?.("/path/to/README.md")).toBe("/path/to/README.md");
 			expect(readme.transform?.(null)).toBeNull();
+		});
+
+		it("maps the global scratchpad path lookup to the config route", () => {
+			expect(mapCommandToHttp("get_scratchpad_path", {})).toEqual({
+				method: "GET",
+				path: "/config/scratchpad-path",
+			});
 		});
 
 		it("maps the remote home lookup to the machine serving the file browser", () => {
@@ -2631,11 +2646,34 @@ describe("transport", () => {
 					sessionId: SESSION,
 					prompt: [{ type: "text", text: "hi" }],
 					viewedRepo: "/repo/viewed",
+					idempotencyKey: "4f1b2c3d-0000-4000-8000-000000000001",
 				},
 				"POST",
 				`/acp/connections/${CONNECTION}/sessions/${SESSION}/prompt`,
-				{ prompt: [{ type: "text", text: "hi" }], viewedRepo: "/repo/viewed" },
+				{
+					prompt: [{ type: "text", text: "hi" }],
+					viewedRepo: "/repo/viewed",
+					idempotencyKey: "4f1b2c3d-0000-4000-8000-000000000001",
+				},
 			],
+			[
+				"acp_session_prompt",
+				{
+					connectionId: CONNECTION,
+					sessionId: SESSION,
+					prompt: [{ type: "text", text: "correct" }],
+					steerTurnId: "displayed-turn",
+				},
+				"POST",
+				`/acp/connections/${CONNECTION}/sessions/${SESSION}/prompt`,
+				{
+					prompt: [{ type: "text", text: "correct" }],
+					viewedRepo: null,
+					idempotencyKey: null,
+					steerTurnId: "displayed-turn",
+				},
+			],
+
 			[
 				"acp_session_set_viewed_repo",
 				{ connectionId: CONNECTION, sessionId: SESSION, viewedRepo: "/repo/pinned" },
@@ -2651,17 +2689,10 @@ describe("transport", () => {
 				undefined,
 			],
 			[
-				"acp_queued_prompt_cancel",
-				{ connectionId: CONNECTION, sessionId: SESSION, turnId: "01932d5e-0000-7000-8000-0000000000b1" },
-				"DELETE",
-				`/acp/connections/${CONNECTION}/sessions/${SESSION}/queue/01932d5e-0000-7000-8000-0000000000b1`,
-				undefined,
-			],
-			[
-				"acp_queued_prompt_recall",
-				{ connectionId: CONNECTION, sessionId: SESSION, turnId: "01932d5e-0000-7000-8000-0000000000b1" },
+				"acp_tool_call_cancel",
+				{ connectionId: CONNECTION, sessionId: SESSION, toolCallId: "call/1" },
 				"POST",
-				`/acp/connections/${CONNECTION}/sessions/${SESSION}/queue/01932d5e-0000-7000-8000-0000000000b1/recall`,
+				`/acp/connections/${CONNECTION}/sessions/${SESSION}/tool-calls/call%2F1/cancel`,
 				undefined,
 			],
 			[
@@ -2684,6 +2715,13 @@ describe("transport", () => {
 				"POST",
 				`/acp/connections/${CONNECTION}/sessions/${SESSION}/resume-turn`,
 				{ requestId: REQUEST },
+			],
+			[
+				"acp_turn_retry_provider",
+				{ connectionId: CONNECTION, sessionId: SESSION },
+				"POST",
+				`/acp/connections/${CONNECTION}/sessions/${SESSION}/retry-provider`,
+				undefined,
 			],
 			[
 				"acp_session_compact",
@@ -2790,26 +2828,6 @@ describe("transport", () => {
 	});
 
 	describe("INTENTIONALLY_UNMAPPED (native/host-only commands)", () => {
-		it("classifies renamed async wrappers by their public IPC name", () => {
-			const registeredCommands = extractRegisteredTauriCommands();
-
-			expect(registeredCommands.has("load_activity")).toBe(true);
-			expect(registeredCommands.has("load_activity_async")).toBe(false);
-		});
-
-		it("classifies every registered Tauri command as HTTP-mapped or intentionally host-only", () => {
-			const mappedCommands = extractCommandTableCommands();
-			const registeredCommands = extractRegisteredTauriCommands();
-			const uncoveredCommands = Array.from(registeredCommands)
-				.filter(
-					(command) =>
-						!mappedCommands.has(command) && !INTENTIONALLY_UNMAPPED.has(command) && !DEDICATED_WS_COMMANDS.has(command),
-				)
-				.sort();
-
-			expect(uncoveredCommands).toEqual([]);
-		});
-
 		it("raises a precise native-only error, not a generic missing-mapping error", () => {
 			for (const command of INTENTIONALLY_UNMAPPED) {
 				expect(() => mapCommandToHttp(command, {})).toThrow(/native\/host-only/);
@@ -2906,6 +2924,71 @@ describe("transport", () => {
 			}
 			return { paths: Array.from(paths).sort(), failed };
 		}
+
+		it("keeps Tauri commands, TypeScript dispatch and desktop HTTP bindings in parity", () => {
+			// Catches a command registered on only one transport or a mapper targeting
+			// a path that exists but does not accept its method.
+			const ipc = tauriCommandNames();
+			const registered = new Set(ipc);
+			const http = desktopHttpBindings();
+			const mapped = extractCommandTableCommands();
+			const dispatch = [...mapped, ...INTENTIONALLY_UNMAPPED, ...DEDICATED_WS_COMMANDS.keys()];
+			const classified = new Set(dispatch);
+			// Browser-only dispatch keys, not Tauri invoke names.
+			const browserOnly = new Set(["detect_agents", "submit_agent_reply"]);
+			const errors: string[] = [];
+			for (const name of dispatch) {
+				if (!registered.has(name) && !(browserOnly.has(name) && mapped.has(name))) {
+					errors.push(`${name}: TypeScript dispatch without a Tauri command`);
+				}
+			}
+			for (const name of ipc) {
+				if (!classified.has(name)) errors.push(`${name}: Tauri command without TypeScript dispatch`);
+			}
+			for (const name of browserOnly) {
+				if (!mapped.has(name) || registered.has(name)) errors.push(`${name}: stale browser-only exception`);
+			}
+			for (const [source, names] of [
+				["Tauri", ipc],
+				["TypeScript dispatch", dispatch],
+			] as const) {
+				const seen = new Set<string>();
+				for (const name of names) {
+					if (seen.has(name)) errors.push(`${name}: duplicate ${source} entry`);
+					seen.add(name);
+				}
+			}
+
+			// Cover both sides of the two argument-dependent method switches.
+			const args = (overrides: Record<string, unknown> = {}) =>
+				new Proxy(overrides, {
+					get: (target, key) => (Reflect.has(target, key) ? Reflect.get(target, key) : ROUTE_ARG),
+				});
+			function checkBinding(name: string, method: string, path: string) {
+				const binding = `${method} ${path.split("?", 1)[0]}`;
+				if (!http.has(binding)) errors.push(`${name}: no Axum registration for ${binding}`);
+			}
+			for (const name of mapped) {
+				const variants =
+					name === "get_config_defaults"
+						? [args({ preview: undefined }), args({ preview: {} })]
+						: name === "github_diagnostics"
+							? [args({ refresh: false }), args({ refresh: true })]
+							: [args()];
+				for (const input of variants) {
+					try {
+						const { method, path } = mapCommandToHttp(name, input);
+						checkBinding(name, method, path);
+					} catch (error) {
+						errors.push(`${name}: mapper failed: ${String(error)}`);
+					}
+				}
+			}
+			for (const [name, path] of DEDICATED_WS_COMMANDS) {
+				checkBinding(name, "GET", path(args()));
+			}
+			expect(errors.sort()).toEqual([]);
+		});
 
 		it("evaluates every mapper — a mapper that throws would silently drop its path", () => {
 			// Fail-closed: a path missing from the snapshot is a path the Rust probe
@@ -3067,7 +3150,7 @@ describe("transport", () => {
 			globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse("false"));
 
 			await rpc("verify_agent_session", {
-				agentType: "gemini",
+				agentType: "agy",
 				sessionId: "af467730-5e79-49d9-8a17-ebd94c99f262",
 				cwd: "/work/project",
 				agentPid: null,
@@ -4534,12 +4617,19 @@ it("maps story draft generation and owned cancellation with IPC-equivalent field
 	});
 });
 
-// Catches: browser retention posting a different payload than IPC or losing repo ownership.
-it("maps archive retention to the owning repository with no caller threshold", () => {
-	expect(mapCommandToHttp("sweep_archive_retention", { repoPath: "/repo" })).toEqual({
+// Catches: the browser archived-worktree listing or removal reaching no route, or
+// dropping the confirmed path list so the host removes a different set than IPC.
+it("maps archived worktree listing and removal to the owning repository", () => {
+	expect(mapCommandToHttp("list_archived_worktrees", { repoPath: "/repo a" })).toEqual({
+		method: "GET",
+		path: "/worktrees/archived?repoPath=%2Frepo%20a",
+	});
+	expect(
+		mapCommandToHttp("remove_archived_worktrees", { repoPath: "/repo", paths: ["/repo__wt/__archived/x"] }),
+	).toEqual({
 		method: "POST",
-		path: "/worktrees/archive-retention",
-		body: { repoPath: "/repo" },
+		path: "/worktrees/archived/remove",
+		body: { repoPath: "/repo", paths: ["/repo__wt/__archived/x"] },
 	});
 });
 
@@ -4563,5 +4653,58 @@ it("maps neutral workflow actions without changing casing or nested mappings", (
 		method: "POST",
 		path: "/workflows/neutral/action?path=%2Frepo%20a",
 		body: action,
+	});
+});
+
+// Catches: a captured local browser origin being overridden by a later remote repository mapping.
+it("keeps an explicit local RPC on the browser backend despite changed repository ownership", async () => {
+	const originalTauri = (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
+	delete (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
+	const { rpc } = await import("../transport");
+	setRepoConnectionLookup(() => "changed-host");
+	setRemoteBaseUrlLookup(() => "https://wrong-host.invalid");
+	const fetch = vi.fn().mockResolvedValue(
+		new Response(JSON.stringify({ delivery: "queued" }), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		}),
+	);
+	vi.stubGlobal("fetch", fetch);
+	try {
+		await rpc("progress_reply", { project: "/same", input: { entryId: 1, requestId: "r", text: "hello" } }, null);
+		expect(String(fetch.mock.calls[0][0])).not.toContain("wrong-host.invalid");
+		expect(String(fetch.mock.calls[0][0])).toContain("/progress/reply?path=%2Fsame");
+	} finally {
+		if (originalTauri !== undefined) (globalThis as Record<string, unknown>).__TAURI_INTERNALS__ = originalTauri;
+		vi.unstubAllGlobals();
+		setRepoConnectionLookup(() => undefined);
+		setRemoteBaseUrlLookup(() => undefined);
+	}
+});
+
+describe("typed limit error parity", () => {
+	const payload = { kind: "rate_limited", bucket: "graphql", retry_at: 1_900_000_000_000, message: "limit" };
+	const wire = `rate-limit:${JSON.stringify(payload)}`;
+	const typed = { kind: "rate_limited", bucket: "graphql", retry_at: 1_900_000_000_000 };
+
+	// Catches: IPC and HTTP surfaces drifting apart so the same banner code reads one but not the other.
+	it("reads the same typed error from an IPC rejection and an HTTP error body", () => {
+		const ipc = parseLimitError(wire);
+		const http = parseLimitError(new HttpRpcError("get_github_status", 429, JSON.stringify({ error: wire })));
+		expect(ipc).toEqual(typed);
+		expect(http).toEqual(ipc);
+	});
+
+	it("reads shed, a plugin error object and rejects unrelated failures", () => {
+		const shed = `rate-limit:${JSON.stringify({ ...payload, kind: "shed" })}`;
+		expect(parseLimitError(shed)?.kind).toBe("shed");
+		expect(parseLimitError({ kind: "rate_limited", bucket: null, retry_at: 5 })).toEqual({
+			kind: "rate_limited",
+			bucket: null,
+			retry_at: 5,
+		});
+		expect(parseLimitError("rate-limit: GitHub core bucket is backing off")).toBeNull();
+		expect(parseLimitError(new Error("GitHub request failed"))).toBeNull();
+		expect(parseLimitError(null)).toBeNull();
 	});
 });

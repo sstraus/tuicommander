@@ -5,7 +5,7 @@
 //! command and runs it with the same stdin, so the user's status line does not
 //! change. The stdin carries `rate_limits` for the session account, which the
 //! `claude-code` owner returns from `observed()` without a request.
-//! Spike evidence: `docs/backend/quota-source-spikes.md` (S5).
+//! Verified in the provider quota spike (S5).
 use super::{QuotaSnapshot, QuotaSource, QuotaWindow, SubscriptionKey};
 use serde_json::Value;
 use std::path::Path;

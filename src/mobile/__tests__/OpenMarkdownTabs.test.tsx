@@ -102,8 +102,9 @@ beforeEach(() => {
 	});
 	history.replaceState(null, "", "/mobile/session/session-1");
 });
-afterEach(() => {
+afterEach(async () => {
 	cleanup();
+	await vi.dynamicImportSettled();
 	vi.unstubAllGlobals();
 	history.replaceState(null, "", "/mobile");
 });

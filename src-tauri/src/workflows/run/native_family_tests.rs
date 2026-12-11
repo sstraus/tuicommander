@@ -90,9 +90,10 @@ fn native_saved_http_binding_survives_reopen_and_rejects_invalid_base() {
     let store = crate::workflows::WorkflowStore::open_at(&db).unwrap();
     assert_eq!(
         store
-            .get_reusable_operation(&project, &descriptor.id, &catalog, &registry)
-            .unwrap(),
-        descriptor
+            .build_project_catalog(&project, &catalog, &registry)
+            .unwrap()
+            .get(&descriptor.id),
+        Some(&descriptor)
     );
     let combined = store
         .build_project_catalog(&project, &catalog, &registry)
@@ -135,8 +136,7 @@ async fn native_connector_mutation_requires_exact_ledger_approval() {
     let mut f = Fixture::new();
     f.state.agent_capabilities.insert(
         "trusted".into(),
-        crate::agent_capabilities::CapabilitySet::from_spawn_arg(&json!(["push", "operator"]))
-            .unwrap(),
+        crate::agent_capabilities::CapabilitySet::from_spawn_arg(&json!(["operator"])).unwrap(),
     );
     f.context = super::NativeContext::capture(
         &f.state,

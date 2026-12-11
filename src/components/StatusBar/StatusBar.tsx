@@ -23,6 +23,7 @@ import { appLogger } from "../../stores/appLogger";
 import { dictationStore } from "../../stores/dictation";
 import { ideasStore } from "../../stores/ideas";
 import { notificationsStore } from "../../stores/notifications";
+import { prTabStore } from "../../stores/prTab";
 import { rateLimitStore } from "../../stores/ratelimit";
 import { remoteConnectionsStore } from "../../stores/remoteConnections";
 import { repositoriesStore } from "../../stores/repositories";
@@ -35,13 +36,13 @@ import { writeClipboard } from "../../utils/clipboard";
 import { keyFor } from "../../utils/hotkey";
 import { activePrStatus } from "../../utils/mergedPrGrace";
 import { prReadinessOf } from "../../utils/prReadiness";
-import { PrDetailPopover } from "../PrDetailPopover/PrDetailPopover";
 import { Button } from "../ui";
 import { AgentIcon } from "../ui/AgentIcon";
 import { CountBadge } from "../ui/CountBadge";
 import { CiBadge, PrBadge } from "../ui/StatusBadge";
 import { ZoomIndicator } from "../ui/ZoomIndicator";
 import { ProviderRecoveryStatus } from "./ProviderRecoveryStatus";
+import { QuotaOverview } from "./QuotaOverview";
 import s from "./StatusBar.module.css";
 import { TickerArea } from "./TickerArea";
 
@@ -61,7 +62,6 @@ export interface StatusBarProps {
 	cwd?: string;
 	repoRoot?: string;
 	onBranchRenamed?: (oldName: string, newName: string) => void;
-	onReviewPr?: (repoPath: string, branchName: string, command: string) => void;
 }
 
 export const StatusBar: Component<StatusBarProps> = (props) => {
@@ -77,7 +77,6 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 		);
 		notificationsStore.syncAcpAttention(interactions);
 	});
-	const [showPrDetailPopover, setShowPrDetailPopover] = createSignal(false);
 	const [cwdCopied, setCwdCopied] = createSignal(false);
 
 	// Conditional 1s tick — only runs when a merged PR or rate limit is active
@@ -103,13 +102,6 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 			}
 		}, 1000);
 	};
-
-	createEffect(() => {
-		if (needsTicking()) startTimer();
-	});
-	onCleanup(() => {
-		if (sharedTimerRef) clearInterval(sharedTimerRef);
-	});
 
 	const rateLimitWarning = createMemo(() => {
 		rlTick(); // Subscribe to ticks for reactivity
@@ -154,6 +146,27 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 	let infoTextRef: HTMLSpanElement | undefined;
 	let infoBalloonRef: HTMLDivElement | undefined;
 	const [tickerActive, setTickerActive] = createSignal(false);
+	const [quotaOpen, setQuotaOpen] = createSignal(false);
+	let quotaTrigger: HTMLButtonElement | undefined;
+	let quotaPanel: HTMLElement | undefined;
+	const quotaTerminal = () => terminalsStore.getActive();
+	const quotaDashboard = () =>
+		statusBarTicker.getAll().find((message) => usagePlacement(message, quotaTerminal()) === "badge")?.onClick;
+	useOutsideDismiss({
+		enabled: quotaOpen,
+		inside: () => [quotaTrigger, quotaPanel],
+		onClose: () => setQuotaOpen(false),
+	});
+	createEffect(() => {
+		if (!quotaOpen()) return;
+		const dismissQuotaOnEscape = (event: KeyboardEvent) => {
+			if (event.key !== "Escape") return;
+			setQuotaOpen(false);
+			quotaTrigger?.focus();
+		};
+		document.addEventListener("keydown", dismissQuotaOnEscape);
+		onCleanup(() => document.removeEventListener("keydown", dismissQuotaOnEscape));
+	});
 	const [infoBalloonOpen, setInfoBalloonOpen] = createSignal(false);
 	const [infoPulse, setInfoPulse] = createSignal(false);
 
@@ -248,8 +261,18 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 		return activePrStatus(repoPath, branch);
 	});
 
-	const handleCiBadgeClick = () => {
-		setShowPrDetailPopover(true);
+	// During hot replacement, the effect can run as soon as it is registered.
+	createEffect(() => {
+		if (needsTicking()) startTimer();
+	});
+	onCleanup(() => {
+		if (sharedTimerRef) clearInterval(sharedTimerRef);
+	});
+
+	/** The PR pill and the CI badge open the git panel PR tab on the focused branch. */
+	const openPrTab = () => {
+		const branch = github.status()?.current_branch;
+		if (props.currentRepoPath && branch) prTabStore.open(props.currentRepoPath, branch);
 	};
 
 	/**
@@ -333,9 +356,14 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 							return statusBarTicker.getAll().find((message) => usagePlacement(message, active) === "badge");
 						};
 						return (
-							<span
-								class={cx(s.agentBadge, usageTicker()?.onClick && s.tickerClickable)}
-								onClick={() => usageTicker()?.onClick?.()}
+							<Button
+								variant="ghost"
+								size="compact"
+								ref={quotaTrigger}
+								class={cx(s.agentBadge, s.tickerClickable)}
+								aria-expanded={quotaOpen()}
+								aria-controls="quota-overview"
+								onClick={() => setQuotaOpen((open) => !open)}
 								title={
 									rl()
 										? `${agentType()} — ${rl()!.count} session(s) rate limited (${rl()!.remaining})`
@@ -382,7 +410,7 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 										)}
 									</Match>
 								</Switch>
-							</span>
+							</Button>
 						);
 					}}
 				</Show>
@@ -415,10 +443,10 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 							number={activePrData()!.number}
 							title={activePrData()!.title}
 							readiness={prReadinessOf(activePrData()!)}
-							onClick={() => setShowPrDetailPopover(true)}
+							onClick={openPrTab}
 						/>
 						<Show when={activePrData()!.checks && activePrData()!.checks!.total > 0}>
-							<span onClick={handleCiBadgeClick} style={{ cursor: "pointer" }}>
+							<span onClick={openPrTab} style={{ cursor: "pointer" }}>
 								<CiBadge
 									status={
 										activePrData()!.checks!.failed > 0
@@ -554,12 +582,21 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 			</div>
 
 			{/* Rich PR detail popover */}
-			<Show when={showPrDetailPopover()}>
-				<PrDetailPopover
-					repoPath={props.currentRepoPath || ""}
-					branch={github.status()?.current_branch || ""}
-					onClose={() => setShowPrDetailPopover(false)}
-					onReview={props.onReviewPr}
+			<Show when={quotaOpen() && quotaTerminal()?.agentType && !quotaTerminal()?.providerRecovery}>
+				<QuotaOverview
+					sessionId={quotaTerminal()?.sessionId ?? undefined}
+					agent={quotaTerminal()?.agentType ?? undefined}
+					panelRef={(element) => {
+						quotaPanel = element;
+						element.style.setProperty("--quota-anchor", `${quotaTrigger?.getBoundingClientRect().left ?? 12}px`);
+					}}
+					dashboard={
+						quotaDashboard() &&
+						(() => {
+							setQuotaOpen(false);
+							quotaDashboard()?.();
+						})
+					}
 				/>
 			</Show>
 		</div>

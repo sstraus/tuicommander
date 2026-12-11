@@ -9,10 +9,16 @@ import { isMacOS } from "../platform";
 const mod = isMacOS() ? "Cmd" : "Ctrl";
 
 export const CONTEXTUAL_TIPS = {
+	chatReasoning: {
+		feature: "Live turn reasoning",
+		description:
+			"AI Chat shows public reasoning in italics while the accepted turn waits for its answer. The transient text clears when the answer starts; stored evidence stays in the session history.",
+		shortcut: null,
+	},
 	sidebarModes: {
 		feature: "Sidebar R, C, H modes",
 		description:
-			"Click the toolbar layout switch for Rich, Compact, or Harness-only. H keeps rich rows and shows only branches with a live harness session.",
+			"Click the toolbar layout switch for Rich, Compact, or Harness-only. In Rich rows, a vertical guide connects child sessions to their parent. H keeps rich rows and shows only branches with a live harness session.",
 		shortcut: null,
 	},
 	preventSleep: {
@@ -37,9 +43,57 @@ export const CONTEXTUAL_TIPS = {
 
 export const TIPS: Tip[] = [
 	{
+		feature: "Follow a mid-turn correction",
+		description:
+			"AI Chat shows whether a correction is queued, delivered in the active turn, or not delivered. Use Resend on an explicitly rejected correction. Stop leaves your unsent draft alone.",
+		shortcut: null,
+	},
+	{
+		feature: "Inspect screenshots in Chat",
+		description:
+			"Click or tap an inline image in a reply to inspect it. Press Escape or choose Back to return to the same reply.",
+		shortcut: null,
+	},
+	{
+		feature: "Remove merged worktrees",
+		description:
+			"On desktop, open Tools → Remove merged worktrees… to review merged checkouts before archiving the ones you select.",
+		shortcut: null,
+	},
+	{
+		feature: "Quota overview",
+		description:
+			"Click the status-bar agent badge to compare remaining quota and reported credits across detected accounts.",
+		shortcut: null,
+	},
+	{
+		feature: "Discussion side questions",
+		description:
+			"Ask the agent a question without interrupting it. The answer comes from a read-only fork of its session and lands in Progress.",
+		shortcut: `${mod}+Alt+Q`,
+	},
+	{
+		feature: "Agent background indicator",
+		description:
+			"A steady blue Background indicator means an agent can receive input but still has tracked work running.",
+		shortcut: null,
+	},
+	{
+		feature: "Reply to Progress",
+		description:
+			"Use Reply beside a Progress report to answer its author without switching repositories. Enter sends; Shift+Enter adds a line. Explicit binary questions offer Yes and No.",
+		shortcut: null,
+	},
+	{
+		feature: "Live workflow runs and approvals",
+		description:
+			"Open Preview & runs to select an active or recent workflow and follow its pinned graph. Approval requests open a real dialog; Later keeps their pending count until a client answers or the run ends.",
+		shortcut: null,
+	},
+	{
 		feature: "Catalog workflow authoring",
 		description:
-			"The Workflow Designer opens neutral drafts with schema forms and typed mappings. Preview is separate from publication and execution. This view requires a compatible neutral backend.",
+			"In Workflow Designer, select a node to configure it, click one of its route pills and then its destination. Fit graph keeps nodes readable and scrolls long graphs; Inputs & returns and Preview & runs have separate views. A compatible neutral backend remains required.",
 		shortcut: null,
 	},
 	{
@@ -63,7 +117,7 @@ export const TIPS: Tip[] = [
 	{
 		feature: "See what is waiting on you",
 		description:
-			"Plans and Stories lists manual checks under Waiting on you, and the activity bell notifies each one once. Open an entry to answer it in its source.",
+			"The sidebar Agents section lists what needs you: waiting agents, manual checks, workflow questions and pull requests. On a phone, tap Needs you to open a waiting session or workflow approval. The activity bell notifies each item once.",
 		shortcut: null,
 	},
 	{
@@ -416,7 +470,7 @@ export const TIPS: Tip[] = [
 	{
 		feature: "Launch Instruction Inspector",
 		description:
-			"Right-click a terminal and choose Inspect Launch Instructions to read captured launch sections, sources and byte sizes.",
+			"Right-click a terminal and choose Diagnostics → Inspect Launch Instructions to read captured launch sections, sources and byte sizes.",
 		shortcut: null,
 	},
 	{
@@ -474,13 +528,20 @@ export const TIPS: Tip[] = [
 	},
 	{
 		feature: "Parallel AI Chats",
-		description: "With AI Chat focused, open another tab for a separate conversation and draft in the same repository.",
+		description:
+			"Open AI Chat from the status bar (or Chat on mobile). Then open another chat tab for a separate conversation and draft in the same repository.",
 		shortcut: `${mod}+T`,
 	},
 	{
 		feature: "AI Chat Images",
 		description: "Paste an image into AI Chat, review its preview, then send it with or without text.",
 		shortcut: `${mod}+V`,
+	},
+	{
+		feature: "AI Chat Result Files",
+		description:
+			"Ask the agent to attach its report or data file to the reply, then use Open or Save as on the file card.",
+		shortcut: null,
 	},
 	{
 		feature: "Open Editor Links",
@@ -614,6 +675,11 @@ export const TIPS: Tip[] = [
 		feature: "Worktree Manager",
 		description: "Create, delete, and merge worktrees in a unified panel.",
 		shortcut: `${mod}+Shift+W`,
+	},
+	{
+		feature: "Scratchpad",
+		description: "One Markdown notepad shared by every repo — click the notepad icon in the toolbar.",
+		shortcut: null,
 	},
 	{
 		feature: "Ideas Panel",
@@ -989,7 +1055,7 @@ export const TIPS: Tip[] = [
 	{
 		feature: "Native Agent Hooks",
 		description:
-			"Let Claude or Gemini report status through their own hooks for precise busy/idle/waiting state — enable per agent in Settings → Agents. TUIC installs and removes the hooks cleanly and never touches your own.",
+			"Let Claude or Antigravity report status through their own hooks for precise busy/idle/waiting state — enable per agent in Settings → Agents. TUIC installs and removes the hooks cleanly and never touches your own.",
 		shortcut: null,
 	},
 	{

@@ -1,3 +1,11 @@
+/// An agent session that reached busy the way production does: a confirmed-idle session
+/// takes the explicit hook busy transition, so the busy evidence exists. Seeding the busy
+/// `AtomicU8` by hand would leave the delivery decisions asserting on a state nothing derived.
+fn busy_agent_session(state: &crate::state::AppState, sid: &str) {
+    agent_session(state, sid, SHELL_IDLE);
+    transition_explicit_shell_state(state, sid, SHELL_BUSY, "busy", true);
+}
+
 #[cfg(unix)]
 #[test]
 fn prefill_agent_input_refuses_unknown_and_plain_shell_sessions() {
@@ -145,7 +153,7 @@ fn stale_busy_recent_output_keeps_claude_working_without_a_visible_composer() {
 fn stale_busy_new_hook_busy_in_transcript_keeps_working() {
     let state = crate::state::tests_support::make_test_app_state();
     let sid = "stale-busy-hook";
-    agent_session(&state, sid, SHELL_BUSY);
+    busy_agent_session(&state, sid);
     transition_explicit_shell_state(&state, sid, SHELL_IDLE, "idle", true);
     let claim = claim_idle_for_injection(&state, sid).unwrap();
     commit_injection_claim(&state, sid, claim);
@@ -851,7 +859,7 @@ fn try_shell_transition_busy_to_idle_pushes_state_change_to_parent_inbox() {
     state.agent_inbox.entry(parent_id.to_string()).or_default();
     // Must have a session_state with agent_type to qualify for idle notification
     let ss = crate::state::SessionState {
-        agent_type: Some("claude".to_string()),
+        agent_type: Some("claude".into()),
         ..Default::default()
     };
     state
@@ -885,6 +893,158 @@ fn try_shell_transition_busy_to_idle_pushes_state_change_to_parent_inbox() {
     assert_eq!(content["state"], "idle");
 }
 
+/// A busy parent with a recording PTY and one live managed child.
+#[cfg(unix)]
+fn busy_parent_with_child(
+    state: &crate::state::AppState,
+    parent: &str,
+    child: &str,
+) -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+    busy_agent_session(state, parent);
+    let bytes = insert_recording_session(state, parent);
+    agent_session(state, child, SHELL_IDLE);
+    insert_recording_session(state, child);
+    state
+        .session_maps
+        .session_parent
+        .insert(child.to_string(), parent.to_string());
+    bytes
+}
+
+#[cfg(unix)]
+fn notify_parent(state: &crate::state::AppState, child: &str, payload: serde_json::Value) {
+    if let Some(dispatch) = enqueue_state_change_to_parent(state, child, payload) {
+        dispatch_parent_lifecycle(state, dispatch);
+    }
+}
+
+#[cfg(unix)]
+fn queued_texts(state: &crate::state::AppState, session: &str) -> Vec<String> {
+    state
+        .pending_injections
+        .get(session)
+        .map(|queue| queue.iter().map(|entry| entry.text().to_string()).collect())
+        .unwrap_or_default()
+}
+
+// Catches: either parent route submitting routine child idle events as fresh prompts.
+#[cfg(unix)]
+#[test]
+fn child_idle_stays_in_the_inbox_without_waking_the_parent() {
+    for orchestrator in [false, true] {
+        let state = crate::state::tests_support::make_test_app_state();
+        let (parent, child) = ("idle-notice-parent", "idle-notice-child");
+        agent_session(&state, parent, SHELL_IDLE);
+        let bytes = insert_recording_session(&state, parent);
+        insert_recording_session(&state, child);
+        state
+            .session_maps
+            .session_parent
+            .insert(child.into(), parent.into());
+        if orchestrator {
+            state.orchestrator_peers.insert(parent.into());
+        }
+
+        for _ in 0..3 {
+            notify_parent(&state, child, idle_payload(child));
+            reevaluate_orchestrator_mail_wake(&state, parent);
+        }
+
+        assert!(
+            bytes.lock().unwrap().is_empty(),
+            "idle notice reached the parent PTY"
+        );
+        let body = state
+            .agent_inbox
+            .get(parent)
+            .unwrap()
+            .back()
+            .unwrap()
+            .content
+            .clone();
+        let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(payload["state"], "idle");
+        assert_eq!(payload["session_id"], child);
+
+        notify_parent(&state, child, exited_payload(child));
+        let written = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        assert!(written.contains("exited (exit 0)"), "{written:?}");
+        assert_eq!(written.bytes().filter(|byte| *byte == b'\r').count(), 1);
+    }
+}
+
+#[cfg(unix)]
+fn child_awaiting_input(child: &str) -> serde_json::Value {
+    serde_json::json!({"type": "state_change", "state": "awaiting_input", "session_id": child})
+}
+
+// Catches: lifecycle notices queued behind a busy parent replayed, one per
+// parent idle window, after the child was closed (story 3240).
+#[cfg(unix)]
+#[test]
+fn queued_question_notice_for_a_closed_child_is_never_typed_into_the_parent() {
+    let state = crate::state::tests_support::make_test_app_state();
+    let (parent, child) = ("parent-closed-child", "724ab6a4-closed-child");
+    let bytes = busy_parent_with_child(&state, parent, child);
+    notify_parent(&state, child, child_awaiting_input(child));
+    assert_eq!(
+        queued_texts(&state, parent).len(),
+        1,
+        "parked behind the busy parent"
+    );
+
+    // `session action=close`: the reason is recorded and the PTY is gone.
+    state
+        .session_maps
+        .exit_reasons
+        .insert(child.to_string(), "close_requested".to_string());
+    state.session_maps.sessions.remove(child);
+    state
+        .session_maps
+        .shell_states
+        .get(parent)
+        .unwrap()
+        .store(SHELL_IDLE, Ordering::Release);
+    state
+        .session_maps
+        .silence_states
+        .get(parent)
+        .unwrap()
+        .lock()
+        .confirm_idle();
+    flush_pending_injections_blocking(&state, parent);
+
+    let written = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+    assert!(
+        !written.contains("is now awaiting_input"),
+        "a question notice for a closed child reached the parent: {written:?}"
+    );
+    assert_eq!(queued_texts(&state, parent), Vec::<String>::new());
+}
+
+// Catches: repeated question notices starting extra parent turns, and a stale
+// notice outliving the child's exit notice (story 3240).
+#[cfg(unix)]
+#[test]
+fn repeated_child_question_notices_queue_one_parent_wake_and_exit_supersedes_them() {
+    let state = crate::state::tests_support::make_test_app_state();
+    let (parent, child) = ("parent-repeated-question", "7f7d9f98-repeated-question");
+    busy_parent_with_child(&state, parent, child);
+    for _ in 0..3 {
+        notify_parent(&state, child, child_awaiting_input(child));
+    }
+    assert_eq!(
+        queued_texts(&state, parent),
+        vec!["[TUIC] child agent 7f7d9f98 is now awaiting_input".to_string()]
+    );
+
+    notify_parent(&state, child, exited_payload(child));
+    assert_eq!(
+        queued_texts(&state, parent),
+        vec!["[TUIC] child agent 7f7d9f98 exited (exit 0)".to_string()]
+    );
+}
+
 #[test]
 fn background_work_defers_parent_idle_until_descendants_finish() {
     let state = crate::state::tests_support::make_test_app_state();
@@ -898,7 +1058,7 @@ fn background_work_defers_parent_idle_until_descendants_finish() {
     state.session_maps.session_states.insert(
         child_id.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             background_work: true,
             ..Default::default()
         },
@@ -940,7 +1100,7 @@ fn background_work_defers_declared_completion_without_generic_idle() {
     state.session_maps.session_states.insert(
         child_id.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             background_work: true,
             ..Default::default()
         },
@@ -1086,7 +1246,6 @@ fn background_probe_settlement_retries_pending_orchestrator_mail_wake() {
             .session_states
             .get_mut(parent_id)
             .expect("parent session state");
-        session.agent_type = Some("codex".to_string());
         session.background_probe_turn_epoch = Some(0);
         session.background_probe_after_generation = Some(0);
     }
@@ -1223,7 +1382,7 @@ fn cached_snapshot_detects_background_process_exit() {
     state.session_maps.session_states.insert(
         child_id.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             background_work: true,
             turn_epoch: 4,
             ..Default::default()
@@ -1274,7 +1433,7 @@ fn declared_completion_does_not_emit_ambiguous_idle_lifecycle() {
     state.session_maps.session_states.insert(
         child_id.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             ..Default::default()
         },
     );
@@ -1365,7 +1524,7 @@ fn pending_initial_prompt_names_a_startup_dialog_as_the_cause() {
     state.session_maps.session_states.insert(
         child_id.to_string(),
         crate::state::SessionState {
-            agent_type: Some("codex".to_string()),
+            agent_type: Some("codex".into()),
             question_confident: true,
             ..Default::default()
         },
@@ -1606,7 +1765,7 @@ fn idle_parent_notification_finishes_before_new_turn_reservation() {
     let state = Arc::new(crate::state::tests_support::make_test_app_state());
     let child_id = "idle-race-child";
     let parent_id = "idle-race-parent";
-    agent_session(&state, child_id, SHELL_BUSY);
+    busy_agent_session(&state, child_id);
     state
         .session_maps
         .session_parent
@@ -1970,7 +2129,7 @@ fn a_queue_that_cannot_drain_reports_the_agent_not_the_queue() {
 #[test]
 fn every_parked_entry_is_observable_and_drainable() {
     let state = crate::state::tests_support::make_test_app_state();
-    agent_session(&state, "queue-visible", SHELL_BUSY);
+    busy_agent_session(&state, "queue-visible");
     {
         let mut queue = state
             .pending_injections
@@ -2071,7 +2230,7 @@ fn agent_submission_writer_lock_prevents_raw_input_splicing() {
     );
 }
 
-/// `INJECT_ENTER_GAP` is 50 ms of REAL time that cannot be shortened, paid
+/// The Ctrl-U gap is 50 ms of REAL time that cannot be shortened, paid
 /// twice per message (~100 ms: before the text and before the Enter), and it is
 /// held under the session writer mutex on purpose — `agent_submission_writer_
 /// lock_prevents_raw_input_splicing` pins that exact byte sequence. So the only
@@ -2096,7 +2255,7 @@ fn flush_hands_the_enter_gap_to_the_injection_worker_not_the_caller() {
     flush_pending_injections(&state, "detached-flush");
     let returned_in = started.elapsed();
     assert!(
-        returned_in < INJECT_ENTER_GAP / 2,
+        returned_in < injection_clear_gap() / 2,
         "the caller must not wait out the injection's Enter gap; returned in {returned_in:?}"
     );
 
@@ -2123,7 +2282,7 @@ fn flush_hands_the_enter_gap_to_the_injection_worker_not_the_caller() {
 }
 
 /// A silent first agent must not hold the shared injection worker while a
-/// different agent receives its own queued wake.
+/// different agent receives its own queued input.
 #[cfg(unix)]
 #[test]
 fn queued_confirmation_wait_does_not_block_another_session() {
@@ -2148,7 +2307,9 @@ fn queued_confirmation_wait_does_not_block_another_session() {
             .pending_injections
             .entry(sid.into())
             .or_default()
-            .push_back(crate::state::PendingInjection::notice("wake"));
+            .push_back(crate::state::PendingInjection::user_command(
+                "explicit input",
+            ));
     }
     let first_bytes = insert_recording_session(&state, "slow-confirmation");
     let second_bytes = insert_recording_session(&state, "other-session");
@@ -2187,7 +2348,7 @@ fn queued_confirmation_wait_does_not_block_another_session() {
 #[test]
 fn deliver_queues_pending_for_busy_agent() {
     let state = crate::state::tests_support::make_test_app_state();
-    agent_session(&state, "busy", SHELL_BUSY);
+    busy_agent_session(&state, "busy");
     let outcome = deliver_notice_to_pty(&state, "busy", "[TUIC message from lead] go");
     assert_eq!(
         outcome,
@@ -2208,7 +2369,7 @@ fn deliver_queues_pending_for_busy_agent() {
 #[test]
 fn enqueue_parks_command_while_agent_is_busy() {
     let state = crate::state::tests_support::make_test_app_state();
-    agent_session(&state, "busy", SHELL_BUSY);
+    busy_agent_session(&state, "busy");
     let bytes = insert_recording_session(&state, "busy");
 
     let first = enqueue_user_command(&state, "busy", "run the tests", None).expect("enqueued");
@@ -2259,6 +2420,8 @@ async fn queued_codex_command_submits_when_ready_confirms_after_shell_idle() {
     tokio::time::pause();
     let state = Arc::new(crate::state::tests_support::make_test_app_state());
     let sid = "codex-ready-after-idle";
+    // A busy state with no hook evidence, as observed: a hook busy would
+    // outrank the later shell idle and correctly hold the queue.
     agent_session(&state, sid, SHELL_BUSY);
     {
         // The recording writer uses a shell child, not the captured agent.
@@ -2424,11 +2587,12 @@ async fn stable_ready_ticks_do_not_rearm_not_started_mail_wake() {
     assert_eq!(state.orchestrator_wake_needed_through(sid), Some(1));
 }
 
-/// Gemini removes its bottom prompt while a turn runs. The child
-/// repaint after Enter, rather than the master's successful write, settles it.
+/// agy keeps its composer and switches the hint row to `esc to cancel` while a
+/// turn runs (`agy-1.5.10-trust-turn.tcap`). The child repaint after Enter,
+/// rather than the master's successful write, settles it.
 #[cfg(unix)]
 #[test]
-fn queued_prompt_disappearing_after_enter_confirms_gemini() {
+fn queued_working_hint_after_enter_confirms_agy() {
     struct RecordingChannel(std::sync::mpsc::Sender<Vec<u8>>);
 
     impl std::io::Write for RecordingChannel {
@@ -2442,9 +2606,9 @@ fn queued_prompt_disappearing_after_enter_confirms_gemini() {
         }
     }
 
-    let agent_type = "gemini";
+    let agent_type = "agy";
     let state = crate::state::tests_support::make_test_app_state();
-    let sid = format!("prompt-gone-{agent_type}");
+    let sid = format!("working-hint-{agent_type}");
     agent_session(&state, &sid, SHELL_IDLE);
     state
         .session_maps
@@ -2453,7 +2617,8 @@ fn queued_prompt_disappearing_after_enter_confirms_gemini() {
         .unwrap()
         .agent_type = Some(agent_type.into());
     let mut vt = VtLogBuffer::new(24, 80, 1000);
-    vt.process(b"\x1b[24;1H> ");
+    let rule = "\u{2500}".repeat(80);
+    vt.process(format!("\x1b[21;1H{rule}\r\n>\r\n{rule}\r\n? for shortcuts").as_bytes());
     state
         .grid
         .vt_log_buffers
@@ -2480,7 +2645,7 @@ fn queued_prompt_disappearing_after_enter_confirms_gemini() {
                 expected
             );
         }
-        let repaint = b"\x1b[2J\x1b[HProcessing request";
+        let repaint = b"\x1b[24;1Hesc to cancel  ";
         state
             .grid
             .vt_log_buffers
@@ -2505,7 +2670,7 @@ fn queued_prompt_disappearing_after_enter_confirms_gemini() {
             .unwrap()
             .lock()
             .injection_delivery_uncertain,
-        "{agent_type} accepted the queued command after its prompt disappeared"
+        "{agent_type} accepted the queued command once its working hint appeared"
     );
 }
 
@@ -2518,7 +2683,7 @@ fn queued_prompt_disappearing_after_enter_confirms_gemini() {
 #[test]
 fn a_voice_turn_to_a_busy_agent_is_written_immediately_and_never_queued() {
     let state = crate::state::tests_support::make_test_app_state();
-    agent_session(&state, "voice-now", SHELL_BUSY);
+    busy_agent_session(&state, "voice-now");
     let bytes = insert_recording_session(&state, "voice-now");
 
     assert_eq!(
@@ -2565,7 +2730,7 @@ fn a_voice_turn_to_an_idle_agent_is_written_and_starts_a_turn() {
 #[test]
 fn a_voice_turn_is_held_by_a_confident_question() {
     let state = crate::state::tests_support::make_test_app_state();
-    agent_session(&state, "voice-dialog", SHELL_BUSY);
+    busy_agent_session(&state, "voice-dialog");
     let bytes = insert_recording_session(&state, "voice-dialog");
     set_question_confident(&state, "voice-dialog", true);
 
@@ -2587,7 +2752,7 @@ fn a_voice_turn_is_held_by_a_confident_question() {
 #[test]
 fn a_voice_turn_is_held_by_partial_input() {
     let state = crate::state::tests_support::make_test_app_state();
-    agent_session(&state, "voice-draft", SHELL_BUSY);
+    busy_agent_session(&state, "voice-draft");
     let bytes = insert_recording_session(&state, "voice-draft");
     let mut buffer = InputLineBuffer::new();
     buffer.feed("half typed");
@@ -2610,7 +2775,7 @@ fn a_voice_turn_is_held_by_partial_input() {
 #[test]
 fn a_voice_turn_leaves_the_compose_queue_alone() {
     let state = crate::state::tests_support::make_test_app_state();
-    agent_session(&state, "voice-compose", SHELL_BUSY);
+    busy_agent_session(&state, "voice-compose");
     let bytes = insert_recording_session(&state, "voice-compose");
     let parked =
         enqueue_user_command(&state, "voice-compose", "run the tests", None).expect("enqueued");
@@ -2640,7 +2805,7 @@ fn a_voice_turn_leaves_the_compose_queue_alone() {
 #[test]
 fn a_mid_turn_voice_write_that_never_started_is_held_and_the_agent_stays_busy() {
     let state = crate::state::tests_support::make_test_app_state();
-    agent_session(&state, "voice-fail", SHELL_BUSY);
+    busy_agent_session(&state, "voice-fail");
     insert_session_with_writer(&state, "voice-fail", Box::new(FailingWriter), TtyMode::Raw);
 
     assert!(matches!(
@@ -2670,7 +2835,7 @@ fn a_mid_turn_voice_write_that_never_started_is_held_and_the_agent_stays_busy() 
 #[test]
 fn clear_queued_commands_preserves_peer_deliveries() {
     let state = crate::state::tests_support::make_test_app_state();
-    agent_session(&state, "busy", SHELL_BUSY);
+    busy_agent_session(&state, "busy");
     insert_recording_session(&state, "busy");
     enqueue_user_command(&state, "busy", "one", None).expect("enqueued");
     state.pending_injections.get_mut("busy").unwrap().push_back(
@@ -2708,7 +2873,7 @@ fn clear_queued_commands_preserves_peer_deliveries() {
 #[test]
 fn repeated_mail_to_a_busy_recipient_parks_a_single_wake() {
     let state = crate::state::tests_support::make_test_app_state();
-    agent_session(&state, "busy-mail", SHELL_BUSY);
+    busy_agent_session(&state, "busy-mail");
     insert_recording_session(&state, "busy-mail");
 
     for _ in 0..3 {
@@ -2736,7 +2901,7 @@ fn repeated_mail_to_a_busy_recipient_parks_a_single_wake() {
 #[test]
 fn list_and_remove_expose_every_parked_entry() {
     let state = crate::state::tests_support::make_test_app_state();
-    agent_session(&state, "busy", SHELL_BUSY);
+    busy_agent_session(&state, "busy");
     insert_recording_session(&state, "busy");
     enqueue_user_command(&state, "busy", "one", None).expect("enqueued");
     state
@@ -2833,7 +2998,7 @@ fn enqueue_never_overtakes_a_command_already_waiting() {
 #[test]
 fn queued_message_is_not_claimed_as_dispatched() {
     let state = crate::state::tests_support::make_test_app_state();
-    agent_session(&state, "busy-peer", SHELL_BUSY);
+    busy_agent_session(&state, "busy-peer");
     let msg = "m-queued";
     assert_eq!(
         state.assign_agent_delivery("busy-peer", msg, true),
@@ -2987,7 +3152,7 @@ fn delivery_gate_assigns_waiter_without_touching_terminal_queue() {
 #[test]
 fn managed_delivery_rejects_stale_agent_state_without_pty() {
     let state = crate::state::tests_support::make_test_app_state();
-    agent_session(&state, "vanished", SHELL_BUSY);
+    busy_agent_session(&state, "vanished");
 
     assert_eq!(
         deliver_notice_to_managed_pty(&state, "vanished", "message"),
@@ -3137,7 +3302,9 @@ fn injection_payload_single_line_is_the_text_alone() {
 /// outlast a length-dependent ingestion time.
 #[cfg(unix)]
 #[test]
-fn agent_submission_keeps_ctrl_u_gap_and_brackets_a_long_single_line_codex_wake() {
+fn agent_submission_keeps_ctrl_u_gap_and_waits_out_short_prompt_paste_suppression() {
+    // Catches: a short plain prompt needs the suppression gap, not just split writes.
+    // Native 0.174.0: CR at 50.568 ms stayed in the composer; 204.459 ms submitted.
     let state = crate::state::tests_support::make_test_app_state();
     let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
     insert_session_with_writer(
@@ -3155,10 +3322,7 @@ fn agent_submission_keeps_ctrl_u_gap_and_brackets_a_long_single_line_codex_wake(
         .get_mut("timed-submit")
         .unwrap()
         .agent_type = Some("codex".into());
-    let text = "dictated text ".repeat(50);
-    let text = text.trim();
-    assert!(!text.contains('\n'), "the bug needs a single-line payload");
-    let framed = format!("\x1b[200~{text}\x1b[201~");
+    let text = "Reply with OK only";
 
     write_agent_command_to_pty(&state, "timed-submit", text).unwrap();
 
@@ -3166,20 +3330,20 @@ fn agent_submission_keeps_ctrl_u_gap_and_brackets_a_long_single_line_codex_wake(
     let chunks: Vec<&[u8]> = writes.iter().map(|(_, bytes)| bytes.as_slice()).collect();
     assert_eq!(
         chunks,
-        vec![b"\x15".as_slice(), framed.as_bytes(), b"\r".as_slice()]
+        vec![b"\x15".as_slice(), text.as_bytes(), b"\r".as_slice()]
     );
     assert!(
         writes[1].0 - writes[0].0 >= std::time::Duration::from_millis(45),
         "Ctrl-U and the text must not share a read"
     );
     assert!(
-        writes[2].0 - writes[1].0 >= std::time::Duration::from_millis(45),
-        "the CR must not share a read with the paste"
+        writes[2].0 - writes[1].0 >= std::time::Duration::from_millis(195),
+        "the CR must wait out short prompt paste suppression"
     );
 
     assert_eq!(
         injection_enter_gap(Some("codex")),
-        std::time::Duration::from_millis(50)
+        std::time::Duration::from_millis(200)
     );
     assert_eq!(
         injection_enter_gap(Some("claude")),
@@ -3194,7 +3358,7 @@ fn agent_submission_keeps_ctrl_u_gap_and_brackets_a_long_single_line_codex_wake(
 fn long_single_line_payload_framing_and_known_agent_gaps() {
     let long = "x".repeat(1000);
     for agent in [
-        "gemini",
+        "agy",
         "opencode",
         "goose",
         "grok",
@@ -3205,32 +3369,40 @@ fn long_single_line_payload_framing_and_known_agent_gaps() {
         "future-agent",
     ] {
         let profile = agent_submit_profile(Some(agent));
-        assert_eq!((profile.payload)(&long), long, "{agent} must stay plain");
+        assert_eq!(profile.payload(&long), long, "{agent} must stay plain");
         assert!(
-            profile.enter_gap >= std::time::Duration::from_millis(50),
+            profile.enter_gap() >= std::time::Duration::from_millis(50),
             "{agent} gap"
         );
     }
-    assert_eq!((agent_submit_profile(None).payload)(&long), long);
-    assert!(agent_submit_profile(None).enter_gap >= std::time::Duration::from_millis(50));
+    assert_eq!(agent_submit_profile(None).payload(&long), long);
+    assert!(agent_submit_profile(None).enter_gap() >= std::time::Duration::from_millis(50));
     let codex = agent_submit_profile(Some("codex"));
-    assert_eq!((codex.payload)(&long), format!("\x1b[200~{long}\x1b[201~"));
+    // Astral input must cross the same scalar boundary as browser-originated input.
+    let at_limit = "🚀".repeat(500);
+    assert_eq!(codex.payload(&at_limit), at_limit);
+    let above_limit = format!("{at_limit}🚀");
+    assert_eq!(
+        codex.payload(&above_limit),
+        format!("\x1b[200~{above_limit}\x1b[201~")
+    );
+    assert_eq!(codex.payload(&long), format!("\x1b[200~{long}\x1b[201~"));
     // Short text, a slash command and a one-key answer stay plain keystrokes.
     for short in ["y", "/status", &"x".repeat(500)] {
-        assert_eq!((codex.payload)(short), short);
+        assert_eq!(codex.payload(short), short);
     }
     let claude = agent_submit_profile(Some("claude"));
-    assert_eq!((claude.payload)(&long), format!("\x1b[200~{long}\x1b[201~"));
+    assert_eq!(claude.payload(&long), format!("\x1b[200~{long}\x1b[201~"));
     for short in ["y", "/status", &"x".repeat(500)] {
-        assert_eq!((claude.payload)(short), short);
+        assert_eq!(claude.payload(short), short);
     }
     // Catches: counting characters misses multibyte text beyond the read margin.
     let multibyte = "界".repeat(167);
     assert_eq!(
-        (claude.payload)(&multibyte),
+        claude.payload(&multibyte),
         format!("\x1b[200~{multibyte}\x1b[201~")
     );
-    assert!(codex.enter_gap >= std::time::Duration::from_millis(50));
+    assert!(codex.enter_gap() >= std::time::Duration::from_millis(50));
 }
 
 /// Critic (1163): a human answer to a Codex question is a keypress, not prose.
@@ -3308,7 +3480,7 @@ fn flush_noop_while_busy() {
     // went back to work) must leave the queue untouched.
     use std::collections::VecDeque;
     let state = Arc::new(crate::state::tests_support::make_test_app_state());
-    agent_session(&state, "busy", SHELL_BUSY);
+    busy_agent_session(&state, "busy");
     let mut q = VecDeque::new();
     q.push_back(crate::state::PendingInjection::notice("later"));
     state.pending_injections.insert("busy".to_string(), q);
@@ -3337,7 +3509,7 @@ fn mark_session_exited_sends_single_exited_notification() {
         .insert(child_id.to_string(), parent_id.to_string());
     state.agent_inbox.entry(parent_id.to_string()).or_default();
     let ss = crate::state::SessionState {
-        agent_type: Some("claude".to_string()),
+        agent_type: Some("claude".into()),
         ..Default::default()
     };
     state
@@ -3391,7 +3563,7 @@ fn exited_event_reaches_parent_when_tombstone_cleanup_runs_before_the_reader() {
 
     // Killer thread finishes first; the reader reaches EOF afterwards. A second
     // call (the panic path) must not duplicate the event.
-    tombstone_transient_cleanup(child_id, &state);
+    release_live_state(child_id, &state);
     mark_session_exited(child_id, &state);
     mark_session_exited(child_id, &state);
 
@@ -3712,7 +3884,7 @@ async fn exec_root_agent_exit_clears_identity_and_refuses_submit_and_mail() {
 fn queue_idempotency_concurrent_retries_preserve_distinct_jobs_and_sessions() {
     let state = crate::state::tests_support::make_test_app_state();
     for sid in ["keyed-one", "keyed-two"] {
-        agent_session(&state, sid, SHELL_BUSY);
+        busy_agent_session(&state, sid);
         insert_recording_session(&state, sid);
     }
     std::thread::scope(|scope| {
@@ -3739,7 +3911,7 @@ fn queue_idempotency_concurrent_retries_preserve_distinct_jobs_and_sessions() {
 fn queue_idempotency_validates_keys_and_bounds_recent_acceptance() {
     let state = crate::state::tests_support::make_test_app_state();
     let sid = "key-bounds";
-    agent_session(&state, sid, SHELL_BUSY);
+    busy_agent_session(&state, sid);
     insert_recording_session(&state, sid);
     for key in [String::new(), "x".repeat(129)] {
         assert!(enqueue_user_command(&state, sid, "wake", Some(&key)).is_err());
@@ -3810,9 +3982,7 @@ mod submit_confirmation {
         }
     }
 
-    fn confirmation_toasts(
-        alerts: &mut tokio::sync::broadcast::Receiver<crate::state::AppEvent>,
-    ) -> usize {
+    fn confirmation_toasts(alerts: &mut crate::app_event_bus::AppEventReceiver) -> usize {
         std::iter::from_fn(|| alerts.try_recv().ok())
             .filter(|event| {
                 matches!(event, crate::state::AppEvent::McpToast { title, .. }
@@ -3916,8 +4086,8 @@ mod submit_confirmation {
     #[cfg(unix)]
     #[test]
     fn notice_to_silent_agent_is_written_once_without_waiting_for_confirmation() {
-        let sid = "critic-notice-silent-codex";
-        let (state, bytes) = idle_agent("codex", sid, CODEX_READY);
+        let sid = "critic-notice-silent-ego";
+        let (state, bytes) = idle_agent("ego", sid, b"");
         let silence = state.session_maps.silence_states.get(sid).unwrap().clone();
         let mut alerts = state.event_bus.subscribe();
 
@@ -3972,8 +4142,6 @@ mod injection_fairness {
     use crate::test_support::{agent_session, insert_recording_session};
     use parking_lot::Mutex;
 
-    const CODEX_READY: &[u8] = b"\x1b[22;1H\xe2\x80\xba Ask Codex to do anything";
-
     /// Catches: a lifecycle/mail notice to a SILENT agent parking the single FIFO
     /// `tuic-injection` thread for the whole confirmation window (6 s for Codex and
     /// Claude). Every other session's notice, queued behind it on the same worker,
@@ -3982,7 +4150,7 @@ mod injection_fairness {
     #[cfg(unix)]
     #[test]
     fn silent_agent_notice_does_not_hold_the_shared_injection_worker() {
-        let sid = "critic2-silent-codex-parent";
+        let sid = "critic2-silent-ego-parent";
         let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
         agent_session(&state, sid, SHELL_IDLE);
         state
@@ -3990,9 +4158,8 @@ mod injection_fairness {
             .session_states
             .get_mut(sid)
             .unwrap()
-            .agent_type = Some("codex".into());
-        let mut vt = VtLogBuffer::new(24, 80, 1000);
-        vt.process(CODEX_READY);
+            .agent_type = Some("ego".into());
+        let vt = VtLogBuffer::new(24, 80, 1000);
         state.grid.vt_log_buffers.insert(sid.into(), Mutex::new(vt));
         state
             .session_maps
@@ -4057,8 +4224,8 @@ fn recorded_claude_turn_publishes_retained_choices_once() {
         }
         let data = utf8.push(&record.data);
         let data = escape.push(&data);
-        let (clean, _) = crate::state::strip_kitty_sequences(&data);
-        processor.process_chunk(&clean, &silence, sid, &state);
+        let clean: &str = &data;
+        processor.process_chunk(clean, &silence, sid, &state);
         while let Ok(event) = events.try_recv() {
             if let crate::state::AppEvent::PtyParsed { parsed, .. } = event
                 && parsed["type"] == "suggest"
@@ -4180,7 +4347,7 @@ fn guarded_keepalive_serializes_user_input_through_bookkeeping() {
 fn queued_user_reply_resumes_progress_blocked_in_fifo_order() {
     let state = Arc::new(crate::state::tests_support::make_test_app_state());
     let sid = "progress-blocked-reply";
-    agent_session(&state, sid, SHELL_BUSY);
+    busy_agent_session(&state, sid);
     // Isolate queue policy from Claude/Codex acknowledgement parsing. The
     // legacy-write profile makes this recording writer the delivery boundary.
     state
@@ -4356,7 +4523,7 @@ fn queued_progress_reply_preserves_other_delivery_gates() {
 fn chat_pending_send_now_and_idle_drain_deliver_exactly_once() {
     for idle_wins in [false, true] {
         let state = crate::state::tests_support::make_test_app_state();
-        agent_session(&state, "chat-pending", SHELL_BUSY);
+        busy_agent_session(&state, "chat-pending");
         let bytes = insert_recording_session(&state, "chat-pending");
         enqueue_user_command(&state, "chat-pending", "Review now", None).unwrap();
         let id = list_queued_commands(&state, "chat-pending")[0].id;
@@ -4400,7 +4567,7 @@ fn chat_pending_send_now_and_idle_drain_deliver_exactly_once() {
 #[test]
 fn chat_pending_codex_send_now_still_interrupts_then_submits() {
     let state = Arc::new(crate::state::tests_support::make_test_app_state());
-    agent_session(&state, "chat-codex", SHELL_BUSY);
+    busy_agent_session(&state, "chat-codex");
     {
         let mut session = state
             .session_maps
@@ -4452,7 +4619,7 @@ fn queued_commands_report_the_harness_send_now_mode() {
         ("grok", None),
     ] {
         let state = crate::state::tests_support::make_test_app_state();
-        agent_session(&state, "chat-mode", SHELL_BUSY);
+        busy_agent_session(&state, "chat-mode");
         state
             .session_maps
             .session_states
@@ -4477,7 +4644,7 @@ fn steer_interrupts_each_working_harness_before_delivering_owner_text() {
     for agent in ["claude", "codex", "ego"] {
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
         let sid = "force-steer";
-        agent_session(&state, sid, SHELL_BUSY);
+        busy_agent_session(&state, sid);
         {
             let mut session = state.session_maps.session_states.get_mut(sid).unwrap();
             session.agent_type = Some(agent.into());
@@ -4522,7 +4689,7 @@ fn steer_interrupts_each_working_harness_before_delivering_owner_text() {
 fn steer_clears_a_prompt_claude_restored_into_the_composer() {
     let state = Arc::new(crate::state::tests_support::make_test_app_state());
     let sid = "restored-prompt";
-    agent_session(&state, sid, SHELL_BUSY);
+    busy_agent_session(&state, sid);
     {
         let mut session = state.session_maps.session_states.get_mut(sid).unwrap();
         session.agent_type = Some("claude".into());
@@ -4563,7 +4730,7 @@ fn steer_clears_a_prompt_claude_restored_into_the_composer() {
 fn chat_pending_refusal_preserves_queue_and_writes_nothing() {
     for agent in ["grok", "claude"] {
         let state = crate::state::tests_support::make_test_app_state();
-        agent_session(&state, "chat-refused", SHELL_BUSY);
+        busy_agent_session(&state, "chat-refused");
         let bytes = insert_recording_session(&state, "chat-refused");
         enqueue_user_command(&state, "chat-refused", "keep this", None).unwrap();
         let id = list_queued_commands(&state, "chat-refused")[0].id;
@@ -4588,7 +4755,7 @@ fn chat_pending_refusal_preserves_queue_and_writes_nothing() {
 #[test]
 fn chat_pending_concurrent_turn_end_and_steer_have_one_writer() {
     let state = Arc::new(crate::state::tests_support::make_test_app_state());
-    agent_session(&state, "chat-race", SHELL_BUSY);
+    busy_agent_session(&state, "chat-race");
     state
         .session_maps
         .session_states
@@ -4629,7 +4796,7 @@ fn chat_pending_concurrent_turn_end_and_steer_have_one_writer() {
 /// Send now interrupts only a harness without a background control (Codex).
 #[cfg(unix)]
 fn interrupt_harness_session(state: &AppState, sid: &str) {
-    agent_session(state, sid, SHELL_BUSY);
+    busy_agent_session(state, sid);
     state
         .session_maps
         .session_states
@@ -4752,7 +4919,7 @@ fn chat_send_now_owner_text_wins_the_interrupt_idle_edge_over_mail_wakes() {
 fn chat_send_now_ego_refusal_keeps_the_prompt_queued() {
     let state = crate::state::tests_support::make_test_app_state();
     let sid = "chat-ego-busy-claim";
-    agent_session(&state, sid, SHELL_BUSY);
+    busy_agent_session(&state, sid);
     state
         .session_maps
         .session_states
@@ -4828,7 +4995,7 @@ fn wake_notice_not_repeated_without_unread_mail() {
     let state = crate::state::tests_support::make_test_app_state();
     let sid = "read-before-mail-handoff";
     let written = insert_recording_session(&state, sid);
-    agent_session(&state, sid, SHELL_BUSY);
+    busy_agent_session(&state, sid);
     let mail = |id: &str| crate::state::AgentMessage {
         id: id.into(),
         from_tuic_session: "sender".into(),
@@ -5046,7 +5213,7 @@ async fn a_refused_turn_tells_the_parent_error_with_the_message() {
     let state = Arc::new(crate::state::tests_support::make_test_app_state());
     let child = "ego-refused-child";
     let parent = "ego-refused-parent";
-    agent_session(&state, child, SHELL_BUSY);
+    busy_agent_session(&state, child);
     state
         .session_maps
         .session_states
@@ -5131,4 +5298,117 @@ fn agent_turn_after_a_mail_wake_needs_a_new_agent_busy_edge() {
 
     silence.lock().last_hook_busy_offset = Some(output_offset(&state, sid));
     assert!(agent_turn_started_after(&state, sid, offset));
+}
+
+/// A parent whose TUIC identity differs from its PTY key (a respawned or resumed
+/// tab), busy so that a delivered notice parks in `pending_injections`.
+fn parent_with_distinct_identity(
+    state: &crate::state::AppState,
+    child_id: &str,
+) -> (String, String) {
+    let (identity, pty_key) = ("parent-identity".to_string(), "parent-pty-key".to_string());
+    crate::state::tests_support::insert_dummy_session(state, &pty_key);
+    busy_agent_session(state, &pty_key);
+    state
+        .session_maps
+        .live_pty_by_tuic_session
+        .insert(identity.clone(), pty_key.clone());
+    state
+        .session_maps
+        .session_parent
+        .insert(child_id.to_string(), identity.clone());
+    state.agent_inbox.entry(identity.clone()).or_default();
+    (identity, pty_key)
+}
+
+/// Catches: the lifecycle wake is addressed to the identity, not the PTY key, so
+/// the delivery is released and nothing reaches the parent (review #35).
+#[test]
+fn parent_lifecycle_notice_reaches_a_parent_whose_identity_differs_from_its_pty_key() {
+    let state = crate::state::tests_support::make_test_app_state();
+    let (_, pty_key) = parent_with_distinct_identity(&state, "child-lifecycle");
+    // This child has no PTY, so only its end notice is still deliverable
+    // (story 3240); the routing under test is the same for every notice.
+    let dispatch = enqueue_state_change_to_parent(
+        &state,
+        "child-lifecycle",
+        serde_json::json!({"type": "state_change", "state": "exited", "exit_code": 0}),
+    )
+    .expect("a parent is registered");
+    dispatch_parent_lifecycle(&state, dispatch);
+    assert!(
+        state
+            .pending_injections
+            .get(&pty_key)
+            .is_some_and(|queue| !queue.is_empty()),
+        "the notice must be parked for the parent's PTY"
+    );
+}
+
+/// Catches: the initial-prompt timeout notice is addressed to the identity, not
+/// the PTY key (review #35).
+#[test]
+fn initial_prompt_timeout_notice_reaches_a_parent_whose_identity_differs_from_its_pty_key() {
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    let (_, pty_key) = parent_with_distinct_identity(&state, "child-timeout-key");
+    state.pending_initial_prompts.insert(
+        "child-timeout-key".to_string(),
+        crate::state::PendingInitialPrompt::new("do the task"),
+    );
+    assert!(notify_initial_prompt_timeout_if_pending(
+        &state,
+        "child-timeout-key"
+    ));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state
+        .pending_injections
+        .get(&pty_key)
+        .is_none_or(|q| q.is_empty())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "notice never reached the parent PTY"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+// Catches either parent route treating a Codex completion notice as permission to type
+// or treating that notice as an acknowledgement of the original lifecycle mail.
+#[cfg(unix)]
+#[test]
+fn codex_automatic_child_completion_stays_unread_without_pty_writes() {
+    for orchestrator in [false, true] {
+        let state = crate::state::tests_support::make_test_app_state();
+        let child = "codex-lifecycle-child";
+        let parent = "codex-lifecycle-parent";
+        agent_session(&state, parent, SHELL_IDLE);
+        {
+            let mut session = state.session_maps.session_states.get_mut(parent).unwrap();
+            session.agent_type = Some("codex".into());
+            session.agent_state = Some("idle".into());
+        }
+        let bytes = insert_recording_session(&state, parent);
+        insert_recording_session(&state, child);
+        state
+            .session_maps
+            .session_parent
+            .insert(child.into(), parent.into());
+        if orchestrator {
+            state.orchestrator_peers.insert(parent.into());
+        }
+        let payload =
+            serde_json::json!({"type":"state_change", "state":"completed", "turn_epoch":7});
+        let dispatch = enqueue_state_change_to_parent(&state, child, payload.clone()).unwrap();
+        dispatch_parent_lifecycle(&state, dispatch);
+        reevaluate_orchestrator_mail_wake(&state, parent);
+        assert!(
+            bytes.lock().unwrap().is_empty(),
+            "child completion wrote to the Codex PTY"
+        );
+        assert_eq!(
+            state.agent_inbox.get(parent).unwrap()[0].content,
+            payload.to_string()
+        );
+    }
 }

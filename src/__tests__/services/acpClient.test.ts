@@ -7,113 +7,23 @@ vi.mock("../../invoke", () => ({ invoke: vi.fn() }));
 
 import { invoke } from "../../invoke";
 import { createAcpClient } from "../../services/acpClient";
-import type { AcpStreamHandle, AcpStreamOptions } from "../../services/acpStream";
 import { acpStore } from "../../stores/acp";
 import { acpTranscript } from "../../stores/acpTranscript";
-import type { AcpConnectionSnapshot, AcpStreamFrame } from "../../types/acp";
+import type { AcpAttachmentSnapshot, AcpConnectionSnapshot } from "../../types/acp";
+import { answering, CONNECTION, FakeStreams, frame, GAP, ROOT, SESSION, snapshot } from "./acpClientFixtures";
 
 const mockInvoke = invoke as unknown as ReturnType<typeof vi.fn>;
 
-const CONNECTION = "01932d5e-0000-7000-8000-0000000000c1";
-const SESSION = "01932d5e-0000-7000-8000-0000000000aa";
-const ROOT = "/repo";
-
-function snapshot(overrides: Partial<AcpConnectionSnapshot> = {}): AcpConnectionSnapshot {
+/** ACP v2 accepted user message: the transcript row, not the host's promptSent. */
+function userMessage(sequence: number, text: string, turnId?: string) {
 	return {
-		connectionId: CONNECTION,
-		generation: 1,
-		state: "ready",
-		agentInfo: { name: "ego", version: "0.1.0" },
-		capabilities: null,
-		attachments: [],
-		earliestSequence: 1,
-		latestSequence: 1,
-		settlement: null,
-		...overrides,
-	};
-}
-
-/** Every stream the client opened, in order, with the frames it was given. */
-class FakeStreams {
-	opened: AcpStreamOptions[] = [];
-	closed = 0;
-	private failNext = 0;
-
-	readonly open = async (options: AcpStreamOptions): Promise<AcpStreamHandle> => {
-		this.opened.push(options);
-		if (this.failNext > 0) {
-			this.failNext -= 1;
-			throw new Error("the stream refused to open");
-		}
-		return { close: () => void (this.closed += 1) };
-	};
-
-	failOpens(times: number): void {
-		this.failNext = times;
-	}
-
-	get last(): AcpStreamOptions {
-		const last = this.opened.at(-1);
-		if (!last) throw new Error("no stream was opened");
-		return last;
-	}
-
-	/** The newest stream opened for one connection, for tests with several. */
-	for(connectionId: string): AcpStreamOptions {
-		const found = [...this.opened].reverse().find((options: AcpStreamOptions) => options.connectionId === connectionId);
-		if (!found) throw new Error(`no stream was opened for ${connectionId}`);
-		return found;
-	}
-
-	deliver(frame: AcpStreamFrame): void {
-		this.last.onFrame(frame);
-	}
-
-	drop(): void {
-		this.last.onDropped?.();
-	}
-}
-
-function frame(sequence: number): Extract<AcpStreamFrame, { kind: "event" }> {
-	return {
-		kind: "event",
-		connectionId: CONNECTION,
-		generation: 1,
-		sequence,
-		sessionId: SESSION,
-		turnId: null,
-		event: { kind: "turnStarted" },
-	};
-}
-
-const GAP: AcpStreamFrame = {
-	kind: "gap",
-	code: "stream_gap",
-	message: "sequence 3 is no longer held",
-	connectionId: CONNECTION,
-	sessionId: null,
-	operation: null,
-	retryable: false,
-};
-
-/** Answer each command with what its Rust counterpart returns. */
-function answering(overrides: Record<string, unknown> = {}) {
-	return (command: string) => {
-		if (command in overrides) return Promise.resolve(overrides[command]);
-		switch (command) {
-			case "acp_connect":
-			case "acp_reconnect":
-			case "acp_connection_snapshot":
-				return Promise.resolve(snapshot());
-			case "acp_pending_interactions":
-				return Promise.resolve([]);
-			case "acp_session_new":
-			case "acp_session_load":
-				return Promise.resolve({ sessionId: SESSION, state: "idle", cwd: ROOT });
-			default:
-				return Promise.resolve(undefined);
-		}
-	};
+		...frame(sequence),
+		...(turnId ? { turnId } : {}),
+		event: {
+			kind: "sessionUpdate",
+			update: { sessionUpdate: "user_message", messageId: `u${sequence}`, content: [{ type: "text", text }] } as never,
+		},
+	} as const;
 }
 
 let streams: FakeStreams;
@@ -159,7 +69,7 @@ describe("acpClient: opening a connection", () => {
 						kind: "permission",
 						requestId: "req-1",
 						sessionId: SESSION,
-						request: { sessionId: SESSION, toolCall: {}, options: [] },
+						request: { sessionId: SESSION, title: "Permission", options: [] },
 					},
 				],
 			}),
@@ -172,6 +82,41 @@ describe("acpClient: opening a connection", () => {
 });
 
 describe("acpClient: a stream that stops", () => {
+	// Catches replayed journal frames duplicating both prompt bubbles and streamed reply chunks.
+	it("projects each journal event once across a stream resume", async () => {
+		await client.connect(ROOT);
+		const prompt = {
+			...frame(2),
+			event: {
+				kind: "sessionUpdate",
+				update: {
+					sessionUpdate: "user_message",
+					messageId: "u1",
+					content: [{ type: "text", text: "Review this" }],
+				} as never,
+			},
+		} as const;
+		const chunk = {
+			...frame(3),
+			event: {
+				kind: "sessionUpdate",
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Yes. " } },
+			},
+		} as const;
+		streams.deliver(prompt);
+		streams.deliver(chunk);
+		streams.drop();
+		await vi.waitFor(() => expect(streams.opened).toHaveLength(2));
+		streams.deliver(prompt);
+		streams.deliver(chunk);
+		// A different sequence with identical text is legitimate, not a duplicate frame.
+		streams.deliver({ ...chunk, sequence: 4 });
+		expect(acpTranscript.entries(SESSION)).toEqual([
+			expect.objectContaining({ kind: "user", text: "Review this" }),
+			expect.objectContaining({ kind: "agent", text: "Yes. Yes. " }),
+		]);
+	});
+
 	// The socket dropping says nothing about the journal — the events are still
 	// there. Resuming at the cursor is what makes a dropped connection invisible
 	// to the person reading the panel.
@@ -182,20 +127,6 @@ describe("acpClient: a stream that stops", () => {
 		await vi.waitFor(() => expect(streams.opened).toHaveLength(2));
 
 		expect(streams.last.afterSequence).toBe(5);
-	});
-
-	// A gap is terminal and not recoverable by reading again: the journal no
-	// longer holds what the cursor asks for, so resuming would ask for it
-	// forever. The store makes it visible instead, and a person decides.
-	it("does not resume after a gap", async () => {
-		await client.connect(ROOT);
-		streams.deliver(frame(2));
-		streams.deliver(GAP);
-		streams.drop();
-		await vi.waitFor(() => expect(acpStore.gap(CONNECTION)?.code).toBe("stream_gap"));
-
-		expect(streams.opened).toHaveLength(1);
-		expect(acpStore.isStreaming(CONNECTION)).toBe(false);
 	});
 
 	// `end` means the journal finished with nothing missing — a settled
@@ -246,6 +177,8 @@ describe("acpClient: talking to a session", () => {
 		await client.prompt(CONNECTION, SESSION, "from phone");
 		expect(acpTranscript.entries(SESSION)).toEqual([]);
 		streams.deliver({ ...frame(2), turnId: "phone-queued", event: { kind: "promptSent", text: "from phone" } });
+		expect(acpTranscript.entries(SESSION)).toEqual([]);
+		streams.deliver(userMessage(3, "from phone", "phone-queued"));
 		expect(acpTranscript.entries(SESSION)).toEqual([expect.objectContaining({ kind: "user", text: "from phone" })]);
 	});
 	// Catches: a caller bypasses the composer and sends an image to an incapable agent.
@@ -273,9 +206,8 @@ describe("acpClient: talking to a session", () => {
 				promptAudio: false,
 				promptEmbeddedContext: false,
 				mcpStdio: false,
-				mcpHttp: true,
 				mcpSse: false,
-				mcpAcp: true,
+				mcpAcp: false,
 				clientFormElicitation: true,
 				clientBooleanConfig: false,
 				egoHoldVersion: null,
@@ -291,8 +223,21 @@ describe("acpClient: talking to a session", () => {
 			sessionId: SESSION,
 			prompt: [{ type: "image", mimeType: "image/png", data: "iVBORw==" }],
 			viewedRepo: null,
+			idempotencyKey: null,
 		});
-		streams.deliver({ ...frame(2), event: { kind: "promptSent", text: "Image" } });
+		streams.deliver({
+			...frame(2),
+			event: {
+				kind: "sessionUpdate",
+				update: {
+					sessionUpdate: "user_message",
+					messageId: "image-only",
+					// ego journals only the prompt's text, so an image-only prompt echoes as empty text.
+					content: [{ type: "text", text: "" }],
+				} as never,
+			},
+		});
+		// Catches: an image-only accepted message rendering no user row at all.
 		expect(acpTranscript.entries(SESSION)).toEqual([expect.objectContaining({ kind: "user", text: "Image" })]);
 	});
 
@@ -305,6 +250,7 @@ describe("acpClient: talking to a session", () => {
 			sessionId: SESSION,
 			prompt: [{ type: "text", text: "hello" }],
 			viewedRepo: "/repo/viewed",
+			idempotencyKey: null,
 		});
 	});
 
@@ -321,6 +267,7 @@ describe("acpClient: talking to a session", () => {
 				{ type: "resource_link", uri: "file:///repo/.tuic/attachments/1-report.pdf", name: "report.pdf" },
 			],
 			viewedRepo: null,
+			idempotencyKey: null,
 		});
 	});
 
@@ -353,11 +300,27 @@ describe("acpClient: talking to a session", () => {
 		expect(acpTranscript.entries(SESSION)).toEqual([]);
 	});
 
+	// Catches: the composer target being dropped before either transport sees it.
+	it("forwards the displayed turn id with a steering submission", async () => {
+		await client.connect(ROOT);
+		await client.prompt(CONNECTION, SESSION, "Correct course", [], ROOT, [], "steer-key", undefined, "displayed-turn");
+		expect(mockInvoke).toHaveBeenCalledWith(
+			"acp_session_prompt",
+			expect.objectContaining({
+				steerTurnId: "displayed-turn",
+				idempotencyKey: "steer-key",
+				prompt: [{ type: "text", text: "Correct course" }],
+				viewedRepo: ROOT,
+			}),
+		);
+	});
+
 	it("shows the message when the server reports it reached the agent", async () => {
 		await client.connect(ROOT);
 
 		await client.prompt(CONNECTION, SESSION, "hello");
 		streams.deliver({ ...frame(2), event: { kind: "promptSent", text: "hello" } });
+		streams.deliver(userMessage(3, "hello"));
 
 		expect(acpTranscript.entries(SESSION)).toEqual([expect.objectContaining({ kind: "user", text: "hello" })]);
 	});
@@ -379,6 +342,160 @@ describe("acpClient: talking to a session", () => {
 		]);
 	});
 
+	// Catches: a replay that failed after part of the history put back the old
+	// copy, so the person reads a stale transcript instead of what ego replayed.
+	it("keeps the replayed prefix when the resume fails with replayTruncated", async () => {
+		await client.connect(ROOT);
+		acpTranscript.noteUserMessage(SESSION, "the old copy");
+		mockInvoke.mockImplementation((command: string) => {
+			if (command !== "acp_session_load") return answering()(command);
+			streams.deliver({
+				...frame(2),
+				event: {
+					kind: "sessionUpdate",
+					update: {
+						sessionUpdate: "user_message",
+						messageId: "m1",
+						content: [{ type: "text", text: "replayed" }],
+					} as never,
+				},
+			});
+			return Promise.reject({ code: "agent_error", message: "session not found", replayTruncated: true });
+		});
+
+		await expect(client.loadSession(CONNECTION, SESSION, ROOT)).rejects.toMatchObject({ replayTruncated: true });
+		expect(acpTranscript.entries(SESSION).map((entry) => ("text" in entry ? entry.text : entry.kind))).not.toContain(
+			"the old copy",
+		);
+	});
+
+	// Catches a refused load erasing state in a goal-only conversation.
+	it("restores a goal even when a refused load had no messages to restore", async () => {
+		await client.connect(ROOT);
+		const goal = {
+			objective: "Verify the fixture artifact",
+			goalId: "01a22153-722b-7493-828f-0027690f3f5d",
+			goalState: "active",
+			goalStop: "goal check returned an invalid verdict",
+			goalContinuationTurns: 0,
+			goalStatus: "stopped",
+		};
+		streams.deliver({
+			...frame(2),
+			event: {
+				kind: "sessionUpdate",
+				update: {
+					sessionUpdate: "session_info_update",
+					_meta: Object.fromEntries(Object.entries(goal).map(([key, value]) => [`it.straus.ego/${key}`, value])),
+				},
+			},
+		});
+		expect(acpTranscript.goal(SESSION)).toEqual(goal);
+		mockInvoke.mockImplementation((command: string) =>
+			command === "acp_session_load"
+				? Promise.reject(new Error("no such session"))
+				: answering({ acp_connection_snapshot: snapshot({ latestSequence: 2 }) })(command),
+		);
+
+		await expect(client.loadSession(CONNECTION, SESSION, ROOT)).rejects.toThrow("no such session");
+		expect(acpTranscript.entries(SESSION)).toEqual([]);
+		expect(acpTranscript.goal(SESSION)).toEqual(goal);
+	});
+
+	function idleAttachment(): AcpAttachmentSnapshot {
+		return {
+			sessionId: SESSION,
+			cwd: ROOT,
+			state: "idle",
+			additionalDirectories: [],
+			configOptions: [],
+			usage: null,
+			activeTurn: null,
+			pendingPermissionIds: [],
+			pendingElicitationIds: [],
+		};
+	}
+
+	it("adopts a same-generation host attachment missing locally without clearing live history", async () => {
+		await client.connect(ROOT);
+		streams.deliver(userMessage(2, "Already delivered on this connection"));
+		const attachment = idleAttachment();
+		mockInvoke.mockImplementation((command: string) => {
+			if (command === "acp_session_load") return Promise.reject(new Error("duplicate host attachment"));
+			return answering({ acp_connection_snapshot: snapshot({ latestSequence: 2, attachments: [attachment] }) })(
+				command,
+			);
+		});
+
+		await client.loadSession(CONNECTION, SESSION, ROOT);
+
+		expect(acpStore.attachment(CONNECTION, SESSION)?.sessionId).toBe(SESSION);
+		expect(mockInvoke.mock.calls.some(([command]) => command === "acp_session_load")).toBe(false);
+		expect(acpTranscript.entries(SESSION)).toEqual([
+			expect.objectContaining({ kind: "user", text: "Already delivered on this connection" }),
+		]);
+		expect(streams.opened).toHaveLength(1);
+	});
+
+	// Catches a delayed adoption of A restoring B's already-settled turn from an older snapshot.
+	it("adopts a delayed host attachment without rolling back a sibling turn", async () => {
+		const sibling = "sibling";
+		const turnId = "sibling-turn";
+		const attachment = idleAttachment();
+		const running: AcpAttachmentSnapshot = {
+			...attachment,
+			sessionId: sibling,
+			state: "prompting",
+			activeTurn: { turnId, state: "running", stopReason: null, usage: null },
+		};
+		const settled: AcpAttachmentSnapshot = {
+			...running,
+			state: "idle",
+			activeTurn: { turnId, state: "settled", stopReason: "end_turn", usage: null },
+		};
+		mockInvoke.mockImplementation(answering({ acp_connect: snapshot({ attachments: [running] }) }));
+		await client.connect(ROOT);
+		const delayed = Promise.withResolvers<AcpConnectionSnapshot>();
+		mockInvoke.mockImplementationOnce(() => delayed.promise);
+		mockInvoke.mockImplementation(
+			answering({
+				acp_connection_snapshot: snapshot({ latestSequence: 3, attachments: [attachment, settled] }),
+			}),
+		);
+
+		const stale = structuredClone(snapshot({ latestSequence: 2, attachments: [attachment, running] }));
+		const load = client.loadSession(CONNECTION, SESSION, ROOT);
+		streams.deliver({
+			...frame(3),
+			sessionId: sibling,
+			turnId,
+			event: { kind: "turnSettled", stopReason: "end_turn", usage: null },
+		});
+		delayed.resolve(stale);
+		await load;
+
+		expect(acpStore.attachment(CONNECTION, SESSION)).toEqual(attachment);
+		expect(acpStore.attachment(CONNECTION, sibling)).toEqual(settled);
+		expect(acpStore.cursor(CONNECTION)).toBe(3);
+		expect(mockInvoke).not.toHaveBeenCalledWith("acp_session_load", expect.anything());
+		expect(streams.opened).toHaveLength(1);
+	});
+
+	it("does not adopt a mismatched snapshot or hide an unrelated load refusal", async () => {
+		await client.connect(ROOT);
+		const refusal = { code: "invalid_input", message: "Workspace refused" };
+		mockInvoke.mockImplementation((command: string) => {
+			if (command === "acp_session_load") return Promise.reject(refusal);
+			return answering({
+				acp_connection_snapshot: snapshot({ generation: 2, attachments: [idleAttachment()] }),
+			})(command);
+		});
+
+		await expect(client.loadSession(CONNECTION, SESSION, ROOT)).rejects.toEqual(refusal);
+		expect(acpStore.connection(CONNECTION)?.generation).toBe(1);
+		expect(acpStore.attachment(CONNECTION, SESSION)).toBeNull();
+	});
+
 	it("clears the transcript for a load that succeeds, so the replay does not double it", async () => {
 		await client.connect(ROOT);
 		acpTranscript.noteUserMessage(SESSION, "what was said before");
@@ -392,7 +509,7 @@ describe("acpClient: talking to a session", () => {
 	// one finished glob, then an exec that asked for permission and was never
 	// decided — ToolCallStarted + PermissionRequested, no ToolCallCompleted, no
 	// TurnCompleted. ego's replay (serve.rs emit_attachment) projects it as
-	// tool_call, in_progress and ends with a session_info_update.
+	// tool_call_update, in_progress and ends with a replay_complete update.
 	describe("replay of a session that ended mid-call", () => {
 		const update = (sequence: number, body: Record<string, unknown>) =>
 			streams.deliver({ ...frame(sequence), event: { kind: "sessionUpdate", update: body as never } });
@@ -401,10 +518,10 @@ describe("acpClient: talking to a session", () => {
 		const replay = async () => {
 			await client.connect(ROOT);
 			await client.loadSession(CONNECTION, SESSION, ROOT);
-			update(2, { sessionUpdate: "tool_call", toolCallId: "glob", title: "glob", status: "pending" });
+			update(2, { sessionUpdate: "tool_call_update", toolCallId: "glob", title: "glob", status: "pending" });
 			update(3, { sessionUpdate: "tool_call_update", toolCallId: "glob", status: "in_progress" });
 			update(4, { sessionUpdate: "tool_call_update", toolCallId: "glob", status: "completed" });
-			update(5, { sessionUpdate: "tool_call", toolCallId: "exec", title: "exec", status: "pending" });
+			update(5, { sessionUpdate: "tool_call_update", toolCallId: "exec", title: "exec", status: "pending" });
 			update(6, { sessionUpdate: "tool_call_update", toolCallId: "exec", status: "in_progress" });
 		};
 
@@ -414,7 +531,7 @@ describe("acpClient: talking to a session", () => {
 			await replay();
 			expect(statuses()).toEqual(["completed", "in_progress"]);
 
-			update(7, { sessionUpdate: "session_info_update", title: null });
+			update(7, { sessionUpdate: "replay_complete" });
 
 			expect(statuses()).toEqual(["completed", "failed"]);
 		});
@@ -424,7 +541,7 @@ describe("acpClient: talking to a session", () => {
 		// live data (failed instead of the call's real outcome).
 		it("lets a later update of the same call win over the settled status", async () => {
 			await replay();
-			update(7, { sessionUpdate: "session_info_update", title: null });
+			update(7, { sessionUpdate: "replay_complete" });
 
 			update(8, { sessionUpdate: "tool_call_update", toolCallId: "exec", status: "in_progress" });
 			expect(statuses()).toEqual(["completed", "in_progress"]);
@@ -432,11 +549,39 @@ describe("acpClient: talking to a session", () => {
 			expect(statuses()).toEqual(["completed", "completed"]);
 		});
 
+		// Catches: a replay cut short by a failed connection shown as the whole history.
+		it("says the history is truncated when the connection fails before replay_complete", async () => {
+			await replay();
+			streams.deliver({ ...frame(7), event: { kind: "connectionState", state: "failed" } as never });
+
+			expect(acpTranscript.entries(SESSION).at(-1)).toMatchObject({ kind: "notice" });
+		});
+
+		// Catches: the backend's replayTruncated event ignored, so a replay cut
+		// short while the connection stays up reads as the whole history.
+		it("says the history is truncated when the backend reports replayTruncated", async () => {
+			await replay();
+			streams.deliver({ ...frame(7), event: { kind: "replayTruncated", message: "session not found" } });
+
+			expect(acpTranscript.entries(SESSION).at(-1)).toMatchObject({ kind: "notice" });
+			expect(statuses()).toEqual(["completed", "in_progress"]);
+		});
+
+		// Catches: a complete replay followed by a normal close reported as truncated.
+		it("does not say it for a replay that reached replay_complete", async () => {
+			await replay();
+			update(7, { sessionUpdate: "replay_complete" });
+			const before = acpTranscript.entries(SESSION).length;
+			streams.deliver({ ...frame(8), event: { kind: "connectionState", state: "closed" } as never });
+
+			expect(acpTranscript.entries(SESSION)).toHaveLength(before);
+		});
+
 		// Catches: a title update of a running session, long after the load,
 		// failing its live calls.
 		it("settles once per load", async () => {
 			await replay();
-			update(7, { sessionUpdate: "session_info_update", title: null });
+			update(7, { sessionUpdate: "replay_complete" });
 			update(8, { sessionUpdate: "tool_call_update", toolCallId: "exec", status: "in_progress" });
 
 			update(9, { sessionUpdate: "session_info_update", title: "renamed" });
@@ -445,10 +590,11 @@ describe("acpClient: talking to a session", () => {
 		});
 	});
 
-	// ego does not replay inherited history for a fork child, so the child's
-	// transcript is the parent's copy. The parent's own must stay untouched: it
-	// is still a live tab.
-	it("forks into a child that carries the parent's transcript and leaves the parent's intact", async () => {
+	// ACP v2: the backend attaches the child with a replaying `session/resume`,
+	// so the child's history arrives on the stream as ego replays it. Copying
+	// the parent's transcript here as well would show every inherited message
+	// twice. The parent's own must stay untouched: it is still a live tab.
+	it("forks into a child without copying the parent's transcript and leaves the parent's intact", async () => {
 		await client.connect(ROOT);
 		acpTranscript.noteUserMessage(SESSION, "what was said before");
 		const CHILD = "01932d5e-0000-7000-8000-0000000000dd";
@@ -463,7 +609,7 @@ describe("acpClient: talking to a session", () => {
 			authority: { cwd: ROOT, additionalDirectories: [] },
 		});
 		const said = [expect.objectContaining({ kind: "user", text: "what was said before" })];
-		expect(acpTranscript.entries(CHILD)).toEqual(said);
+		expect(acpTranscript.entries(CHILD)).toEqual([]);
 		expect(acpTranscript.entries(SESSION)).toEqual(said);
 	});
 
@@ -637,8 +783,9 @@ describe("acpClient: letting go", () => {
 	});
 });
 
-// Catches: atMessageId dropped and the child showing all four replies after a mid-history fork.
-it("forks from the second of four replies without changing the parent", async () => {
+// Catches: atMessageId dropped, a client-side copy of the parent's prefix
+// doubling the child's replayed history, or the parent changed by a fork.
+it("forks from the second of four replies without copying or changing the parent", async () => {
 	const streams = new FakeStreams();
 	const client = createAcpClient(streams.open);
 	await client.connect(ROOT);
@@ -665,12 +812,7 @@ it("forks from the second of four replies without changing the parent", async ()
 		authority: { cwd: ROOT, additionalDirectories: [] },
 		atMessageId: "reply-2",
 	});
-	expect(acpTranscript.entries(child).map((entry) => ("text" in entry ? entry.text : ""))).toEqual([
-		"prompt 1",
-		"reply 1",
-		"prompt 2",
-		"reply 2",
-	]);
+	expect(acpTranscript.entries(child)).toEqual([]);
 	expect(acpTranscript.entries(SESSION)).toHaveLength(8);
 });
 
@@ -788,7 +930,6 @@ it("deletes durable history through the ACP delete command and refreshes attachm
 		configOptions: [],
 		usage: null,
 		activeTurn: null,
-		queuedPrompts: [],
 		pendingPermissionIds: [],
 		pendingElicitationIds: [],
 	};
@@ -815,4 +956,30 @@ it("keeps accepted deletion successful when its following snapshot fails", async
 	} finally {
 		failure.mockRestore();
 	}
+});
+
+// Catches: an ended/disconnected stream retains reasoning or its late callback revives a dead turn.
+it.each(["end", "gap", "disconnect"])("clears reasoning on %s and ignores the abandoned stream", async (terminal) => {
+	await client.connect(ROOT);
+	const stream = streams.last;
+	const sent = { ...frame(2), turnId: "turn", event: { kind: "promptSent" as const, text: "accepted" } };
+	stream.onFrame(sent);
+	stream.onFrame({
+		...frame(3),
+		turnId: "turn",
+		event: {
+			kind: "sessionUpdate",
+			update: {
+				sessionUpdate: "agent_thought_chunk",
+				content: { type: "text", text: "preserved" },
+			},
+		},
+	});
+	expect(acpTranscript.reasoning(SESSION, CONNECTION)).toBe("preserved");
+	if (terminal === "disconnect") await client.disconnect(CONNECTION);
+	else stream.onFrame(terminal === "gap" ? GAP : { kind: "end" });
+	expect(acpTranscript.reasoning(SESSION, CONNECTION)).toBeNull();
+	stream.onFrame({ ...sent, sequence: 4, turnId: "late-turn" });
+	expect(acpTranscript.reasoning(SESSION, CONNECTION)).toBeNull();
+	expect(acpTranscript.entries(SESSION).find((entry) => entry.kind === "thought")?.text).toBe("preserved");
 });

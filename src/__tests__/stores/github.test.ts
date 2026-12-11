@@ -173,11 +173,11 @@ describe("githubStore", () => {
 			labels: [],
 			is_draft: false,
 			base_ref_name: "main",
+			is_cross_repository: false,
 			head_ref_oid: "abc1234",
 			created_at: "2026-01-15T10:00:00Z",
 			updated_at: "2026-01-15T12:00:00Z",
-			merge_state_label: { label: "Ready to merge", css_class: "clean" },
-			review_state_label: null,
+			merge_readiness: "ready",
 			merge_commit_allowed: true,
 			squash_merge_allowed: true,
 			rebase_merge_allowed: true,
@@ -290,6 +290,24 @@ describe("githubStore", () => {
 
 				expect(store.state.repos["/repo1"].lastPolled).toBeGreaterThanOrEqual(before);
 				expect(store.state.repos["/repo1"].lastPolled).toBeLessThanOrEqual(after);
+			});
+		});
+	});
+
+	describe("pollRemoteStatus() for a worktree checkout", () => {
+		const status = { ahead: 1, behind: 2 };
+
+		// Catches: a removed worktree keeping its checkoutStatus key, so every github-pr-update
+		// re-polls it forever (and keeps showing its stale ahead/behind).
+		it("forgets a checkout whose status can no longer be read", async () => {
+			await testInScopeAsync(async () => {
+				mockInvoke.mockResolvedValueOnce(status);
+				await store.pollRemoteStatus("/repo1__wt/feat");
+				expect(store.getRemoteStatus("/repo1__wt/feat")).toEqual(status);
+
+				mockInvoke.mockRejectedValueOnce(new Error("no such worktree"));
+				await store.pollRemoteStatus("/repo1__wt/feat");
+				expect(store.getRemoteStatus("/repo1__wt/feat")).toBeNull();
 			});
 		});
 	});
@@ -467,6 +485,30 @@ describe("githubStore", () => {
 				expect(issues).toHaveLength(1);
 				expect(issues[0].title).toBe("Bug");
 
+				store.stopPolling();
+			});
+		});
+
+		it("keeps the row object of an issue a later poll only updates", async () => {
+			// catches: a poll that replaces every issue, remounting the expanded one and its reply draft
+			await testInScopeAsync(async () => {
+				store.startPolling();
+				await vi.advanceTimersByTimeAsync(0);
+				const issue = { number: 1, title: "Bug", state: "OPEN", comments_count: 0 };
+				emitEvent("github-issues-update", { repo_path: "/repo1", issues: [issue, { ...issue, number: 2 }] });
+				const before = store.getRepoIssues("/repo1")[0];
+
+				emitEvent("github-issues-update", {
+					repo_path: "/repo1",
+					issues: [
+						{ ...issue, comments_count: 3 },
+						{ ...issue, number: 2 },
+					],
+				});
+
+				const after = store.getRepoIssues("/repo1");
+				expect(after[0]).toBe(before);
+				expect(after[0].comments_count).toBe(3);
 				store.stopPolling();
 			});
 		});

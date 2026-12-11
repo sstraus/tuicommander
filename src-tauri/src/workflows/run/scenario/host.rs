@@ -26,6 +26,15 @@ pub(super) struct CountingHost {
 }
 
 impl NeutralHost for CountingHost {
+    fn reconciliation_interval_ms(&self) -> Option<i64> {
+        self.inner.reconciliation_interval_ms()
+    }
+    fn periodically_reconciles(&self, effect: &NeutralEffect) -> bool {
+        self.inner.periodically_reconciles(effect)
+    }
+    fn question_deadline_ms(&self, effect: &NeutralEffect) -> Option<i64> {
+        self.inner.question_deadline_ms(effect)
+    }
     fn context(&self, invocation: &NeutralInvocation) -> Result<Box<dyn HostContext>, String> {
         self.inner.context(invocation)
     }

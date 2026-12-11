@@ -2,7 +2,11 @@ import { onCleanup, onMount } from "solid-js";
 import { ContentRenderer } from "../../ui/ContentRenderer";
 
 /** Keep reader-owned disclosure state when the provider refreshes the Markdown. */
-export function TaskMarkdown(props: { content: string }) {
+export function TaskMarkdown(props: {
+	content: string;
+	/** Task checkbox clicks (0-based source line); without it the boxes do nothing. */
+	onCheckboxToggle?: (sourceLine: number) => void;
+}) {
 	let root: HTMLDivElement | undefined;
 	const expanded = new Map<string, boolean>();
 	const sections = () => Array.from(root?.querySelectorAll("details") ?? []);
@@ -31,7 +35,11 @@ export function TaskMarkdown(props: { content: string }) {
 	});
 	return (
 		<div ref={root}>
-			<ContentRenderer content={props.content} untrustedContent />
+			<ContentRenderer
+				content={props.content}
+				untrustedContent
+				onCheckboxToggle={props.onCheckboxToggle ? (line) => props.onCheckboxToggle?.(line) : undefined}
+			/>
 		</div>
 	);
 }

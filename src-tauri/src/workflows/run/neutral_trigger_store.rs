@@ -14,30 +14,58 @@ pub(super) struct TriggerIntent {
     pub request: NeutralStartRequest,
     pub admission: TriggerAdmission,
 }
-const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS neutral_trigger_intents (
- receipt TEXT PRIMARY KEY, project TEXT NOT NULL, binding_id TEXT NOT NULL,
- resource TEXT NOT NULL, generation TEXT NOT NULL, replay_id TEXT NOT NULL,
- document TEXT NOT NULL, run_id TEXT,
- UNIQUE(project,binding_id,resource,generation,replay_id));
- CREATE TABLE IF NOT EXISTS neutral_trigger_resources (
- project TEXT NOT NULL,binding_id TEXT NOT NULL,resource TEXT NOT NULL,
- active_run TEXT,pending_receipt TEXT,
- PRIMARY KEY(project,binding_id,resource));
- CREATE TABLE IF NOT EXISTS neutral_trigger_self_events (
- project TEXT NOT NULL,binding_id TEXT NOT NULL,resource TEXT NOT NULL,generation TEXT NOT NULL,
- effect_digest TEXT NOT NULL, PRIMARY KEY(project,binding_id,resource,generation));
- CREATE TABLE IF NOT EXISTS neutral_trigger_self_writes (
- project TEXT NOT NULL,binding_id TEXT NOT NULL,resource TEXT NOT NULL,base_generation TEXT NOT NULL,
- label TEXT NOT NULL,effect_digest TEXT NOT NULL,
- PRIMARY KEY(project,binding_id,resource,base_generation,label));
- CREATE TABLE IF NOT EXISTS neutral_trigger_baselines (
- project TEXT NOT NULL,binding_id TEXT NOT NULL,revision INTEGER NOT NULL,
- PRIMARY KEY(project,binding_id));";
 impl RunStore {
     pub(super) fn trigger_connection(&self) -> Result<Connection, String> {
-        let conn = self.connect()?;
-        conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
-        Ok(conn)
+        self.connect()
+    }
+    pub(super) fn retain_trigger_mapping_failure(
+        &self,
+        project: &str,
+        binding: &str,
+        event: &TriggerEvent,
+    ) -> Result<(), String> {
+        let conn = self.trigger_connection()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO neutral_trigger_mapping_waits VALUES (?1,?2,?3,?4,?5)",
+            params![
+                project,
+                binding,
+                event.resource,
+                event.generation,
+                serde_json::to_string(event).map_err(|e| e.to_string())?
+            ],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+    pub(super) fn trigger_mapping_waits(
+        &self,
+        project: &str,
+    ) -> Result<Vec<(String, TriggerEvent)>, String> {
+        let conn = self.trigger_connection()?;
+        let mut query = conn.prepare("SELECT binding_id,event FROM neutral_trigger_mapping_waits WHERE project=?1 ORDER BY rowid").map_err(|e| e.to_string())?;
+        let rows = query
+            .query_map([project], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            .map_err(|e| e.to_string())?;
+        rows.into_iter()
+            .map(|(binding, event)| {
+                Ok((
+                    binding,
+                    serde_json::from_str(&event).map_err(|e| e.to_string())?,
+                ))
+            })
+            .collect()
+    }
+    pub(super) fn clear_trigger_mapping_wait(
+        &self,
+        project: &str,
+        binding: &str,
+        event: &TriggerEvent,
+    ) -> Result<(), String> {
+        self.trigger_connection()?.execute("DELETE FROM neutral_trigger_mapping_waits WHERE project=?1 AND binding_id=?2 AND resource=?3 AND generation=?4", params![project,binding,event.resource,event.generation]).map(|_| ()).map_err(|e|e.to_string())
     }
     pub(super) fn reserve_trigger(
         &self,
@@ -78,8 +106,36 @@ impl RunStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        if let Some(intent) = read_intent(&tx, &receipt)? {
+        if let Some(intent) = read_intent(&tx, &receipt)?
+            && !(enqueue && event.event == "manual" && intent.admission.disposition == "superseded")
+        {
             return Ok(intent);
+        }
+        if enqueue
+            && replay_id.is_empty()
+            && event.kind == "pull_request"
+            && event.source == crate::workflows::trigger::TriggerSource::Github
+            && event.values.contains_key("head")
+            && event.values.contains_key("base")
+        {
+            let mut query = tx.prepare("SELECT document FROM neutral_trigger_intents WHERE project=?1 AND binding_id=?2 AND resource=?3 AND replay_id='' ORDER BY rowid").map_err(|e| e.to_string())?;
+            let rows = query
+                .query_map(params![project, binding, event.resource], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let prior: TriggerIntent = serde_json::from_str(&row.map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+                if prior.admission.disposition != "baseline"
+                    && prior.admission.disposition != "superseded"
+                    && prior.event.values.get("head") == event.values.get("head")
+                    && prior.event.values.get("base") == event.values.get("base")
+                    && prior.event.values.get("base_ref") == event.values.get("base_ref")
+                {
+                    return Ok(prior);
+                }
+            }
         }
         request.request_id = format!("trigger:{receipt}");
         let intent = TriggerIntent {
@@ -96,7 +152,7 @@ impl RunStore {
             request,
         };
         tx.execute("INSERT INTO neutral_trigger_intents(receipt,project,binding_id,resource,generation,replay_id,document)
-            VALUES(?1,?2,?3,?4,?5,?6,?7)",params![receipt,project,binding,intent.event.resource,intent.event.generation,replay_id,
+            VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(receipt) DO UPDATE SET document=excluded.document",params![receipt,project,binding,intent.event.resource,intent.event.generation,replay_id,
             serde_json::to_string(&intent).map_err(|e|e.to_string())?]).map_err(|e|e.to_string())?;
         if enqueue {
             // A newer intent takes the resource slot; the intent it replaces can
@@ -191,6 +247,31 @@ impl RunStore {
             .map_err(|e| e.to_string())?;
         rows.map(|r| r.map_err(|e| e.to_string())).collect()
     }
+    /// A refused manual start is not permission for later automatic admission.
+    pub(super) fn supersede_trigger(&self, receipt: &str) -> Result<(), String> {
+        let mut conn = self.trigger_connection()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let mut intent = read_intent(&tx, receipt)?.ok_or("trigger intent missing")?;
+        if intent.admission.run_id.is_none() {
+            intent.admission.disposition = "superseded".into();
+            tx.execute(
+                "UPDATE neutral_trigger_intents SET document=?2 WHERE receipt=?1",
+                params![
+                    receipt,
+                    serde_json::to_string(&intent).map_err(|e| e.to_string())?
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE neutral_trigger_resources SET pending_receipt=NULL WHERE pending_receipt=?1",
+                [receipt],
+            ).map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     pub(super) fn trigger_started(&self, intent: &TriggerIntent, run: &str) -> Result<(), String> {
         let mut updated = intent.clone();
         updated.admission.run_id = Some(run.into());
@@ -245,6 +326,26 @@ impl RunStore {
             &receipt.ok_or("retained trigger snapshot not found")?,
         )?
         .ok_or("trigger intent missing".into())
+    }
+    /// The newest generation the binding retained for `resource`. GitHub
+    /// generations count up from 1; text generations sort last by insertion.
+    pub(super) fn latest_trigger_generation(
+        &self,
+        project: &str,
+        binding: &str,
+        resource: &str,
+    ) -> Result<String, String> {
+        self.trigger_connection()?
+            .query_row(
+                "SELECT generation FROM neutral_trigger_intents WHERE
+            project=?1 AND binding_id=?2 AND resource=?3 AND replay_id=''
+            ORDER BY CAST(generation AS INTEGER) DESC, rowid DESC LIMIT 1",
+                params![project, binding, resource],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "retained trigger snapshot not found".into())
     }
     /// A run is about to add `label` to the issue it was admitted for. The claim names the run's binding and its admitted generation; the
     /// poll that observes exactly this label on the next generation records the

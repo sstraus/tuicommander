@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol::schema::v1;
+use crate::acp::schema as acp;
 use serde::Serialize;
 
 use super::{
@@ -67,7 +67,7 @@ pub(crate) struct EgoTurn {
     /// Everything ego said, in order, with the surrounding blank space removed.
     pub text: String,
     /// How the turn ended, in ego's own vocabulary.
-    pub stop_reason: v1::StopReason,
+    pub stop_reason: acp::StopReason,
     /// How many questions were refused because nobody was there to answer.
     ///
     /// Non-zero with empty `text` is the diagnosis for the one failure this
@@ -107,8 +107,8 @@ pub(crate) enum Step {
 pub(crate) struct TurnCollector {
     text: String,
     declined: usize,
-    stop_reason: Option<v1::StopReason>,
-    failure: Option<String>,
+    stop_reason: Option<acp::StopReason>,
+    failure: Option<AcpClientError>,
 }
 
 impl TurnCollector {
@@ -120,8 +120,8 @@ impl TurnCollector {
                 // to the answer, and a tool call is work, not an answer; either
                 // one pasted into a terminal by `outputTarget` would be the
                 // model thinking out loud in a person's shell.
-                if let v1::SessionUpdate::AgentMessageChunk(chunk) = update.as_ref()
-                    && let v1::ContentBlock::Text(text) = &chunk.content
+                if let acp::SessionUpdate::AgentMessageChunk(chunk) = update.as_ref()
+                    && let acp::ContentBlock::Text(text) = &chunk.content
                 {
                     self.text.push_str(&text.text);
                 }
@@ -136,11 +136,25 @@ impl TurnCollector {
                 Step::Refuse(Refusal::Elicitation(*request_id))
             }
             AcpClientEvent::TurnSettled { stop_reason, .. } => {
-                self.stop_reason = Some(*stop_reason);
+                self.stop_reason = Some(stop_reason.clone());
                 Step::Done
             }
-            AcpClientEvent::TurnFailed { message, .. } => {
-                self.failure = Some(message.clone());
+            AcpClientEvent::TurnFailed {
+                message,
+                code,
+                data,
+                ..
+            } => {
+                let diagnostic = match data {
+                    Some(serde_json::Value::String(data)) => format!("{message}: {data}"),
+                    Some(data) => format!("{message}: {data}"),
+                    None => message.clone(),
+                };
+                let mut failure =
+                    AcpClientError::new(super::AcpClientErrorCode::AgentError, diagnostic);
+                failure.agent_code = *code;
+                failure.agent_data = data.clone().map(Box::new);
+                self.failure = Some(failure);
                 Step::Done
             }
             // The process is gone. Reading on would wait for a turn that can no
@@ -167,8 +181,8 @@ impl TurnCollector {
         })
     }
 
-    pub(crate) fn failure(&self) -> Option<&str> {
-        self.failure.as_deref()
+    pub(crate) fn failure(&self) -> Option<&AcpClientError> {
+        self.failure.as_ref()
     }
 }
 
@@ -193,6 +207,14 @@ pub(crate) fn extract_json(text: &str) -> &str {
 /// grant, ego finished with nothing to say, and — upstream of this — ego never
 /// ran at all. The first is the one that looks like a bug and is not.
 pub(crate) fn answer_text(turn: EgoTurn) -> Result<String, String> {
+    // A turn cut short (max tokens, refusal, cancel) holds a partial text that must
+    // not pass for an answer (review #145).
+    if turn.stop_reason != acp::StopReason::EndTurn {
+        return Err(format!(
+            "ego's turn did not end normally ({:?}); the partial answer was discarded",
+            turn.stop_reason
+        ));
+    }
     if !turn.text.is_empty() {
         return Ok(turn.text);
     }
@@ -486,7 +508,7 @@ async fn drive(
         .prompt(
             connection_id,
             session_id.clone(),
-            vec![v1::ContentBlock::Text(v1::TextContent::new(prompt))],
+            vec![acp::ContentBlock::Text(acp::TextContent::new(prompt))],
         )
         .await?;
 
@@ -494,11 +516,11 @@ async fn drive(
     // this depth would bound the last step and leave the three before it free.
     let collected = collect(state, connection_id, &mut events, &session_id).await?;
 
-    if let Some(message) = collected.failure() {
-        return Err(
-            AcpClientError::agent_error(connection_id, None, message.to_owned())
-                .with_session_id(session_id),
-        );
+    if let Some(failure) = collected.failure() {
+        return Err(failure
+            .clone()
+            .with_connection_id(connection_id)
+            .with_session_id(session_id));
     }
     let mut turn = collected.finish().ok_or_else(|| {
         AcpClientError::transport_closed(connection_id).with_session_id(session_id.clone())
@@ -517,7 +539,7 @@ async fn collect(
     state: &AppState,
     connection_id: AcpConnectionId,
     events: &mut super::events::AcpEventStream,
-    session_id: &v1::SessionId,
+    session_id: &acp::SessionId,
 ) -> Result<TurnCollector, AcpClientError> {
     let mut collector = TurnCollector::default();
 
@@ -560,13 +582,13 @@ async fn refuse(state: &AppState, connection_id: AcpConnectionId, refusal: Refus
             .respond_permission(
                 connection_id,
                 request_id,
-                v1::RequestPermissionOutcome::Cancelled,
+                acp::RequestPermissionOutcome::Cancelled(acp::CancelledPermissionOutcome::new()),
             )
             .await
             .map(|_| ()),
         Refusal::Elicitation(request_id) => state
             .acp
-            .respond_elicitation(connection_id, request_id, v1::ElicitationAction::Cancel)
+            .respond_elicitation(connection_id, request_id, acp::ElicitationAction::Cancel)
             .await
             .map(|_| ()),
     };
@@ -584,7 +606,10 @@ mod tests {
         let dir = tempfile::TempDir::new_in(tuic_test_support::test_temp_root()).unwrap();
         for (source, target) in [
             ("prompt-turn.jsonl", "scenario.jsonl"),
-            ("ego-initialize.json", "ego-initialize.json"),
+            (
+                "ego-0.4.23-v2-initialize.json",
+                "ego-0.4.23-v2-initialize.json",
+            ),
         ] {
             std::fs::copy(
                 std::path::Path::new("tests/fixtures/acp").join(source),
@@ -610,7 +635,10 @@ mod tests {
         state.config.write().ego_executable = executable.to_string_lossy().into_owned();
         state.config.write().ai_chat_master_prompt =
             "Delegate all work to terminal agents; do not answer directly.".into();
-        // The fixture refuses extra launch instructions and returns two recorded text chunks.
+        // The fixture refuses extra launch instructions and replays a recorded
+        // ego v2 turn: the prompt answer comes before the eight streamed chunks
+        // and the idle that ends the turn, so a turn settled on the answer
+        // would come back short.
         let turn = run_prompt(
             &state,
             dir.path().to_owned(),
@@ -618,7 +646,8 @@ mod tests {
         )
         .await
         .expect("AI Chat instructions must not alter an unattended launch");
-        assert_eq!(turn.text, "onetwo");
+        let expected: Vec<String> = (1..=30).map(|n| n.to_string()).collect();
+        assert_eq!(turn.text, expected.join("\n"));
         assert!(turn.session_id.as_ref().is_some_and(|id| !id.is_empty()));
         let wire = serde_json::to_value(&turn).unwrap();
         assert!(wire.get("sessionId").is_none());
@@ -627,38 +656,90 @@ mod tests {
 
     fn chunk(text: &str) -> AcpClientEvent {
         AcpClientEvent::SessionUpdate {
-            update: Box::new(v1::SessionUpdate::AgentMessageChunk(v1::ContentChunk::new(
-                v1::ContentBlock::Text(v1::TextContent::new(text.to_string())),
-            ))),
+            update: Box::new(acp::SessionUpdate::AgentMessageChunk(
+                acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new(text.to_string())),
+                    "m1",
+                ),
+            )),
         }
     }
 
     fn thought(text: &str) -> AcpClientEvent {
         AcpClientEvent::SessionUpdate {
-            update: Box::new(v1::SessionUpdate::AgentThoughtChunk(v1::ContentChunk::new(
-                v1::ContentBlock::Text(v1::TextContent::new(text.to_string())),
-            ))),
+            update: Box::new(acp::SessionUpdate::AgentThoughtChunk(
+                acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new(text.to_string())),
+                    "m1",
+                ),
+            )),
         }
     }
 
-    fn settled(stop_reason: v1::StopReason) -> AcpClientEvent {
+    fn settled(stop_reason: acp::StopReason) -> AcpClientEvent {
         AcpClientEvent::TurnSettled {
             stop_reason,
             usage: None,
         }
     }
 
+    // Catches: unattended review losing the upstream refusal data behind "Internal error".
     #[test]
     fn a_failed_prompt_ends_an_unattended_turn_with_its_diagnostic() {
-        let mut collector = TurnCollector::default();
-        assert_eq!(
-            collector.observe(&AcpClientEvent::TurnFailed {
-                message: "no capabilities are configured".to_string(),
-                state: crate::acp::AcpAttachmentState::Idle,
-            }),
-            Step::Done
-        );
-        assert_eq!(collector.failure(), Some("no capabilities are configured"));
+        let recorded: AcpClientEvent = serde_json::from_str(include_str!(
+            "../../tests/fixtures/acp/ego-0.5.2-one-shot-perimeter-refusal.json"
+        ))
+        .unwrap();
+        for (event, expected_message, expected_code, expected_data) in [
+            (
+                recorded,
+                "Internal error: process backend failed: perimeter-probe-temp-overlap: TMPDIR /evidence/atdog/instance is inside granted root /evidence; the negative filesystem probe cannot be proven",
+                Some(-32603),
+                Some(serde_json::json!(
+                    "process backend failed: perimeter-probe-temp-overlap: TMPDIR /evidence/atdog/instance is inside granted root /evidence; the negative filesystem probe cannot be proven"
+                )),
+            ),
+            (
+                AcpClientEvent::TurnFailed {
+                    idempotency_key: None,
+                    message: "no capabilities are configured".into(),
+                    state: crate::acp::AcpAttachmentState::Idle,
+                    code: None,
+                    data: None,
+                },
+                "no capabilities are configured",
+                None,
+                None,
+            ),
+            (
+                AcpClientEvent::TurnFailed {
+                    idempotency_key: None,
+                    message: "Refused".into(),
+                    state: crate::acp::AcpAttachmentState::Idle,
+                    code: Some(-32000),
+                    data: Some(serde_json::json!({"kind": "refused"})),
+                },
+                "Refused: {\"kind\":\"refused\"}",
+                Some(-32000),
+                Some(serde_json::json!({"kind": "refused"})),
+            ),
+        ] {
+            let mut collector = TurnCollector::default();
+            assert_eq!(collector.observe(&event), Step::Done);
+            let failure = collector.failure().unwrap();
+            assert_eq!(failure.message, expected_message);
+            assert_eq!(failure.code, super::super::AcpClientErrorCode::AgentError);
+            let wire = serde_json::to_value(failure).unwrap();
+            assert_eq!(
+                wire.get("agentCode"),
+                expected_code.map(serde_json::Value::from).as_ref()
+            );
+            assert_eq!(wire.get("agentData"), expected_data.as_ref());
+            assert!(
+                collector.finish().is_none(),
+                "a refused turn is not an answer"
+            );
+        }
     }
 
     // Catches: Cancel arriving before generation still allowing a new model process.
@@ -689,9 +770,9 @@ mod tests {
     fn permission_asked(request_id: AcpHostRequestId) -> AcpClientEvent {
         AcpClientEvent::PermissionRequested {
             request_id,
-            request: Box::new(v1::RequestPermissionRequest::new(
-                v1::SessionId::from("s1"),
-                v1::ToolCallUpdate::new("t1", v1::ToolCallUpdateFields::new()),
+            request: Box::new(acp::RequestPermissionRequest::new(
+                acp::SessionId::from("s1"),
+                "Run a tool",
                 Vec::new(),
             )),
         }
@@ -700,10 +781,10 @@ mod tests {
     fn elicitation_asked(request_id: AcpHostRequestId) -> AcpClientEvent {
         AcpClientEvent::ElicitationRequested {
             request_id,
-            request: Box::new(v1::CreateElicitationRequest::new(
-                v1::ElicitationMode::Url(v1::ElicitationUrlMode::new(
-                    v1::ElicitationSessionScope::new(v1::SessionId::from("s1")),
-                    v1::ElicitationId::from("e1"),
+            request: Box::new(acp::CreateElicitationRequest::new(
+                acp::ElicitationMode::Url(acp::ElicitationUrlMode::new(
+                    acp::ElicitationSessionScope::new(acp::SessionId::from("s1")),
+                    acp::ElicitationId::from("e1"),
                     "https://example.invalid",
                 )),
                 "which one?",
@@ -760,13 +841,13 @@ mod tests {
         for event in [
             chunk("Hello, "),
             chunk("world"),
-            settled(v1::StopReason::EndTurn),
+            settled(acp::StopReason::EndTurn),
         ] {
             collector.observe(&event);
         }
         let turn = collector.finish().expect("the turn settled");
         assert_eq!(turn.text, "Hello, world");
-        assert_eq!(turn.stop_reason, v1::StopReason::EndTurn);
+        assert_eq!(turn.stop_reason, acp::StopReason::EndTurn);
         assert_eq!(turn.declined, 0);
     }
 
@@ -774,7 +855,7 @@ mod tests {
     fn surrounding_blank_space_is_not_part_of_the_answer() {
         let mut collector = TurnCollector::default();
         collector.observe(&chunk("\n\n  the answer  \n"));
-        collector.observe(&settled(v1::StopReason::EndTurn));
+        collector.observe(&settled(acp::StopReason::EndTurn));
         assert_eq!(collector.finish().expect("settled").text, "the answer");
     }
 
@@ -786,7 +867,7 @@ mod tests {
         for event in [
             thought("let me think"),
             chunk("42"),
-            settled(v1::StopReason::EndTurn),
+            settled(acp::StopReason::EndTurn),
         ] {
             collector.observe(&event);
         }
@@ -804,7 +885,7 @@ mod tests {
             collector.observe(&permission_asked(request_id)),
             Step::Refuse(Refusal::Permission(request_id))
         );
-        collector.observe(&settled(v1::StopReason::EndTurn));
+        collector.observe(&settled(acp::StopReason::EndTurn));
         assert_eq!(collector.finish().expect("settled").declined, 1);
     }
 
@@ -818,7 +899,7 @@ mod tests {
             collector.observe(&elicitation_asked(request_id)),
             Step::Refuse(Refusal::Elicitation(request_id))
         );
-        collector.observe(&settled(v1::StopReason::EndTurn));
+        collector.observe(&settled(acp::StopReason::EndTurn));
         assert_eq!(collector.finish().expect("settled").declined, 1);
     }
 
@@ -826,13 +907,13 @@ mod tests {
     fn a_turn_with_nothing_to_say_still_reports_what_it_asked_for() {
         let mut collector = TurnCollector::default();
         collector.observe(&permission_asked(AcpHostRequestId::new()));
-        collector.observe(&settled(v1::StopReason::Cancelled));
+        collector.observe(&settled(acp::StopReason::Cancelled));
         let turn = collector.finish().expect("settled");
         // An empty answer and "the model wanted a tool this mode cannot grant"
         // look identical without this count. The caller says which one happened.
         assert_eq!(turn.text, "");
         assert_eq!(turn.declined, 1);
-        assert_eq!(turn.stop_reason, v1::StopReason::Cancelled);
+        assert_eq!(turn.stop_reason, acp::StopReason::Cancelled);
     }
 
     #[test]
@@ -861,10 +942,31 @@ mod tests {
     fn turn(text: &str, declined: usize) -> EgoTurn {
         EgoTurn {
             text: text.to_string(),
-            stop_reason: v1::StopReason::EndTurn,
+            stop_reason: acp::StopReason::EndTurn,
             declined,
             session_id: None,
         }
+    }
+
+    /// A turn that ended on max tokens or a refusal said something, but not an
+    /// answer: returning the partial text would hand a truncated reply to the
+    /// caller as complete (review #145).
+    #[test]
+    fn a_turn_that_did_not_end_normally_is_not_an_answer() {
+        for stop_reason in [
+            acp::StopReason::MaxTokens,
+            acp::StopReason::MaxTurnRequests,
+            acp::StopReason::Refusal,
+            acp::StopReason::Cancelled,
+        ] {
+            let mut cut = turn("half of an answ", 0);
+            cut.stop_reason = stop_reason.clone();
+            assert!(
+                answer_text(cut).is_err(),
+                "{stop_reason:?} must not return its partial text"
+            );
+        }
+        assert_eq!(answer_text(turn("done", 0)).unwrap(), "done");
     }
 
     #[test]

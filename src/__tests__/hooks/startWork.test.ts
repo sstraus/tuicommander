@@ -13,7 +13,7 @@ import { PluginCapabilityError, type PluginHost } from "../../plugins/types";
 import { agentConfigsStore } from "../../stores/agentConfigs";
 import { repositoriesStore } from "../../stores/repositories";
 import { terminalsStore } from "../../stores/terminals";
-import { mockInvoke } from "../mocks/tauri";
+import { mockInvoke, registerTauriCommand, registerVoidTauriCommands } from "../mocks/tauri";
 
 const REPO = "/repo";
 const BRANCH = "item/PROJ-7";
@@ -30,24 +30,6 @@ printf '%s\n%s' "$TEAM" "$1"
 
 let writes: string[];
 let foreground: string | null;
-
-function invokeImpl(cmd: string, args?: Record<string, unknown>): Promise<unknown> {
-	switch (cmd) {
-		case "load_agents_config":
-			return Promise.resolve({ agents: RUN_CONFIGS });
-		case "prepare_agent_launch_args":
-			return Promise.resolve(args?.args);
-		case "write_pty":
-			writes.push(String(args?.data));
-			return Promise.resolve();
-		case "get_session_shell_family":
-			return Promise.resolve("posix");
-		case "has_foreground_process":
-			return Promise.resolve(foreground);
-		default:
-			return Promise.resolve(undefined);
-	}
-}
 
 /** The real coordinators over fake git/PTY seams: setupNewWorktree is production code. */
 function coordinators(onDiffStats?: () => void) {
@@ -117,8 +99,8 @@ function agentTerminal(branch = BRANCH) {
 function agentReachesComposer(id: string) {
 	terminalsStore.update(id, { sessionId: "s1", shellState: "idle" });
 	terminalsStore.update(id, { pendingInitCommand: null });
-	terminalsStore.update(id, { shellState: "busy" });
-	terminalsStore.update(id, { shellState: "idle", agentState: "idle" });
+	terminalsStore.update(id, { shellState: "busy", sessionActivity: "busy" });
+	terminalsStore.update(id, { shellState: "idle", agentState: "idle", sessionActivity: "idle" });
 }
 
 describe("start work", () => {
@@ -127,7 +109,14 @@ describe("start work", () => {
 	beforeEach(async () => {
 		writes = [];
 		foreground = "codex";
-		mockInvoke.mockImplementation(invokeImpl);
+		registerTauriCommand("load_agents_config", () => ({ agents: RUN_CONFIGS }));
+		registerTauriCommand("prepare_agent_launch_args", (args) => args?.args);
+		registerTauriCommand("write_pty", (args) => {
+			writes.push(String(args?.data));
+		});
+		registerTauriCommand("get_session_shell_family", () => "posix");
+		registerTauriCommand("has_foreground_process", () => foreground);
+		registerVoidTauriCommands("link_workitem");
 		isWindowsSpy = vi.spyOn(platform, "isWindows").mockReturnValue(false);
 		await agentConfigsStore.hydrate();
 		repositoriesStore.add({ path: REPO, displayName: "Repo" });
@@ -337,8 +326,9 @@ describe("start work", () => {
 
 	// Catches: consent bypass — a plugin without pty:write starting an agent.
 	it("plugin_start_work_requires_pty_write", async () => {
+		registerVoidTauriCommands("register_loaded_plugin", "unregister_loaded_plugin");
 		let host: PluginHost | null = null;
-		await pluginRegistry.register(
+		const registered = await pluginRegistry.register(
 			{
 				id: "no-pty",
 				onload: (h: PluginHost) => {
@@ -348,9 +338,10 @@ describe("start work", () => {
 			},
 			[],
 		);
+		expect(registered).toBe(true);
 		await expect(host!.startWork({ repoPath: REPO, branch: BRANCH, prompt: "x" })).rejects.toThrow(
 			PluginCapabilityError,
 		);
-		pluginRegistry.unregister("no-pty");
+		await pluginRegistry.unregister("no-pty");
 	});
 });

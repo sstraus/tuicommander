@@ -24,7 +24,6 @@ vi.mock("../../hooks/usePty", () => ({
 		resize,
 		sendCommand,
 		close: vi.fn(),
-		getKittyFlags: vi.fn().mockResolvedValue(0),
 	}),
 }));
 vi.mock("../../transport", async (importOriginal) => ({
@@ -121,12 +120,13 @@ const failed = () =>
 		matched_text: "Connection lost mid-response.",
 		error_kind: "server",
 	});
-const snapshot = (shell: string, error?: string) => {
+const snapshot = (shell: "idle" | "busy", activity: "error" | "busy" | "completed", error?: string) => {
 	for (const options of ptyOptions.get("live-session") ?? [])
 		options.onStateChange?.({
 			agent_type: "claude",
 			agent_state: shell === "busy" ? "working" : "completed",
 			shell_state: shell,
+			activity,
 			last_error: error,
 		});
 };
@@ -162,7 +162,7 @@ describe("Terminal API failure recovery 2335", () => {
 		// Wait for the reconnect receipt before advancing the retry clock.
 		await waitFor(() => {
 			expect(vi.mocked(appLogger.error).mock.calls).toEqual([]);
-			expect(appLogger.info).toHaveBeenCalledWith("terminal", `initSession(${id}) — reconnected to live-session`);
+			expect(ptyOptions.get("live-session")).toHaveLength(1);
 		});
 		expect(createSession).not.toHaveBeenCalled();
 		expect(terminalsStore.get(id)?.sessionId).toBe("live-session");
@@ -190,12 +190,7 @@ describe("Terminal API failure recovery 2335", () => {
 		vi.spyOn(transport, "subscribePty").mockRejectedValueOnce(new Error("WebSocket closed before opening"));
 		const replacement = openIdleAgentTab();
 		try {
-			await waitFor(() =>
-				expect(appLogger.info).toHaveBeenCalledWith(
-					"terminal",
-					`initSession(${replacement}) — reconnected to live-session`,
-				),
-			);
+			await waitFor(() => expect(ptyOptions.get("live-session")).toHaveLength(1));
 			expect(appLogger.error).toHaveBeenCalledWith("terminal", "Failed to attach session listeners", expect.any(Error));
 			vi.mocked(appLogger.error).mockClear();
 			failed();
@@ -225,9 +220,7 @@ describe("Terminal API failure recovery 2335", () => {
 		expect(ptyOptions.get("live-session")).toHaveLength(0);
 		mockRpc.mockResolvedValue({ session_id: "resumed-session" });
 		expect((await resumeTerminal(id)).ok).toBe(true);
-		await waitFor(() =>
-			expect(appLogger.info).toHaveBeenCalledWith("terminal", `initSession(${id}) — reconnected to resumed-session`),
-		);
+		await waitFor(() => expect(ptyOptions.get("resumed-session")).toHaveLength(1));
 		for (const options of ptyOptions.get("resumed-session") ?? [])
 			options.onParsed?.({
 				type: "parsed",
@@ -256,32 +249,32 @@ describe("Terminal API failure recovery 2335", () => {
 	// Catches: continue input erases the failure even when the harness never resumes.
 	it("keeps Error when a submitted continue leaves the harness idle", async () => {
 		failed();
-		snapshot("idle", "Connection lost mid-response.");
+		snapshot("idle", "error", "Connection lost mid-response.");
 		emit({ type: "user-input", content: "continue", line: -1 });
 		emit({ type: "shell-state", state: "busy" });
 		emit({ type: "shell-state", state: "idle" });
-		expect(terminalsStore.get(id)?.awaitingInput).toBe("error");
-		snapshot("idle", "Connection lost mid-response.");
-		expect(terminalsStore.get(id)?.awaitingInput).toBe("error");
+		expect(terminalsStore.get(id)?.sessionActivity).toBe("error");
+		snapshot("idle", "error", "Connection lost mid-response.");
+		expect(terminalsStore.get(id)?.sessionActivity).toBe("error");
 	});
 
 	// Catches: the frontend retries as well as the backend (api_retry.rs), submitting continue twice.
 	it("never submits continue itself: the backend owns the retry", async () => {
 		failed();
-		snapshot("idle", "Connection lost mid-response.");
+		snapshot("idle", "error", "Connection lost mid-response.");
 		await vi.advanceTimersByTimeAsync(60_000);
 		expect(sendCommand).not.toHaveBeenCalled();
-		expect(terminalsStore.get(id)?.awaitingInput).toBe("error");
+		expect(terminalsStore.get(id)?.sessionActivity).toBe("error");
 	});
 
 	// Catches: a recovered successful turn remains red.
 	it("clears Error after recovery", async () => {
 		failed();
-		snapshot("idle", "Connection lost mid-response.");
-		snapshot("busy");
+		snapshot("idle", "error", "Connection lost mid-response.");
+		snapshot("busy", "busy");
 		emit({ type: "status-line", task_name: "Working" });
-		snapshot("idle");
-		expect(terminalsStore.get(id)?.awaitingInput).toBeNull();
+		snapshot("idle", "completed");
+		expect(terminalsStore.get(id)?.sessionActivity).toBe("completed");
 	});
 
 	// Catches: authentication failures send pointless continue retries or turn green on idle.
@@ -292,10 +285,10 @@ describe("Terminal API failure recovery 2335", () => {
 			matched_text: "unexpected status 401",
 			error_kind: "auth",
 		});
-		snapshot("idle", "unexpected status 401");
+		snapshot("idle", "error", "unexpected status 401");
 		await vi.advanceTimersByTimeAsync(60_000);
 		expect(sendCommand).not.toHaveBeenCalled();
-		expect(terminalsStore.get(id)?.awaitingInput).toBe("error");
+		expect(terminalsStore.get(id)?.sessionActivity).toBe("error");
 	});
 	// Catches: a disabled expert-only recovery option remains undiscoverable after a recoverable failure.
 	it("offers a dismissible retry tip only for a disabled server-error recovery", () => {
@@ -303,6 +296,8 @@ describe("Terminal API failure recovery 2335", () => {
 		emit({ type: "api-error", error_kind: "auth", pattern_name: "codex-native-auth", matched_text: "Unauthorized" });
 		expect(document.querySelector('aside[aria-label="Retry temporary API failures"]')).toBeNull();
 		failed();
+		expect(document.querySelector('aside[aria-label="Retry temporary API failures"]')).toBeNull();
+		snapshot("idle", "error", "Connection lost mid-response.");
 		expect(document.querySelector('aside[aria-label="Retry temporary API failures"]')).not.toBeNull();
 		(document.querySelector('button[aria-label="Dismiss Retry temporary API failures"]') as HTMLButtonElement).click();
 		expect(document.querySelector('aside[aria-label="Retry temporary API failures"]')).toBeNull();

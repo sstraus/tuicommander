@@ -2,18 +2,17 @@
 //!
 //! The chat's sessions run in the workspace root; the repository a person is
 //! looking at is only a hint on each prompt. What this file holds is the wire
-//! half of that: the hint travels as `_meta`, keeps up with the queue, and is
+//! half of that: the hint travels as `_meta`, even during a running turn, and is
 //! absent when nothing is on screen.
 
-use std::time::Duration;
-
-use tuicommander_lib::acp::AcpConnectionSettlementReason;
+use tuicommander_lib::acp::schema::StopReason;
+use tuicommander_lib::acp::{AcpClientEvent, AcpConnectionSettlementReason};
 
 use crate::acp_support;
 
-use acp_support::{Fixture, PATIENCE, authority};
+use acp_support::{Fixture, authority, until_settled};
 
-/// The repository on screen is a per-prompt hint, queued or not.
+/// The hint follows each prompt, even when it joins a running turn.
 #[tokio::test]
 async fn each_prompt_carries_the_viewed_repository_as_a_hint() {
     let fixture = Fixture::with("prompt-viewed-repo");
@@ -25,11 +24,15 @@ async fn each_prompt_carries_the_viewed_repository_as_a_hint() {
         .expect("session/new")
         .session_id;
     let text = || {
-        vec![agent_client_protocol::schema::v1::ContentBlock::Text(
-            agent_client_protocol::schema::v1::TextContent::new("hi"),
+        vec![tuicommander_lib::acp::schema::ContentBlock::Text(
+            tuicommander_lib::acp::schema::TextContent::new("hi"),
         )]
     };
-    fixture
+    let mut stream = fixture
+        .manager
+        .subscribe(connection.connection_id, 0)
+        .expect("subscribe");
+    let first_turn = fixture
         .manager
         .prompt_with_context(
             connection.connection_id,
@@ -48,39 +51,43 @@ async fn each_prompt_carries_the_viewed_repository_as_a_hint() {
             Some("/repo/two".into()),
         )
         .await
-        .expect("second prompt, queued behind the first");
+        .expect("second prompt, submitted while the first turn is running");
     fixture
         .manager
         .cancel(connection.connection_id, session.clone())
         .await
         .expect("cancel");
-    fixture
+
+    // Wait for the agent to settle the cancellation. If we send the next
+    // prompt now, it can join that turn and the cancelled idle can look like
+    // completion of the no-hint prompt.
+    let cancelled = until_settled(&mut stream).await;
+    let cancelled = cancelled.last().expect("cancellation settlement");
+    assert_eq!(cancelled.turn_id, Some(first_turn));
+    assert!(matches!(
+        cancelled.event,
+        AcpClientEvent::TurnSettled {
+            stop_reason: StopReason::Cancelled,
+            ..
+        }
+    ));
+
+    let no_hint_turn = fixture
         .manager
-        .prompt(connection.connection_id, session.clone(), text())
+        .prompt(connection.connection_id, session, text())
         .await
         .expect("a prompt with nothing on screen");
-
-    let deadline = tokio::time::Instant::now() + PATIENCE;
-    while fixture
-        .manager
-        .snapshot(connection.connection_id)
-        .expect("snapshot")
-        .attachments
-        .iter()
-        .any(|attachment| {
-            attachment
-                .active_turn
-                .as_ref()
-                .is_some_and(|turn| turn.stop_reason.is_none())
-                || !attachment.queued_prompts.is_empty()
-        })
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the three turns settle within {PATIENCE:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    assert_ne!(no_hint_turn, first_turn);
+    let finished = until_settled(&mut stream).await;
+    let finished = finished.last().expect("no-hint turn settlement");
+    assert_eq!(finished.turn_id, Some(no_hint_turn));
+    assert!(matches!(
+        finished.event,
+        AcpClientEvent::TurnSettled {
+            stop_reason: StopReason::EndTurn,
+            ..
+        }
+    ));
     let settlement = fixture
         .manager
         .disconnect(connection.connection_id)

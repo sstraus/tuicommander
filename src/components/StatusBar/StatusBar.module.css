@@ -118,11 +118,11 @@
 }
 
 .agentBadge {
+  color: inherit;
+  line-height: inherit;
   font-family: var(--font-ui);
   font-size: var(--font-sm);
   font-weight: 500;
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
   background: var(--bg-tertiary);
   white-space: nowrap;
   flex: 0 1 auto;
@@ -448,3 +448,56 @@
 
 .toggleBtn { position: relative; overflow: visible; }
 @media (max-width: 600px) { .bar { height: auto; min-height: 44px; } }
+
+.quotaOverview {
+  --quota-width: min(480px, calc(100vw - 24px));
+  position: fixed;
+  bottom: calc(var(--status-height) + 8px);
+  left: clamp(12px, var(--quota-anchor, 12px), calc(100vw - var(--quota-width) - 12px));
+  z-index: 1001;
+  width: var(--quota-width);
+  max-height: calc(100dvh - var(--status-height) - 24px);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-secondary);
+  color: var(--fg-primary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-bottom-anchor);
+}
+
+.quotaOverview header, .quotaOverview footer { padding: 8px 12px; }
+.quotaOverview h2 { margin: 0; font-size: var(--font-lg); }
+.quotaOverview footer { display: flex; justify-content: flex-end; border-top: 1px solid var(--border); }
+.quotaAccounts { overflow-y: auto; border-top: 1px solid var(--border); }
+.quotaAccounts p { margin: 12px; }
+.quotaAccount { display: grid; gap: 5px; padding: 8px 12px; }
+.quotaAccount + .quotaAccount, .quotaAccount + .quotaStatus, .quotaStatus + .quotaStatus, .quotaStatus + .quotaAccount { border-top: 1px solid var(--border); }
+.quotaHead { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.quotaWho { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.quotaAccount small, .quotaStatus small, .quotaAmount { color: var(--fg-secondary); font-size: var(--font-xs); }
+.quotaAmount { white-space: nowrap; }
+.quotaAmount strong { color: var(--fg-primary); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.quotaBadge { font-size: var(--font-xs); line-height: 1; padding: 3px 5px; border: 1px solid; border-radius: var(--radius-sm); white-space: nowrap; }
+.quotaBadge[data-tone="accent"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.quotaBadge[data-tone="warning"] { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, transparent); background: color-mix(in srgb, var(--warning) 10%, transparent); }
+/* Label column sized by the widest label of the account so the bars line up. */
+.quotaWindows { display: grid; grid-template-columns: minmax(26px, auto) 1fr 42px 92px; align-items: center; gap: 5px 8px; font-size: var(--font-sm); }
+.quotaWindow { display: contents; }
+.quotaAccount[data-stale="true"] .quotaWindows { opacity: 0.72; }
+.quotaLabel { max-width: 140px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.quotaPercent { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.quotaUntil { justify-self: end; color: var(--fg-secondary); font-size: var(--font-xs); white-space: nowrap; }
+.quotaUntil[title] { border-bottom: 1px dotted var(--fg-muted); cursor: help; }
+.quotaWindow[data-level="low"] .quotaPercent { color: var(--warning); }
+.quotaWindow[data-level="empty"] .quotaPercent { color: var(--error); }
+.quotaWindow[data-level="unknown"] .quotaPercent { color: var(--fg-muted); }
+.quotaTrack { height: 4px; background: var(--bg-highlight); border-radius: var(--radius-sm); overflow: hidden; }
+.quotaTrack span { display: block; height: 100%; background: var(--success); }
+.quotaWindow[data-level="low"] .quotaTrack span { background: var(--warning); }
+.quotaWindow[data-level="empty"] .quotaTrack span { background: var(--error); }
+.quotaWindow[data-level="unknown"] .quotaTrack span { background: repeating-linear-gradient(90deg, var(--fg-muted) 0 4px, transparent 4px 7px); opacity: 0.55; }
+.quotaStatus { display: flex; align-items: center; gap: 8px; padding: 5px 12px; font-size: var(--font-sm); }
+.quotaStatus small[data-tone="error"] { color: var(--error); }
+.quotaDot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--fg-muted); }
+.quotaDot[data-tone="error"] { background: var(--error); }

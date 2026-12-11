@@ -25,6 +25,14 @@ fn main() {
         .nth(1)
         .expect("usage: tuic-mcp-fixture-server <scenario>");
 
+    // The descendant `mute-with-descendant` leaves behind: it holds the inherited
+    // stdout and stderr and never reads stdin. Bounded, so a failed test cannot
+    // leave it running for long.
+    if scenario == "hold-pipes" {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        return;
+    }
+
     // Read once, as the shell scripts did: the value a scenario reports is the
     // one the parent set when it spawned this process.
     let env_var = std::env::var("TUIC_TEST_ENV_VAR").unwrap_or_default();
@@ -33,6 +41,7 @@ fn main() {
     // needs one bit of memory across the loop.
     let mut offered = "wrong";
     let mut muted_health_probes = 0_u64;
+    let mut tools_list_calls = 0_u64;
 
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
@@ -65,6 +74,43 @@ fn main() {
                     "error": {"code": -32601, "message": "Method not found"},
                 }));
             }
+
+            ("nested-arguments", "initialize") => {
+                reply(&id, initialize_result("2025-11-25", json!({"tools": {}})));
+            }
+            ("nested-arguments", "tools/list") => {
+                reply(&id, json!({"tools": [tool("echo", "Echo arguments")]}));
+            }
+            ("nested-arguments", "tools/call") => {
+                let params = &request["params"];
+                assert_eq!(params["name"], "echo");
+                let args = params.get("arguments").expect("tool call arguments");
+                reply(
+                    &id,
+                    json!({"content": [], "structuredContent": args, "isError": false}),
+                );
+            }
+            ("nested-arguments", _) => {}
+
+            ("result-compatibility", "initialize") => {
+                reply(&id, initialize_result("2025-11-25", json!({"tools": {}})));
+            }
+            ("result-compatibility", "tools/list") => {
+                reply(
+                    &id,
+                    json!({"tools": [tool("probe", "Probe result handling")]}),
+                );
+            }
+            ("result-compatibility", "tools/call") => {
+                match request["params"]["arguments"]["reply"].as_str() {
+                    Some("null") => reply(&id, Value::Null),
+                    Some("missing") => emit(&json!({
+                        "jsonrpc": "2.0", "id": id, "legacy": {"kept": true}
+                    })),
+                    other => panic!("unexpected result probe: {other:?}"),
+                }
+            }
+            ("result-compatibility", _) => {}
 
             ("delayed-tool-call", "initialize") => {
                 reply(&id, initialize_result("2025-11-25", json!({"tools": {}})));
@@ -218,6 +264,113 @@ fn main() {
             ("mute-tool-call", "tools/call") => {}
 
             // ---------------------------------------------------------------
+            // A launcher: the call starts a descendant that inherits stdout and
+            // stderr, writes `<own pid> <descendant pid>` to `pid_file`, and never
+            // answers.
+            ("mute-with-descendant", "initialize") => {
+                reply(&id, initialize_result("2025-11-25", json!({"tools": {}})));
+            }
+            ("mute-with-descendant", "tools/list") => {
+                reply(&id, json!({"tools": [tool("hang", "H")]}));
+            }
+            ("mute-with-descendant", "tools/call") => {
+                let descendant = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("hold-pipes")
+                    .stdin(std::process::Stdio::null())
+                    .spawn()
+                    .expect("spawn the descendant");
+                let pid_file = std::path::PathBuf::from(
+                    request["params"]["arguments"]["pid_file"].as_str().unwrap(),
+                );
+                let partial = pid_file.with_extension("partial");
+                std::fs::write(
+                    &partial,
+                    format!("{} {}", std::process::id(), descendant.id()),
+                )
+                .unwrap();
+                std::fs::rename(&partial, &pid_file).unwrap();
+            }
+
+            // ---------------------------------------------------------------
+            // Every call writes 2 MiB to stderr with no newline, then answers.
+            // `end_line` ends the stderr line after the flood.
+            ("stderr-flood", "initialize") => {
+                reply(&id, initialize_result("2025-11-25", json!({"tools": {}})));
+            }
+            ("stderr-flood", "tools/list") => {
+                reply(&id, json!({"tools": [tool("flood", "F")]}));
+            }
+            ("stderr-flood", "tools/call") => {
+                let mut stderr = std::io::stderr();
+                stderr.write_all(&vec![b'x'; 2 * 1024 * 1024]).unwrap();
+                if request["params"]["arguments"]["end_line"] == true {
+                    stderr.write_all(b"\n").unwrap();
+                }
+                stderr.flush().unwrap();
+                reply(&id, echoed("ok"));
+            }
+
+            // ---------------------------------------------------------------
+            // Writes a non-JSON line to stdout before every reply, as a server
+            // that prints a banner or a log line there does.
+            ("banner-on-stdout", "initialize") => {
+                println!("Server booting, not a JSON-RPC frame");
+                reply(&id, initialize_result("2025-03-26", json!({"tools": {}})));
+            }
+            ("banner-on-stdout", "tools/list") => {
+                println!("listing tools");
+                reply(&id, json!({"tools": [tool("echo", "Echo tool")]}));
+            }
+            ("banner-on-stdout", "tools/call") => reply(&id, echoed("ok")),
+
+            // Two pages of tools: the first carries `nextCursor`.
+            ("paginated-tools", "initialize") => {
+                reply(&id, initialize_result("2025-03-26", json!({"tools": {}})));
+            }
+            ("paginated-tools", "tools/list") => {
+                if request["params"]["cursor"] == "page-2" {
+                    reply(&id, json!({"tools": [tool("beta", "B")]}));
+                } else {
+                    reply(
+                        &id,
+                        json!({"tools": [tool("alpha", "A")], "nextCursor": "page-2"}),
+                    );
+                }
+            }
+
+            // Explains itself on stderr, then dies before answering `initialize`.
+            ("stderr-then-exit", "initialize") => {
+                eprintln!("fatal: bad config");
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::process::exit(1);
+            }
+
+            // Answers every request with a JSON-RPC error, except the first
+            // `tools/list` (the handshake).
+            ("rpc-errors", "initialize") => {
+                reply(&id, initialize_result("2025-03-26", json!({"tools": {}})));
+            }
+            ("rpc-errors", "tools/list") => {
+                tools_list_calls += 1;
+                if tools_list_calls == 1 {
+                    reply(&id, json!({"tools": [tool("echo", "Echo tool")]}));
+                } else {
+                    emit(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32603, "message": "tools unavailable"},
+                    }));
+                }
+            }
+            ("rpc-errors", "tools/call") => {
+                emit(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32000, "message": "tool exploded"},
+                }));
+            }
+
+            // ---------------------------------------------------------------
             // A method the scenario has nothing to say about. The shell scripts
             // ignored these; only `minimal` had a default arm, and it is above.
             (
@@ -228,7 +381,13 @@ fn main() {
                 | "notify-once"
                 | "notify-thrice"
                 | "chatty"
-                | "mute-tool-call",
+                | "mute-tool-call"
+                | "mute-with-descendant"
+                | "stderr-flood"
+                | "banner-on-stdout"
+                | "paginated-tools"
+                | "stderr-then-exit"
+                | "rpc-errors",
                 _,
             ) => {}
             (unknown, _) => panic!("unknown scenario {unknown:?}"),

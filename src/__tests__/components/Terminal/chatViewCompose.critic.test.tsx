@@ -3,10 +3,6 @@ import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../../../stores/appLogger", () => ({
-	appLogger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), diag: { info: vi.fn() } },
-}));
-
 const pty = vi.hoisted(() => ({
 	sendCommand: vi.fn().mockResolvedValue(undefined),
 	enqueueCommand: vi.fn().mockResolvedValue({ queued: 1 }),
@@ -20,7 +16,6 @@ vi.mock("../../../hooks/usePty", () => ({
 		createSession: vi.fn().mockResolvedValue("sess-toggle"),
 		resize: vi.fn(),
 		close: vi.fn(),
-		getKittyFlags: vi.fn().mockResolvedValue(0),
 	}),
 }));
 vi.mock("../../../transport", async (importOriginal) => ({
@@ -41,9 +36,12 @@ vi.mock("../../../components/Terminal/glyphCache", async (importOriginal) => ({
 }));
 // Canvas publishes its ref only after its asynchronous grid subscription is ready.
 const canvasLifecycle = vi.hoisted(() => ({ deferRef: false }));
+const chatSnapshot = vi.hoisted(() => ({ updates: [] as unknown[] }));
 
 vi.mock("../../../components/Terminal/CanvasTerminal", () => ({
-	default: (props: { onRef?: (ref: { focus: () => void; searchClear: () => void }) => void }) => {
+	default: (props: {
+		onRef?: (ref: { focus: () => void; searchClear: () => void; lostGrid: () => boolean }) => void;
+	}) => {
 		let input!: HTMLInputElement;
 		return (
 			<div data-testid="canvas" data-terminal-container>
@@ -52,7 +50,11 @@ vi.mock("../../../components/Terminal/CanvasTerminal", () => ({
 					ref={(element) => {
 						input = element;
 						if (!canvasLifecycle.deferRef) {
-							props.onRef?.({ focus: () => input.focus({ preventScroll: true }), searchClear: vi.fn() });
+							props.onRef?.({
+								focus: () => input.focus({ preventScroll: true }),
+								searchClear: vi.fn(),
+								lostGrid: () => false,
+							});
 						}
 					}}
 				/>
@@ -66,7 +68,14 @@ vi.mock("../../../invoke", () => ({
 		if (command === "get_shell_state") return "idle";
 		if (command === "get_dictation_config") return {};
 		if (command !== "chat_view_snapshot") return undefined;
-		return { epoch: 0, nextSeq: 0, reset: true, updates: [], unknownRows: 0, malformedRows: 0 };
+		return {
+			epoch: 0,
+			nextSeq: chatSnapshot.updates.length,
+			reset: true,
+			updates: chatSnapshot.updates,
+			unknownRows: 0,
+			malformedRows: 0,
+		};
 	}),
 	listen: vi.fn(async () => () => {}),
 }));
@@ -82,6 +91,7 @@ import { terminalsStore } from "../../../stores/terminals";
 beforeEach(() => {
 	vi.clearAllMocks();
 	canvasLifecycle.deferRef = false;
+	chatSnapshot.updates = [];
 	window.getSelection()?.removeAllRanges();
 	vi.spyOn(appLogger, "debug").mockImplementation(() => {});
 	for (const id of terminalsStore.getIds()) terminalsStore.remove(id);
@@ -271,16 +281,16 @@ describe("Chat Compose input", () => {
 		const view = render(() => <Terminal id={id} cwd="/repo" alwaysVisible />);
 		fireEvent.click(view.getByRole("tab", { name: "Chat" }));
 		const cm = await readyEditor(view.container);
-		terminalsStore.update(id, { shellState: "idle" });
+		terminalsStore.update(id, { shellState: "idle", sessionActivity: "idle" });
 		expect(view.queryByText("Working…")).toBeNull();
 		typeDraft(view.container, "Next task");
 		fireEvent.keyDown(cm.contentDOM, { key: "Enter" });
 		expect(view.getByText("Working…")).toBeTruthy();
 		await waitFor(() => expect(pty.sendCommand).toHaveBeenCalled());
 		expect(view.getByText("Working…")).toBeTruthy();
-		terminalsStore.update(id, { shellState: "busy" });
+		terminalsStore.update(id, { shellState: "busy", sessionActivity: "busy" });
 		expect(view.getByText("Working…")).toBeTruthy();
-		terminalsStore.update(id, { shellState: "idle" });
+		terminalsStore.update(id, { shellState: "idle", sessionActivity: "idle" });
 		expect(view.queryByText("Working…")).toBeNull();
 	});
 
@@ -343,6 +353,56 @@ describe("Chat Compose input", () => {
 		if (queue) expect(view.getByText("1 queued")).toBeDefined();
 		fireEvent.click(view.getByRole("tab", { name: "CLI" }));
 		expect(view.container.querySelector(".cm-editor")).toBeNull();
+	});
+
+	// Catches: Alt+click on a transcript chip submitting directly or targeting the hidden CLI input.
+	it("alt_click_fills_desktop_compose_without_sending_until_explicit_queue_action", async () => {
+		chatSnapshot.updates = [
+			{
+				sessionUpdate: "agent_message_chunk",
+				messageId: "suggestion",
+				content: { type: "text", text: "Ready.\n\nsuggest: [ Review changes | Explain tests ]" },
+			},
+		];
+		const id = addTerminal();
+		const view = render(() => <Terminal id={id} cwd="/repo" alwaysVisible />);
+		fireEvent.click(view.getByRole("tab", { name: "Chat" }));
+		const cm = await readyEditor(view.container);
+		typeDraft(view.container, "Old draft");
+		fireEvent.click(await view.findByRole("button", { name: "Review changes" }), { altKey: true });
+		expect(cm.state.doc.toString()).toBe("Review changes");
+		expect(cm.hasFocus).toBe(true);
+		expect(pty.sendCommand).not.toHaveBeenCalled();
+		expect(pty.enqueueCommand).not.toHaveBeenCalled();
+		expect(invoke).not.toHaveBeenCalledWith("write_pty", expect.anything());
+		typeDraft(view.container, "Review only the changed tests");
+		fireEvent.keyDown(cm.contentDOM, { key: "Enter", ctrlKey: true, shiftKey: true });
+		await waitFor(() =>
+			expect(pty.enqueueCommand).toHaveBeenCalledExactlyOnceWith("live-session", "Review only the changed tests"),
+		);
+		expect(pty.sendCommand).not.toHaveBeenCalled();
+	});
+
+	// Catches: a plain click on a suggested reply only drafting it instead of sending it.
+	it("plain_click_sends_the_suggested_reply_and_keeps_the_draft", async () => {
+		chatSnapshot.updates = [
+			{
+				sessionUpdate: "agent_message_chunk",
+				messageId: "suggestion",
+				content: { type: "text", text: "Ready.\n\nsuggest: [ Review changes | Explain tests ]" },
+			},
+		];
+		const id = addTerminal();
+		const view = render(() => <Terminal id={id} cwd="/repo" alwaysVisible />);
+		fireEvent.click(view.getByRole("tab", { name: "Chat" }));
+		const cm = await readyEditor(view.container);
+		typeDraft(view.container, "Old draft");
+		fireEvent.click(await view.findByRole("button", { name: "Explain tests" }));
+		await waitFor(() =>
+			expect(pty.sendCommand).toHaveBeenCalledExactlyOnceWith("live-session", "Explain tests", "claude"),
+		);
+		expect(pty.enqueueCommand).not.toHaveBeenCalled();
+		expect(cm.state.doc.toString()).toBe("Old draft");
 	});
 
 	// Catches: always-open Chat ignoring a smart prompt because its open flag never changes.
@@ -661,7 +721,11 @@ describe("Chat dictation completion", () => {
 		const ui = render(() => <Terminal id={id} cwd="/repo" alwaysVisible />);
 		fireEvent.click(ui.getByRole("tab", { name: "Chat" }));
 		await readyEditor(ui.container);
-		terminalsStore.update(id, { awaitingInput: "question", questionText: "Provide details" });
+		terminalsStore.update(id, {
+			sessionActivity: "question",
+			awaitingInput: "question",
+			questionText: "Provide details",
+		});
 		expect(ui.getByLabelText("Native terminal question")).toBeTruthy();
 		await dictate(true);
 		await waitFor(() => expect(pty.sendCommand).toHaveBeenCalledTimes(1));

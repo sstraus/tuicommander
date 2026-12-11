@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Many TUICommanders, one sidebar — TUICommander Blog</title>
+  <meta name="description" content="One TUICommander can now show the repositories and terminals of other machines, a server, another desktop, or a box behind a firewall, in the same sidebar as your local ones." />
+
+  <meta property="og:title" content="Many TUICommanders, one sidebar — TUICommander" />
+  <meta property="og:description" content="One TUICommander can now show the repositories and terminals of other machines, a server, another desktop, or a box behind a firewall, in the same sidebar as your local ones." />
+  <meta property="og:type" content="article" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/style.css" />
+
+  <script src="/analytics.js"></script>
+  <link rel="canonical" href="https://tuicommander.com/blog/many-tuicommanders.html" />
+</head>
+<body>
+
+  <!-- @include nav -->
+
+  <article class="blog-post">
+    <header class="blog-post-header">
+      <a href="/blog.html" class="blog-back">&larr; Blog</a>
+      <time datetime="2026-11-11">November 11, 2026</time>
+      <h1>Many TUICommanders, one sidebar</h1>
+      <p class="blog-post-summary">One TUICommander can now show the repositories and terminals of other machines, a server, another desktop, or a box behind a firewall, in the same sidebar as your local ones.</p>
+    </header>
+
+    <div class="blog-section">
+      <h2>More than one machine</h2>
+      <p>Agents do not all live on your laptop. There is a build server, or a second desktop. Each used to mean another window, another set of notifications, another place to look.</p>
+      <p>Remote Machines lets one TUICommander manage the others. It routes each call to the right host based on which repository or session is active, so remote terminals sit next to local ones.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Three ways to connect</h2>
+      <p>Open <strong>Settings → Remote Machines</strong> and click <strong>+</strong>. You choose a transport:</p>
+      <ul><li><strong>SSH</strong> reaches a host you can log in to. It can deploy the daemon for you; see <a href="/blog/remote-deploy-on-connect.html">the deploy-on-connect post</a>.</li><li><strong>Direct</strong> takes the URL of a <code>tuic-remote</code> daemon, such as <code>http://10.0.0.5:9877</code>. The target can also be another desktop TUICommander with <strong>Remote Access</strong> turned on: use its URL (default port <code>9876</code>) and the username and password set there.</li><li><strong>Relay</strong> is for a machine that accepts no inbound connection.</li></ul>
+    </div>
+    <div class="blog-section">
+      <h2>Relay: no open ports</h2>
+      <p>On the remote machine run <code>tuic-remote --relay-pair &lt;relay-url&gt; --relay-register</code> and restart the daemon. It prints a <code>tuic-pair-v1:</code> bundle. Copy it to your desktop over a trusted channel, paste it into a Relay connection and press <strong>Connect</strong>. The bundle holds the end-to-end secret, so treat it like a password.</p>
+      <p>The status tells you what went wrong. <code>pairing_rejected</code> means the daemon was paired again, so import the new bundle. <code>daemon_offline</code> means the daemon is not connected to the relay. After <code>link_lost</code> or <code>relay_unreachable</code>, TUICommander reconnects by itself.</p>
+    </div>
+    <div class="blog-section">
+      <h2>A remote terminal behaves like a local one</h2>
+      <p>Remote desktop tabs use the daemon’s detected agent identity and terminal title updates, with the same custom-name protection as local tabs. Grid output streams over WebSocket. The remote session also takes part in Compose: commands you queue go through the same agent idle gate as on the desktop, and clearing the queue leaves pending peer messages alone. Questions from remote agents, such as permission dialogs, reach you and your answer returns to the daemon that asked.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Safety checks you will notice</h2>
+      <p>A URL that points back at the TUICommander you are configuring is refused: “this very TUICommander instance — a machine cannot mirror itself”. The check compares the <code>instance_id</code> from <code>/health</code>, so a second daemon on the same machine, on another port, is still a valid peer.</p>
+      <p>Status separates <strong>Connected</strong>, <strong>Not authenticated</strong> (the daemon answers but rejected your credentials) and <strong>Error</strong> (unreachable). An unauthenticated connection routes nothing. The password stays in the OS credential vault.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Keeping remotes current</h2>
+      <p>When a connected daemon reports a different build from the one your desktop would deploy, <strong>Remote out of date</strong> appears next to the connection. <strong>Update &amp; restart remote</strong> previews the target, the build and the number of live sessions, and confirming ends those sessions. If the session count or binary changes between preview and confirmation, the update is cancelled.</p>
+    </div>
+    <div class="blog-section">
+      <h2>GitHub on the remote side</h2>
+      <p>Remote GitHub transitions fetch the PR data from the repository owner and notify once. They do not run local repository automation on your machine. GitHub polling also works on the headless daemon, so a server can watch a repository without a desktop attached.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Limits</h2>
+      <p>Direct updates need desktop and daemon from the same release; an older daemon may need one manual installation. We have not documented a limit on how many connections you can add.</p>
+    </div>
+    <div class="blog-section">
+      <h2>Try it</h2>
+      <p>Add a connection and open a remote repository. Setup steps are in the <a href="https://tuicommander.com/docs/user-guide/remote-access.html">remote access guide</a>. When your machines should also talk to each other, read <a href="/blog/cross-machine-agent-mail.html">agents that mail each other across machines</a>.</p>
+    </div>
+
+  </article>
+
+  <!-- @include footer -->
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

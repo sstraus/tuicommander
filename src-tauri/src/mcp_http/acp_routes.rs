@@ -15,27 +15,28 @@
 //! faster than the 256-entry global bus can carry without lagging unrelated
 //! subscribers, and those chunks belong to exactly one connection.
 
+#[cfg(test)]
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1;
+use crate::acp::schema as acp;
 use axum::Json;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 
-use super::guards::{Authenticated, require_local_or_auth};
+use super::guards::CallerAuthority;
 use crate::AppState;
 use crate::acp::{
     AcpAttachKind, AcpClientError, AcpClientErrorCode, AcpConnectRequest, AcpConnectionId,
     AcpDetachKind, AcpEventStream, AcpHostRequestId, AcpSessionAuthority, AcpStreamFrame,
-    AcpTurnId, EgoHoldRequest,
+    EgoHoldRequest,
 };
 use crate::acp_commands;
 
@@ -102,12 +103,8 @@ pub(super) fn acp_routes() -> Router<Arc<AppState>> {
             post(session_cancel),
         )
         .route(
-            "/connections/{connection_id}/sessions/{session_id}/queue/{turn_id}",
-            delete(queued_prompt_cancel),
-        )
-        .route(
-            "/connections/{connection_id}/sessions/{session_id}/queue/{turn_id}/recall",
-            post(queued_prompt_recall),
+            "/connections/{connection_id}/sessions/{session_id}/tool-calls/{tool_call_id}/cancel",
+            post(tool_call_cancel),
         )
         .route(
             "/connections/{connection_id}/sessions/{session_id}/config",
@@ -120,6 +117,10 @@ pub(super) fn acp_routes() -> Router<Arc<AppState>> {
         .route(
             "/connections/{connection_id}/sessions/{session_id}/resume-turn",
             post(turn_resume),
+        )
+        .route(
+            "/connections/{connection_id}/sessions/{session_id}/retry-provider",
+            post(turn_retry_provider),
         )
         .route(
             "/connections/{connection_id}/sessions/{session_id}/compact",
@@ -209,10 +210,16 @@ struct AuthorityBody {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PromptBody {
-    prompt: Vec<v1::ContentBlock>,
+    prompt: Vec<acp::ContentBlock>,
     /// The repository on screen, a hint for this turn only.
     #[serde(default)]
     viewed_repo: Option<String>,
+    /// One submission's key, reused on a retry of that submission.
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    suggestion: Option<crate::acp::AcpSuggestedReply>,
+    /// Cancel only this running turn, then submit one replacement.
+    steer_turn_id: Option<crate::acp::AcpTurnId>,
 }
 
 #[derive(Deserialize)]
@@ -224,8 +231,8 @@ struct ViewedRepoBody {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigBody {
-    config_id: v1::SessionConfigId,
-    value: v1::SessionConfigOptionValue,
+    config_id: acp::SessionConfigId,
+    value: acp::SessionConfigOptionValue,
 }
 
 #[derive(Deserialize)]
@@ -237,13 +244,15 @@ struct RequestIdBody {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OutcomeBody {
-    outcome: v1::RequestPermissionOutcome,
+    outcome: acp::RequestPermissionOutcome,
+    source: Option<crate::acp::AcpAnswerSource>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ActionBody {
-    action: v1::ElicitationAction,
+    action: acp::ElicitationAction,
+    source: Option<crate::acp::AcpAnswerSource>,
 }
 
 #[derive(Deserialize)]
@@ -273,25 +282,23 @@ struct PageQuery {
 /// surface, so `connect` and `reconnect` — and only they — take the spawn guard.
 /// Every other route needs a connection id that one of these two handed out.
 async fn connect(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<axum::Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(body): Json<AcpConnectRequest>,
 ) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     answer(acp_commands::connect(&state, body).await)
 }
 
 async fn reconnect(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<axum::Extension<Authenticated>>,
+    caller: CallerAuthority,
     Path(connection_id): Path<AcpConnectionId>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<RootBody>,
 ) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     answer(acp_commands::reconnect(&state, connection_id, body.root).await)
@@ -303,35 +310,29 @@ async fn reconnect(
 /// which is exactly why the guard belongs here: without it, anything that can
 /// reach this port could start an ego process per request.
 async fn one_shot_prompt(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<axum::Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(body): Json<OneShotBody>,
 ) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     answer(crate::acp::oneshot::run_prompt(&state, body.root, body.prompt).await)
 }
 
-async fn one_shot_prepare(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<axum::Extension<Authenticated>>,
-    State(state): State<Arc<AppState>>,
-) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+async fn one_shot_prepare(caller: CallerAuthority, State(state): State<Arc<AppState>>) -> Response {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     Json(crate::acp::oneshot::prepare(&state)).into_response()
 }
 
 async fn one_shot_cancel(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<axum::Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Path(request_id): Path<String>,
 ) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     Json(crate::acp::oneshot::cancel(&state, &request_id)).into_response()
@@ -346,12 +347,11 @@ struct StoryDraftBody {
 }
 
 async fn story_draft(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<axum::Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(body): Json<StoryDraftBody>,
 ) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     answer(
@@ -372,12 +372,11 @@ struct ChatSelectionBody {
 }
 
 async fn select_chat_conversation(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<axum::Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(body): Json<ChatSelectionBody>,
 ) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     super::json_result(
@@ -427,9 +426,9 @@ async fn session_list(
     Query(query): Query<ListQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let mut request = v1::ListSessionsRequest::new();
-    request.cwd = query.cwd;
-    request.cursor = query.cursor;
+    let mut request = acp::ListSessionsRequest::new();
+    request.cwd = query.cwd.map(Into::into);
+    request.cursor = query.cursor.map(Into::into);
     answer(
         state
             .acp
@@ -443,7 +442,7 @@ async fn attach(
     state: &AppState,
     kind: AcpAttachKind,
     connection_id: AcpConnectionId,
-    session_id: v1::SessionId,
+    session_id: acp::SessionId,
     authority: AcpSessionAuthority,
 ) -> Response {
     answer(
@@ -455,7 +454,7 @@ async fn attach(
 }
 
 async fn session_load(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<AuthorityBody>,
 ) -> Response {
@@ -470,7 +469,7 @@ async fn session_load(
 }
 
 async fn session_resume(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<AuthorityBody>,
 ) -> Response {
@@ -492,7 +491,7 @@ struct ForkBody {
 }
 
 async fn session_fork(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<ForkBody>,
 ) -> Response {
@@ -509,7 +508,7 @@ async fn session_fork(
 }
 
 async fn session_delete(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
     answer(
@@ -521,7 +520,7 @@ async fn session_delete(
 }
 
 async fn session_close(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
     answer(
@@ -537,20 +536,73 @@ async fn session_close(
 // ---------------------------------------------------------------------------
 
 async fn session_prompt(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    caller: Result<
+        CallerAuthority,
+        <CallerAuthority as axum::extract::FromRequestParts<Arc<AppState>>>::Rejection,
+    >,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<PromptBody>,
 ) -> Response {
+    if let Some(turn_id) = body.steer_turn_id {
+        let Ok(caller) = caller else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        if let Err(refusal) = caller
+            .require_owner()
+            .and_then(|()| caller.require_loopback())
+        {
+            return refusal.into_response();
+        }
+        if body.suggestion.is_some() {
+            return answer::<crate::acp::AcpTurnId>(Err(AcpClientError::invalid_input(
+                "A suggested reply cannot steer a turn",
+            )));
+        }
+        return answer(
+            state
+                .acp
+                .steer_submission(
+                    connection_id,
+                    session_id,
+                    turn_id,
+                    body.prompt,
+                    body.viewed_repo,
+                    body.idempotency_key,
+                )
+                .await,
+        );
+    }
+    if let Some(suggestion) = body.suggestion {
+        return answer(
+            state
+                .acp
+                .choose_suggested_reply(
+                    connection_id,
+                    session_id,
+                    body.prompt,
+                    body.viewed_repo,
+                    suggestion,
+                )
+                .await,
+        );
+    }
     answer(
         state
             .acp
-            .prompt_with_context(connection_id, session_id, body.prompt, body.viewed_repo)
+            .prompt_submission(
+                connection_id,
+                session_id,
+                body.prompt,
+                body.viewed_repo,
+                body.idempotency_key,
+            )
             .await,
     )
 }
 
 async fn session_set_viewed_repo(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<ViewedRepoBody>,
 ) -> Response {
@@ -562,38 +614,30 @@ async fn session_set_viewed_repo(
 }
 
 async fn session_cancel(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
     answer(state.acp.cancel(connection_id, session_id).await)
 }
 
-async fn queued_prompt_cancel(
-    Path((connection_id, session_id, turn_id)): Path<(AcpConnectionId, v1::SessionId, AcpTurnId)>,
+async fn tool_call_cancel(
+    Path((connection_id, session_id, tool_call_id)): Path<(
+        AcpConnectionId,
+        acp::SessionId,
+        String,
+    )>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
     answer(
         state
             .acp
-            .cancel_queued(connection_id, session_id, turn_id)
-            .await,
-    )
-}
-
-async fn queued_prompt_recall(
-    Path((connection_id, session_id, turn_id)): Path<(AcpConnectionId, v1::SessionId, AcpTurnId)>,
-    State(state): State<Arc<AppState>>,
-) -> Response {
-    answer(
-        state
-            .acp
-            .recall_queued(connection_id, session_id, turn_id)
+            .cancel_tool_call(connection_id, session_id, tool_call_id)
             .await,
     )
 }
 
 async fn session_set_config_option(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<ConfigBody>,
 ) -> Response {
@@ -602,14 +646,14 @@ async fn session_set_config_option(
             .acp
             .set_config_option(
                 connection_id,
-                v1::SetSessionConfigOptionRequest::new(session_id, body.config_id, body.value),
+                acp::SetSessionConfigOptionRequest::new(session_id, body.config_id, body.value),
             )
             .await,
     )
 }
 
 async fn turn_pause(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<RequestIdBody>,
 ) -> Response {
@@ -628,7 +672,7 @@ async fn turn_pause(
 }
 
 async fn turn_resume(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<RequestIdBody>,
 ) -> Response {
@@ -646,8 +690,15 @@ async fn turn_resume(
     )
 }
 
+async fn turn_retry_provider(
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    answer(state.acp.retry_provider(connection_id, session_id).await)
+}
+
 async fn session_compact(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<RequestIdBody>,
 ) -> Response {
@@ -673,7 +724,12 @@ async fn respond_permission(
     answer(
         state
             .acp
-            .respond_permission(connection_id, request_id, body.outcome)
+            .respond_permission_from(
+                connection_id,
+                request_id,
+                body.outcome,
+                body.source.or(Some(crate::acp::AcpAnswerSource::Browser)),
+            )
             .await,
     )
 }
@@ -686,7 +742,12 @@ async fn respond_elicitation(
     answer(
         state
             .acp
-            .respond_elicitation(connection_id, request_id, body.action)
+            .respond_elicitation_from(
+                connection_id,
+                request_id,
+                body.action,
+                body.source.or(Some(crate::acp::AcpAnswerSource::Browser)),
+            )
             .await,
     )
 }
@@ -770,12 +831,11 @@ async fn events_page(
 
 /// Conversation-specific executable authority uses the same spawn guard as connect.
 async fn chat_open(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    auth: Option<axum::Extension<Authenticated>>,
+    caller: CallerAuthority,
     State(state): State<Arc<AppState>>,
     Json(request): Json<crate::acp_chat::ChatOpenRequest>,
 ) -> Response {
-    if let Err(resp) = require_local_or_auth(&addr, auth.is_some()) {
+    if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
     answer(crate::acp_chat::open(&state, request).await)
@@ -789,7 +849,7 @@ async fn message_reactions(
 }
 
 async fn message_action(
-    Path((connection_id, session_id)): Path<(AcpConnectionId, v1::SessionId)>,
+    Path((connection_id, session_id)): Path<(AcpConnectionId, acp::SessionId)>,
     State(state): State<Arc<AppState>>,
     Json(request): Json<crate::acp_message_actions::MessageActionRequest>,
 ) -> Response {
@@ -805,6 +865,210 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::acp::AcpClientEvent;
+
+    #[tokio::test]
+    async fn composer_steer_requires_local_owner_without_restricting_ordinary_prompts() {
+        use serde_json::json;
+
+        let state = super::super::tests::test_state();
+        let app = acp_routes().with_state(state);
+        let path = format!(
+            "/connections/{}/sessions/chat/prompt",
+            AcpConnectionId::new()
+        );
+        // Catches off-host steering, including authenticated remote owners,
+        // before any cancellation can reach the ACP manager.
+        for addr in [None, Some("192.0.2.1:42"), Some("127.0.0.1:42")] {
+            for verified in [false, true] {
+                let mut request = Request::post(&path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "prompt": [], "steerTurnId": crate::acp::AcpTurnId::new()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap();
+                if let Some(addr) = addr {
+                    request
+                        .extensions_mut()
+                        .insert(ConnectInfo(addr.parse::<SocketAddr>().unwrap()));
+                }
+                if verified {
+                    request.extensions_mut().insert(CallerAuthority::verified(
+                        addr.unwrap_or("192.0.2.1:42").parse().unwrap(),
+                    ));
+                }
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(
+                    response.status(),
+                    if addr == Some("127.0.0.1:42") {
+                        // The guard admitted the owner; the missing connection is
+                        // then rejected by the manager (the fixture below proves delivery).
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::FORBIDDEN
+                    }
+                );
+            }
+        }
+        let response = app
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"prompt": []}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(response.status(), StatusCode::FORBIDDEN);
+        assert_ne!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn composer_steer_cancels_the_identified_turn_before_one_replacement() {
+        use crate::acp::schema as acp;
+        use crate::acp::{AcpClientEvent, AcpConnectRequest, AcpSessionAuthority, EgoAcpConfig};
+        use axum::{Router, routing::post};
+        use serde_json::{Value, json};
+
+        let root = tempfile::TempDir::new_in(tuic_test_support::test_temp_root()).unwrap();
+        std::fs::copy(
+            "tests/fixtures/acp/ego-0.4.23-v2-initialize.json",
+            root.path().join("init.json"),
+        )
+        .unwrap();
+        let cancelled = json!({"step":"notify","method":"session/update","params":{"sessionId":"mail-chat","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled","background":[]}}});
+        let steps = [
+            json!({"step":"expect","method":"initialize","capture":"init"}),
+            json!({"step":"respond","to":"init","result_file":"init.json"}),
+            json!({"step":"expect","method":"session/new","capture":"new"}),
+            json!({"step":"respond","to":"new","result":{"sessionId":"mail-chat"}}),
+            json!({"step":"expect","method":"session/prompt","capture":"owner","params":{"sessionId":"mail-chat","prompt":[{"type":"text","text":"owner turn"}]}}),
+            json!({"step":"respond","to":"owner","result":{"messageId":"01a22645-3a8d-70d0-9141-f11bbee28e9c"}}),
+            json!({"step":"expect","method":"session/cancel","params":{"sessionId":"mail-chat"}}),
+            cancelled,
+            json!({"step":"expect","method":"session/prompt","capture":"replacement","params":{"sessionId":"mail-chat","prompt":[{"type":"text","text":"Change course"}]}}),
+            json!({"step":"respond","to":"replacement","result":{"messageId":"01a22646-03c9-752f-807c-4ec401960adf"}}),
+            json!({"step":"expect","method":"session/list","capture":"finish"}),
+            json!({"step":"respond","to":"finish","result":{"sessions":[]}}),
+            json!({"step":"expect_no_frame"}),
+        ];
+        std::fs::write(
+            root.path().join("scenario.jsonl"),
+            steps
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let executable = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!(
+                "tuic-acp-fixture-agent{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+        let state = super::super::tests::test_state();
+        let connection = state
+            .acp
+            .connect_with_peer(
+                &EgoAcpConfig {
+                    executable,
+                    profile: String::new(),
+                    master_prompt: String::new(),
+                    ai_chat: false,
+                },
+                AcpConnectRequest {
+                    root: root.path().to_owned(),
+                    env: None,
+                },
+                "550e8400-e29b-41d4-a716-446655440a01".to_owned(),
+            )
+            .await
+            .unwrap();
+        let session = state
+            .acp
+            .new_session(
+                connection.connection_id,
+                AcpSessionAuthority {
+                    cwd: root.path().to_owned(),
+                    additional_directories: vec![],
+                    mcp_servers: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let first = state
+            .acp
+            .prompt(
+                connection.connection_id,
+                session.session_id.clone(),
+                vec![acp::ContentBlock::Text(acp::TextContent::new("owner turn"))],
+            )
+            .await
+            .unwrap();
+        // Catches the composer sending an ordinary queued prompt and a stale
+        // browser cancelling a successor instead of its displayed turn.
+        let app = Router::new()
+            .route(
+                "/acp/connections/{connection_id}/sessions/{session_id}/prompt",
+                post(session_prompt),
+            )
+            .with_state(state.clone());
+        let path = format!(
+            "/acp/connections/{}/sessions/{}/prompt",
+            connection.connection_id, session.session_id
+        );
+        let send = |turn_id| {
+            let app = app.clone();
+            let path = path.clone();
+            async move {
+                app.oneshot(Request::post(path)
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 42))))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"prompt":[{"type":"text","text":"Change course"}],"steerTurnId":turn_id}).to_string()))
+                    .unwrap()).await.unwrap()
+            }
+        };
+        let stale = send(crate::acp::AcpTurnId::new()).await;
+        assert_eq!(stale.status(), axum::http::StatusCode::BAD_REQUEST);
+        let response = send(first).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        state
+            .acp
+            .list_sessions(connection.connection_id, Default::default())
+            .await
+            .unwrap();
+        let page = state
+            .acp
+            .page(connection.connection_id, 0, None, None)
+            .unwrap();
+        assert_eq!(
+            page.events
+                .iter()
+                .filter(|e| e.turn_id == Some(first)
+                    && matches!(
+                        &e.event,
+                        AcpClientEvent::TurnSettled {
+                            stop_reason: acp::StopReason::Cancelled,
+                            ..
+                        }
+                    ))
+                .count(),
+            1
+        );
+        assert_eq!(page.events.iter().filter(|e| matches!(&e.event, AcpClientEvent::PromptSent { text } if text == "Change course")).count(), 1);
+        state
+            .acp
+            .disconnect(connection.connection_id)
+            .await
+            .unwrap();
+    }
 
     const CID: &str = "01932d5e-0000-7000-8000-0000000000aa";
     const SID: &str = "01932d5e-0000-7000-8000-0000000000bb";
@@ -951,8 +1215,16 @@ mod tests {
             ),
             (
                 "POST",
+                format!("{session}/tool-calls/call-1/cancel"),
+                None,
+                AcpClientErrorCode::NotFound,
+            ),
+            (
+                "POST",
                 format!("{session}/config"),
-                Some(serde_json::json!({"configId": "model", "value": {"value": "opus"}})),
+                Some(
+                    serde_json::json!({"configId": "model", "value": {"type": "id", "value": "opus"}}),
+                ),
                 AcpClientErrorCode::NotFound,
             ),
             (

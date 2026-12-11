@@ -13,6 +13,13 @@ impl RuntimeOwner {
     ) -> Result<NeutralRun, String> {
         let _start = self.neutral_start_lock.lock();
         let state = self.state.lock().upgrade();
+        if state.as_ref().is_some_and(|s| {
+            s.workflow_runtime
+                .triggers_disabled
+                .load(std::sync::atomic::Ordering::Acquire)
+        }) {
+            return Err("Local workflow triggers are disabled by --no-workflow-triggers".into());
+        }
         let context = if let Some(state) = &state {
             let host = state.workflow_runtime.neutral_catalog_host()?;
             let closure = if let Some(run) = self
@@ -47,9 +54,9 @@ impl RuntimeOwner {
 }
 
 impl RuntimeOwner {
-    /// A restart drops the volatile binding of a source-started run. The source
-    /// retains Owner provenance, so its next admission pass restores it from the
-    /// run's retained closure, as a repeated manual start does.
+    /// Source runs created before provenance persistence can still be rebound
+    /// by their retained source admission. New runs restore their original
+    /// backend provenance in the actor before dispatch.
     ///
     /// Host unavailability or a failed list of the active runs in the trigger
     /// store fails the pass. One run that cannot be
@@ -95,6 +102,7 @@ impl RuntimeOwner {
             &run.closure.descriptors,
         )? {
             host.bind_run(&self.store, id, context)?;
+            state.workflow_runtime.wake(id);
         }
         Ok(())
     }

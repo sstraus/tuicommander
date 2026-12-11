@@ -1,6 +1,6 @@
 use super::native_cohort::Cohort;
 use super::native_cohort_test_support::{child, cohort, parent};
-use super::native_test_support::Fixture;
+use super::native_test_support::{Fixture, publish_native_fixture};
 use super::neutral_execution::NeutralStatus;
 use super::neutral_runtime::NeutralHost;
 use crate::stories::{StoryCommand, StoryStore};
@@ -52,16 +52,16 @@ async fn native_cohort_dispatch_joins_real_ordered_story_observations() {
                 &handlers,
             )
             .unwrap();
-        let newer = workflows
-            .save_neutral_publication(
-                &old.project,
-                &old.id,
-                1,
-                old.definition,
-                &current_catalog,
-                &handlers,
-            )
-            .unwrap();
+        let newer = publish_native_fixture(
+            &workflows,
+            f.host.as_ref(),
+            &current_catalog,
+            &old.project,
+            &old.id,
+            1,
+            old.definition,
+        )
+        .unwrap();
         assert_eq!(newer.revision, 2);
         super::runtime::run_actor(
             Arc::downgrade(&f.owner),
@@ -218,7 +218,12 @@ async fn native_dynamic_cohort_admits_only_stories_this_run_created_at_current_r
     let foreign = backend
         .create_story(new_story("Created outside the run"))
         .unwrap();
-    let context = f.host.context(&effect.invocation).unwrap();
+    let mut dispatch = effect.invocation.clone();
+    dispatch.descriptor.handler.name = super::native_cohort::HANDLER.into();
+    let context = f
+        .host
+        .context_for_execution(&effect.invocation, &dispatch, &done)
+        .unwrap();
     let context = (context.as_ref() as &dyn std::any::Any)
         .downcast_ref::<super::native_operations::NativeContext>()
         .unwrap()
@@ -241,9 +246,9 @@ async fn native_dynamic_cohort_admits_only_stories_this_run_created_at_current_r
         "workspace".to_string(),
         json!({"reference":"workspace","id":project}),
     )]);
-    let admit = |value: serde_json::Value| {
+    let admit_with = |context: &super::native_operations::NativeContext, value| {
         super::native_cohort::admit(
-            &context,
+            context,
             &instance,
             &BTreeMap::from([("cohort".to_string(), value)]),
             Some(&subject),
@@ -253,7 +258,28 @@ async fn native_dynamic_cohort_admits_only_stories_this_run_created_at_current_r
         created["id"].as_str().unwrap().to_owned(),
         created["revision"].as_i64().unwrap(),
     );
+    let admit = |value| admit_with(&context, value);
     admit(cohort(vec![created_pin.clone()])).unwrap();
+
+    // Catches reloading creation evidence from the store when the current turn
+    // has none, even though the persisted run would admit this story.
+    let mut without_creation = done.clone();
+    without_creation.effects.clear();
+    let empty_turn = f
+        .host
+        .context_for_execution(&effect.invocation, &dispatch, &without_creation)
+        .unwrap();
+    let empty_turn = (empty_turn.as_ref() as &dyn std::any::Any)
+        .downcast_ref::<super::native_operations::NativeContext>()
+        .unwrap();
+    let refused = admit_with(empty_turn, cohort(vec![created_pin.clone()])).unwrap_err();
+    assert!(refused.contains("not created by this run"), "{refused}");
+    let stored = f.host.context(&effect.invocation).unwrap();
+    let stored = (stored.as_ref() as &dyn std::any::Any)
+        .downcast_ref::<super::native_operations::NativeContext>()
+        .unwrap();
+    admit_with(stored, cohort(vec![created_pin.clone()])).unwrap();
+
     let refused = admit(cohort(vec![
         created_pin.clone(),
         (foreign.id.clone(), foreign.revision),
@@ -536,4 +562,40 @@ async fn native_reopen_is_limited_to_this_runs_armed_fix_reentry() {
         history.last().unwrap().actor,
         StoryTransitionActor::Workflow { run_id: id }
     );
+}
+
+// Catches: v2 fan-out serializing the entire roster into each member, or
+// changing the legacy member shape expected by already-published v1 graphs.
+#[test]
+fn created_cohort_receipt_keeps_v1_and_bounds_v2_at_128_members() {
+    use super::native_cohort::{StoryPin, created_receipt};
+
+    let cohort = Cohort {
+        plan: "plan".into(),
+        plan_revision: 3,
+        source: "issue-source".into(),
+        stories: (0..128)
+            .map(|id| StoryPin {
+                id: format!("story-{id:03}"),
+                revision: 1,
+            })
+            .collect(),
+    };
+    let legacy = created_receipt(&cohort, 1);
+    let compact = created_receipt(&cohort, 2);
+    assert_eq!(compact["cohort"]["stories"].as_array().unwrap().len(), 128);
+    let members = compact["members"].as_array().unwrap();
+    assert_eq!(members.len(), 128);
+    for (index, item) in members.iter().enumerate() {
+        let expected = json!({"id": format!("story-{index:03}"), "revision": 1});
+        assert_eq!(legacy["members"][index]["story"], expected);
+        assert_eq!(
+            item["single"],
+            json!({"plan":"plan", "plan_revision":3,
+            "source":"issue-source", "stories":[expected]})
+        );
+        assert_eq!(item.as_object().unwrap().len(), 1);
+        assert_eq!(legacy["members"][index]["cohort"], legacy["cohort"]);
+    }
+    assert!(serde_json::to_vec(&compact).unwrap().len() < 32_000);
 }

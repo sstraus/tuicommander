@@ -47,6 +47,8 @@ pub struct AgentReport {
     pub wait_for: Option<WaitFor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<ReportQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
 }
 
 pub(crate) fn parse(args: &Value) -> Result<Option<AgentReport>, String> {
@@ -61,6 +63,16 @@ pub(crate) fn parse(args: &Value) -> Result<Option<AgentReport>, String> {
     }
     let report: AgentReport =
         serde_json::from_value(value.clone()).map_err(|e| format!("Invalid report: {e}"))?;
+    if report.artifacts.len() > 64
+        || report
+            .artifacts
+            .iter()
+            .any(|item| item.trim().is_empty() || item.len() > 4096)
+    {
+        return Err(
+            "report.artifacts permits up to 64 non-empty references of up to 4096 bytes".into(),
+        );
+    }
     if (report.state == ReportState::Waiting) != report.wait_for.is_some() {
         return Err("report.wait_for is required only for waiting".into());
     }
@@ -94,17 +106,4 @@ pub(crate) fn parse(args: &Value) -> Result<Option<AgentReport>, String> {
         }
     }
     Ok(Some(report))
-}
-
-pub(crate) fn schema() -> Value {
-    serde_json::json!({"type":"object","additionalProperties":false,"required":["state"],
-        "description":"Optional typed report on send. message remains required. waiting requires wait_for. A question is allowed only when waiting on boss. ready means waiting_on_review; progress alone never changes stage.",
-        "properties":{
-            "state":{"type":"string","enum":["ready","waiting","blocked","failed","dropped","progress"]},
-            "wait_for":{"type":"string","enum":["boss","review","dependency"]},
-            "question":{"type":"object","additionalProperties":false,"required":["id","text"],"properties":{
-                "id":{"type":"string","minLength":1},"text":{"type":"string","minLength":1},
-                "options":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,
-                    "required":["id","label"],"properties":{"id":{"type":"string","minLength":1},"label":{"type":"string","minLength":1}}}},
-                "recommended_option_id":{"type":"string"}}}}})
 }

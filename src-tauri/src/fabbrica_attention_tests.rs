@@ -72,7 +72,7 @@ async fn spawn_control_mcp(answered: Arc<AtomicBool>) -> String {
     format!("http://127.0.0.1:{port}/mcp")
 }
 
-fn attention_changes(rx: &mut tokio::sync::broadcast::Receiver<AppEvent>) -> usize {
+fn attention_changes(rx: &mut crate::app_event_bus::AppEventReceiver) -> usize {
     std::iter::from_fn(|| rx.try_recv().ok())
         .filter(|event| matches!(event, AppEvent::BossAttentionChanged))
         .count()

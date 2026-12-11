@@ -15,13 +15,6 @@ vi.mock("../../components/IdeLauncher", () => ({
 	),
 }));
 
-// Mock PrDetailPopover to avoid needing GitHub store setup
-vi.mock("../../components/PrDetailPopover/PrDetailPopover", () => ({
-	PrDetailPopover: (props: Record<string, unknown>) => (
-		<div class="pr-detail-popover" data-repo={props.repoPath as string} data-branch={props.branch as string} />
-	),
-}));
-
 // Mock Tauri core (for any transitive imports)
 vi.mock("@tauri-apps/api/core", () => ({
 	invoke: vi.fn().mockResolvedValue(undefined),
@@ -397,86 +390,41 @@ describe("Toolbar", () => {
 	// -------------------------------------------------------------------------
 	// Bell (Activity Center) — PR notifications
 	// -------------------------------------------------------------------------
-	describe("PR notification bell", () => {
-		it("keeps Progress available with no unread entries and opens the active repository", () => {
-			repositoriesStore.add({ path: "/repo/progress", displayName: "Progress Repo" });
-			repositoriesStore.setActive("/repo/progress");
-			const { container } = render(() => <Toolbar />);
-			expect(container.querySelector(".notifCount")).toBeNull();
-			fireEvent.click(container.querySelector(".bell")!);
-			const item = Array.from(container.querySelectorAll(".activityItem")).find((node) =>
-				node.textContent?.includes("Terminal Progress"),
+	describe("bell timeline", () => {
+		const events = [
+			{
+				id: "evt:1",
+				tsMs: Date.now() - 60_000,
+				category: "agents",
+				kind: "agent-finished",
+				title: "Claude",
+				text: "done · Splits resizable",
+				detail: "ran 28s",
+				repoPath: "/repo",
+				link: { kind: "terminal", target: "pty-1" },
+			},
+			{
+				id: "run:r1",
+				tsMs: Date.now() - 120_000,
+				category: "workflows",
+				kind: "workflow-failed",
+				title: "Workflow",
+				text: 'issue-to-plan · failed at step "review"',
+				detail: "run r1 · 4/6 steps · 12m",
+				repoPath: "/repo",
+				link: { kind: "workflow-run", target: "r1" },
+				runId: "r1",
+			},
+		];
+
+		beforeEach(() => {
+			vi.mocked(invoke).mockImplementation(async (command: string) =>
+				command === "timeline_list" ? { events } : undefined,
 			);
-			expect(item).toBeDefined();
-			expect(item?.textContent).toContain("Open project journal");
-			fireEvent.click(item!);
-			expect(progressStore.dialogVisible()).toBe(true);
-			expect(progressStore.requestedProject()).toBe("/repo/progress");
 		});
 
-		it("keeps the unread badge and count when Progress is available", () => {
-			progressStore.presentLive({
-				repo_path: "/repo",
-				payload: {
-					entry: { id: 1, project: "/repo", createdAtMs: 1, type: "done", text: "Starting" },
-				},
-			});
-			const { container } = render(() => <Toolbar />);
-			expect(container.querySelector(".notifCount")?.textContent).toBe("1");
-			fireEvent.click(container.querySelector(".bell")!);
-			expect(container.querySelector(".activityItemSubtitle")?.textContent).toBe("1 new update");
-			progressStore.presentLive({
-				repo_path: "/repo",
-				payload: {
-					entry: { id: 2, project: "/repo", createdAtMs: 2, type: "done", text: "Continuing" },
-				},
-			});
-			expect(container.querySelector(".notifCount")?.textContent).toBe("2");
-			expect(container.querySelector(".activityItemSubtitle")?.textContent).toBe("2 new updates");
-		});
-		// Catches: static plugin launchers contribute an impossible-to-dismiss badge.
-		it("keeps a status-only bell unbadged while its plugin row remains visible", () => {
-			activityStore.registerSection({ id: "status", label: "STATUS", priority: 10, canDismissAll: false });
-			activityStore.addItem({
-				id: "status",
-				pluginId: "test",
-				sectionId: "status",
-				title: "Plugin status",
-				icon: "<svg/>",
-				dismissible: false,
-			});
-			const { container } = render(() => <Toolbar />);
-			expect(container.querySelector(".notifCount")).toBeNull();
-			fireEvent.click(container.querySelector(".bell")!);
-			expect(container.textContent).toContain("Plugin status");
-			expect(container.textContent).toContain("Open project journal");
-			addTestNotif();
-			expect(container.querySelector(".notifCount")?.textContent).toBe("1");
-			prNotificationsStore.dismissAll();
-			expect(container.querySelector(".notifCount")).toBeNull();
-		});
-
-		// Catches: Progress unread counts have no explicit acknowledgement without opening the journal.
-		it("marks Progress read explicitly without clearing other notifications or opening the journal", () => {
-			progressStore.presentLive({
-				repo_path: "/repo",
-				payload: { entry: { id: 1, project: "/repo", createdAtMs: 1, type: "done", text: "Finished" } },
-			});
-			addTestNotif();
-			const { container, getByRole, queryByRole } = render(() => <Toolbar />);
-			expect(container.querySelector(".notifCount")?.textContent).toBe("2");
-			fireEvent.click(container.querySelector(".bell")!);
-			fireEvent.click(getByRole("button", { name: "Mark as read" }));
-			expect(progressStore.unreadCount).toBe(0);
-			expect(progressStore.dialogVisible()).toBe(false);
-			expect(container.querySelector(".notifCount")?.textContent).toBe("1");
-			expect(container.textContent).toContain("Open project journal");
-			expect(queryByRole("button", { name: "Mark as read" })).toBeNull();
-			progressStore.presentLive({
-				repo_path: "/repo",
-				payload: { entry: { id: 2, project: "/repo", createdAtMs: 2, type: "done", text: "Next" } },
-			});
-			expect(container.querySelector(".notifCount")?.textContent).toBe("2");
+		afterEach(() => {
+			vi.mocked(invoke).mockReset().mockResolvedValue(undefined);
 		});
 
 		it("bell is always visible even with no notifications", () => {
@@ -484,216 +432,126 @@ describe("Toolbar", () => {
 			expect(container.querySelector(".bell")).not.toBeNull();
 		});
 
-		it("badge is hidden when no active notifications or activity items", () => {
+		// Catches: the badge counting history again (PR events, plugin rows, progress), which showed 179.
+		it("badge counts neither PR events, activity items nor unread progress", () => {
+			activityStore.registerSection({ id: "plan", label: "PLAN", priority: 10, canDismissAll: false });
+			addTestNotif();
+			addTestActivityItem({ id: "a1" });
+			progressStore.presentLive({
+				repo_path: "/repo",
+				payload: { id: 1, project: "/repo", createdAtMs: Date.now(), type: "done", text: "Finished", ptyId: "pty-1" },
+			} as never);
 			const { container } = render(() => <Toolbar />);
 			expect(container.querySelector(".notifCount")).toBeNull();
 		});
 
-		it("badge is visible when there are active PR notifications", () => {
-			addTestNotif();
-			const { container } = render(() => <Toolbar />);
-			expect(container.querySelector(".notifCount")).not.toBeNull();
+		// Catches: opening the popover clearing every badge, or opening an error removing its history.
+		it("clears the error badge only when its row is opened, without hiding history", async () => {
+			const error = {
+				id: "evt:42",
+				tsMs: Date.now(),
+				category: "system",
+				kind: "system-error",
+				title: "Disk error",
+				text: "Check the disk",
+			};
+			let pendingErrors = 1;
+			vi.mocked(invoke).mockImplementation(async (command, args) => {
+				if (command === "timeline_acknowledge" && args && "id" in args && args.id === 42) pendingErrors = 0;
+				if (command === "timeline_list") return { events: [...events, error], pendingErrors };
+				return undefined;
+			});
+			const { container, findByRole } = render(() => <Toolbar />);
+			await waitFor(() => expect(container.querySelector(".notifCount")?.textContent).toBe("1"));
+			fireEvent.click(container.querySelector(".bell")!);
+			const row = await findByRole("button", { name: /Disk error/ });
+			expect(container.querySelector(".notifCount")?.textContent).toBe("1");
+			fireEvent.click(row);
+			await waitFor(() => expect(container.querySelector(".notifCount")).toBeNull());
+			expect(row).toBeVisible();
 		});
 
-		it("badge is visible when there are active activity items", () => {
-			activityStore.registerSection({ id: "plan", label: "PLAN", priority: 10, canDismissAll: false });
-			addTestActivityItem();
-			const { container } = render(() => <Toolbar />);
-			expect(container.querySelector(".notifCount")).not.toBeNull();
-		});
-
-		it("bell badge count is sum of PR + activity items", () => {
-			activityStore.registerSection({ id: "plan", label: "PLAN", priority: 10, canDismissAll: false });
-			addTestNotif();
-			addTestActivityItem({ id: "a1" });
-			addTestActivityItem({ id: "a2" });
-			const { container } = render(() => <Toolbar />);
-			const count = container.querySelector(".notifCount");
-			expect(count?.textContent).toBe("3"); // 1 PR + 2 activity
-		});
-
-		it("counts the badge in one pass, without building a sorted list per section (613-00e8 F108)", () => {
-			for (const id of ["plan", "build", "review"]) {
-				activityStore.registerSection({ id, label: id.toUpperCase(), priority: 10, canDismissAll: false });
-				addTestActivityItem({ id: `${id}-1`, sectionId: id });
-				addTestActivityItem({ id: `${id}-2`, sectionId: id });
-			}
-			const forSection = vi.spyOn(activityStore, "getForSection");
-			const { container } = render(() => <Toolbar />);
-
-			expect(container.querySelector(".notifCount")?.textContent).toBe("6");
-			// The popover is closed, so nothing legitimately needs a section's list.
-			// A call here means the badge scanned and sorted the items once per section
-			// only to read a `.length` off the result.
-			expect(forSection).not.toHaveBeenCalled();
-			forSection.mockRestore();
-		});
-
-		it("clicking bell toggles popover open", () => {
-			addTestNotif();
+		it("clicking the bell toggles the timeline popover", () => {
 			const { container } = render(() => <Toolbar />);
 			const bell = container.querySelector(".bell")!;
 			fireEvent.click(bell);
 			expect(container.querySelector(".popover")).not.toBeNull();
-		});
-
-		it("clicking bell again closes popover", () => {
-			addTestNotif();
-			const { container } = render(() => <Toolbar />);
-			const bell = container.querySelector(".bell")!;
-			fireEvent.click(bell);
 			fireEvent.click(bell);
 			expect(container.querySelector(".popover")).toBeNull();
 		});
 
-		it("popover shows PR notification items", () => {
-			addTestNotif({ type: "ci_failed", prNumber: 99 });
-			const { container } = render(() => <Toolbar />);
-			fireEvent.click(container.querySelector(".bell")!);
-			const items = container.querySelectorAll(".notifItem");
-			expect(items.length).toBe(1);
-			expect(items[0].textContent).toContain("#99");
-		});
-
-		it("dismiss all button dismisses all PR notifications and closes popover", () => {
-			addTestNotif({ branch: "a" });
-			addTestNotif({ branch: "b", prNumber: 43 });
-			const { container } = render(() => <Toolbar />);
-			fireEvent.click(container.querySelector(".bell")!);
-			fireEvent.click(container.querySelector(".dismissAll")!);
-			expect(prNotificationsStore.getActive().length).toBe(0);
-			expect(container.querySelector(".popover")).toBeNull();
-		});
-
-		it("individual PR dismiss button removes notification", () => {
+		// Catches: the live sections coming back into the bell, duplicating the sidebar.
+		it("has no waiting, progress or PR update sections", async () => {
 			addTestNotif();
-			const { container } = render(() => <Toolbar />);
+			const { container, findAllByTestId } = render(() => <Toolbar />);
 			fireEvent.click(container.querySelector(".bell")!);
-			const closeBtn = container.querySelector(".notifClose")!;
-			fireEvent.click(closeBtn);
-			expect(prNotificationsStore.getActive().length).toBe(0);
+			await findAllByTestId("bell-row");
+			expect(container.textContent).not.toContain("WAITING ON YOU");
+			expect(container.textContent).not.toContain("Terminal Progress");
+			expect(container.textContent).not.toContain("PR UPDATES");
+			expect(container.querySelector('[data-testid="needs-you"]')).toBeNull();
 		});
 
-		// Catches: an old notification following a reused head branch to a different PR.
-		it("opens a PR notification using its captured conversation URL without a cached branch", async () => {
-			const open = vi.spyOn(window, "open").mockReturnValue(null);
-			addTestNotif({ url: "https://github.com/acme/remote/pull/42" });
-			const { container } = render(() => <Toolbar />);
+		// Catches: rows rendered without the backend text, or dismissable history.
+		it("renders one line per backend event with no dismiss control", async () => {
+			const { container, findAllByTestId } = render(() => <Toolbar />);
 			fireEvent.click(container.querySelector(".bell")!);
-			fireEvent.click(container.querySelector(".notifItem")!);
+			const rows = await findAllByTestId("bell-row");
+			expect(rows).toHaveLength(2);
+			expect(rows[0].textContent).toContain("Claude");
+			expect(rows[0].textContent).toContain("done · Splits resizable");
+			expect(rows[1].textContent).toContain('failed at step "review"');
+			expect(container.querySelector(".popover")?.textContent).not.toContain("Dismiss");
+		});
+
+		// Catches: a filter that never reaches the backend, so Workflows shows every row.
+		it("asks the backend for the chosen filter, repository scope and search", async () => {
+			repositoriesStore.add({ path: "/repo", displayName: "Repo" });
+			repositoriesStore.setActive("/repo");
+			const { container, findByRole, findAllByTestId } = render(() => <Toolbar />);
+			fireEvent.click(container.querySelector(".bell")!);
+			await findAllByTestId("bell-row");
+			fireEvent.click(await findByRole("tab", { name: "Workflows" }));
 			await waitFor(() =>
-				expect(invoke).toHaveBeenCalledWith("open_default_app", {
-					target: "https://github.com/acme/remote/pull/42",
-					kind: "url",
+				expect(invoke).toHaveBeenCalledWith("timeline_list", {
+					query: { category: "workflows", repoPath: "/repo" },
 				}),
 			);
-			open.mockRestore();
 		});
 
-		it("clicking PR notification item opens PrDetailPopover", async () => {
-			addTestNotif({ repoPath: "/my/repo", branch: "feature", prNumber: 42 });
-			const { container } = render(() => <Toolbar />);
+		// Catches: one backend query per keystroke while the user types a search.
+		it("sends the search to the backend once, after typing pauses", async () => {
+			const { container, findAllByTestId } = render(() => <Toolbar />);
 			fireEvent.click(container.querySelector(".bell")!);
-			const item = container.querySelector(".notifItem")!;
-			fireEvent.click(item);
+			await findAllByTestId("bell-row");
+			const input = container.querySelector('input[type="search"]') as HTMLInputElement;
+			for (const text of ["d", "do", "don", "done"]) fireEvent.input(input, { target: { value: text } });
+			const searches = () =>
+				vi
+					.mocked(invoke)
+					.mock.calls.filter(([cmd, args]) => cmd === "timeline_list" && (args as any)?.query?.query)
+					.map(([, args]) => (args as any).query.query);
+			expect(searches()).toEqual([]);
+			await waitFor(() => expect(searches()).toEqual(["done"]));
+		});
 
-			await waitFor(() => {
-				expect(container.querySelector(".pr-detail-popover")).not.toBeNull();
-			});
+		// Catches: the journal losing its only entry point after the static row is removed.
+		it("Full journal opens the Progress dialog for the active repository", async () => {
+			repositoriesStore.add({ path: "/repo/progress", displayName: "Progress Repo" });
+			repositoriesStore.setActive("/repo/progress");
+			const { container, findByText } = render(() => <Toolbar />);
+			fireEvent.click(container.querySelector(".bell")!);
+			fireEvent.click(await findByText(/Full journal/));
+			expect(progressStore.dialogVisible()).toBe(true);
+			expect(progressStore.requestedProject()).toBe("/repo/progress");
 		});
 	});
 
-	// -------------------------------------------------------------------------
-	// Bell — Activity Center plugin sections
-	// -------------------------------------------------------------------------
-	describe("activity sections in bell popover", () => {
-		beforeEach(() => {
-			activityStore.registerSection({ id: "plan", label: "ACTIVE PLAN", priority: 10, canDismissAll: false });
-		});
-
-		it("shows activity section header with label", () => {
-			addTestActivityItem({ title: "My Plan" });
-			const { container } = render(() => <Toolbar />);
-			fireEvent.click(container.querySelector(".bell")!);
-			const header = Array.from(container.querySelectorAll(".sectionLabel")).find(
-				(node) => node.textContent === "ACTIVE PLAN",
-			);
-			expect(header?.textContent).toBe("ACTIVE PLAN");
-		});
-
-		it("shows activity item title", () => {
-			addTestActivityItem({ title: "My Plan" });
-			const { container } = render(() => <Toolbar />);
-			fireEvent.click(container.querySelector(".bell")!);
-			const title = Array.from(container.querySelectorAll(".activityItemTitle")).find(
-				(node) => node.textContent === "My Plan",
-			);
-			expect(title?.textContent).toBe("My Plan");
-		});
-
-		it("shows activity item subtitle when present", () => {
-			addTestActivityItem({ title: "My Plan", subtitle: "/repo/plans/foo.md" });
-			const { container } = render(() => <Toolbar />);
-			fireEvent.click(container.querySelector(".bell")!);
-			const item = Array.from(container.querySelectorAll(".activityItem")).find((node) =>
-				node.textContent?.includes("My Plan"),
-			);
-			const subtitle = item?.querySelector(".activityItemSubtitle");
-			expect(subtitle?.textContent).toContain("/repo/plans/foo.md");
-		});
-
-		it("clicking dismissible activity item shows dismiss button", () => {
-			addTestActivityItem();
-			const { container } = render(() => <Toolbar />);
-			fireEvent.click(container.querySelector(".bell")!);
-			expect(container.querySelector(".activityItemDismiss")).not.toBeNull();
-		});
-
-		it("clicking activity item dismiss removes it from store", () => {
-			addTestActivityItem({ id: "act-x" });
-			const { container } = render(() => <Toolbar />);
-			fireEvent.click(container.querySelector(".bell")!);
-			fireEvent.click(container.querySelector(".activityItemDismiss")!);
-			expect(activityStore.getActive().find((i) => i.id === "act-x")).toBeUndefined();
-		});
-	});
-
-	// -------------------------------------------------------------------------
-	// Repo-scoped plan filtering
-	// -------------------------------------------------------------------------
 	describe("plan items filtered by active repo", () => {
 		beforeEach(() => {
 			activityStore.registerSection({ id: "plan", label: "ACTIVE PLAN", priority: 10, canDismissAll: false });
 			repositoriesStore.add({ path: "/repo/a", displayName: "Repo A" });
 			repositoriesStore.add({ path: "/repo/b", displayName: "Repo B" });
-		});
-
-		it("bell popover shows only plans matching active repo", () => {
-			repositoriesStore.setActive("/repo/a");
-			activityStore.addItem({
-				id: "p1",
-				pluginId: "plan",
-				sectionId: "plan",
-				title: "Plan A",
-				icon: "<svg/>",
-				dismissible: true,
-				repoPath: "/repo/a",
-			});
-			activityStore.addItem({
-				id: "p2",
-				pluginId: "plan",
-				sectionId: "plan",
-				title: "Plan B",
-				icon: "<svg/>",
-				dismissible: true,
-				repoPath: "/repo/b",
-			});
-
-			const { container } = render(() => <Toolbar />);
-			fireEvent.click(container.querySelector(".bell")!);
-			const titles = Array.from(container.querySelectorAll(".activityItemTitle")).map((el) => el.textContent);
-			expect(titles).toContain("Plan A");
-			expect(titles).not.toContain("Plan B");
 		});
 
 		it("last-item button shows plan from active repo only", () => {

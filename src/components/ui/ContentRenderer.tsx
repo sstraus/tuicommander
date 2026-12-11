@@ -5,9 +5,12 @@ import AnsiToHtml from "ansi-to-html";
 import DOMPurify from "dompurify";
 import { marked, Renderer, type Tokens } from "marked";
 import { render } from "solid-js/web";
+import { ChatImage } from "../shared/ChatImage";
+import { chatImageUrl, parseChatImage } from "../shared/chatImageSpec";
 import { Button } from "./Button";
 import "./markdown-content.css";
 import { type Component, createEffect, createMemo, Index, onCleanup, Show } from "solid-js";
+import { t } from "../../i18n";
 import { appLogger } from "../../stores/appLogger";
 import { isHandlerLink } from "../../utils/handlerLink";
 import { type MarkdownSegment, type StreamSplit, splitStream } from "../../utils/incrementalMarkdown";
@@ -20,6 +23,7 @@ import {
 	maskTweakCommentSyntax,
 	parseInlineTweakComments,
 	parseTweakComments,
+	TASK_ITEM_PATTERN,
 } from "../../utils/tweakComments";
 import { applyTweakDomHighlights } from "../../utils/tweakDomHighlight";
 import { filePathRegex, isWholeFilePath } from "../Terminal/linkProvider";
@@ -35,6 +39,10 @@ const ALLOWED_URI_REGEXP =
 
 export interface ContentRendererProps {
 	content: string;
+	/** Explicit figure directives in agent replies only. */
+	chatImages?: boolean;
+	chatImageConnection?: string;
+	chatImageReviewScope?: string;
 	/** Provider-authored content cannot supply CSS that changes the host UI. */
 	untrustedContent?: boolean;
 	/** Opt-in copy action for fenced code blocks. Receives the original source text. */
@@ -148,6 +156,8 @@ marked.use({
 				.replace("<table>", `<table data-raw-table="${encodeURIComponent(token.raw)}">`);
 		},
 		code(token: Tokens.Code) {
+			if (token.lang === "tuic-internal-chat-image")
+				return `<div data-chat-image="${encodeURIComponent(token.text)}"></div>`;
 			const lang = token.lang ?? "";
 			const baseCls = lang ? `language-${lang}` : "";
 			const raw = encodeURIComponent(token.text);
@@ -226,25 +236,35 @@ function buildCheckboxLineMap(source: string): CheckboxSite[] {
 			continue;
 		}
 		if (inFence) continue;
-		const m = /^(\s*[-*+]\s+)\[([ xX~])\]/.exec(lines[i]);
+		const m = TASK_ITEM_PATTERN.exec(lines[i]);
 		if (m) map.push({ line: i, col: m[1].length, mark: normalizeMark(m[2]) });
 	}
 	return map;
 }
 
 /**
- * Find whole-cell checkboxes in GFM tables.
+ * A checkbox inside a table cell: at the start of the cell (`[x] fix — done`),
+ * or after an option separator (`[ ] fix · [ ] story · [ ] skip`), and followed
+ * by whitespace or the end of the cell. The cell must have code spans masked.
+ * A `[x]` in the middle of a sentence ("change [ ] to [x]") does not match.
+ */
+const TABLE_CHECKBOX_RE = /(^\s*|[·•,;/]\s+)\[([ xX~])\](?=\s|$)/g;
+
+/** Replace each inline code span with spaces of the same length. */
+function maskCodeSpans(text: string): string {
+	return text.replace(/(`+)[^`][\s\S]*?\1/g, (span) => " ".repeat(span.length));
+}
+
+/**
+ * Find checkboxes in GFM table cells (see `TABLE_CHECKBOX_RE`).
  *
  * A task list is a *list item* extension, so marked never emits an `<input>` for
- * a `| [x] |` cell — the text stays literal. We locate those cells in the source
- * and inject the input ourselves (step 6 in `renderMarkdownSegment`).
+ * a `| [x] |` cell — the text stays literal. We locate those marks in the source,
+ * replace each with an indexed sentinel before parsing, and swap the sentinels
+ * for inputs afterwards (step 6 in `renderMarkdownSegment`).
  *
- * Only a cell whose ENTIRE content is a checkbox counts. That is what keeps a
- * sentence like "change `[ ]` to `[x]`" — or any `[x]` inside a prose cell —
- * from sprouting checkboxes nobody asked for.
- *
- * The column matters: one row can hold several checkbox cells, so the line alone
- * cannot address the one that was clicked.
+ * The column matters: one row, and one cell, can hold several checkboxes, so the
+ * line alone cannot address the one that was clicked.
  */
 function buildTableCheckboxMap(source: string): CheckboxSite[] {
 	const lines = source.split("\n");
@@ -265,14 +285,31 @@ function buildTableCheckboxMap(source: string): CheckboxSite[] {
 		for (let c = 0; c < line.length; c++) {
 			if (line[c] !== "|" || line[c - 1] === "\\") continue;
 			if (start >= 0) {
-				const cell = line.slice(start, c);
-				const m = /^\s*\[([ xX~])\]\s*$/.exec(cell);
-				if (m) sites.push({ line: i, col: start + cell.indexOf("["), mark: normalizeMark(m[1]) });
+				const cell = maskCodeSpans(line.slice(start, c));
+				for (const m of cell.matchAll(TABLE_CHECKBOX_RE)) {
+					sites.push({ line: i, col: start + m.index + m[1].length, mark: normalizeMark(m[2]) });
+				}
 			}
 			start = c + 1;
 		}
 	}
 	return sites;
+}
+
+/** Private-use delimiters around a table checkbox's map index; marked passes them through as text. */
+const TABLE_CHECKBOX_SENTINEL_RE = /(\d+)/g;
+
+/** Replace every mapped `[x]` in `source` with its indexed sentinel. */
+function injectTableCheckboxSentinels(source: string, sites: CheckboxSite[]): string {
+	if (sites.length === 0) return source;
+	const lines = source.split("\n");
+	// Right to left, so an earlier column on the same line stays valid.
+	for (let index = sites.length - 1; index >= 0; index--) {
+		const { line, col } = sites[index];
+		const text = lines[line];
+		lines[line] = `${text.slice(0, col)}${index}${text.slice(col + 3)}`;
+	}
+	return lines.join("\n");
 }
 
 let mermaidInitialized = false;
@@ -336,6 +373,7 @@ function renderMarkdownSegment(
 		lineOffset: number;
 		untrustedContent?: boolean;
 		smartTables?: boolean;
+		chatImages?: boolean;
 	},
 ): string {
 	const raw = stripAnsiOutsideCodeBlocks(source);
@@ -352,10 +390,39 @@ function renderMarkdownSegment(
 		//    they cannot share the sequential index of the marked-rendered ones.
 		const tableMap = buildTableCheckboxMap(mappingSource);
 
-		// 3. Replace tweak markers with sentinel delimiters (highlight spans are
-		//    applied to the rendered DOM afterwards), then parse markdown.
-		const withSentinels = injectTweakSentinels(cleaned);
-		let html = marked.parse(withSentinels, { async: false }) as string;
+		// 3. Replace each table checkbox with an indexed sentinel, so step 6 finds
+		//    exactly the marks the map holds, however many share one cell. Then
+		//    replace tweak markers with sentinel delimiters (highlight spans are
+		//    applied to the rendered DOM afterwards), and parse markdown.
+		const withSentinels = injectTweakSentinels(injectTableCheckboxSentinels(cleaned, tableMap));
+		let html = marked.parse(withSentinels, {
+			async: false,
+			walkTokens(token) {
+				if (token.type === "html" && opts.chatImages) {
+					const html = token as Tokens.HTML;
+					html.text = html.text.replace(/data-chat-image/gi, "data-user-chat-image");
+				}
+				if (opts.chatImages && token.type === "paragraph" && token.raw.trim() === "[image]") {
+					const paragraph = token as Tokens.Paragraph;
+					const text = t(
+						"chatImage.unavailable",
+						"Image unavailable: the original could not be loaded or was not retained.",
+					);
+					paragraph.tokens = [{ type: "text", raw: text, text }];
+				}
+				if (token.type !== "code") return;
+				const code = token as Tokens.Code;
+				if (code.lang === "tuic-internal-chat-image") code.lang = "text";
+				if (
+					opts.chatImages &&
+					code.lang === "chat-image" &&
+					/\n {0,3}(?:`{3,}|~{3,})\s*$/.test(code.raw) &&
+					parseChatImage(code.text)
+				) {
+					code.lang = "tuic-internal-chat-image";
+				}
+			},
+		}) as string;
 		if (opts.smartTables) {
 			const originals = tableSources(source);
 			let tableIndex = 0;
@@ -389,18 +456,15 @@ function renderMarkdownSegment(
 			return out;
 		});
 
-		// 6. Same treatment for whole-cell checkboxes in tables, which marked left
-		//    as literal text. Both scans run over the source in reading order and
-		//    marked emits blocks in that same order, so the sequential index lines
-		//    up — exactly as it does for the list-item pass above. `data-source-col`
-		//    is what disambiguates a row carrying more than one checkbox.
-		let tblIndex = 0;
-		html = html.replace(/<(td|th)\b([^>]*)>\s*\[[ xX~]\]\s*<\/\1>/gi, (match, tag, attrs) => {
-			const site = tableMap[tblIndex++];
+		// 6. Same treatment for table checkboxes, which marked left as text: each
+		//    sentinel carries its map index. `data-source-col` is what
+		//    disambiguates a row carrying more than one checkbox.
+		html = html.replace(TABLE_CHECKBOX_SENTINEL_RE, (match, index: string) => {
+			const site = tableMap[Number(index)];
 			if (site === undefined) return match;
 			const checked = site.mark === "x" ? " checked" : "";
 			const tilde = site.mark === "~" ? ` ${TILDE_SENTINEL}` : "";
-			return `<${tag}${attrs}><input type="checkbox"${checked}${tilde} data-source-line="${opts.lineOffset + site.line}" data-source-col="${site.col}"></${tag}>`;
+			return `<input type="checkbox"${checked}${tilde} data-source-line="${opts.lineOffset + site.line}" data-source-col="${site.col}">`;
 		});
 
 		// Preserve the source href in an inert attribute. DOMPurify strips unsafe
@@ -451,6 +515,7 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 					lineOffset: 0,
 					untrustedContent: props.untrustedContent,
 					smartTables: !!props.tableActions,
+					chatImages: props.chatImages,
 				}),
 	);
 
@@ -469,6 +534,7 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 	let renderedImageSrc: ContentRendererProps["imageSrc"];
 	let renderedUntrusted: boolean | undefined;
 	let renderedSmartTables: boolean | undefined;
+	let renderedChatImages: boolean | undefined;
 	const incrementalContent = createMemo(() => {
 		if (!props.incremental) return { committed: [] as string[], tail: "" };
 		split = splitStream(props.content ?? "", split);
@@ -481,12 +547,14 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 			props.baseDir !== renderedBaseDir ||
 			props.imageSrc !== renderedImageSrc ||
 			props.untrustedContent !== renderedUntrusted ||
+			props.chatImages !== renderedChatImages ||
 			!!props.tableActions !== renderedSmartTables
 		) {
 			renderedBaseDir = props.baseDir;
 			renderedImageSrc = props.imageSrc;
 			renderedUntrusted = props.untrustedContent;
 			renderedSmartTables = !!props.tableActions;
+			renderedChatImages = props.chatImages;
 			renderedHtml = [];
 			renderedFor = [];
 		} else if (n > committed.length || (n > 0 && committed[n - 1] !== renderedFor[n - 1])) {
@@ -501,6 +569,7 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 					lineOffset: committed[i].lineOffset,
 					untrustedContent: props.untrustedContent,
 					smartTables: !!props.tableActions,
+					chatImages: props.chatImages,
 				}),
 			);
 			renderedFor.push(committed[i]);
@@ -513,6 +582,7 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 				lineOffset: split.tail.lineOffset,
 				untrustedContent: props.untrustedContent,
 				smartTables: !!props.tableActions,
+				chatImages: props.chatImages,
 			}),
 		};
 	});
@@ -523,6 +593,19 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 	// below. Block comments are attached by `applyCommentBlockMetadata`; parsing them
 	// here would lex the whole document again, on every streaming tick too.
 	const inlineTweakComments = createMemo(() => parseInlineTweakComments(props.content ?? ""));
+
+	const scrollToHeading = (href: string) => {
+		const heading = Array.from(containerRef?.querySelectorAll("h1,h2,h3,h4,h5,h6") ?? []).find(
+			(el) =>
+				el.id === href.slice(1) ||
+				el.textContent
+					?.trim()
+					.toLowerCase()
+					.replace(/[^\p{L}\p{N}\s-]/gu, "")
+					.replace(/\s+/g, "-") === href.slice(1).toLowerCase(),
+		);
+		heading?.scrollIntoView({ block: "start" });
+	};
 
 	const handleClick = (e: MouseEvent) => {
 		const target = e.target as HTMLElement;
@@ -592,20 +675,13 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 		} else if (props.onLinkClick) {
 			void Promise.resolve(props.onLinkClick(href)).then((opened) => {
 				if (opened !== false) return;
+				// A declined fragment is a heading in this document, not a dead file link.
+				if (href.startsWith("#")) return scrollToHeading(href);
 				deadHrefs.add(href);
 				if (anchor.isConnected) anchor.replaceWith(...anchor.childNodes);
 			});
 		} else if (href.startsWith("#")) {
-			const heading = Array.from(containerRef?.querySelectorAll("h1,h2,h3,h4,h5,h6") ?? []).find(
-				(el) =>
-					el.id === href.slice(1) ||
-					el.textContent
-						?.trim()
-						.toLowerCase()
-						.replace(/[^\p{L}\p{N}\s-]/gu, "")
-						.replace(/\s+/g, "-") === href.slice(1).toLowerCase(),
-			);
-			heading?.scrollIntoView({ block: "start" });
+			scrollToHeading(href);
 		} else {
 			appLogger.debug("app", "Markdown link has no file handler", { href });
 		}
@@ -627,6 +703,59 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 		onCleanup(() => {
 			active = false;
 			dispose?.();
+		});
+	});
+
+	// Keep figures in committed stream segments mounted as text follows them.
+	const imageMounts = new Map<Element, () => void>();
+	onCleanup(() => {
+		for (const dispose of imageMounts.values()) dispose();
+	});
+	createEffect(() => {
+		processedContent();
+		incrementalContent();
+		if (!props.chatImages) return;
+		let active = true;
+		onCleanup(() => {
+			active = false;
+		});
+		queueMicrotask(() => {
+			if (!active || !containerRef) return;
+			for (const [host, dispose] of imageMounts) {
+				if (containerRef.contains(host)) continue;
+				dispose();
+				imageMounts.delete(host);
+			}
+			for (const host of containerRef.querySelectorAll<HTMLElement>("div[data-chat-image]")) {
+				if (imageMounts.has(host)) continue;
+				let image: ReturnType<typeof parseChatImage>;
+				try {
+					image = parseChatImage(decodeURIComponent(host.dataset.chatImage ?? ""));
+				} catch {
+					continue;
+				}
+				if (!image) continue;
+				const selected = image;
+				imageMounts.set(
+					host,
+					render(
+						() => (
+							<ChatImage
+								src={chatImageUrl(selected.path, props.chatImageConnection)}
+								caption={selected.caption}
+								source={selected.source}
+								sourceUrl={selected.sourceUrl}
+								reviewKey={
+									props.chatImageReviewScope && selected.reviewId
+										? `tuic-chat-image-review:${JSON.stringify([props.chatImageReviewScope, selected.reviewId])}`
+										: undefined
+								}
+							/>
+						),
+						host,
+					),
+				);
+			}
 		});
 	});
 

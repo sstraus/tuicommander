@@ -1,5 +1,23 @@
 # Workflow definitions
 
+Agents: read [Engaging TUIC workflows from an agent](../guides/workflow-engagement.md) first.
+
+## Graph-first neutral Designer
+
+The production Designer renders `NeutralDefinition.control` as a layered 2D graph.
+Catalog descriptors supply activity names, configuration schemas and outcome ports;
+neutral controls retain their declared ports. Click-to-connect or the named route
+selector updates only one source/port mapping. Selection, fit and zoom are local
+presentation state and never alter the definition or editor metadata. Layout is
+derived, not persisted and not read by the execution owner.
+
+Typed root input/return forms and mappings operate on the same draft as graph
+editing. Preview/retained inspection and advanced definition/trigger authoring are
+separate workspaces. All requests still use `workflow_neutral_action`; no IPC,
+HTTP or MCP action/schema changes accompany this presentation change. Preview
+continues to use backend intent preparation, never a client-side simulator.
+See [Designer behavior and boundaries](../frontend/workflow-designer.md).
+
 The internal neutral runtime has a typed HTTP adapter with pinned installed
 connector contracts, separate network/write grants and bounded cursor results for
 collections. See [HTTP connector contracts](workflow-http-connectors.md). Native
@@ -7,6 +25,45 @@ host composes configured families and binds authenticated public callers before
 dispatch. Operational cutover remains staged. The installed
 [Telegram connector](workflow-telegram-connectors.md) adds typed send/update/reply
 operations through the existing worker and durable exact-revision callbacks.
+
+### Provider gateway and workflow connectors
+
+The Jira, GitLab and HTTP connectors send through the plugin egress path of the
+[provider gateway](provider-gateway.md). Each call passes
+`Declared::workflow(read, caller)` with the caller id `neutral_jira.request`,
+`neutral_gitlab.fetch` or `neutral_http.execute`.
+
+- `Declared::workflow` sets `Freshness::Current`. A connector read decides what an effect does next, and reconcile observes a write that just landed, so a read never takes a cached answer: a held bucket or a failed send gives the refusal, not a stored body. A workflow gets no cache benefit from the gateway.
+- The gateway still applies the account budget and the failure memory and counts the call in the per-caller metrics. Connector reads are not coalesced.
+- HTTP, Jira and GitLab reads retry transport failures, transient HTTP errors and `429` responses within the same claimed effect. There are at most three attempts in a five-minute budget, also bounded by the run deadline. Numeric `Retry-After` seconds delay the next attempt; a hint beyond the budget ends retry instead of sending early. Permanent responses do not retry. Mutations never retry on a generic HTTP status or transport error: these do not prove that no write occurred.
+- The HTTP connector accepts a `304` answer to a read as "not changed".
+- Native GitHub workflow code uses the GitHub client with `Origin::background("workflow.<module>.<fn>")`. It is the first traffic that the gateway sheds when the quota is low.
+- A GitHub read that decides or verifies a write (the PR head before a review, the issue before a comment or label, the review list in reconciliation, the PR read that pins a started run) uses `PrApi::read_current`, which sends with `Freshness::Current`. The gateway cache never answers it, so a head or body that changed after an earlier read is seen before the write.
+
+## Kernel recovery and liveness
+
+The executor retries owner-lock, store-open and recovery-scan failures with a
+100-millisecond initial delay, doubling to five seconds. `GET /health` reports
+`workflow_executor.state` as `owned`, `standby` or `failed`; failed includes the
+latest diagnostic. Standby performs no owner-only background work.
+
+An unbound recovered run keeps its deadline timer. Actor transaction errors retry
+with bounded backoff (100 milliseconds to five seconds), capped by the remaining
+run duration when readable. A corrupt ledger still requires repair; retry does
+not turn unreadable history into a terminal result. Cancellation accepts any
+sequence but keeps the original command-id receipt and payload identity checks.
+Other commands remain sequence-fenced.
+
+Adapter futures end at the run deadline. Ending a run aborts its active observer
+before requesting adapter cancellation; cancellation has a five-second bound.
+Dropping a future is not proof that an external operation stopped. Uncertain
+mutations retain their existing resource and reconciliation requirements.
+
+Replay verifies stored event hashes, contiguous sequences, command/decision
+structure and retained references, then applies the stored decisions. It does
+not run today's decision rules against historical commands. New work uses the
+current reducer and admission rules; incompatible serialized contracts still
+fail decoding rather than being silently reinterpreted.
 
 ## Trusted public native starts and answers
 
@@ -21,11 +78,28 @@ continues to require a clean baseline. Starts and exact retries serialize throug
 the existing owner; a retry cannot replace the caller, workspace, captured rights
 or check definitions. Missing/revoked backend capability bindings fail closed.
 
-Verification check names come only from published constant `request` bindings on
+Verification check names come only from a published constant `request.check` on
 `native.verification.run` in the retained root/children, resolved by the installed
-host. Dynamic check requests and names supplied only in start inputs are refused.
-After restart, volatile native bindings require trusted backend rebind; no caller
-metadata or grant registry is migrated into the run database.
+host. The request can be one constant object or an object binding with a constant
+`check` and dynamic `commit`/`tree` from a host artifact receipt. Names supplied
+only in start inputs are refused.
+The host resolves each name to a command line declared in `.tuic/checks.toml` of
+a repository the user has opened in TUICommander (`[[check]]` tables with `id`,
+`argv` without a shell, and `timeout_secs`; at most 16). A name the file does not
+declare, a project that is not a registered repository, and a damaged file are
+refused, and the refusal names the check. No run, publication or caller supplies a
+command line. Drafts, publications, starts and check lookup use the same canonical
+selected checkout path. A registered task worktree keeps its own policy even
+when repository inventory maps its Progress journal to the common checkout;
+inventory refresh does not change its publication or keyed-run identity. This
+does not register sibling worktrees or allow their check files to supply commands.
+Native bindings retain their backend-created Owner or Agent provenance, original
+capability ceiling, workspace identity and named checks in `neutral_native_bindings`
+in the shared run ledger. The actor restores that record after restart without
+another start request. It rechecks current Agent registration and capabilities;
+a revoked or absent Agent stays unbound and never becomes Owner. Inspection
+reports `progress.binding.state` as `bound` or `unbound`. The record is private
+host data, not a workflow input, and is retained only with its run.
 A scheduled or GitHub source rebinds its own running runs from the retained
 closure once per admission, before its first (non-superseding) pass. A run that
 cannot be rebound is logged (`source=workflows`, run id) and stays unbound; it
@@ -56,10 +130,174 @@ or authenticated caller. Request fields never grant service authority.
 Actions: `catalog`, `templates`, `create_draft`, `list_drafts`, `get_draft`, `update_draft`,
 `validate`, `preview`, `publish`, `get_publication`, `clone_publication`,
 `save_operation`, `save_preset`, `get_preset`, `start`, `inspect`, `events`,
-`cancel`, `answer`, `start_delivery`, `delivery_runs`. The MCP input schema derives from the same `NeutralAction`
+`cancel`, `answer`, `operator_answer`, `resolve_mutation`, `start_delivery`, `delivery_runs`,
+`pr_review_targets`, `start_pr_review`. The MCP input schema derives from the same `NeutralAction`
 used by HTTP and desktop. Internal effect observation/completion commands are
 not public variants. Neutral triggers remain a 010 handoff; legacy bindings keep
 their existing transports.
+
+### Durable workflow attention
+
+Inspection includes `value.progress.escalations`. Each record names the event
+`sequence`, readable `reason`, optional `effect` digest, and Telegram delivery state. Questions, uncertain effects,
+worker attention outcomes, failure, expiry and limits create records in the
+same transaction as the event. The existing run cursor SSE wakes consumers;
+repeated command receipts do not emit another record. An uncertain effect's
+stop refresh does not repeat its attention record.
+
+Runs with an initiating session use the existing durable peer-mail intents.
+Local trigger runs use the installed Telegram worker and its allowlisted
+destination; no new bot or client is created. Telegram delivery is claimed
+before sending. A lost send reply stays `uncertain`, not automatically resent.
+Without an enabled Telegram host the record remains pending. Operator answers
+still use `operator_answer` or the existing exact-revision `answer` action;
+attention does not grant consent or change the default attended execution.
+
+Visible workers expose `needs_input`, `agent_error` and `lost` outcomes. An
+`awaiting_input` or `error` state uses the existing `idle_ms` bound, not the
+whole `overall_ms` budget. A lost worker is never relaunched. Policy-bound
+agent roles return `exhausted`, not `complete`, when admission budget ends.
+Definitions must route these explicit descriptor outcomes when published.
+Republish is the boundary for new starts and preparation. An obsolete
+published worker/role pin is refused with a typed `conflict` diagnostic that
+names the definition and says to republish. Already dispatched effects keep
+reconciliation, cancellation and exact worker stop proof across an upgrade.
+
+Native GitHub comment and draft-PR writes include an exact effect marker.
+Recovery performs only reads: it requires one matching comment, or one PR with
+the exact repository, head ref/commit, base ref, title and marked body. Multiple
+matches or incomplete pages remain uncertain. Existing PR pushes use `push_branch.pr {number, head}` to pin the open PR and
+remote branch before an atomic Git head lease. Omitting `pr` remains create-only.
+The exact head-only poll transition is suppressed only for the originating
+binding; a foreign head or base change still supersedes it. The claim is retained
+for one source transition and does not repeat an uncertain push.
+Push recovery uses `ls-remote`
+and requires the exact ref and expected commit. Older unmarked writes cannot
+be inferred from similar text and are not repeated.
+
+### Opt-in exact-head PR merge
+
+`native.publication.github` accepts `merge_pr {number}` only for a native run
+whose originating, enabled trigger binding grants `pr.merge_pr` for the exact
+repository. Only authenticated Owner can save or enable that grant. It is absent
+by default. Without it, execution refuses before asking for a merge approval:
+workflows stop at mark-ready. A per-effect answer cannot enable merge. Other
+publication actions keep their existing approval behavior.
+
+PR source provenance retains `base_ref` as well as the base SHA. Both REST and
+poller snapshots carry it. A same-SHA retarget is a new source generation and
+cannot be suppressed as an own-head-only update or deduplicated against the
+previous branch's run. Merge requires that exact
+retained destination ref; historical provenance without it refuses publication
+until a fresh admission. The first unchanged poll of a historical snapshot
+without a ref enriches only its current snapshot when the provider timestamp
+also matches. A newer provider observation invalidates the historical generation:
+its previous destination is unknown, so even a timestamp-only update requires
+fresh admission on that first poll. Enrichment does not increment the
+generation, admit another run, supersede the active run or rewrite the old
+events and receipts. A later real retarget still supersedes it. Manual receipts
+use a separate `manual-v2` identity over head, base SHA and base ref, so they
+cannot collide with old ref-less manual identities. The policy and REST reads
+must agree on the ref, and merge read-back must retain it.
+
+The merge uses current provider reads, never a cached policy. It requires the
+approved artifact's PR and branch head, an open non-draft PR, GitHub's `CLEAN`
+merge policy, a successful exact-commit check rollup, and `APPROVED` required
+review policy. Latest reviews must be complete (at most 100); at least one must
+approve this exact head, every approving review must refer to it, and none may
+request changes. Missing policy/check/review data refuses the merge. This is
+conservative: unprotected PRs without an approved review policy and PRs with a
+non-green optional check also refuse. No protection bypass or auto-merge queue
+is enabled.
+
+A PR-source run that pushed its fix can use only its own completed, stopped
+push receipt to advance to that artifact. A claim or uncertain push is not
+merge authority. An issue-source run must retain its exact draft-PR receipt.
+The normal effect, artifact and source fences are rechecked before sending a
+single REST merge with `sha` equal to the reviewed head and method `merge`.
+The provider's SHA precondition closes the read/write head race. Read-back
+must prove the returned merge commit. A lost reply remains uncertain and
+escalates through the existing effect path; it is never automatically resent.
+
+Provider field contracts: GitHub's published GraphQL schema (`MergeStateStatus`,
+`PullRequestReviewDecision`, `PullRequest.latestReviews`) and REST "Merge a pull
+request" SHA precondition. Native IPC/HTTP/MCP all use the same request/effect
+owner; this adds no transport-specific command.
+
+### External workspace release
+
+`release_workspace {run_id}` requires the owning project and a terminal run.
+It returns `workspace_release` with the exact `run_id`, `workspace`,
+`released: true`, and the retained stop receipts for managed worker attempts.
+It uses the same process proof as `native/agent.worker.stop@1`, including on
+retry. Other dispatched effects must have a completed observation with stop
+proof; a settled comment does not hold a workspace. A live, uncertain or
+unobserved effect is refused. A missing saved worker profile is recorded in the
+managed launch journal before the process-start checkpoint, with proof that no
+worker started. That exact refusal can release a terminal run's workspace.
+Adding the profile later does not reopen the refused attempt. An absent launch
+record is still not stop proof. This action never removes a checkout.
+
+### Workflow-owned ACP bindings
+
+`inspect` includes `value.progress.acp_bindings`, an array of the run's retained
+ACP bindings. Each item contains `effect`, `connection_id`, `session_id` and
+`generation` from the daemon ledger. An empty array means no retained binding;
+clients must not discover workflow conversations by matching workspace paths.
+The tuple scopes an ACP cursor but does not assert current attachment, process
+exit or workspace release.
+
+### Manual PR review start
+
+`run/neutral_pr_review.rs` starts the project's PR review workflow for one pull
+request by hand. The action takes the PR web URL
+(`https://<host>/<owner>/<repo>/pull/<n>`). The project's GitHub `pull_request`
+trigger bindings for that exact repository identify the workflow; a disabled
+binding counts, because a manual start needs no automatic intake.
+`pr_review_targets {pull_request}` lists them (`binding_id`, `enabled`,
+`publication`, `name`). `start_pr_review {pull_request, binding?}` refuses
+without a binding (404), with several bindings and no `binding` (409, the
+refusal lists the ids), for a closed PR (409) and when the project's
+account-aware GitHub client addresses another repository, such as a fork remote
+(400). It reads the PR through that client at the request, never from the caller
+or the poller's retained snapshot, maps it with the binding's own mapping and
+limits (`trigger_request`, event `manual`) and reserves through the trigger
+ledger before the normal neutral `start`. Manual and poll admission of the same
+binding, repository, PR head and base share the first non-baseline receipt and
+its `trigger:<receipt>` request identity. A repeated request returns that run,
+not a second review. A refused manual start supersedes its pending intent, so
+no later trigger tick starts it unattended; a new explicit click may retry it.
+Explicit owner replay remains a separate identity. The sidebar PR popover and the Tasks PR detail show this as
+**Review with workflow**; **Open run** opens the Designer on that run.
+A direct MCP start without a live managed project origin, or from a session
+with no backend capability binding, returns `pr_review_caller_unbound` with
+`effect: not_started`. Ask the project owner to use **Review with workflow** in
+the PR details. Listing the review targets does not grant start authority.
+
+Before the workflow submits a review for a same-repository PR, it reads the
+published head branch as well as the PR. If the branch has advanced but the PR
+still reports the previous commit, the run ends as superseded without posting
+a review. A later trigger can review the new commit once the PR reports it.
+
+GitHub source events use an outbox. `neutral_github_sources` keeps, per resource,
+the events of its current generation and the projects that admitted them
+(`admitted`). A poll tick writes a source row only when the observation changed
+it, and admits only the events its project has not admitted; the marker is
+written after the admission, which is idempotent per receipt. A crash between
+the two retries the event and starts no second run. A repeated poll of an
+unchanged resource therefore admits nothing and returns no admissions. A new
+binding still baselines every retained resource (`trigger_baseline_ready`),
+admitted or not. A mapping failure retains the exact event per binding in
+`neutral_trigger_mapping_waits`; later ticks retry it independently of changes
+to the source generation. The row is removed after intent reservation, or when
+the binding is disabled or removed. A failed baseline does not block another
+binding. Invalid individual list items are skipped with a workflow log entry;
+a truncated source list cannot establish a baseline.
+A source the poll no longer sees is marked unavailable and keeps its first
+`unavailable_since`. Each poll deletes the sources unavailable for more than 7
+days that have no unadmitted event for an enabled project and no waiting intent
+or running run (`prune_github_sources`); an issue that reopens afterwards is
+seen as opened (new).
 
 ### Plan and story delivery workflow
 
@@ -70,6 +308,17 @@ installs it in the project: four saved script operations (`delivery/implement`,
 subflow `delivery-attempt` (implement, verify, review) and the root draft
 "Plan and story delivery", which it publishes. The Designer edits that draft
 like any other; an installed and published draft is never overwritten.
+A new delivery request is refused if the selected publication does not pin the
+current candidate verification and delivery scripts. The check does not modify
+that publication. Retrying an existing request key still uses its retained
+publication and execution closure.
+
+The desktop bundle configuration lists the four byte-for-byte version-1 Python
+sources under `resources/workflow-scripts/plan-delivery/`. See the
+[packaging and migration notes](../../src-tauri/resources/workflow-scripts/plan-delivery/README.md).
+This stages the source files; the installer still uses its inline copy until
+headless releases can ship the same files. Saved operations and publications
+already pin script content, not a file path.
 
 The root runs the attempt in a bounded loop (`correction`, three attempts).
 The loop repeats while the pair `{passed, approved}` from the verification exit
@@ -79,15 +328,46 @@ receives the findings of the previous one. Only a complete loop reaches
 unknown or failed loop ends `blocked` without a commit. The implementer and the
 reviewer get the prompt on stdin of the instance `command` (default
 `ego run --sandbox workspace -` and `ego run --sandbox ro -`; the reviewer
-approves with `APPROVE` on its first line). The default verification command
-is only `git diff --check HEAD`: set the project check command in the Designer.
+approves with exactly `APPROVE` on its first line). The default verification
+command is only `git diff --check HEAD`. Before a new delivery start, set the
+verify instance's `verification_policy` to `command` with the project command,
+or explicitly choose `opt_out`. An unset policy refuses the start. Failed
+verification returns correction findings without dispatching a review effect.
 Each implement step records the paths whose Git status or content changed
-during its agent call; the loop carries their union. The deliver step stages
-only those paths, so an untracked file that was there before the run stays out
-of the commit.
+during its agent call; the loop carries their union. When the story has a
+`file_scope`, a new untracked path outside it (a tool directory such as
+`.mdkb/`, a sandbox probe) is not part of the change set. Verification runs in
+an isolated checkout of `HEAD` plus the change set. It cannot use files left
+only in the original workspace. The verification command must not write
+tracked candidate files. Verification fails if any tracked file has a different
+inode, change time, modification time, size or mode after the command, so a
+write restored before exit also fails. The failure names the changed paths.
+Write build output and temporary files to untracked paths or outside the
+checkout. A failed check enters the correction loop and returns no deliverable
+candidate. The delivery step refuses a missing candidate,
+a changed base, or a staged tree that differs from the verified candidate. The
+review step sends the complete immutable base-to-candidate diff, including new
+files, and records the paths' state (`reviewed`). It blocks instead of truncating
+input above 262144 UTF-8 bytes or claiming text-only approval of binary changes. The deliver
+step commits the verified tree only if `HEAD` still matches its verified parent.
+It refuses repositories with commit hooks instead of bypassing those hooks or
+allowing them to change the tree. An untracked file that was there before the
+run stays out of the commit. Deliver ends `refused`, and the run `blocked`
+without a commit, when a path changed after the review, when the index holds a
+staged path outside the change set, or when nothing is left to commit; the
+`diagnostic` output names the paths.
+
+The implement and deliver steps claim `plan-delivery:workspace:<project>` with
+`hold_resources_for_run`: the run keeps the claim from its first edit until it
+ends, so the deliveries of one project run one after another on the shared
+working tree and never interleave. A waiting run shows a resource wait.
+Parallel delivery needs an isolated checkout per run (deferred). An earlier
+installation keeps its saved operations; reinstall it to get this behaviour.
 
 The run input `story` is a backend snapshot of the story (id, title, problem,
-criteria, plan). The request id is `story-delivery:<story>:<key>`;
+criteria, file scope, plan). The request id is `story-delivery:<story>:<key>`.
+Only `StartDelivery` can create a run with this prefix. Generic `Start` can
+replay an exact retained request but cannot create a new run with this prefix.
 `delivery_runs {story}` lists the story's runs newest first with `run_id`,
 `key`, `status` and `bound`. Plans and Stories shows them under the story.
 
@@ -140,14 +420,17 @@ Validation returns `{valid,diagnostics:[{path,code,message}]}` with JSON Pointer
 for incompatible data links. Preview takes definition/inputs/subject and returns
 validation, per-activity inputs as existing `Datum` values, output schemas,
 outcomes, optional pure effect preparation and an unavailable reason. Unknown
-producer/scoped samples remain unknown. Preview performs bounded publication and
+producer/scoped samples remain unknown. Preview resolves activity inputs with the
+execution contract and reports input errors in `unavailable_reason`. Publication
+uses the same field resolver to verify that statically absent inputs have a valid
+fallback or may be omitted, without inventing activation values. Preview performs bounded publication and
 resolved-value checks, then prepares intent without requiring a run binding.
 Its synthetic fence never invokes an effect or writes a run/receipt and supplies
 no dispatch authority. A displayed unbound approval deadline is only intent;
 runtime preparation retains the bound run's actual deadline.
 
 Start takes the exact `NeutralStartRequest` (publication, request_id, inputs,
-subject and limits). Inspect takes run_id/after_sequence/limit (1..500), returning
+subject and limits). Inspect takes run_id and an optional after_sequence (default 0) and limit (1..500, default 500), returning
 `{snapshot,events}` from one retained read snapshot. Status is tagged `type`:
 running, completed (outcome), cancelled, expired, limited (reason), failed
 (diagnostic). Outputs, waits, failures, uncertainty, effect questions and nested
@@ -167,7 +450,7 @@ reconciliation responsibility.
 
 Slice F exposes `start_graph {target:{type:story|plan,id},expected_revision?,definition_id,definition_revision,request_id,limits?,secrets?}` through the existing owning-daemon service. `secrets` is a map of environment names to values for the agent children of this run only (PTY spawn environment and ACP connection environment). The values stay in daemon memory: run state, events, receipts, prompts, the launch journal and logs hold the sorted names only (`secret_names` on the run snapshot). `TUIC_SESSION` and `TUIC_PARENT` are refused. Completion, cancellation and a daemon restart drop the binding; a later agent launch of a run whose binding is gone fails before spawn and pauses the run. Story starts require the current native revision and pin the selected publication; the request ID is bound to its payload. Omitted limits use Rust defaults. Public plan starts use the same graph-root entry point and slice E dispatch. The Plans and Stories dialog has no plan start control; its selector handles stories only. The `workflow action=run` MCP entry uses an inline schema generated from `RunAction` and the public `RunCommand` variants; it returns the same scoped snapshots and cursor-ordered events as IPC/HTTP. Run history shows pinned activations, decisions/evidence, repair counters, pause targets and complete event payloads across pages. Graph recovery uses `resume_graph {execution_id,activation_id,resolution}` after answering pending input; pause and cancel use the existing sequence-fenced commands. Legacy runs offer inspection and cancellation in the UI. No new persistence or client scheduler is added.
 
-Workflow definitions are owned by a canonical project path and stored in `workflows.sqlite3` under the TUICommander configuration directory. A definition has a mutable draft revision and immutable published revisions. Editing a draft uses an expected revision; publishing validates the graph, resolves pinned story-template revisions, and inserts a new published row in one SQLite transaction. A run must pin a published revision; this definition layer does not execute nodes.
+Workflow definitions are owned by a canonical project path and stored in `tuic.sqlite3` under the TUICommander configuration directory. A definition has a mutable draft revision and immutable published revisions. Editing a draft uses an expected revision; publishing validates the graph, resolves pinned story-template revisions, and inserts a new published row in one SQLite transaction. A run must pin a published revision; this definition layer does not execute nodes.
 
 Each definition has a `closure` policy. Existing records migrate to `human`, and new drafts default to `human`; this legacy policy name means an explicit approval transition, which may be performed by any trusted caller. `update_closure` edits a draft with an expected revision. `automatic` publishes only for a story delivery graph that has a Gate node whose `pass` edge leads to the Judge and a pinned `evidencePolicy`. No person moves an automatic story to Review: when the implementer reports completed and the story is still in progress at the reported revision, the run checks exactly the non-manual criteria that report proved and submits the story, as the managed actor `workflow:<implementer attempt id>` in the story transition history. It does this before the reviewer starts, so the review binds the submitted revision. A retried turn resumes a submission that a lost response interrupted only when every later story transition is that actor's own criterion check. The run never checks a `[MANUAL]` criterion; such a story moves to QA, and the run pauses with `Story <id> awaits manual QA` before any reviewer starts. The Judge then closes the story only when the gate passes and the reviewer's typed evidence validates (GREEN checks, REALITY); a story with a `RED:` criterion also needs RED proof. Under automatic closure the daemon, not the reviewer, runs the RED test: the reviewer's RED command must extend a pinned `requiredChecks` command, and the daemon runs it in a detached checkout of the pre-fix commit. It records a durable `RedReceiptRecorded` receipt (argv, commit, tree, exit code, count of output lines naming the test, log digest). The Judge replaces the reviewer's reported exit code, match count and log digest with the receipt; a missing receipt, a zero exit or no matching line leaves the story in Review. A failed gate or missing proof leaves the story in Review with the reason on the run. Published revisions retain their pinned closure policy.
 
@@ -194,10 +477,32 @@ The internal neutral ledger records control decisions, prepared activity inputs
 and subject, validated immutable results, condition provenance, absolute wait
 deadlines, cancellation, duration expiry and activation-limit exhaustion.
 Commands use the same RuntimeOwner lock and RunStore writer transaction, with
-expected sequence and exact command-payload identity. Inspection replays retained
+expected sequence and exact command-payload identity. Inspection resolves retained
 events without the current catalog or a story backend; a duplicate command returns
 its original receipt projection. A completed result cannot be replaced, and a
 terminal run rejects late completion. Checked timestamp addition rejects overflow.
+
+Ordinary actor turns use a disposable verified projection. The writer transaction
+checks its committed sequence and tail digest before appending. A missed tail
+recovers by replay; `RunStore::neutral_execution` remains the explicit full-history
+integrity audit. Inspection reuses the fenced projection.
+The cache retains at most 64 running projections and removes terminal runs.
+Eviction changes recovery cost only, never the ledger or command identity.
+Cursor pages use a sequence-bounded SQL read and verify only selected event
+identities and hashes. The synchronous actor turn and completion reducer execute
+on blocking workers. A committed decision wakes its own run; releasing a claimed
+resource wakes all runs. Host installation and rebinding keep their global wakes.
+
+New preparation rows use storage version 1 and retain a publication pin, activity
+index, attempt fence, resolved inputs and subject instead of repeating publication,
+descriptor and configuration bodies in each command and decision. Decoding resolves
+the descriptor and configuration from the run's retained closure and checks the
+publication hash. Mediated model-tool contracts remain small retained bodies,
+checked against their parent's retained tool policy during replay. Runtime effect views share the publication through `Arc`.
+Transport event shapes, semantic event hashes and exact command receipts do not
+change. Whole-body history remains readable. Replay compares decision structure
+without comparing failure diagnostics; it applies the stored decision as written,
+and its event and command hashes are still verified.
 
 The authored owner integration adds collection item, fork branch and loop
 iteration fences, immutable settled scope outputs, and retained subflow frames.
@@ -214,17 +519,49 @@ and exact host registry, including resolved child arguments and non-amplifying
 subflow context derivation. No context or grant is stored in the event stream.
 Missing host services refuse execution rather than bypassing their invariants.
 
+The profile workflow owner lock also selects the process that starts automatic
+worktree cleanup, archive retention and GitLab workflow polling. Both desktop and
+headless boot defer these services until ownership is acquired. A standby runs
+none of them and starts them after the previous owner releases the lock, so an
+expected standby admission refusal is not reported as a GitLab polling error.
+The GitLab polling task is cancelled on owner drop or daemon shutdown.
+This does not merge live PTY registries across processes or serialize a Keep
+request sent to a different process with the owner's automatic archive.
+
 Run-store schema 21 prevents an older owner from ignoring execution decisions;
 existing rows are not migrated. Focused runtime validation passed, including
 corrupt-history isolation, contract-read error recovery, nested collection/subflow
 execution and refused SQLite-write retry. This internal integration does **not**
 enable a public neutral start or operational cutover. Preparation is not admission or a dispatch permit. A persisted dispatch
 claim is never automatically invoked again after restart. The only exception is an
-operator answer: a read-only script whose output was lost asks "run again or
-abandon" and, when approved, dispatches the same effect key once more (see
-`workflow-script-interface.md`). Full effect correlation,
+operator answer: a read-only script, or a `host.model` request with no tools,
+whose result was lost asks "run again or abandon" and, when approved, dispatches
+the same effect key once more (see `workflow-script-interface.md`). The question
+names the activity and the uncertainty diagnostic, and is raised once the
+effect's own reconciliation settled, not at the run deadline. A model rerun binds
+a fresh session; a model that never bound a session keeps its original diagnostic
+on reconciliation. Full effect correlation,
 approval, uncertainty resolution and native stop/resource observation belong to
 005; real native service adapters and freshness evidence remain required by 008.
+
+### Run-wide effect quotas
+
+Neutral start and trigger limits accept an optional `effect_quotas` map. Use the
+pinned handler name as the key, without its version, or `loop:iteration` for all
+loop iterations, including the first. For example:
+
+```json
+{"max_activations":300,"max_concurrency":2,"max_duration_ms":60000,"effect_quotas":{"native.story.create":100,"native.agent.worker":24,"loop:iteration":10}}
+```
+
+A value of zero refuses the first reservation. Missing keys are uncapped by
+this map; activation, concurrency, duration and native adapter limits still
+apply. The same run ledger counts adapter and model tool preparations, subflow
+entry, and loop iteration reservations across all frames and fan-out branches.
+Reservations are not refunded on failure and replay does not reserve again.
+An operator-approved rerun of an existing intent keeps the same reservation.
+When an otherwise admissible reservation would exceed a quota, the ledger
+records a terminal `limited` status naming the kind instead of reserving it.
 
 ## Neutral run persistence (004-2809, staged)
 
@@ -251,7 +588,15 @@ authority and handler availability are checked at each actual host-port dispatch
 retained bodies are never permits. No new IPC/HTTP/MCP start surface is exposed
 by this internal integration.
 
+### Initiating-session workflow mail
+
+See [Initiating-session workflow mail](workflow-mail.md).
+
 ## Legacy engine removed (3034-365e)
+
+Superseded on 2026-11-21 by [Persistence](persistence.md): the stores below were
+replaced without migration and their `.legacy-workflows.bak` copies are deleted
+at startup. The table records what the 3034-365e build removed.
 
 The role/kind graph engine, its definitions, runs, bindings, host routing policy,
 migration converter and run history are deleted. Only the neutral engine and the
@@ -279,11 +624,15 @@ policies. Instance configuration is data, not a second schema language.
 
 `WorkflowStore::save_reusable_operation` appends immutable versions in the existing
 workflow database. Creation expects version 0; updates name the current version
-and insert its successor. Exact-version reads verify row/document identity,
-content, target interface and current handler availability. Native descriptors
+and insert its successor. A descriptor version other than `expected_version + 1`
+is an HTTP 400 refusal that names both versions. Exact-version reads verify
+row/document identity, content, target interface and current handler availability. Native descriptors
 cannot be saved through this user-operation seam. Save also refuses an ID already
 present in the supplied catalog; exact verified reads may reuse an identical
 existing operation but reject a conflicting body.
+
+Publishing a workflow with an invalid script policy also returns HTTP 400.
+Other script handler errors are not treated as caller errors by default.
 
 The backend-owned `HostRegistry` binds exact handler versions to Script or Subflow
 through `register_reusable_handler`. A descriptor cannot select an available
@@ -619,11 +968,48 @@ Run-store schema22 adds only a transactionally maintained resource projection
 of this ledger. Trusted preparation supplies mutation classification and resolved
 resource keys. Native adapters retain their own permission and ownership checks;
 the projection is not a replacement sandbox or another queue. Mutation claims
-commit with dispatch and release only after a validated known result AND proven
-stop. Cancellation and run expiry can request stop but cannot prove rollback or
-release. Late stop/result observations remain inspectable on an ended run and
+commit with dispatch. A conflict commits a `resource_wait` effect event and snapshot
+field with `resource`, `owner_run` and `owner_effect`; inspection and run cursor
+notifications expose the wait. An unchanged conflict does not append more events.
+Claims release after a validated known result AND proven stop, or explicit terminal
+mutation reconciliation. A preparation with `hold_resources_for_run` instead passes
+its claim to the run (`effect_id` `run-hold`): the run's own later mutations take
+it back without a conflict, other runs wait, and the run releases it in the
+transaction of the event that ends the run, which also wakes waiting runs. A claim
+still named by an unsettled effect stays until that effect settles. Cancellation and run expiry can request stop but cannot
+prove rollback or release. Late stop/result observations remain inspectable on an ended run and
 cannot reopen its graph. Existing domain-shaped questions and the Git-specific
 command journal are not called as generic neutral services.
+
+To reconcile an uncertain mutation after its run is cancelled, expired, failed or
+otherwise ended, inspect its retained invocation and reconciliation procedure first.
+Stop the original operation and complete that procedure, then submit
+`resolve_mutation` with `run_id`, a fresh `command_id`, `expected_sequence`, the exact
+`key` and nonblank `evidence` (at most 4096 bytes) explaining the
+reconciliation. The existing effect-answer authority check applies unchanged.
+That check needs the in-memory trusted run binding. After a restart, automatic
+trusted rebind restores retained caller context; retry `resolve_mutation` after
+binding recovery. If the run remains unbound, the refusal (404) tells the operator
+to send its original start request again with the original caller and project,
+then retry. Neither the hint nor inspection grants authority.
+The backend requires either a retained `observation.stopped` or, for a pinned
+script, successful `original_stopped` proof from its installed host. The latter
+also recovers an ended in-flight effect whose completion callback was lost.
+Operator evidence alone cannot release a claim. Missing proof returns a diagnostic
+that names the effect and asks the operator to stop the original operation and
+complete its retained reconciliation procedure. Remote adapters without recorded
+stop evidence or a service-specific proof remain blocked.
+The command records `mutation_resolution: {evidence, stop_proof}`, where
+`stop_proof` is `recorded_observation` or `original_process_gone`, and releases only that
+effect's claims; the original uncertain observation, procedure and terminal graph
+remain unchanged. Late callbacks cannot replace the disposition. Active runs
+and empty evidence are refused. No script or external write is
+repeated. Every committed effect change wakes waiting actors; a released resource
+needs no repeated start request. Exact receipt retries do not trigger another wake.
+
+On non-Unix platforms, resolution requires a recorded stopped observation: the
+host process probe cannot establish durable stop proof after restart. Resolution
+may terminate and reap a surviving original process owned by this application.
 
 ### Neutral model ownership (006, implementation in progress)
 
@@ -658,8 +1044,11 @@ per-connection MCP host and fixed `--no-tools --no-hooks --bare` launch flags.
 Its strict request accepts an exact profile, model and effort, literal instructions
 and context, the catalogue's shallow object output schema, bounded context/output
 bytes and a whole-request deadline. The only unavailable-model policy is `fail`;
-unknown settings and policies refuse. Model and effort must both be acknowledged
-after configuration before the kernel binds the session and sends one prompt.
+unknown settings and policies refuse. The adapter waits for each session config
+option to appear, model first and then effort. An advertised option that does
+not offer the requested value fails immediately and reports the option,
+requested value and offered values. Both settings must be acknowledged before
+the kernel binds the session and sends one prompt.
 Complete JSON output must satisfy the declared schema; fences, prefixes, malformed
 or oversized output fail without another prompt. The adapter awaits owned ACP
 shutdown but does not call transport settlement proof of OS/workspace termination.
@@ -795,8 +1184,6 @@ Authoritative contract references, inspected 2026-11-11: Jira Cloud REST **v3**
 [issues](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/),
 [enhanced search](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-search/)
 and [comments](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-comments/).
-The earlier [live plugin report](jira-cloud-live-2026-10-27.md) proves the plugin
-boundary at its recorded revision, not this new workflow adapter.
 
 No credentials or live writes were supplied/authorized. Live acceptance requires an
 operator-authorized Cloud account/site, scratch project/type, metadata-required
@@ -926,14 +1313,25 @@ start a workflow of native operations, which run only in their bound project.
 `templates` returns the built-in neutral definitions
 (`src-tauri/src/workflows/templates/`). Each has `key`, `name`, `description`,
 `editor` and `definition`. The Designer opens one as a new unsaved draft; Save,
-Publish and the trigger binding are the normal draft actions. The
-`github-issue-triage` template reads the admitted issue (`native.issue.read`),
+Publish and the trigger binding are the normal draft actions.
+
+The issue-read model text and PR-review snapshot text are marked as untrusted
+data, and the built-in model prompts tell the model not to follow instructions
+in that text. Other fields and custom model inputs are not automatically marked.
+This reduces prompt-injection risk; it does not guarantee model compliance.
+
+The `github-issue-triage` template reads the admitted issue (`native.issue.read`),
 gives `model.request` the receipt `text` (the issue as JSON: repository, number,
 title, body and label names), asks for `post_comment` and `comment`, and on true
-posts the comment and adds the `triaged` label (`native.issue.effect`, each after
-its exact approval). On false the run ends `skipped` and does not change the
-issue. Each `native.issue.effect` approval names its action, the issue and the
-content: the comment text or the label name. Bind it with event `labeled` and filter `label` for one label, or
+posts the comment, adds the `triaged` label and removes the trigger label
+`needs triage` (`native.issue.effect`, each after its exact approval). The model
+sets `post_comment` only when the reporter must add information; it never
+confirms a clear issue, promises a decision or names implementation details. On
+false the run ends `skipped` and does not change the issue, so a person still
+triages it. Each `native.issue.effect` approval names its action, the issue and
+the content: the comment text or the label name. `remove_label` deletes one label
+(case-insensitive); when the fresh issue read shows the label absent, it succeeds
+without a write instead of failing on GitHub's 404. Bind it with event `labeled` and filter `label` for one label, or
 events `opened`+`labeled` and filter `labels` for issues that carry the label.
 The run's own label write is a self event and starts no second run.
 The `github-pr-review` template is described in
@@ -1020,15 +1418,36 @@ command exit. Infrastructure, interruption and changed artifacts refuse instead
 of becoming successful proof. Approval consumers must require zero explicitly;
 correction assessment can inspect failed checks and every captured check name.
 
+New check receipts include `diagnostics: {stdout, stderr, stdoutTruncated,
+stderrTruncated}` from the original invocation. Each stream retains at most
+16 KiB of UTF-8 text after the shared secret-pattern redactor runs; truncation
+ends at a character boundary. Process readers drain both pipes concurrently and
+capture at most 1 MiB per stream in memory. A stream that reaches that capture
+bound is replaced with `[output omitted: capture limit reached]` and marked
+truncated, because its incomplete contents may contain a partial secret.
+Unredacted output is not written to the run ledger or a diagnostic file.
+
+Diagnostics are part of the artifact-bound receipt, not a second check or a
+separate artifact store. The existing native result and run inspection paths
+return the same serialized receipt over desktop IPC and HTTP. Old receipts have
+no `diagnostics` field; absence does not mean the original check was silent.
+Diagnostics remain with the owning receipt/run and have no separate expiry;
+the current workflow ledger has no automatic run expiry (see
+[workflow provenance retention](persistence.md#native-workflow-binding-provenance)).
+A timeout still returns the runner's negative exit status and native verification
+still refuses it as infrastructure failure; capture does not turn it into normal
+verification evidence or change routing.
+
 ### Scoped roles and pinned story children (020-6471, 022-597e)
 
 The installed configured catalog adds `agent.role@1` (`host.agent.role@1`). It uses the existing mediated ACP adapter and named native tool ledger. Configuration pins `role`, the exact `request` profile/model/effort/literal prompt/report schema, `runtime`, and `tools`; inputs bind `source: {origin, generation, commit, tree}` and a workspace subject. Origin/generation are retained source data: the upstream domain adapter must verify their provider identity. They grant no rights. The actual Git artifact is checked before admission. Source PTY profiles require an explicit mediated translation; unavailable/mismatched profiles refuse with no launcher fallback. Reviewer and validator roles require fresh tool-less sessions; native exact-change review remains a separate service and its approval cannot be manufactured from a role report.
 
 The host returns `report: {effect, publication, role, source, observed_artifact, identity, report}`. The effect contains run/execution/activation/attempt; identity comes from the observed ACP connection/session/generation. The payload is checked against the pinned report schema. `native.agent.report.read@1` accepts `{report: EffectKey, source}` and resolves the stopped original effect in the same run, refusing foreign/stale sources, changed artifacts and incomplete/uncertain results. Current native authority remains mandatory for every tool. Model output cannot choose an ownership envelope or turn a report into publication consent.
 
-`save_child_dispatch` accepts `expected_version`, an operation `id`, an exact `publication: PublicationPin`, and `cohort: {plan, plan_revision, source, stories: [{id, revision}]}`. It creates an immutable reusable operation through the existing save/catalog path, using the registered `host.story.subflow@1` handler. The child interface must require the cohort and workspace and return `receipt` from `native.story.cohort.observe@1`, routing its `completed`/`blocked` outcomes directly. Admission checks the selected project's real story backend, exact plan/source and each existing story revision. The input cohort must equal the saved snapshot; cross-project references cannot widen inherited scope.
+### Script sources, script tests and subflows
 
-Children run as pinned frames in the same run owner, retaining their transitive publications and typed mappings. They do not launch terminals or a second scheduler. The native observation retains its effect identity, ordered cohort and observed stories. It reports completed only when every selected story is Done; otherwise it reports blocked. Lost replies, cancellation, uncertain effects and resource retention use the existing effect ledger and frame joins. No new write is inferred from missing evidence. Ordered cohorts retain order as data; `integration_barrier: not_attested` and individually blocked `integration_obligations` (combined artifact, independent batch review and FIX re-entry) explicitly block any claim of combined-artifact critic, independent batch approval or FIX re-entry parity. Those obligations require their own configured graph and evidence.
+See [Workflow script and subflow authoring](workflow-script-authoring.md).
+
 ### Controlled implementer writes (2960-d562)
 
 `native.workspace.stage@1` is the only write path of a mediated implementer (Boss Q7=A). It is an installed, target-less native operation, so an `agent.role` binds it as an exact host tool in its `ModelToolPolicy`. The model gets no shell, PTY, process or broad filesystem privilege.
@@ -1110,13 +1529,16 @@ contains the admission receipt, account, repository, issue number, generation an
 requirements digest. Each write rechecks the run-owned admission, current retained
 generation and live open issue requirements, then exact effect approval and current
 Push authority under the captured caller ceiling. Issue resources serialize writes
-across workspaces sharing an account/repository/number. A lost or malformed write
+across workspaces sharing an account/repository/number. A 4xx answer to the write is
+a definite failure. A lost or malformed write
 reply remains uncertain; reconciliation never posts it again. This operation does
 not install an intake trigger or transfer ownership from the old scheduler.
 
 `native.issue.triage` validates a stopped, scoped accepted/rejected/needs-input
-report against the same source and exact profile/model/effort/instructions. It
-re-reads requirements after evaluation. Policy labels and the NeedsInput comment
+report against the same source and exact profile/model/effort/instructions. A refusal before the model turn
+(for example a profile that is not the configured ego profile) is a definite
+failure that ends the activity; a turn that started and then failed is
+uncertain. It re-reads requirements after evaluation. Policy labels and the NeedsInput comment
 choice are retained with that verdict. Semantic `issue.effect` variants cover
 rejection/question comments, accepted/rejected labels and original-child
 evidence/status comments. These variants consume actual settled triage or child
@@ -1204,3 +1626,227 @@ The proposed seeded-plan composition configures a limit of eight, a sequential c
 one pinned combined-artifact reviewer and an eight-round `LoopContract`; these
 limits are not global engine rules. The verdict receipt includes `repeat` for
 ordinary typed loop-carried data.
+
+### Live neutral run presentation
+
+`list_runs {}` on the shared neutral action returns `{type:"runs",value:[...]}`
+for the resolved project, newest first. Entries include `id`, `publication`
+(`project,id,revision`), display `name`, execution `status`, `current_node`,
+`waiting_on_approval`, `started_ms` and `updated_ms`. The display name is the
+current draft name (or publication ID when no draft remains); execution uses
+only the retained publication. This is a read-only action without a required
+installed execution host. IPC `workflow_neutral_action`, HTTP
+`POST /workflows/neutral/action?path=...` and MCP `workflow neutral` share it.
+
+`inspect` additionally returns `progress`: the retained active publication and
+editor metadata, node states from full verified replay, timestamps and current
+unanswered approval keys/questions. Its raw event page remains cursor-limited.
+An approval is presented only while the run and question deadlines are live,
+the run is running, and the effect is neither answered, cancelling nor observed.
+Progress presentation grants no authority. Dialog answers use the existing
+`answer` or typed `operator_answer` with exact effect key, sequence and revision.
+Question creation/revision events send the existing mobile push; ordinary run
+cursor events do not repeat that push.
+
+`neutral_run_summaries` is a disposable presentation cache, updated in the same transaction as run creation and execution decisions. Listing reads all projected active runs and at most 50 recent terminal/unreadable runs instead of replaying each history. Startup recovery projects older valid runs; lazy backfill handles at most 50 uncached histories per request and labels unreadable histories individually. Explicit inspection still verifies the complete ledger. Summary writes are intentionally atomic with the ledger; a SQL failure aborts both rather than publishing an inconsistent cursor. Sequence-guarded updates prevent slow recovery readers from replacing newer committed summaries, and recent ordering uses run creation order rather than cache insertion order. Transient lock errors remain retryable. This additive table grants no execution authority and older owners can ignore it.
+
+Inspection includes `server_now_ms`; clients schedule expiry using the remaining server lifetime with a one-second retry floor, so clock skew cannot cause zero-delay request loops. Timer waits have their own `timer_wait` node state.
+
+Run progress also projects optional resource-owner waits as `resource_waits` with resource, owning run and effect; the UI distinguishes these waits from approval and execution.
+
+### Visible worker activity
+
+`native/agent.worker@1` runs a saved `run_config` in a normal TUIC tab. Supply
+`workspace` as `{ "reference": "workspace", "id": "/absolute/checkout" }`, a
+`prompt`, an optional `name`, and positive `idle_ms` and `overall_ms`
+deadlines (up to 24 hours each). The checkout must already exist in the run's
+repository. The activity never allocates or deletes a checkout. Unlike `agent/role`,
+this activity uses a managed PTY, not a headless model session.
+
+The brief instructs the worker to `agent send` to `workflow-worker:<attempt>` with
+its message and `report.state` (`ready`, `blocked`, or `failed`). Optional
+`report.artifacts` are opaque string references, not verified files or authority.
+Only the bound worker can report. The first accepted message is durable and a
+repeated send returns its original `message_id`. The `receipt` output includes the
+attempt, both session IDs and the typed report, or a null report for the distinct
+`idle_without_report`, `exit_without_report` and `overall_timeout` ports. Idle
+means observed agent idle with no background work, not merely a quiet terminal.
+
+A worker that exits without a report takes `exit_without_report` on the first
+observation. On recovery, the host looks up the attempt in the managed launch
+journal and never launches a replacement: it adopts the matching live session, or
+fails the activity as a lost worker when no receipt or live session exists. A
+worker absent from live inventory counts as stopped. Run cancellation uses the managed stop path. Result
+and stop are separate observations: receiving a report does not prove the worker
+stopped. An ended run stops any remaining owned worker.
+
+To stop before the graph ends, project `/attempt` (as a string) from the
+worker activity's `receipt` output into the `attempt` input of
+`native/agent.worker.stop@1`. The attempt must
+belong to the same run. The `stopped` port returns `receipt` with the exact
+attempt, `session_id`, `tuic_session`, retained typed `report` (or null), and
+`stopped: true`. Use this port, not `ready`, before downstream worktree cleanup;
+the stop does not itself remove a checkout.
+
+The stop seals report intake, closes the exact managed PTY, and checkpoints
+proof only once its worker process is gone. An interrupted stop reconciles from
+the launch journal, never launches a replacement, and returns the same receipt
+on replay. If proof is unavailable (for example, the old PID still exists after
+restart), it does not take the `stopped` port. It never signals a PID from the
+journal. Proof is for the managed worker process, not independently detached
+jobs. A running graph restores its retained trusted binding after a daemon
+restart. If it remains unbound, send the original start request again with the
+original caller and project. The existing catalog, workflow run and MCP mail transports
+carry this contract.
+
+
+### Installed GitLab trigger polling
+
+Only the workflow runtime owner starts the outbound-only GitLab poller; it
+aborts the poller during shutdown. No public webhook listener or webhook registration is
+created. Enabled GitLab bindings select projects from the same installed plugin
+account configuration as the native GitLab operations. Requests use the existing
+credential resolver and provider gateway.
+
+Every 60 seconds, the producer reads issue, merge-request and pipeline snapshots
+for the selected kinds. Each project/kind has a 30-second budget and a maximum of
+10 pages of 100 rows. The first poll of a binding only records a baseline (the
+newest `updated_at` and matching generations on the first page and throughout
+the initial cursor overlap) and starts no runs. Later polls scan oldest first
+with a one-second timestamp overlap. Project issue polling on GitLab 18.3 and
+later uses the server's `updated_at` keyset cursor to continue across ticks,
+including when more than 1,000 issues share a timestamp. Merge requests,
+pipelines, and issue endpoints that do not support keyset use offset pagination.
+Issue polls retry keyset on the next tick after falling back to offset. If ten
+offset pages are filled by rows at the same timestamp and the response does not
+confirm the last page, the poller leaves its watermark unchanged and reports
+incomplete coverage in the notification bell.
+The cursor is not persisted: changes made
+while the app was closed are not admitted after a restart. A row that cannot be
+converted, including a row without a valid `updated_at`, is skipped and logged once.
+A kind-specific resource prefix must match the binding’s event kind. The durable neutral trigger generation ledger
+deduplicates replay after a poll or restart. A generation hashes only the subject
+identity, state or status and head SHA, so an edit that changes none of them
+(comment, label) never triggers again, and a reopen to an earlier state at the
+same head does not trigger again either. Polling observes snapshots, not every intermediate webhook action:
+issue/MR event names are their current `state` (`opened`, `closed`, `merged`),
+and pipeline event names are their current status. The producer does not infer
+the actor of a change from the original author of a snapshot. An error appears in the
+notification bell on desktop and browser transports and does not stop the other
+selected projects or other provider loops.
+
+Resource prefixes are hierarchical: `gitlab:<account>:<project>:` selects the
+installed project, a suffix `issue:`, `mr:` or `pipeline:` selects a family, and
+a positive numeric suffix selects one exact subject. Exact issue `1` does not
+match issue `10`. Account ids use letters, digits, dot, underscore and hyphen.
+REST snapshot tests reuse the recorded GitLab fixture, not invented API payloads.
+
+## CI wait and factory workers
+
+`github.pull_request.check_gate` returns `pending` for queued, running or missing
+checks with otherwise unambiguous evidence, `failed` when any required check
+fails, and `passed` only when every required provider/name succeeds. Ambiguous
+or unknown evidence stays `blocked`; stale heads and unavailable reads never
+become success. The **GitHub CI wait** template uses ten polls with nine durable
+30-second waits, then times out. A failed observation routes to the explicitly
+configured `project.ci.fix` operation with repository, PR number and head. Bind
+that operation to the project's fix subflow with an `ok` return before publishing;
+the template supplies neither a fix implementation nor unattended authority.
+
+A native worker's consumed `ready` receipt includes host-observed
+`receipt.artifact.commit` (HEAD) and `receipt.artifact.tree` (index tree). Unstaged
+or untracked work refuses readiness. Downstream requests bind this artifact;
+`require_artifact` rejects later drift. The existing native verification runner
+still requires a clean committed candidate, not staged-only work.
+
+`tuic-remote --no-workflow-triggers` disables new source-started workflow runs at
+the common trigger-start boundary. Explicit assigned starts and existing runs
+are not disabled. Desktop and daemon defaults retain local triggers.
+
+Factory credentials are opt-in through `--factory-credentials-socket PATH`, an
+absolute node-installed Unix socket, never a graph-supplied network origin. The
+node registers a lease reference and bearer only over TUIC's private IPC router:
+`POST /workflows/credentials/register` accepts `reference`, `bearer`, `request_id`,
+`project`, `repository` and `expires_at_ms`. The `fbl1_` reference contains
+43 base64url characters after the prefix; the distinct `fb1_` bearer stays in
+process memory. The node alone enforces expiry and revocation when resolving
+the lease; `expires_at_ms` remains node-owned registration metadata. TUIC drops
+a run's registration once the run is terminal and all effects are settled.
+Registration cannot replace or widen a live handle.
+
+The neutral `start_factory` action contains the ordinary durable `request` and
+a separate `credential_reference`. Neither reference nor bearer enters the run
+request, inputs, subject, digest or ledger. Factory mode refuses an unregistered
+or wrong-start reference. Desktop `start` keeps account credentials.
+Native GitHub REST and GraphQL writes and Git pushes resolve again immediately
+before each write through the node's `POST /credential` with kind `github`, the
+bound repository and bearer. Factory credentials require a github.com remote;
+enterprise hosts are not part of this lease protocol. Factory mode has no
+account-token fallback, including reads and publication recovery. A manual PR
+review start without a run lease is refused in factory mode. GraphQL uses the
+resolved lease directly and never tries the ambient account chain. Node refusal,
+resolver failure or lost registration prevents the next write; terminal runs
+retain the binding only while effects still need reconciliation. Restart loses registration, so
+the node must re-prove and re-register the same lease/execution binding. A write
+already admitted before revocation is not promised atomic cancellation.
+
+### Binding standing grants and question routes
+
+Attended operation remains the default. An authenticated Owner may opt a GitHub
+trigger binding into `standing_grant: {repository, actions}`. The repository is
+exact; actions name issue writes (`issue.comment`, `issue.add_label`,
+`issue.remove_label`, `issue.rejection_comment`, `issue.question_comment`,
+`issue.evidence_comment`, `issue.status_comment`, `issue.publication_status`,
+`issue.accepted_label`, `issue.rejection_label`) or PR writes (`pr.open_pr`,
+`pr.comment`, `pr.mark_ready`, `pr.review`, `pr.close_pr`). Git push, branch
+removal, story mutation, other bindings and other repositories are not covered.
+Saving or enabling a grant requires Owner authority. Binding inspection includes
+the grant; omission means per-effect approval. Preparation and the native write
+boundary both recheck the enabled binding and its retained source admission.
+Source freshness, exact effect ownership and uncertain-write reconciliation still
+apply. Escalations remain enabled whether or not a binding has a grant.
+
+`inbox/approval` declares `complete`, `declined` and `expired` graph ports. A no
+answer routes `declined` as an ordinary completed activity, not a run failure.
+The optional activity config `timeout_ms` is a positive bounded duration and
+requires an explicit `expired` route. Its deadline starts when the question is
+prepared, is retained across answers/restart, and is capped by the run deadline.
+Expiration never approves or dispatches the activity. Without `timeout_ms`, the
+question waits as before. The PR-review template ends a no answer as `declined`.
+
+Fresh and recovered agent roles use the same source-bound `report` output with
+the current retained ACP identity. A tool-less role may continue in a fresh
+session on its original artifact; a role with tools requires their settled
+results. Continuation does not reserve another review ticket, and old session
+or source generations cannot replace the retained report.
+
+The built-in GitHub PR-review template uses only the review connector's
+publication question. Both verification verdicts reach that gate, and the
+question includes the verification summary. Without a grant, publication asks
+once; declining completes the run with `declined` and sends no review. A matching
+`pr.review` standing grant removes that question, including when verification
+reports a failed verdict. Unknown verification data still routes to `blocked`.
+The review descriptor adds optional `details` input and a `declined` outcome;
+republish existing definitions and route that outcome before running them.
+
+### Kernel and host policy
+
+The neutral actor schedules host-provided question deadlines and periodic
+reconciliation. The native host identifies approval and worker effects and
+supplies the worker observation interval; the kernel does not inspect their
+handler names or configuration. Delivery starts use the delivery preset's run
+budget. Manual PR review uses the selected trigger binding's run limits.
+
+### Native review refusal diagnostics
+
+An unattended ACP review keeps the upstream JSON-RPC error code and data. A failed
+turn remains uncertain, not approved. The retained diagnostic includes upstream
+data, so a process-backend startup refusal does not appear only as `Internal
+error`. Structured fields remain available in the one-shot error response; no
+permission, confinement, or workflow routing policy changes (#3477-ef67).
+
+Reconciliation and cancellation reuse a native review's retained stopped
+observation, including its original uncertain outcome and diagnostic. They do
+not repeat the review or invent process-stop evidence. Missing or unstopped
+observations still require service evidence; workspace-release policy is
+unchanged (#3478-8457).

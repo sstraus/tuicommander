@@ -2,7 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../../../__tests__/mocks/tauri";
 import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
-import { mockInvoke } from "../../../__tests__/mocks/tauri";
+import { mockInvoke, recordedIpcReply } from "../../../__tests__/mocks/tauri";
+
+vi.mock("../../../transport", async (original) => {
+	const transport = await original<typeof import("../../../transport")>();
+	return {
+		...transport,
+		rpc: (command: string, ...args: unknown[]) => {
+			if (command === "load_mcp_upstreams") return Promise.resolve(recordedIpcReply(command));
+			if (command === "get_mcp_upstream_status") return Promise.resolve(recordedIpcReply(command));
+			return Reflect.apply(transport.rpc, undefined, [command, ...args]);
+		},
+	};
+});
 
 vi.mock("../../../stores/settings", () => ({
 	settingsStore: {
@@ -90,17 +102,22 @@ const ownText = (el: Element) =>
  * wrong element — the section instead of the control — is caught. */
 async function openResult(container: HTMLElement, query: string, tab: string, row: string) {
 	fireEvent.input(searchInput(container), { target: { value: query } });
-	const hit = resultRows(container).find((r) => r.textContent?.includes(row) && r.textContent.includes(tab));
+	const hit = resultRows(container).find(
+		(r) => r.firstElementChild && ownText(r.firstElementChild) === row && r.textContent?.includes(tab),
+	);
 	expect(hit, `a "${row}" result on ${tab}`).toBeDefined();
 	if (!hit) throw new Error("unreachable");
-	fireEvent.click(hit);
-	expect(container.querySelector("nav button[class*='active']")?.textContent).toBe(tab);
-
 	const scrolled: Element[] = [];
-	for (const el of container.querySelectorAll("h2, h3, label, span")) {
-		el.scrollIntoView = () => scrolled.push(el);
+	const scroll = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) {
+		if (container.contains(this)) scrolled.push(this);
+	});
+	try {
+		fireEvent.click(hit);
+		expect(container.querySelector("nav button[class*='active']")?.textContent).toBe(tab);
+		await waitFor(() => expect(scrolled).toHaveLength(1));
+	} finally {
+		scroll.mockRestore();
 	}
-	await waitFor(() => expect(scrolled).toHaveLength(1));
 	return scrolled[0];
 }
 
@@ -108,7 +125,7 @@ describe("SettingsPanel search", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		mockInvoke.mockImplementation(async (command: string) => {
-			if (command === "load_mcp_upstreams") return { servers: [] };
+			if (command === "load_mcp_upstreams") return recordedIpcReply(command);
 			if (command === "list_remote_connections" || command === "remote_connection_statuses") return [];
 			if (command === "discover_ssh_hosts") return { hosts: [], hashed_count: 0 };
 			return undefined;
@@ -277,13 +294,7 @@ describe("SettingsPanel search", () => {
 	});
 
 	describe("offers only what the current client can open", () => {
-		it("offers nothing on AI Chat while the experimental feature is off", () => {
-			const { container } = open();
-			fireEvent.input(searchInput(container), { target: { value: "default model" } });
-			expect(resultRows(container)).toHaveLength(0);
-		});
-
-		it("offers AI Chat once the feature is on", () => {
+		it("offers AI Chat without an experimental opt-in", () => {
 			vi.mocked(settingsStore.isAiChatEnabled).mockReturnValue(true);
 			const { container } = open();
 			fireEvent.input(searchInput(container), { target: { value: "default model" } });
@@ -291,7 +302,7 @@ describe("SettingsPanel search", () => {
 		});
 
 		it("offers the ego executable while the experimental feature is off", () => {
-			// It lives on General, like MDKB, not behind the AI Chat flag.
+			// The executable picker stays on General.
 			const { container } = open();
 			fireEvent.input(searchInput(container), { target: { value: "ego executable" } });
 			const rows = resultRows(container);

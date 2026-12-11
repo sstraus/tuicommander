@@ -109,6 +109,14 @@ the new issue converter. That terminal node is removed. Normal catalog drift
 comparison and the current production-dispatch test run separately; this capture
 is not an effect-execution or live-provider parity claim.
 
+## CI check gate capture (2026-11-28)
+
+The current capture has 58 descriptors. It adds `github/pull_request.check_gate@1`
+from `921c62fc4c`; the other 57 descriptors are unchanged. It comes from the
+installed-host generator (`TUIC_CAPTURE_NATIVE_CATALOG=1`) at `0aaed2ebb5`. Both
+shared files have SHA256
+`c19b4a4da3ae45c8e0bfc8a3d4023acfd58683096306cdd3b3a3e5078085d458`.
+
 ## Cutover compatibility decisions
 
 `cutover-compatibility.json` (019-683f) is an authored decision table, not a
@@ -116,3 +124,5 @@ recording of an external system. It names one decision for each legacy source an
 version the cutover can meet; anything absent is refused.
 `migration::compatibility_tests` checks its template rows against `convert`; the
 other rows name the code and the existing tests that enforce them.
+
+CI-wait contract update (2026-12-09, 3452-18c2): the check-gate descriptor adds explicit `pending` and `failed` outcomes in both backend and frontend catalog fixtures. Other recorded fields are unchanged; this is a descriptor-contract update, not new live provider evidence.

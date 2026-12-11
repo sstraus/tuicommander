@@ -59,7 +59,7 @@ pub(crate) fn add_to(result: &mut BossAttention, state: &AppState) {
 /// (for example after the owner gives consent).
 pub(crate) fn spawn_poller(state: Arc<AppState>) {
     tokio::spawn(async move {
-        let mut events = state.event_bus.subscribe();
+        let mut events = state.event_bus.subscribe_shared();
         loop {
             refresh(&state).await;
             tokio::select! {
@@ -70,10 +70,10 @@ pub(crate) fn spawn_poller(state: Arc<AppState>) {
     });
 }
 
-async fn upstream_changed(events: &mut tokio::sync::broadcast::Receiver<crate::state::AppEvent>) {
+async fn upstream_changed(events: &mut crate::app_event_bus::SharedAppEventReceiver) {
     use tokio::sync::broadcast::error::RecvError;
     loop {
-        match events.recv().await {
+        match events.recv().await.as_ref().map(|shared| &shared.event) {
             Ok(crate::state::AppEvent::UpstreamStatusChanged { name, .. }) if name == UPSTREAM => {
                 return;
             }
@@ -190,6 +190,7 @@ fn item(task_id: &str, task_name: &str, question: &Value) -> AttentionItem {
             .collect(),
         // Fabbrica items belong to no local project; every project shows them.
         project: String::new(),
+        connection_id: None,
         plan_id: None,
         story: None,
     }
@@ -209,6 +210,7 @@ fn outside_item(request: &Value) -> AttentionItem {
         ),
         options: vec![],
         project: String::new(),
+        connection_id: None,
         plan_id: None,
         story: None,
     }
