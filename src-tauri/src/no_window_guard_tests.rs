@@ -4,16 +4,14 @@
 //! GUI flashes an empty console window for each one.
 //!
 //! The test scans every production source file of the app and its crates for
-//! `Command::new(` and fails on any site that neither sets the flag within a few
-//! lines nor appears in [`ALLOWED`]. Test code (`#[cfg(test)]` items, test files)
-//! and code compiled only off Windows (`#[cfg(unix)]`, `target_os = "macos"`, ...)
-//! are skipped.
+//! `Command::new(` and fails on any site where it cannot prove that this very
+//! command gets the flag before it is spawned (see [`protected`]), unless the site
+//! appears in [`ALLOWED`]. Test code (`#[cfg(test)]` items, test files) and code
+//! whose `#[cfg]` is false on Windows (`unix`, `target_os = "macos"`, ...) are
+//! skipped; the `cfg` expression is evaluated, so `not(target_os = "macos")` is
+//! scanned.
 
 use std::path::{Path, PathBuf};
-
-/// Lines after a `Command::new(` in which the no-window call must appear.
-const WINDOW: usize = 25;
-const NO_WINDOW_CALLS: [&str; 3] = ["background_command(", "apply_no_window(", "creation_flags("];
 
 /// Source trees whose spawns are out of scope, with the reason.
 const ALLOWED_TREES: &[(&str, &str)] = &[
@@ -35,6 +33,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "src/agent.rs",
         "Command::new(&resolved)",
         "opens the user's editor or IDE",
+    ),
+    (
+        "src/agent.rs",
+        "Command::new(cli_name)",
+        "editor/IDE fallback when its CLI is not on PATH: opens the user's editor or IDE",
     ),
     (
         "src/agent.rs",
@@ -106,7 +109,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "std::process::Command::new(executable)",
         "opens the browser for Design Mode",
     ),
-    // The flag is applied, just further away than WINDOW.
+    // The flag is applied, but somewhere the scanner cannot follow.
     (
         "src/agent.rs",
         "Command::new(crate::fs::system32_exe(\"cmd.exe\"))",
@@ -121,11 +124,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "src/provider_quota/ego.rs",
         "std::process::Command::new(program)",
         "read_auth_json applies apply_no_window before spawning",
-    ),
-    (
-        "src/secrets/run.rs",
-        "tokio::process::Command::new(&argv[0])",
-        "creation_flags(CREATE_NO_WINDOW) is set just before spawn",
     ),
     // Children of a process that already has a (hidden) console.
     (
@@ -175,11 +173,7 @@ fn production_spawns_use_no_window_path() {
             if !code[line].contains("Command::new(") {
                 continue;
             }
-            let end = (line + WINDOW).min(raw.len());
-            if raw[line..end]
-                .iter()
-                .any(|l| NO_WINDOW_CALLS.iter().any(|call| l.contains(call)))
-            {
+            if protected(raw.as_slice(), &code, line) {
                 continue;
             }
             let allowed = ALLOWED
@@ -247,14 +241,166 @@ fn win() {
 }
 // Command::new("comment")
 const S: &str = "Command::new(";
+#[cfg(not(target_os = "macos"))]
+fn not_mac() {
+    Command::new("a");
+}
+#[cfg(not(unix))]
+fn not_unix() {
+    Command::new("b");
+}
+#[cfg(any(test, windows))]
+fn test_or_windows() {
+    Command::new("c");
+}
+#[cfg(all(test, windows))]
+fn windows_test() {
+    Command::new("d");
+}
+#[cfg(all(
+    unix,
+    feature = "desktop"
+))]
+fn unix_desktop() {
+    Command::new("e");
+}
+#[cfg(feature = "desktop")]
+fn desktop() {
+    Command::new("f");
+}
 "##;
     let raw: Vec<&str> = source.lines().collect();
     let code = code_lines(source);
-    let hits: Vec<usize> = production_lines(&raw, &code)
+    let hits: Vec<&str> = production_lines(&raw, &code)
         .into_iter()
         .filter(|&line| code[line].contains("Command::new("))
+        .map(|line| raw[line].trim())
         .collect();
-    assert_eq!(hits, vec![2, 17], "{hits:?}");
+    assert_eq!(
+        hits,
+        [
+            "let _ = Command::new(\"git\");",
+            "Command::new(\"reg\");",
+            "Command::new(\"a\");",
+            "Command::new(\"b\");",
+            "Command::new(\"c\");",
+            "Command::new(\"f\");",
+        ]
+    );
+}
+
+#[test]
+fn cfg_evaluates_for_windows_production() {
+    let cases = [
+        ("#[cfg(windows)]", Cfg::Yes),
+        ("#[cfg(unix)]", Cfg::No),
+        ("#[cfg(test)]", Cfg::No),
+        ("#[cfg(not(test))]", Cfg::Yes),
+        ("#[cfg(target_os = \"macos\")]", Cfg::No),
+        ("#[cfg(not(target_os = \"macos\"))]", Cfg::Yes),
+        ("#[cfg(not(unix))]", Cfg::Yes),
+        ("#[cfg(any(test, windows))]", Cfg::Yes),
+        ("#[cfg(all(test, windows))]", Cfg::No),
+        (
+            "#[cfg(any(target_os = \"macos\", target_os = \"linux\"))]",
+            Cfg::No,
+        ),
+        ("#[cfg(all(unix, not(target_os = \"macos\")))]", Cfg::No),
+        ("#[cfg(any(test, feature = \"test-support\"))]", Cfg::No),
+        ("#[cfg(feature = \"desktop\")]", Cfg::Maybe),
+        ("#[cfg(not(feature = \"desktop\"))]", Cfg::Maybe),
+        ("#[cfg(all(windows, feature = \"desktop\"))]", Cfg::Maybe),
+        ("#![cfg(unix)]", Cfg::No),
+        ("#[cfg(something(odd]", Cfg::Maybe),
+    ];
+    for (attr, want) in cases {
+        assert_eq!(cfg_on_windows(attr), want, "{attr}");
+    }
+}
+
+#[test]
+fn protection_is_tied_to_the_spawned_command() {
+    let source = r##"
+fn applied_before_spawn() {
+    let mut cmd = Command::new("git");
+    cmd.arg("x");
+    crate::cli::apply_no_window(&mut cmd);
+    cmd.output();
+}
+fn spawned_before_applied() {
+    let mut cmd = Command::new("git");
+    cmd.output();
+    crate::cli::apply_no_window(&mut cmd);
+}
+fn chain_without_flag() {
+    let out = Command::new("git").arg("x").output();
+}
+fn another_command_is_protected() {
+    let mut other = Command::new("git");
+    let mut cmd = background_command("git");
+    crate::cli::apply_no_window(&mut cmd);
+    other.spawn();
+}
+fn tokio_as_std_mut() {
+    let mut command = tokio::process::Command::new("ssh");
+    crate::cli::apply_no_window(command.as_std_mut());
+}
+fn cfg_block_sets_flag() {
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+fn returned() -> Command {
+    Command::new("git")
+}
+fn passed_on_first() {
+    let mut cmd = Command::new("git");
+    run(&mut cmd);
+    crate::cli::apply_no_window(&mut cmd);
+}
+fn flag_in_own_chain() {
+    let _ = Command::new("taskkill").creation_flags(0x0800_0000).status();
+}
+fn flag_after_spawn_in_chain() {
+    let _ = Command::new("taskkill").status().map(|s| s.creation_flags(0));
+}
+fn block_ends_first() {
+    {
+        let mut cmd = Command::new("git");
+    }
+    crate::cli::apply_no_window(&mut cmd);
+}
+"##;
+    let raw: Vec<&str> = source.lines().collect();
+    let code = code_lines(source);
+    let mut verdicts = Vec::new();
+    let mut function = "";
+    for (line, text) in raw.iter().enumerate() {
+        if let Some(name) = text.strip_prefix("fn ") {
+            function = name.split('(').next().unwrap();
+        }
+        if code[line].contains("Command::new(") {
+            verdicts.push((function, protected(&raw, &code, line)));
+        }
+    }
+    assert_eq!(
+        verdicts,
+        [
+            ("applied_before_spawn", true),
+            ("spawned_before_applied", false),
+            ("chain_without_flag", false),
+            ("another_command_is_protected", false),
+            ("tokio_as_std_mut", true),
+            ("cfg_block_sets_flag", true),
+            ("returned", false),
+            ("passed_on_first", false),
+            ("flag_in_own_chain", true),
+            ("flag_after_spawn_in_chain", false),
+            ("block_ends_first", false),
+        ]
+    );
 }
 
 fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -411,25 +557,33 @@ fn code_lines(source: &str) -> Vec<String> {
 }
 
 /// Indices of the lines that are compiled into a Windows production build:
-/// everything except items under a test-only or non-Windows `#[cfg]`.
+/// everything except items whose `#[cfg]` is false on Windows outside tests.
 fn production_lines(raw: &[&str], code: &[String]) -> Vec<usize> {
     let indent = |line: &str| line.len() - line.trim_start().len();
     let mut kept = Vec::new();
     let mut i = 0;
     while i < code.len() {
-        let attr = code[i].trim();
-        if attr.starts_with("#![cfg(") && excludes_windows_build(raw[i].trim()) {
-            return Vec::new(); // the whole file is test-only or off Windows
-        }
-        if !(attr.starts_with("#[cfg(") && excludes_windows_build(raw[i].trim())) {
+        let line = code[i].trim_start();
+        let inner = line.starts_with("#![cfg(");
+        if !(inner || line.starts_with("#[cfg(")) {
             kept.push(i);
             i += 1;
             continue;
         }
+        let attr_end = attribute_end(code, i);
+        let attr: String = raw[i..=attr_end].join(" ");
+        if cfg_on_windows(&attr) != Cfg::No {
+            kept.extend(i..=attr_end);
+            i = attr_end + 1;
+            continue;
+        }
+        if inner {
+            return Vec::new(); // the whole file is test-only or off Windows
+        }
         // Skip further attributes, then the item they apply to.
-        let mut j = i + 1;
-        while j < code.len() && code[j].trim().starts_with("#[") {
-            j += 1;
+        let mut j = attr_end + 1;
+        while j < code.len() && code[j].trim_start().starts_with("#[") {
+            j = attribute_end(code, j) + 1;
         }
         let item_indent = indent(raw[j.min(raw.len() - 1)]);
         let mut depth: i64 = 0;
@@ -456,35 +610,254 @@ fn production_lines(raw: &[&str], code: &[String]) -> Vec<usize> {
     kept
 }
 
-/// Whether a `#[cfg(...)]` attribute keeps its item out of Windows production builds.
-fn excludes_windows_build(attr: &str) -> bool {
-    let words = |text: &str| -> Vec<String> {
-        text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .filter(|w| !w.is_empty())
-            .map(str::to_owned)
-            .collect()
+/// Last line of the attribute that starts on `start` (rustfmt splits long ones).
+fn attribute_end(code: &[String], start: usize) -> usize {
+    let mut depth = 0i64;
+    for (k, line) in code.iter().enumerate().skip(start) {
+        depth += line.matches('[').count() as i64 - line.matches(']').count() as i64;
+        if depth <= 0 {
+            return k;
+        }
+    }
+    code.len() - 1
+}
+
+/// Whether a `#[cfg]` predicate holds in a Windows production build (not a test).
+/// `Maybe` for what the build options decide (features other than test-support,
+/// target_arch, debug_assertions, ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cfg {
+    Yes,
+    No,
+    Maybe,
+}
+
+/// Evaluate the `cfg(...)` in an attribute such as `#[cfg(not(target_os = "macos"))]`.
+/// Anything that does not parse counts as `Maybe`, so the item stays scanned.
+fn cfg_on_windows(attr: &str) -> Cfg {
+    #[derive(Debug, PartialEq)]
+    enum Token {
+        Ident(String),
+        Str(String),
+        Open,
+        Close,
+        Comma,
+        Eq,
+    }
+    let Some(open) = attr.find("cfg(") else {
+        return Cfg::Maybe;
     };
-    if words(&attr.replace("not(test)", ""))
-        .iter()
-        .any(|w| w == "test")
-    {
+    let mut tokens = Vec::new();
+    let mut chars = attr[open + 3..].chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '(' => tokens.push(Token::Open),
+            ')' => tokens.push(Token::Close),
+            ',' => tokens.push(Token::Comma),
+            '=' => tokens.push(Token::Eq),
+            '"' => {
+                let mut value = String::new();
+                for c in chars.by_ref() {
+                    if c == '"' {
+                        break;
+                    }
+                    value.push(c);
+                }
+                tokens.push(Token::Str(value));
+            }
+            c if c.is_alphanumeric() || c == '_' => {
+                let mut ident = c.to_string();
+                while let Some(&c) = chars.peek() {
+                    if !(c.is_alphanumeric() || c == '_') {
+                        break;
+                    }
+                    ident.push(c);
+                    chars.next();
+                }
+                tokens.push(Token::Ident(ident));
+            }
+            ']' => break,
+            _ => {}
+        }
+    }
+
+    fn predicate(tokens: &[Token], at: &mut usize) -> Option<Cfg> {
+        let Token::Ident(name) = tokens.get(*at)? else {
+            return None;
+        };
+        *at += 1;
+        match tokens.get(*at) {
+            Some(Token::Open) => {
+                *at += 1;
+                let mut values = Vec::new();
+                while tokens.get(*at) != Some(&Token::Close) {
+                    values.push(predicate(tokens, at)?);
+                    if tokens.get(*at) == Some(&Token::Comma) {
+                        *at += 1;
+                    }
+                }
+                *at += 1;
+                match name.as_str() {
+                    "all" if values.contains(&Cfg::No) => Some(Cfg::No),
+                    "all" if values.iter().all(|v| *v == Cfg::Yes) => Some(Cfg::Yes),
+                    "any" if values.contains(&Cfg::Yes) => Some(Cfg::Yes),
+                    "any" if values.iter().all(|v| *v == Cfg::No) => Some(Cfg::No),
+                    "all" | "any" => Some(Cfg::Maybe),
+                    "not" if values.len() == 1 => Some(match values[0] {
+                        Cfg::Yes => Cfg::No,
+                        Cfg::No => Cfg::Yes,
+                        Cfg::Maybe => Cfg::Maybe,
+                    }),
+                    _ => None,
+                }
+            }
+            Some(Token::Eq) => {
+                let Token::Str(value) = tokens.get(*at + 1)? else {
+                    return None;
+                };
+                *at += 2;
+                let is = |yes: bool| Some(if yes { Cfg::Yes } else { Cfg::No });
+                match name.as_str() {
+                    "target_os" => is(value == "windows"),
+                    "target_family" => is(value == "windows"),
+                    "target_vendor" if value == "apple" => Some(Cfg::No),
+                    "feature" if value == "test-support" => Some(Cfg::No),
+                    _ => Some(Cfg::Maybe),
+                }
+            }
+            _ => Some(match name.as_str() {
+                "windows" => Cfg::Yes,
+                "unix" | "test" | "miri" | "doc" => Cfg::No,
+                _ => Cfg::Maybe,
+            }),
+        }
+    }
+
+    // tokens: Open <predicate> Close
+    if tokens.first() != Some(&Token::Open) {
+        return Cfg::Maybe;
+    }
+    let mut at = 1;
+    match predicate(&tokens, &mut at) {
+        Some(value) if tokens.get(at) == Some(&Token::Close) => value,
+        _ => Cfg::Maybe,
+    }
+}
+
+const SPAWNS: [&str; 3] = [".spawn(", ".output(", ".status("];
+
+/// Whether the command that `Command::new(` on `line` creates gets the no-window
+/// flag before it can be spawned. Two shapes are proven:
+///
+/// - its own builder chain sets `.creation_flags(` before `.spawn(`, `.output(`
+///   or `.status(`;
+/// - it is bound by `let [mut] NAME = …Command::new(…);` and a later statement in
+///   the same block calls `apply_no_window(&mut NAME)`,
+///   `apply_no_window(NAME.as_std_mut())` or `NAME.creation_flags(` before NAME is
+///   spawned or handed to any other call.
+///
+/// Anything else (returned, passed along, built in a branch) is unproven and
+/// needs an [`ALLOWED`] entry.
+fn protected(raw: &[&str], code: &[String], line: usize) -> bool {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let (end, statement) = statement_at(code, line);
+    let chain = &statement[statement.find("Command::new(").unwrap_or(0)..];
+    let flag = chain.find(".creation_flags(");
+    if let Some(spawn) = SPAWNS.iter().filter_map(|s| chain.find(s)).min() {
+        return flag.is_some_and(|flag| flag < spawn);
+    }
+    if flag.is_some() {
         return true;
     }
-    let positive = attr
-        .replace("not(windows)", "")
-        .replace("not(target_os = \"windows\")", "");
-    let windows = words(&positive).iter().any(|w| w == "windows");
-    let off_windows = words(attr).iter().any(|w| w == "unix")
-        || [
-            "\"macos\"",
-            "\"linux\"",
-            "\"ios\"",
-            "\"android\"",
-            "\"apple\"",
-        ]
-        .iter()
-        .any(|os| attr.contains(os))
-        || attr.contains("not(windows)")
-        || attr.contains("not(target_os = \"windows\")");
-    off_windows && !windows
+    let Some(name) = command_binding(&code[line]) else {
+        return false;
+    };
+    let applied = [
+        format!("apply_no_window(&mut {name})"),
+        format!("apply_no_window({name}.as_std_mut())"),
+        format!("{name}.creation_flags("),
+    ];
+    let base = indent(raw[line]);
+    let mut k = end + 1;
+    while k < code.len() {
+        if indent(raw[k]) < base && code[k].trim_start().starts_with('}') {
+            return false; // the block that owns NAME ended
+        }
+        let (stmt_end, stmt) = statement_at(code, k);
+        let stmt: String = stmt.split_whitespace().collect::<Vec<_>>().join(" ");
+        if applied.iter().any(|a| stmt.contains(a.as_str())) {
+            return true;
+        }
+        if escapes(&stmt, &name) {
+            return false;
+        }
+        k = stmt_end + 1;
+    }
+    false
+}
+
+/// The statement starting on `start`, joined into one string, and its last line.
+/// A statement ends where brackets balance on a line ending in `;`, `,`, `{` or `}`.
+fn statement_at(code: &[String], start: usize) -> (usize, String) {
+    let mut depth = 0i64;
+    let mut text = String::new();
+    for (k, line) in code.iter().enumerate().skip(start) {
+        text.push_str(line);
+        text.push(' ');
+        depth += line.matches(['(', '[']).count() as i64 - line.matches([')', ']']).count() as i64;
+        let trimmed = line.trim_end();
+        if depth <= 0 && trimmed.ends_with([';', ',', '{', '}']) {
+            return (k, text);
+        }
+    }
+    (code.len() - 1, text)
+}
+
+/// `NAME` in `let [mut] NAME[: T] = [&mut ]path::Command::new(…`, if the line binds
+/// the command itself (not the result of a chain on it).
+fn command_binding(line: &str) -> Option<String> {
+    let rest = line.trim_start().strip_prefix("let ")?;
+    let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    let (_, rhs) = rest.split_once('=')?;
+    let rhs = rhs.trim_start();
+    let rhs = rhs.strip_prefix("&mut ").unwrap_or(rhs);
+    let path = &rhs[..rhs.find("Command::new(")?];
+    (!name.is_empty()
+        && path
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == ':'))
+    .then_some(name)
+}
+
+/// Whether a statement spawns NAME or passes it to a call, so a flag set later
+/// would come too late (or could not be checked).
+fn escapes(stmt: &str, name: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(found) = stmt[from..].find(name) {
+        let at = from + found;
+        from = at + name.len();
+        let before = stmt[..at].chars().next_back();
+        let after = stmt[from..].chars().next();
+        if before.is_some_and(ident) || after.is_some_and(ident) {
+            continue;
+        }
+        let rest = &stmt[from..];
+        if SPAWNS.iter().any(|s| rest.contains(s)) {
+            return true;
+        }
+        let lead = stmt[..at].trim_end();
+        if lead.ends_with('(')
+            || lead.ends_with(',')
+            || lead.ends_with("&mut")
+            || lead.ends_with('&')
+        {
+            return true;
+        }
+    }
+    false
 }
