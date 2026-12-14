@@ -908,6 +908,7 @@ mod tests {
             "src/tunnels/supervisor.rs",
             "src/ego_cli.rs",
             "src/settings/agents.rs",
+            "src/secrets/provider_op.rs",
         ];
 
         for rel in guarded_files {
@@ -920,6 +921,28 @@ mod tests {
             );
         }
 
+        // tokio::process::Command spawns: every bare constructor in these
+        // modules must be paired with an `apply_no_window` call.
+        let tokio_guarded_files = [
+            "src/design_mode/discovery.rs",
+            "src/chat_view/ego.rs",
+            "src/tunnels/commands.rs",
+            "src/tunnels/exec.rs",
+            "src/remote_deploy/assets.rs",
+        ];
+        for rel in tokio_guarded_files {
+            let source = std::fs::read_to_string(manifest_dir.join(rel))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+            let prod = source.split("\nmod tests").next().unwrap_or(&source);
+            assert_eq!(
+                prod.matches("Command::new(").count(),
+                prod.matches("apply_no_window(").count(),
+                "{rel}: every Command::new(...) in production code must be followed by crate::cli::apply_no_window"
+            );
+        }
+
+        // tuic-ipc has no tuic-core dependency, so it sets the flag inline;
+        // check the flag is applied to the command, not merely declared.
         let review_agents =
             std::fs::read_to_string(manifest_dir.join("crates/tuic-ipc/src/review_agents.rs"))
                 .expect("read review_agents.rs");
@@ -928,8 +951,8 @@ mod tests {
             .next()
             .unwrap_or(&review_agents);
         assert!(
-            review_prod.contains("CREATE_NO_WINDOW"),
-            "crates/tuic-ipc/src/review_agents.rs must set CREATE_NO_WINDOW on Windows"
+            review_prod.contains("cmd.creation_flags(CREATE_NO_WINDOW);"),
+            "crates/tuic-ipc/src/review_agents.rs must apply CREATE_NO_WINDOW to its git command on Windows"
         );
     }
 }

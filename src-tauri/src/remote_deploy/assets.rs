@@ -158,6 +158,7 @@ async fn resolve_update_asset_from_url(
 
 async fn probe_local_binary(path: &Path) -> Result<BuildIdentity, String> {
     let mut command = tokio::process::Command::new(path);
+    crate::cli::apply_no_window(command.as_std_mut());
     command.arg("--build-info").kill_on_drop(true);
     let output = tokio::time::timeout(std::time::Duration::from_secs(300), command.output())
         .await

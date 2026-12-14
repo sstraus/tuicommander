@@ -131,6 +131,7 @@ fn command_owners(output: &str, roots: &[PathBuf]) -> HashMap<u32, PathBuf> {
 async fn command(binary: &str, args: &[&str]) -> Result<String, String> {
     let mut command = tokio::process::Command::new(crate::cli::resolve_cli(binary));
     command.args(args).kill_on_drop(true);
+    crate::cli::apply_no_window(command.as_std_mut());
     let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
         .await
         .map_err(|_| format!("{binary} discovery timed out"))?
