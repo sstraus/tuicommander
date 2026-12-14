@@ -82,7 +82,7 @@ fn head_file(src: &Path) -> PathBuf {
 }
 
 fn clone_file_with(flags: &[&str], from: &Path, to: &Path) -> bool {
-    Command::new("cp")
+    tuic_core::cli::background_command("cp")
         .args(flags)
         .arg(from)
         .arg(to)
@@ -118,7 +118,7 @@ fn same_volume(_left: &Path, _right: &Path) -> Option<bool> {
 /// order and never falling back to a byte copy.
 pub fn clone_tree(src: &Path, dest: &Path) -> Result<(), String> {
     clone_tree_with(src, dest, |flag| {
-        let mut command = Command::new("cp");
+        let mut command = tuic_core::cli::background_command("cp");
         command.arg(flag).arg("-R").arg(src).arg(dest);
         let (status, stderr) = run_copy_command(&mut command, COW_COPY_TIMEOUT)?;
         if status.success() {

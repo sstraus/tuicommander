@@ -127,6 +127,8 @@ pub(crate) mod github_pr_actions;
 pub(crate) mod github_pr_api;
 pub(crate) mod github_review_threads;
 pub(crate) mod pr_conversation;
+#[cfg(test)]
+mod no_window_guard_tests;
 pub(crate) mod pr_open_threads;
 pub(crate) mod review_suggestion;
 pub(crate) mod timeline;

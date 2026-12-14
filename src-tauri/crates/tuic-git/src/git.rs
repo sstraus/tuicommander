@@ -6122,10 +6122,10 @@ pub fn git_apply_reverse_patch_blocking(
         }
 
         use std::io::Write;
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
 
         let git_bin = tuic_core::cli::resolve_cli("git");
-        let mut child = Command::new(&git_bin)
+        let mut child = tuic_core::cli::background_command(&git_bin)
             .current_dir(&repo_path)
             .arg("--no-optional-locks")
             .args(&args)
