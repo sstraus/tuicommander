@@ -5,11 +5,11 @@
 //!
 //! The test scans every production source file of the app and its crates for
 //! `Command::new(` and fails on any site where it cannot prove that this very
-//! command gets the flag before it is spawned (see [`protected`]), unless the site
-//! appears in [`ALLOWED`]. Test code (`#[cfg(test)]` items, test files) and code
-//! whose `#[cfg]` is false on Windows (`unix`, `target_os = "macos"`, ...) are
-//! skipped; the `cfg` expression is evaluated, so `not(target_os = "macos")` is
-//! scanned.
+//! command gets the flag on every Windows build before it is spawned (see
+//! [`protected`]), unless the site appears in [`ALLOWED`]. Test code
+//! (`#[cfg(test)]` items, test files) and code whose `#[cfg]` is false on Windows
+//! (`unix`, `target_os = "macos"`, ...) are skipped; the `cfg` expression is
+//! evaluated, so `not(target_os = "macos")` is scanned.
 
 use std::path::{Path, PathBuf};
 
@@ -372,6 +372,77 @@ fn block_ends_first() {
     }
     crate::cli::apply_no_window(&mut cmd);
 }
+fn chain_flags_zero() {
+    let _ = Command::new("git").creation_flags(0).output();
+}
+fn bound_flags_zero() {
+    let mut cmd = Command::new("git");
+    cmd.creation_flags(0);
+    cmd.output();
+}
+fn bound_flags_unknown() {
+    let mut cmd = Command::new("git");
+    cmd.creation_flags(flags);
+    cmd.output();
+}
+fn no_window_and_suspended() {
+    let mut cmd = Command::new("git");
+    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    cmd.output();
+}
+fn flags_replaced_later() {
+    let mut cmd = Command::new("git");
+    crate::cli::apply_no_window(&mut cmd);
+    cmd.creation_flags(CREATE_SUSPENDED);
+    cmd.output();
+}
+fn flags_replaced_in_chain() {
+    let mut cmd = Command::new("git");
+    crate::cli::apply_no_window(&mut cmd);
+    cmd.arg("x").creation_flags(0).output();
+}
+fn unix_block_protection() {
+    let mut cmd = Command::new("git");
+    #[cfg(unix)]
+    {
+        crate::cli::apply_no_window(&mut cmd);
+    }
+    cmd.output();
+}
+fn unix_statement_protection() {
+    let mut cmd = Command::new("git");
+    #[cfg(unix)]
+    crate::cli::apply_no_window(&mut cmd);
+    cmd.output();
+}
+fn feature_protection() {
+    let mut cmd = Command::new("git");
+    #[cfg(feature = "quiet")]
+    crate::cli::apply_no_window(&mut cmd);
+    cmd.output();
+}
+fn conditional_protection() {
+    let mut cmd = Command::new("git");
+    if quiet {
+        crate::cli::apply_no_window(&mut cmd);
+    }
+    cmd.output();
+}
+fn windows_statement_protection() {
+    let mut cmd = Command::new("git");
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000);
+    cmd.output();
+}
+fn unix_only_use_is_ignored() {
+    let mut cmd = Command::new("git");
+    #[cfg(unix)]
+    {
+        prepare(&mut cmd);
+    }
+    crate::cli::apply_no_window(&mut cmd);
+    cmd.output();
+}
 "##;
     let raw: Vec<&str> = source.lines().collect();
     let code = code_lines(source);
@@ -399,8 +470,48 @@ fn block_ends_first() {
             ("flag_in_own_chain", true),
             ("flag_after_spawn_in_chain", false),
             ("block_ends_first", false),
+            ("chain_flags_zero", false),
+            ("bound_flags_zero", false),
+            ("bound_flags_unknown", false),
+            ("no_window_and_suspended", true),
+            ("flags_replaced_later", false),
+            ("flags_replaced_in_chain", false),
+            ("unix_block_protection", false),
+            ("unix_statement_protection", false),
+            ("feature_protection", false),
+            ("conditional_protection", false),
+            ("windows_statement_protection", true),
+            ("unix_only_use_is_ignored", true),
         ]
     );
+}
+
+#[test]
+fn creation_flags_must_include_create_no_window() {
+    let cases = [
+        ("CREATE_NO_WINDOW", true),
+        ("CREATE_NO_WINDOW | CREATE_SUSPENDED", true),
+        (
+            "windows_sys::Win32::System::Threading::CREATE_NO_WINDOW",
+            true,
+        ),
+        ("0x08000000", true),
+        ("0x0800_0000", true),
+        ("0x0800_0000u32 | DETACHED_PROCESS", true),
+        ("134217728", true),
+        ("0", false),
+        ("CREATE_SUSPENDED", false),
+        ("DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP", false),
+        ("flags", false),
+        ("CREATE_NO_WINDOW & 0", false),
+        ("CREATE_NO_WINDOW || x", false),
+        ("!CREATE_NO_WINDOW", false),
+        ("if quiet { CREATE_NO_WINDOW } else { 0 }", false),
+        ("", false),
+    ];
+    for (flags, want) in cases {
+        assert_eq!(sets_no_window(flags), want, "{flags}");
+    }
 }
 
 fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -749,51 +860,229 @@ const SPAWNS: [&str; 3] = [".spawn(", ".output(", ".status("];
 /// Whether the command that `Command::new(` on `line` creates gets the no-window
 /// flag before it can be spawned. Two shapes are proven:
 ///
-/// - its own builder chain sets `.creation_flags(` before `.spawn(`, `.output(`
+/// - its own builder chain sets `.creation_flags(F)` before `.spawn(`, `.output(`
 ///   or `.status(`;
 /// - it is bound by `let [mut] NAME = …Command::new(…);` and a later statement in
 ///   the same block calls `apply_no_window(&mut NAME)`,
-///   `apply_no_window(NAME.as_std_mut())` or `NAME.creation_flags(` before NAME is
-///   spawned or handed to any other call.
+///   `apply_no_window(NAME.as_std_mut())` or `NAME.creation_flags(F)` before NAME is
+///   spawned or handed to any other call. That statement must run on every Windows
+///   build: no `#[cfg]` on it that can be false there, and no enclosing block other
+///   than a bare `{ }` (an `if`, `match`, loop or closure may not run). Statements
+///   compiled out on Windows are ignored.
 ///
-/// Anything else (returned, passed along, built in a branch) is unproven and
-/// needs an [`ALLOWED`] entry.
+/// `F` must include `CREATE_NO_WINDOW` (see [`sets_no_window`]), and since
+/// `creation_flags` replaces the flags, a later call without it undoes the
+/// protection. Anything else (returned, passed along, built in a branch, unknown
+/// flags) is unproven and needs an [`ALLOWED`] entry.
 fn protected(raw: &[&str], code: &[String], line: usize) -> bool {
-    let indent = |line: &str| line.len() - line.trim_start().len();
-    let (end, statement) = statement_at(code, line);
-    let chain = &statement[statement.find("Command::new(").unwrap_or(0)..];
-    let flag = chain.find(".creation_flags(");
-    if let Some(spawn) = SPAWNS.iter().filter_map(|s| chain.find(s)).min() {
-        return flag.is_some_and(|flag| flag < spawn);
+    #[derive(Clone, Copy, PartialEq)]
+    enum Block {
+        /// A bare `{ }` that runs whenever the code around it runs.
+        Always,
+        /// The body of an `if`, `match`, loop, closure, ...: it may not run.
+        Branch,
+        /// Compiled out on Windows.
+        Off,
     }
-    if flag.is_some() {
-        return true;
+    let (end, statement) = statement_at(code, line);
+    let chain = compact(&statement[statement.find("Command::new(").unwrap_or(0)..]);
+    match chain_flags(&chain) {
+        Some(sets) => return sets,
+        None if SPAWNS.iter().any(|s| chain.contains(s)) => return false,
+        None => {}
     }
     let Some(name) = command_binding(&code[line]) else {
         return false;
     };
-    let applied = [
-        format!("apply_no_window(&mut {name})"),
-        format!("apply_no_window({name}.as_std_mut())"),
-        format!("{name}.creation_flags("),
-    ];
-    let base = indent(raw[line]);
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut protected = false;
     let mut k = end + 1;
     while k < code.len() {
-        if indent(raw[k]) < base && code[k].trim_start().starts_with('}') {
-            return false; // the block that owns NAME ended
-        }
         let (stmt_end, stmt) = statement_at(code, k);
-        let stmt: String = stmt.split_whitespace().collect::<Vec<_>>().join(" ");
-        if applied.iter().any(|a| stmt.contains(a.as_str())) {
-            return true;
+        let gate = statement_cfg(raw, code, k, stmt_end);
+        let body = strip_attributes(&stmt);
+        let live = gate != Cfg::No && !blocks.contains(&Block::Off);
+        let always = gate == Cfg::Yes
+            && blocks.iter().all(|b| *b == Block::Always)
+            && !body.contains(['{', '}']);
+        if live {
+            match flags_set_on(&compact(body), &name) {
+                Some(false) => protected = false,
+                Some(true) if always => protected = true,
+                _ => {}
+            }
+            // Applying the flag hands NAME to a call, but it is not a use to stop at:
+            // a later `creation_flags` can still replace the flags.
+            let stmt = stmt
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace(&format!("apply_no_window(&mut {name})"), "")
+                .replace(&format!("apply_no_window({name}.as_std_mut())"), "");
+            if escapes(&stmt, &name) {
+                return protected;
+            }
         }
-        if escapes(&stmt, &name) {
-            return false;
+        for c in body.chars() {
+            if c == '}' && blocks.pop().is_none() {
+                return protected; // the block that owns NAME ended
+            }
+            if c == '{' {
+                blocks.push(if !live {
+                    Block::Off
+                } else if gate == Cfg::Yes && body.trim() == "{" {
+                    Block::Always
+                } else {
+                    Block::Branch
+                });
+            }
         }
         k = stmt_end + 1;
     }
-    false
+    protected
+}
+
+/// The statement text without whitespace (strings and comments are already blank).
+fn compact(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Whether a compact builder chain sets the flags before it spawns: the last
+/// `.creation_flags(F)` ahead of the first spawn decides. `None` if there is none.
+fn chain_flags(chain: &str) -> Option<bool> {
+    const CALL: &str = ".creation_flags(";
+    let stop = SPAWNS
+        .iter()
+        .filter_map(|s| chain.find(s))
+        .min()
+        .unwrap_or(chain.len());
+    let mut sets = None;
+    let mut from = 0;
+    while let Some(at) = chain[from..stop].find(CALL) {
+        from += at + CALL.len();
+        sets = Some(sets_no_window(call_argument(&chain[from..])));
+    }
+    sets
+}
+
+/// The text up to the parenthesis that closes a call whose argument starts `text`.
+fn call_argument(text: &str) -> &str {
+    let mut depth = 1;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[..i];
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+/// Whether a `creation_flags` argument provably includes CREATE_NO_WINDOW: an
+/// `|` of plain names and integer literals, one of which is `CREATE_NO_WINDOW`
+/// (any path) or a literal with bit 0x0800_0000 set. Anything else is unproven.
+fn sets_no_window(flags: &str) -> bool {
+    let flags = compact(flags);
+    let terms: Vec<&str> = flags.split('|').collect();
+    let plain = |t: &&str| {
+        !t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+    };
+    let literal = |t: &str| -> Option<u64> {
+        let digits = t.replace('_', "");
+        let digits = ["u32", "u64", "usize", "i32", "i64"]
+            .iter()
+            .find_map(|s| digits.strip_suffix(s))
+            .unwrap_or(&digits);
+        match digits.strip_prefix("0x") {
+            Some(hex) => u64::from_str_radix(hex, 16).ok(),
+            None => digits.parse().ok(),
+        }
+    };
+    terms.iter().all(plain)
+        && terms.iter().any(|t| {
+            t.rsplit("::").next() == Some("CREATE_NO_WINDOW")
+                || literal(t).is_some_and(|v| v & 0x0800_0000 != 0)
+        })
+}
+
+/// Whether a compact statement sets NAME's creation flags: `Some(true)` if it
+/// applies the no-window flag, `Some(false)` if it sets flags without it.
+fn flags_set_on(stmt: &str, name: &str) -> Option<bool> {
+    if stmt.contains(&format!("apply_no_window(&mut{name})"))
+        || stmt.contains(&format!("apply_no_window({name}.as_std_mut())"))
+    {
+        return Some(true);
+    }
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+    let receiver = format!("{name}.");
+    let mut sets = None;
+    let mut from = 0;
+    while let Some(found) = stmt[from..].find(&receiver) {
+        let at = from + found;
+        from = at + receiver.len();
+        if stmt[..at].chars().next_back().is_some_and(ident) {
+            continue;
+        }
+        match chain_flags(&stmt[at..]) {
+            Some(false) => return Some(false),
+            Some(true) => sets = Some(true),
+            None => {}
+        }
+    }
+    sets
+}
+
+/// The `#[cfg]` that gates the statement on lines `start..=end`: `Yes` if it has
+/// none, otherwise the conjunction of its `#[cfg(...)]` attributes.
+fn statement_cfg(raw: &[&str], code: &[String], start: usize, end: usize) -> Cfg {
+    let mut gate = Cfg::Yes;
+    let mut j = start;
+    while j <= end && code[j].trim().is_empty() {
+        j += 1;
+    }
+    while j <= end && code[j].trim_start().starts_with("#[") {
+        let attr_end = attribute_end(code, j);
+        if code[j].trim_start().starts_with("#[cfg(") {
+            gate = match (gate, cfg_on_windows(&raw[j..=attr_end].join(" "))) {
+                (Cfg::No, _) | (_, Cfg::No) => Cfg::No,
+                (Cfg::Maybe, _) | (_, Cfg::Maybe) => Cfg::Maybe,
+                _ => Cfg::Yes,
+            };
+        }
+        j = attr_end + 1;
+    }
+    gate
+}
+
+/// A statement without its leading `#[...]` attributes.
+fn strip_attributes(stmt: &str) -> &str {
+    let mut rest = stmt.trim_start();
+    while rest.starts_with("#[") {
+        let mut depth = 0;
+        let mut cut = rest.len();
+        for (i, c) in rest.char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        cut = i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = rest[cut..].trim_start();
+    }
+    rest
 }
 
 /// The statement starting on `start`, joined into one string, and its last line.
