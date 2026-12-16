@@ -65,6 +65,15 @@ describe("continuationRowsAfterSuggest", () => {
 		expect(continuationRowsAfterSuggest(0, 3, get)).toEqual([1]);
 	});
 
+	// As in Rust, the closing bracket ends the token even if the row goes on.
+	it("hides a tail row that goes on after the closing ]", () => {
+		const get = rows([
+			["suggest: [ A | B |", false],
+			["  C ] (from the review)", false],
+		]);
+		expect(continuationRowsAfterSuggest(0, 2, get)).toEqual([1]);
+	});
+
 	it("stops at a new suggest anchor before the ] arrives", () => {
 		const get = rows([
 			["suggest: [ A | B", false], // anchor, unclosed
@@ -102,10 +111,11 @@ describe("continuationRowsAfterSuggest", () => {
 	});
 
 	it("hides a token that closes within the bound, and none that closes later", () => {
+		// The agent wrapped the second item over many rows, so the list still has two items.
 		const screen = (wraps: number): Array<[string, boolean]> => [
 			["suggest: [ A |", false],
-			...Array.from({ length: wraps - 1 }, (): [string, boolean] => ["  B |", false]),
-			["  C ]", false],
+			...Array.from({ length: wraps - 1 }, (): [string, boolean] => ["  more of B", false]),
+			["  B ]", false],
 		];
 		expect(continuationRowsAfterSuggest(0, 9, rows(screen(8)))).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
 		expect(continuationRowsAfterSuggest(0, 10, rows(screen(9)))).toEqual([]);
@@ -140,8 +150,8 @@ describe("continuationRowsAfterSuggest", () => {
 		expect(continuationRowsAfterSuggest(0, 4, open)).toEqual([1]);
 	});
 
-	// catches: the second row flashing while the agent still writes the token
-	it("hides the rows of an unfinished token up to the blank row, nothing below it", () => {
+	// catches: an agent row below a list that never closes hidden as if it were part of it
+	it("shows the agent's rows of a token that a blank row leaves unclosed", () => {
 		const get = rows([
 			["  suggest: [ Run the tests | Open the", false],
 			["  pull request | St", false],
@@ -149,16 +159,54 @@ describe("continuationRowsAfterSuggest", () => {
 			["❯ ", false],
 			["  project  [Opus 5.5] • main", false],
 		]);
-		expect(continuationRowsAfterSuggest(0, 5, get)).toEqual([1]);
+		expect(continuationRowsAfterSuggest(0, 5, get)).toEqual([]);
 	});
 
-	it("hides a row whose item holds a bracket pair before the closing ]", () => {
+	// catches: plain output right below a cut-off list hidden up to the next blank row or the screen end
+	describe("plain output right after a list that never closes", () => {
+		const anchor: [string, boolean] = ["  suggest: [ Add the reviewer | Port the fix |…", false];
+
+		it("shows it at the end of the viewport", () => {
+			const get = rows([anchor, ["Build finished in 4s", false]]);
+			expect(continuationRowsAfterSuggest(0, 2, get)).toEqual([]);
+		});
+
+		it("shows it before a later blank row", () => {
+			const get = rows([
+				anchor,
+				["Build finished in 4s", false],
+				["  3 tests passed", false],
+				["", false],
+				["❯ ", false],
+			]);
+			expect(continuationRowsAfterSuggest(0, 5, get)).toEqual([]);
+		});
+
+		it.each([
+			["holds a second bracket pair", "  see the log [debug] for 3 warnings ]"],
+			["makes more than four items", "  Stop | Wait | Retry ]"],
+		])("shows it when a stray ] follows but the line %s", (_name, output) => {
+			const get = rows([anchor, [output, false], ["", false]]);
+			expect(continuationRowsAfterSuggest(0, 3, get)).toEqual([]);
+		});
+
+		it("shows it when a stray ] follows a list with one item", () => {
+			const get = rows([
+				["suggest: [ Only |", false],
+				["  ]", false],
+			]);
+			expect(continuationRowsAfterSuggest(0, 2, get)).toEqual([]);
+		});
+	});
+
+	// The reply grammar has no list with brackets inside, so the Rust parser gives no chips.
+	it("shows an agent row whose item holds a bracket pair", () => {
 		const get = rows([
 			["  suggest: [ Run A |", false],
 			["  fix arr[0] ]", false],
 			["  project  [Opus 5.5] • main", false],
 		]);
-		expect(continuationRowsAfterSuggest(0, 3, get)).toEqual([1]);
+		expect(continuationRowsAfterSuggest(0, 3, get)).toEqual([]);
 	});
 
 	it("hides only terminal-wrapped rows when one of them holds a second [", () => {
@@ -170,21 +218,21 @@ describe("continuationRowsAfterSuggest", () => {
 		expect(continuationRowsAfterSuggest(0, 3, get)).toEqual([1]);
 	});
 
-	it("keeps a terminal-wrapped item with a bracket pair part of the list", () => {
+	it("hides only the terminal's rows when a wrapped item holds a bracket pair", () => {
 		const get = rows([
 			["suggest: [ Run A |", false],
 			["fix arr[0] | Port", true],
 			["  it ]", false],
 		]);
-		expect(continuationRowsAfterSuggest(0, 3, get)).toEqual([1, 2]);
+		expect(continuationRowsAfterSuggest(0, 3, get)).toEqual([1]);
 	});
 
 	it("counts only rows the agent wrapped towards the bound", () => {
 		const screen = (agentRows: number): Array<[string, boolean]> => [
 			["suggest: [ A |", false],
-			...Array.from({ length: 8 }, (): [string, boolean] => ["B |", true]),
-			...Array.from({ length: agentRows - 1 }, (): [string, boolean] => ["  C |", false]),
-			["  D ]", false],
+			...Array.from({ length: 8 }, (): [string, boolean] => ["B goes on ", true]),
+			...Array.from({ length: agentRows - 1 }, (): [string, boolean] => ["  and on", false]),
+			["  C ]", false],
 		];
 		const all = (last: number) => Array.from({ length: last }, (_, i) => i + 1);
 		expect(continuationRowsAfterSuggest(0, 10, rows(screen(1)))).toEqual(all(9));
@@ -195,9 +243,9 @@ describe("continuationRowsAfterSuggest", () => {
 	it("does not count terminal wraps of an agent row towards the bound", () => {
 		const get = rows([
 			["suggest: [ A |", false],
-			["  C |", false],
-			...Array.from({ length: 7 }, (): [string, boolean] => ["B |", true]),
-			["  D ]", false],
+			["  B goes on ", false],
+			...Array.from({ length: 7 }, (): [string, boolean] => ["and on ", true]),
+			["  C ]", false],
 		]);
 		expect(continuationRowsAfterSuggest(0, 10, get)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
 		// Every agent row wrapped once by the terminal: the bound still applies to the agent rows.
@@ -206,11 +254,11 @@ describe("continuationRowsAfterSuggest", () => {
 			...Array.from(
 				{ length: agentRows - 1 },
 				(): Array<[string, boolean]> => [
-					["  C |", false],
-					["B |", true],
+					["  B goes on ", false],
+					["and on", true],
 				],
 			).flat(),
-			["  D ]", false],
+			["  C ]", false],
 		];
 		const all = (last: number) => Array.from({ length: last }, (_, i) => i + 1);
 		expect(continuationRowsAfterSuggest(0, 16, rows(screen(8)))).toEqual(all(15));
@@ -402,6 +450,18 @@ describe("planSuggestOverlay", () => {
 		const hidden = hiddenMarkerRows(planSuggestOverlay(screen.length, rows(screen)).blocks);
 		// Only the marker row and the one blank separator behind it.
 		expect([...hidden]).toEqual([2, 3]);
+	});
+
+	it("keeps plain output visible right below a truncated suggest row", () => {
+		const screen: Array<[string, boolean]> = [
+			["", false],
+			["  suggest: [ Add the reviewer | Port the fix |…", false],
+			["Build finished in 4s", false],
+			["", false],
+			["❯ ", false],
+		];
+		const hidden = hiddenMarkerRows(planSuggestOverlay(screen.length, rows(screen)).blocks);
+		expect([...hidden]).toEqual([1]);
 	});
 
 	it("has an empty key when nothing needs masking", () => {

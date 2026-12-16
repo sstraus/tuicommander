@@ -1,5 +1,5 @@
 import intentMarker from "../../../src-tauri/crates/tuic-terminal/src/intent_marker.json";
-import { AGENT_BULLETS, ANSWER_MARKER_RE, splitIntentAnswer } from "../../utils/replyMarkers";
+import { AGENT_BULLETS, ANSWER_MARKER_RE, isTerminalSuggestLine, splitIntentAnswer } from "../../utils/replyMarkers";
 
 export { AGENT_BULLETS, ANSWER_MARKER_RE, splitIntentAnswer } from "../../utils/replyMarkers";
 
@@ -217,9 +217,6 @@ const SUGGEST_STOP_RE = new RegExp(`^[\\t ]*(?:[${AGENT_BULLETS}][\\t ]+)?sugges
  *  joins: a longer list gives no chips, but must not show up in pieces either. */
 const MAX_TAIL_ROWS = 8;
 
-/** An anchor whose list is still open at the end of the row. */
-const OPEN_SUGGEST_RE = /^[^[\]]*suggest:\s*\[[^[\]]*$/;
-
 /** Column 0 only: a hard-wrapped item is indented and may start with such a glyph. */
 const BLOCK_GLYPH_RE = new RegExp(`^[${AGENT_BULLETS}❯›]`);
 
@@ -230,23 +227,19 @@ function startsNewBlock(text: string): boolean {
 /**
  * Given a suggest anchor row at `anchorIndex`, return the 0-based indexes of
  * subsequent rows that should be visually hidden as continuations of the same
- * `suggest: [ … ]` block.
+ * `suggest: [ … ]` block. A single-line suggest closes on the anchor itself, so
+ * nothing extra is hidden.
  *
- * The bracket pair bounds the token: the rows after the anchor are hidden up to
- * and including the row that carries `]`. A single-line suggest closes on the
- * anchor itself → nothing extra to hide.
+ * Rows the terminal wrapped from the anchor's line are part of it, so they are
+ * always hidden, closed or not. Rows the agent wrapped look like any other row.
+ * They are hidden only when the list closes and the joined line is one the reply
+ * grammar accepts, as the Rust parser that turns it into chips. The walk reads at
+ * most [`MAX_TAIL_ROWS`] of them and stops at a blank row or a new block. Rows the
+ * terminal wrapped from them belong to their line and do not count.
  *
- * Rows the terminal itself wrapped are part of the anchor's line and always
- * hidden. Rows the agent wrapped look like any other row, so they need bounds: at
- * most [`MAX_TAIL_ROWS`] rows, up to the `]` or the next blank row. Rows the
- * terminal wrapped from them belong to their line and do not count. If a new block
- * or another bracket pair comes first, the token was cut off and they stay visible.
- * A recap cut off before its `]` would else hide everything down to the next `]`
- * on screen, the agent's input box included.
- *
- * A blank row or the end of the known rows keeps the rows read so far hidden: the
- * agent may still be writing the token, or its `]` may sit below the viewport or in
- * a row that is not loaded. A token must not show up in pieces there.
+ * A list that never closes on the known rows, or a stray `]` that does not make a
+ * list, leaves the agent's rows visible. A recap cut off before its `]` would else
+ * hide the output below it, up to the agent's input box.
  */
 export function continuationRowsAfterSuggest(
 	anchorIndex: number,
@@ -256,34 +249,32 @@ export function continuationRowsAfterSuggest(
 	const anchor = getRow(anchorIndex);
 	// Single-line bracketed suggest closes on the anchor row.
 	if (!anchor || anchor.text.includes("]")) return [];
-	// A second open `[` is not a list, so no row the agent wrapped can belong to it.
-	let open = OPEN_SUGGEST_RE.test(anchor.text);
 	const hidden: number[] = [];
 	// Leading rows of `hidden` that the terminal wrapped from the anchor's line.
 	let softRows = 0;
-	// Rows in `hidden` that the agent wrapped. Only these count towards the bound:
-	// rows the terminal wrapped from them are part of their line.
+	// Rows in `hidden` that the agent wrapped. Only these count towards the bound.
 	let agentRows = 0;
-	for (let i = anchorIndex + 1; ; i++) {
-		const row = i < totalRows ? getRow(i) : null;
-		if (!row || (!row.isWrapped && row.text.trim() === "")) return hidden;
-		// An item may hold a bracket pair; only a `]` without its `[` closes the token.
-		const text = row.text.replace(/\[[^[\]]*\]/g, "");
-		const closes = text.includes("]") && !text.includes("[");
-		if (row.isWrapped && softRows === hidden.length) {
-			softRows++;
-			if (text.includes("[")) open = false;
-		} else if (
-			!open ||
-			(row.text.includes("[") && !closes) ||
-			(!row.isWrapped && (agentRows >= MAX_TAIL_ROWS || startsNewBlock(row.text)))
-		) {
-			return hidden.slice(0, softRows);
+	// The logical line read so far. An agent wrap joins with one space, as in Rust.
+	let line = anchor.text;
+	let closed = false;
+	for (let i = anchorIndex + 1; i < totalRows; i++) {
+		const row = getRow(i);
+		if (!row) break;
+		if (row.isWrapped) {
+			if (softRows === hidden.length) softRows++;
+			line += row.text;
+		} else {
+			if (row.text.trim() === "" || agentRows >= MAX_TAIL_ROWS || startsNewBlock(row.text)) break;
+			agentRows++;
+			line = `${line.trimEnd()} ${row.text.trimStart()}`;
 		}
 		hidden.push(i);
-		if (!row.isWrapped) agentRows++;
-		if (closes) return hidden;
+		if (row.text.includes("]")) {
+			closed = true;
+			break;
+		}
 	}
+	return closed && isTerminalSuggestLine(line) ? hidden : hidden.slice(0, softRows);
 }
 
 /**
