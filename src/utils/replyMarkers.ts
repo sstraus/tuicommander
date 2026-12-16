@@ -43,9 +43,13 @@ export function suggestionItems(inner: string): string[] | null {
 	return items.length >= 2 && items.length <= 4 ? items : null;
 }
 
-/** Whether one logical terminal line holds a suggest token that the Rust parser accepts. */
+/**
+ * Whether one logical terminal line holds a suggest token that the Rust parser accepts.
+ * Like `parse_clean_lines` in Rust, it drops backticks first: Claude Code shows inline
+ * code with literal backticks, and the parser still turns such a list into chips.
+ */
 export function isTerminalSuggestLine(line: string): boolean {
-	const match = TERMINAL_SUGGEST.exec(line);
+	const match = TERMINAL_SUGGEST.exec(line.replaceAll("`", ""));
 	return match !== null && suggestionItems(match[1]) !== null;
 }
 

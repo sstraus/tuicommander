@@ -65,6 +65,16 @@ describe("continuationRowsAfterSuggest", () => {
 		expect(continuationRowsAfterSuggest(0, 3, get)).toEqual([1]);
 	});
 
+	// catches: the tail of a list in inline code shown alone, while Rust drops the backticks
+	// and still shows its chips
+	it("hides the tail row of a list that holds backticks", () => {
+		const get = rows([
+			["suggest: `[ Run `make test` |", false],
+			["  Stop ]`", false],
+		]);
+		expect(continuationRowsAfterSuggest(0, 2, get)).toEqual([1]);
+	});
+
 	// As in Rust, the closing bracket ends the token even if the row goes on.
 	it("hides a tail row that goes on after the closing ]", () => {
 		const get = rows([
