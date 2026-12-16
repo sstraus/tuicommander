@@ -6,8 +6,10 @@
 //!
 //! On desktop the user may pick a WAV or Ogg Vorbis file per notification type.
 //! The file plays instead of the tone, capped at [`MAX_SOUND_FILE_DURATION`];
-//! a file that cannot be opened or decoded falls back to the built-in tone.
-//! A new sound ends the one still playing, so sounds never overlap.
+//! The part that plays is decoded before playback starts, so a file that cannot
+//! be opened or decoded falls back to the built-in tone. A new sound ends the
+//! one still playing once it is ready to play: sounds never overlap, and a
+//! replacement that fails never cuts the current one.
 
 use rodio::cpal::traits::HostTrait;
 use rodio::{DeviceTrait, Player, Source};
@@ -303,10 +305,41 @@ impl Source for EnvelopedTone {
 type FileSource = rodio::Decoder<BufReader<File>>;
 
 /// Open a sound file for playback. The decoder reads the header here, so a
-/// file that is not audio fails now instead of playing silence.
+/// file that is not audio fails now instead of playing silence. Only a regular
+/// file is opened: opening a FIFO blocks until someone writes to it, a device
+/// such as `/dev/zero` never ends, and a directory is no sound.
 fn open_sound_file(path: &Path) -> Result<FileSource, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot open: {e}"))?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_string());
+    }
     let file = File::open(path).map_err(|e| format!("cannot open: {e}"))?;
     rodio::Decoder::try_from(file).map_err(|e| format!("cannot decode: {e}"))
+}
+
+/// The part of a sound file that plays: decoded, capped and faded.
+type FileAudio = rodio::buffer::SamplesBuffer;
+
+/// Decode the part of a file that plays, now and on the calling thread, not
+/// later on the mixer. The work stops at the cap, however long the file is.
+/// A file that fails anywhere in that part, also with a decoder panic, falls
+/// back to the tone like a file that fails at its header.
+fn decode_capped<S: Source>(open: impl FnOnce() -> Result<S, String>) -> Result<FileAudio, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut source = CappedSource::new(open()?, MAX_SOUND_FILE_DURATION, SOUND_FILE_CUT_FADE);
+        if !source.prime() {
+            return Err("no audio".to_string());
+        }
+        let channels = source.channels();
+        let sample_rate = source.sample_rate();
+        let samples: Vec<rodio::Sample> = source.by_ref().collect();
+        // One buffer has one format; a file that changes it would play garbled.
+        if source.channels() != channels || source.sample_rate() != sample_rate {
+            return Err("the audio format changes inside the file".to_string());
+        }
+        Ok(FileAudio::new(channels, sample_rate, samples))
+    }))
+    .unwrap_or_else(|_| Err("decoder panicked".to_string()))
 }
 
 /// Ends a source after `limit`. When the limit really cuts the sound, the
@@ -457,27 +490,38 @@ impl<S: Source> Source for CappedSource<S> {
 // One sound at a time
 // ---------------------------------------------------------------------------
 
-/// Number of the newest sound. An older sound sees a higher number and ends.
-static NEWEST_SOUND: AtomicU64 = AtomicU64::new(0);
+/// Order of the requests: each sound takes the next number when it is requested.
+static REQUESTED_SOUND: AtomicU64 = AtomicU64::new(0);
+/// Number of the sound that plays now. A sound with a lower number ends.
+static PLAYING_SOUND: AtomicU64 = AtomicU64::new(0);
 
 /// A sound's place in the order of sounds.
 #[derive(Clone, Copy)]
 struct Turn {
-    newest: &'static AtomicU64,
+    playing: &'static AtomicU64,
     number: u64,
 }
 
 impl Turn {
-    /// Become the newest sound. Every sound before it ends.
-    fn take(newest: &'static AtomicU64) -> Self {
+    /// Take the next number in the order of requests. Nothing ends yet: a
+    /// replacement whose file or device fails must not cut the current sound.
+    fn reserve(requested: &'static AtomicU64, playing: &'static AtomicU64) -> Self {
         Self {
-            newest,
-            number: newest.fetch_add(1, Ordering::Relaxed) + 1,
+            playing,
+            number: requested.fetch_add(1, Ordering::Relaxed) + 1,
         }
     }
 
+    /// Start once the sound is ready to play. Every sound requested before it
+    /// ends. `false` when a sound requested later already plays: this one is
+    /// out of date and must not play at all.
+    fn start(self) -> bool {
+        self.playing.fetch_max(self.number, Ordering::Relaxed) < self.number
+    }
+
+    /// A sound requested later has started.
     fn is_over(self) -> bool {
-        self.newest.load(Ordering::Relaxed) != self.number
+        self.playing.load(Ordering::Relaxed) > self.number
     }
 }
 
@@ -546,22 +590,8 @@ impl<S: Source> Source for UntilNextSound<S> {
 
 /// What one notification plays.
 enum Playback {
-    File(CappedSource<FileSource>),
+    File(FileAudio),
     Tones(SoundSequence),
-}
-
-/// Open a file as capped playback that is known to contain audio.
-fn open_capped(path: &Path) -> Result<CappedSource<FileSource>, String> {
-    let mut source = CappedSource::new(
-        open_sound_file(path)?,
-        MAX_SOUND_FILE_DURATION,
-        SOUND_FILE_CUT_FADE,
-    );
-    if source.prime() {
-        Ok(source)
-    } else {
-        Err("no audio".to_string())
-    }
 }
 
 /// Choose the user's file when it is set and has audio, else the built-in tone.
@@ -569,9 +599,7 @@ fn open_capped(path: &Path) -> Result<CappedSource<FileSource>, String> {
 /// includes a file the decoder panics on, such as a WAV with sample rate 0.
 fn select_playback(sound: NotificationSound, file: Option<&Path>) -> Playback {
     if let Some(path) = file {
-        match std::panic::catch_unwind(|| open_capped(path))
-            .unwrap_or_else(|_| Err("decoder panicked".to_string()))
-        {
+        match decode_capped(|| open_sound_file(path)) {
             Ok(source) => return Playback::File(source),
             Err(error) => tracing::warn!(
                 source = "notification_sound",
@@ -645,7 +673,8 @@ fn append_tones(player: &Player, seq: &SoundSequence, volume: f32, turn: Turn) {
 /// Volume is 0.0-1.0. `device_name` selects a specific output device;
 /// `None` uses the system default. `file` is the user's sound file for this
 /// type; `None` plays the built-in tone. Returns immediately; audio plays
-/// asynchronously on a short-lived thread. A sound that is still playing ends.
+/// asynchronously on a short-lived thread. A sound that is still playing ends
+/// once this one is ready to play, not before.
 pub(crate) fn play(
     sound: NotificationSound,
     volume: f32,
@@ -653,17 +682,24 @@ pub(crate) fn play(
     file: Option<String>,
 ) {
     let volume = volume.clamp(0.0, 1.0);
-    // Taken here, not on the thread: the order of the calls decides which sound
-    // is the newest, however long each file takes to open.
-    let turn = Turn::take(&NEWEST_SOUND);
+    // Reserved here, not on the thread: the order of the calls decides which
+    // sound is the newest, however long each one takes to get ready.
+    let turn = Turn::reserve(&REQUESTED_SOUND, &PLAYING_SOUND);
     std::thread::spawn(move || {
+        // Decoding and opening the device can fail or take time, so both
+        // happen before this sound ends the one still playing.
+        let playback = select_playback(sound, file.as_deref().map(Path::new));
         let Some(stream) = resolve_output_stream(device_name.as_deref()) else {
             tracing::warn!(source = "notification_sound", "Failed to open audio output");
             return;
         };
         let player = Player::connect_new(stream.mixer());
+        if !turn.start() {
+            // A sound requested later already plays.
+            return;
+        }
 
-        match select_playback(sound, file.as_deref().map(Path::new)) {
+        match playback {
             Playback::File(source) => player.append(UntilNextSound::new(
                 source.amplify(volume),
                 turn,
@@ -987,19 +1023,27 @@ mod tests {
         ));
     }
 
+    /// Reserve the next turn and start it at once, as a sound that is ready.
+    fn started(requested: &'static AtomicU64, playing: &'static AtomicU64) -> Turn {
+        let turn = Turn::reserve(requested, playing);
+        assert!(turn.start(), "the newest request starts");
+        turn
+    }
+
     // Catches: two sounds playing on top of each other when the second starts
     // before the first has ended, or the first ending with a click.
     #[test]
     fn a_new_sound_fades_out_the_one_still_playing() {
-        static NEWEST: AtomicU64 = AtomicU64::new(0);
+        static REQUESTED: AtomicU64 = AtomicU64::new(0);
+        static PLAYING: AtomicU64 = AtomicU64::new(0);
         let fade = Duration::from_millis(20);
         let sine = || rodio::source::SineWave::new(440.0);
-        let mut first = UntilNextSound::new(sine(), Turn::take(&NEWEST), fade);
+        let mut first = UntilNextSound::new(sine(), started(&REQUESTED, &PLAYING), fade);
         let before: Vec<f32> = first.by_ref().take(4_800).collect();
         let reference: Vec<f32> = sine().take(4_800).collect();
         assert_eq!(before, reference, "unchanged while it is the newest");
 
-        let second = UntilNextSound::new(sine(), Turn::take(&NEWEST), fade);
+        let second = UntilNextSound::new(sine(), started(&REQUESTED, &PLAYING), fade);
         // Bounded, so a source that never ends fails instead of hanging.
         let rest: Vec<f32> = first.take(48_000).collect();
         // 20 ms at 48 kHz, one channel.
@@ -1014,14 +1058,126 @@ mod tests {
     // Catches: the remaining notes of a tone sequence playing under the new sound.
     #[test]
     fn notes_that_have_not_started_are_dropped_by_a_new_sound() {
-        static NEWEST: AtomicU64 = AtomicU64::new(0);
+        static REQUESTED: AtomicU64 = AtomicU64::new(0);
+        static PLAYING: AtomicU64 = AtomicU64::new(0);
         let waiting = UntilNextSound::new(
             rodio::source::SineWave::new(440.0),
-            Turn::take(&NEWEST),
+            started(&REQUESTED, &PLAYING),
             Duration::from_millis(20),
         );
-        Turn::take(&NEWEST);
+        started(&REQUESTED, &PLAYING);
         assert_eq!(waiting.take(48_000).count(), 0);
+    }
+
+    // Catches: a replacement whose file or output device fails cutting the
+    // sound that plays, so that nothing is heard at all.
+    #[test]
+    fn a_replacement_that_never_gets_ready_leaves_the_current_sound_playing() {
+        static REQUESTED: AtomicU64 = AtomicU64::new(0);
+        static PLAYING: AtomicU64 = AtomicU64::new(0);
+        let sine = || rodio::source::SineWave::new(440.0);
+        let current = UntilNextSound::new(
+            sine(),
+            started(&REQUESTED, &PLAYING),
+            Duration::from_millis(20),
+        );
+        // Requested, but its device failed: it never starts.
+        Turn::reserve(&REQUESTED, &PLAYING);
+        let played: Vec<f32> = current.take(48_000).collect();
+        let reference: Vec<f32> = sine().take(48_000).collect();
+        assert_eq!(played, reference, "the current sound plays on unchanged");
+    }
+
+    // Catches: a sound that took longer to get ready playing over, or ending,
+    // a sound that was requested after it and already plays.
+    #[test]
+    fn a_sound_requested_earlier_does_not_play_once_a_later_one_started() {
+        static REQUESTED: AtomicU64 = AtomicU64::new(0);
+        static PLAYING: AtomicU64 = AtomicU64::new(0);
+        let slow = Turn::reserve(&REQUESTED, &PLAYING);
+        let fast = started(&REQUESTED, &PLAYING);
+        assert!(!slow.start(), "the older request is out of date");
+        assert!(!fast.is_over(), "the newer sound keeps playing");
+    }
+
+    /// A mono 48 kHz source that panics after `left` samples, like a decoder
+    /// that fails in the middle of a file.
+    struct PanicsAfter {
+        left: usize,
+    }
+
+    impl Iterator for PanicsAfter {
+        type Item = rodio::Sample;
+
+        fn next(&mut self) -> Option<rodio::Sample> {
+            assert!(self.left > 0, "decoder failed in the middle of the file");
+            self.left -= 1;
+            Some(0.25)
+        }
+    }
+
+    impl Source for PanicsAfter {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+
+        fn channels(&self) -> rodio::ChannelCount {
+            NonZero::new(1).expect("one channel is non-zero")
+        }
+
+        fn sample_rate(&self) -> rodio::SampleRate {
+            NonZero::new(48_000).expect("sample rate is non-zero")
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    // Catches: a decoder that fails after the header passing the check and then
+    // ending the sound early on the mixer, instead of playing the tone.
+    #[test]
+    fn a_decoder_failing_late_falls_back_before_playback() {
+        let one_second = 48_000;
+        assert!(decode_capped(|| Ok(PanicsAfter { left: one_second })).is_err());
+    }
+
+    // Catches: decoding a long file to its end although only the first seconds
+    // play, which would make the file work unbounded.
+    #[test]
+    fn decoding_stops_at_the_cap() {
+        let ten_seconds = 480_000;
+        let audio = decode_capped(|| Ok(PanicsAfter { left: ten_seconds }))
+            .expect("only the part that plays is decoded");
+        let limit = (MAX_SOUND_FILE_DURATION.as_secs_f64() * 48_000.0) as usize;
+        let played = audio.count();
+        assert!(played.abs_diff(limit) <= 1, "decoded {played} samples");
+    }
+
+    // Catches: a FIFO blocking the playback thread in `open` forever, or a
+    // device such as /dev/zero being decoded without end.
+    #[cfg(unix)]
+    #[test]
+    fn special_files_fall_back_to_the_built_in_tone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let fifo = dir.path().join("sound.fifo");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        for path in [fifo, std::path::PathBuf::from("/dev/zero")] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let probe = path.clone();
+            std::thread::spawn(move || {
+                let tones = matches!(
+                    select_playback(NotificationSound::Info, Some(&probe)),
+                    Playback::Tones(_)
+                );
+                let _ = tx.send(tones);
+            });
+            let tones = rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{path:?} blocked the playback thread"));
+            assert!(tones, "{path:?} must play the tone");
+        }
     }
 
     #[test]
@@ -1058,7 +1214,14 @@ mod tests {
         let Playback::File(source) = select_playback(NotificationSound::Info, Some(&long)) else {
             panic!("long.wav must decode");
         };
-        assert_eq!(source.total_duration(), Some(MAX_SOUND_FILE_DURATION));
+        let length = source
+            .total_duration()
+            .expect("a decoded file has a length");
+        let one_frame = Duration::from_secs_f64(1.0 / f64::from(rate));
+        assert!(
+            length.abs_diff(MAX_SOUND_FILE_DURATION) <= one_frame,
+            "length {length:?}"
+        );
         let channels = usize::from(source.channels().get());
         let played = source.count() / channels;
         let limit = (MAX_SOUND_FILE_DURATION.as_secs_f64() * f64::from(rate)) as usize;
