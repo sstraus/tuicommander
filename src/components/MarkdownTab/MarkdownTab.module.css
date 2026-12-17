@@ -43,6 +43,14 @@
   pointer-events: none;
 }
 
+/* A block that scrolls in its own box clips the rule, so it draws it as a
+   shadow, which leaves the box in place (see markdown-content.css). */
+.content :global(pre.tweak-block-target),
+.content :global(.mermaid-diagram.tweak-block-target),
+.content :global(table.tweak-block-target:not(.chat-table table)) {
+  box-shadow: -2px 0 0 color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
 .agentActions {
   composes: toolbar from "../ui/FormControls.module.css";
   margin-left: auto;
