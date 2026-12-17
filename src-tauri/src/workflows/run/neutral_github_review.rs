@@ -147,10 +147,7 @@ struct Request<'a> {
 }
 
 fn sha(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    crate::git::is_full_object_id(value) && !value.bytes().any(|b| b.is_ascii_uppercase())
 }
 
 fn text<'a>(inputs: &'a BTreeMap<String, Value>, name: &str) -> Result<&'a str, String> {
@@ -191,6 +188,43 @@ fn request(op: Operation, inputs: &BTreeMap<String, Value>) -> Result<Request<'_
         head,
         base,
     })
+}
+
+#[test]
+fn sha256_snapshot_preserves_exact_source_ids_through_review_inputs() {
+    use crate::workflows::github_trigger::{GithubResource, GithubSnapshot};
+    let mut snapshot = GithubSnapshot {
+        repository: "owner/repo".into(),
+        number: 42,
+        kind: GithubResource::PullRequest,
+        open: true,
+        title: "Review".into(),
+        material_digest: "digest".into(),
+        labels: Default::default(),
+        head: Some("a".repeat(64)),
+        base: Some("b".repeat(64)),
+        base_ref: Some("main".into()),
+        updated_at: "2026-12-17T00:00:00Z".into(),
+        actor: None,
+    };
+    snapshot.validate().unwrap();
+    let mut inputs = BTreeMap::from([
+        ("repository".into(), json!(snapshot.repository)),
+        ("number".into(), json!(snapshot.number)),
+        ("head".into(), json!(snapshot.head)),
+        ("base".into(), json!(snapshot.base)),
+    ]);
+    let parsed = request(Operation::Snapshot, &inputs).unwrap();
+    assert_eq!(parsed.head, "a".repeat(64));
+    assert_eq!(parsed.base, "b".repeat(64));
+    for bad in ["a".repeat(63), "g".repeat(64)] {
+        snapshot.base = Some(bad.clone());
+        assert!(snapshot.validate().is_err());
+        inputs.insert("base".into(), json!(bad));
+        assert!(request(Operation::Snapshot, &inputs).is_err());
+    }
+    inputs.insert("base".into(), json!("A".repeat(64)));
+    assert!(request(Operation::Snapshot, &inputs).is_err());
 }
 
 /// The read-back state of each event GitHub accepts on a review.

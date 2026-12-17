@@ -1939,9 +1939,15 @@ const COMMIT_LOG_FORMAT: &str = "%x1e%H%x00%P%x00%D%x00%an%x00%aI%x00%s%x00%b";
 pub const COMMIT_LOG_MAX_COUNT: u32 = 500;
 pub const COMMIT_LOG_DEFAULT_COUNT: u32 = 50;
 
-/// Validate a git object hash (4-40 hex chars). Prevents injection via `after` parameters.
+/// An exact Git object ID for APIs where an abbreviated prefix is ambiguous.
+pub fn is_full_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Accept abbreviated and full SHA-1 or SHA-256 object names. Git resolves
+/// the prefix against the repository's actual object format.
 fn validate_git_hash(hash: &str) -> Result<(), String> {
-    if hash.len() < 4 || hash.len() > 40 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !(4..=64).contains(&hash.len()) || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!("Invalid git hash: '{hash}'"));
     }
     Ok(())
@@ -4402,7 +4408,7 @@ mod tests {
 
     #[test]
     fn validate_git_hash_rejects_too_long() {
-        assert!(validate_git_hash("a".repeat(41).as_str()).is_err());
+        assert!(validate_git_hash(&"a".repeat(65)).is_err());
     }
 
     #[test]

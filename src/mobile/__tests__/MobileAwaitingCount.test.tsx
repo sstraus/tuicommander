@@ -47,6 +47,8 @@ it("renders exactly one awaiting count for three waiting sessions on mobile home
 	expect(view.getAllByText("3", { exact: true })).toHaveLength(1);
 	expect(view.getByText("Working").parentElement?.textContent).toBe("0Working");
 	expect(view.getAllByText("Idle")[0].parentElement?.textContent).toBe("1Idle");
+	// The session totals can render before the lazy NeedsYou import finishes on a cold runner.
+	await vi.dynamicImportSettled();
 	const triage = await view.findByRole("button", { name: "Needs you (3)" });
 	expect(triage.getAttribute("aria-expanded")).toBe("false");
 	expect(view.queryByRole("button", { name: /Waiting agent 0.*Question/ })).toBeNull();

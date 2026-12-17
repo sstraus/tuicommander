@@ -176,8 +176,8 @@ fn classify_in_working_tree(rel: &Path, path: &Path, ignores: &IgnoreSet) -> Eve
 }
 
 /// Working-tree roots of the repo's linked worktrees, resolved from
-/// `.git/worktrees/*/gitdir` — each holds the absolute path of that worktree's
-/// `.git` file, whose parent is the working-tree root.
+/// `.git/worktrees/*/gitdir` — each points to the checkout's `.git` file.
+/// Relative links are based at the registration's own directory.
 ///
 /// A linked worktree usually lives OUTSIDE the repo root (the `Sibling` and
 /// `AppDir` storage strategies), so the root's watch never sees it. Without its
@@ -192,11 +192,14 @@ fn linked_worktree_roots(git_dir: &Path) -> Vec<PathBuf> {
     };
     entries
         .flatten()
-        .filter_map(|e| std::fs::read_to_string(e.path().join("gitdir")).ok())
-        .filter_map(|gitdir| {
-            PathBuf::from(gitdir.trim())
-                .parent()
-                .map(|p| p.to_path_buf())
+        .filter_map(|e| {
+            let admin = e.path();
+            let link = std::fs::read_to_string(admin.join("gitdir")).ok()?;
+            let gitfile = admin.join(link.trim_end());
+            if gitfile.file_name()? != ".git" {
+                return None;
+            }
+            gitfile.parent().map(Path::to_path_buf)
         })
         .filter(|root| root.is_dir())
         // Canonicalized because these roots are prefix-matched against event
@@ -759,6 +762,13 @@ fn sync_worktree_watches(state: &Arc<AppState>, repo_path: &str, git_dir: &Path)
         return;
     }
 
+    // Checkout probes are keyed by the linked path. Invalidating just the
+    // parent leaves a stale positive after removal or a negative on recreation.
+    for root in registered.symmetric_difference(&desired) {
+        let path = tuic_core::path_spelling::portable_spelling(&root.to_string_lossy());
+        state.git_cache.invalidate_repo(&path);
+    }
+
     {
         // `watched_dirs` before `watcher`, the order the Linux add-watch path
         // uses (one lock at a time there, so neither can wedge the other).
@@ -946,7 +956,7 @@ pub(crate) fn start_watching(repo_path: &str, state: &Arc<AppState>) -> Result<(
                     || (path.starts_with(git_dir_for_cb.join("refs"))
                         && path.extension().is_none_or(|extension| extension != "lock"))
                     || (path.starts_with(git_dir_for_cb.join("worktrees"))
-                        && path.file_name().is_some_and(|name| name == "HEAD"))
+                        && path.file_name().is_some_and(|name| name == "HEAD" || name == "gitdir"))
             }) {
                 shared_git_changed.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -971,6 +981,19 @@ pub(crate) fn start_watching(repo_path: &str, state: &Arc<AppState>) -> Result<(
             let mut has_working_tree = false;
 
             for path in &event.paths {
+                // Removing or moving a checkout outside Git leaves its admin
+                // directory (and the main checkout fingerprint) unchanged.
+                // Some backends only report the loss of its .git file.
+                if matches!(event.kind, notify::EventKind::Remove(_)
+                    | notify::EventKind::Modify(notify::event::ModifyKind::Name(_)))
+                    && worktrees.iter().any(|root| {
+                        path == root || (path.file_name().is_some_and(|n| n == ".git")
+                            && path.parent() == Some(root))
+                    })
+                {
+                    shared_git_changed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    has_git_state = true;
+                }
                 let category =
                     classify_path(path, &repo_for_cb, &git_dir_for_cb, &worktrees, &gi);
                 match category {
@@ -2691,6 +2714,22 @@ mod tests {
             "a repo that is no longer watched must not keep its content index"
         );
         assert!(!state.repo_head_targets.contains_key(&repo_path));
+    }
+
+    #[test]
+    fn relative_worktree_registration_is_resolved_from_its_admin_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = dir.path().join("worktrees/feature");
+        let checkout = dir.path().join("sibling");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::write(admin.join("gitdir"), "../../sibling/.git\n").unwrap();
+        assert_eq!(
+            linked_worktree_roots(dir.path()),
+            vec![checkout.canonicalize().unwrap()]
+        );
+        std::fs::remove_dir(&checkout).unwrap();
+        assert_eq!(linked_worktree_roots(dir.path()), [] as [PathBuf; 0]);
     }
 
     #[test]

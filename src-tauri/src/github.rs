@@ -3504,7 +3504,7 @@ fn resolve_ci_head_sha(repo_path: &str, branch: &str) -> Result<String, String> 
 }
 
 fn normalize_ci_head_sha(head_sha: &str, selected: bool) -> Result<String, String> {
-    if head_sha.len() != 40 || !head_sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !crate::git::is_full_object_id(head_sha) {
         return Err(if selected {
             "Invalid PR head SHA"
         } else {
@@ -3727,6 +3727,20 @@ mod tests {
         assert!(!is_github_actions_link(
             "https://app.circleci.com/pipelines/gh/sstraus/tuicommander/229/workflows/abc"
         ));
+    }
+
+    #[test]
+    fn sha256_ci_heads_accept_full_ids_only() {
+        for selected in [true, false] {
+            assert_eq!(
+                normalize_ci_head_sha(&"AB".repeat(32), selected).unwrap(),
+                "ab".repeat(32)
+            );
+            for n in [41, 63, 65] {
+                assert!(normalize_ci_head_sha(&"a".repeat(n), selected).is_err());
+            }
+            assert!(normalize_ci_head_sha(&format!("{}z", "a".repeat(63)), selected).is_err());
+        }
     }
 
     #[test]
