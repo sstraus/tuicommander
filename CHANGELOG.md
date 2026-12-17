@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Read SHA-256 Git repositories and preserve full commit IDs in worktree history, diffs, GitHub CI checks and pull request reviews.
 - Refresh the sidebar when another tool removes a worktree or deletes its folder. Keep missing Git registrations visible in diagnostics and protect replacement sessions from stale refreshes.
+- The comment bar shows next to code blocks, Mermaid diagrams and Markdown tables, for the hover target and for a block comment. These blocks scroll in their own box, which cut off the bar drawn left of them; they now draw it as a shadow at their left edge, which does not move the block (thanks to @mliebischer).
 
 ## [2.1.5] - 2026-12-10
 

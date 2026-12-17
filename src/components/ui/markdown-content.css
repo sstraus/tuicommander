@@ -251,6 +251,16 @@
   pointer-events: none;
 }
 
+/* A code block, a diagram and a document table scroll in their own box, which
+   clips that bar. They draw the bar as a shadow instead: a shadow is painted
+   outside the box and does not move it, and CommentOverlay measures the box
+   for its gutter. */
+#markdown-content pre.tweak-block-highlight,
+#markdown-content .mermaid-diagram.tweak-block-highlight,
+#markdown-content table.tweak-block-highlight:not(.chat-table table) {
+  box-shadow: -2px 0 0 color-mix(in srgb, var(--tweak-highlight) 75%, transparent);
+}
+
 /* AI Chat opts in; document, editor and terminal renderers keep their own tables. */
 #markdown-content .chat-table { max-width: 100%; margin: 8px 0 12px; }
 #markdown-content .chat-table-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 4px; }
