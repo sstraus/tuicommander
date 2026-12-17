@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Read SHA-256 Git repositories and preserve full commit IDs in worktree history, diffs, GitHub CI checks and pull request reviews.
+- Refresh the sidebar when another tool removes a worktree or deletes its folder. Keep missing Git registrations visible in diagnostics and protect replacement sessions from stale refreshes.
+
 ## [2.1.5] - 2026-12-10
 
 ### CI

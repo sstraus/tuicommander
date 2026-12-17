@@ -12,6 +12,7 @@ tuic-core = { path = "../tuic-core" }
 dashmap = "6"
 gix = { version = "0.89", default-features = false, features = [
     "sha1",
+    "sha256",
     "revision",
     "status",
     "blame",

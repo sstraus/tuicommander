@@ -1389,6 +1389,84 @@ mod tests {
         assert!(wire["merged_branches"].is_array());
     }
 
+    async fn check_external_removal(via_git: bool) {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        let path = root.join("repo");
+        std::fs::create_dir(&path).unwrap();
+        let git = |args: &[&str]| git_cmd(&path).args(args).run().unwrap();
+        git(&["init", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-m",
+            "seed",
+        ]);
+        for branch in ["gone", "survivor"] {
+            git(&[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                root.join(branch).to_str().unwrap(),
+            ]);
+        }
+        let repo = path.to_string_lossy().into_owned();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let initial = get_repo_structure_impl(&state, repo.clone()).await.unwrap();
+        let gone = &initial.inventory.worktree_paths["gone"].path;
+        let mut events = state.event_bus.subscribe();
+        crate::repo_watcher::start_watching(&repo, &state).unwrap();
+        assert!(get_repo_info_cached(&state, gone).is_git_repo);
+        if via_git {
+            git(&["worktree", "remove", gone]);
+        } else {
+            std::fs::remove_dir_all(gone).unwrap();
+        }
+        let changed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let crate::state::AppEvent::RepoChanged { repo_path, kind } =
+                    events.recv().await.unwrap()
+                    && repo_path == repo
+                {
+                    break kind;
+                }
+            }
+        })
+        .await;
+        crate::repo_watcher::stop_watching(&repo, &state);
+        assert_eq!(
+            changed.unwrap(),
+            crate::repo_watcher::RepoChangeKind::GitState
+        );
+        assert!(
+            !get_repo_info_cached(&state, gone).is_git_repo,
+            "stale checkout probe"
+        );
+        let fresh = get_repo_structure_impl(&state, repo).await.unwrap();
+        assert!(!fresh.inventory.worktree_paths.contains_key("gone"));
+        assert!(fresh.inventory.worktree_paths.contains_key("survivor"));
+        assert_eq!(
+            fresh.inventory.worktree_diagnostics.len(),
+            usize::from(!via_git)
+        );
+    }
+
+    #[tokio::test]
+    async fn external_worktree_git_remove_refreshes_inventory_and_checkout_probe() {
+        check_external_removal(true).await;
+    }
+
+    #[tokio::test]
+    async fn external_worktree_folder_deletion_keeps_missing_registration_diagnostic() {
+        check_external_removal(false).await;
+    }
+
     /// Catches a sibling branch switch leaving the cached sidebar on the old
     /// branch when its ref survives and unrelated prunable registrations remain.
     #[tokio::test]

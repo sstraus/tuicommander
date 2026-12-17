@@ -7,6 +7,7 @@ The macOS desktop app supports macOS 12 Monterey or later and requires system We
 - **Node.js 24+** (the repository version is pinned in [`.nvmrc`](https://github.com/sstraus/tuicommander/blob/main/.nvmrc))
 - **Rust** (stable toolchain via rustup)
 - **Tauri CLI** (`cargo install tauri-cli`)
+- **macOS native build tools** for `make test`, `make dev` and `make build`. Install them with `brew install cmake meson ninja`. Tauri enables dictation, which builds Whisper with CMake and WebRTC with Meson and Ninja.
 - **Python 3.11+** as `python3` on `PATH` for `make check`; the Ego settings replay fixtures use `tomllib`.
 - **git** for git features. `gh` (GitHub CLI) is only a release tool; the app does not run it.
 

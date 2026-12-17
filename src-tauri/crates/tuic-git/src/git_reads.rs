@@ -2026,6 +2026,82 @@ mod tests {
         );
     }
 
+    fn sha256_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        run_git(repo, &["init", "--object-format=sha256", "-b", "main"]);
+        run_git(
+            repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/project.git",
+            ],
+        );
+        std::fs::write(repo.join("tracked.txt"), "first\n").unwrap();
+        run_git(repo, &["add", "tracked.txt"]);
+        run_git(repo, &["commit", "-m", "root"]);
+        dir
+    }
+
+    #[test]
+    fn sha256_linked_checkout_and_history_match_git() {
+        let dir = sha256_repo();
+        let repo = dir.path();
+        let target = tempfile::tempdir().unwrap();
+        let linked = target.path().join("feature");
+        run_git(
+            repo,
+            &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+        );
+        let reads = GitReadsRouter::new();
+        let tip = run_git(repo, &["rev-parse", "HEAD"]).trim().to_owned();
+        assert_eq!(tip.len(), 64);
+        for checkout in [repo, linked.as_path()] {
+            let rows = reads.worktree_inventory(checkout, None).unwrap();
+            assert_eq!(rows.worktree_paths.len(), 2);
+            for (id, expected) in CliGitReads.worktree_paths(repo).unwrap() {
+                assert_eq!(rows.worktree_paths[&id].path, expected.path);
+                assert_eq!(rows.worktree_paths[&id].branch, expected.branch);
+            }
+            assert_eq!(
+                reads.commit_log(checkout, None, Some(tip.clone())).unwrap()[0].hash,
+                tip
+            );
+            assert_eq!(reads.blame(checkout, "tracked.txt").unwrap()[0].hash, tip);
+            assert_eq!(
+                CliGitReads.blame(checkout, "tracked.txt").unwrap()[0].hash,
+                tip
+            );
+        }
+        run_git(repo, &["worktree", "remove", linked.to_str().unwrap()]);
+        assert!(!reads.worktree_paths(repo).unwrap().contains_key("feature"));
+    }
+
+    #[test]
+    fn sha256_root_diff_range_and_pagination_accept_full_ids() {
+        let dir = sha256_repo();
+        let repo = dir.path();
+        let root = run_git(repo, &["rev-parse", "HEAD"]).trim().to_owned();
+        std::fs::write(repo.join("tracked.txt"), "first\nsecond\n").unwrap();
+        run_git(repo, &["commit", "-am", "second"]);
+        let tip = run_git(repo, &["rev-parse", "HEAD"]).trim().to_owned();
+        let diff = |scope| {
+            crate::git::get_git_diff_blocking(repo.to_string_lossy().into_owned(), Some(scope))
+                .unwrap()
+        };
+        assert!(diff(root.clone()).contains("+first"));
+        assert!(diff(format!("range:{root}..{tip}")).contains("+second"));
+        assert_eq!(
+            CliGitReads
+                .commit_log(repo, None, Some(root.clone()))
+                .unwrap()[0]
+                .hash,
+            root
+        );
+    }
+
     /// Step 10: gix worktree_paths == CLI, including the main worktree (gix
     /// omits it) and a linked worktree; detached/missing worktrees excluded.
     #[test]

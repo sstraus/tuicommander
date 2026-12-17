@@ -68,8 +68,90 @@ describe("refresh coordinator checkout probe (#1317, critic round 2)", () => {
 	async function ageOut(): Promise<void> {
 		vi.advanceTimersByTime(5_000);
 		await refresh("/repo");
-		vi.advanceTimersByTime(61_000);
+		// Move the clock without firing the automatic retry before the test
+		// installs the probe it wants to exercise.
+		vi.setSystemTime(Date.now() + 61_000);
 	}
+
+	it("removes a discovered worktree when the very next event is its deletion", async () => {
+		await refresh("/repo");
+		structure.gone = "/wt/gone";
+		vi.advanceTimersByTime(5_000);
+		await refresh("/repo");
+		expect(repositoriesStore.get("/repo")?.workspaces.gone?.worktreePath).toBe("/wt/gone");
+		const tid = addWorktreeWithTerminal("gone", "/wt/gone");
+		delete structure.gone;
+		vi.advanceTimersByTime(5_000);
+		await refresh("/repo");
+		expect(closeTerminal).toHaveBeenCalledExactlyOnceWith(tid, true);
+		expect(repositoriesStore.get("/repo")?.workspaces.gone).toBeUndefined();
+	});
+
+	it("rechecks an unconfirmed checkout after creation grace without a second event", async () => {
+		await refresh("/repo");
+		const tid = addWorktreeWithTerminal("gone", "/wt/gone");
+		vi.advanceTimersByTime(5_000);
+		await refresh("/repo");
+		expect(closeTerminal).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(60_001);
+		expect(closeTerminal).toHaveBeenCalledExactlyOnceWith(tid, true);
+		expect(repositoriesStore.get("/repo")?.workspaces.gone).toBeUndefined();
+	});
+
+	it("ignores an old probe when the workspace moved to another path", async () => {
+		const tid = addWorktreeWithTerminal("moving", "/wt/old");
+		probe = async () => {
+			repositoriesStore.setWorkspace("/repo", "moving", { worktreePath: "/wt/new" });
+			terminalsStore.update(tid, { cwd: "/wt/new" });
+			return { branch: "", is_git_repo: false };
+		};
+		await refresh("/repo");
+		expect(closeTerminal).not.toHaveBeenCalled();
+		expect(repositoriesStore.get("/repo")?.workspaces.moving?.terminals).toContain(tid);
+	});
+
+	it("does not close a replacement session that reused the checkout ID and path during a probe", async () => {
+		addWorktreeWithTerminal("same", "/wt/same");
+		let replacement = "";
+		probe = async () => {
+			repositoriesStore.removeWorkspace("/repo", "same");
+			replacement = addWorktreeWithTerminal("same", "/wt/same");
+			return { branch: "", is_git_repo: false };
+		};
+		await refresh("/repo");
+		expect(closeTerminal).not.toHaveBeenCalledWith(replacement, true);
+		expect(repositoriesStore.get("/repo")?.workspaces.same?.terminals).toContain(replacement);
+	});
+
+	it("keeps a slow checkout when the grace retry finds its registration", async () => {
+		await refresh("/repo");
+		const tid = addWorktreeWithTerminal("slow", "/wt/slow");
+		vi.advanceTimersByTime(5_000);
+		await refresh("/repo");
+		structure.slow = "/wt/slow";
+		await vi.advanceTimersByTimeAsync(60_001);
+		expect(closeTerminal).not.toHaveBeenCalled();
+		expect(repositoriesStore.get("/repo")?.workspaces.slow?.terminals).toContain(tid);
+		// No periodic scans. Only a new event should reconcile this removal.
+		delete structure.slow;
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(closeTerminal).not.toHaveBeenCalled();
+		await refresh("/repo");
+		expect(closeTerminal).toHaveBeenCalledExactlyOnceWith(tid, true);
+	});
+
+	it("never applies a delayed retry to another repo opened at the same path", async () => {
+		await refresh("/repo");
+		addWorktreeWithTerminal("old", "/wt/old");
+		vi.advanceTimersByTime(5_000);
+		await refresh("/repo");
+		repositoriesStore.remove("/repo");
+		repositoriesStore.add({ path: "/repo", displayName: "Other" });
+		const tid = addWorktreeWithTerminal("new", "/wt/new");
+		await vi.advanceTimersByTimeAsync(125_000);
+		expect(closeTerminal).not.toHaveBeenCalled();
+		expect(repositoriesStore.get("/repo")?.workspaces.new?.terminals).toContain(tid);
+	});
 
 	// Catches: stale sidebar membership kills a repo-root coordinator on worktree removal.
 	it("preserves a repo-root tab misfiled under a removed worktree", async () => {
