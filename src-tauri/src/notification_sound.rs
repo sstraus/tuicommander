@@ -34,6 +34,10 @@ pub(crate) const MAX_SOUND_FILE_DURATION: Duration = Duration::from_secs(4);
 const SOUND_FILE_CUT_FADE: Duration = Duration::from_millis(150);
 /// Fade of a sound that a newer one ends, so the change has no click.
 const NEXT_SOUND_FADE: Duration = Duration::from_millis(20);
+/// Most samples kept from one file: the cap at 192 kHz with 8 channels, about
+/// 25 MB. The cap is a length in time, so a header that claims a huge sample
+/// rate or channel count would otherwise make the decoded part huge in memory.
+const MAX_DECODED_SAMPLES: usize = MAX_SOUND_FILE_DURATION.as_secs() as usize * 192_000 * 8;
 
 /// Notification sound types — mirrors the TypeScript `NotificationSound` union.
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
@@ -309,19 +313,42 @@ type FileSource = rodio::Decoder<BufReader<File>>;
 /// file is opened: opening a FIFO blocks until someone writes to it, a device
 /// such as `/dev/zero` never ends, and a directory is no sound.
 fn open_sound_file(path: &Path) -> Result<FileSource, String> {
+    // Checked on the path first, so a device is not even opened.
     let meta = std::fs::metadata(path).map_err(|e| format!("cannot open: {e}"))?;
     if !meta.is_file() {
         return Err("not a regular file".to_string());
     }
-    let file = File::open(path).map_err(|e| format!("cannot open: {e}"))?;
-    rodio::Decoder::try_from(file).map_err(|e| format!("cannot decode: {e}"))
+    rodio::Decoder::try_from(open_regular_file(path)?).map_err(|e| format!("cannot decode: {e}"))
+}
+
+/// Open `path` only if the opened file is a regular file. The check runs on
+/// the opened handle, so a FIFO put in place of the file after the check on
+/// the path is still refused. On Unix the open does not wait: a FIFO without
+/// a writer would block it, and a regular file reads the same either way.
+fn open_regular_file(path: &Path) -> Result<File, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("cannot open: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("cannot open: {e}"))?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    Ok(file)
 }
 
 /// The part of a sound file that plays: decoded, capped and faded.
 type FileAudio = rodio::buffer::SamplesBuffer;
 
 /// Decode the part of a file that plays, now and on the calling thread, not
-/// later on the mixer. The work stops at the cap, however long the file is.
+/// later on the mixer. The work stops at the cap, however long the file is,
+/// and at [`MAX_DECODED_SAMPLES`], however much audio the header claims.
 /// A file that fails anywhere in that part, also with a decoder panic, falls
 /// back to the tone like a file that fails at its header.
 fn decode_capped<S: Source>(open: impl FnOnce() -> Result<S, String>) -> Result<FileAudio, String> {
@@ -332,7 +359,10 @@ fn decode_capped<S: Source>(open: impl FnOnce() -> Result<S, String>) -> Result<
         }
         let channels = source.channels();
         let sample_rate = source.sample_rate();
-        let samples: Vec<rodio::Sample> = source.by_ref().collect();
+        let samples: Vec<rodio::Sample> = source.by_ref().take(MAX_DECODED_SAMPLES + 1).collect();
+        if samples.len() > MAX_DECODED_SAMPLES {
+            return Err("too much audio for a notification".to_string());
+        }
         // One buffer has one format; a file that changes it would play garbled.
         if source.channels() != channels || source.sample_rate() != sample_rate {
             return Err("the audio format changes inside the file".to_string());
@@ -1152,6 +1182,93 @@ mod tests {
         let limit = (MAX_SOUND_FILE_DURATION.as_secs_f64() * 48_000.0) as usize;
         let played = audio.count();
         assert!(played.abs_diff(limit) <= 1, "decoded {played} samples");
+    }
+
+    /// Endless silence in any format, like a decoder whose header claims it.
+    struct Silence {
+        channels: u16,
+        sample_rate: u32,
+    }
+
+    impl Iterator for Silence {
+        type Item = rodio::Sample;
+
+        fn next(&mut self) -> Option<rodio::Sample> {
+            Some(0.0)
+        }
+    }
+
+    impl Source for Silence {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+
+        fn channels(&self) -> rodio::ChannelCount {
+            NonZero::new(self.channels).expect("test uses channels > 0")
+        }
+
+        fn sample_rate(&self) -> rodio::SampleRate {
+            NonZero::new(self.sample_rate).expect("test uses a rate > 0")
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    // Catches: a header that claims a huge sample rate and many channels
+    // filling memory with the 4 seconds that play, instead of the tone.
+    #[test]
+    fn a_file_claiming_too_much_audio_falls_back_before_playback() {
+        let error = decode_capped(|| {
+            Ok(Silence {
+                channels: 255,
+                sample_rate: 4_000_000,
+            })
+        })
+        .err();
+        assert_eq!(error.as_deref(), Some("too much audio for a notification"));
+    }
+
+    // Catches: the memory bound rejecting a file in an ordinary high format.
+    #[test]
+    fn a_file_at_192_khz_with_8_channels_still_plays() {
+        let audio = decode_capped(|| {
+            Ok(Silence {
+                channels: 8,
+                sample_rate: 192_000,
+            })
+        })
+        .expect("8 channels at 192 kHz fit the bound");
+        assert_eq!(audio.channels().get(), 8);
+    }
+
+    // Catches: a FIFO that replaces the file after the check on the path
+    // blocking the playback thread in `open`, instead of being refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_swapped_in_after_the_path_check_is_refused_without_blocking() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let fifo = dir.path().join("swapped.fifo");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_regular_file(&fifo).err());
+        });
+        let error = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("opening the FIFO blocked");
+        assert_eq!(error.as_deref(), Some("not a regular file"));
+    }
+
+    #[test]
+    fn a_regular_file_opens_and_reads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = write_file(&dir, "chime.wav", &wav_bytes(8_000, 0.1));
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut open_regular_file(&path).unwrap(), &mut bytes).unwrap();
+        assert_eq!(bytes, wav_bytes(8_000, 0.1));
     }
 
     // Catches: a FIFO blocking the playback thread in `open` forever, or a
