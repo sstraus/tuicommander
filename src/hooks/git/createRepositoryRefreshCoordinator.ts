@@ -182,8 +182,8 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 	// repoPath. The backend coalesces and caches worktree_paths (GIT_CACHE_TTL,
 	// 60s), so a snapshot requested after a worktree was created can still have
 	// been computed before it. Protect unconfirmed additions until the grace
-	// expires. Persisted rows and rows already seen in the inventory are eligible
-	// for reconciliation on the next change, even if it is the only one. (#1317)
+	// expires. Persisted rows and rows confirmed in the local inventory are
+	// eligible for reconciliation on the next change. (#1317)
 	const workspaceFirstSeen = new Map<string, Map<string, number>>();
 	const trackFirstSeen = (repoPath: string, keys: Iterable<string>, now: number): Map<string, number> => {
 		const known = workspaceFirstSeen.get(repoPath);
@@ -412,7 +412,8 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 
 		clearTimeout(graceTimers.get(repoPath));
 		graceTimers.delete(repoPath);
-		if (Number.isFinite(retryAt)) {
+		// Remote sync owns its grace retry and checks that the daemon is still connected.
+		if (connectionId === undefined && Number.isFinite(retryAt)) {
 			const timer = setTimeout(
 				() => {
 					graceTimers.delete(repoPath);
@@ -496,8 +497,12 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 							isMerged: mergedSet.has(wt.branch),
 						};
 						repositoriesStore.setWorkspace(repoPath, workspaceId, update);
-						firstSeen.set(workspaceId, Number.NEGATIVE_INFINITY);
-						recentlyCreatedBranches.delete(`${repoPath}::${workspaceId}`);
+						// A remote hint can race the daemon's cached inventory. Preserve
+						// its creation grace until remoteRepositorySync reconciles it.
+						if (connectionId === undefined) {
+							firstSeen.set(workspaceId, Number.NEGATIVE_INFINITY);
+							recentlyCreatedBranches.delete(`${repoPath}::${workspaceId}`);
+						}
 					}
 					for (const [source, target] of replacements) {
 						if (!sameWorkspace(source)) continue;

@@ -2729,7 +2729,7 @@ mod tests {
             vec![checkout.canonicalize().unwrap()]
         );
         std::fs::remove_dir(&checkout).unwrap();
-        assert!(linked_worktree_roots(dir.path()).is_empty());
+        assert_eq!(linked_worktree_roots(dir.path()), [] as [PathBuf; 0]);
     }
 
     #[test]
