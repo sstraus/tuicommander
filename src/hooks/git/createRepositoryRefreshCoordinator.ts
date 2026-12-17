@@ -146,15 +146,15 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 		}
 		recentlyCreatedBranches.set(`${repoPath}::${branchName}`, now);
 	};
-	const isRecentlyCreated = (repoPath: string, branchName: string): boolean => {
+	const creationDeadline = (repoPath: string, branchName: string): number => {
 		const key = `${repoPath}::${branchName}`;
 		const ts = recentlyCreatedBranches.get(key);
-		if (ts === undefined) return false;
+		if (ts === undefined) return Number.NEGATIVE_INFINITY;
 		if (Date.now() - ts > CREATION_GRACE_WINDOW_MS) {
 			recentlyCreatedBranches.delete(key);
-			return false;
+			return Number.NEGATIVE_INFINITY;
 		}
-		return true;
+		return ts + CREATION_GRACE_WINDOW_MS + 1;
 	};
 
 	const alreadyProcessed = (repoPath: string, branchName: string): boolean => {
@@ -181,12 +181,11 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 	// When each workspace key was first seen by a refresh of its repo, keyed by
 	// repoPath. The backend coalesces and caches worktree_paths (GIT_CACHE_TTL,
 	// 60s), so a snapshot requested after a worktree was created can still have
-	// been computed before it. A key that appears after the repo's first refresh
-	// is not judged deleted until a snapshot requested CREATION_GRACE_WINDOW_MS
-	// later. Keys present at the first refresh are old (-Infinity): persisted
-	// rows from a previous session are pruned at once. (#1317)
+	// been computed before it. Protect unconfirmed additions until the grace
+	// expires. Persisted rows and rows confirmed in the local inventory are
+	// eligible for reconciliation on the next change. (#1317)
 	const workspaceFirstSeen = new Map<string, Map<string, number>>();
-	const trackFirstSeen = (repoPath: string, keys: Set<string>, now: number): Map<string, number> => {
+	const trackFirstSeen = (repoPath: string, keys: Iterable<string>, now: number): Map<string, number> => {
 		const known = workspaceFirstSeen.get(repoPath);
 		const next = new Map<string, number>();
 		for (const key of keys) next.set(key, known ? (known.get(key) ?? now) : Number.NEGATIVE_INFINITY);
@@ -216,14 +215,26 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 		}
 	};
 
+	// A removal may be the last event. Re-read only the affected repo at the
+	// earliest outstanding grace deadline. Each fresh inventory supersedes it.
+	const graceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	const refreshRepoOnce = async (repoPath: string) => {
 		const repo = repositoriesStore.get(repoPath);
 		if (!repo) return;
-		// Snapshot branch keys before any await so we can detect user-triggered
-		// removals that happen while async ops are in-flight (race condition guard).
-		const priorBranchKeys = new Set(Object.keys(repo.workspaces));
+		const connectionId = repositoriesStore.getConnectionId(repoPath);
+		const stillCurrent = () =>
+			repositoriesStore.get(repoPath) === repo && repositoriesStore.getConnectionId(repoPath) === connectionId;
+		// A checkout can move or be recreated with the same ID and path while
+		// the inventory, a checkout probe or terminal closure is in flight.
+		const priorWorkspaces = new Map(
+			Object.entries(repo.workspaces).map(([id, row]) => [id, { row, path: row.worktreePath }]),
+		);
+		const sameWorkspace = (id: string) => {
+			const prior = priorWorkspaces.get(id);
+			return prior !== undefined && prior.row === repo.workspaces[id] && prior.path === prior.row.worktreePath;
+		};
 		const requestedAt = Date.now();
-		const firstSeen = trackFirstSeen(repoPath, priorBranchKeys, requestedAt);
+		const firstSeen = trackFirstSeen(repoPath, priorWorkspaces.keys(), requestedAt);
 		// Non-git directories: check if they became a git repo
 		if (repo.isGitRepo === false) {
 			try {
@@ -278,7 +289,7 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 		const mergedSet = new Set(structure.merged_branches);
 
 		const currentRepo = repositoriesStore.get(repoPath);
-		if (!currentRepo) return;
+		if (!currentRepo || !stillCurrent()) return;
 		repositoriesStore.setDetachedWorktrees(repoPath, structure.detached_worktrees ?? []);
 		repositoriesStore.setWorktreeDiagnostics(repoPath, structure.worktree_diagnostics ?? []);
 
@@ -312,6 +323,7 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 		// Re-home sessions for every changed worktree, including inactive rows.
 		const replacementByPath = new Map(Object.entries(worktreePaths).map(([id, wt]) => [wt.path, id]));
 		const replacements = new Map<string, string>();
+		let retryAt = Number.POSITIVE_INFINITY;
 
 		for (const branchName of Object.keys(currentRepo.workspaces)) {
 			if (!(branchName in worktreePaths)) {
@@ -324,7 +336,10 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 				// while the fetch was in flight (MCP worktree_create has no creation grace)
 				// would otherwise be read as deleted and its terminals killed. The next
 				// refresh sees it with a snapshot that postdates it.
-				if (!priorBranchKeys.has(branchName)) {
+				if (!sameWorkspace(branchName)) {
+					const seen = Date.now();
+					firstSeen.set(branchName, seen);
+					retryAt = Math.min(retryAt, seen + CREATION_GRACE_WINDOW_MS);
 					appLogger.info("git", `refreshAllBranchStats: SNAPSHOT PREDATES "${branchName}" — not judging it deleted`, {
 						repoPath,
 					});
@@ -332,7 +347,9 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 				}
 				// Skip branches just created — git may not have fully registered the
 				// worktree by the time the first repo-changed refresh fires.
-				if (isRecentlyCreated(repoPath, branchName)) {
+				const deadline = creationDeadline(repoPath, branchName);
+				if (requestedAt < deadline) {
+					retryAt = Math.min(retryAt, deadline);
 					appLogger.info("git", `refreshAllBranchStats: CREATION GRACE skipping "${branchName}" (just created)`, {
 						repoPath,
 					});
@@ -351,7 +368,9 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 				}
 				// The snapshot was requested after the workspace entered the store, but
 				// it may still be a cached/coalesced answer older than the checkout.
-				if (requestedAt - (firstSeen.get(branchName) ?? requestedAt) < CREATION_GRACE_WINDOW_MS) {
+				const graceEnds = (firstSeen.get(branchName) ?? requestedAt) + CREATION_GRACE_WINDOW_MS;
+				if (requestedAt < graceEnds) {
+					retryAt = Math.min(retryAt, graceEnds + 1);
 					appLogger.info(
 						"git",
 						`refreshAllBranchStats: SNAPSHOT MAY PREDATE "${branchName}" — not judging it deleted`,
@@ -391,8 +410,24 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 			}
 		}
 
+		clearTimeout(graceTimers.get(repoPath));
+		graceTimers.delete(repoPath);
+		// Remote sync owns its grace retry and checks that the daemon is still connected.
+		if (connectionId === undefined && Number.isFinite(retryAt)) {
+			const timer = setTimeout(
+				() => {
+					graceTimers.delete(repoPath);
+					if (stillCurrent()) void refreshRepo(repoPath, false);
+				},
+				Math.max(0, retryAt - Date.now()),
+			);
+			graceTimers.set(repoPath, timer);
+		}
+
 		const gone = await Promise.all(probeCandidates.map((c) => isCheckoutGone(c.worktreePath)));
+		if (!stillCurrent()) return;
 		probeCandidates.forEach(({ branchName, worktreePath, terminals }, i) => {
+			if (!sameWorkspace(branchName)) return;
 			if (!gone[i]) {
 				// Keep the row too: its terminals are filed under it.
 				appLogger.info(
@@ -433,6 +468,7 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 			}),
 		);
 
+		if (!stillCurrent()) return;
 		// Freeze-investigation: split the structural batch into body (our
 		// setState loop) vs reactive flush (dependent effects/memos waking).
 		timeBatch(
@@ -442,10 +478,9 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 					// Guard against race: if a branch was present before our async ops
 					// but is now gone from the live store, the user deleted it while we
 					// were in-flight. Don't resurrect it via stale worktreePaths data.
-					const liveRepo = repositoriesStore.get(repoPath);
 					// Create new worktree branches first so mergeWorkspaceState has a target
 					for (const [workspaceId, wt] of Object.entries(worktreePaths)) {
-						if (priorBranchKeys.has(workspaceId) && !liveRepo?.workspaces[workspaceId]) {
+						if (priorWorkspaces.has(workspaceId) && !sameWorkspace(workspaceId)) {
 							appLogger.info("git", `refreshAllBranchStats: RACE GUARD blocked resurrection of "${workspaceId}"`, {
 								repoPath,
 								worktreePath: wt.path,
@@ -462,13 +497,20 @@ export function createRepositoryRefreshCoordinator(deps: RepositoryRefreshCoordi
 							isMerged: mergedSet.has(wt.branch),
 						};
 						repositoriesStore.setWorkspace(repoPath, workspaceId, update);
+						// A remote hint can race the daemon's cached inventory. Preserve
+						// its creation grace until remoteRepositorySync reconciles it.
+						if (connectionId === undefined) {
+							firstSeen.set(workspaceId, Number.NEGATIVE_INFINITY);
+							recentlyCreatedBranches.delete(`${repoPath}::${workspaceId}`);
+						}
 					}
 					for (const [source, target] of replacements) {
+						if (!sameWorkspace(source)) continue;
 						repositoriesStore.mergeWorkspaceState(repoPath, source, target);
 						if (source === active) repositoriesStore.setActiveWorkspace(repoPath, target);
 					}
 					for (const branchName of toRemove) {
-						removeWorktreeWorkspace(repoPath, branchName);
+						if (sameWorkspace(branchName)) removeWorktreeWorkspace(repoPath, branchName);
 					}
 					markBodyEnd();
 				}),

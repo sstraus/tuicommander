@@ -1,5 +1,6 @@
 //! Neutral GitHub bindings. Serialized source data never grants replay authority.
 use super::catalog::{FieldSchema, ObjectSchema, ValueType};
+use crate::git::is_full_object_id;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,8 +61,8 @@ impl GithubSnapshot {
             return Err("invalid bounded GitHub snapshot".into());
         }
         if self.kind == GithubResource::PullRequest
-            && (!self.head.as_deref().is_some_and(sha)
-                || !self.base.as_deref().is_some_and(sha)
+            && (!self.head.as_deref().is_some_and(is_full_object_id)
+                || !self.base.as_deref().is_some_and(is_full_object_id)
                 || self.base_ref.as_deref().is_none_or(str::is_empty))
         {
             return Err("PR snapshot requires exact head/base SHAs and destination ref".into());
@@ -103,9 +104,6 @@ impl GithubSnapshot {
         }
         values
     }
-}
-fn sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
 pub(crate) fn repository(value: &str) -> Result<String, String> {
     let parts: Vec<_> = value.split('/').collect();
